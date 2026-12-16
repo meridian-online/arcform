@@ -573,7 +573,8 @@ mod tests {
     fn each_operation_declares_its_stage() {
         for op in crate::record::operations() {
             let expected = match op.long_name {
-                "read-file" | "read-delimited" | "list-files" | "generate-rows" => Stage::Connect,
+                "read-file" | "read-delimited" | "read-columnar" | "list-files"
+                | "generate-rows" => Stage::Connect,
                 "join-tables"
                 | "append-rows"
                 | "join-positional"
@@ -592,7 +593,8 @@ mod tests {
                 | "walk-graph"
                 | "fit-regression"
                 | "classify-neighbours"
-                | "resample-series" => Stage::Model,
+                | "resample-series"
+                | "tokenise-text" => Stage::Model,
                 _ => Stage::Shape,
             };
             assert_eq!(stage(op.long_name), Some(expected), "{}", op.long_name);

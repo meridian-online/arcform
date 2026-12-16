@@ -286,7 +286,7 @@ fn is_glob(path: &str) -> bool {
     path.contains(['*', '?', '['])
 }
 
-/// What a path a statement reads names: a glob pattern, or one file.
+/// What a path a statement reads names: a remote URL, a glob pattern, or one file.
 fn read_path_kind(path: &str) -> AssetKind {
     if crate::asset_kind::is_remote(path) {
         AssetKind::Remote
@@ -294,6 +294,21 @@ fn read_path_kind(path: &str) -> AssetKind {
         AssetKind::Pattern
     } else {
         AssetKind::File
+    }
+}
+
+/// What a path passed to a file/table reader names: remote URLs stay `Remote` and globs
+/// stay `Pattern`, while local `delta_scan` paths and non-`.json` local `iceberg_scan`
+/// paths name table directories (`AssetKind::Directory`) rather than single files.
+fn reader_path_kind(fn_name: &str, path: &str) -> AssetKind {
+    let base = read_path_kind(path);
+    if base != AssetKind::File {
+        return base;
+    }
+    match fn_name {
+        "delta_scan" => AssetKind::Directory,
+        "iceberg_scan" if !path.to_ascii_lowercase().ends_with(".json") => AssetKind::Directory,
+        _ => AssetKind::File,
     }
 }
 
@@ -1530,9 +1545,9 @@ fn record_table_call(call: &FunctionCall, assets: &mut SqlAssets, naming: Naming
     if is_file_reader(&call.function) || call.function == "glob" {
         // `read_parquet('x.parquet')` / `read_csv([...])` / `glob('data/*.csv')` etc: the
         // function reads a path — file contents, or, for `glob`, the filenames it lists —
-        // so its path literal(s) are file/pattern inputs, not the opaque fn name.
+        // so its path literal(s) are file/directory/pattern inputs, not the opaque fn name.
         for path in &call.paths {
-            assets.record_input(path.clone(), read_path_kind(path));
+            assets.record_input(path.clone(), reader_path_kind(&call.function, path));
         }
     } else if reads_no_table(&call.function) {
         // DuckDB row-generators (`range(…)`, `generate_series(…)`) and catalog
@@ -2120,7 +2135,7 @@ fn object_name_to_string(name: &ObjectName) -> String {
 /// is a path (or list of paths). Matched case-insensitively against the fn name that
 /// [`object_name_to_string`] already lowercased.
 fn is_file_reader(fn_name: &str) -> bool {
-    const READERS: [&str; 17] = [
+    const READERS: [&str; 22] = [
         "read_parquet",
         "parquet_scan",
         "read_csv",
@@ -2138,6 +2153,11 @@ fn is_file_reader(fn_name: &str) -> bool {
         "read_dta",
         "read_stat",
         "st_read",
+        "read_avro",
+        "read_orc",
+        "read_arrow",
+        "iceberg_scan",
+        "delta_scan",
     ];
     READERS.contains(&fn_name)
 }
@@ -3622,6 +3642,123 @@ mod tests {
                 Some(&AssetKind::Pattern),
                 "{reader}: {pattern} should be a Pattern"
             );
+        }
+    }
+
+    // read_avro, read_orc, read_arrow, iceberg_scan, and delta_scan lift file paths,
+    // table directories, glob patterns, and URLs as File, Directory, Pattern, and Remote
+    // inputs rather than opaque table or function names under both the sqlparser fallback
+    // and DuckDB statement rules.
+    #[test]
+    fn test_columnar_readers_lift_file_pattern_and_remote_paths() {
+        let cases: &[(&str, &[(&str, AssetKind)])] = &[
+            (
+                "read_avro",
+                &[
+                    ("data/events.avro", AssetKind::File),
+                    ("data/*.avro", AssetKind::Pattern),
+                    ("s3://bucket/events.avro", AssetKind::Remote),
+                ],
+            ),
+            (
+                "read_orc",
+                &[
+                    ("data/events.orc", AssetKind::File),
+                    ("data/part-*.orc", AssetKind::Pattern),
+                    ("https://example.org/events.orc", AssetKind::Remote),
+                ],
+            ),
+            (
+                "read_arrow",
+                &[
+                    ("data/events.arrow", AssetKind::File),
+                    ("data/shard-?.arrow", AssetKind::Pattern),
+                    ("s3://bucket/events.arrow", AssetKind::Remote),
+                ],
+            ),
+            (
+                "iceberg_scan",
+                &[
+                    ("warehouse/ice", AssetKind::Directory),
+                    ("warehouse/ice/metadata/v1.metadata.json", AssetKind::File),
+                    ("warehouse/ice/metadata/V2.METADATA.JSON", AssetKind::File),
+                    ("warehouse/ice/metadata/*.json", AssetKind::Pattern),
+                    ("s3://warehouse/ice", AssetKind::Remote),
+                    (
+                        "s3://warehouse/ice/metadata/v1.metadata.json",
+                        AssetKind::Remote,
+                    ),
+                ],
+            ),
+            (
+                "delta_scan",
+                &[
+                    ("warehouse/events", AssetKind::Directory),
+                    ("warehouse/events-*", AssetKind::Pattern),
+                    ("s3://warehouse/events", AssetKind::Remote),
+                ],
+            ),
+        ];
+
+        for (reader, paths) in cases {
+            for &(path, expected_kind) in *paths {
+                let sql = format!("CREATE TABLE r AS SELECT * FROM {reader}('{path}');");
+                let assets = sqlparser_assets(&sql).unwrap();
+                assert_eq!(
+                    assets.inputs,
+                    set(&[path]),
+                    "{reader} ({expected_kind:?}): expected input {path}, got {:?}",
+                    assets.inputs
+                );
+                assert_eq!(
+                    assets.kinds.get(path),
+                    Some(&expected_kind),
+                    "{reader}: {path} should be {expected_kind:?}"
+                );
+                assert!(
+                    assets.unread_table_functions.is_empty(),
+                    "{reader}: must not be flagged as unread: {:?}",
+                    assets.unread_table_functions
+                );
+
+                let stmt = duckdb_lineage::Statement {
+                    text: sql.clone(),
+                    line: 1,
+                    byte_range: None,
+                    form: duckdb_lineage::Form::CreateTable,
+                    reads: Vec::new(),
+                    produces: vec![Relation::Table(duckdb_lineage::TableName {
+                        catalog: None,
+                        schema: None,
+                        name: "r".to_string(),
+                    })],
+                    destroys: Vec::new(),
+                    with: Vec::new(),
+                    calls: vec![TableCall {
+                        function: reader.to_ascii_uppercase(),
+                        args: vec![duckdb_lineage::Arg {
+                            name: None,
+                            value: ArgValue::String(path.to_string()),
+                        }],
+                    }],
+                    options: Vec::new(),
+                };
+                let by_duckdb = duckdb_statement(&stmt);
+                assert_eq!(
+                    by_duckdb.inputs,
+                    set(&[path]),
+                    "{reader} via duckdb_statement ({expected_kind:?})"
+                );
+                assert_eq!(
+                    by_duckdb.kinds.get(path),
+                    Some(&expected_kind),
+                    "{reader} via duckdb_statement: {path} should be {expected_kind:?}"
+                );
+                assert!(
+                    by_duckdb.unread_table_functions.is_empty(),
+                    "{reader} via duckdb_statement: must not be unread"
+                );
+            }
         }
     }
 

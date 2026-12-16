@@ -222,7 +222,7 @@ fn tokens_from_real_duckdb() -> String {
 }
 
 /// The version every entry on the list names today, so a run on it draws no warning.
-const VETTED_ON: &str = "2.0.0";
+const VETTED_ON: &str = "2.0.1";
 
 /// What each warning about SQL a step builds or writes while it runs holds, and no other
 /// message arc prints.
@@ -507,6 +507,8 @@ fn each_extension_the_proofs_added_starts_its_step() {
         "webbed",
         "us_address_standardizer",
         "splink_udfs",
+        "orc",
+        "nanoarrow",
     ] {
         let sql = format!("INSTALL {name} FROM community; LOAD {name};\n");
         Protocol::steps(&[("s", &sql)])
@@ -2598,8 +2600,8 @@ fn held_entries() -> Vec<Entry> {
 fn the_page_and_the_list_arc_holds_are_the_same_list() {
     let page = page_entries();
     let held = held_entries();
-    assert_eq!(page.len(), 12, "twelve rows on the page: {page:?}");
-    assert_eq!(held.len(), 12, "twelve entries arc holds: {held:?}");
+    assert_eq!(page.len(), 14, "fourteen rows on the page: {page:?}");
+    assert_eq!(held.len(), 14, "fourteen entries arc holds: {held:?}");
     let page: BTreeSet<Entry> = page.into_iter().collect();
     let held: BTreeSet<Entry> = held.into_iter().collect();
     assert_eq!(

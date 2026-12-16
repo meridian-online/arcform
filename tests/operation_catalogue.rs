@@ -85,6 +85,9 @@ const READ_DELIMITED: &str = "read-delimited";
 const LIST_FILES: &str = "list-files";
 const GENERATE_ROWS: &str = "generate-rows";
 const MANAGE_DDL: &str = "manage-ddl";
+const READ_COLUMNAR: &str = "read-columnar";
+const PARSE_XML: &str = "parse-xml";
+const TOKENISE_TEXT: &str = "tokenise-text";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
@@ -119,6 +122,21 @@ fn operators() -> Vec<&'static str> {
 /// `sentence` and `aliases`.
 const DESCRIPTION_KEYS: [&str; 9] = [
     "aliases",
+    "long_name",
+    "parameters",
+    "reads",
+    "sentence",
+    "stage",
+    "summary",
+    "title",
+    "writes",
+];
+
+/// The keys an extension-backed operation's description holds, sorted:
+/// [`DESCRIPTION_KEYS`] plus its `extensions` hint.
+const DESCRIPTION_KEYS_WITH_EXTENSIONS: [&str; 10] = [
+    "aliases",
+    "extensions",
     "long_name",
     "parameters",
     "reads",
@@ -351,6 +369,9 @@ fn list_prints_each_operation_with_a_sentence() {
         LIST_FILES,
         GENERATE_ROWS,
         MANAGE_DDL,
+        READ_COLUMNAR,
+        PARSE_XML,
+        TOKENISE_TEXT,
     ] {
         let line = line_opening_with(&text, op);
         assert!(
@@ -417,6 +438,9 @@ fn list_prints_each_operation_with_a_sentence() {
         LIST_FILES,
         GENERATE_ROWS,
         MANAGE_DDL,
+        READ_COLUMNAR,
+        PARSE_XML,
+        TOKENISE_TEXT,
     ] {
         let entry = entries
             .iter()
@@ -662,6 +686,9 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         LIST_FILES,
         GENERATE_ROWS,
         MANAGE_DDL,
+        READ_COLUMNAR,
+        PARSE_XML,
+        TOKENISE_TEXT,
     ]) {
         let out = arc(&["operation", "describe", op]);
         assert_eq!(
@@ -682,6 +709,8 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         keys.sort_unstable();
         let expected: &[&str] = if operators.contains(&op) {
             &OPERATOR_DESCRIPTION_KEYS
+        } else if matches!(op, READ_COLUMNAR | PARSE_XML | TOKENISE_TEXT) {
+            &DESCRIPTION_KEYS_WITH_EXTENSIONS
         } else {
             &DESCRIPTION_KEYS
         };
@@ -1078,6 +1107,9 @@ fn list_prints_the_operations_and_no_operator() {
             LIST_FILES,
             GENERATE_ROWS,
             MANAGE_DDL,
+            READ_COLUMNAR,
+            PARSE_XML,
+            TOKENISE_TEXT,
         ],
         "`arc operation list` prints the operations and nothing else:\n{text}"
     );
@@ -1118,6 +1150,63 @@ fn help_lists_operation_and_operation_help_lists_its_two_verbs() {
             "`arc operation --help` lists `{verb}` with no line saying what it does:\n{operation}"
         );
     }
+}
+
+#[test]
+fn describe_extension_backed_operations_carry_their_exact_extension_hints() {
+    let read_columnar = arc_json(&["operation", "describe", READ_COLUMNAR]);
+    assert_eq!(read_columnar["stage"], "connect");
+    assert_eq!(read_columnar["reads"], json!([]));
+    assert_eq!(
+        roles(&read_columnar, "writes"),
+        [entry("out", "table", None)]
+    );
+    assert_eq!(
+        read_columnar["extensions"],
+        json!({
+            "by_argument": true,
+            "candidates": ["avro", "delta", "iceberg", "nanoarrow", "orc"],
+        }),
+        "{read_columnar}"
+    );
+
+    let parse_xml = arc_json(&["operation", "describe", PARSE_XML]);
+    assert_eq!(parse_xml["stage"], "shape");
+    assert_eq!(
+        roles(&parse_xml, "reads"),
+        [
+            entry("table", "table", None),
+            entry("column", "column", Some("table")),
+        ]
+    );
+    assert_eq!(roles(&parse_xml, "writes"), [entry("out", "table", None)]);
+    assert_eq!(
+        parse_xml["extensions"],
+        json!({ "fixed": ["webbed"] }),
+        "{parse_xml}"
+    );
+
+    let tokenise_text = arc_json(&["operation", "describe", TOKENISE_TEXT]);
+    assert_eq!(tokenise_text["stage"], "model");
+    assert_eq!(
+        roles(&tokenise_text, "reads"),
+        [
+            entry("table", "table", None),
+            entry("column", "column", Some("table")),
+        ]
+    );
+    assert_eq!(
+        roles(&tokenise_text, "writes"),
+        [entry("out", "table", None)]
+    );
+    assert_eq!(
+        tokenise_text["extensions"],
+        json!({
+            "by_argument": true,
+            "candidates": ["fts"],
+        }),
+        "{tokenise_text}"
+    );
 }
 
 #[test]

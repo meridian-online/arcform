@@ -5139,6 +5139,172 @@
    "long_name": "manage-ddl",
    "sentence": "Create, alter, truncate, drop or index a table or view using DuckDB DDL statements.",
    "title": "Create or change tables"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Apache Arrow"
+    },
+    {
+     "word": "Apache Avro"
+    },
+    {
+     "word": "Apache Iceberg"
+    },
+    {
+     "word": "Apache ORC"
+    },
+    {
+     "word": "Apache Parquet"
+    },
+    {
+     "word": "Avro"
+    },
+    {
+     "word": "Delta Lake"
+    },
+    {
+     "source": "DuckDB",
+     "word": "delta_scan"
+    },
+    {
+     "word": "Iceberg"
+    },
+    {
+     "source": "DuckDB",
+     "word": "iceberg_scan"
+    },
+    {
+     "source": "DuckDB",
+     "word": "nanoarrow"
+    },
+    {
+     "word": "ORC"
+    },
+    {
+     "word": "Parquet"
+    },
+    {
+     "source": "DuckDB",
+     "word": "read_arrow"
+    },
+    {
+     "source": "DuckDB",
+     "word": "read_avro"
+    },
+    {
+     "source": "DuckDB",
+     "word": "read_orc"
+    },
+    {
+     "source": "DuckDB",
+     "word": "read_parquet"
+    },
+    {
+     "source": "Polars",
+     "word": "scan_delta"
+    },
+    {
+     "source": "Polars",
+     "word": "scan_iceberg"
+    },
+    {
+     "source": "Polars",
+     "word": "scan_ipc"
+    },
+    {
+     "source": "Polars",
+     "word": "scan_parquet"
+    }
+   ],
+   "long_name": "read-columnar",
+   "sentence": "Read a Parquet, Avro, ORC, Arrow IPC, Delta Lake or Apache Iceberg table into a table.",
+   "title": "Read a columnar table"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Extract XML"
+    },
+    {
+     "word": "XML"
+    },
+    {
+     "source": "DuckDB",
+     "word": "xml_extract_attributes"
+    },
+    {
+     "source": "DuckDB",
+     "word": "xml_extract_elements_string"
+    },
+    {
+     "source": "DuckDB",
+     "word": "xml_extract_text"
+    },
+    {
+     "source": "DuckDB",
+     "word": "xml_to_json"
+    },
+    {
+     "source": "DuckDB",
+     "word": "xml_valid"
+    },
+    {
+     "source": "SQL",
+     "word": "XMLATTRIBUTES"
+    },
+    {
+     "source": "SQL",
+     "word": "XMLPARSE"
+    },
+    {
+     "source": "SQL",
+     "word": "XMLTABLE"
+    },
+    {
+     "source": "KNIME",
+     "word": "XPath"
+    }
+   ],
+   "long_name": "parse-xml",
+   "sentence": "Extract text, elements or attributes from an XML column using XPath, convert XML to JSON, or check well-formedness.",
+   "title": "Parse XML values"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Bag of words"
+    },
+    {
+     "source": "DuckDB",
+     "word": "fts_tokenize_opensearch_standard"
+    },
+    {
+     "word": "N-grams"
+    },
+    {
+     "word": "Snowball stemmer"
+    },
+    {
+     "source": "DuckDB",
+     "word": "stem"
+    },
+    {
+     "word": "Stemming"
+    },
+    {
+     "word": "TF-IDF"
+    },
+    {
+     "word": "Tokenize"
+    },
+    {
+     "word": "Word tokens"
+    }
+   ],
+   "long_name": "tokenise-text",
+   "sentence": "Split text into word tokens or n-grams, stem words with Snowball, or compute per-document TF-IDF term weights.",
+   "title": "Tokenise text"
   }
  ],
  "version": 1

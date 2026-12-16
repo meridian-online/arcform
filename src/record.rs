@@ -71,6 +71,7 @@ use crate::manifest::{MANIFEST_FILENAME, Manifest};
 use crate::words::Stage;
 
 mod acquire_ddl_ops;
+mod extension_ops;
 mod model_ops;
 mod table_ops;
 
@@ -823,7 +824,6 @@ pub(crate) type ExtensionsFn = fn(&Recording) -> Vec<&'static str>;
 /// `arc operation describe` (omitted when an operation uses no non-static
 /// extensions).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum ExtensionHint {
     /// The operation always requires these extensions regardless of arguments.
     Fixed(&'static [&'static str]),
@@ -838,7 +838,6 @@ pub(crate) enum ExtensionHint {
 ///
 /// Emits no `INSTALL`, no `SET`, and no `CREATE EXTENSION REPOSITORY`:
 /// installation and repository registration happen outside step SQL.
-#[allow(dead_code)]
 pub(crate) fn load_extensions_sql(extensions: &[&str]) -> String {
     let mut out = String::new();
     for ext in extensions {
@@ -2303,6 +2302,9 @@ const CATALOGUE: &[Operation] = &[
     acquire_ddl_ops::LIST_FILES_OP,
     acquire_ddl_ops::GENERATE_ROWS_OP,
     acquire_ddl_ops::MANAGE_DDL_OP,
+    extension_ops::READ_COLUMNAR_OP,
+    extension_ops::PARSE_XML_OP,
+    extension_ops::TOKENISE_TEXT_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -12056,10 +12058,23 @@ mod tests {
                 .map(String::as_str)
                 .collect();
             keys.sort_unstable();
-            // An operation's description adds its stage and the catalogue's
-            // words to the five, and an operator's adds `wraps` and `example`.
-            let expected: &[&str] = if operation(name).is_some() {
-                &[
+            // An operation's description adds its stage, the catalogue's words,
+            // and `extensions` when it uses non-static DuckDB extensions; an
+            // operator's adds `wraps` and `example`.
+            let expected: &[&str] = match operation(name) {
+                Some(op) if op.extension_hint_json().is_some() => &[
+                    "aliases",
+                    "extensions",
+                    "long_name",
+                    "parameters",
+                    "reads",
+                    "sentence",
+                    "stage",
+                    "summary",
+                    "title",
+                    "writes",
+                ],
+                Some(_) => &[
                     "aliases",
                     "long_name",
                     "parameters",
@@ -12069,9 +12084,8 @@ mod tests {
                     "summary",
                     "title",
                     "writes",
-                ]
-            } else {
-                &[
+                ],
+                None => &[
                     "example",
                     "long_name",
                     "parameters",
@@ -12079,7 +12093,7 @@ mod tests {
                     "summary",
                     "wraps",
                     "writes",
-                ]
+                ],
             };
             assert_eq!(
                 keys, expected,
@@ -12518,7 +12532,7 @@ mod tests {
             }
         }
         assert_eq!(
-            seen, 117,
+            seen, 125,
             "the column arguments the catalogue holds changed"
         );
         let new_ones = |op: &str| -> Vec<String> {
@@ -12565,6 +12579,12 @@ mod tests {
         assert!(new_ones(acquire_ddl_ops::READ_DELIMITED).is_empty());
         assert!(new_ones(acquire_ddl_ops::LIST_FILES).is_empty());
         assert!(new_ones(acquire_ddl_ops::MANAGE_DDL).is_empty());
+        assert!(new_ones(extension_ops::READ_COLUMNAR).is_empty());
+        assert_eq!(new_ones(extension_ops::PARSE_XML), ["into"]);
+        assert_eq!(
+            new_ones(extension_ops::TOKENISE_TEXT),
+            ["into", "position_column", "token_column"]
+        );
         assert!(new_ones(HIDE_COLUMN).is_empty());
         assert!(new_ones(FILL_ROWS).is_empty());
         assert!(new_ones(PATCH_ROWS).is_empty());

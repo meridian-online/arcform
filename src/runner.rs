@@ -13128,6 +13128,69 @@ steps:
         });
     }
 
+    #[test]
+    fn test_delta_scan_directory_hashes_contents_skips_and_reruns_on_change() {
+        use crate::duckdb_lineage::Refusal;
+        use crate::introspect::test_reading;
+
+        test_reading::with(
+            |_| {
+                Err(Refusal::NotStarted {
+                    program: "duckdb".to_string(),
+                    reason: "mock".to_string(),
+                })
+            },
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let yaml = "name: test\nsteps:\n  - name: load\n    sql: models/load.sql\n";
+                setup_project(
+                    dir.path(),
+                    yaml,
+                    &[(
+                        "models/load.sql",
+                        "CREATE OR REPLACE TABLE events AS SELECT * FROM delta_scan('data/events');",
+                    )],
+                );
+
+                let delta_dir = dir.path().join("data/events");
+                fs::create_dir_all(delta_dir.join("_delta_log")).unwrap();
+                fs::write(delta_dir.join("_delta_log/00000.json"), b"{\"commit\":0}").unwrap();
+                fs::write(delta_dir.join("part-0.parquet"), b"initial slice").unwrap();
+
+                let before_hash = state::hash_directory_contents(&delta_dir)
+                    .expect("delta directory contents hash");
+                let state = MockStateBackend::new();
+
+                assert_eq!(
+                    engine_calls_for_one_run(dir.path(), &state),
+                    2,
+                    "run 1: no prior state must execute"
+                );
+                assert_eq!(
+                    engine_calls_for_one_run(dir.path(), &state),
+                    1,
+                    "run 2: unchanged delta directory must skip"
+                );
+
+                fs::write(delta_dir.join("part-0.parquet"), b"updated slice").unwrap();
+                let after_hash = state::hash_directory_contents(&delta_dir)
+                    .expect("updated delta directory contents hash");
+                assert_ne!(before_hash, after_hash);
+
+                assert_eq!(
+                    engine_calls_for_one_run(dir.path(), &state),
+                    2,
+                    "run 3: changed file inside delta directory must force rerun"
+                );
+                assert_eq!(
+                    engine_calls_for_one_run(dir.path(), &state),
+                    1,
+                    "run 4: unchanged delta directory must skip again"
+                );
+            },
+        );
+    }
+
     // The other half of the option enumeration — an option that is NOT in the
     // directory-writing set, or one that is but is switched off, must leave the
     // target a single file, or the perpetual re-run simply arrives from the other

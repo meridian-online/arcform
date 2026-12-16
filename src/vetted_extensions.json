@@ -1,6 +1,6 @@
 {
-  "registry_commit": "af8da9aee08b",
-  "probed": "2026-12-09",
+  "registry_commit": "ee95adbcaaf2",
+  "probed": "2026-12-17",
   "platforms": ["linux_amd64", "osx_arm64"],
   "extensions": [
     {
@@ -34,6 +34,22 @@
       "repository": "query-farm/minijinja",
       "duckdb_versions": ["v2.0.0", "v2.0.1"],
       "proof": "render a template once per row and once over all rows"
+    },
+    {
+      "name": "nanoarrow",
+      "source": "community",
+      "licence": "MIT",
+      "repository": "paleolimbot/duckdb-nanoarrow",
+      "duckdb_versions": ["v2.0.1"],
+      "proof": "read an Arrow IPC file, stream and hive-partitioned dataset"
+    },
+    {
+      "name": "orc",
+      "source": "community",
+      "licence": "MIT",
+      "repository": "alitrack/duckdb_orc",
+      "duckdb_versions": ["v2.0.1"],
+      "proof": "read an Apache ORC file"
     },
     {
       "name": "rapidfuzz",
