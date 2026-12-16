@@ -79,7 +79,7 @@ pub(super) const READ_COLUMNAR_OP: Operation = Operation {
     recognised: None,
     checks: Some(read_columnar_checks),
     reads_checks: None,
-    notes: Some(read_file_notes),
+    notes: Some(read_columnar_notes),
     extensions: Some(read_columnar_extensions),
     extension_hint: Some(ExtensionHint::ByArgument(&[
         "avro",
@@ -325,6 +325,24 @@ fn read_columnar_extensions(recording: &Recording) -> Vec<&'static str> {
         "iceberg" => vec!["iceberg"],
         _ => unreachable!("admitted columnar format enum"),
     }
+}
+
+fn read_columnar_notes(arguments: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    let format = arg_str(arguments, "format").unwrap_or_default();
+    if matches!(format, "delta" | "iceberg") {
+        let path = arg_str(arguments, "path").unwrap_or_default();
+        let remote_non_file = path
+            .split_once("://")
+            .filter(|_| crate::asset_kind::is_remote(path))
+            .is_some_and(|(scheme, _)| !scheme.eq_ignore_ascii_case("file"));
+        if remote_non_file {
+            return vec![format!(
+                "`{path}` is read live at each run and no copy is kept; a multi-file {format} \
+                 table cannot be snapshotted with a single-file fetch."
+            )];
+        }
+    }
+    read_file_notes(arguments)
 }
 
 fn read_columnar_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
@@ -1010,9 +1028,7 @@ fn tokenise_text_checks(arguments: &serde_json::Map<String, serde_json::Value>) 
                     .as_str()
                     .expect("admitted id_column");
                 check_non_empty_text(TOKENISE_TEXT, "id_column", id_col)?;
-                if token_col.eq_ignore_ascii_case(id_col)
-                    || token_col.to_lowercase() == id_col.to_lowercase()
-                {
+                if token_col.to_lowercase() == id_col.to_lowercase() {
                     return Err(refused(format!(
                         "`token_column` (`{token_col}`) of `{TOKENISE_TEXT}` in `tfidf` mode \
                          cannot match `id_column` (`{id_col}`), in any case"
@@ -1076,6 +1092,7 @@ fn token_list_expr(source: &str, arguments: &serde_json::Map<String, serde_json:
     };
 
     let lowercase = arg_bool(arguments, "lowercase", true);
+    let strip_accents = arg_bool(arguments, "strip_accents", false);
     let mut predicates = Vec::new();
     if let Some(min_len) = arg_i64(arguments, "min_length") {
         predicates.push(format!("length(__t) >= {min_len}"));
@@ -1087,16 +1104,18 @@ fn token_list_expr(source: &str, arguments: &serde_json::Map<String, serde_json:
         let items: Vec<String> = stop_words
             .iter()
             .filter_map(serde_json::Value::as_str)
-            .map(|w| {
-                let normalised = if lowercase {
-                    w.to_lowercase()
-                } else {
-                    w.to_string()
-                };
-                format!("'{}'", sql_escape(&normalised))
-            })
+            .map(|w| format!("'{}'", sql_escape(w)))
             .collect();
-        predicates.push(format!("NOT list_contains([{}], __t)", items.join(", ")));
+        let raw_list = format!("[{}]", items.join(", "));
+        let stop_list = match (lowercase, strip_accents) {
+            (true, true) => {
+                format!("list_transform({raw_list}, lambda __w: lower(strip_accents(__w)))")
+            }
+            (false, true) => format!("list_transform({raw_list}, lambda __w: strip_accents(__w))"),
+            (true, false) => format!("list_transform({raw_list}, lambda __w: lower(__w))"),
+            (false, false) => raw_list,
+        };
+        predicates.push(format!("NOT list_contains({stop_list}, __t)"));
     }
     if !predicates.is_empty() {
         expr = format!(
@@ -1401,6 +1420,63 @@ mod tests {
     }
 
     #[test]
+    fn read_columnar_notes_distinguish_remote_tables_from_single_files() {
+        let model_notes = |arguments: serde_json::Value| -> Vec<String> {
+            let arguments = args(arguments);
+            let reads = serde_json::Map::new();
+            operation_model(&OperationRequest {
+                long_name: READ_COLUMNAR,
+                name: "step_out",
+                on: None,
+                reads: &reads,
+                arguments: &arguments,
+                description: None,
+            })
+            .unwrap()
+            .notes
+        };
+
+        for format in ["delta", "iceberg"] {
+            let notes = model_notes(serde_json::json!({
+                "path": "https://example.com/warehouse/tbl",
+                "format": format,
+            }));
+            assert_eq!(notes.len(), 1, "format={format}");
+            assert!(
+                notes[0].contains("read live at each run")
+                    && notes[0].contains("cannot be snapshotted with a single-file fetch"),
+                "format={format} notes={notes:?}"
+            );
+            assert!(
+                !notes[0].contains("http_fetch") && !notes[0].contains("opendal_fetch"),
+                "format={format} notes={notes:?}"
+            );
+
+            let local_outside = model_notes(serde_json::json!({
+                "path": "/tmp/warehouse/tbl",
+                "format": format,
+            }));
+            assert_eq!(local_outside.len(), 1, "format={format}");
+            assert!(
+                local_outside[0].contains("outside the Protocol's folder"),
+                "format={format} notes={local_outside:?}"
+            );
+        }
+
+        for format in ["parquet", "avro"] {
+            let notes = model_notes(serde_json::json!({
+                "path": "https://example.com/data/file",
+                "format": format,
+            }));
+            assert_eq!(notes.len(), 1, "format={format}");
+            assert!(
+                notes[0].contains("http_fetch"),
+                "format={format} notes={notes:?}"
+            );
+        }
+    }
+
+    #[test]
     fn read_columnar_refuses_invalid_format_options() {
         let bad_cases = [
             serde_json::json!({ "path": "a.orc", "format": "orc", "filename": true }),
@@ -1464,6 +1540,58 @@ mod tests {
         assert!(multi.contains("__arc_xml_1"));
         assert!(multi.contains("RENAME COLUMN __arc_xml_0 TO title;"));
         assert!(multi.contains("RENAME COLUMN __arc_xml_1 TO qty;"));
+
+        let (extract_all, _) = render_model(
+            PARSE_XML,
+            Some("raw"),
+            serde_json::json!({
+                "column": "payload",
+                "mode": "extract_all",
+                "xpath": "//tag",
+                "into": "tags",
+            }),
+        )
+        .unwrap();
+        assert!(extract_all.contains(
+            "CASE WHEN payload IS NULL THEN NULL ELSE xml_extract_text(payload, '//tag') END AS __arc_xml"
+        ));
+        assert!(extract_all.contains("ALTER TABLE \"step_out\" RENAME COLUMN __arc_xml TO tags;"));
+
+        let (extract_elements, _) = render_model(
+            PARSE_XML,
+            Some("raw"),
+            serde_json::json!({
+                "column": "payload",
+                "mode": "extract_elements",
+                "xpath": "//item",
+                "into": "items_xml",
+                "namespaces": [{ "prefix": "ns", "uri": "http://example.com/ns" }],
+            }),
+        )
+        .unwrap();
+        assert!(extract_elements.contains(
+            "CASE WHEN payload IS NULL THEN NULL ELSE nullif(xml_extract_elements_string(payload, '//item', MAP {'ns': 'http://example.com/ns'}), '') END AS __arc_xml"
+        ));
+        assert!(
+            extract_elements
+                .contains("ALTER TABLE \"step_out\" RENAME COLUMN __arc_xml TO items_xml;")
+        );
+
+        let (attributes, _) = render_model(
+            PARSE_XML,
+            Some("raw"),
+            serde_json::json!({
+                "column": "payload",
+                "mode": "attributes",
+                "xpath": "//item",
+                "into": "attrs",
+            }),
+        )
+        .unwrap();
+        assert!(attributes.contains(
+            "CASE WHEN payload IS NULL THEN NULL ELSE xml_extract_attributes(payload, '//item') END AS __arc_xml"
+        ));
+        assert!(attributes.contains("ALTER TABLE \"step_out\" RENAME COLUMN __arc_xml TO attrs;"));
 
         let (to_json, _) = render_model(
             PARSE_XML,
@@ -1541,7 +1669,56 @@ mod tests {
         assert!(ws_exts.is_empty());
         assert!(!ws_tokens.contains("LOAD "));
         assert!(ws_tokens.contains("lambda __t:"));
+        assert!(ws_tokens.contains(
+            "NOT list_contains(list_transform(['the', 'and'], lambda __w: lower(__w)), __t)"
+        ));
         assert!(!ws_tokens.contains("->"));
+
+        let (accented_stops, _) = render_model(
+            TOKENISE_TEXT,
+            Some("docs"),
+            serde_json::json!({
+                "column": "body",
+                "tokenizer": "whitespace",
+                "lowercase": true,
+                "strip_accents": true,
+                "stop_words": ["für", "été"],
+            }),
+        )
+        .unwrap();
+        assert!(accented_stops.contains(
+            "NOT list_contains(list_transform(['für', 'été'], lambda __w: lower(strip_accents(__w))), __t)"
+        ));
+
+        let (accent_only_stops, _) = render_model(
+            TOKENISE_TEXT,
+            Some("docs"),
+            serde_json::json!({
+                "column": "body",
+                "tokenizer": "whitespace",
+                "lowercase": false,
+                "strip_accents": true,
+                "stop_words": ["Café"],
+            }),
+        )
+        .unwrap();
+        assert!(accent_only_stops.contains(
+            "NOT list_contains(list_transform(['Café'], lambda __w: strip_accents(__w)), __t)"
+        ));
+
+        let (raw_stops, _) = render_model(
+            TOKENISE_TEXT,
+            Some("docs"),
+            serde_json::json!({
+                "column": "body",
+                "tokenizer": "whitespace",
+                "lowercase": false,
+                "strip_accents": false,
+                "stop_words": ["The"],
+            }),
+        )
+        .unwrap();
+        assert!(raw_stops.contains("NOT list_contains(['The'], __t)"));
 
         let (ws_stemmed, ws_stemmed_exts) = render_model(
             TOKENISE_TEXT,

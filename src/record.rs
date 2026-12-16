@@ -12062,7 +12062,7 @@ mod tests {
             // and `extensions` when it uses non-static DuckDB extensions; an
             // operator's adds `wraps` and `example`.
             let expected: &[&str] = match operation(name) {
-                Some(op) if op.extension_hint.is_some() || op.extensions.is_some() => &[
+                Some(op) if op.extension_hint_json().is_some() => &[
                     "aliases",
                     "extensions",
                     "long_name",
