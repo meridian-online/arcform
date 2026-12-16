@@ -152,8 +152,7 @@ impl Protocol {
 
     /// Run `arc run` expecting a column-clash failure on `target_col` when
     /// building `output_table`: assert DuckDB's duplicate/already-exists error
-    /// and verify transaction rollback left no output table or temporary
-    /// `__arc_*` column behind.
+    /// and verify transaction rollback left no output table behind.
     fn assert_column_clash_rollback(&self, output_table: &str, target_col: &str) {
         let err = self.refuse(&["run"]);
         let lower = err.to_lowercase();
@@ -173,18 +172,6 @@ impl Protocol {
         assert_eq!(
             table_exists, 0,
             "failed column-clash transaction must roll back without creating `{output_table}`"
-        );
-        let leaked_tmp_cols: i64 = db
-            .query_row(
-                "SELECT count(*) FROM information_schema.columns \
-                 WHERE table_name = ? AND column_name LIKE '__arc_%'",
-                [output_table],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            leaked_tmp_cols, 0,
-            "failed column-clash transaction must not leave temporary __arc_* columns"
         );
     }
 
