@@ -70,7 +70,7 @@ Add `"read_avro"`, `"read_orc"`, `"read_arrow"`, `"iceberg_scan"`, and `"delta_s
   - `filename`: `boolean` (default `false`) — add source filename column (`parquet`, `avro`, `arrow`, `delta`, `iceberg`; refused on `orc`).
   - `hive_partitioning`: `boolean` — parse Hive `key=value` directory segments (`parquet`, `avro`, `arrow`, `delta`, `iceberg`; refused on `orc`).
   - `union_by_name`: `boolean` — align schemas by column name across files (`parquet`, `avro`, `arrow`, `delta`, `iceberg`; refused on `orc`).
-  - `file_row_number`: `boolean` (default `false`) — add 0-based row number per source file (`parquet`, `avro`, `arrow`, `delta`, `iceberg`; refused on `orc`).
+  - `file_row_number`: `boolean` (default `false`) — add 0-based row number per source file (`parquet` and `delta` only; refused on `avro`, `arrow`, `iceberg`, and `orc` — verified live on DuckDB v2.0.1 that `read_avro` and `read_arrow` reject `file_row_number` with a Binder Error and `iceberg_scan` fails with an INTERNAL Error).
   - `version`: `integer`, minimum `0`, maximum `i64::MAX` — Delta Lake version (`version = <n>`); admitted only for `format = "delta"`. Mutually exclusive with `timestamp`.
   - `timestamp`: `string` — non-empty, control-free ISO-8601 timestamp string for time travel (`timestamp = '<ts>'::TIMESTAMPTZ` for `delta`, `snapshot_from_timestamp = '<ts>'::TIMESTAMPTZ` for `iceberg`); admitted only for `delta` and `iceberg`. Mutually exclusive with `version` and `snapshot_id`.
   - `snapshot_id`: `integer`, minimum `0`, maximum `i64::MAX` — Iceberg snapshot ID (`snapshot_from_id = <n>`); admitted only for `format = "iceberg"`. Mutually exclusive with `timestamp`.
