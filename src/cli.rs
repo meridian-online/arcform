@@ -376,8 +376,10 @@ pub enum Commands {
     /// `operation_search` (the SQL operations and explorer-facing operators a word finds, with each hit's `kind` and how it matched),
     /// `operation_record` (record an operation as a step of a Protocol),
     /// `operation_read` (what a recorded step's operation and arguments were),
-    /// `operator_record` (record an operator step, its `with:` checked against the
-    /// operator's schema), `sql_recognise` (what arc reads a SQL statement as),
+    /// `operator_record` (record an operator step, supporting `op@ver`, its
+    /// `with:` checked against schema and typed config), `operator_update`
+    /// (update an existing operator step's `with:` and optional `description:`
+    /// in place, preserving surrounding manifest comments), `sql_recognise` (what arc reads a SQL statement as),
     /// `sql_record` (record a SQL statement as a step of a Protocol),
     /// `sql_rewrite` (rewrite an existing SQL step's model in place),
     /// `protocol_create` (make a new Protocol, as `arc create-protocol` does),
@@ -1233,12 +1235,14 @@ pub enum OperatorCmd {
         json: bool,
     },
     /// Record an operator as a new step at the end of a protocol: a step in
-    /// arcform.yaml with the operator's name as `op:` and `--with` as its `with:`.
-    /// The `with:` is checked against the operator's schema first, and a block
-    /// that does not fit is refused naming the field. Runs nothing; `arc run`
+    /// arcform.yaml with the operator's name or versioned reference as `op:`
+    /// and `--with` as its `with:`. The `with:` is checked against both the
+    /// operator's JSON Schema and its typed config parser first, and a block
+    /// that does not fit is refused naming the fault. Runs nothing; `arc run`
     /// runs the step.
     Record {
-        /// The operator's name, as a step's `op:` names it (for example `http_fetch`).
+        /// The operator's name or versioned reference, as a step's `op:` names
+        /// it (for example `http_fetch` or `parquet_export@1`).
         operator: String,
 
         /// The new step's name.
@@ -1254,6 +1258,39 @@ pub enum OperatorCmd {
         /// step carries none.
         #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         description: Option<String>,
+
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Update an existing operator step's `with:` block (and optionally its
+    /// `description:`) in place, preserving surrounding manifest comments and
+    /// sibling steps. The replacement `with:` is checked against the step's
+    /// operator schema and typed config parser before anything is written.
+    /// Runs nothing; `arc run` runs the step.
+    Update {
+        /// The existing operator step's name.
+        #[arg(long)]
+        step: String,
+
+        /// The replacement `with:` block, as a JSON object.
+        #[arg(long = "with", value_name = "JSON", allow_hyphen_values = true)]
+        with: String,
+
+        /// Replace or add the step's one-line `description:`. Omit both
+        /// `--description` and `--clear-description` to preserve any existing
+        /// description.
+        #[arg(
+            long,
+            value_name = "TEXT",
+            allow_hyphen_values = true,
+            conflicts_with = "clear_description"
+        )]
+        description: Option<String>,
+
+        /// Remove the step's `description:` key if present.
+        #[arg(long, conflicts_with = "description")]
+        clear_description: bool,
 
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
@@ -4231,6 +4268,35 @@ fn dispatch_operator(cmd: OperatorCmd, out: &mut impl Write) -> Result<()> {
             };
             operator_record(&dir, &request, &history, out)
         }
+        OperatorCmd::Update {
+            step,
+            with,
+            description,
+            clear_description,
+            dir,
+        } => {
+            if description.is_some() && clear_description {
+                return Err(Error::Io(std::io::Error::other(
+                    "`--description` and `--clear-description` cannot be used together",
+                )));
+            }
+            let with: serde_json::Value = serde_json::from_str(&with).map_err(|e| {
+                Error::Io(std::io::Error::other(format!("`--with` is not JSON: {e}")))
+            })?;
+            let description_update = match (description.as_deref(), clear_description) {
+                (Some(d), false) => crate::record::DescriptionUpdate::Set(d),
+                (None, true) => crate::record::DescriptionUpdate::Clear,
+                (None, false) => crate::record::DescriptionUpdate::Keep,
+                (Some(_), true) => unreachable!("checked above"),
+            };
+            let history = open_history()?;
+            let request = crate::record::OperatorUpdateRequest {
+                step: &step,
+                with: &with,
+                description: description_update,
+            };
+            operator_update(&dir, &request, &history, out)
+        }
     }
 }
 
@@ -4311,6 +4377,27 @@ fn operator_record(
         "recorded step {} as {} in {} — `arc run` runs it",
         request.name,
         request.operator,
+        dir.join(crate::spec::MANIFEST_FILENAME).display()
+    )?;
+    Ok(())
+}
+
+/// Execute `arc operator update`: hand the request to the update path, which
+/// validates `with` against the step's operator and splices the updated block
+/// in place. A refusal is the error, with nothing written to the protocol or
+/// to `out`.
+fn operator_update(
+    dir: &Path,
+    request: &crate::record::OperatorUpdateRequest,
+    history: &LocalHistory,
+    out: &mut impl Write,
+) -> Result<()> {
+    let updated = crate::record::update_operator(dir, request, history)?;
+    writeln!(
+        out,
+        "updated step {} ({}) in {} — `arc run` runs it",
+        request.step,
+        updated.operator,
         dir.join(crate::spec::MANIFEST_FILENAME).display()
     )?;
     Ok(())
@@ -5830,6 +5917,45 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("no operator called `no_such_operator`"),
+            "{err}"
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn operator_update_cli_refuses_conflicting_description_flags() {
+        let parsed = Cli::try_parse_from([
+            "arc",
+            "operator",
+            "update",
+            "--step",
+            "export",
+            "--with",
+            r#"{"input":"orders","dest":"build/orders.parquet"}"#,
+            "--description",
+            "why",
+            "--clear-description",
+        ]);
+        assert!(
+            parsed.is_err(),
+            "passing both --description and --clear-description must be refused by CLI parser"
+        );
+
+        let mut out = Vec::new();
+        let err = dispatch_operator(
+            OperatorCmd::Update {
+                step: "export".to_string(),
+                with: r#"{"input":"orders","dest":"build/orders.parquet"}"#.to_string(),
+                description: Some("why".to_string()),
+                clear_description: true,
+                dir: PathBuf::from("."),
+            },
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("--description")
+                && err.to_string().contains("--clear-description"),
             "{err}"
         );
         assert!(out.is_empty());

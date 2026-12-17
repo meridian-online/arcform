@@ -28,9 +28,13 @@
 //! - `operation_record` records an operation as a new step of a Protocol, through
 //!   the same record path `arc operation record` takes, so the same request writes
 //!   the same bytes from either.
-//! - `operator_record` records an operator step of a Protocol, its `with:` checked
-//!   against the operator's schema, through the same record path `arc operator
-//!   record` takes, so the same request writes the same bytes from either.
+//! - `operator_record` records an operator step of a Protocol (accepting `name`
+//!   or `name@<semver>`), its `with:` checked against both JSON Schema and typed
+//!   config, through the same record path `arc operator record` takes, so the
+//!   same request writes the same bytes from either.
+//! - `operator_update` updates an existing operator step's `with:` (and
+//!   optionally its `description:`) in place, preserving surrounding comments,
+//!   through the same path `arc operator update` takes.
 //! - `protocol_edit` makes one edit to a Protocol's spec, through the same write
 //!   path `arc edit-protocol` takes, and returns the edited step list.
 //! - `run_checks` reads a run's checks, samples and measures from its record, the JSON
@@ -691,13 +695,79 @@ fn operator_record_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "operator": { "type": "string", "description": "The operator's name (e.g. http_fetch), as operator_describe lists them." },
+            "operator": { "type": "string", "description": "The operator's name or versioned reference (e.g. `http_fetch` or `parquet_export@1`), as operator_describe lists them." },
             "name": { "type": "string", "description": "The new step's name." },
             "with": { "type": "object", "description": "The step's `with:` block, as the JSON Schema operator_describe returns for the operator describes it." },
             "description": { "type": "string", "description": "One line saying what the step does and why, written on the step for the person who reads the Protocol next." },
             "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
         },
         "required": ["operator", "name", "with"]
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// operator_update
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Update an existing operator step's `with:` block (and optionally its
+/// `description:`) in place.
+///
+/// Mirrors `arc operator update`: validates `with` against the step's operator
+/// schema and typed config parser before touching disk, preserves surrounding
+/// manifest comments and sibling steps verbatim, and records the change in
+/// local history. Omitting `description` leaves any existing `description:`
+/// untouched; a string sets or replaces it; `null` clears it.
+fn operator_update(args: &Value) -> ToolResult {
+    let dir = dir_arg(args)?;
+    let step = required_string(args, "step")?;
+    let with = match args.get("with") {
+        Some(with @ Value::Object(_)) => with,
+        None | Some(Value::Null) => return Err("`with` is required".to_string()),
+        Some(other) => {
+            return Err(format!(
+                "`with` must be an object of the operator's `with:` block, not {other}"
+            ));
+        }
+    };
+    let description = match args.get("description") {
+        None => crate::record::DescriptionUpdate::Keep,
+        Some(Value::Null) => crate::record::DescriptionUpdate::Clear,
+        Some(Value::String(description)) => {
+            crate::record::DescriptionUpdate::Set(description.as_str())
+        }
+        Some(other) => {
+            return Err(format!(
+                "`description` must be a string or null, not {other}"
+            ));
+        }
+    };
+    let history = open_history()?;
+    let request = crate::record::OperatorUpdateRequest {
+        step,
+        with,
+        description,
+    };
+    let updated =
+        crate::record::update_operator(&dir, &request, &history).map_err(|e| e.to_string())?;
+    Ok(ToolOutput::json(json!({
+        "step": step,
+        "operator": updated.operator,
+    })))
+}
+
+fn operator_update_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "step": { "type": "string", "description": "The existing operator step's name." },
+            "with": { "type": "object", "description": "The replacement `with:` block for the step, checked against its operator's schema and typed config parser." },
+            "description": {
+                "type": ["string", "null"],
+                "description": "One line saying what the step does and why. Omit to preserve any existing `description:`; pass a string to set or replace it; pass `null` to clear it."
+            },
+            "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
+        },
+        "required": ["step", "with"]
     })
 }
 
@@ -1541,10 +1611,17 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "operator_record",
-            description: "Record an operator step (a fetch, an entity resolution, an embedding, an export) as a new step at the end of a Protocol, from the operator's name, the step's name and its `with:` block. The `with:` is checked against the operator's schema, the one operator_describe returns, and a block that does not fit is refused naming the field, with the Protocol untouched. Writes the step; runs nothing.",
+            description: "Record an operator step (a fetch, an entity resolution, an embedding, an export) as a new step at the end of a Protocol, from the operator's name or versioned reference (e.g. `parquet_export@1`), the step's name and its `with:` block. The `with:` is checked against both the operator's JSON Schema and its typed config parser, and a block that does not fit is refused naming the fault, with the Protocol untouched. Writes the step; runs nothing.",
             input_schema: operator_record_schema,
             handler: operator_record,
             annotations: Annotations::WRITES,
+        },
+        ToolDef {
+            name: "operator_update",
+            description: "Update an existing operator step's `with:` block (and optionally its `description:`) in place, preserving surrounding manifest comments and sibling steps. Validates `with:` against both the step's operator JSON Schema and typed config parser before writing, and records the change in history. Omit `description` to keep any existing one, pass a string to set or replace it, or pass `null` to clear it. Runs nothing.",
+            input_schema: operator_update_schema,
+            handler: operator_update,
+            annotations: Annotations::EDITS,
         },
         ToolDef {
             name: "protocol_edit",
@@ -2038,6 +2115,27 @@ mod tests {
             let mut args = base.clone();
             args[key] = value;
             let err = operator_record(&args).unwrap_err();
+            assert!(err.contains(message), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn operator_update_refuses_arguments_of_the_wrong_shape_before_anything_is_read() {
+        let base = json!({ "step": "export", "with": {} });
+        for (key, value, message) in [
+            ("dir", json!(7), "`dir` must be a string, not 7"),
+            ("step", json!(null), "`step` is required"),
+            ("with", json!("text"), "`with` must be an object"),
+            ("with", Value::Null, "`with` is required"),
+            (
+                "description",
+                json!(3),
+                "`description` must be a string or null, not 3",
+            ),
+        ] {
+            let mut args = base.clone();
+            args[key] = value;
+            let err = operator_update(&args).unwrap_err();
             assert!(err.contains(message), "{key}: {err}");
         }
     }

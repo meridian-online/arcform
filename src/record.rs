@@ -9985,7 +9985,8 @@ pub(crate) fn manage_ddl_rename_destination_from_sql(step_name: &str, sql: &str)
 /// mcp` each build one from what they were given and hand it over unchanged.
 #[derive(Clone, Copy)]
 pub(crate) struct OperatorRequest<'a> {
-    /// The operator's name, as a step's `op:` names it.
+    /// The operator's name or versioned reference, as a step's `op:` names it
+    /// (for example `http_fetch` or `parquet_export@1`).
     pub(crate) operator: &'a str,
     /// The new step's name.
     pub(crate) name: &'a str,
@@ -9995,25 +9996,90 @@ pub(crate) struct OperatorRequest<'a> {
     pub(crate) description: Option<&'a str>,
 }
 
-/// Record an `op:` step of the operator `request.operator`, named `request.name`
-/// and configured by `request.with`, at the end of `steps` of the protocol at
-/// `dir`, and return the validated spec now on disk.
+/// How [`update_operator`] treats an existing step's `description:` key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DescriptionUpdate<'a> {
+    /// Leave any existing `description:` untouched.
+    Keep,
+    /// Set or replace `description:` with this one-line string.
+    Set(&'a str),
+    /// Remove `description:` if present.
+    Clear,
+}
+
+/// What a caller asks [`update_operator`] to change on an existing `op:` step.
+#[derive(Clone, Copy)]
+pub(crate) struct OperatorUpdateRequest<'a> {
+    /// The existing step's name.
+    pub(crate) step: &'a str,
+    /// The replacement `with:` block, an object.
+    pub(crate) with: &'a serde_json::Value,
+    /// Whether to keep, replace/add, or clear the step's `description:`.
+    pub(crate) description: DescriptionUpdate<'a>,
+}
+
+/// What [`update_operator`] wrote back to disk.
+#[derive(Debug)]
+pub(crate) struct OperatorUpdated {
+    /// The step's `op:` reference as kept in the manifest (for example `umap_project@1`).
+    pub(crate) operator: String,
+    /// The validated spec now on disk.
+    #[allow(dead_code)]
+    pub(crate) spec: ValidatedSpec,
+}
+
+/// Validate `with` against `op_ref` (`name` or `name@<semver>`) using the
+/// two-stage [`check_with_full`](crate::operator::check_with_full) gate,
+/// turning unknown operators, unsatisfied semver constraints, and structural or
+/// semantic `with:` faults into clear refusal errors.
+fn validate_operator_with_ref(op_ref: &str, with: &serde_json::Value) -> Result<()> {
+    if op_ref != op_ref.trim() || op_ref.chars().any(char::is_control) {
+        return Err(refused(format!(
+            "operator reference {op_ref:?} contains leading/trailing whitespace or control characters"
+        )));
+    }
+    let checked = crate::operator::check_with_full(op_ref, with).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("unknown operator") {
+            refused(format!(
+                "unknown operator `{op_ref}` — call operator_describe with no arguments to list the catalog"
+            ))
+        } else {
+            refused(msg)
+        }
+    })?;
+    if !checked.valid {
+        let messages: Vec<&str> = checked.faults.iter().map(|f| f.message.as_str()).collect();
+        return Err(refused(format!(
+            "`with` does not fit `{op_ref}`: {}",
+            messages.join("; ")
+        )));
+    }
+    Ok(())
+}
+
+/// Record an `op:` step of the operator `request.operator` (bare `name` or
+/// versioned `name@<semver>`), named `request.name` and configured by
+/// `request.with`, at the end of `steps` of the protocol at `dir`, and return
+/// the validated spec now on disk.
 ///
 /// The step is `name:`, `op:`, `with:` as a block mapping, then `description:`
-/// when one is given, and nothing else. `with` is checked against the
-/// operator's `with:` schema (see [`check_with`](crate::operator::check_with))
-/// before anything is written, so a block that misses a required field or
-/// carries a value of the wrong type is refused here, with the field named,
-/// rather than at the next load. The splice is applied and gated in memory
-/// first, then written through
+/// when one is given, and nothing else. `with` is checked against both the
+/// operator's JSON Schema and its typed config parser (see
+/// [`check_with_full`](crate::operator::check_with_full)) before anything is
+/// written, so a block that misses a required field, carries a value of the
+/// wrong type, or violates an operator semantic rule is refused here, with the
+/// fault named, rather than at the next load. The splice is applied and gated
+/// in memory first, then written through
 /// [`record_validated_step_with_history`](crate::history::record_validated_step_with_history),
 /// so the recording is a version of the protocol. Nothing runs.
 ///
 /// Refused, with the protocol's directory untouched: an operator arc does not
-/// hold; a `with` that is not an object or that the schema does not admit; a
-/// step name or a description the record path refuses (see [`record_step`]);
-/// and a result the loader refuses, a name a step already has among them. Each
-/// refusal's message names what was wrong.
+/// hold or an unsatisfied version constraint; a `with` that is not an object or
+/// that fails schema or typed validation; a step name or a description the
+/// record path refuses (see [`record_step`]); and a result the loader refuses,
+/// a name a step already has among them. Each refusal's message names what was
+/// wrong.
 pub(crate) fn record_operator(
     dir: &Path,
     request: &OperatorRequest,
@@ -10025,17 +10091,7 @@ pub(crate) fn record_operator(
         with,
         description,
     } = *request;
-    let Some(faults) = crate::operator::check_with(operator, with) else {
-        return Err(refused(format!(
-            "unknown operator `{operator}` — call operator_describe with no arguments to list the catalog"
-        )));
-    };
-    if !faults.is_empty() {
-        return Err(refused(format!(
-            "`with` does not fit the schema of `{operator}`: {}",
-            faults.join("; ")
-        )));
-    }
+    validate_operator_with_ref(operator, with)?;
     valid_step_name(name)?;
     if let Some(description) = description {
         valid_description(description)?;
@@ -10062,7 +10118,11 @@ pub(crate) fn record_operator(
         } else {
             item.push_str(&format!("{indent}  with:\n"));
             for line in with_yaml.lines() {
-                item.push_str(&format!("{indent}    {line}\n"));
+                if line.is_empty() {
+                    item.push('\n');
+                } else {
+                    item.push_str(&format!("{indent}    {line}\n"));
+                }
             }
         }
         if let Some(description) = description {
@@ -10107,6 +10167,119 @@ pub(crate) fn record_operator(
         });
     }
     crate::history::record_validated_step_with_history(dir, name, validated, history)
+}
+
+/// Update the `with:` block (and optionally the `description:`) of an existing
+/// `op:` step in the protocol at `dir`, preserving surrounding manifest
+/// comments, blank lines, and sibling steps verbatim, and recording the change
+/// in local history.
+///
+/// The replacement `with:` is validated through
+/// [`check_with_full`](crate::operator::check_with_full) against the step's
+/// existing `op:` reference before anything is written. The edits are applied
+/// and checked for faithful reload in memory first, then committed through
+/// [`edit_spec_with_history`](crate::history::edit_spec_with_history). Nothing
+/// runs.
+///
+/// Refused, with the protocol's directory untouched: a missing manifest or step;
+/// a non-`op:` step (`sql:`, `command:`, `check:`); an unknown or unsatisfied
+/// `op:` reference; a `with` that fails schema or typed config validation; an
+/// invalid description; or a splice that does not reload faithfully.
+pub(crate) fn update_operator(
+    dir: &Path,
+    request: &OperatorUpdateRequest,
+    history: &crate::history::LocalHistory,
+) -> Result<OperatorUpdated> {
+    let OperatorUpdateRequest {
+        step: step_name,
+        with,
+        description,
+    } = *request;
+    let desc_scalar = match description {
+        DescriptionUpdate::Keep => None,
+        DescriptionUpdate::Set(desc) => {
+            valid_description(desc)?;
+            Some(description_scalar(desc))
+        }
+        DescriptionUpdate::Clear => None,
+    };
+
+    let manifest_path = dir.join(MANIFEST_FILENAME);
+    if !manifest_path.exists() {
+        return Err(Error::ManifestNotFound);
+    }
+    let original = std::fs::read_to_string(&manifest_path).map_err(|e| Error::FileRead {
+        path: manifest_path.clone(),
+        source: e,
+    })?;
+    let manifest_before = Manifest::from_yaml_str(&original)?;
+    let steps_before = manifest_before.steps.len();
+    let Some(existing) = manifest_before.steps.iter().find(|s| s.name == step_name) else {
+        let names: Vec<&str> = manifest_before
+            .steps
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        let suffix = if names.is_empty() {
+            "the protocol has no steps".to_string()
+        } else {
+            format!("the protocol's steps are {}", names.join(", "))
+        };
+        return Err(refused(format!("no step named `{step_name}`; {suffix}")));
+    };
+    let Some(op_ref) = existing.op.as_deref() else {
+        return Err(refused(format!(
+            "step `{step_name}` is not an operator (`op:`) step; only an operator step's `with:` \
+             can be updated here"
+        )));
+    };
+    let op_ref = op_ref.to_string();
+    let existing_description = existing.description.clone();
+
+    validate_operator_with_ref(&op_ref, with)?;
+
+    let desc_edit = match description {
+        DescriptionUpdate::Keep => crate::edit::StepDescriptionEdit::Keep,
+        DescriptionUpdate::Set(_) => crate::edit::StepDescriptionEdit::Set(
+            desc_scalar.as_deref().expect("validated scalar present"),
+        ),
+        DescriptionUpdate::Clear => crate::edit::StepDescriptionEdit::Clear,
+    };
+    let edits = crate::edit::step_operator_update_edits(&original, step_name, with, desc_edit)?;
+    let preview = apply_edits(&original, &edits)?;
+
+    let wanted_with = serde_yaml::to_value(with).ok();
+    let expected_description = match description {
+        DescriptionUpdate::Keep => existing_description.as_deref(),
+        DescriptionUpdate::Set(d) => Some(d),
+        DescriptionUpdate::Clear => None,
+    };
+    let reloaded = preview.manifest();
+    let faithful = reloaded.steps.len() == steps_before
+        && reloaded
+            .steps
+            .iter()
+            .find(|s| s.name == step_name)
+            .is_some_and(|updated| {
+                updated.op.as_deref() == Some(op_ref.as_str())
+                    && updated.with == wanted_with
+                    && updated.description.as_deref() == expected_description
+            });
+    if !faithful {
+        return Err(Error::EditTarget {
+            path: format!("steps[name={step_name}]"),
+            detail: format!(
+                "the step {step_name:?} does not update faithfully — spliced into the manifest it \
+                 reads back as something other than itself"
+            ),
+        });
+    }
+
+    let spec = crate::history::edit_spec_with_history(dir, &edits, history)?;
+    Ok(OperatorUpdated {
+        operator: op_ref,
+        spec,
+    })
 }
 
 // ------------------------------------------------- recording a SQL statement
@@ -17776,5 +17949,469 @@ steps:
         );
         let model = std::fs::read_to_string(dir.join("models/01_parse_xml.sql")).unwrap();
         assert_eq!(model, "-- generated: test amend\nLOAD webbed;\nSELECT 2;\n");
+    }
+
+    #[test]
+    fn operator_record_accepts_op_ver_and_refuses_semantic_faults() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("proto");
+        std::fs::create_dir_all(&dir).unwrap();
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        std::fs::write(dir.join(MANIFEST_FILENAME), "name: shop\nsteps: []\n").unwrap();
+
+        let with = serde_json::json!({
+            "input": "orders",
+            "dest": "build/orders.parquet",
+        });
+        let req = OperatorRequest {
+            operator: "parquet_export@1",
+            name: "export_orders",
+            with: &with,
+            description: Some("Write orders Parquet"),
+        };
+        let validated = record_operator(&dir, &req, &history).expect("op@1 records");
+        let step = validated.manifest().steps.last().unwrap();
+        assert_eq!(step.name, "export_orders");
+        assert_eq!(step.op.as_deref(), Some("parquet_export@1"));
+        assert_eq!(step.description.as_deref(), Some("Write orders Parquet"));
+
+        let before = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
+
+        // Unsatisfied semver constraint is refused.
+        let bad_ver = OperatorRequest {
+            operator: "parquet_export@99",
+            name: "export_bad_ver",
+            with: &with,
+            description: None,
+        };
+        let err = record_operator(&dir, &bad_ver, &history).unwrap_err();
+        assert!(err.to_string().contains("not satisfied"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap(),
+            before
+        );
+
+        // Semantic fault on dlt@1 (missing source.client.base_url) is refused even when JSON Schema passes.
+        let bad_dlt_with = serde_json::json!({
+            "source": {},
+            "out": "data/out.jsonl",
+        });
+        let bad_dlt = OperatorRequest {
+            operator: "dlt@1",
+            name: "fetch_api",
+            with: &bad_dlt_with,
+            description: None,
+        };
+        let err = record_operator(&dir, &bad_dlt, &history).unwrap_err();
+        assert!(err.to_string().contains("base_url"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap(),
+            before
+        );
+
+        // Semantic fault on splink@1 (both thresholds set) is refused.
+        let bad_splink_with = serde_json::json!({
+            "inputs": [{ "role": "a", "path": "a.parquet" }],
+            "model": "m.json",
+            "out": "o.parquet",
+            "threshold_match_probability": 0.9,
+            "threshold_match_weight": 5.0,
+        });
+        let bad_splink = OperatorRequest {
+            operator: "splink@1",
+            name: "link",
+            with: &bad_splink_with,
+            description: None,
+        };
+        let err = record_operator(&dir, &bad_splink, &history).unwrap_err();
+        assert!(err.to_string().contains("threshold"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn operator_update_rewrites_with_preserving_comments_and_sibling_steps() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("proto");
+        std::fs::create_dir_all(&dir).unwrap();
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        let original = "\
+# Top-level comment
+name: embed_demo
+
+steps:
+  # Fetch source
+  - name: fetch
+    op: http_fetch@1
+    with:
+      url: https://example.com/data.csv
+      out: data/data.csv
+
+  # Project embeddings into 2D
+  - name: project
+    op: umap_project@1
+    with:
+      input: build/embed.parquet
+      columns:
+        - embedding
+      out: build/umap.parquet
+      neighbors: 15
+      metric: euclidean
+    description: Keep existing why
+
+  # Export final table
+  - name: export
+    op: parquet_export@1
+    with:
+      input: summary
+      dest: build/summary.parquet
+";
+        std::fs::write(dir.join(MANIFEST_FILENAME), original).unwrap();
+        let history_before = history.entries(&dir).unwrap().len();
+
+        let next_with = serde_json::json!({
+            "input": "build/embed.parquet",
+            "columns": ["embedding"],
+            "out": "build/umap.parquet",
+            "neighbors": 12,
+            "metric": "cosine",
+        });
+        let updated = update_operator(
+            &dir,
+            &OperatorUpdateRequest {
+                step: "project",
+                with: &next_with,
+                description: DescriptionUpdate::Keep,
+            },
+            &history,
+        )
+        .expect("update succeeds");
+        assert_eq!(updated.operator, "umap_project@1");
+
+        let after = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
+        assert!(after.contains("# Top-level comment\n"), "{after}");
+        assert!(after.contains("  # Fetch source\n"), "{after}");
+        assert!(
+            after.contains("  # Project embeddings into 2D\n"),
+            "{after}"
+        );
+        assert!(after.contains("  # Export final table\n"), "{after}");
+        assert!(
+            after.contains("      url: https://example.com/data.csv\n      out: data/data.csv\n"),
+            "{after}"
+        );
+        assert!(
+            after.contains("      input: summary\n      dest: build/summary.parquet\n"),
+            "{after}"
+        );
+
+        let manifest = Manifest::load(&dir).expect("reloads cleanly");
+        assert_eq!(manifest.steps.len(), 3);
+        let project = &manifest.steps[1];
+        assert_eq!(project.op.as_deref(), Some("umap_project@1"));
+        assert_eq!(project.description.as_deref(), Some("Keep existing why"));
+        assert_eq!(project.with, serde_yaml::to_value(&next_with).ok());
+        assert!(
+            history.entries(&dir).unwrap().len() > history_before,
+            "update appends a history version"
+        );
+    }
+
+    #[test]
+    fn operator_update_description_keep_set_and_clear() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("proto");
+        std::fs::create_dir_all(&dir).unwrap();
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            "\
+name: desc_demo
+steps:
+  - name: export
+    op: parquet_export@1
+    with:
+      input: orders
+      dest: build/orders.parquet
+",
+        )
+        .unwrap();
+
+        let with = serde_json::json!({
+            "input": "orders",
+            "dest": "build/orders_v2.parquet",
+        });
+
+        // Keep on a step without description keeps it absent.
+        update_operator(
+            &dir,
+            &OperatorUpdateRequest {
+                step: "export",
+                with: &with,
+                description: DescriptionUpdate::Keep,
+            },
+            &history,
+        )
+        .unwrap();
+        assert_eq!(Manifest::load(&dir).unwrap().steps[0].description, None);
+
+        // Set adds description when previously absent (with YAML quoting when needed).
+        update_operator(
+            &dir,
+            &OperatorUpdateRequest {
+                step: "export",
+                with: &with,
+                description: DescriptionUpdate::Set("Export: orders v2"),
+            },
+            &history,
+        )
+        .unwrap();
+        assert_eq!(
+            Manifest::load(&dir).unwrap().steps[0]
+                .description
+                .as_deref(),
+            Some("Export: orders v2")
+        );
+
+        // Set replaces existing description.
+        update_operator(
+            &dir,
+            &OperatorUpdateRequest {
+                step: "export",
+                with: &with,
+                description: DescriptionUpdate::Set("New why"),
+            },
+            &history,
+        )
+        .unwrap();
+        assert_eq!(
+            Manifest::load(&dir).unwrap().steps[0]
+                .description
+                .as_deref(),
+            Some("New why")
+        );
+
+        // Keep preserves existing description.
+        update_operator(
+            &dir,
+            &OperatorUpdateRequest {
+                step: "export",
+                with: &with,
+                description: DescriptionUpdate::Keep,
+            },
+            &history,
+        )
+        .unwrap();
+        assert_eq!(
+            Manifest::load(&dir).unwrap().steps[0]
+                .description
+                .as_deref(),
+            Some("New why")
+        );
+
+        // Clear removes existing description.
+        update_operator(
+            &dir,
+            &OperatorUpdateRequest {
+                step: "export",
+                with: &with,
+                description: DescriptionUpdate::Clear,
+            },
+            &history,
+        )
+        .unwrap();
+        assert_eq!(Manifest::load(&dir).unwrap().steps[0].description, None);
+        assert!(
+            !std::fs::read_to_string(dir.join(MANIFEST_FILENAME))
+                .unwrap()
+                .contains("description:"),
+            "Clear removes the description key from a block mapping"
+        );
+
+        // Clear when already absent is a clean no-op on description.
+        update_operator(
+            &dir,
+            &OperatorUpdateRequest {
+                step: "export",
+                with: &with,
+                description: DescriptionUpdate::Clear,
+            },
+            &history,
+        )
+        .unwrap();
+        assert_eq!(Manifest::load(&dir).unwrap().steps[0].description, None);
+    }
+
+    #[test]
+    fn operator_update_refuses_missing_non_op_and_invalid_with() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("proto");
+        std::fs::create_dir_all(&dir).unwrap();
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        let original = "\
+name: refuse_demo
+steps:
+  - name: load
+    sql: models/01_load.sql
+  - name: shell_step
+    command: echo hi
+  - name: fetch_api
+    op: dlt@1
+    with:
+      source:
+        client:
+          base_url: https://example.com
+        resources:
+          - items
+      out: data/items.jsonl
+";
+        std::fs::write(dir.join(MANIFEST_FILENAME), original).unwrap();
+
+        // Missing step
+        let err = update_operator(
+            &dir,
+            &OperatorUpdateRequest {
+                step: "ghost",
+                with: &serde_json::json!({}),
+                description: DescriptionUpdate::Keep,
+            },
+            &history,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ghost"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap(),
+            original
+        );
+
+        // SQL step
+        let err = update_operator(
+            &dir,
+            &OperatorUpdateRequest {
+                step: "load",
+                with: &serde_json::json!({}),
+                description: DescriptionUpdate::Keep,
+            },
+            &history,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("load"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap(),
+            original
+        );
+
+        // Command step
+        let err = update_operator(
+            &dir,
+            &OperatorUpdateRequest {
+                step: "shell_step",
+                with: &serde_json::json!({}),
+                description: DescriptionUpdate::Keep,
+            },
+            &history,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("shell_step"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap(),
+            original
+        );
+
+        // Semantic invalid with: on dlt@1 (missing source.client.base_url)
+        let err = update_operator(
+            &dir,
+            &OperatorUpdateRequest {
+                step: "fetch_api",
+                with: &serde_json::json!({ "source": {}, "out": "data/items.jsonl" }),
+                description: DescriptionUpdate::Keep,
+            },
+            &history,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("base_url"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap(),
+            original
+        );
+
+        // Empty description refused
+        let err = update_operator(
+            &dir,
+            &OperatorUpdateRequest {
+                step: "fetch_api",
+                with: &serde_json::json!({
+                    "source": { "client": { "base_url": "https://example.com" }, "resources": ["items"] },
+                    "out": "data/items.jsonl"
+                }),
+                description: DescriptionUpdate::Set("   "),
+            },
+            &history,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn operator_update_handles_flow_mapping_inline_with_and_dash_line_description() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("proto");
+        std::fs::create_dir_all(&dir).unwrap();
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            "\
+name: edge_demo
+steps:
+  - { name: flow_step, op: parquet_export@1, with: { input: orders, dest: build/a.parquet }, description: Old flow }
+  - description: On dash line
+    name: dash_step
+    op: parquet_export@1
+    with: { input: orders, dest: build/b.parquet }
+",
+        )
+        .unwrap();
+
+        let next_a = serde_json::json!({
+            "input": "orders",
+            "dest": "build/a2.parquet",
+        });
+        update_operator(
+            &dir,
+            &OperatorUpdateRequest {
+                step: "flow_step",
+                with: &next_a,
+                description: DescriptionUpdate::Clear,
+            },
+            &history,
+        )
+        .expect("flow mapping update succeeds");
+        let m = Manifest::load(&dir).unwrap();
+        assert_eq!(m.steps[0].with, serde_yaml::to_value(&next_a).ok());
+        assert_eq!(m.steps[0].description, None);
+
+        let next_b = serde_json::json!({
+            "input": "orders",
+            "dest": "build/b2.parquet",
+        });
+        update_operator(
+            &dir,
+            &OperatorUpdateRequest {
+                step: "dash_step",
+                with: &next_b,
+                description: DescriptionUpdate::Clear,
+            },
+            &history,
+        )
+        .expect("dash-line description clear and inline with rewrite succeed");
+        let m = Manifest::load(&dir).unwrap();
+        assert_eq!(m.steps[1].with, serde_yaml::to_value(&next_b).ok());
+        assert_eq!(m.steps[1].description, None);
     }
 }

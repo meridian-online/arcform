@@ -1131,6 +1131,7 @@ use serde_json::Value as Json;
 ///
 /// Each fault names where it is, `with` for the block itself and `with.key` or
 /// `with.key[2]` below it. An empty list means the schema admits the block.
+#[cfg(test)]
 pub(crate) fn check_with(op_name: &str, with: &Json) -> Option<Vec<String>> {
     check_with_faults(op_name, with).map(|faults| faults.into_iter().map(|f| f.message).collect())
 }
