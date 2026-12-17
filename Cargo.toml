@@ -71,6 +71,13 @@ sqlparser = { version = "0.64", features = ["visitor"] }
 duckdb = "=1.20001.0"
 semver = "1"
 sha2 = "0.10"
+# `convert_charset@1` (shape.columns.binary): WHATWG Encoding Standard character-set
+# conversion for DuckDB table columns (`(Apache-2.0 OR MIT) AND BSD-3-Clause`). Pure Rust.
+encoding_rs = "0.8"
+# `encrypt_column@1` (shape.columns.hash_mask): RFC 5297 deterministic authenticated
+# encryption (AES-256-SIV) for DuckDB table columns (Apache-2.0 OR MIT). Pure Rust;
+# deterministic so repeated runs produce identical bytes.
+aes-siv = { version = "0.8", default-features = false, features = ["alloc"] }
 humantime = "2"
 # The ureq-backed HTTP ingress path: the `http_fetch` + `html_link_discover`
 # operators and the `fresh` precondition's remote HEAD probe (blocking, http/https,

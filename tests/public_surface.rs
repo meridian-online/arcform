@@ -235,7 +235,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 97] = [
+const MODULE_FILES: [&str; 100] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -316,6 +316,12 @@ const MODULE_FILES: [&str; 97] = [
     // Works out a parameter's `x-at-most` bound on the data a step reads, for the run's
     // refusal and for a description. Private to the crate: it exports nothing.
     "operator/bound.rs",
+    // Shared transactional DuckDB table-column rewrite helper for local column operators.
+    // Private to the crate: it exports nothing.
+    "operator/column_transform.rs",
+    // `convert_charset`, character-set transcoding over `encoding_rs`. Private to the
+    // crate: it exports nothing.
+    "operator/convert_charset.rs",
     // Holds a describe step's descriptor to the Parquet it describes, as SQL. Private to
     // the crate: it exports nothing.
     "operator/descriptor_check.rs",
@@ -325,6 +331,9 @@ const MODULE_FILES: [&str; 97] = [
     // `ducklake_write`, the lake publish step over `lake/`, in a file of its own for the
     // same reason. Private to the crate: it exports nothing.
     "operator/ducklake_write.rs",
+    // `encrypt_column`, deterministic AES-256-SIV column encryption over `aes-siv`.
+    // Private to the crate: it exports nothing.
+    "operator/encrypt_column.rs",
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
     // Private to the crate: it exports nothing.
     "operator/lake_descriptor.rs",
