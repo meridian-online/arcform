@@ -1288,7 +1288,9 @@ pub enum OperatorCmd {
         )]
         description: Option<String>,
 
-        /// Remove the step's `description:` key if present.
+        /// Clear the step's description: deletes the `description:` key when it
+        /// occupies its own line in a block-mapping step, and otherwise sets it
+        /// to `null` (which loads as no description).
         #[arg(long, conflicts_with = "description")]
         clear_description: bool,
 

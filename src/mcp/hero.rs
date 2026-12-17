@@ -763,7 +763,7 @@ fn operator_update_schema() -> Value {
             "with": { "type": "object", "description": "The replacement `with:` block for the step, checked against its operator's schema and typed config parser." },
             "description": {
                 "type": ["string", "null"],
-                "description": "One line saying what the step does and why. Omit to preserve any existing `description:`; pass a string to set or replace it; pass `null` to clear it."
+                "description": "One line saying what the step does and why. Omit to preserve any existing `description:`; pass a string to set or replace it; pass `null` to clear it (deletes the key when it occupies its own line in a block-mapping step, and otherwise sets it to `null`, which loads as no description)."
             },
             "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
         },
@@ -1618,7 +1618,7 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "operator_update",
-            description: "Update an existing operator step's `with:` block (and optionally its `description:`) in place, preserving surrounding manifest comments and sibling steps. Validates `with:` against both the step's operator JSON Schema and typed config parser before writing, and records the change in history. Omit `description` to keep any existing one, pass a string to set or replace it, or pass `null` to clear it. Runs nothing.",
+            description: "Update an existing operator step's `with:` block (and optionally its `description:`) in place, preserving surrounding manifest comments and sibling steps. Validates `with:` against both the step's operator JSON Schema and typed config parser before writing, and records the change in history. Omit `description` to keep any existing one, pass a string to set or replace it, or pass `null` to clear it (deleting the key when it has its own line in a block mapping, or setting it to `null` otherwise). Runs nothing.",
             input_schema: operator_update_schema,
             handler: operator_update,
             annotations: Annotations::EDITS,

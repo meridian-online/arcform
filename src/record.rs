@@ -10003,7 +10003,8 @@ pub(crate) enum DescriptionUpdate<'a> {
     Keep,
     /// Set or replace `description:` with this one-line string.
     Set(&'a str),
-    /// Remove `description:` if present.
+    /// Clear `description:` if present (deleting the key on its own line in a
+    /// block mapping, or setting it to `null` in flow or dash-line layouts).
     Clear,
 }
 
