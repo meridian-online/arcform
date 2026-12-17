@@ -223,8 +223,9 @@ const EXPORTED: [(&str, &str); 143] = [
 /// Every type `arcform::words` publishes, and the module that owns it. Kept apart
 /// from `EXPORTED`, which is compared exactly with `spec`'s re-exports, and joined to
 /// it wherever an impl's location or a rename is checked.
-const WORDS_EXPORTED: [(&str, &str); 7] = [
+const WORDS_EXPORTED: [(&str, &str); 8] = [
     ("Alias", "words.rs"),
+    ("OperationKind", "words.rs"),
     ("OperationWords", "words.rs"),
     ("Stage", "words.rs"),
     ("Matched", "words.rs"),
@@ -430,11 +431,26 @@ const MODULE_FILES: [&str; 100] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 100] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 101] = [
     (
         "words.rs",
         "Alias",
         &["Debug", "Clone", "PartialEq", "Eq", "Deserialize"],
+    ),
+    (
+        "words.rs",
+        "OperationKind",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Hash",
+            "Default",
+            "Serialize",
+            "Deserialize",
+        ],
     ),
     (
         "words.rs",
@@ -1789,6 +1805,7 @@ fn the_words_module_declares_only_contracted_items() {
         pub_items(&src("words.rs")),
         frozen(&[
             "Alias",
+            "OperationKind",
             "OperationWords",
             "Stage",
             "name",

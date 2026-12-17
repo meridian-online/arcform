@@ -431,7 +431,8 @@ fn operation_describe_schema() -> Value {
 // operation_search
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The operations `text` finds, best first, each with how it matched: the array
+/// The operations and explorer-facing operators `text` finds, best first, each
+/// with its `kind` (`operation` or `operator`) and how it matched: the array
 /// `arc operation search --json` prints, under one key, since a tool's
 /// structured content is an object. A text that finds nothing answers an empty
 /// array; a `text` that is missing or not a string is refused.
@@ -456,7 +457,7 @@ fn operation_search_schema() -> Value {
         "properties": {
             "text": {
                 "type": "string",
-                "description": "The words to find an operation by: its title, its long name, another tool's word for it (e.g. `keep only`, `fill_null`) or words from its sentence."
+                "description": "The words to find a SQL operation or explorer-facing operator by: its title, its long name, another tool's word for it (e.g. `keep only`, `fill_null`, `write_parquet`) or words from its sentence."
             }
         },
         "required": ["text"]
@@ -1468,7 +1469,7 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "operation_search",
-            description: "Find the SQL operations a text names, best first: by title, long name, another tool's word for the operation (such as `keep only` or `fill_null`) or its sentence. Each hit gives its long name, title, tier (1 best, 6 a sentence match) and what matched, with the alias's word and tool for an alias. Record the operation by the long name it gives.",
+            description: "Find the SQL operations and explorer-facing operators a text names, best first: by title, long name, another tool's word for it (such as `keep only`, `fill_null` or `write_parquet`) or its sentence. Each hit gives its long name, kind (`operation` for a SQL step recorded via `operation_record`, or `operator` for an `op:` step recorded via `operator_record`), title, tier (1 best, 6 a sentence match) and what matched, with the alias's word and tool for an alias.",
             input_schema: operation_search_schema,
             handler: operation_search,
             annotations: Annotations::READ_ONLY,
@@ -1828,6 +1829,7 @@ mod tests {
         assert!(
             found["operations"].as_array().unwrap().contains(&json!({
                 "long_name": "filter-rows",
+                "kind": "operation",
                 "title": "Filter rows",
                 "tier": 3,
                 "matched": "alias",
@@ -1837,6 +1839,12 @@ mod tests {
         );
         let from_text: Value = serde_json::from_str(&result.text).expect("text is JSON");
         assert_eq!(&from_text, found);
+
+        let op_result =
+            operation_search(&json!({ "text": "parquet export" })).expect("search succeeds");
+        let op_found = op_result.structured.as_ref().expect("a structured answer");
+        assert_eq!(op_found["operations"][0]["long_name"], "parquet_export");
+        assert_eq!(op_found["operations"][0]["kind"], "operator");
     }
 
     #[test]

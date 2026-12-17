@@ -155,7 +155,7 @@ Through these tools an agent can start a Protocol, look at its tables, query the
 | `sql_record` | Record a SQL statement as a new step. Runs nothing. |
 | `sql_rewrite` | Rewrite an existing SQL step's model in place: a statement arc reads as an operation keeps the generated header, anything else (a script of several statements included) becomes your own SQL. The replaced text stays in history. Runs nothing. |
 | `operation_describe` | List the SQL operations arc holds, or describe what one takes. |
-| `operation_search` | Find the operations a word names, such as `keep only` or another tool's `fill_null`, best first, with how each matched. |
+| `operation_search` | Find the SQL operations and explorer-facing operators a word names, such as `keep only`, `fill_null` or `write_parquet`, best first, with each hit's `kind` (`operation` for `operation_record`, `operator` for `operator_record`) and how it matched. |
 | `operation_record` | Record an operation, such as `filter-rows`, as a new step. Runs nothing. |
 | `operator_describe` | List the operator catalogue, or give an operator's `with:` JSON Schema. |
 | `step_describe` | Describe one operator step: the operator's description, each role's path or columns, each value as set and in force, and any bound worked out on the input it reads. Runs nothing. |

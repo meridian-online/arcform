@@ -1336,6 +1336,8 @@ pub(crate) struct Wraps {
 /// writes through.
 struct Described {
     name: &'static str,
+    stage: crate::words::Stage,
+    explorer_facing: bool,
     summary: &'static str,
     wraps: &'static [Wraps],
     example: &'static str,
@@ -1379,6 +1381,8 @@ const fn column_of(key: &'static str, of: &'static str, description: &'static st
 const DESCRIBED: &[Described] = &[
     Described {
         name: "parquet_export",
+        stage: crate::words::Stage::Publish,
+        explorer_facing: true,
         summary: "Writes a table of the pipeline's database to a Parquet file.",
         wraps: &[Wraps {
             id: "duckdb",
@@ -1426,6 +1430,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "http_fetch",
+        stage: crate::words::Stage::Connect,
+        explorer_facing: true,
         summary: "Downloads the file at one HTTP or HTTPS address.",
         wraps: &[Wraps {
             id: "ureq",
@@ -1449,6 +1455,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "opendal_fetch",
+        stage: crate::words::Stage::Connect,
+        explorer_facing: true,
         summary: "Copies one object from a storage backend, such as S3 or HTTPS, to a file.",
         wraps: &[Wraps {
             id: "opendal",
@@ -1472,6 +1480,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "html_link_discover",
+        stage: crate::words::Stage::Connect,
+        explorer_facing: false,
         summary: "Fetches an index page and lists the links on it that match a pattern, one address per line.",
         wraps: &[
             Wraps {
@@ -1504,6 +1514,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "archive_extract",
+        stage: crate::words::Stage::Connect,
+        explorer_facing: true,
         summary: "Extracts members of a zip archive into a directory.",
         wraps: &[Wraps {
             id: "zip",
@@ -1539,6 +1551,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "datapackage_describe",
+        stage: crate::words::Stage::Publish,
+        explorer_facing: true,
         summary: "Writes a Data Package descriptor for a Parquet file, its columns typed by FineType and overlaid with curated overrides.",
         wraps: &[Wraps {
             id: "finetype",
@@ -1584,6 +1598,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "finetype_validate",
+        stage: crate::words::Stage::Shape,
+        explorer_facing: true,
         summary: "Checks a Parquet file against a JSON Schema contract with FineType, failing the step on any rejected row.",
         wraps: &[
             Wraps {
@@ -1618,6 +1634,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "frictionless_validate",
+        stage: crate::words::Stage::Shape,
+        explorer_facing: true,
         summary: "Checks a Data Package descriptor with the Frictionless reference implementation, failing the step on any unaccounted refusal or mismatched rejections list.",
         wraps: &[Wraps {
             id: "frictionless",
@@ -1647,6 +1665,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "splink",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
         summary: "Scores record pairs with a Splink model you supply and writes the predictions to a Parquet file.",
         wraps: &[
             Wraps {
@@ -1695,6 +1715,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "dlt",
+        stage: crate::words::Stage::Connect,
+        explorer_facing: true,
         summary: "Pages one resource of a REST API with dlt and writes its records to a sorted JSON Lines file.",
         wraps: &[Wraps {
             id: "dlt",
@@ -1734,6 +1756,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "umap_project",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
         summary: "Places each row of a Parquet file on a two-dimensional map with UMAP, from the numeric columns it names.",
         wraps: &[
             Wraps {
@@ -1791,6 +1815,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "text_embed",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
         summary: "Writes a vector for the text in one column of a Parquet file, with a DuckDB embedding extension.",
         wraps: &[
             Wraps {
@@ -1841,6 +1867,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "uv",
+        stage: crate::words::Stage::Shape,
+        explorer_facing: true,
         summary: "Runs a Python script pinned by its digest with uv.",
         wraps: &[Wraps {
             id: "uv",
@@ -1871,6 +1899,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "ducklake_publish",
+        stage: crate::words::Stage::Publish,
+        explorer_facing: true,
         summary: "Publishes a Parquet file as the rows of a table in a DuckLake catalog, as one snapshot.",
         wraps: &[
             Wraps {
@@ -1903,6 +1933,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "ducklake_write",
+        stage: crate::words::Stage::Publish,
+        explorer_facing: false,
         summary: "Publishes tables into a DuckLake catalogue on object storage, as one snapshot, upserting each on its key, and uploads the run log under `runs`, or publishes into a local lake when the write credential is not set.",
         wraps: &[
             Wraps {
@@ -1966,6 +1998,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "lake_descriptor",
+        stage: crate::words::Stage::Publish,
+        explorer_facing: false,
         summary: "Writes a table's finished Data Package descriptor, or every table's, from a DuckLake catalogue, treating a table the lake does not hold as a first publish.",
         wraps: &[Wraps {
             id: "ducklake",
@@ -1998,6 +2032,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "run_protocol",
+        stage: crate::words::Stage::Shape,
+        explorer_facing: true,
         summary: "Runs another Protocol in an isolated workspace and takes back its declared outputs and check outcomes.",
         wraps: &[],
         example: r#"- name: subflow
@@ -2025,6 +2061,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "convert_charset",
+        stage: crate::words::Stage::Shape,
+        explorer_facing: true,
         summary: "Transcodes one column of a table between named character sets while keeping untouched columns intact.",
         wraps: &[
             Wraps {
@@ -2067,6 +2105,8 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "encrypt_column",
+        stage: crate::words::Stage::Shape,
+        explorer_facing: true,
         summary: "Deterministically encrypts or decrypts one column of a table with AES-256-SIV using a key supplied through local secrets management.",
         wraps: &[
             Wraps {
@@ -2118,6 +2158,28 @@ const DESCRIBED: &[Described] = &[
 /// [`DESCRIBED`] does not hold.
 fn described(op_name: &str) -> Option<&'static Described> {
     DESCRIBED.iter().find(|d| d.name == op_name)
+}
+
+/// The stage of the operator called `op_name`, or `None` when [`DESCRIBED`] does not hold it.
+pub(crate) fn stage(op_name: &str) -> Option<crate::words::Stage> {
+    described(op_name).map(|d| d.stage)
+}
+
+/// Whether the operator called `op_name` appears in the default explorer-facing catalogue
+/// (`src/operations.json` and `arc operation search`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn explorer_facing(op_name: &str) -> bool {
+    described(op_name).is_some_and(|d| d.explorer_facing)
+}
+
+/// Every operator in [`DESCRIBED`] marked `explorer_facing`, in table order.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn explorer_facing_names() -> Vec<&'static str> {
+    DESCRIBED
+        .iter()
+        .filter(|d| d.explorer_facing)
+        .map(|d| d.name)
+        .collect()
 }
 
 /// The description `arc operation describe` prints for the operator called
