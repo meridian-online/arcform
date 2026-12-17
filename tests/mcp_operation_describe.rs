@@ -8,13 +8,17 @@
 //! both and compare the answers:
 //!
 //!   1. **list** — no argument returns the array `arc operation list --json`
-//!      prints, under one key, which holds operations alone;
+//!      prints, under one key, holding the SQL operations followed by the
+//!      explorer-facing operators (with internal helpers `html_link_discover`,
+//!      `ducklake_write`, and `lake_descriptor` excluded);
 //!   2. **describe** — an operation's long name or an operator's name returns
 //!      the object `arc operation describe` prints for it, and `operator_describe`
 //!      still returns an operator's `with:` schema whole;
-//!   3. **refuse** — an operation arc does not hold is an error result naming it,
+//!   3. **operator_check** — validates a candidate `with:` block and returns
+//!      the same `{ valid, faults, assets }` JSON as `arc operator check --json`;
+//!   4. **refuse** — an operation arc does not hold is an error result naming it,
 //!      and the server answers the request after it;
-//!   4. **advertise** — `tools/list` holds the tool, and both `arc mcp --help` and
+//!   5. **advertise** — `tools/list` holds the tool, and both `arc mcp --help` and
 //!      the `instructions` that `initialize` returns name it beside the tools they
 //!      named before.
 //!

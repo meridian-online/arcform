@@ -1256,9 +1256,7 @@ fn build_assets(
                 })
                 .unwrap_or_else(|| default_kind_for_declared_name(name));
             let kind = match asset_kind {
-                AssetKind::File => "file",
-                AssetKind::Directory => "directory",
-                AssetKind::Remote => "remote",
+                AssetKind::File | AssetKind::Directory | AssetKind::Remote => asset_kind.as_str(),
                 // A pattern is never one relation either, but nothing in this
                 // report distinguishes it from a table with no producer today —
                 // both are unmeasurable through the engine and land as "source".
@@ -1266,7 +1264,7 @@ fn build_assets(
                     if produced_by.is_none() {
                         "source"
                     } else {
-                        "table"
+                        AssetKind::Table.as_str()
                     }
                 }
             };

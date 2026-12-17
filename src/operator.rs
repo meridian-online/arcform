@@ -1147,16 +1147,6 @@ pub(crate) fn check_with_faults(
     Some(faults)
 }
 
-fn asset_kind_name(kind: crate::asset_kind::AssetKind) -> &'static str {
-    match kind {
-        crate::asset_kind::AssetKind::File => "file",
-        crate::asset_kind::AssetKind::Directory => "directory",
-        crate::asset_kind::AssetKind::Pattern => "pattern",
-        crate::asset_kind::AssetKind::Table => "table",
-        crate::asset_kind::AssetKind::Remote => "remote",
-    }
-}
-
 /// Two-stage in-memory validation for an operator step's `with:` block:
 ///
 /// 1. Resolve `op_ref` (`name` or `name@<semver-req>`) against the catalog, returning
@@ -1205,7 +1195,7 @@ pub(crate) fn check_with_full(
                     .get(name)
                     .copied()
                     .unwrap_or_else(|| crate::asset_kind::default_kind_for_declared_name(name));
-                asset_kind_name(kind).to_string()
+                kind.as_str().to_string()
             };
             let reads = op_assets
                 .reads

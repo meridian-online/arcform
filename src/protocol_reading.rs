@@ -587,14 +587,12 @@ fn build_asset_readings(manifest: &Manifest, graph: &AssetGraph) -> Vec<AssetRea
                 .unwrap_or_else(|| default_kind_for_declared_name(&name));
 
             let kind = match asset_kind {
-                AssetKind::File => "file",
-                AssetKind::Directory => "directory",
-                AssetKind::Remote => "remote",
+                AssetKind::File | AssetKind::Directory | AssetKind::Remote => asset_kind.as_str(),
                 AssetKind::Pattern | AssetKind::Table => {
                     if creators.is_empty() && changers.is_empty() {
                         "source"
                     } else {
-                        "table"
+                        AssetKind::Table.as_str()
                     }
                 }
             };

@@ -11,16 +11,20 @@
 //!   standard output carries JSON-RPC alone.
 //! - `operator_describe` emits an operator's `with:` JSON Schema (or lists the
 //!   catalog) so an agent or authoring UI can build and check a `with:` block.
+//! - `operator_check` validates a candidate `with:` block against both the
+//!   operator's JSON Schema and typed config parser without touching disk or
+//!   running anything, returning `{ valid, faults, assets }`.
 //! - `step_describe` answers what an operator step of a Protocol is given beside
 //!   what its operator takes: the same JSON `arc step describe` prints, read
 //!   through `step_describe::step_describe`.
-//! - `operation_describe` lists the SQL operations arc holds, or describes an
-//!   operation or an operator by its name: the same JSON `arc operation list --json`
-//!   and `arc operation describe` print, both read through the one lookup in
-//!   `record`.
-//! - `operation_search` finds the operations a text names, by title, long name,
-//!   another tool's word or sentence, best first: the array `arc operation search
-//!   --json` prints, under one key, both from `words::search_json`.
+//! - `operation_describe` lists the SQL operations and explorer-facing operators
+//!   arc holds (excluding internal helpers), or describes an operation or an
+//!   operator by its name: the same JSON `arc operation list --json` and
+//!   `arc operation describe` print, both read through `record`.
+//! - `operation_search` finds the SQL operations and explorer-facing operators a
+//!   text names, by title, long name, another tool's word or sentence, best first:
+//!   the array `arc operation search --json` prints, under one key, both from
+//!   `words::search_json`.
 //! - `operation_record` records an operation as a new step of a Protocol, through
 //!   the same record path `arc operation record` takes, so the same request writes
 //!   the same bytes from either.

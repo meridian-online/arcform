@@ -6,21 +6,29 @@
 //! operations exist and what one takes, rather than reading another tool's code.
 //! These tests are that question, asked through the command line:
 //!
-//!   1. **list** — each long name, with one line saying what it does, as text
-//!      and as a JSON array, and operations alone;
-//!   2. **describe** — the long name, one sentence saying what the operation
-//!      does, what its step reads (a table, then a column of that table) and
-//!      writes (the table it makes), each role with a sentence, and a
-//!      `parameters` JSON Schema that requires `where`, admits nothing else, and
-//!      offers the comparisons a condition is written with without holding the
-//!      condition to them;
-//!   3. **describe an operator** — each operator the build holds, in the five
-//!      keys every description holds: what its step reads and writes by role,
-//!      and its `with:` schema less those roles as `parameters`;
-//!   4. **refuse** — a name arc holds neither as an operation nor as an operator
+//!   1. **list** — each SQL operation followed by each explorer-facing operator
+//!      (omitting the internal helpers `html_link_discover`, `ducklake_write`,
+//!      and `lake_descriptor`), with one line saying what it does as text and
+//!      as a JSON array carrying `kind` (`operation` or `operator`);
+//!   2. **describe** — the long name, `kind`, `stage`, one sentence saying what
+//!      the operation does, catalogue words (`title`, `sentence`, `aliases`),
+//!      what its step reads (a table, then a column of that table) and writes
+//!      (the table it makes), each role with a sentence, and a `parameters`
+//!      JSON Schema that requires `where`, admits nothing else, and offers the
+//!      comparisons a condition is written with without holding the condition
+//!      to them;
+//!   3. **describe an operator** — each operator the build holds, carrying
+//!      `kind: "operator"`, `stage`, `version`, `with_schema`, what its step
+//!      reads and writes by role, its `with:` schema less those roles as
+//!      `parameters`, `wraps`, `example`, and (for explorer-facing operators)
+//!      catalogue `title`, `sentence`, and `aliases`;
+//!   4. **operator check** — `arc operator check <operator> --with '<json>'`
+//!      exits 0 with resolved reads/produces assets on valid input, and exits 1
+//!      with structured faults (or semver refusal) on invalid input;
+//!   5. **refuse** — a name arc holds neither as an operation nor as an operator
 //!      exits non-zero with nothing on stdout, and the message points at
 //!      `arc operation list`;
-//!   5. **help** — `arc --help` lists `operation`, `arc operation --help` lists
+//!   6. **help** — `arc --help` lists `operation`, `arc operation --help` lists
 //!      both verbs, and `describe`'s help says it describes an operator too.
 //!
 //! Neither verb reads a protocol, so every run happens in an empty directory.
