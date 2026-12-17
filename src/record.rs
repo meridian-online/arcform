@@ -9145,12 +9145,13 @@ impl Operation {
         })
     }
 
-    /// The listing entry: the long name, the one line saying what it does, its
-    /// stage, and what the operation catalogue calls it — its title, its
-    /// sentence and the words other tools use for it.
+    /// The listing entry: the long name, its kind (`operation`), the one line
+    /// saying what it does, its stage, and what the operation catalogue calls
+    /// it — its title, its sentence and the words other tools use for it.
     pub(crate) fn listing(&self) -> serde_json::Value {
         let mut entry = serde_json::json!({
             "long_name": self.long_name,
+            "kind": crate::words::OperationKind::Operation.name(),
             "summary": self.summary,
         });
         self.add_words(&mut entry);
@@ -9168,6 +9169,7 @@ impl Operation {
             self.writes,
             (self.parameters)(),
         );
+        entry["kind"] = crate::words::OperationKind::Operation.name().into();
         self.add_words(&mut entry);
         if let Some(hint) = self.extension_hint_json() {
             entry["extensions"] = hint;
@@ -9252,6 +9254,29 @@ pub(crate) fn describe(name: &str) -> Option<serde_json::Value> {
     operation(name)
         .map(Operation::description)
         .or_else(|| crate::operator::description(name))
+}
+
+/// Every SQL operation followed by every explorer-facing operator as unified
+/// listing JSON objects carrying `kind` (`"operation"` or `"operator"`), `stage`,
+/// `summary`, `title`, `sentence`, and `aliases`. Internal operators are excluded.
+/// Shared by `arc operation list --json` and `arc mcp`'s `operation_describe`.
+#[cfg(any(feature = "cli", feature = "mcp", test))]
+pub(crate) fn catalogue_listing_json() -> Vec<serde_json::Value> {
+    let mut entries: Vec<serde_json::Value> = operations().iter().map(Operation::listing).collect();
+    entries.extend(crate::operator::explorer_facing_listings_json());
+    entries
+}
+
+/// Every SQL operation followed by every explorer-facing operator as
+/// `(long_name, summary)` pairs for `arc operation list` text output.
+#[cfg(any(feature = "cli", test))]
+pub(crate) fn catalogue_listing_text() -> Vec<(&'static str, &'static str)> {
+    let mut entries: Vec<(&'static str, &'static str)> = operations()
+        .iter()
+        .map(|op| (op.long_name, op.summary))
+        .collect();
+    entries.extend(crate::operator::explorer_facing_listings());
+    entries
 }
 
 // ------------------------------------------------ recognising a SQL statement
@@ -9599,6 +9624,11 @@ fn operation_model_for(op: &Operation, request: &OperationRequest) -> Result<Ope
 /// The refusal of a request for an operation arc does not hold, naming those it
 /// does.
 fn not_held(long_name: &str) -> Error {
+    if crate::operator::with_schema(long_name).is_some() {
+        return refused(format!(
+            "`{long_name}` is an operator (`kind: \"operator\"`), not a SQL operation; record it with `arc operator record` (or MCP `operator_record`)"
+        ));
+    }
     let held: Vec<&str> = CATALOGUE.iter().map(|op| op.long_name).collect();
     refused(format!(
         "no operation called `{long_name}`; the operations arc holds are {}",
@@ -12047,6 +12077,21 @@ mod tests {
     // operation reads nothing, or reads first one required table called `table`,
     // which `on` fills; an operator may read nothing.
     #[test]
+    fn not_held_points_operator_names_at_operator_record() {
+        let err = not_held("parquet_export");
+        let msg = err.to_string();
+        assert!(msg.contains("arc operator record"), "{msg}");
+        assert!(msg.contains("operator_record"), "{msg}");
+
+        let unknown = not_held("no-such-op").to_string();
+        assert!(
+            unknown.contains("no operation called `no-such-op`"),
+            "{unknown}"
+        );
+        assert!(unknown.contains("filter-rows"), "{unknown}");
+    }
+
+    #[test]
     fn every_description_names_each_role_once_in_the_one_shape() {
         for name in described_names() {
             let description =
@@ -12058,13 +12103,16 @@ mod tests {
                 .map(String::as_str)
                 .collect();
             keys.sort_unstable();
-            // An operation's description adds its stage, the catalogue's words,
-            // and `extensions` when it uses non-static DuckDB extensions; an
-            // operator's adds `wraps` and `example`.
+            // Every description carries `kind` and `stage`. An operation adds
+            // the catalogue's words and `extensions` when it uses non-static
+            // DuckDB extensions; an operator adds `version`, `with_schema`,
+            // `wraps`, and `example`, plus the catalogue's words when
+            // explorer-facing.
             let expected: &[&str] = match operation(name) {
                 Some(op) if op.extension_hint_json().is_some() => &[
                     "aliases",
                     "extensions",
+                    "kind",
                     "long_name",
                     "parameters",
                     "reads",
@@ -12076,6 +12124,7 @@ mod tests {
                 ],
                 Some(_) => &[
                     "aliases",
+                    "kind",
                     "long_name",
                     "parameters",
                     "reads",
@@ -12085,12 +12134,32 @@ mod tests {
                     "title",
                     "writes",
                 ],
-                None => &[
+                None if crate::operator::explorer_facing(name) => &[
+                    "aliases",
                     "example",
+                    "kind",
                     "long_name",
                     "parameters",
                     "reads",
+                    "sentence",
+                    "stage",
                     "summary",
+                    "title",
+                    "version",
+                    "with_schema",
+                    "wraps",
+                    "writes",
+                ],
+                None => &[
+                    "example",
+                    "kind",
+                    "long_name",
+                    "parameters",
+                    "reads",
+                    "stage",
+                    "summary",
+                    "version",
+                    "with_schema",
                     "wraps",
                     "writes",
                 ],

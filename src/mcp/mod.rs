@@ -73,6 +73,7 @@ const INSTRUCTIONS: &str = "Use arc whenever the user asks a question about tabu
     Work in this order. Discover: table_describe shows what a table in a Protocol's database \
     holds, sql_query runs SELECTs against it, table_profile types its columns with FineType, \
     operation_describe and operator_describe say what arc's operations and operators take, \
+    operator_check validates an operator's `with:` block before writing and reports its resolved assets, \
     operation_search finds an operation from a word for it, such as another tool's name, \
     sql_recognise says what arc reads a SQL statement as, operation_read says what a recorded \
     step's operation and arguments were, step_describe shows what an operator step is given \
@@ -468,6 +469,7 @@ mod tests {
             "validate",
             "generate",
             "operator_describe",
+            "operator_check",
             "step_describe",
             "operation_describe",
             "operation_search",
@@ -611,6 +613,7 @@ mod tests {
             "generate",
             "protocol_run",
             "operator_describe",
+            "operator_check",
             "step_describe",
             "operation_describe",
             "operation_search",
@@ -641,7 +644,7 @@ mod tests {
                 "missing tool `{expected}` in {names:?}"
             );
         }
-        assert_eq!(names.len(), 31, "unexpected tool set: {names:?}");
+        assert_eq!(names.len(), 32, "unexpected tool set: {names:?}");
         // Every tool advertises an object input schema.
         for tool in listed["tools"].as_array().unwrap() {
             assert!(tool["description"].is_string());
@@ -674,6 +677,27 @@ mod tests {
             .expect("operator_describe is registered");
         assert_eq!(result["isError"], false);
         assert!(result["structuredContent"]["operators"].is_array());
+    }
+
+    #[test]
+    fn operator_check_reachable_through_tools_call() {
+        let result = tools_call(&json!({
+            "name": "operator_check",
+            "arguments": {
+                "operator": "parquet_export@1",
+                "with": { "input": "orders", "dest": "build/orders.parquet" }
+            }
+        }))
+        .expect("operator_check is registered");
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["structuredContent"]["valid"], true);
+        assert_eq!(
+            result["structuredContent"]["assets"],
+            json!({
+                "reads": [{ "name": "orders", "kind": "table" }],
+                "produces": [{ "name": "build/orders.parquet", "kind": "file" }],
+            })
+        );
     }
 
     #[test]
@@ -715,6 +739,7 @@ mod tests {
         for tool in [
             "protocol_run",
             "operator_describe",
+            "operator_check",
             "step_describe",
             "operation_describe",
             "operation_record",

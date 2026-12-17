@@ -486,7 +486,6 @@ pub(crate) fn required_secrets_for(
 /// transport feature (see [`Operator::missing_feature`]). `arc operator describe`
 /// and `arc mcp`'s `operator_describe` list the operators from it, and the tests
 /// walk every one.
-#[cfg(any(feature = "cli", test))]
 pub(crate) fn catalog_names() -> Vec<&'static str> {
     catalog().into_iter().map(|o| o.name()).collect()
 }
@@ -1133,10 +1132,108 @@ use serde_json::Value as Json;
 /// Each fault names where it is, `with` for the block itself and `with.key` or
 /// `with.key[2]` below it. An empty list means the schema admits the block.
 pub(crate) fn check_with(op_name: &str, with: &Json) -> Option<Vec<String>> {
+    check_with_faults(op_name, with).map(|faults| faults.into_iter().map(|f| f.message).collect())
+}
+
+/// Structural JSON Schema check returning structured [`crate::protocol_reading::WithFault`]
+/// items carrying each fault's field path alongside its message.
+pub(crate) fn check_with_faults(
+    op_name: &str,
+    with: &Json,
+) -> Option<Vec<crate::protocol_reading::WithFault>> {
     let schema = with_schema(op_name)?;
     let mut faults = Vec::new();
     check_against(&schema, with, "with", &mut faults);
     Some(faults)
+}
+
+/// Two-stage in-memory validation for an operator step's `with:` block:
+///
+/// 1. Resolve `op_ref` (`name` or `name@<semver-req>`) against the catalog, returning
+///    `Err` for unknown operators or invalid/unsatisfied version constraints.
+/// 2. Run [`check_with_faults`] to collect all structural JSON Schema faults at once.
+/// 3. When structurally valid, convert `with` to YAML and call `op.assets(&yaml)` to
+///    run the operator's real `Config::parse`/`validate()` with zero disk I/O and
+///    return resolved typed assets on success.
+pub(crate) fn check_with_full(
+    op_ref: &str,
+    with: &Json,
+) -> Result<crate::protocol_reading::CheckWithResult> {
+    use crate::protocol_reading::{
+        CheckWithResult, OperatorStepAsset, OperatorStepAssets, WithFault,
+    };
+
+    let op = resolve(op_ref)?;
+    let faults = check_with_faults(op.name(), with).unwrap_or_default();
+    if !faults.is_empty() {
+        return Ok(CheckWithResult {
+            valid: false,
+            faults,
+            assets: None,
+        });
+    }
+
+    let yaml = match serde_yaml::to_value(with) {
+        Ok(yaml) => yaml,
+        Err(err) => {
+            return Ok(CheckWithResult {
+                valid: false,
+                faults: vec![WithFault {
+                    path: None,
+                    message: format!("cannot convert `with:` to YAML: {err}"),
+                }],
+                assets: None,
+            });
+        }
+    };
+
+    match op.assets(&yaml) {
+        Ok(op_assets) => {
+            let kind_of = |name: &str| -> String {
+                let kind = op_assets
+                    .kinds
+                    .get(name)
+                    .copied()
+                    .unwrap_or_else(|| crate::asset_kind::default_kind_for_declared_name(name));
+                kind.as_str().to_string()
+            };
+            let reads = op_assets
+                .reads
+                .iter()
+                .map(|name| OperatorStepAsset {
+                    name: name.clone(),
+                    kind: kind_of(name),
+                })
+                .collect();
+            let produces = op_assets
+                .produces
+                .iter()
+                .map(|name| OperatorStepAsset {
+                    name: name.clone(),
+                    kind: kind_of(name),
+                })
+                .collect();
+            Ok(CheckWithResult {
+                valid: true,
+                faults: Vec::new(),
+                assets: Some(OperatorStepAssets { reads, produces }),
+            })
+        }
+        Err(err) => {
+            let message = match err {
+                Error::ManifestValidation(msg) => msg,
+                other => other.to_string(),
+            };
+            Ok(CheckWithResult {
+                valid: false,
+                faults: vec![WithFault {
+                    path: None,
+                    message,
+                }],
+                assets: None,
+            })
+        }
+    }
 }
 
 /// The keywords [`check_against`] reads, and the ones a schema carries that
@@ -1169,7 +1266,19 @@ const IGNORED_KEYWORDS: &[&str] = &[
     "x-required-for",
 ];
 
-fn check_against(schema: &Json, value: &Json, at: &str, faults: &mut Vec<String>) {
+fn check_against(
+    schema: &Json,
+    value: &Json,
+    at: &str,
+    faults: &mut Vec<crate::protocol_reading::WithFault>,
+) {
+    let push_fault =
+        |faults: &mut Vec<crate::protocol_reading::WithFault>, path: String, message: String| {
+            faults.push(crate::protocol_reading::WithFault {
+                path: Some(path),
+                message,
+            });
+        };
     let kind = |v: &Json| match v {
         Json::Null => "null",
         Json::Bool(_) => "a boolean",
@@ -1194,10 +1303,11 @@ fn check_against(schema: &Json, value: &Json, at: &str, faults: &mut Vec<String>
                 "object" | "array" | "integer" => "an",
                 _ => "a",
             };
-            faults.push(format!(
-                "`{at}` must be {article} {ty}, not {}",
-                kind(value)
-            ));
+            push_fault(
+                faults,
+                at.to_string(),
+                format!("`{at}` must be {article} {ty}, not {}", kind(value)),
+            );
             return;
         }
     }
@@ -1205,37 +1315,54 @@ fn check_against(schema: &Json, value: &Json, at: &str, faults: &mut Vec<String>
         && !allowed.contains(value)
     {
         let held: Vec<String> = allowed.iter().map(Json::to_string).collect();
-        faults.push(format!(
-            "`{at}` is {value}, which is not one of {}",
-            held.join(", ")
-        ));
+        push_fault(
+            faults,
+            at.to_string(),
+            format!("`{at}` is {value}, which is not one of {}", held.join(", ")),
+        );
     }
     if let Some(number) = value.as_f64() {
         if let Some(least) = schema.get("minimum").and_then(Json::as_f64)
             && number < least
         {
-            faults.push(format!("`{at}` is {value}, below the least, {least}"));
+            push_fault(
+                faults,
+                at.to_string(),
+                format!("`{at}` is {value}, below the least, {least}"),
+            );
         }
         if let Some(bound) = schema.get("exclusiveMaximum").and_then(Json::as_f64)
             && number >= bound
         {
-            faults.push(format!("`{at}` is {value}, which must be below {bound}"));
+            push_fault(
+                faults,
+                at.to_string(),
+                format!("`{at}` is {value}, which must be below {bound}"),
+            );
         }
     }
     if let (Some(text), Some(pattern)) =
         (value.as_str(), schema.get("pattern").and_then(Json::as_str))
         && regex::Regex::new(pattern).is_ok_and(|re| !re.is_match(text))
     {
-        faults.push(format!("`{at}` is {value}, which does not match {pattern}"));
+        push_fault(
+            faults,
+            at.to_string(),
+            format!("`{at}` is {value}, which does not match {pattern}"),
+        );
     }
     if let Some(items) = value.as_array() {
         if let Some(least) = schema.get("minItems").and_then(Json::as_u64)
             && (items.len() as u64) < least
         {
-            faults.push(format!(
-                "`{at}` has {} item(s), and needs at least {least}",
-                items.len()
-            ));
+            push_fault(
+                faults,
+                at.to_string(),
+                format!(
+                    "`{at}` has {} item(s), and needs at least {least}",
+                    items.len()
+                ),
+            );
         }
         if let Some(item_schema) = schema.get("items") {
             for (i, item) in items.iter().enumerate() {
@@ -1247,15 +1374,23 @@ fn check_against(schema: &Json, value: &Json, at: &str, faults: &mut Vec<String>
         if let Some(least) = schema.get("minProperties").and_then(Json::as_u64)
             && (map.len() as u64) < least
         {
-            faults.push(format!(
-                "`{at}` has {} key(s), and needs at least {least}",
-                map.len()
-            ));
+            push_fault(
+                faults,
+                at.to_string(),
+                format!(
+                    "`{at}` has {} key(s), and needs at least {least}",
+                    map.len()
+                ),
+            );
         }
         if let Some(required) = schema.get("required").and_then(Json::as_array) {
             for key in required.iter().filter_map(Json::as_str) {
                 if !map.contains_key(key) {
-                    faults.push(format!("`{at}` is missing the required field `{key}`"));
+                    push_fault(
+                        faults,
+                        format!("{at}.{key}"),
+                        format!("`{at}` is missing the required field `{key}`"),
+                    );
                 }
             }
         }
@@ -1266,7 +1401,11 @@ fn check_against(schema: &Json, value: &Json, at: &str, faults: &mut Vec<String>
                 Some(property) => check_against(property, member, &here, faults),
                 None => match schema.get("additionalProperties") {
                     Some(Json::Bool(false)) => {
-                        faults.push(format!("`{here}` is not a field this takes"))
+                        push_fault(
+                            faults,
+                            here.clone(),
+                            format!("`{here}` is not a field this takes"),
+                        );
                     }
                     Some(extra @ Json::Object(_)) => check_against(extra, member, &here, faults),
                     _ => {}
@@ -1304,7 +1443,11 @@ fn check_against(schema: &Json, value: &Json, at: &str, faults: &mut Vec<String>
                 })
                 .count();
             if valid_count != 1 {
-                faults.push(format!("`{at}` does not match any supported variant"));
+                push_fault(
+                    faults,
+                    at.to_string(),
+                    format!("`{at}` does not match any supported variant"),
+                );
             }
         }
     }
@@ -2166,7 +2309,7 @@ pub(crate) fn stage(op_name: &str) -> Option<crate::words::Stage> {
 }
 
 /// Whether the operator called `op_name` appears in the default explorer-facing catalogue
-/// (`src/operations.json` and `arc operation search`).
+/// (`src/operations.json`, `arc operation list`, and `arc operation search`).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn explorer_facing(op_name: &str) -> bool {
     described(op_name).is_some_and(|d| d.explorer_facing)
@@ -2182,16 +2325,53 @@ pub(crate) fn explorer_facing_names() -> Vec<&'static str> {
         .collect()
 }
 
+/// Explorer-facing operators as `(long_name, summary)` pairs, in [`DESCRIBED`] order,
+/// for `arc operation list` text output.
+#[cfg(any(feature = "cli", test))]
+pub(crate) fn explorer_facing_listings() -> Vec<(&'static str, &'static str)> {
+    DESCRIBED
+        .iter()
+        .filter(|d| d.explorer_facing)
+        .map(|d| (d.name, d.summary))
+        .collect()
+}
+
+/// Explorer-facing operators as unified listing JSON objects matching
+/// [`crate::record::Operation::listing`], with `"kind": "operator"`, for
+/// `arc operation list --json` and `arc mcp`'s `operation_describe`.
+#[cfg(any(feature = "cli", feature = "mcp", test))]
+pub(crate) fn explorer_facing_listings_json() -> Vec<serde_json::Value> {
+    DESCRIBED
+        .iter()
+        .filter(|d| d.explorer_facing)
+        .map(|d| {
+            let words = crate::words::of(d.name)
+                .unwrap_or_else(|| panic!("operations.json has no entry for {}", d.name));
+            let mut entry = serde_json::json!({
+                "long_name": d.name,
+                "kind": crate::words::OperationKind::Operator.name(),
+                "summary": d.summary,
+                "stage": d.stage.name(),
+            });
+            for (key, value) in words.fields() {
+                entry[key] = value;
+            }
+            entry
+        })
+        .collect()
+}
+
 /// The description `arc operation describe` prints for the operator called
 /// `op_name`, in the shape it prints for an operation, or `None` when the catalog
 /// does not hold it. A build describes an operator it cannot run as well.
 ///
 /// Its roles are the `with:` keys [`described`] names; `parameters` is the operator's
 /// [`with_schema`] with those keys taken out of `properties` and `required` and
-/// nothing else changed. An operator's description adds two keys an operation's
-/// lacks: `wraps`, the projects it stands on, and `example`, a step as manifest
-/// YAML. `arc mcp`'s `operator_describe` returns the schema whole,
-/// the form a `with:` block is written from.
+/// nothing else changed. An operator's description adds `kind: "operator"`, `stage`,
+/// `version` (installed semver major), `with_schema` (the complete `with:` JSON Schema),
+/// catalogue words (`title`, `sentence`, `aliases`) when explorer-facing, `wraps`, and
+/// `example`. `arc mcp`'s `operator_describe` returns the schema whole, the form a
+/// `with:` block is written from.
 pub(crate) fn description(op_name: &str) -> Option<serde_json::Value> {
     catalog().into_iter().find(|op| op.name() == op_name)?;
     description_in_any_build(op_name)
@@ -2224,6 +2404,19 @@ fn description_in_any_build(op_name: &str) -> Option<serde_json::Value> {
     }
     let mut description =
         crate::record::description(op_name, described.summary, &reads, &writes, parameters);
+    description["kind"] = crate::words::OperationKind::Operator.name().into();
+    description["stage"] = described.stage.name().into();
+    if let Some(op) = catalog().into_iter().find(|o| o.name() == op_name) {
+        description["version"] = op.version().major.to_string().into();
+    }
+    description["with_schema"] = schema;
+    if described.explorer_facing {
+        let words = crate::words::of(op_name)
+            .unwrap_or_else(|| panic!("operations.json has no entry for {op_name}"));
+        for (key, value) in words.fields() {
+            description[key] = value;
+        }
+    }
     description["wraps"] = described
         .wraps
         .iter()
@@ -2458,6 +2651,129 @@ mod with_schema_tests {
         );
         assert_eq!(pattern.len(), 2, "{pattern:?}");
         assert!(pattern[1].contains("`with.deps[0]`") || pattern[0].contains("`with.deps[0]`"));
+    }
+
+    #[test]
+    fn operator_check_resolves_assets_catches_semantic_rules_and_enforces_semver() {
+        use crate::spec::{OperatorStepAsset, check_operator_with, operator_catalog_names};
+        use serde_json::json;
+
+        assert!(operator_catalog_names().contains(&"parquet_export"));
+        assert!(operator_catalog_names().contains(&"ducklake_write"));
+
+        let ok = check_operator_with(
+            "parquet_export@1",
+            &json!({"input": "orders", "dest": "build/orders.parquet"}),
+        )
+        .expect("parquet_export@1 resolves");
+        assert!(ok.valid, "{ok:?}");
+        assert!(ok.faults.is_empty(), "{ok:?}");
+        let assets = ok.assets.expect("valid check populates assets");
+        assert_eq!(
+            assets.reads,
+            vec![OperatorStepAsset {
+                name: "orders".to_string(),
+                kind: "table".to_string(),
+            }]
+        );
+        assert_eq!(
+            assets.produces,
+            vec![OperatorStepAsset {
+                name: "build/orders.parquet".to_string(),
+                kind: "file".to_string(),
+            }]
+        );
+
+        // Structural faults report exact field paths, including missing required keys.
+        let missing =
+            check_operator_with("parquet_export@1", &json!({"input": "orders"})).expect("resolves");
+        assert!(!missing.valid);
+        assert!(missing.assets.is_none());
+        assert_eq!(missing.faults.len(), 1);
+        assert_eq!(missing.faults[0].path.as_deref(), Some("with.dest"));
+
+        let nested_missing = check_operator_with(
+            "splink@1",
+            &json!({
+                "inputs": [{"path": "a.parquet"}],
+                "model": "m.json",
+                "out": "o.parquet"
+            }),
+        )
+        .expect("resolves");
+        assert!(!nested_missing.valid);
+        assert_eq!(
+            nested_missing.faults[0].path.as_deref(),
+            Some("with.inputs[0].role")
+        );
+
+        // Semantic rule caught by op.assets() even when JSON Schema keywords pass.
+        let splink_conflict = check_operator_with(
+            "splink@1",
+            &json!({
+                "inputs": [{"role": "a", "path": "a.parquet"}],
+                "model": "m.json",
+                "out": "o.parquet",
+                "threshold_match_probability": 0.9,
+                "threshold_match_weight": 5.0
+            }),
+        )
+        .expect("splink@1 resolves");
+        assert!(!splink_conflict.valid, "{splink_conflict:?}");
+        assert!(splink_conflict.assets.is_none());
+        assert_eq!(splink_conflict.faults.len(), 1);
+        assert!(
+            splink_conflict.faults[0]
+                .message
+                .contains("threshold_match_probability"),
+            "{:?}",
+            splink_conflict.faults
+        );
+
+        // Semantic dlt source validation caught by op.assets().
+        let dlt_missing_base_url =
+            check_operator_with("dlt@1", &json!({"source": {}, "out": "out.jsonl"}))
+                .expect("dlt@1 resolves");
+        assert!(!dlt_missing_base_url.valid, "{dlt_missing_base_url:?}");
+        assert!(dlt_missing_base_url.assets.is_none());
+        assert!(
+            dlt_missing_base_url.faults[0].message.contains("base_url"),
+            "{:?}",
+            dlt_missing_base_url.faults
+        );
+
+        // Unsatisfied semver returns Err(Error::ManifestValidation(_)).
+        let err = check_operator_with("parquet_export@99", &json!({})).unwrap_err();
+        assert!(
+            matches!(err, Error::ManifestValidation(_)),
+            "expected ManifestValidation, got {err:?}"
+        );
+        assert!(err.to_string().contains("not satisfied"), "{err}");
+    }
+
+    #[test]
+    fn operation_describe_for_operator_carries_kind_stage_version_with_schema_and_words() {
+        let export = description("parquet_export").expect("parquet_export described");
+        assert_eq!(export["kind"], "operator");
+        assert_eq!(export["stage"], "publish");
+        assert_eq!(export["version"], "1");
+        assert!(export["with_schema"]["properties"]["input"].is_object());
+        assert!(export["with_schema"]["properties"]["dest"].is_object());
+        assert!(export["parameters"]["properties"].get("input").is_none());
+        assert!(export["parameters"]["properties"].get("dest").is_none());
+        assert_eq!(export["title"], "Export to Parquet");
+        assert!(export["sentence"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(export["aliases"].is_array());
+
+        // Internal operators carry kind, stage, version, and with_schema, without catalogue words.
+        let internal = description("ducklake_write").expect("ducklake_write described");
+        assert_eq!(internal["kind"], "operator");
+        assert_eq!(internal["stage"], "publish");
+        assert_eq!(internal["version"], "1");
+        assert!(internal["with_schema"]["properties"]["catalog"].is_object());
+        assert!(internal.get("title").is_none());
+        assert!(internal.get("sentence").is_none());
+        assert!(internal.get("aliases").is_none());
     }
 
     #[test]
@@ -2968,6 +3284,10 @@ mod with_schema_tests {
                         .collect::<serde_json::Map<_, _>>()
                         .into()
                 }
+                None if key == "source" && prop.get("additionalProperties").is_none() => json!({
+                    "client": { "base_url": "https://probe.example/" },
+                    "resources": ["probe_resource"],
+                }),
                 None => json!({
                     format!("probe_{key}"): probe(&format!("{key}_value"), &prop["additionalProperties"])
                 }),
@@ -10462,9 +10782,10 @@ fn splink_invocation(cfg: &SplinkConfig, dir: &Path) -> Result<Vec<String>> {
 // state, secrets or hidden reshaping; canonical, byte-sorted output; an atomic
 // write; the `expect_total` guard against a short fetch; and pacing.
 //
-// arc refuses at load what serde and one bound decide (an unknown key, a `source`
-// that is not a mapping, a negative or non-finite `page_delay_seconds`, a negative
-// `tolerance`); the script refuses the rest, before any request.
+// arc refuses at load what serde and structural checks decide (an unknown key, a `source`
+// that is not a mapping or has no `client.base_url`, literal credential headers, a negative
+// or non-finite `page_delay_seconds`, a negative `tolerance`); the script refuses the rest,
+// before any request.
 //
 // Ingress, so `reads: []` and `produces: [out]`.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -10822,6 +11143,24 @@ impl DltConfig {
         Ok(())
     }
 
+    /// Refuse a `source` mapping without a non-empty string `client.base_url`,
+    /// matching `rest_fetch.py`'s pre-request guard so invalid drafts are caught
+    /// at manifest load and during `check_operator_with`.
+    fn validate_source(&self) -> Result<()> {
+        let base_url = self
+            .source
+            .get(Value::String("client".to_string()))
+            .and_then(Value::as_mapping)
+            .and_then(|c| c.get(Value::String("base_url".to_string())))
+            .and_then(Value::as_str);
+        if base_url.is_none_or(|u| u.trim().is_empty()) {
+            return Err(Error::ManifestValidation(
+                "dlt: source has no client.base_url".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// `source` as the JSON the script reads. A value JSON would alter on the way is
     /// refused, naming its dotted path: a non-finite number (`.inf`, `.nan`), which
     /// serde_json writes as null; a YAML tagged value (`!foo bar`), which it writes as
@@ -10876,6 +11215,7 @@ impl Operator for Dlt {
 
     fn assets(&self, with: &Value) -> Result<OpAssets> {
         let cfg = DltConfig::parse(with)?;
+        cfg.validate_source()?;
         cfg.source_json()?;
         let mut assets = OpAssets::default();
         assets.record_produces(cfg.out.clone(), crate::asset_kind::AssetKind::File);
@@ -10893,6 +11233,7 @@ impl Operator for Dlt {
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = DltConfig::parse(with)?;
+        cfg.validate_source()?;
         let (_answer_dir, auth_file) = if let Some(ref auth) = cfg.auth {
             let bytes = auth.resolved_json(ctx)?;
             let dir = crate::engine::AnswerDir::new().ok_or_else(|| Error::StepExecution {
@@ -19592,7 +19933,9 @@ credential:
             &mut faults,
         );
         assert!(
-            faults.iter().any(|f| f.contains("unexpected_field")),
+            faults
+                .iter()
+                .any(|f| f.message.contains("unexpected_field")),
             "expected specific branch fault for unknown field, got: {faults:?}"
         );
         let mut unknown_type_faults = Vec::new();
@@ -19612,7 +19955,7 @@ credential:
         assert!(
             unknown_type_faults
                 .iter()
-                .any(|f| f.contains("does not match any supported variant")),
+                .any(|f| f.message.contains("does not match any supported variant")),
             "expected variant refusal without panic, got: {unknown_type_faults:?}"
         );
 

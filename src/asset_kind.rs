@@ -43,6 +43,20 @@ pub enum AssetKind {
     Remote,
 }
 
+impl AssetKind {
+    /// Canonical lowercase name for this asset kind (`"file"`, `"directory"`,
+    /// `"pattern"`, `"table"`, or `"remote"`).
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            AssetKind::File => "file",
+            AssetKind::Directory => "directory",
+            AssetKind::Pattern => "pattern",
+            AssetKind::Table => "table",
+            AssetKind::Remote => "remote",
+        }
+    }
+}
+
 /// True when `path` is a URL: an ASCII letter, then letters, digits, `+`, `-` or
 /// `.`, then `://`. So `https://x.org/a.csv`, `s3://b/k/*.parquet` and `hf://datasets/x`
 /// are remote, while `data/a.csv`, `C:\a.csv` and `://x` are not. `file://` counts as

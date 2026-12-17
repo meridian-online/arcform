@@ -6,21 +6,29 @@
 //! operations exist and what one takes, rather than reading another tool's code.
 //! These tests are that question, asked through the command line:
 //!
-//!   1. **list** — each long name, with one line saying what it does, as text
-//!      and as a JSON array, and operations alone;
-//!   2. **describe** — the long name, one sentence saying what the operation
-//!      does, what its step reads (a table, then a column of that table) and
-//!      writes (the table it makes), each role with a sentence, and a
-//!      `parameters` JSON Schema that requires `where`, admits nothing else, and
-//!      offers the comparisons a condition is written with without holding the
-//!      condition to them;
-//!   3. **describe an operator** — each operator the build holds, in the five
-//!      keys every description holds: what its step reads and writes by role,
-//!      and its `with:` schema less those roles as `parameters`;
-//!   4. **refuse** — a name arc holds neither as an operation nor as an operator
+//!   1. **list** — each SQL operation followed by each explorer-facing operator
+//!      (omitting the internal helpers `html_link_discover`, `ducklake_write`,
+//!      and `lake_descriptor`), with one line saying what it does as text and
+//!      as a JSON array carrying `kind` (`operation` or `operator`);
+//!   2. **describe** — the long name, `kind`, `stage`, one sentence saying what
+//!      the operation does, catalogue words (`title`, `sentence`, `aliases`),
+//!      what its step reads (a table, then a column of that table) and writes
+//!      (the table it makes), each role with a sentence, and a `parameters`
+//!      JSON Schema that requires `where`, admits nothing else, and offers the
+//!      comparisons a condition is written with without holding the condition
+//!      to them;
+//!   3. **describe an operator** — each operator the build holds, carrying
+//!      `kind: "operator"`, `stage`, `version`, `with_schema`, what its step
+//!      reads and writes by role, its `with:` schema less those roles as
+//!      `parameters`, `wraps`, `example`, and (for explorer-facing operators)
+//!      catalogue `title`, `sentence`, and `aliases`;
+//!   4. **operator check** — `arc operator check <operator> --with '<json>'`
+//!      exits 0 with resolved reads/produces assets on valid input, and exits 1
+//!      with structured faults (or semver refusal) on invalid input;
+//!   5. **refuse** — a name arc holds neither as an operation nor as an operator
 //!      exits non-zero with nothing on stdout, and the message points at
 //!      `arc operation list`;
-//!   5. **help** — `arc --help` lists `operation`, `arc operation --help` lists
+//!   6. **help** — `arc --help` lists `operation`, `arc operation --help` lists
 //!      both verbs, and `describe`'s help says it describes an operator too.
 //!
 //! Neither verb reads a protocol, so every run happens in an empty directory.
@@ -114,16 +122,42 @@ const OPERATORS: [&str; 19] = [
     "encrypt_column",
 ];
 
+/// Internal publishing/discovery operators that remain resolvable by exact name
+/// via `arc operation describe`, `arc operator describe`, and `arc operator check`,
+/// but are omitted from default explorer-facing listings and searches.
+const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
+
+/// Explorer-facing operators listed in `arc operation list`, in catalogue order.
+const EXPLORER_OPERATORS: [&str; 16] = [
+    "parquet_export",
+    "http_fetch",
+    "opendal_fetch",
+    "archive_extract",
+    "datapackage_describe",
+    "finetype_validate",
+    "frictionless_validate",
+    "splink",
+    "dlt",
+    "umap_project",
+    "text_embed",
+    "uv",
+    "ducklake_publish",
+    "run_protocol",
+    "convert_charset",
+    "encrypt_column",
+];
+
 /// Every operator this build holds: [`OPERATORS`].
 fn operators() -> Vec<&'static str> {
     OPERATORS.to_vec()
 }
 
 /// The keys an operation's description holds, sorted: the five every
-/// description holds, the operation's `stage`, and the catalogue's `title`,
-/// `sentence` and `aliases`.
-const DESCRIPTION_KEYS: [&str; 9] = [
+/// description holds, its `kind` (`"operation"`), its `stage`, and the
+/// catalogue's `title`, `sentence` and `aliases`.
+const DESCRIPTION_KEYS: [&str; 10] = [
     "aliases",
+    "kind",
     "long_name",
     "parameters",
     "reads",
@@ -136,9 +170,10 @@ const DESCRIPTION_KEYS: [&str; 9] = [
 
 /// The keys an extension-backed operation's description holds, sorted:
 /// [`DESCRIPTION_KEYS`] plus its `extensions` hint.
-const DESCRIPTION_KEYS_WITH_EXTENSIONS: [&str; 10] = [
+const DESCRIPTION_KEYS_WITH_EXTENSIONS: [&str; 11] = [
     "aliases",
     "extensions",
+    "kind",
     "long_name",
     "parameters",
     "reads",
@@ -149,14 +184,36 @@ const DESCRIPTION_KEYS_WITH_EXTENSIONS: [&str; 10] = [
     "writes",
 ];
 
-/// The keys an operator's description holds, sorted: the five every
-/// description holds, and `wraps` and `example`.
-const OPERATOR_DESCRIPTION_KEYS: [&str; 7] = [
+/// The keys an explorer-facing operator's description holds, sorted.
+const EXPLORER_OPERATOR_DESCRIPTION_KEYS: [&str; 14] = [
+    "aliases",
     "example",
+    "kind",
     "long_name",
     "parameters",
     "reads",
+    "sentence",
+    "stage",
     "summary",
+    "title",
+    "version",
+    "with_schema",
+    "wraps",
+    "writes",
+];
+
+/// The keys an internal operator's description holds, sorted (omits catalogue
+/// `title`, `sentence`, and `aliases`).
+const INTERNAL_OPERATOR_DESCRIPTION_KEYS: [&str; 11] = [
+    "example",
+    "kind",
+    "long_name",
+    "parameters",
+    "reads",
+    "stage",
+    "summary",
+    "version",
+    "with_schema",
     "wraps",
     "writes",
 ];
@@ -709,8 +766,10 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
             .map(String::as_str)
             .collect();
         keys.sort_unstable();
-        let expected: &[&str] = if operators.contains(&op) {
-            &OPERATOR_DESCRIPTION_KEYS
+        let expected: &[&str] = if INTERNAL_OPERATORS.contains(&op) {
+            &INTERNAL_OPERATOR_DESCRIPTION_KEYS
+        } else if operators.contains(&op) {
+            &EXPLORER_OPERATOR_DESCRIPTION_KEYS
         } else if matches!(op, READ_COLUMNAR | PARSE_XML | TOKENISE_TEXT) {
             &DESCRIPTION_KEYS_WITH_EXTENSIONS
         } else {
@@ -1045,75 +1104,159 @@ fn an_operator_the_build_cannot_run_is_still_described() {
 }
 
 #[test]
-fn list_prints_the_operations_and_no_operator() {
+fn list_prints_operations_and_explorer_facing_operators_only() {
     let text = arc_ok(&["operation", "list"]);
     let listed: Vec<&str> = text
         .lines()
         .filter_map(|line| line.split_whitespace().next())
         .collect();
+    let expected: Vec<&str> = [
+        FILTER_ROWS,
+        SORT_ROWS,
+        HIDE_COLUMN,
+        RENAME_COLUMN,
+        DERIVE_COLUMN,
+        CAST_COLUMN,
+        SUMMARISE_ROWS,
+        DEDUPE_ROWS,
+        LIMIT_ROWS,
+        SAMPLE_ROWS,
+        NUMBER_ROWS,
+        FILL_ROWS,
+        EXPAND_ROWS,
+        PATCH_ROWS,
+        FILL_NULLS,
+        JOIN_TABLES,
+        APPEND_ROWS,
+        JOIN_POSITIONAL,
+        SET_OPERATION,
+        COMPARE_TABLES,
+        JOIN_RANGE,
+        JOIN_FUZZY,
+        GROUP_MATCHES,
+        MERGE_TABLES,
+        PICK_SURVIVOR,
+        READ_FILE,
+        PIVOT_TABLE,
+        UNPIVOT_TABLE,
+        TRANSPOSE_TABLE,
+        ROLLUP_ROWS,
+        WINDOW_COLUMN,
+        NORMALISE_TABLE,
+        SPLIT_TABLE,
+        CORRELATE_COLUMNS,
+        REORDER_COLUMNS,
+        SPLIT_COLUMN,
+        PROMOTE_HEADERS,
+        SET_COLUMN_METADATA,
+        ENCODE_COLUMN,
+        SCALE_COLUMN,
+        MAP_SCHEMA,
+        CLUSTER_VALUES,
+        FIND_SIMILAR,
+        FIND_OUTLIERS,
+        FIND_ITEMSETS,
+        EVALUATE_MODEL,
+        BUILD_FEATURES,
+        WALK_GRAPH,
+        FIT_REGRESSION,
+        CLASSIFY_NEIGHBOURS,
+        RESAMPLE_SERIES,
+        READ_DELIMITED,
+        LIST_FILES,
+        GENERATE_ROWS,
+        MANAGE_DDL,
+        READ_COLUMNAR,
+        PARSE_XML,
+        TOKENISE_TEXT,
+    ]
+    .into_iter()
+    .chain(EXPLORER_OPERATORS)
+    .collect();
     assert_eq!(
-        listed,
-        [
-            FILTER_ROWS,
-            SORT_ROWS,
-            HIDE_COLUMN,
-            RENAME_COLUMN,
-            DERIVE_COLUMN,
-            CAST_COLUMN,
-            SUMMARISE_ROWS,
-            DEDUPE_ROWS,
-            LIMIT_ROWS,
-            SAMPLE_ROWS,
-            NUMBER_ROWS,
-            FILL_ROWS,
-            EXPAND_ROWS,
-            PATCH_ROWS,
-            FILL_NULLS,
-            JOIN_TABLES,
-            APPEND_ROWS,
-            JOIN_POSITIONAL,
-            SET_OPERATION,
-            COMPARE_TABLES,
-            JOIN_RANGE,
-            JOIN_FUZZY,
-            GROUP_MATCHES,
-            MERGE_TABLES,
-            PICK_SURVIVOR,
-            READ_FILE,
-            PIVOT_TABLE,
-            UNPIVOT_TABLE,
-            TRANSPOSE_TABLE,
-            ROLLUP_ROWS,
-            WINDOW_COLUMN,
-            NORMALISE_TABLE,
-            SPLIT_TABLE,
-            CORRELATE_COLUMNS,
-            REORDER_COLUMNS,
-            SPLIT_COLUMN,
-            PROMOTE_HEADERS,
-            SET_COLUMN_METADATA,
-            ENCODE_COLUMN,
-            SCALE_COLUMN,
-            MAP_SCHEMA,
-            CLUSTER_VALUES,
-            FIND_SIMILAR,
-            FIND_OUTLIERS,
-            FIND_ITEMSETS,
-            EVALUATE_MODEL,
-            BUILD_FEATURES,
-            WALK_GRAPH,
-            FIT_REGRESSION,
-            CLASSIFY_NEIGHBOURS,
-            RESAMPLE_SERIES,
-            READ_DELIMITED,
-            LIST_FILES,
-            GENERATE_ROWS,
-            MANAGE_DDL,
-            READ_COLUMNAR,
-            PARSE_XML,
-            TOKENISE_TEXT,
-        ],
-        "`arc operation list` prints the operations and nothing else:\n{text}"
+        listed, expected,
+        "`arc operation list` prints SQL operations and explorer-facing operators only:\n{text}"
+    );
+    for internal in INTERNAL_OPERATORS {
+        assert!(
+            !listed.contains(&internal),
+            "internal operator `{internal}` must not appear in `arc operation list`"
+        );
+    }
+
+    let json_entries = arc_json(&["operation", "list", "--json"]);
+    let entries = json_entries.as_array().expect("JSON array");
+    assert_eq!(entries.len(), expected.len());
+    for entry in entries {
+        let name = entry["long_name"].as_str().unwrap();
+        let expected_kind = if EXPLORER_OPERATORS.contains(&name) {
+            "operator"
+        } else {
+            "operation"
+        };
+        assert_eq!(entry["kind"], expected_kind, "{entry}");
+    }
+}
+
+#[test]
+fn operator_check_cli_exits_0_on_valid_and_1_with_structured_faults_on_invalid() {
+    let valid_out = arc(&[
+        "operator",
+        "check",
+        "parquet_export@1",
+        "--with",
+        r#"{"input":"orders","dest":"build/orders.parquet"}"#,
+        "--json",
+    ]);
+    assert_eq!(
+        valid_out.status.code(),
+        Some(0),
+        "valid check should exit 0:\n{}",
+        String::from_utf8_lossy(&valid_out.stderr)
+    );
+    let valid: Value = serde_json::from_slice(&valid_out.stdout).expect("valid JSON");
+    assert_eq!(valid["valid"], true);
+    assert_eq!(valid["faults"], json!([]));
+    assert_eq!(
+        valid["assets"],
+        json!({
+            "reads": [{ "name": "orders", "kind": "table" }],
+            "produces": [{ "name": "build/orders.parquet", "kind": "file" }],
+        })
+    );
+
+    let invalid_out = arc(&[
+        "operator",
+        "check",
+        "splink@1",
+        "--with",
+        r#"{"inputs":[{"role":"a","path":"a.parquet"}],"model":"m.json","out":"o.parquet","threshold_match_probability":0.9,"threshold_match_weight":5.0}"#,
+        "--json",
+    ]);
+    assert_eq!(
+        invalid_out.status.code(),
+        Some(1),
+        "invalid check should exit 1"
+    );
+    let invalid: Value = serde_json::from_slice(&invalid_out.stdout).expect("fault JSON");
+    assert_eq!(invalid["valid"], false);
+    assert!(invalid["assets"].is_null());
+    assert!(!invalid["faults"].as_array().unwrap().is_empty());
+
+    let unsat_out = arc(&[
+        "operator",
+        "check",
+        "parquet_export@99",
+        "--with",
+        "{}",
+        "--json",
+    ]);
+    assert_eq!(unsat_out.status.code(), Some(1));
+    assert!(unsat_out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&unsat_out.stderr).contains("not satisfied"),
+        "{}",
+        String::from_utf8_lossy(&unsat_out.stderr)
     );
 }
 

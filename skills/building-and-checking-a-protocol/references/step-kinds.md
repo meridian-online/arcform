@@ -19,7 +19,7 @@ Ask arc what it reads your statement as. When the reply names an operation (`fil
 | --- | --- | --- |
 | What arc reads a statement as | `arc sql recognise "<statement>"` | `sql_recognise` with `sql` |
 | Say what a recorded step was recorded as: its operation, tables and arguments | `arc operation read <step> --dir <dir>` | `operation_read` with `step`, `dir` |
-| The operations arc holds | `arc operation list --json` | `operation_describe` (no arguments) |
+| The SQL operations and explorer-facing operators arc holds | `arc operation list --json` | `operation_describe` (no arguments) |
 | What one operation takes | `arc operation describe <long-name>` | `operation_describe` with `operation` |
 | Record it | `arc operation record <long-name> --on <table> --name <step> --arg <key>=<value> --description "<why>" --dir <dir>` | `operation_record` with `operation`, `on`, `name`, `arguments`, `description`, `dir` |
 
@@ -66,6 +66,7 @@ Read the operator's `with:` before recording it, and pass it as JSON. `operator_
 | Step | CLI | MCP |
 | --- | --- | --- |
 | The operator's `with:` schema | `arc operator describe <operator>` | `operator_describe` with `operator` |
+| Validate a candidate `with:` block before recording | `arc operator check <operator> --with '<json>' --json` | `operator_check` with `operator`, `with` |
 | Record it | `arc operator record <operator> --name <step> --with '<json>' --description "<why>" --dir <dir>` | `operator_record` with `operator`, `name`, `with`, `description`, `dir` |
 | Change one value of its `with:` | `arc edit-protocol --dir <dir> replace 'steps[name=<step>].with.<key>' <value>` | `protocol_edit` with `edit`, `path`, `value`, `dir` |
 

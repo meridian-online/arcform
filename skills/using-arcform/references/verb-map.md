@@ -13,11 +13,12 @@ In the CLI column, `--dir` defaults to the current directory; for `arc edit-prot
 | Run read-only SELECTs and return the rows | `arc sql query "<select>" --limit 100 --dir <dir>` | `sql_query` with `sql`, `limit`, `dir` |
 | Say what arc reads a SQL statement as: an operation it holds, or none | `arc sql recognise "<statement>"` | `sql_recognise` with `sql` |
 | Say what a recorded step was recorded as: its operation, tables and arguments | `arc operation read <step> --dir <dir>` | `operation_read` with `step`, `dir` |
-| List the SQL operations arc holds | `arc operation list --json` | `operation_describe` (no arguments) |
+| List the SQL operations and explorer-facing operators arc holds | `arc operation list --json` | `operation_describe` (no arguments) |
 | Find a SQL operation or explorer-facing operator by a word for it: its title, another tool's name for it, or its sentence (each JSON hit's `kind` tells you whether to record via `operation_record` or `operator_record`) | `arc operation search --json "<words>"` | `operation_search` with `text` |
-| Say what one operation takes | `arc operation describe <long-name>` | `operation_describe` with `operation` |
+| Say what one operation or operator takes | `arc operation describe <long-name>` | `operation_describe` with `operation` |
 | List the operators | `arc operator describe` | `operator_describe` with no arguments |
 | Give one operator's `with:` JSON Schema | `arc operator describe <operator>` | `operator_describe` with `operator` |
+| Validate an operator's `with:` block without writing or running | `arc operator check <operator> --with '<json>' --json` | `operator_check` with `operator`, `with` |
 | Describe one operator step: its values as set, in force and bounded by its input | `arc step describe <step> --dir <dir>` | `step_describe` with `step`, `dir` |
 
 ## Profile and type
