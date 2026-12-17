@@ -26,7 +26,7 @@
 
 use std::sync::LazyLock;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Another tool's word for an operation.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -39,11 +39,36 @@ pub struct Alias {
     pub source: Option<String>,
 }
 
-/// What one operation is called.
+/// Whether an entry in the unified catalogue is a SQL operation or a packaged
+/// operator (`op:` step).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OperationKind {
+    /// A SQL catalogue operation (`sql:` step).
+    #[default]
+    Operation,
+    /// A packaged operator (`op:` step).
+    Operator,
+}
+
+impl OperationKind {
+    /// The kind's name as JSON descriptions carry it: `operation` or `operator`.
+    pub fn name(self) -> &'static str {
+        match self {
+            OperationKind::Operation => "operation",
+            OperationKind::Operator => "operator",
+        }
+    }
+}
+
+/// What one operation or explorer-facing operator is called.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct OperationWords {
     /// The operation's identity, as `arc operation list` prints it.
     pub long_name: String,
+    /// Whether this entry is a SQL operation or a packaged operator.
+    #[serde(default)]
+    pub kind: OperationKind,
     /// The name an analyst reads, such as "Fill in missing values".
     pub title: String,
     /// One sentence saying what the operation gives the analyst.
@@ -81,10 +106,12 @@ impl Stage {
     }
 }
 
-/// The stage of the operation called `long_name`, or `None` when arc holds no
-/// operation by that name. The match is exact, as [`of`]'s is.
+/// The stage of the operation or operator called `long_name`, or `None` when
+/// arc holds neither by that name. The match is exact, as [`of`]'s is.
 pub fn stage(long_name: &str) -> Option<Stage> {
-    crate::record::operation(long_name).map(|op| op.stage)
+    crate::record::operation(long_name)
+        .map(|op| op.stage)
+        .or_else(|| crate::operator::stage(long_name))
 }
 
 /// The embedded file, as the catalogue writes it.
@@ -169,7 +196,7 @@ pub enum Matched {
 ///
 /// 1. the whole title or long name;
 /// 2. the start of the title or long name, or of any word in either, a long
-///    name's words being split at its hyphens;
+///    name's words being split at its hyphens or underscores;
 /// 3. a whole alias;
 /// 4. the start of any word inside an alias;
 /// 5. a fuzzy subsequence of the title or long name;
@@ -289,8 +316,9 @@ pub fn rank(query: &str, candidate: &Candidate) -> Option<Rank> {
     }
     let title = candidate.title.map(normalise);
     let long_name = normalise(candidate.long_name);
-    // The long name read as words, so "fill nulls" is the whole of fill-nulls.
-    let long_words = long_name.replace('-', " ");
+    // The long name read as words, so "fill nulls" is the whole of fill-nulls
+    // and "parquet export" is the whole of parquet_export.
+    let long_words = long_name.replace(['-', '_'], " ");
     // The operation's own names, the title first so it wins a tie.
     let names: Vec<(&str, Matched)> = title
         .iter()
@@ -490,26 +518,49 @@ mod tests {
     use super::*;
 
     /// The embedded file parses, and the catalogue and arc agree on which
-    /// operations exist: each operation arc holds has one entry, and each entry
-    /// is an operation arc holds.
+    /// operations and explorer-facing operators exist: every SQL operation and
+    /// every explorer-facing operator has one entry of its kind, internal
+    /// operators stay out of the default catalogue, and no entry names anything
+    /// else.
     #[test]
     fn every_catalogue_operation_has_words_and_every_entry_an_operation() {
-        let held = crate::record::operations();
-        for op in held {
-            assert!(
-                of(op.long_name).is_some(),
-                "operations.json has no entry for {}",
-                op.long_name
-            );
+        let held_ops = crate::record::operations();
+        let held_operators = crate::operator::explorer_facing_names();
+        for op in held_ops {
+            let entry = of(op.long_name)
+                .unwrap_or_else(|| panic!("operations.json has no entry for {}", op.long_name));
+            assert_eq!(entry.kind, OperationKind::Operation, "{}", op.long_name);
         }
+        for op in &held_operators {
+            let entry =
+                of(op).unwrap_or_else(|| panic!("operations.json has no entry for operator {op}"));
+            assert_eq!(entry.kind, OperationKind::Operator, "{op}");
+        }
+        let mut seen = std::collections::BTreeSet::new();
         for words in operations() {
             assert!(
-                crate::record::operation(&words.long_name).is_some(),
-                "operations.json describes {}, which arc does not hold",
+                seen.insert(words.long_name.as_str()),
+                "operations.json duplicates {}",
                 words.long_name
             );
+            match words.kind {
+                OperationKind::Operation => {
+                    assert!(
+                        crate::record::operation(&words.long_name).is_some(),
+                        "operations.json describes operation {}, which arc does not hold",
+                        words.long_name
+                    );
+                }
+                OperationKind::Operator => {
+                    assert!(
+                        crate::operator::explorer_facing(&words.long_name),
+                        "operations.json describes operator {}, which is not explorer-facing",
+                        words.long_name
+                    );
+                }
+            }
         }
-        assert_eq!(operations().len(), held.len());
+        assert_eq!(operations().len(), held_ops.len() + held_operators.len());
     }
 
     #[test]
@@ -608,6 +659,38 @@ mod tests {
             .map(Stage::name)
             .collect();
         assert_eq!(names, ["connect", "shape", "model", "publish"]);
+    }
+
+    #[test]
+    fn operation_kind_defaults_to_operation_and_serialises_in_lower_case() {
+        assert_eq!(OperationKind::default(), OperationKind::Operation);
+        assert_eq!(OperationKind::Operation.name(), "operation");
+        assert_eq!(OperationKind::Operator.name(), "operator");
+        assert_eq!(
+            serde_json::to_value(OperationKind::Operation).unwrap(),
+            serde_json::json!("operation")
+        );
+        assert_eq!(
+            serde_json::to_value(OperationKind::Operator).unwrap(),
+            serde_json::json!("operator")
+        );
+        let omitted: OperationWords = serde_json::from_value(serde_json::json!({
+            "long_name": "filter-rows",
+            "title": "Filter rows",
+            "sentence": "Keep matching rows.",
+            "aliases": []
+        }))
+        .unwrap();
+        assert_eq!(omitted.kind, OperationKind::Operation);
+        let explicit: OperationWords = serde_json::from_value(serde_json::json!({
+            "long_name": "parquet_export",
+            "kind": "operator",
+            "title": "Export to Parquet",
+            "sentence": "Write a Parquet file.",
+            "aliases": []
+        }))
+        .unwrap();
+        assert_eq!(explicit.kind, OperationKind::Operator);
     }
 
     fn words(long_name: &str) -> &'static OperationWords {
@@ -763,6 +846,7 @@ mod tests {
     fn a_word_shared_by_operations_lists_each_once() {
         let fixture = |long_name: &str| OperationWords {
             long_name: long_name.to_string(),
+            kind: OperationKind::Operation,
             title: format!("Title of {long_name}"),
             sentence: "A sentence.".to_string(),
             aliases: vec![Alias {
@@ -829,5 +913,118 @@ mod tests {
         let q: Vec<char> = "fil".chars().collect();
         assert!(subsequence(&q, "file") > subsequence(&q, "f i l"));
         assert_eq!(subsequence(&q, "lif"), None);
+    }
+
+    #[test]
+    fn snake_case_operator_names_split_at_underscores_in_tier_two() {
+        let got = ranked("export", "parquet_export").expect("export matches parquet_export");
+        assert_eq!(got.tier, 2);
+        assert!(matches!(got.matched, Matched::Title | Matched::LongName));
+        let fetch = ranked("fetch", "http_fetch").expect("fetch matches http_fetch");
+        assert_eq!(fetch.tier, 2);
+        // Second token of a snake_case long name not present in the title must still hit tier 2.
+        let extract =
+            ranked("extract", "archive_extract").expect("extract matches archive_extract");
+        assert_eq!(extract.tier, 2);
+        assert_eq!(extract.matched, Matched::LongName);
+        // Space-separated snake_case long name hits tier 1 as a whole name.
+        let whole =
+            ranked("parquet export", "parquet_export").expect("parquet export matches tier 1");
+        assert_eq!(whole.tier, 1);
+        assert_eq!(whole.matched, Matched::LongName);
+    }
+
+    #[test]
+    fn operations_json_covers_all_sql_operations_and_explorer_operators() {
+        let expected_operators = [
+            ("http_fetch", Stage::Connect),
+            ("opendal_fetch", Stage::Connect),
+            ("dlt", Stage::Connect),
+            ("archive_extract", Stage::Connect),
+            ("uv", Stage::Shape),
+            ("finetype_validate", Stage::Shape),
+            ("frictionless_validate", Stage::Shape),
+            ("run_protocol", Stage::Shape),
+            ("convert_charset", Stage::Shape),
+            ("encrypt_column", Stage::Shape),
+            ("splink", Stage::Model),
+            ("umap_project", Stage::Model),
+            ("text_embed", Stage::Model),
+            ("parquet_export", Stage::Publish),
+            ("ducklake_publish", Stage::Publish),
+            ("datapackage_describe", Stage::Publish),
+        ];
+        for (name, expected_stage) in expected_operators {
+            let entry = of(name).unwrap_or_else(|| panic!("{name} missing from operations.json"));
+            assert_eq!(entry.kind, OperationKind::Operator);
+            assert_eq!(stage(name), Some(expected_stage), "{name}");
+            assert!(crate::operator::explorer_facing(name), "{name}");
+        }
+        for (internal, expected_stage) in [
+            ("ducklake_write", Stage::Publish),
+            ("lake_descriptor", Stage::Publish),
+            ("html_link_discover", Stage::Connect),
+        ] {
+            assert!(
+                of(internal).is_none(),
+                "{internal} must stay out of default operations.json"
+            );
+            assert_eq!(
+                stage(internal),
+                Some(expected_stage),
+                "{internal} still declares its stage"
+            );
+            assert!(!crate::operator::explorer_facing(internal), "{internal}");
+        }
+    }
+
+    #[test]
+    fn alias_sources_name_only_open_source_tools_and_canonical_specs() {
+        const ALLOWED_SOURCES: &[&str] = &[
+            "Apache Hop",
+            "Apache NiFi",
+            "Apache OpenDAL",
+            "DataFusion",
+            "DuckDB",
+            "DuckLake",
+            "FineType",
+            "Frictionless",
+            "HTTP",
+            "Ibis",
+            "KNIME",
+            "OpenRefine",
+            "Polars",
+            "RFC 5297",
+            "SQL",
+            "SQLMesh",
+            "Splink",
+            "VisiData",
+            "WHATWG",
+            "YDF",
+            "curl",
+            "dbt",
+            "dlt",
+            "mlpack",
+            "subtoken",
+            "umap-learn",
+            "uv",
+        ];
+        for words in operations() {
+            assert!(
+                !words.aliases.is_empty(),
+                "{} has no aliases",
+                words.long_name
+            );
+            for alias in &words.aliases {
+                if let Some(source) = alias.source.as_deref() {
+                    assert!(
+                        ALLOWED_SOURCES.contains(&source),
+                        "{} alias {:?} names unapproved source {source:?}",
+                        words.long_name,
+                        alias.word
+                    );
+                }
+            }
+        }
     }
 }

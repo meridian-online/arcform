@@ -5305,6 +5305,393 @@
    "long_name": "tokenise-text",
    "sentence": "Split text into word tokens or n-grams, stem words with Snowball, or compute per-document TF-IDF term weights.",
    "title": "Tokenise text"
+  },
+  {
+   "aliases": [
+    {
+     "source": "curl",
+     "word": "curl"
+    },
+    {
+     "word": "Download file"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "GetHTTP"
+    },
+    {
+     "source": "HTTP",
+     "word": "HTTP GET"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "InvokeHTTP"
+    },
+    {
+     "word": "Web download"
+    },
+    {
+     "word": "wget"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "http_fetch",
+   "sentence": "Download a file from an HTTP or HTTPS address and write it into the protocol directory.",
+   "title": "Fetch a file over HTTP"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Azure Blob"
+    },
+    {
+     "word": "Cloud storage"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "FetchS3Object"
+    },
+    {
+     "word": "GCS"
+    },
+    {
+     "source": "Apache OpenDAL",
+     "word": "OpenDAL"
+    },
+    {
+     "word": "R2"
+    },
+    {
+     "word": "S3 download"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "opendal_fetch",
+   "sentence": "Copy an object from S3, Cloudflare R2, Google Cloud Storage, Azure Blob or HTTPS into the protocol directory.",
+   "title": "Fetch from cloud storage"
+  },
+  {
+   "aliases": [
+    {
+     "word": "API fetch"
+    },
+    {
+     "word": "Paginated API"
+    },
+    {
+     "word": "REST endpoint"
+    },
+    {
+     "source": "dlt",
+     "word": "rest_api"
+    },
+    {
+     "word": "SaaS API"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "dlt",
+   "sentence": "Page a REST API resource with dlt and write its records to a sorted JSON Lines file.",
+   "title": "Fetch from a REST API"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Decompress"
+    },
+    {
+     "word": "Extract zip"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "UnpackContent"
+    },
+    {
+     "word": "Unzip"
+    },
+    {
+     "source": "KNIME",
+     "word": "Unzip Files"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "archive_extract",
+   "sentence": "Extract selected or matching files from a zip archive into a directory.",
+   "title": "Unpack a zip archive"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Custom script"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ExecuteScript"
+    },
+    {
+     "source": "KNIME",
+     "word": "Python Script"
+    },
+    {
+     "source": "uv",
+     "word": "uv run"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "uv",
+   "sentence": "Execute a digest-pinned Python script in an isolated uv environment with declared dependencies and assets.",
+   "title": "Run a Python script"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Contract check"
+    },
+    {
+     "word": "Data quality check"
+    },
+    {
+     "source": "FineType",
+     "word": "finetype_validate"
+    },
+    {
+     "word": "Schema validation"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "finetype_validate",
+   "sentence": "Check every column of a Parquet file against a FineType JSON Schema contract and fail on any rejected row.",
+   "title": "Validate a Parquet file with FineType"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Data Package validation"
+    },
+    {
+     "source": "Frictionless",
+     "word": "frictionless validate"
+    },
+    {
+     "word": "Table Schema validation"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "frictionless_validate",
+   "sentence": "Validate a Data Package descriptor against the Frictionless specification and check any pinned expected rejections.",
+   "title": "Validate a Data Package"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Call workflow"
+    },
+    {
+     "source": "KNIME",
+     "word": "Call Workflow Service"
+    },
+    {
+     "word": "Child protocol"
+    },
+    {
+     "word": "Subflow"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Workflow Executor"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "run_protocol",
+   "sentence": "Execute another Protocol in an isolated workspace and return its declared outputs and check outcomes.",
+   "title": "Run a reusable Protocol"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Character encoding"
+    },
+    {
+     "word": "Decode bytes"
+    },
+    {
+     "word": "Encode text"
+    },
+    {
+     "word": "iconv"
+    },
+    {
+     "word": "Transcode"
+    },
+    {
+     "source": "WHATWG",
+     "word": "WHATWG Encoding"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "convert_charset",
+   "sentence": "Transcode one column of a table between named WHATWG character encodings while keeping untouched columns intact.",
+   "title": "Convert a column's character set"
+  },
+  {
+   "aliases": [
+    {
+     "source": "RFC 5297",
+     "word": "AES-256-SIV"
+    },
+    {
+     "word": "Column encryption"
+    },
+    {
+     "word": "Decrypt column"
+    },
+    {
+     "word": "Deterministic encryption"
+    },
+    {
+     "word": "Mask PII"
+    },
+    {
+     "word": "Pseudonymise"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "encrypt_column",
+   "sentence": "Deterministically encrypt or decrypt one column of a table with AES-256-SIV using a secret key from local secrets management.",
+   "title": "Encrypt or decrypt a column"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Entity resolution"
+    },
+    {
+     "word": "Fellegi-Sunter"
+    },
+    {
+     "word": "Probabilistic matching"
+    },
+    {
+     "word": "Record linkage"
+    },
+    {
+     "source": "Splink",
+     "word": "Splink"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "splink",
+   "sentence": "Score record pairs across one or more Parquet files with a pre-trained Splink Fellegi-Sunter model.",
+   "title": "Score record pairs with Splink"
+  },
+  {
+   "aliases": [
+    {
+     "word": "2D projection"
+    },
+    {
+     "word": "Dimensionality reduction"
+    },
+    {
+     "word": "Manifold learning"
+    },
+    {
+     "source": "umap-learn",
+     "word": "UMAP"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "umap_project",
+   "sentence": "Reduce numeric columns of a Parquet file onto a two-dimensional map with UMAP and keep the fit for appended rows.",
+   "title": "Project rows with UMAP"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Semantic embeddings"
+    },
+    {
+     "source": "subtoken",
+     "word": "subtoken_embed"
+    },
+    {
+     "word": "Text embeddings"
+    },
+    {
+     "word": "Text to vector"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "text_embed",
+   "sentence": "Compute vector embeddings for a text column of a Parquet file with a DuckDB embedding extension.",
+   "title": "Embed text as vectors"
+  },
+  {
+   "aliases": [
+    {
+     "source": "DuckDB",
+     "word": "COPY TO PARQUET"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Parquet File Output"
+    },
+    {
+     "source": "KNIME",
+     "word": "Parquet Writer"
+    },
+    {
+     "word": "Write Parquet"
+    },
+    {
+     "source": "Polars",
+     "word": "write_parquet"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "parquet_export",
+   "sentence": "Write a table or view of the pipeline database to a Parquet file with optional compression, ordering and footer metadata.",
+   "title": "Export to Parquet"
+  },
+  {
+   "aliases": [
+    {
+     "source": "DuckLake",
+     "word": "ducklake_add_data_files"
+    },
+    {
+     "word": "Publish table"
+    },
+    {
+     "word": "Write to DuckLake"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "ducklake_publish",
+   "sentence": "Register a Parquet file into a DuckLake catalogue table as one atomic snapshot.",
+   "title": "Publish to a DuckLake table"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Data dictionary"
+    },
+    {
+     "word": "Data Package descriptor"
+    },
+    {
+     "source": "FineType",
+     "word": "finetype profile"
+    },
+    {
+     "source": "Frictionless",
+     "word": "Frictionless descriptor"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "datapackage_describe",
+   "sentence": "Generate a Frictionless Data Package descriptor for a Parquet file using FineType profiling and curated overrides.",
+   "title": "Describe a Data Package"
   }
  ],
  "version": 1
