@@ -28,9 +28,12 @@ use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 
 pub(crate) mod bound;
+mod column_transform;
+mod convert_charset;
 pub(crate) mod descriptor_check;
 mod ducklake_publish;
 mod ducklake_write;
+mod encrypt_column;
 mod lake_descriptor;
 #[cfg(debug_assertions)]
 mod pack_probe;
@@ -340,6 +343,8 @@ static DUCKLAKE_WRITE: ducklake_write::DucklakeWrite = ducklake_write::DucklakeW
 static LAKE_DESCRIPTOR: lake_descriptor::LakeDescriptor = lake_descriptor::LakeDescriptor;
 static OPENDAL_FETCH: OpendalFetch = OpendalFetch;
 static RUN_PROTOCOL: run_protocol::RunProtocol = run_protocol::RunProtocol;
+static CONVERT_CHARSET: convert_charset::ConvertCharset = convert_charset::ConvertCharset;
+static ENCRYPT_COLUMN: encrypt_column::EncryptColumn = encrypt_column::EncryptColumn;
 
 /// The built-in operator catalog: every operator, in every build.
 ///
@@ -372,6 +377,8 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &LAKE_DESCRIPTOR,
         &OPENDAL_FETCH,
         &RUN_PROTOCOL,
+        &CONVERT_CHARSET,
+        &ENCRYPT_COLUMN,
     ];
     // A test-only operator that requires the packs its `with:` names, so the run's pack
     // handling can be tested end to end before a shipped operator needs a pack. Present
@@ -1014,6 +1021,89 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 }
             }),
             &["protocol"],
+        ),
+        "convert_charset" => object(
+            json!({
+                "input": {
+                    "type": "string",
+                    "description": "Source table or view in the pipeline database (`table` or `schema.table`)."
+                },
+                "output": {
+                    "type": "string",
+                    "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`; must name a different table from `input`)."
+                },
+                "column": {
+                    "type": "string",
+                    "description": "Column of `input` to transcode."
+                },
+                "as": {
+                    "type": "string",
+                    "description": "Optional output column name. Omitted, replaces `column` in place."
+                },
+                "from": {
+                    "type": "string",
+                    "enum": convert_charset::CANONICAL_CHARSETS,
+                    "default": "utf-8",
+                    "description": "Source character set (WHATWG Encoding Standard canonical name; manifests also accept standard aliases such as `latin1`, `iso-8859-1`, `cp1252`, `sjis`, `utf8`). Non-UTF-8 inputs must be `BLOB`; `utf-8` accepts `VARCHAR` or `BLOB`."
+                },
+                "to": {
+                    "type": "string",
+                    "enum": convert_charset::CANONICAL_CHARSETS,
+                    "default": "utf-8",
+                    "description": "Target character set (WHATWG Encoding Standard canonical name). `utf-8` writes `VARCHAR`; any other character set writes `BLOB`."
+                },
+                "on_error": {
+                    "type": "string",
+                    "enum": ["replace", "fail"],
+                    "default": "replace",
+                    "description": "How to handle malformed input bytes or characters unrepresentable in `to`: `replace` substitutes U+FFFD on decode and `?` on encode; `fail` aborts the step naming the first failing row."
+                }
+            }),
+            &["input", "output", "column"],
+        ),
+        "encrypt_column" => object(
+            json!({
+                "input": {
+                    "type": "string",
+                    "description": "Source table or view in the pipeline database (`table` or `schema.table`)."
+                },
+                "output": {
+                    "type": "string",
+                    "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`; must name a different table from `input`)."
+                },
+                "column": {
+                    "type": "string",
+                    "description": "Column of `input` to encrypt or decrypt."
+                },
+                "as": {
+                    "type": "string",
+                    "description": "Optional output column name. Omitted, replaces `column` in place."
+                },
+                "key_env": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                    "description": "Logical environment-variable name supplying the encryption key through local secrets management (at least 16 bytes; never stored in `arcform.yaml`)."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["encrypt", "decrypt"],
+                    "default": "encrypt",
+                    "description": "Whether to encrypt plaintext values or decrypt ciphertext values using deterministic AES-256-SIV."
+                },
+                "encoding": {
+                    "type": "string",
+                    "enum": ["base64", "hex", "blob"],
+                    "default": "base64",
+                    "description": "Ciphertext representation: `base64` (`VARCHAR`), `hex` (lowercase `VARCHAR`), or `blob` (raw `BLOB` bytes)."
+                },
+                "plaintext_type": {
+                    "type": "string",
+                    "enum": ["varchar", "blob"],
+                    "default": "varchar",
+                    "description": "Output column type when `mode` is `decrypt`: `varchar` (validates UTF-8) or `blob` (raw bytes). Ignored when `mode` is `encrypt`, which reads either `VARCHAR` or `BLOB`."
+                }
+            }),
+            &["input", "output", "column", "key_env"],
         ),
         _ => return None,
     };
@@ -1933,6 +2023,95 @@ const DESCRIBED: &[Described] = &[
         )],
         sources: &[],
     },
+    Described {
+        name: "convert_charset",
+        summary: "Transcodes one column of a table between named character sets while keeping untouched columns intact.",
+        wraps: &[
+            Wraps {
+                id: "encoding-rs",
+                name: "encoding_rs",
+                url: "https://github.com/hsivonen/encoding_rs",
+                use_: "Decodes and encodes text across WHATWG Encoding Standard character sets; UTF-16 output is encoded with Rust's standard library.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Reads the source table and writes the converted table inside a single transaction while keeping untouched columns intact.",
+            },
+        ],
+        example: r#"- name: decode_notes
+  op: convert_charset@1
+  with:
+    input: raw_records
+    output: decoded_records
+    column: raw_note
+    as: note
+    from: windows-1252
+    to: utf-8
+"#,
+        reads: &[
+            role(
+                "input",
+                "table",
+                "The table or view in the pipeline's database holding the column to convert.",
+            ),
+            column_of("column", "input", "The column of `input` to transcode."),
+        ],
+        writes: &[role(
+            "output",
+            "table",
+            "The table written in the pipeline's database with the transcoded column.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "encrypt_column",
+        summary: "Deterministically encrypts or decrypts one column of a table with AES-256-SIV using a key supplied through local secrets management.",
+        wraps: &[
+            Wraps {
+                id: "aes-siv",
+                name: "aes-siv",
+                url: "https://github.com/RustCrypto/AEADs",
+                use_: "Encrypts and decrypts each value deterministically with RFC 5297 AES-256-SIV authenticated encryption.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Reads the source table and writes the encrypted or decrypted table inside a single transaction while keeping untouched columns intact.",
+            },
+        ],
+        example: r#"- name: encrypt_emails
+  op: encrypt_column@1
+  with:
+    input: customers
+    output: customers_encrypted
+    column: email
+    as: email_enc
+    key_env: PII_ENCRYPTION_KEY
+    mode: encrypt
+    encoding: base64
+"#,
+        reads: &[
+            role(
+                "input",
+                "table",
+                "The table or view in the pipeline's database holding the column to encrypt or decrypt.",
+            ),
+            column_of(
+                "column",
+                "input",
+                "The column of `input` to encrypt or decrypt.",
+            ),
+        ],
+        writes: &[role(
+            "output",
+            "table",
+            "The table written in the pipeline's database with the encrypted or decrypted column.",
+        )],
+        sources: &[],
+    },
 ];
 
 /// The summary and the roles of the operator called `op_name`, or `None` for a name
@@ -2416,6 +2595,8 @@ mod with_schema_tests {
             "ducklake_write" => configuration_fields::<ducklake_write::DucklakeWriteConfig>(),
             "lake_descriptor" => configuration_fields::<lake_descriptor::LakeDescriptorConfig>(),
             "run_protocol" => configuration_fields::<run_protocol::RunProtocolConfig>(),
+            "convert_charset" => configuration_fields::<convert_charset::ConvertCharsetConfig>(),
+            "encrypt_column" => configuration_fields::<encrypt_column::EncryptColumnConfig>(),
             other => panic!(
                 "operator `{other}` is in the catalogue, but configuration_fields_of does \
                  not name its configuration struct — add it there"
@@ -4934,6 +5115,8 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "ducklake_write" => read_as::<ducklake_write::DucklakeWriteConfig>(with),
             "lake_descriptor" => read_as::<lake_descriptor::LakeDescriptorConfig>(with),
             "run_protocol" => read_as::<run_protocol::RunProtocolConfig>(with),
+            "convert_charset" => read_as::<convert_charset::ConvertCharsetConfig>(with),
+            "encrypt_column" => read_as::<encrypt_column::EncryptColumnConfig>(with),
             other => panic!(
                 "operator `{other}` is in the catalogue, but configured does not name its \
                  configuration struct — add it there"
@@ -5155,6 +5338,8 @@ ap.add_argument("--nowhere", default=NOWHERE)
             }
             "lake_descriptor" => lake_descriptor::plan(&with, dir).map_err(refused)?,
             "run_protocol" => run_protocol::plan(&with, dir).map_err(refused)?,
+            "convert_charset" => convert_charset::plan(&with).map_err(refused)?,
+            "encrypt_column" => encrypt_column::plan(&with).map_err(refused)?,
             other => panic!(
                 "operator `{other}` is in the catalogue, but plan_of does not build its plan \
                  — add it there"

@@ -92,7 +92,7 @@ const TOKENISE_TEXT: &str = "tokenise-text";
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
 /// `lake_descriptor` and `opendal_fetch`.
-const OPERATORS: [&str; 17] = [
+const OPERATORS: [&str; 19] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -110,6 +110,8 @@ const OPERATORS: [&str; 17] = [
     "lake_descriptor",
     "opendal_fetch",
     "run_protocol",
+    "convert_charset",
+    "encrypt_column",
 ];
 
 /// Every operator this build holds: [`OPERATORS`].
