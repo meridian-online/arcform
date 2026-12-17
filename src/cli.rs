@@ -5959,6 +5959,39 @@ mod tests {
             "{err}"
         );
         assert!(out.is_empty());
+
+        // Leading-hyphen values on `--with` and `--description` must be accepted
+        // (kills `allow_hyphen_values` mutations).
+        let hyphen = Cli::try_parse_from([
+            "arc",
+            "operator",
+            "update",
+            "--step",
+            "export",
+            "--with",
+            "-1",
+            "--description",
+            "- tuned neighbours",
+        ])
+        .expect("allow_hyphen_values accepts leading-hyphen --with and --description");
+        match hyphen.command {
+            Commands::Operator {
+                cmd:
+                    OperatorCmd::Update {
+                        step,
+                        with,
+                        description,
+                        clear_description,
+                        ..
+                    },
+            } => {
+                assert_eq!(step, "export");
+                assert_eq!(with, "-1");
+                assert_eq!(description.as_deref(), Some("- tuned neighbours"));
+                assert!(!clear_description);
+            }
+            _ => panic!("expected OperatorCmd::Update"),
+        }
     }
 
     #[test]

@@ -10195,11 +10195,13 @@ pub(crate) fn update_operator(
         with,
         description,
     } = *request;
-    let desc_scalar = match description {
+    let desc_scalars = match description {
         DescriptionUpdate::Keep => None,
         DescriptionUpdate::Set(desc) => {
             valid_description(desc)?;
-            Some(description_scalar(desc))
+            let flow = serde_json::to_string(desc)
+                .map_err(|e| refused(format!("description cannot be quoted as YAML: {e}")))?;
+            Some((description_scalar(desc), flow))
         }
         DescriptionUpdate::Clear => None,
     };
@@ -10240,9 +10242,15 @@ pub(crate) fn update_operator(
 
     let desc_edit = match description {
         DescriptionUpdate::Keep => crate::edit::StepDescriptionEdit::Keep,
-        DescriptionUpdate::Set(_) => crate::edit::StepDescriptionEdit::Set(
-            desc_scalar.as_deref().expect("validated scalar present"),
-        ),
+        DescriptionUpdate::Set(_) => {
+            let (block, flow) = desc_scalars
+                .as_ref()
+                .expect("validated description scalars present");
+            crate::edit::StepDescriptionEdit::Set {
+                block: block.as_str(),
+                flow: flow.as_str(),
+            }
+        }
         DescriptionUpdate::Clear => crate::edit::StepDescriptionEdit::Clear,
     };
     let edits = crate::edit::step_operator_update_edits(&original, step_name, with, desc_edit)?;
@@ -18387,11 +18395,25 @@ steps:
             &OperatorUpdateRequest {
                 step: "flow_step",
                 with: &next_a,
+                description: DescriptionUpdate::Set("Export a, b } [c]"),
+            },
+            &history,
+        )
+        .expect("flow mapping description with comma and braces succeeds");
+        let m = Manifest::load(&dir).unwrap();
+        assert_eq!(m.steps[0].with, serde_yaml::to_value(&next_a).ok());
+        assert_eq!(m.steps[0].description.as_deref(), Some("Export a, b } [c]"));
+
+        update_operator(
+            &dir,
+            &OperatorUpdateRequest {
+                step: "flow_step",
+                with: &next_a,
                 description: DescriptionUpdate::Clear,
             },
             &history,
         )
-        .expect("flow mapping update succeeds");
+        .expect("flow mapping update clear succeeds");
         let m = Manifest::load(&dir).unwrap();
         assert_eq!(m.steps[0].with, serde_yaml::to_value(&next_a).ok());
         assert_eq!(m.steps[0].description, None);

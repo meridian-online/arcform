@@ -2017,8 +2017,10 @@ pub(crate) fn step_extensions_edits(
 pub(crate) enum StepDescriptionEdit<'a> {
     /// Leave any existing `description:` untouched.
     Keep,
-    /// Set or replace `description:` with an already-formatted YAML scalar.
-    Set(&'a str),
+    /// Set or replace `description:` using `block` in block-mapping steps and
+    /// `flow` (always quoted so commas and braces cannot break flow syntax) in
+    /// flow-mapping steps.
+    Set { block: &'a str, flow: &'a str },
     /// Remove `description:` if present.
     Clear,
 }
@@ -2093,7 +2095,7 @@ pub(crate) fn step_operator_update_edits(
             }
             match description {
                 StepDescriptionEdit::Keep => {}
-                StepDescriptionEdit::Set(scalar) => {
+                StepDescriptionEdit::Set { flow: scalar, .. } => {
                     if has_desc {
                         edits.push(SpecEdit::Replace {
                             path: named_desc,
@@ -2182,7 +2184,7 @@ pub(crate) fn step_operator_update_edits(
             }
             match description {
                 StepDescriptionEdit::Keep => {}
-                StepDescriptionEdit::Set(scalar) => {
+                StepDescriptionEdit::Set { block: scalar, .. } => {
                     if has_desc {
                         edits.push(SpecEdit::Replace {
                             path: named_desc,
