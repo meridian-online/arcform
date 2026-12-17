@@ -12083,13 +12083,16 @@ mod tests {
                 .map(String::as_str)
                 .collect();
             keys.sort_unstable();
-            // An operation's description adds its stage, the catalogue's words,
-            // and `extensions` when it uses non-static DuckDB extensions; an
-            // operator's adds `wraps` and `example`.
+            // Every description carries `kind` and `stage`. An operation adds
+            // the catalogue's words and `extensions` when it uses non-static
+            // DuckDB extensions; an operator adds `version`, `with_schema`,
+            // `wraps`, and `example`, plus the catalogue's words when
+            // explorer-facing.
             let expected: &[&str] = match operation(name) {
                 Some(op) if op.extension_hint_json().is_some() => &[
                     "aliases",
                     "extensions",
+                    "kind",
                     "long_name",
                     "parameters",
                     "reads",
@@ -12101,6 +12104,7 @@ mod tests {
                 ],
                 Some(_) => &[
                     "aliases",
+                    "kind",
                     "long_name",
                     "parameters",
                     "reads",
@@ -12110,12 +12114,32 @@ mod tests {
                     "title",
                     "writes",
                 ],
-                None => &[
+                None if crate::operator::explorer_facing(name) => &[
+                    "aliases",
                     "example",
+                    "kind",
                     "long_name",
                     "parameters",
                     "reads",
+                    "sentence",
+                    "stage",
                     "summary",
+                    "title",
+                    "version",
+                    "with_schema",
+                    "wraps",
+                    "writes",
+                ],
+                None => &[
+                    "example",
+                    "kind",
+                    "long_name",
+                    "parameters",
+                    "reads",
+                    "stage",
+                    "summary",
+                    "version",
+                    "with_schema",
                     "wraps",
                     "writes",
                 ],
