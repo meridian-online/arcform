@@ -173,6 +173,57 @@ pub fn operator_roles(op_ref: &str) -> Option<OperatorRoles> {
     })
 }
 
+/// One structural or semantic validation fault on an operator step's `with:` block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WithFault {
+    /// Field path inside `with:` (for example `"with.dest"` or `"with.inputs[0].role"`),
+    /// or `None` for a cross-field or whole-block semantic refusal.
+    pub path: Option<String>,
+    /// Plain-language description of what failed validation.
+    pub message: String,
+}
+
+/// One resolved asset an operator step reads or produces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OperatorStepAsset {
+    pub name: String,
+    /// Asset kind: `"file"`, `"directory"`, `"pattern"`, `"table"`, or `"remote"`.
+    pub kind: String,
+}
+
+/// Resolved assets an operator step reads and produces when its `with:` block is valid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OperatorStepAssets {
+    pub reads: Vec<OperatorStepAsset>,
+    pub produces: Vec<OperatorStepAsset>,
+}
+
+/// Outcome of checking an operator step's `with:` block against both its JSON Schema
+/// and its typed config parser.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckWithResult {
+    pub valid: bool,
+    pub faults: Vec<WithFault>,
+    pub assets: Option<OperatorStepAssets>,
+}
+
+/// Validate a candidate `with:` JSON value for the operator named by `op_ref`
+/// (`name` or `name@<semver-req>`), without reading disk, opening a database,
+/// or running the operator.
+///
+/// Returns `Err` when `op_ref` names an unknown operator or an invalid or
+/// unsatisfied version constraint. Otherwise returns `Ok(CheckWithResult)` with
+/// structural JSON Schema faults (or, when structurally clean, semantic
+/// config-parse/validation faults) and resolved typed assets on success.
+pub fn check_operator_with(op_ref: &str, with: &serde_json::Value) -> Result<CheckWithResult> {
+    crate::operator::check_with_full(op_ref, with)
+}
+
+/// Every operator name in the built-in operator catalogue, in catalogue order.
+pub fn operator_catalog_names() -> Vec<&'static str> {
+    crate::operator::catalog_names()
+}
+
 /// Arc's reading of a single SQL statement within a step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatementReading {

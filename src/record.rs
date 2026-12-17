@@ -9145,12 +9145,13 @@ impl Operation {
         })
     }
 
-    /// The listing entry: the long name, the one line saying what it does, its
-    /// stage, and what the operation catalogue calls it — its title, its
-    /// sentence and the words other tools use for it.
+    /// The listing entry: the long name, its kind (`operation`), the one line
+    /// saying what it does, its stage, and what the operation catalogue calls
+    /// it — its title, its sentence and the words other tools use for it.
     pub(crate) fn listing(&self) -> serde_json::Value {
         let mut entry = serde_json::json!({
             "long_name": self.long_name,
+            "kind": crate::words::OperationKind::Operation.name(),
             "summary": self.summary,
         });
         self.add_words(&mut entry);
@@ -9168,6 +9169,7 @@ impl Operation {
             self.writes,
             (self.parameters)(),
         );
+        entry["kind"] = crate::words::OperationKind::Operation.name().into();
         self.add_words(&mut entry);
         if let Some(hint) = self.extension_hint_json() {
             entry["extensions"] = hint;
@@ -9252,6 +9254,29 @@ pub(crate) fn describe(name: &str) -> Option<serde_json::Value> {
     operation(name)
         .map(Operation::description)
         .or_else(|| crate::operator::description(name))
+}
+
+/// Every SQL operation followed by every explorer-facing operator as unified
+/// listing JSON objects carrying `kind` (`"operation"` or `"operator"`), `stage`,
+/// `summary`, `title`, `sentence`, and `aliases`. Internal operators are excluded.
+/// Shared by `arc operation list --json` and `arc mcp`'s `operation_describe`.
+#[cfg(any(feature = "cli", feature = "mcp", test))]
+pub(crate) fn catalogue_listing_json() -> Vec<serde_json::Value> {
+    let mut entries: Vec<serde_json::Value> = operations().iter().map(Operation::listing).collect();
+    entries.extend(crate::operator::explorer_facing_listings_json());
+    entries
+}
+
+/// Every SQL operation followed by every explorer-facing operator as
+/// `(long_name, summary)` pairs for `arc operation list` text output.
+#[cfg(any(feature = "cli", test))]
+pub(crate) fn catalogue_listing_text() -> Vec<(&'static str, &'static str)> {
+    let mut entries: Vec<(&'static str, &'static str)> = operations()
+        .iter()
+        .map(|op| (op.long_name, op.summary))
+        .collect();
+    entries.extend(crate::operator::explorer_facing_listings());
+    entries
 }
 
 // ------------------------------------------------ recognising a SQL statement

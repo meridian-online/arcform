@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 143] = [
+const EXPORTED: [(&str, &str); 149] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -167,6 +167,12 @@ const EXPORTED: [(&str, &str); 143] = [
     ("OperatorRole", "protocol_reading.rs"),
     ("OperatorRoles", "protocol_reading.rs"),
     ("operator_roles", "protocol_reading.rs"),
+    ("WithFault", "protocol_reading.rs"),
+    ("OperatorStepAsset", "protocol_reading.rs"),
+    ("OperatorStepAssets", "protocol_reading.rs"),
+    ("CheckWithResult", "protocol_reading.rs"),
+    ("check_operator_with", "protocol_reading.rs"),
+    ("operator_catalog_names", "protocol_reading.rs"),
     ("StatementReading", "protocol_reading.rs"),
     ("Declared", "protocol_reading.rs"),
     ("AssetReading", "protocol_reading.rs"),
@@ -431,7 +437,7 @@ const MODULE_FILES: [&str; 100] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 101] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 105] = [
     (
         "words.rs",
         "Alias",
@@ -844,6 +850,26 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 101] = [
     (
         "protocol_reading.rs",
         "OperatorRoles",
+        &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "WithFault",
+        &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "OperatorStepAsset",
+        &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "OperatorStepAssets",
+        &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "CheckWithResult",
         &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
     ),
     (
@@ -2098,6 +2124,12 @@ fn exported_modules_declare_only_contracted_items() {
             "OperatorRole",
             "OperatorRoles",
             "operator_roles",
+            "WithFault",
+            "OperatorStepAsset",
+            "OperatorStepAssets",
+            "CheckWithResult",
+            "check_operator_with",
+            "operator_catalog_names",
             "StatementReading",
             "Declared",
             "AssetReading",

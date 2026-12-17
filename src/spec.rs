@@ -181,6 +181,11 @@
 //! - [`operator_roles`], [`OperatorRoles`], [`OperatorRole`]: what each
 //!   described operator reads, writes, and fetches from by `with:` role,
 //!   including operators gated behind optional runtime features
+//! - [`operator_catalog_names`], [`check_operator_with`], [`CheckWithResult`],
+//!   [`WithFault`], [`OperatorStepAsset`], [`OperatorStepAssets`]: list built-in
+//!   operator names and validate an operator `with:` block in memory against
+//!   both its JSON Schema and its typed config parser, returning resolved assets
+//!   on success
 //!
 //! Parsing a Protocol-bound Markdown report (the `report_parse` module's docs
 //! carry the detail; reads the manifest/filesystem only in [`report_path`]):
@@ -385,8 +390,10 @@ pub use crate::protocol_read::{
     RunTables, protocol_db_path, protocol_db_path_for_target, read_versions, report_run, run_tables,
 };
 pub use crate::protocol_reading::{
-    AssetReading, Declared, OperatorRef, OperatorRole, OperatorRoles, ProtocolReading, ReadOptions,
-    StatementReading, StepKind, StepReading, operator_roles, read_protocol,
+    AssetReading, CheckWithResult, Declared, OperatorRef, OperatorRole, OperatorRoles,
+    OperatorStepAsset, OperatorStepAssets, ProtocolReading, ReadOptions, StatementReading,
+    StepKind, StepReading, WithFault, check_operator_with, operator_catalog_names, operator_roles,
+    read_protocol,
 };
 pub use crate::record::{
     GENERATED_MARKER, OperationModel, OperationRequest, RecordedStep, amend_step_sql,

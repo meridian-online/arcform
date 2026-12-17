@@ -329,80 +329,162 @@ fn called_with_each_operator_and_operation_it_returns_what_arc_operation_describ
 }
 
 #[test]
-fn called_with_no_argument_it_lists_no_operator() {
-    let operators = operator_names();
+fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_only() {
     let responses = mcp_session(&[call_operation_describe(1, json!({}))]);
     let listed = &response_to(&responses, 1)["result"]["structuredContent"]["operations"];
-    let names: Vec<&str> = listed
+    let entries = listed
         .as_array()
-        .unwrap_or_else(|| panic!("no listing: {listed}"))
+        .unwrap_or_else(|| panic!("no listing: {listed}"));
+    let names: Vec<&str> = entries
         .iter()
         .filter_map(|e| e["long_name"].as_str())
         .collect();
+    let expected_operators = [
+        "parquet_export",
+        "http_fetch",
+        "opendal_fetch",
+        "archive_extract",
+        "datapackage_describe",
+        "finetype_validate",
+        "frictionless_validate",
+        "splink",
+        "dlt",
+        "umap_project",
+        "text_embed",
+        "uv",
+        "ducklake_publish",
+        "run_protocol",
+        "convert_charset",
+        "encrypt_column",
+    ];
+    let expected: Vec<&str> = [
+        "filter-rows",
+        "sort-rows",
+        "hide-column",
+        "rename-column",
+        "derive-column",
+        "cast-column",
+        "summarise-rows",
+        "dedupe-rows",
+        "limit-rows",
+        "sample-rows",
+        "number-rows",
+        "fill-rows",
+        "expand-rows",
+        "patch-rows",
+        "fill-nulls",
+        "join-tables",
+        "append-rows",
+        "join-positional",
+        "set-operation",
+        "compare-tables",
+        "join-range",
+        "join-fuzzy",
+        "group-matches",
+        "merge-tables",
+        "pick-survivor",
+        "read-file",
+        "pivot-table",
+        "unpivot-table",
+        "transpose-table",
+        "rollup-rows",
+        "window-column",
+        "normalise-table",
+        "split-table",
+        "correlate-columns",
+        "reorder-columns",
+        "split-column",
+        "promote-headers",
+        "set-column-metadata",
+        "encode-column",
+        "scale-column",
+        "map-schema",
+        "cluster-values",
+        "find-similar",
+        "find-outliers",
+        "find-itemsets",
+        "evaluate-model",
+        "build-features",
+        "walk-graph",
+        "fit-regression",
+        "classify-neighbours",
+        "resample-series",
+        "read-delimited",
+        "list-files",
+        "generate-rows",
+        "manage-ddl",
+        "read-columnar",
+        "parse-xml",
+        "tokenise-text",
+    ]
+    .into_iter()
+    .chain(expected_operators)
+    .collect();
     assert_eq!(
-        names,
-        [
-            "filter-rows",
-            "sort-rows",
-            "hide-column",
-            "rename-column",
-            "derive-column",
-            "cast-column",
-            "summarise-rows",
-            "dedupe-rows",
-            "limit-rows",
-            "sample-rows",
-            "number-rows",
-            "fill-rows",
-            "expand-rows",
-            "patch-rows",
-            "fill-nulls",
-            "join-tables",
-            "append-rows",
-            "join-positional",
-            "set-operation",
-            "compare-tables",
-            "join-range",
-            "join-fuzzy",
-            "group-matches",
-            "merge-tables",
-            "pick-survivor",
-            "read-file",
-            "pivot-table",
-            "unpivot-table",
-            "transpose-table",
-            "rollup-rows",
-            "window-column",
-            "normalise-table",
-            "split-table",
-            "correlate-columns",
-            "reorder-columns",
-            "split-column",
-            "promote-headers",
-            "set-column-metadata",
-            "encode-column",
-            "scale-column",
-            "map-schema",
-            "cluster-values",
-            "find-similar",
-            "find-outliers",
-            "find-itemsets",
-            "evaluate-model",
-            "build-features",
-            "walk-graph",
-            "fit-regression",
-            "classify-neighbours",
-            "resample-series",
-            "read-delimited",
-            "list-files",
-            "generate-rows",
-            "manage-ddl",
-            "read-columnar",
-            "parse-xml",
-            "tokenise-text",
-        ],
-        "the listing holds the operations alone, not the operators {operators:?}"
+        names, expected,
+        "the listing holds SQL operations and explorer-facing operators only"
     );
+    for entry in entries {
+        let name = entry["long_name"].as_str().unwrap();
+        let expected_kind = if expected_operators.contains(&name) {
+            "operator"
+        } else {
+            "operation"
+        };
+        assert_eq!(entry["kind"], expected_kind, "{entry}");
+    }
+    for internal in ["html_link_discover", "ducklake_write", "lake_descriptor"] {
+        assert!(
+            !names.contains(&internal),
+            "internal operator `{internal}` must not appear in listing"
+        );
+    }
+}
+
+#[test]
+fn operator_check_mcp_matches_arc_operator_check_json() {
+    let from_cli = arc_json(&[
+        "operator",
+        "check",
+        "parquet_export@1",
+        "--with",
+        r#"{"input":"orders","dest":"build/orders.parquet"}"#,
+        "--json",
+    ]);
+    let responses = mcp_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "operator_check",
+                "arguments": {
+                    "operator": "parquet_export@1",
+                    "with": { "input": "orders", "dest": "build/orders.parquet" }
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "operator_check",
+                "arguments": {
+                    "operator": "dlt@1",
+                    "with": { "source": {}, "out": "out.jsonl" }
+                }
+            }
+        }),
+    ]);
+    let valid_res = &response_to(&responses, 1)["result"];
+    assert_eq!(valid_res["isError"], false, "{valid_res}");
+    assert_eq!(valid_res["structuredContent"], from_cli);
+
+    let invalid_res = &response_to(&responses, 2)["result"];
+    assert_eq!(invalid_res["isError"], false, "{invalid_res}");
+    assert_eq!(invalid_res["structuredContent"]["valid"], false);
+    assert!(invalid_res["structuredContent"]["assets"].is_null());
 }
 
 #[test]

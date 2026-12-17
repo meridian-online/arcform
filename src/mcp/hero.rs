@@ -339,6 +339,49 @@ fn operator_describe_schema() -> Value {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// operator_check
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Validate an operator's `with:` block against both its JSON Schema and typed
+/// config parser, without touching disk or running anything.
+///
+/// Accepts bare operator names (`parquet_export`) or versioned references
+/// (`parquet_export@1`). Unknown operators or unsatisfied version constraints
+/// return a tool error; otherwise returns `{ valid, faults, assets }`.
+fn operator_check(args: &Value) -> ToolResult {
+    let operator = required_string(args, "operator")?;
+    let with = match args.get("with") {
+        Some(with @ Value::Object(_)) => with,
+        None | Some(Value::Null) => return Err("`with` is required".to_string()),
+        Some(other) => {
+            return Err(format!(
+                "`with` must be an object of the operator's `with:` block, not {other}"
+            ));
+        }
+    };
+    let result = crate::operator::check_with_full(operator, with).map_err(|e| e.to_string())?;
+    let value = serde_json::to_value(&result).map_err(|e| e.to_string())?;
+    Ok(ToolOutput::json(value))
+}
+
+fn operator_check_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "operator": {
+                "type": "string",
+                "description": "The operator's name or versioned reference (e.g. parquet_export or parquet_export@1)."
+            },
+            "with": {
+                "type": "object",
+                "description": "The candidate `with:` block to validate against the operator's JSON Schema and typed config parser."
+            }
+        },
+        "required": ["operator", "with"]
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // step_describe
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -385,22 +428,19 @@ fn step_describe_schema() -> Value {
 // operation_describe
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// List the operations arc holds, or describe the operation or the operator named
-/// by `operation`.
+/// List the SQL operations and explorer-facing operators arc holds, or describe
+/// the operation or the operator named by `operation`.
 ///
 /// The answer is the catalogue's own: the listing is what `arc operation list
 /// --json` prints, under one key, and a description is what `arc operation
 /// describe` prints, found through the same lookup. Nothing here builds a
-/// description of its own. The listing holds operations alone. An `operation` that
-/// is not a string is refused rather than read as absent, so a client that sends
-/// the wrong type is told so and does not get a listing back.
+/// description of its own. An `operation` that is not a string is refused rather
+/// than read as absent, so a client that sends the wrong type is told so and
+/// does not get a listing back.
 fn operation_describe(args: &Value) -> ToolResult {
     match args.get("operation") {
         None | Some(Value::Null) => {
-            let operations: Vec<Value> = crate::record::operations()
-                .iter()
-                .map(|op| op.listing())
-                .collect();
+            let operations = crate::record::catalogue_listing_json();
             Ok(ToolOutput::json(json!({ "operations": operations })))
         }
         Some(Value::String(name)) => match crate::record::describe(name) {
@@ -421,7 +461,7 @@ fn operation_describe_schema() -> Value {
         "properties": {
             "operation": {
                 "type": "string",
-                "description": "An operation's long name (e.g. filter-rows) or an operator's name (e.g. splink). Omit to list every operation arc holds."
+                "description": "An operation's long name (e.g. filter-rows) or an operator's name (e.g. splink). Omit to list every SQL operation and explorer-facing operator arc holds."
             }
         }
     })
@@ -1454,6 +1494,13 @@ pub(super) fn tools() -> Vec<ToolDef> {
             annotations: Annotations::READ_ONLY,
         },
         ToolDef {
+            name: "operator_check",
+            description: "Validate an operator's `with:` block against both its JSON Schema and its typed config parser without writing or running anything. Accepts a bare name (`parquet_export`) or a versioned reference (`parquet_export@1`), returning `{ valid, faults, assets }` with resolved reads and produces assets when valid.",
+            input_schema: operator_check_schema,
+            handler: operator_check,
+            annotations: Annotations::READ_ONLY,
+        },
+        ToolDef {
             name: "step_describe",
             description: "Describe one operator step of a Protocol, as `arc step describe` does: the operator's description, the path or columns the step names for each role, and for each value the operator takes, the value the step sets, the value in force when it runs and any bound worked out on the data the step reads (with the step that writes the input and whether a run would run it now, and the run's refusal sentence when a set value is past its bound). Runs nothing, evaluates no precondition and writes nothing.",
             input_schema: step_describe_schema,
@@ -1462,7 +1509,7 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "operation_describe",
-            description: "List the SQL operations arc holds when called with no operation — or describe one operation or operator (what it does, what its step reads and writes by role, and the JSON Schema of what it takes) by its name.",
+            description: "List the SQL operations and explorer-facing operators arc holds when called with no operation — or describe one operation or operator (its `kind`, `stage`, what it does, what its step reads and writes by role, its `parameters` JSON Schema, and on operators its `version` and complete `with_schema`) by its name.",
             input_schema: operation_describe_schema,
             handler: operation_describe,
             annotations: Annotations::READ_ONLY,
@@ -1724,6 +1771,54 @@ mod tests {
     }
 
     #[test]
+    fn operator_check_returns_assets_on_valid_and_faults_on_invalid() {
+        let ok = operator_check(&json!({
+            "operator": "parquet_export@1",
+            "with": { "input": "orders", "dest": "build/orders.parquet" }
+        }))
+        .expect("valid check succeeds");
+        let structured = ok.structured.expect("structured result");
+        assert_eq!(structured["valid"], true);
+        assert_eq!(structured["faults"], json!([]));
+        assert_eq!(
+            structured["assets"],
+            json!({
+                "reads": [{ "name": "orders", "kind": "table" }],
+                "produces": [{ "name": "build/orders.parquet", "kind": "file" }],
+            })
+        );
+
+        let bad = operator_check(&json!({
+            "operator": "dlt@1",
+            "with": { "source": {}, "out": "out.jsonl" }
+        }))
+        .expect("semantic fault is a structured result");
+        let bad_body = bad.structured.expect("structured result");
+        assert_eq!(bad_body["valid"], false);
+        assert!(bad_body["assets"].is_null());
+        assert!(
+            bad_body["faults"][0]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("base_url")),
+            "{bad_body}"
+        );
+
+        let err = operator_check(&json!({
+            "operator": "parquet_export@99",
+            "with": {}
+        }))
+        .unwrap_err();
+        assert!(err.contains("not satisfied"), "message: {err}");
+
+        let err = operator_check(&json!({
+            "operator": "parquet_export",
+            "with": "not-an-object"
+        }))
+        .unwrap_err();
+        assert!(err.contains("must be an object"), "message: {err}");
+    }
+
+    #[test]
     fn step_describe_refuses_missing_or_non_string_arguments() {
         for args in [json!({}), json!({ "step": null })] {
             let err = step_describe(&args).unwrap_err();
@@ -1763,6 +1858,7 @@ mod tests {
                     keys,
                     [
                         "aliases",
+                        "kind",
                         "long_name",
                         "sentence",
                         "stage",
@@ -1780,6 +1876,16 @@ mod tests {
                 long_names.contains(&"filter-rows"),
                 "listed: {long_names:?}"
             );
+            assert!(
+                long_names.contains(&"parquet_export"),
+                "listed: {long_names:?}"
+            );
+            for internal in ["html_link_discover", "ducklake_write", "lake_descriptor"] {
+                assert!(
+                    !long_names.contains(&internal),
+                    "internal operator `{internal}` listed: {long_names:?}"
+                );
+            }
         }
     }
 

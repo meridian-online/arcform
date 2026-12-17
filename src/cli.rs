@@ -369,9 +369,10 @@ pub enum Commands {
     /// integration. Federates the `finetype` CLI as tools (infer / profile / taxonomy
     /// / validate / generate) and adds `protocol_run` (run a Protocol, return its
     /// Protocol+Run contract), `operator_describe` (an operator's `with:` schema),
+    /// `operator_check` (validate an operator's `with:` block without writing or running),
     /// `step_describe` (what an operator step is given beside its operator's
     /// description and data bounds),
-    /// `operation_describe` (the SQL operations arc holds, and what one takes),
+    /// `operation_describe` (the SQL operations and explorer-facing operators arc holds, and what one takes),
     /// `operation_search` (the SQL operations and explorer-facing operators a word finds, with each hit's `kind` and how it matched),
     /// `operation_record` (record an operation as a step of a Protocol),
     /// `operation_read` (what a recorded step's operation and arguments were),
@@ -1088,10 +1089,11 @@ pub enum SqlCmd {
 /// The operation-catalogue verbs. Long names come from `arc operation list`.
 #[derive(Subcommand)]
 pub enum OperationCmd {
-    /// Print the long name of each operation arc holds, with one line saying
-    /// what it does.
+    /// Print the long name of each SQL operation and explorer-facing operator arc
+    /// holds, with one line saying what it does.
     List {
-        /// Print a JSON array of `long_name` and `summary` instead of text.
+        /// Print a JSON array of `long_name`, `kind`, `summary`, `stage`, `title`,
+        /// `sentence` and `aliases` instead of text.
         #[arg(long)]
         json: bool,
     },
@@ -1209,6 +1211,24 @@ pub enum OperatorCmd {
         /// The operator's name, as a step's `op:` names it (for example
         /// `http_fetch`). Omit to list every operator.
         operator: Option<String>,
+    },
+    /// Validate an operator's `with:` block against its JSON Schema and typed
+    /// config parser without writing or running anything. Accepts `name` or
+    /// `name@<semver>`. Exits 0 when valid (printing resolved reads/produces
+    /// assets), or exit 1 with structured faults when invalid.
+    Check {
+        /// The operator's name or versioned reference (for example `parquet_export`
+        /// or `parquet_export@1`).
+        operator: String,
+
+        /// The step's `with:` block, as a JSON object.
+        #[arg(long = "with", value_name = "JSON", allow_hyphen_values = true)]
+        with: String,
+
+        /// Print the validation result (`valid`, `faults`, `assets`) as JSON
+        /// instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Record an operator as a new step at the end of a protocol: a step in
     /// arcform.yaml with the operator's name as `op:` and `--with` as its `with:`.
@@ -4180,6 +4200,16 @@ fn dispatch_step(cmd: StepCmd, out: &mut impl Write) -> Result<()> {
 fn dispatch_operator(cmd: OperatorCmd, out: &mut impl Write) -> Result<()> {
     match cmd {
         OperatorCmd::Describe { operator } => operator_describe(operator.as_deref(), out),
+        OperatorCmd::Check {
+            operator,
+            with,
+            json,
+        } => {
+            let with: serde_json::Value = serde_json::from_str(&with).map_err(|e| {
+                Error::Io(std::io::Error::other(format!("`--with` is not JSON: {e}")))
+            })?;
+            operator_check(&operator, &with, json, out)
+        }
         OperatorCmd::Record {
             operator,
             name,
@@ -4199,6 +4229,52 @@ fn dispatch_operator(cmd: OperatorCmd, out: &mut impl Write) -> Result<()> {
             };
             operator_record(&dir, &request, &history, out)
         }
+    }
+}
+
+/// Execute `arc operator check`: validate `with` against the operator's JSON Schema
+/// and typed config parser without touching disk or running anything. Prints the
+/// result as JSON or plain text, exiting 0 when valid and 1 when invalid.
+fn operator_check(
+    operator: &str,
+    with: &serde_json::Value,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    let result = crate::operator::check_with_full(operator, with)?;
+    if json {
+        let encoded = serde_json::to_value(&result).map_err(std::io::Error::other)?;
+        writeln!(out, "{encoded:#}")?;
+    } else if result.valid {
+        writeln!(out, "ok: {operator}")?;
+        if let Some(assets) = &result.assets {
+            let fmt_list = |items: &[crate::spec::OperatorStepAsset]| -> String {
+                if items.is_empty() {
+                    "none".to_string()
+                } else {
+                    items
+                        .iter()
+                        .map(|a| format!("{} ({})", a.name, a.kind))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            };
+            writeln!(out, "  reads: {}", fmt_list(&assets.reads))?;
+            writeln!(out, "  produces: {}", fmt_list(&assets.produces))?;
+        }
+    } else {
+        for fault in &result.faults {
+            writeln!(out, "fault: {}", fault.message)?;
+        }
+    }
+    if result.valid {
+        Ok(())
+    } else {
+        let count = result.faults.len();
+        Err(Error::ManifestValidation(format!(
+            "`{operator}` `with:` failed validation with {count} fault{}",
+            if count == 1 { "" } else { "s" }
+        )))
     }
 }
 
@@ -4349,22 +4425,24 @@ fn sql_rewrite(
     Ok(())
 }
 
-/// Execute `arc operation list`: each long name with the one line saying what
-/// the operation does, or the same as a JSON array of `long_name` and `summary`.
+/// Execute `arc operation list`: each SQL operation and explorer-facing operator
+/// long name with the one line saying what it does, or the same as a JSON array
+/// carrying `kind` (`"operation"` or `"operator"`), `summary`, `stage`, `title`,
+/// `sentence`, and `aliases`.
 fn operation_list(json: bool, out: &mut impl Write) -> Result<()> {
-    let operations = crate::record::operations();
     if json {
-        let entries: Vec<serde_json::Value> = operations.iter().map(|op| op.listing()).collect();
+        let entries = crate::record::catalogue_listing_json();
         writeln!(out, "{:#}", serde_json::Value::Array(entries))?;
         return Ok(());
     }
-    let width = operations
+    let entries = crate::record::catalogue_listing_text();
+    let width = entries
         .iter()
-        .map(|op| op.long_name.len())
+        .map(|(name, _)| name.len())
         .max()
         .unwrap_or(0);
-    for op in operations {
-        writeln!(out, "{:<width$}  {}", op.long_name, op.summary)?;
+    for (name, summary) in entries {
+        writeln!(out, "{name:<width$}  {summary}")?;
     }
     Ok(())
 }
@@ -5427,6 +5505,7 @@ mod tests {
         operation_describe("fill-nulls", &mut out).expect("describe succeeds");
         let described: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
         assert_eq!(described["title"], "Fill in missing values");
+        assert_eq!(described["kind"], "operation");
         assert!(
             described["sentence"]
                 .as_str()
@@ -5460,6 +5539,28 @@ mod tests {
             .expect("fill-nulls is listed");
         assert_eq!(fill["title"], "Fill in missing values");
         assert_eq!(fill["stage"], "shape");
+        assert_eq!(fill["kind"], "operation");
+
+        let entries = listed.as_array().expect("an array");
+        let export = entries
+            .iter()
+            .find(|e| e["long_name"] == "parquet_export")
+            .expect("parquet_export is listed");
+        assert_eq!(export["kind"], "operator");
+        assert_eq!(export["stage"], "publish");
+        assert_eq!(export["title"], "Export to Parquet");
+
+        for internal in ["html_link_discover", "ducklake_write", "lake_descriptor"] {
+            assert!(
+                entries.iter().all(|e| e["long_name"] != internal),
+                "internal operator `{internal}` must not appear in operation list"
+            );
+        }
+        let operator_count = entries.iter().filter(|e| e["kind"] == "operator").count();
+        assert_eq!(
+            operator_count,
+            crate::operator::explorer_facing_names().len()
+        );
     }
 
     #[test]
@@ -5591,6 +5692,91 @@ mod tests {
     fn operation_describe_reports_a_failed_write() {
         let err = operation_describe("filter-rows", &mut FailingWriter).unwrap_err();
         assert!(err.to_string().contains("stdout is closed"), "{err}");
+    }
+
+    #[test]
+    fn operation_describe_operator_carries_metadata_and_with_schema() {
+        let mut out = Vec::new();
+        operation_describe("parquet_export", &mut out).expect("describe succeeds");
+        let described: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+        assert_eq!(described["kind"], "operator");
+        assert_eq!(described["stage"], "publish");
+        assert_eq!(described["version"], "1");
+        assert!(described["with_schema"]["properties"]["input"].is_object());
+        assert!(described["with_schema"]["properties"]["dest"].is_object());
+        assert!(described["parameters"]["properties"].get("input").is_none());
+        assert!(described["parameters"]["properties"].get("dest").is_none());
+        assert_eq!(described["title"], "Export to Parquet");
+        assert!(described["sentence"].is_string());
+        assert!(described["aliases"].is_array());
+    }
+
+    #[test]
+    fn operator_check_succeeds_on_valid_with_and_fails_with_faults_on_invalid() {
+        let mut out = Vec::new();
+        dispatch_operator(
+            OperatorCmd::Check {
+                operator: "parquet_export@1".to_string(),
+                with: r#"{"input":"orders","dest":"build/orders.parquet"}"#.to_string(),
+                json: true,
+            },
+            &mut out,
+        )
+        .expect("valid check succeeds");
+        let got: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+        assert_eq!(got["valid"], true);
+        assert_eq!(got["faults"], serde_json::json!([]));
+        assert_eq!(
+            got["assets"],
+            serde_json::json!({
+                "reads": [{ "name": "orders", "kind": "table" }],
+                "produces": [{ "name": "build/orders.parquet", "kind": "file" }],
+            })
+        );
+
+        let mut text_out = Vec::new();
+        dispatch_operator(
+            OperatorCmd::Check {
+                operator: "parquet_export@1".to_string(),
+                with: r#"{"input":"orders","dest":"build/orders.parquet"}"#.to_string(),
+                json: false,
+            },
+            &mut text_out,
+        )
+        .expect("valid text check succeeds");
+        let text = String::from_utf8(text_out).unwrap();
+        assert!(text.contains("ok: parquet_export@1"), "{text}");
+        assert!(text.contains("orders (table)"), "{text}");
+        assert!(text.contains("build/orders.parquet (file)"), "{text}");
+
+        let mut bad_out = Vec::new();
+        let err = dispatch_operator(
+            OperatorCmd::Check {
+                operator: "parquet_export@1".to_string(),
+                with: r#"{"input":"orders"}"#.to_string(),
+                json: true,
+            },
+            &mut bad_out,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::ManifestValidation(_)), "{err:?}");
+        let bad: serde_json::Value = serde_json::from_slice(&bad_out).expect("fault JSON");
+        assert_eq!(bad["valid"], false);
+        assert_eq!(bad["faults"][0]["path"], "with.dest");
+        assert!(bad["assets"].is_null());
+
+        let mut unsat_out = Vec::new();
+        let err = dispatch_operator(
+            OperatorCmd::Check {
+                operator: "parquet_export@99".to_string(),
+                with: "{}".to_string(),
+                json: true,
+            },
+            &mut unsat_out,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::ManifestValidation(_)), "{err:?}");
+        assert!(unsat_out.is_empty());
     }
 
     #[test]

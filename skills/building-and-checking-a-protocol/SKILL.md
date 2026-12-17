@@ -22,10 +22,11 @@ Before recording anything, know what the Protocol already makes and what arc can
 | Step | CLI | MCP |
 | --- | --- | --- |
 | Read the spec and its models | Read `arcform.yaml` and `models/` in the Protocol folder | `sql_query` with `sql`, `dir`: `SELECT content FROM read_text('<dir>/arcform.yaml')`, with the absolute path. Before the first run there is no database to query: the replies of the record tools you called are the spec |
-| List the operations arc holds | `arc operation list --json` | `operation_describe` (no arguments) |
+| List the SQL operations and explorer-facing operators arc holds | `arc operation list --json` | `operation_describe` (no arguments) |
 | Find a SQL operation or explorer-facing operator by another tool's word for it, such as `keep only` or `write_parquet` (each JSON hit's `kind` names `operation` for `operation_record` or `operator` for `operator_record`) | `arc operation search --json "<words>"` | `operation_search` with `text` |
 | List the operators | `arc operator describe` | `operator_describe` with no arguments |
 | One operator's `with:` | `arc operator describe <operator>` | `operator_describe` with `operator` |
+| Check an operator's `with:` before recording (and see resolved reads/produces assets) | `arc operator check <operator> --with '<json>' --json` | `operator_check` with `operator`, `with` |
 | One operator step's values as set, in force and bounded by its input | `arc step describe <step> --dir <dir>` | `step_describe` with `step`, `dir` |
 | Each input table: rows, types, nulls | `arc table describe <table> --dir <dir>` | `table_describe` with `table`, `dir` |
 

@@ -85,7 +85,7 @@ The command line is canonical and `arc mcp` does not exceed it: each tool mirror
 | `infer`, `profile`, `taxonomy`, `validate`, `generate` | `finetype`'s own verbs of those names, run as a child |
 | `protocol_create`, `protocol_read`, `protocol_edit`, `protocol_write_file` | `arc create-protocol`, `arc protocol read --json`, `arc edit-protocol`, `arc protocol write-file` |
 | `operation_describe`, `operation_search`, `operation_record`, `operation_read` | `arc operation list`/`describe` (the tool lists with no `operation`), `search --json`, `record`, `read` |
-| `operator_describe`, `operator_record`, `step_describe` | `arc operator describe` (no operator lists them), `arc operator record`, `arc step describe` |
+| `operator_describe`, `operator_check`, `operator_record`, `step_describe` | `arc operator describe` (no operator lists them), `arc operator check`, `arc operator record`, `arc step describe` |
 | `sql_recognise`, `sql_record`, `sql_rewrite`, `sql_query` | `arc sql recognise`, `record`, `rewrite`, `query` |
 | `protocol_run`, `run_checks` | `arc run`, `arc runs show --json` |
 | `table_describe`, `table_profile`, `table_validate` | `arc table describe`, `profile`, `validate` |
