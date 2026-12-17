@@ -5470,6 +5470,7 @@ mod tests {
         assert!(
             hits.contains(&serde_json::json!({
                 "long_name": "filter-rows",
+                "kind": "operation",
                 "title": "Filter rows",
                 "tier": 3,
                 "matched": "alias",
@@ -5485,7 +5486,22 @@ mod tests {
             hits[0],
             serde_json::json!({
                 "long_name": "fill-nulls",
+                "kind": "operation",
                 "title": "Fill in missing values",
+                "tier": 1,
+                "matched": "long_name",
+            })
+        );
+        // An operator hit carries `"kind": "operator"`.
+        let mut out = Vec::new();
+        operation_search("parquet export", true, &mut out).expect("search succeeds");
+        let hits: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+        assert_eq!(
+            hits[0],
+            serde_json::json!({
+                "long_name": "parquet_export",
+                "kind": "operator",
+                "title": "Export to Parquet",
                 "tier": 1,
                 "matched": "long_name",
             })
@@ -5501,6 +5517,7 @@ mod tests {
             hits[0],
             serde_json::json!({
                 "long_name": "fill-nulls",
+                "kind": "operation",
                 "title": "Fill in missing values",
                 "tier": 3,
                 "matched": "alias",

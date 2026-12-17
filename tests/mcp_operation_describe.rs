@@ -484,6 +484,7 @@ fn operation_search_returns_what_arc_operation_search_json_prints_under_one_key(
     assert!(
         from_cli.as_array().unwrap().contains(&json!({
             "long_name": "filter-rows",
+            "kind": "operation",
             "title": "Filter rows",
             "tier": 3,
             "matched": "alias",
@@ -491,6 +492,9 @@ fn operation_search_returns_what_arc_operation_search_json_prints_under_one_key(
         })),
         "{from_cli}"
     );
+    let operator_from_cli = arc_json(&["operation", "search", "--json", "parquet export"]);
+    assert_eq!(operator_from_cli[0]["long_name"], "parquet_export");
+    assert_eq!(operator_from_cli[0]["kind"], "operator");
     let responses = mcp_session(&[
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
         json!({
@@ -498,6 +502,12 @@ fn operation_search_returns_what_arc_operation_search_json_prints_under_one_key(
             "id": 2,
             "method": "tools/call",
             "params": { "name": "operation_search", "arguments": { "text": "keep only" } },
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "operation_search", "arguments": { "text": "parquet export" } },
         }),
     ]);
     let listed = response_to(&responses, 1)["result"]["tools"]
@@ -514,5 +524,12 @@ fn operation_search_returns_what_arc_operation_search_json_prints_under_one_key(
         result["structuredContent"],
         json!({ "operations": from_cli }),
         "the tool's answer is not the command line's"
+    );
+    let op_result = &response_to(&responses, 3)["result"];
+    assert_eq!(op_result["isError"], false, "result: {op_result}");
+    assert_eq!(
+        op_result["structuredContent"],
+        json!({ "operations": operator_from_cli }),
+        "the tool's operator search answer is not the command line's"
     );
 }

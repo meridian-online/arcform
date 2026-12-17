@@ -2166,7 +2166,7 @@ pub(crate) fn stage(op_name: &str) -> Option<crate::words::Stage> {
 }
 
 /// Whether the operator called `op_name` appears in the default explorer-facing catalogue
-/// (`operations.json`, `arc operation list`, and `arc operation search`).
+/// (`src/operations.json` and `arc operation search`).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn explorer_facing(op_name: &str) -> bool {
     described(op_name).is_some_and(|d| d.explorer_facing)
@@ -3209,10 +3209,6 @@ mod with_schema_tests {
             assert!(
                 description(op).is_some(),
                 "operator `{op}` is in the catalogue but has no description — add it to DESCRIBED"
-            );
-            assert!(
-                stage(op).is_some(),
-                "operator `{op}` is in the catalogue but has no stage"
             );
         }
         for described in DESCRIBED {

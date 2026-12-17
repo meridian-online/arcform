@@ -1,25 +1,30 @@
-//! What each operation arc holds is called: its title, the one sentence saying
-//! what an analyst gets from it, and the words other tools use for it; and the
-//! [`Stage`] of the analyst's work it belongs to.
+//! What each SQL operation and explorer-facing operator arc holds is called:
+//! its title, the one sentence saying what an analyst gets from it, its
+//! [`OperationKind`], and the words other tools use for it; and the [`Stage`]
+//! of the analyst's work each operation or operator belongs to.
 //!
-//! The words come from Meridian's operation catalogue, which publishes them as
-//! `operations.json`. arc embeds a copy of that file, so a build answers with no
-//! network and no catalogue checkout, and [`landscape_commit`] names the
-//! catalogue commit the copy was taken from. To take a newer copy, replace
-//! `src/operations.json` with the catalogue's and run the tests: they hold each
-//! operation arc holds to exactly one entry.
+//! `src/operations.json` holds the SQL-operation extract published by
+//! Meridian's operation catalogue together with arc's own `kind: "operator"`
+//! entries for explorer-facing operators. arc embeds that file so a build
+//! answers with no network and no catalogue checkout, and [`landscape_commit`]
+//! names the catalogue commit the SQL extract was taken from. When refreshing
+//! the SQL extract from a newer catalogue export, keep the `kind: "operator"`
+//! entries and run the tests: they hold every SQL operation and every
+//! explorer-facing operator arc holds to exactly one entry of its kind, and
+//! keep internal operators out of the default catalogue.
 //!
-//! The stage is arc's own, not the catalogue's: each operation declares it in
-//! arc's operation catalogue, so an operation cannot be added without one.
+//! The stage is arc's own, not the catalogue's: each SQL operation declares it
+//! in arc's operation catalogue and each operator declares it in `DESCRIBED`
+//! (`src/operator.rs`), so neither can be added without one.
 //!
-//! An alias is for finding an operation only. An operation is still recorded,
-//! described and looked up by its exact long name, and no alias is ever written
-//! into a Protocol.
+//! An alias is for finding an operation or operator only. Each is still
+//! recorded, described and looked up by its exact long name, and no alias is
+//! ever written into a Protocol.
 //!
-//! The module also holds the one matcher that finds an operation from a text:
-//! [`rank`] places a query against one operation in six tiers, and [`search`]
-//! lists every operation a query finds, best first. The palette and an agent
-//! searching arc read the same answer.
+//! The module also holds the one matcher that finds an operation or operator
+//! from a text: [`rank`] places a query against one candidate in six tiers, and
+//! [`search`] lists every catalogue entry a query finds, best first. The
+//! palette and an agent searching arc read the same answer.
 //!
 //! This module is published, and compiled with no feature, so a sibling tool
 //! linking arc with `default-features = false` reads the same words arc does.
@@ -236,10 +241,11 @@ impl<'a> From<&'a OperationWords> for Candidate<'a> {
     }
 }
 
-/// An operation a query found, and how.
+/// An operation or explorer-facing operator a query found, and how.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub long_name: &'static str,
+    pub kind: OperationKind,
     pub title: &'static str,
     /// The operation's one sentence, which [`Hit::detail`] reads for a title or
     /// sentence match.
@@ -267,9 +273,10 @@ impl Hit {
     }
 
     /// The hit as `arc operation search --json` and `arc mcp`'s
-    /// `operation_search` give it: `long_name`, `title`, `tier` and `matched`
-    /// (`title`, `long_name`, `alias` or `sentence`), and for an alias its
-    /// `word`, with `source` only where the alias has one.
+    /// `operation_search` give it: `long_name`, `kind` (`operation` or
+    /// `operator`), `title`, `tier` and `matched` (`title`, `long_name`,
+    /// `alias` or `sentence`), and for an alias its `word`, with `source` only
+    /// where the alias has one.
     pub fn to_json(&self) -> serde_json::Value {
         let matched = match &self.rank.matched {
             Matched::Title => "title",
@@ -279,6 +286,7 @@ impl Hit {
         };
         let mut hit = serde_json::json!({
             "long_name": self.long_name,
+            "kind": self.kind.name(),
             "title": self.title,
             "tier": self.rank.tier,
             "matched": matched,
@@ -414,6 +422,7 @@ pub fn search(query: &str) -> Vec<Hit> {
         .into_iter()
         .map(|(words, rank)| Hit {
             long_name: &words.long_name,
+            kind: words.kind,
             title: &words.title,
             sentence: &words.sentence,
             rank,
@@ -932,6 +941,19 @@ mod tests {
             ranked("parquet export", "parquet_export").expect("parquet export matches tier 1");
         assert_eq!(whole.tier, 1);
         assert_eq!(whole.matched, Matched::LongName);
+    }
+
+    #[test]
+    fn search_hits_carry_operation_or_operator_kind() {
+        let op_hits = search_json("parquet export");
+        let first_op = &op_hits.as_array().expect("json array")[0];
+        assert_eq!(first_op["long_name"], "parquet_export");
+        assert_eq!(first_op["kind"], "operator");
+
+        let sql_hits = search_json("fill-nulls");
+        let first_sql = &sql_hits.as_array().expect("json array")[0];
+        assert_eq!(first_sql["long_name"], "fill-nulls");
+        assert_eq!(first_sql["kind"], "operation");
     }
 
     #[test]
