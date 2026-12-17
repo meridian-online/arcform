@@ -67,7 +67,8 @@ Read the operator's `with:` before recording it, and pass it as JSON. `operator_
 | --- | --- | --- |
 | The operator's `with:` schema | `arc operator describe <operator>` | `operator_describe` with `operator` |
 | Validate a candidate `with:` block before recording | `arc operator check <operator> --with '<json>' --json` | `operator_check` with `operator`, `with` |
-| Record it | `arc operator record <operator> --name <step> --with '<json>' --description "<why>" --dir <dir>` | `operator_record` with `operator`, `name`, `with`, `description`, `dir` |
+| Record it (accepts `name` or `name@<semver>`) | `arc operator record <operator> --name <step> --with '<json>' --description "<why>" --dir <dir>` | `operator_record` with `operator`, `name`, `with`, `description`, `dir` |
+| Update an existing operator step's `with:` (and optional `description:`) in place | `arc operator update --step <step> --with '<json>' --description "<why>" --dir <dir>` (omit `--description` to keep existing; pass `--clear-description` to clear) | `operator_update` with `step`, `with`, `description`, `dir` (omit `description` to keep, pass null to clear) |
 | Change one value of its `with:` | `arc edit-protocol --dir <dir> replace 'steps[name=<step>].with.<key>' <value>` | `protocol_edit` with `edit`, `path`, `value`, `dir` |
 
 An operator's output file is declared by the operator, so do not add a `produces:` for it: a step that reads the file depends on its path. A fetch that should not re-download on every run takes a precondition, as brewtrend's do:

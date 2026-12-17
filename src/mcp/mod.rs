@@ -80,7 +80,9 @@ const INSTRUCTIONS: &str = "Use arc whenever the user asks a question about tabu
     beside its operator's description and data bounds, and protocol_read reads a Protocol's \
     steps, statements and asset graph without running anything. Record: protocol_create makes a \
     Protocol, then sql_record, operation_record and operator_record add a step each, an \
-    operator's `with:` checked against its schema; sql_rewrite rewrites a SQL step's model in \
+    operator's `with:` checked against its schema and typed config; operator_update updates an \
+    existing operator step's `with:` (and optional `description:`) in place preserving comments; \
+    sql_rewrite rewrites a SQL step's model in \
     place; protocol_edit changes one thing in the spec, \
     and protocol_write_file writes a table schema, a chart, a dashboard or the README. Run: protocol_run \
     runs the Protocol and returns its Protocol+Run contract, and run_checks reads a run's \
@@ -529,6 +531,7 @@ mod tests {
         for name in [
             "protocol_run",
             "protocol_edit",
+            "operator_update",
             "sql_rewrite",
             "history_restore",
             "protocol_write_file",
@@ -620,6 +623,7 @@ mod tests {
             "operation_record",
             "operation_read",
             "operator_record",
+            "operator_update",
             "sql_recognise",
             "protocol_edit",
             "history_list",
@@ -644,7 +648,7 @@ mod tests {
                 "missing tool `{expected}` in {names:?}"
             );
         }
-        assert_eq!(names.len(), 32, "unexpected tool set: {names:?}");
+        assert_eq!(names.len(), 33, "unexpected tool set: {names:?}");
         // Every tool advertises an object input schema.
         for tool in listed["tools"].as_array().unwrap() {
             assert!(tool["description"].is_string());
@@ -701,6 +705,30 @@ mod tests {
     }
 
     #[test]
+    fn operator_update_reachable_through_tools_call() {
+        // Call against an empty directory so no history snapshot is written to
+        // the user's default history root; full write + history parity is
+        // verified end-to-end in `tests/operator_record.rs` with an isolated
+        // `ARCFORM_HISTORY_DIR`.
+        let empty = tempfile::tempdir().unwrap();
+        let result = tools_call(&json!({
+            "name": "operator_update",
+            "arguments": {
+                "dir": empty.path().to_str().unwrap(),
+                "step": "project",
+                "with": { "input": "a", "out": "b" }
+            }
+        }))
+        .expect("operator_update is registered");
+        assert_eq!(result["isError"], true, "{result}");
+        let msg = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(
+            !msg.contains("unknown tool"),
+            "operator_update should be dispatched, got: {msg}"
+        );
+    }
+
+    #[test]
     fn operation_describe_reachable_through_tools_call() {
         let listed = tools_call(&json!({ "name": "operation_describe", "arguments": {} }))
             .expect("operation_describe is registered");
@@ -744,6 +772,7 @@ mod tests {
             "operation_describe",
             "operation_record",
             "operator_record",
+            "operator_update",
             "protocol_edit",
             "history_list",
             "history_restore",

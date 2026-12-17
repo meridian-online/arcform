@@ -2012,6 +2012,233 @@ pub(crate) fn step_extensions_edits(
     }
 }
 
+/// How [`step_operator_update_edits`] updates a step's `description:` key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepDescriptionEdit<'a> {
+    /// Leave any existing `description:` untouched.
+    Keep,
+    /// Set or replace `description:` using `block` in block-mapping steps and
+    /// `flow` (always quoted so commas and braces cannot break flow syntax) in
+    /// flow-mapping steps.
+    Set { block: &'a str, flow: &'a str },
+    /// Remove `description:` if present.
+    Clear,
+}
+
+/// The [`SpecEdit`]s that rewrite `step_name`'s `with:` mapping (and optionally
+/// update or clear its `description:` key) while leaving every surrounding byte
+/// of `text` verbatim.
+///
+/// For a block-mapping step, `with` is formatted as an indented block mapping
+/// matching the step's own indentation (or `{}` when empty); for a flow-mapping
+/// step, `with` is formatted as an inline flow mapping. When `description` is
+/// [`StepDescriptionEdit::Clear`], the key is deleted from a block mapping
+/// (unless it shares the sequence `- ` line, or sits inside a flow mapping, in
+/// which case its value is replaced with `null` so the step remains valid YAML
+/// and reloads with `description: None`).
+pub(crate) fn step_operator_update_edits(
+    text: &str,
+    step_name: &str,
+    with: &serde_json::Value,
+    description: StepDescriptionEdit<'_>,
+) -> Result<Vec<SpecEdit>> {
+    let step_path = vec![
+        PathPart::Key("steps".to_string()),
+        PathPart::Named(step_name.to_string()),
+    ];
+    let resolved_step = names_resolved(text, &step_path)?;
+    let mut resolved_with = resolved_step.clone();
+    resolved_with.push(PathPart::Key("with".to_string()));
+    let mut named_with = step_path.clone();
+    named_with.push(PathPart::Key("with".to_string()));
+
+    let mut resolved_desc = resolved_step.clone();
+    resolved_desc.push(PathPart::Key("description".to_string()));
+    let mut named_desc = step_path.clone();
+    named_desc.push(PathPart::Key("description".to_string()));
+
+    let doc = parse(text)?;
+    let step_feature = doc
+        .query_exact(&route_of(&resolved_step))
+        .map_err(|e| target_err(&step_path, e))?
+        .ok_or_else(|| target_err(&step_path, "step mapping has no value"))?;
+
+    let has_with = doc.query_exists(&route_of(&resolved_with));
+    let with_is_bare = has_with && matches!(doc.query_exact(&route_of(&resolved_with)), Ok(None));
+    let has_desc = doc.query_exists(&route_of(&resolved_desc));
+    let desc_is_bare = has_desc && matches!(doc.query_exact(&route_of(&resolved_desc)), Ok(None));
+
+    let mut edits = Vec::new();
+    match step_feature.kind() {
+        yamlpath::FeatureKind::FlowMapping => {
+            let flow = serde_json::to_string(with).map_err(|e| {
+                target_err(
+                    &named_with,
+                    format!("`with` cannot be formatted as YAML: {e}"),
+                )
+            })?;
+            if has_with {
+                edits.push(SpecEdit::Replace {
+                    path: named_with,
+                    value: if with_is_bare {
+                        format!(" {flow}")
+                    } else {
+                        flow
+                    },
+                });
+            } else {
+                edits.push(SpecEdit::Add {
+                    path: step_path.clone(),
+                    key: "with".to_string(),
+                    value: flow,
+                });
+            }
+            match description {
+                StepDescriptionEdit::Keep => {}
+                StepDescriptionEdit::Set { flow: scalar, .. } => {
+                    if has_desc {
+                        edits.push(SpecEdit::Replace {
+                            path: named_desc,
+                            value: if desc_is_bare {
+                                format!(" {scalar}")
+                            } else {
+                                scalar.to_string()
+                            },
+                        });
+                    } else {
+                        edits.push(SpecEdit::Add {
+                            path: step_path,
+                            key: "description".to_string(),
+                            value: scalar.to_string(),
+                        });
+                    }
+                }
+                StepDescriptionEdit::Clear => {
+                    if has_desc {
+                        edits.push(SpecEdit::Replace {
+                            path: named_desc,
+                            value: if desc_is_bare {
+                                " null".to_string()
+                            } else {
+                                "null".to_string()
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        yamlpath::FeatureKind::BlockMapping => {
+            let (start, end) = element_span_at(text, &doc, &resolved_step)?;
+            let child_indent =
+                block_child_indent(text, start, end, step_feature.location.byte_span.0);
+            let is_empty = with.as_object().is_some_and(|map| map.is_empty());
+            if is_empty {
+                if has_with {
+                    edits.push(SpecEdit::Replace {
+                        path: named_with,
+                        value: if with_is_bare {
+                            " {}".to_string()
+                        } else {
+                            "{}".to_string()
+                        },
+                    });
+                } else {
+                    edits.push(SpecEdit::Add {
+                        path: step_path.clone(),
+                        key: "with".to_string(),
+                        value: "{}".to_string(),
+                    });
+                }
+            } else {
+                let with_yaml = serde_yaml::to_string(with).map_err(|e| {
+                    target_err(
+                        &named_with,
+                        format!("`with` cannot be written as YAML: {e}"),
+                    )
+                })?;
+                let value_indent = " ".repeat(child_indent + 2);
+                let mut block_value = String::new();
+                for line in with_yaml.lines() {
+                    block_value.push('\n');
+                    if !line.is_empty() {
+                        block_value.push_str(&value_indent);
+                        block_value.push_str(line);
+                    }
+                }
+                if has_with {
+                    edits.push(SpecEdit::Replace {
+                        path: named_with,
+                        value: block_value,
+                    });
+                } else {
+                    edits.push(SpecEdit::Add {
+                        path: step_path.clone(),
+                        key: "with".to_string(),
+                        value: String::new(),
+                    });
+                    edits.push(SpecEdit::Replace {
+                        path: named_with,
+                        value: block_value,
+                    });
+                }
+            }
+            match description {
+                StepDescriptionEdit::Keep => {}
+                StepDescriptionEdit::Set { block: scalar, .. } => {
+                    if has_desc {
+                        edits.push(SpecEdit::Replace {
+                            path: named_desc,
+                            value: if desc_is_bare {
+                                format!(" {scalar}")
+                            } else {
+                                scalar.to_string()
+                            },
+                        });
+                    } else {
+                        edits.push(SpecEdit::Add {
+                            path: step_path,
+                            key: "description".to_string(),
+                            value: scalar.to_string(),
+                        });
+                    }
+                }
+                StepDescriptionEdit::Clear => {
+                    if has_desc {
+                        let on_dash_line = doc
+                            .query_key_only(&route_of(&resolved_desc))
+                            .ok()
+                            .is_some_and(|key| {
+                                let anchor = key.location.byte_span.0;
+                                let prefix = &text[line_start(text, anchor)..anchor];
+                                let stripped = prefix.trim_start_matches(' ');
+                                stripped == "- " || stripped == "-"
+                            });
+                        if on_dash_line {
+                            edits.push(SpecEdit::Replace {
+                                path: named_desc,
+                                value: if desc_is_bare {
+                                    " null".to_string()
+                                } else {
+                                    "null".to_string()
+                                },
+                            });
+                        } else {
+                            edits.push(SpecEdit::Delete { path: named_desc });
+                        }
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(target_err(
+                &step_path,
+                format!("cannot update operator step on a {other:?}; the step must be a mapping"),
+            ));
+        }
+    }
+    Ok(edits)
+}
+
 /// The indentation for a new key in the block mapping spanning
 /// `[start, end)`: the column of its keys. When the first key sits on the
 /// element's own line — a sequence item's `- key:` — that key's column is the
