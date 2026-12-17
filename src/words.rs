@@ -141,19 +141,21 @@ static EXTRACT: LazyLock<Extract> = LazyLock::new(|| {
     extract
 });
 
-/// Every operation's words, in the catalogue's order.
+/// Every SQL operation's and explorer-facing operator's words, in the
+/// embedded catalogue's order.
 pub fn operations() -> &'static [OperationWords] {
     &EXTRACT.operations
 }
 
-/// The words of the operation called `long_name`, or `None` when the catalogue
-/// holds no operation by that name. The match is exact, as a long name's is
-/// everywhere in arc.
+/// The words of the SQL operation or explorer-facing operator called
+/// `long_name`, or `None` when the embedded catalogue holds no entry by that
+/// name (including internal operators). The match is exact, as a long name's
+/// is everywhere in arc.
 pub fn of(long_name: &str) -> Option<&'static OperationWords> {
     operations().iter().find(|op| op.long_name == long_name)
 }
 
-/// The catalogue commit the embedded words were taken from.
+/// The catalogue commit the embedded SQL-operation words were taken from.
 pub fn landscape_commit() -> &'static str {
     &EXTRACT.landscape_commit
 }

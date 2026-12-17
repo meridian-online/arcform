@@ -372,7 +372,7 @@ pub enum Commands {
     /// `step_describe` (what an operator step is given beside its operator's
     /// description and data bounds),
     /// `operation_describe` (the SQL operations arc holds, and what one takes),
-    /// `operation_search` (the operations a word finds, and how each matched),
+    /// `operation_search` (the SQL operations and explorer-facing operators a word finds, with each hit's `kind` and how it matched),
     /// `operation_record` (record an operation as a step of a Protocol),
     /// `operation_read` (what a recorded step's operation and arguments were),
     /// `operator_record` (record an operator step, its `with:` checked against the
@@ -1102,16 +1102,16 @@ pub enum OperationCmd {
         /// operator's name, as a step's `op:` names it.
         long_name: String,
     },
-    /// Print the operations a text finds, best first, each with how it matched:
-    /// its title, its long name, another tool's word for it, or its sentence.
-    /// Finds an operation by the words an explorer or another tool uses; record it
-    /// by the long name this prints.
+    /// Print the SQL operations and explorer-facing operators a text finds, best
+    /// first, each with how it matched: its title, its long name, another tool's
+    /// word for it, or its sentence. Each JSON hit carries `kind` (`operation`
+    /// for `arc operation record`, `operator` for `arc operator record`).
     Search {
-        /// The text to search for, such as `keep only` or `fill_null`.
+        /// The text to search for, such as `keep only`, `fill_null` or `write_parquet`.
         text: String,
 
-        /// Print a JSON array of `long_name`, `title`, `tier`, `matched` and,
-        /// for an alias, `word` and `source`, instead of text.
+        /// Print a JSON array of `long_name`, `kind`, `title`, `tier`, `matched`
+        /// and, for an alias, `word` and `source`, instead of text.
         #[arg(long)]
         json: bool,
     },
@@ -4382,10 +4382,11 @@ fn operation_describe(name: &str, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-/// Execute `arc operation search`: each operation `text` finds, best first, as
-/// one line of its title and how it matched, or as the JSON array
-/// `words::search_json` gives. A text that finds nothing prints no line, or
-/// `[]`, and succeeds.
+/// Execute `arc operation search`: each SQL operation or explorer-facing
+/// operator `text` finds, best first, as one line of its title and how it
+/// matched, or as the JSON array `words::search_json` gives (carrying each
+/// hit's `kind`). A text that finds nothing prints no line, or `[]`, and
+/// succeeds.
 fn operation_search(text: &str, json: bool, out: &mut impl Write) -> Result<()> {
     if json {
         writeln!(out, "{:#}", crate::words::search_json(text))?;
