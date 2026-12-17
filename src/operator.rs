@@ -1044,13 +1044,13 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                     "type": "string",
                     "enum": convert_charset::CANONICAL_CHARSETS,
                     "default": "utf-8",
-                    "description": "Source character set (WHATWG Encoding Standard canonical name; manifests also accept standard aliases such as `latin1`, `iso-8859-1`, `cp1252`, `sjis`, `utf8`). Non-UTF-8 inputs must be `BLOB`; `utf-8` accepts `VARCHAR` or `BLOB`."
+                    "description": "Source character set (canonical lowercase WHATWG Encoding Standard name, e.g. `utf-8`, `windows-1252`, `shift_jis`, `utf-16le`). Non-UTF-8 inputs must be `BLOB`; `utf-8` accepts `VARCHAR` or `BLOB`."
                 },
                 "to": {
                     "type": "string",
                     "enum": convert_charset::CANONICAL_CHARSETS,
                     "default": "utf-8",
-                    "description": "Target character set (WHATWG Encoding Standard canonical name). `utf-8` writes `VARCHAR`; any other character set writes `BLOB`."
+                    "description": "Target character set (canonical lowercase WHATWG Encoding Standard name). `utf-8` writes `VARCHAR`; any other character set writes `BLOB`."
                 },
                 "on_error": {
                     "type": "string",

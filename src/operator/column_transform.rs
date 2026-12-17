@@ -153,12 +153,44 @@ pub(crate) fn rewrite_column<A, F>(
     as_col: Option<&str>,
     allow_source: A,
     target_type: TargetColumnType,
+    transform: F,
+) -> Result<usize>
+where
+    A: FnOnce(&str, &str) -> std::result::Result<SourceColumnType, String>,
+    F: FnMut(usize, SourceValue) -> std::result::Result<TargetValue, String>,
+{
+    rewrite_column_with_chunk_size(
+        op,
+        db_path,
+        input,
+        output,
+        column,
+        as_col,
+        allow_source,
+        target_type,
+        CHUNK_SIZE,
+        transform,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_column_with_chunk_size<A, F>(
+    op: &str,
+    db_path: &Path,
+    input: &str,
+    output: &str,
+    column: &str,
+    as_col: Option<&str>,
+    allow_source: A,
+    target_type: TargetColumnType,
+    chunk_size: i64,
     mut transform: F,
 ) -> Result<usize>
 where
     A: FnOnce(&str, &str) -> std::result::Result<SourceColumnType, String>,
     F: FnMut(usize, SourceValue) -> std::result::Result<TargetValue, String>,
 {
+    debug_assert!(chunk_size > 0);
     let step_err = |msg: String| Error::StepFailed {
         step: String::new(),
         code: 1,
@@ -247,7 +279,7 @@ where
         // 5. Transform the column in bounded chunks and stream into the temp output table.
         let mut start: i64 = 1;
         while start <= total_rows {
-            let end = (start + CHUNK_SIZE - 1).min(total_rows);
+            let end = (start + chunk_size - 1).min(total_rows);
             let mut batch: Vec<(i64, TargetValue)> = Vec::with_capacity((end - start + 1) as usize);
             {
                 let mut stmt = conn
@@ -360,5 +392,116 @@ where
             let _ = conn.execute_batch("ROLLBACK;");
             Err(step_err(msg))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrite_column_crosses_chunk_boundaries_without_dropping_or_duplicating_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("chunks.duckdb");
+        {
+            let conn = crate::scratch_duckdb::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE src (id INTEGER, label VARCHAR);
+                 INSERT INTO src VALUES
+                   (1, 'one'),
+                   (2, 'two'),
+                   (3, 'three'),
+                   (4, 'four'),
+                   (5, 'five');",
+            )
+            .unwrap();
+        }
+
+        // Odd count across 3 chunks: [1,2], [3,4], [5].
+        let seen = rewrite_column_with_chunk_size(
+            "test_op",
+            &db,
+            "src",
+            "out_odd",
+            "label",
+            None,
+            |_, _| Ok(SourceColumnType::Varchar),
+            TargetColumnType::Varchar,
+            2,
+            |row_idx, cell| match cell {
+                SourceValue::Varchar(Some(s)) => Ok(TargetValue::Varchar(Some(format!(
+                    "{row_idx}:{}",
+                    s.to_ascii_uppercase()
+                )))),
+                SourceValue::Varchar(None) => Ok(TargetValue::Varchar(None)),
+                SourceValue::Blob(_) => unreachable!(),
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, 5);
+
+        // Exact multiple across 2 chunks: [1,2], [3,4].
+        {
+            let conn = crate::scratch_duckdb::open(&db).unwrap();
+            conn.execute_batch("CREATE TABLE src4 AS SELECT * FROM src WHERE id <= 4;")
+                .unwrap();
+        }
+        let seen4 = rewrite_column_with_chunk_size(
+            "test_op",
+            &db,
+            "src4",
+            "out_even",
+            "label",
+            Some("upper_label"),
+            |_, _| Ok(SourceColumnType::Varchar),
+            TargetColumnType::Varchar,
+            2,
+            |row_idx, cell| match cell {
+                SourceValue::Varchar(Some(s)) => Ok(TargetValue::Varchar(Some(format!(
+                    "{row_idx}:{}",
+                    s.to_ascii_uppercase()
+                )))),
+                SourceValue::Varchar(None) => Ok(TargetValue::Varchar(None)),
+                SourceValue::Blob(_) => unreachable!(),
+            },
+        )
+        .unwrap();
+        assert_eq!(seen4, 4);
+
+        let conn = crate::scratch_duckdb::open(&db).unwrap();
+        let rows_odd: Vec<(i32, String)> = conn
+            .prepare("SELECT id, label FROM out_odd")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows_odd,
+            vec![
+                (1, "1:ONE".to_string()),
+                (2, "2:TWO".to_string()),
+                (3, "3:THREE".to_string()),
+                (4, "4:FOUR".to_string()),
+                (5, "5:FIVE".to_string()),
+            ]
+        );
+
+        let rows_even: Vec<(i32, String, String)> = conn
+            .prepare("SELECT id, label, upper_label FROM out_even")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows_even,
+            vec![
+                (1, "one".to_string(), "1:ONE".to_string()),
+                (2, "two".to_string(), "2:TWO".to_string()),
+                (3, "three".to_string(), "3:THREE".to_string()),
+                (4, "four".to_string(), "4:FOUR".to_string()),
+            ]
+        );
     }
 }

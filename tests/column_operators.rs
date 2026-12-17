@@ -104,7 +104,7 @@ steps:
       output: decoded_notes
       column: raw_note
       as: note
-      from: latin1
+      from: windows-1252
       to: utf-8
       on_error: fail
   - name: encode_utf16le

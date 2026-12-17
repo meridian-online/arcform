@@ -18,11 +18,8 @@ use crate::operator::{OpAssets, OpContext, Operator};
 
 const NAME: &str = "convert_charset";
 
-/// Canonical WHATWG Encoding Standard names exposed in the operator's JSON Schema enum.
-///
-/// Manifest loading also accepts any WHATWG label alias supported by
-/// [`encoding_rs::Encoding::for_label`] (for example `latin1`, `iso-8859-1`, `cp1252`,
-/// `utf8`, `sjis`, `utf-16`) while refusing the WHATWG `replacement` pseudo-encoding.
+/// Canonical lowercase WHATWG Encoding Standard names accepted by `convert_charset@1`
+/// and exposed in its JSON Schema enum.
 pub(crate) const CANONICAL_CHARSETS: &[&str] = &[
     "utf-8",
     "windows-1252",
@@ -111,19 +108,31 @@ pub(crate) struct ConvertCharsetConfig {
     pub(crate) on_error: CharsetOnError,
 }
 
-/// Resolve a character set label via the WHATWG Encoding Standard, refusing unknown
-/// names and the `replacement` pseudo-encoding.
+/// Resolve a canonical lowercase WHATWG Encoding Standard label, refusing aliases,
+/// unknown names, and the `replacement` pseudo-encoding so manifest load and
+/// `operator_record` (`check_with`) enforce the exact same set.
 pub(crate) fn resolve_encoding(field: &str, label: &str) -> Result<&'static encoding_rs::Encoding> {
     let trimmed = label.trim();
     let enc = encoding_rs::Encoding::for_label(trimmed.as_bytes()).ok_or_else(|| {
         Error::ManifestValidation(format!(
             "{NAME}: unknown character set '{label}' in `{field}` \
-             (expected a WHATWG encoding label such as 'utf-8', 'windows-1252', 'shift_jis', or 'utf-16le')"
+             (expected a canonical WHATWG encoding name such as 'utf-8', 'windows-1252', 'shift_jis', or 'utf-16le')"
         ))
     })?;
     if enc == encoding_rs::REPLACEMENT {
         return Err(Error::ManifestValidation(format!(
             "{NAME}: unsupported replacement-only character set '{label}' in `{field}`"
+        )));
+    }
+    if !CANONICAL_CHARSETS.contains(&label) {
+        let canonical = enc.name().to_ascii_lowercase();
+        if CANONICAL_CHARSETS.contains(&canonical.as_str()) {
+            return Err(Error::ManifestValidation(format!(
+                "{NAME}: `{field}` must use the canonical WHATWG name '{canonical}' instead of '{label}'"
+            )));
+        }
+        return Err(Error::ManifestValidation(format!(
+            "{NAME}: unsupported character set '{label}' in `{field}`"
         )));
     }
     Ok(enc)
@@ -390,25 +399,24 @@ mod tests {
     }
 
     #[test]
-    fn aliases_resolve_and_replacement_or_unknown_are_refused() {
-        assert_eq!(
-            resolve_encoding("from", "latin1").unwrap(),
-            encoding_rs::WINDOWS_1252
-        );
-        assert_eq!(
-            resolve_encoding("from", "iso-8859-1").unwrap(),
-            encoding_rs::WINDOWS_1252
-        );
-        assert_eq!(
-            resolve_encoding("from", "utf8").unwrap(),
-            encoding_rs::UTF_8
-        );
-        assert_eq!(
-            resolve_encoding("from", "sjis").unwrap(),
-            encoding_rs::SHIFT_JIS
-        );
+    fn non_canonical_aliases_and_unknown_or_replacement_charsets_are_refused() {
+        let err = resolve_encoding("from", "latin1").unwrap_err().to_string();
+        assert!(err.contains("windows-1252"), "{err}");
+
+        let err = resolve_encoding("from", "iso-8859-1")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("windows-1252"), "{err}");
+
+        let err = resolve_encoding("from", "UTF-8").unwrap_err().to_string();
+        assert!(err.contains("utf-8"), "{err}");
+
+        let err = resolve_encoding("from", "sjis").unwrap_err().to_string();
+        assert!(err.contains("shift_jis"), "{err}");
+
         assert!(resolve_encoding("from", "not-a-charset").is_err());
         assert!(resolve_encoding("from", "hz-gb-2312").is_err());
+        assert!(resolve_encoding("from", "x-user-defined").is_err());
     }
 
     #[test]
