@@ -9624,6 +9624,11 @@ fn operation_model_for(op: &Operation, request: &OperationRequest) -> Result<Ope
 /// The refusal of a request for an operation arc does not hold, naming those it
 /// does.
 fn not_held(long_name: &str) -> Error {
+    if crate::operator::with_schema(long_name).is_some() {
+        return refused(format!(
+            "`{long_name}` is an operator (`kind: \"operator\"`), not a SQL operation; record it with `arc operator record` (or MCP `operator_record`)"
+        ));
+    }
     let held: Vec<&str> = CATALOGUE.iter().map(|op| op.long_name).collect();
     refused(format!(
         "no operation called `{long_name}`; the operations arc holds are {}",
@@ -12071,6 +12076,21 @@ mod tests {
     // at an earlier read that holds columns, and `min_items` on a list alone. An
     // operation reads nothing, or reads first one required table called `table`,
     // which `on` fills; an operator may read nothing.
+    #[test]
+    fn not_held_points_operator_names_at_operator_record() {
+        let err = not_held("parquet_export");
+        let msg = err.to_string();
+        assert!(msg.contains("arc operator record"), "{msg}");
+        assert!(msg.contains("operator_record"), "{msg}");
+
+        let unknown = not_held("no-such-op").to_string();
+        assert!(
+            unknown.contains("no operation called `no-such-op`"),
+            "{unknown}"
+        );
+        assert!(unknown.contains("filter-rows"), "{unknown}");
+    }
+
     #[test]
     fn every_description_names_each_role_once_in_the_one_shape() {
         for name in described_names() {

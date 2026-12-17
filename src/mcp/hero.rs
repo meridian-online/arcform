@@ -632,7 +632,7 @@ fn operation_record_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "operation": { "type": "string", "description": "The operation's long name (e.g. filter-rows), as operation_describe lists them." },
+            "operation": { "type": "string", "description": "The SQL operation's long name (e.g. filter-rows), an entry with `kind: \"operation\"` in operation_describe's listing; record operators (`kind: \"operator\"`) with operator_record." },
             "on": { "type": "string", "description": "The table the operation is applied to, one a step of the Protocol makes: shorthand for `reads.table`, so give one or the other." },
             "reads": { "type": "object", "description": "Each role the operation reads, as operation_describe lists them, to a table name or a list of names; `table` may be given as `on` instead.", "additionalProperties": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] } },
             "name": { "type": "string", "description": "The new step's name, which is also the name of the table it makes." },

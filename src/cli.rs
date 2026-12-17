@@ -1117,11 +1117,13 @@ pub enum OperationCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Record an operation as a new step at the end of a protocol: a generated
-    /// model under `models/` and a step in arcform.yaml naming it. Runs nothing;
-    /// `arc run` runs the step.
+    /// Record a SQL operation as a new step at the end of a protocol: a generated
+    /// model under `models/` and a step in arcform.yaml naming it. Accepts entries
+    /// with `kind: "operation"` from `arc operation list --json` (record operators
+    /// with `arc operator record`). Runs nothing; `arc run` runs the step.
     Record {
-        /// The operation's long name, as listed by `arc operation list`.
+        /// The SQL operation's long name (entries with `kind: "operation"` in
+        /// `arc operation list --json`; record operators with `arc operator record`).
         long_name: String,
 
         /// The table the operation is applied to, one a step of the protocol makes:
