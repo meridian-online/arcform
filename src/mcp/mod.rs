@@ -722,6 +722,33 @@ mod tests {
             result["structuredContent"]["models"]["models/s1.sql"],
             "SELECT 1 AS a;\n"
         );
+
+        // Non-boolean `models` or non-string `dir` is refused by name.
+        let bad_models = tools_call(&json!({
+            "name": "protocol_spec",
+            "arguments": { "dir": dir.path().to_str().unwrap(), "models": "yes" }
+        }))
+        .unwrap();
+        assert_eq!(bad_models["isError"], true);
+        assert!(
+            bad_models["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("`models`")
+        );
+
+        let bad_dir = tools_call(&json!({
+            "name": "protocol_spec",
+            "arguments": { "dir": 7 }
+        }))
+        .unwrap();
+        assert_eq!(bad_dir["isError"], true);
+        assert!(
+            bad_dir["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("`dir`")
+        );
     }
 
     #[test]

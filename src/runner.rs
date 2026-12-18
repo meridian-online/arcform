@@ -5927,6 +5927,52 @@ mod run_log_upload_tests {
             v["steps"][1]["status"]["error"],
             "the step failed; the local run log holds the error message"
         );
+
+        // Explicit JSON null error fields stay null rather than becoming the placeholder.
+        let with_nulls = serde_json::json!({
+            "run": { "outcome": "success", "error": null },
+            "steps": [{ "name": "ok", "status": { "state": "success", "error": null } }]
+        })
+        .to_string();
+        let out_nulls = public_record(with_nulls.as_bytes(), dir.path(), &[], true).unwrap();
+        let v_nulls: serde_json::Value = serde_json::from_slice(&out_nulls).unwrap();
+        assert_eq!(v_nulls["run"]["error"], serde_json::Value::Null);
+        assert_eq!(
+            v_nulls["steps"][0]["status"]["error"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn step_error_text_formats_empty_stderr_strips_ansi_and_scrubs_secrets() {
+        let scrubber =
+            crate::secrets::SecretScrubber::new(vec!["super-secret-token-value".to_string()]);
+
+        let empty_stderr = Error::StepFailed {
+            step: "load".into(),
+            code: 2,
+            stderr: "   \n".into(),
+        };
+        assert_eq!(
+            step_error_text(&empty_stderr, &scrubber),
+            "step 'load' failed (exit code 2)"
+        );
+
+        let noisy = Error::StepFailed {
+            step: "load".into(),
+            code: 1,
+            stderr: "\x1b[31mfailed with super-secret-token-value\x1b[0m\n\n".into(),
+        };
+        let formatted = step_error_text(&noisy, &scrubber);
+        assert_eq!(
+            formatted,
+            "step 'load' failed (exit code 1):\nfailed with ***REDACTED***"
+        );
+
+        let other = Error::StepTimeout {
+            step: "slow".into(),
+        };
+        assert_eq!(step_error_text(&other, &scrubber), "step 'slow' timed out");
     }
 
     /// With samples off, a sample cell holding a dotenv secret is emptied before the secret
@@ -12850,6 +12896,74 @@ steps:
             lines2
                 .iter()
                 .any(|l| l["step"] == "dir_step" && l["state"] == "failed")
+        );
+
+        // 3. Pipeline timeout before a check step starts (`PipelineTimeout`).
+        let timeout_dir = tempfile::tempdir().unwrap();
+        let timeout_yaml = "\
+name: test
+timeout_sec: 0.000000001
+steps:
+  - name: timeout_check
+    check: checks/ok.sql
+    risk: check timed out before running
+";
+        setup_project(
+            timeout_dir.path(),
+            timeout_yaml,
+            &[("checks/ok.sql", "SELECT 1;\n")],
+        );
+        let engine3 = MockEngine::new();
+        let state3 = MockStateBackend::new();
+        let err3 = run(timeout_dir.path(), &engine3, &state3, false).unwrap_err();
+        assert!(matches!(err3, Error::PipelineTimeout { .. }), "{err3:?}");
+        assert_eq!(
+            state3.runs.borrow()[0]
+                .1
+                .as_ref()
+                .map(|(_, outcome)| outcome.as_str()),
+            Some("timeout")
+        );
+        let contract3: Contract = serde_json::from_str(
+            &std::fs::read_to_string(timeout_dir.path().join("build/.arcform/runs/run-1.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(contract3.run.outcome, "error");
+        assert_eq!(contract3.run.checks.failed, 1);
+        assert!(
+            contract3
+                .run
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("pipeline timeout"))
+        );
+        assert_eq!(contract3.steps[0].status.state, "failed");
+        assert!(
+            contract3.steps[0]
+                .status
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("pipeline timeout"))
+        );
+        assert!(
+            contract3.steps[0]
+                .check
+                .as_ref()
+                .and_then(|c| c.error.as_deref())
+                .is_some_and(|e| e.contains("pipeline timeout"))
+        );
+        let jsonl3 =
+            std::fs::read_to_string(timeout_dir.path().join("build/.arcform/runs/run-1.jsonl"))
+                .unwrap();
+        let lines3: Vec<serde_json::Value> = jsonl3
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            lines3
+                .iter()
+                .any(|l| l["step"] == "timeout_check" && l["state"] == "failed")
         );
     }
 

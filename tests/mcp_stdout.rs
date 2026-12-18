@@ -507,7 +507,44 @@ steps:
         "expected DuckDB error naming missing table, got: {sql_err}"
     );
 
-    // 3. Fix the SQL step and re-run twice (run + unchanged re-run): no error fields.
+    // 3. Failing check step (non-retryable `Error::CheckFailed`): records status.error and run.error.
+    let check_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(check_dir.path().join("checks")).unwrap();
+    std::fs::write(
+        check_dir.path().join("arcform.yaml"),
+        "\
+name: check_fail
+db: build/check_fail.duckdb
+steps:
+  - name: no_bad_rows
+    check: checks/bad.sql
+    risk: bad rows reach publication
+",
+    )
+    .unwrap();
+    std::fs::write(
+        check_dir.path().join("checks/bad.sql"),
+        "SELECT 1 AS bad_id;\n",
+    )
+    .unwrap();
+    let check_res = protocol_run(check_dir.path(), json!({}));
+    assert_eq!(check_res["isError"], false, "{check_res}");
+    assert_eq!(check_res["structuredContent"]["run"]["outcome"], "error");
+    let check_err = check_res["structuredContent"]["steps"][0]["status"]["error"]
+        .as_str()
+        .expect("failed check step records status.error");
+    assert!(
+        check_err.contains("bad rows reach publication") && check_err.contains("1 rows returned"),
+        "unexpected check status.error: {check_err}"
+    );
+    assert!(
+        check_res["structuredContent"]["run"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("bad rows reach publication")),
+        "unexpected check run.error: {check_res}"
+    );
+
+    // 4. Fix the SQL step and re-run twice (run + unchanged re-run): no error fields.
     std::fs::write(
         sql_dir.path().join("models/broken.sql"),
         "CREATE OR REPLACE TABLE broken AS SELECT 1 AS id;\n",
@@ -629,5 +666,24 @@ steps:
             && stdout.contains("# --- models unavailable (error:")
             && stdout.contains("duplicate step name"),
         "expected invalid manifest error marker in --models output, got:\n{stdout}"
+    );
+
+    // Confirm `arc protocol spec --models` prints both present models and missing-model errors.
+    let partial_dir = tempfile::tempdir().unwrap();
+    let partial_yaml = "name: partial\nsteps:\n  - name: ok\n    sql: models/ok.sql\n  - name: miss\n    sql: models/missing.sql";
+    std::fs::write(partial_dir.path().join("arcform.yaml"), partial_yaml).unwrap();
+    std::fs::create_dir_all(partial_dir.path().join("models")).unwrap();
+    std::fs::write(partial_dir.path().join("models/ok.sql"), "SELECT 1").unwrap();
+    let cli_partial = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["protocol", "spec", "--models", "--dir"])
+        .arg(partial_dir.path())
+        .output()
+        .expect("spawn arc protocol spec --models on partial models");
+    assert!(cli_partial.status.success());
+    let partial_out = String::from_utf8_lossy(&cli_partial.stdout);
+    assert!(
+        partial_out.contains("# --- models/ok.sql ---\nSELECT 1\n")
+            && partial_out.contains("# --- models/missing.sql (error:"),
+        "expected present model and missing-model error marker, got:\n{partial_out}"
     );
 }
