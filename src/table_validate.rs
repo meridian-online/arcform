@@ -275,6 +275,15 @@ enum ColumnPlan {
     /// Column requires FineType's DuckDB extension (`finetype_validate_text`),
     /// evaluated once per distinct non-null value.
     Fallback { prop_json: String },
+    /// Numeric or boolean column that enforces `type` and native bounds in
+    /// DuckDB SQL first, then runs `finetype_validate_text` once per distinct
+    /// passing value for extension-only checks (such as `x-finetype-label`
+    /// check digits) with `type` rewritten to `"string"`.
+    Hybrid {
+        native_err_expr: String,
+        msg_ctx: Box<MessageContext>,
+        ext_prop_json: String,
+    },
 }
 
 /// Escape single quotes for a SQL string literal.
@@ -363,6 +372,10 @@ fn numeric_double_sql(ident: &str, kind: DuckTypeKind) -> String {
 
 /// Whether `key` is a pure JSON Schema annotation / FineType diagnostic
 /// extension that imposes no validation constraint.
+///
+/// JSON Schema Draft 2020-12 defines `format` as annotation-only by default
+/// (matching `finetype_validate_text`'s `jsonschema` validator), so properties
+/// such as `{"type": "integer", "format": "int64"}` stay on the native path.
 fn is_annotation_key(key: &str) -> bool {
     matches!(
         key,
@@ -373,6 +386,7 @@ fn is_annotation_key(key: &str) -> bool {
             | "description"
             | "default"
             | "examples"
+            | "format"
             | "readOnly"
             | "writeOnly"
             | "deprecated"
@@ -494,6 +508,62 @@ fn parse_type_keyword(val: &Value) -> std::result::Result<BTreeSet<&str>, ()> {
     }
 }
 
+/// Whether a schema value recursively mentions numeric or boolean JSON Schema
+/// `type` or numeric bound keywords, which FineType's text-only
+/// `finetype_validate_text` cannot evaluate accurately on `VARCHAR` cells.
+fn schema_uses_typed_non_string_keywords(val: &Value) -> bool {
+    let Some(map) = val.as_object() else {
+        return false;
+    };
+    if let Some(ty) = map.get("type") {
+        let mentions_non_string = match ty {
+            Value::String(s) => matches!(s.as_str(), "integer" | "number" | "boolean"),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| matches!(s, "integer" | "number" | "boolean")),
+            _ => false,
+        };
+        if mentions_non_string {
+            return true;
+        }
+    }
+    if map.contains_key("minimum")
+        || map.contains_key("maximum")
+        || map.contains_key("exclusiveMinimum")
+        || map.contains_key("exclusiveMaximum")
+        || map.contains_key("multipleOf")
+    {
+        return true;
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(Value::Array(branches)) = map.get(key)
+            && branches.iter().any(schema_uses_typed_non_string_keywords)
+        {
+            return true;
+        }
+    }
+    for key in ["not", "if", "then", "else"] {
+        if let Some(sub) = map.get(key)
+            && schema_uses_typed_non_string_keywords(sub)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Build the string-only schema fragment sent to `finetype_validate_text` for
+/// check-digit verification on a column whose numeric/boolean type and bounds
+/// are enforced natively in DuckDB.
+fn checksum_ext_schema(label: &str) -> String {
+    serde_json::json!({
+        "type": "string",
+        "x-finetype-label": label,
+    })
+    .to_string()
+}
+
 /// Plan how to validate one scalar column against its JSON Schema property.
 fn plan_column(
     conn: &Connection,
@@ -516,24 +586,34 @@ fn plan_column(
 
     let map = unwrap_nullable_combinator(orig_map).unwrap_or(orig_map);
 
-    // Any keyword outside the known set (e.g. allOf, not, format, $ref) falls
-    // back to the FineType extension.
-    if map
+    // Any keyword outside the known set (e.g. allOf, not, $ref, or sibling
+    // anyOf+oneOf): string schemas delegate cleanly to FineType's extension,
+    // while numeric/boolean schemas are refused explicitly rather than letting
+    // text-only `finetype_validate_text` reject 100% of valid typed rows.
+    let unknown_keys: Vec<&str> = map
         .keys()
-        .any(|k| !is_annotation_key(k) && !is_known_constraint_key(k))
-    {
+        .map(String::as_str)
+        .filter(|k| !is_annotation_key(k) && !is_known_constraint_key(k))
+        .collect();
+    if !unknown_keys.is_empty() {
+        if schema_uses_typed_non_string_keywords(prop_val) {
+            return Err(format!(
+                "column {col_name}: schema combines numeric/boolean constraints with \
+                 unsupported keyword(s) ({}); simplify the property or check those rules in SQL",
+                unknown_keys.join(", ")
+            ));
+        }
         return Ok(fallback());
     }
 
     // Check `x-finetype-label`: if the loaded FineType extension attaches a
-    // check-digit verifier to this label, delegate to the extension so the
-    // check digit is verified.
-    if let Some(label_val) = map.get("x-finetype-label")
-        && let Some(label) = label_val.as_str()
-        && label_has_checksum(conn, label, checksum_cache)?
-    {
-        return Ok(fallback());
-    }
+    // check-digit verifier to this label, remember the label so string columns
+    // delegate directly and numeric/boolean columns enforce type/bounds
+    // natively before verifying the check digit as text.
+    let checksum_label: Option<&str> = match map.get("x-finetype-label").and_then(Value::as_str) {
+        Some(label) if label_has_checksum(conn, label, checksum_cache)? => Some(label),
+        _ => None,
+    };
 
     // Parse `type` when present.
     let non_null_types: Option<BTreeSet<&str>> = match map.get("type") {
@@ -559,19 +639,53 @@ fn plan_column(
 
     let ident = sql_ident(col_name);
 
+    let combine_with_checksum = |native: ColumnPlan, label: Option<&str>| match (native, label) {
+        (plan, None) => plan,
+        (ColumnPlan::Unconstrained, Some(lbl)) => ColumnPlan::Fallback {
+            prop_json: checksum_ext_schema(lbl),
+        },
+        (ColumnPlan::Native { err_expr, msg_ctx }, Some(lbl)) => ColumnPlan::Hybrid {
+            native_err_expr: err_expr,
+            msg_ctx,
+            ext_prop_json: checksum_ext_schema(lbl),
+        },
+        (other, Some(_)) => other,
+    };
+
     match non_null_types {
         Some(ref types) if types.iter().all(|t| matches!(*t, "integer" | "number")) => {
             let integer_only = !types.contains("number");
-            Ok(plan_numeric_column(&ident, kind, map, integer_only).unwrap_or_else(fallback))
+            match plan_numeric_column(&ident, kind, map, integer_only) {
+                Some(plan) => Ok(combine_with_checksum(plan, checksum_label)),
+                None => Ok(fallback()),
+            }
         }
         Some(ref types) if types.len() == 1 && types.contains("boolean") => {
-            Ok(plan_boolean_column(&ident, kind, map).unwrap_or_else(fallback))
+            match plan_boolean_column(&ident, kind, map) {
+                Some(plan) => Ok(combine_with_checksum(plan, checksum_label)),
+                None => Ok(fallback()),
+            }
         }
-        Some(ref types) if types.len() == 1 && types.contains("string") => {
+        Some(ref types) if types.contains("string") => {
+            if types.len() > 1 && has_numeric_keywords {
+                return Err(format!(
+                    "column {col_name}: schema combines a mixed `type` union with numeric \
+                     bounds; split into a single numeric or string type, or check bounds in SQL"
+                ));
+            }
+            if checksum_label.is_some() {
+                return Ok(fallback());
+            }
             Ok(plan_string_column(conn, &ident, kind, map).unwrap_or_else(fallback))
         }
         Some(_) => {
-            // Multi-type unions such as ["integer", "string"], or "array"/"object".
+            // Multi-type unions without string (e.g. ["integer", "boolean"]), or "array"/"object".
+            if schema_uses_typed_non_string_keywords(prop_val) {
+                return Err(format!(
+                    "column {col_name}: unsupported multi-type union combining numeric/boolean \
+                     types; use a single type (or nullable union with \"null\")"
+                ));
+            }
             Ok(fallback())
         }
         None => {
@@ -581,15 +695,23 @@ fn plan_column(
                     || map.get("const").is_some_and(Value::is_number)
                     || is_numeric_enum(map.get("enum")))
             {
-                Ok(plan_numeric_column(&ident, kind, map, false).unwrap_or_else(fallback))
+                match plan_numeric_column(&ident, kind, map, false) {
+                    Some(plan) => Ok(combine_with_checksum(plan, checksum_label)),
+                    None => Ok(fallback()),
+                }
             } else if kind == DuckTypeKind::Boolean
                 && (map.get("const").is_some_and(Value::is_boolean)
                     || is_boolean_enum(map.get("enum")))
             {
-                Ok(plan_boolean_column(&ident, kind, map).unwrap_or_else(fallback))
+                match plan_boolean_column(&ident, kind, map) {
+                    Some(plan) => Ok(combine_with_checksum(plan, checksum_label)),
+                    None => Ok(fallback()),
+                }
             } else if has_numeric_keywords {
                 // Numeric bounds on a non-numeric column without `type`:
                 // delegate to extension for exact JSON Schema semantics.
+                Ok(fallback())
+            } else if checksum_label.is_some() {
                 Ok(fallback())
             } else {
                 Ok(plan_string_column(conn, &ident, kind, map).unwrap_or_else(fallback))
@@ -1059,6 +1181,7 @@ pub(crate) fn validate_view(
     let mut plans: HashMap<String, ColumnPlan> = HashMap::with_capacity(cols.len());
     let mut native_batch: Vec<(String, ColumnPlan)> = Vec::new();
     let mut fallbacks: Vec<(String, String)> = Vec::new();
+    let mut hybrids: Vec<(String, String, Box<MessageContext>, String)> = Vec::new();
     let mut checksum_cache: HashMap<String, bool> = HashMap::new();
 
     for (col_name, col_type) in cols {
@@ -1088,6 +1211,18 @@ pub(crate) fn validate_view(
             ColumnPlan::Fallback { prop_json } => {
                 fallbacks.push((col_name.clone(), prop_json.clone()));
             }
+            ColumnPlan::Hybrid {
+                native_err_expr,
+                msg_ctx,
+                ext_prop_json,
+            } => {
+                hybrids.push((
+                    col_name.clone(),
+                    native_err_expr.clone(),
+                    msg_ctx.clone(),
+                    ext_prop_json.clone(),
+                ));
+            }
         }
         plans.insert(col_name, plan);
     }
@@ -1099,6 +1234,18 @@ pub(crate) fn validate_view(
 
     for (col_name, prop_json) in fallbacks {
         let col_report = run_fallback_column(conn, &view_ident, &col_name, &prop_json)?;
+        report.push(col_report);
+    }
+
+    for (col_name, native_err_expr, msg_ctx, ext_prop_json) in hybrids {
+        let col_report = run_hybrid_column(
+            conn,
+            &view_ident,
+            &col_name,
+            &native_err_expr,
+            &msg_ctx,
+            &ext_prop_json,
+        )?;
         report.push(col_report);
     }
 
@@ -1156,6 +1303,33 @@ impl ValidatedView {
                  SELECT v, clause, n, (SELECT count(*) FROM d)::BIGINT \
                  FROM d ORDER BY n DESC, v LIMIT {limit}",
                 prop = sql_lit(prop_json),
+            ),
+            Some(ColumnPlan::Hybrid {
+                native_err_expr,
+                ext_prop_json,
+                ..
+            }) => format!(
+                "WITH staged AS (\
+                   SELECT {ident}::VARCHAR AS v, ({native_err_expr}) AS native_clause \
+                   FROM {view_ident} WHERE {ident} IS NOT NULL\
+                 ), native_bad AS (\
+                   SELECT v, native_clause AS clause, count(*)::BIGINT AS n \
+                   FROM staged WHERE native_clause IS NOT NULL GROUP BY v, native_clause\
+                 ), ext_uniq AS (\
+                   SELECT v, count(*)::BIGINT AS n \
+                   FROM staged WHERE native_clause IS NULL GROUP BY 1\
+                 ), ext_checked AS MATERIALIZED (\
+                   SELECT v, n, finetype_validate_text(v, '{prop}') AS r FROM ext_uniq\
+                 ), ext_bad AS (\
+                   SELECT v, r['constraint'] AS clause, n FROM ext_checked WHERE NOT r['valid']\
+                 ), d AS (\
+                   SELECT v, clause, n FROM native_bad \
+                   UNION ALL \
+                   SELECT v, clause, n FROM ext_bad\
+                 ) \
+                 SELECT v, clause, n, (SELECT count(*) FROM d)::BIGINT \
+                 FROM d ORDER BY n DESC, v LIMIT {limit}",
+                prop = sql_lit(ext_prop_json),
             ),
             Some(ColumnPlan::Unconstrained) | None => {
                 return Ok((Vec::new(), 0));
@@ -1246,7 +1420,9 @@ fn run_native_batch(
                      sample_{idx}.c AS clause_{idx}, sample_{idx}.v AS val_{idx}"
                 ));
             }
-            ColumnPlan::Fallback { .. } => unreachable!("fallback columns run separately"),
+            ColumnPlan::Fallback { .. } | ColumnPlan::Hybrid { .. } => {
+                unreachable!("fallback and hybrid columns run separately")
+            }
         }
     }
 
@@ -1320,6 +1496,75 @@ fn run_fallback_column(
         })
     })
     .map_err(|e| format!("run finetype_validate fallback on {col_name}: {e}"))
+}
+
+/// Evaluate a `Hybrid` column: native DuckDB numeric/boolean checks first,
+/// followed by per-distinct-value `finetype_validate_text` on rows that cleared
+/// the native check (so rows failing native checks are never double-counted or
+/// rejected on text-only `type` mismatches).
+fn run_hybrid_column(
+    conn: &Connection,
+    view_ident: &str,
+    col_name: &str,
+    native_err_expr: &str,
+    msg_ctx: &MessageContext,
+    ext_prop_json: &str,
+) -> std::result::Result<FtColumnReport, String> {
+    let ident = sql_ident(col_name);
+    let sql = format!(
+        "WITH staged AS (\
+           SELECT {ident} AS raw_val, ({native_err_expr}) AS native_clause FROM {view_ident}\
+         ), native_agg AS (\
+           SELECT \
+             count(raw_val)::BIGINT AS total, \
+             count(*) FILTER (WHERE native_clause IS NOT NULL)::BIGINT AS native_rejects, \
+             any_value(struct_pack(c := native_clause, v := CASE WHEN native_clause IS NOT NULL \
+               THEN raw_val::VARCHAR END)) FILTER (WHERE native_clause IS NOT NULL) AS native_sample \
+           FROM staged\
+         ), ext_uniq AS (\
+           SELECT raw_val::VARCHAR AS v, count(*)::BIGINT AS n \
+           FROM staged WHERE raw_val IS NOT NULL AND native_clause IS NULL GROUP BY 1\
+         ), ext_checked AS MATERIALIZED (\
+           SELECT v, n, finetype_validate_text(v, '{prop}') AS r FROM ext_uniq\
+         ), ext_agg AS (\
+           SELECT \
+             coalesce(sum(n) FILTER (WHERE NOT r['valid']), 0)::BIGINT AS ext_rejects, \
+             coalesce(any_value(r['message']) FILTER (WHERE NOT r['valid']), '') AS ext_msg \
+           FROM ext_checked\
+         ) \
+         SELECT \
+           native_agg.total, \
+           (native_agg.native_rejects + ext_agg.ext_rejects)::BIGINT, \
+           native_agg.native_rejects, \
+           native_agg.native_sample.c, \
+           native_agg.native_sample.v, \
+           ext_agg.ext_msg \
+         FROM native_agg, ext_agg",
+        prop = sql_lit(ext_prop_json),
+    );
+    conn.query_row(&sql, [], |row| {
+        let total: i64 = row.get(0)?;
+        let rejects: i64 = row.get(1)?;
+        let native_rejects: i64 = row.get(2)?;
+        let native_clause: Option<String> = row.get(3)?;
+        let native_val: Option<String> = row.get(4)?;
+        let ext_msg: String = row.get(5)?;
+        let message = if native_rejects > 0 {
+            match (native_clause, native_val) {
+                (Some(c), Some(v)) => msg_ctx.format_message(&c, &v),
+                _ => ext_msg,
+            }
+        } else {
+            ext_msg
+        };
+        Ok(FtColumnReport {
+            column: col_name.to_string(),
+            total,
+            rejects,
+            message,
+        })
+    })
+    .map_err(|e| format!("run hybrid validation on {col_name}: {e}"))
 }
 
 #[cfg(test)]
@@ -1609,22 +1854,71 @@ mod tests {
     }
 
     #[test]
-    fn sibling_any_of_and_one_of_does_not_unwrap_and_routes_to_fallback() {
-        let prop = serde_json::json!({
+    fn sibling_any_of_and_one_of_does_not_unwrap_and_handles_typed_vs_string_safely() {
+        let numeric_prop = serde_json::json!({
             "anyOf": [{"type": "integer"}, {"type": "null"}],
             "oneOf": [{"minimum": 100}, {"maximum": -100}]
         });
         assert!(
-            unwrap_nullable_combinator(prop.as_object().unwrap()).is_none(),
+            unwrap_nullable_combinator(numeric_prop.as_object().unwrap()).is_none(),
             "combining anyOf and oneOf must not drop oneOf"
         );
         let conn = Connection::open_in_memory().unwrap();
         let mut cache = HashMap::new();
-        let plan = plan_column(&conn, "x", DuckTypeKind::Integer, Some(&prop), &mut cache).unwrap();
+        // Numeric schema with unsupported combinators refuses cleanly instead of
+        // handing `type: integer` to text-only `finetype_validate_text`.
+        let err = plan_column(
+            &conn,
+            "x",
+            DuckTypeKind::Integer,
+            Some(&numeric_prop),
+            &mut cache,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("unsupported keyword"),
+            "expected explicit refusal for numeric combinator, got: {err}"
+        );
+
+        // String schema with sibling anyOf+oneOf still delegates to Fallback.
+        let string_prop = serde_json::json!({
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "oneOf": [{"minLength": 2}, {"pattern": "^X$"}]
+        });
+        let plan = plan_column(
+            &conn,
+            "s",
+            DuckTypeKind::Varchar,
+            Some(&string_prop),
+            &mut cache,
+        )
+        .unwrap();
         assert!(
             matches!(plan, ColumnPlan::Fallback { .. }),
-            "expected Fallback when both anyOf and oneOf are present, got {plan:?}"
+            "expected Fallback for string combinators, got {plan:?}"
         );
+    }
+
+    #[test]
+    fn numeric_format_annotation_and_mixed_string_union_validate_natively() {
+        let setup = "CREATE TEMP VIEW _v AS SELECT * FROM (VALUES \
+            (1::BIGINT, 12.5::DOUBLE, 42::BIGINT), \
+            (2::BIGINT, 0.0::DOUBLE, 99::BIGINT) \
+        ) t(id, amount, flexible);";
+        let schema = r#"{
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "format": "int64", "minimum": 1},
+                "amount": {"type": "number", "format": "double", "minimum": 0},
+                "flexible": {"type": ["integer", "string"]}
+            }
+        }"#;
+        let res = validate_sql(setup, schema);
+        for col in ["id", "amount", "flexible"] {
+            let c = by_col(&res, col);
+            assert_eq!(c.total, 2, "{col}: {c:?}");
+            assert_eq!(c.rejects, 0, "{col}: {c:?}");
+        }
     }
 
     #[test]

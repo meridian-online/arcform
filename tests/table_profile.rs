@@ -654,6 +654,98 @@ fn validate_table_enforces_checksum_label_via_extension_fallback() {
             .contains("check digit"),
         "{got}"
     );
+
+    // A BIGINT numeric column with `type: integer`, `minimum`, and a check-digit
+    // `x-finetype-label` validates natively first and checks the digit as text
+    // without rejecting valid integers on `[type]`.
+    let numeric_books = Protocol::new(
+        "CREATE TABLE ean_books (ean13 BIGINT, ref_id BIGINT);
+         INSERT INTO ean_books VALUES (9780306406157, 10), (9780306406158, 20), (0, 30);",
+    );
+    numeric_books.write_schema(
+        "schemas/ean_books.json",
+        r#"{
+            "type": "object",
+            "properties": {
+                "ean13": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "x-finetype-label": "identity.commerce.isbn"
+                },
+                "ref_id": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 1
+                }
+            }
+        }"#,
+    );
+    let out = numeric_books.arc(&[
+        "table",
+        "validate",
+        "ean_books",
+        "--schema",
+        "schemas/ean_books.json",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let got: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    assert_eq!(got["valid"], false, "{got}");
+    let ref_col = got["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["column_name"] == "ref_id")
+        .unwrap();
+    assert_eq!(ref_col["rejects"], 0, "format: int64 must pass: {got}");
+    let ean_col = got["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["column_name"] == "ean13")
+        .unwrap();
+    // Row 1 (9780306406157) passes both minimum and ISBN-13 check digit;
+    // Row 2 (9780306406158) fails check digit; Row 3 (0) fails minimum: 1.
+    assert_eq!(ean_col["total"], 3, "{got}");
+    assert_eq!(ean_col["rejects"], 2, "{got}");
+
+    // When all rows pass the native check, only the bad check digit fails and
+    // its message surfaces from the extension branch.
+    let ean_pass_native = Protocol::new(
+        "CREATE TABLE ean_only (ean13 BIGINT);
+         INSERT INTO ean_only VALUES (9780306406157), (9780306406158);",
+    );
+    ean_pass_native.write_schema(
+        "schemas/ean_only.json",
+        r#"{
+            "type": "object",
+            "properties": {
+                "ean13": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "x-finetype-label": "identity.commerce.isbn"
+                }
+            }
+        }"#,
+    );
+    let out = ean_pass_native.arc(&[
+        "table",
+        "validate",
+        "ean_only",
+        "--schema",
+        "schemas/ean_only.json",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let got: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    let col = &got["columns"][0];
+    assert_eq!(col["total"], 2, "{got}");
+    assert_eq!(col["rejects"], 1, "{got}");
+    assert!(
+        col["sample_message"]
+            .as_str()
+            .unwrap()
+            .contains("check digit"),
+        "{got}"
+    );
 }
 
 #[test]
