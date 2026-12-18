@@ -3959,6 +3959,9 @@ fn protocol_spec(dir: &Path, models: bool, json: bool, out: &mut impl Write) -> 
             if !spec.yaml.is_empty() && !spec.yaml.ends_with('\n') {
                 writeln!(out)?;
             }
+            if let Some(err) = &spec.error {
+                writeln!(out, "\n# --- models unavailable (error: {err}) ---")?;
+            }
             if let Some(files) = &spec.models {
                 for (path, content) in files {
                     writeln!(out, "\n# --- {path} ---")?;

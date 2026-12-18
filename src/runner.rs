@@ -1911,6 +1911,11 @@ pub(crate) fn run_with_overrides_and_scrubber(
                     };
                     let _ = state.finish_run(&run_id, executed, "timeout", total_retries);
                     stream.step(&step.name, "failed");
+                    let check = step.is_check().then(|| {
+                        let mut c = check::not_run(step, &err);
+                        scrubber.scrub_check_section(&mut c);
+                        c
+                    });
                     step_outcomes.insert(
                         step.name.clone(),
                         contract::StepOutcome {
@@ -1921,7 +1926,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                             start_sec: None,
                             duration_sec: None,
                             report: None,
-                            check: None,
+                            check,
                             measure: None,
                             packs: Vec::new(),
                             child_run: None,
@@ -1934,45 +1939,57 @@ pub(crate) fn run_with_overrides_and_scrubber(
             // Compute the SQL hash for this step (for state recording).
             let sql_hash = if let Some(sql) = step.sql_file() {
                 let sql_path = dir.join(sql);
-                if !sql_path.exists() {
-                    println!(
-                        "{}",
-                        terminal::format_verb_line(
-                            stdout_style,
-                            VerbTone::Fail,
-                            "Failed",
-                            &step.name,
-                            None,
-                            None,
-                        )
-                    );
-                    let err = Error::SqlFileNotFound {
+                let sql_err = if !sql_path.exists() {
+                    Err(Error::SqlFileNotFound {
                         step: step.name.clone(),
-                        path: sql_path,
-                    };
-                    stream.step(&step.name, "failed");
-                    step_outcomes.insert(
-                        step.name.clone(),
-                        contract::StepOutcome {
-                            state: "failed".to_string(),
-                            attempts: 0,
-                            skip_reason: None,
-                            error: Some(step_error_text(&err, &scrubber)),
-                            start_sec: None,
-                            duration_sec: None,
-                            report: None,
-                            check: None,
-                            measure: None,
-                            packs: Vec::new(),
-                            child_run: None,
-                        },
-                    );
-                    return Err(err);
-                }
-                let content = std::fs::read(&sql_path).map_err(|e| Error::FileRead {
-                    path: sql_path.clone(),
-                    source: e,
-                })?;
+                        path: sql_path.clone(),
+                    })
+                } else {
+                    std::fs::read(&sql_path).map_err(|e| Error::FileRead {
+                        path: sql_path.clone(),
+                        source: e,
+                    })
+                };
+                let content = match sql_err {
+                    Ok(content) => content,
+                    Err(err) => {
+                        println!(
+                            "{}",
+                            terminal::format_verb_line(
+                                stdout_style,
+                                VerbTone::Fail,
+                                "Failed",
+                                &step.name,
+                                None,
+                                None,
+                            )
+                        );
+                        let _ = state.finish_run(&run_id, executed, "error", total_retries);
+                        stream.step(&step.name, "failed");
+                        let check = step.is_check().then(|| {
+                            let mut c = check::not_run(step, &err);
+                            scrubber.scrub_check_section(&mut c);
+                            c
+                        });
+                        step_outcomes.insert(
+                            step.name.clone(),
+                            contract::StepOutcome {
+                                state: "failed".to_string(),
+                                attempts: 0,
+                                skip_reason: None,
+                                error: Some(step_error_text(&err, &scrubber)),
+                                start_sec: None,
+                                duration_sec: None,
+                                report: None,
+                                check,
+                                measure: None,
+                                packs: Vec::new(),
+                                child_run: None,
+                            },
+                        );
+                        return Err(err);
+                    }
+                };
                 sql_config_hash(
                     &manifest,
                     step,
@@ -12711,6 +12728,128 @@ steps:
             lines
                 .iter()
                 .any(|l| l["event"] == "run_complete" && l["outcome"] == "partial")
+        );
+    }
+
+    #[test]
+    fn early_sql_file_failures_keep_state_stream_checks_and_contract_aligned() {
+        use crate::contract::Contract;
+
+        // 1. Missing check SQL file (`SqlFileNotFound` on a `check:` step).
+        let check_dir = tempfile::tempdir().unwrap();
+        let check_yaml = "name: test\nsteps:\n  - name: missing_check\n    check: checks/missing.sql\n    risk: missing check query\n";
+        setup_project(check_dir.path(), check_yaml, &[]);
+
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err = run(check_dir.path(), &engine, &state, false).unwrap_err();
+        assert!(matches!(err, Error::SqlFileNotFound { .. }), "{err:?}");
+
+        assert_eq!(
+            state.runs.borrow()[0]
+                .1
+                .as_ref()
+                .map(|(_, outcome)| outcome.as_str()),
+            Some("error"),
+            "state backend must finish with error on SqlFileNotFound"
+        );
+        let contract: Contract = serde_json::from_str(
+            &std::fs::read_to_string(check_dir.path().join("build/.arcform/runs/run-1.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(contract.run.outcome, "error");
+        assert_eq!(contract.run.checks.failed, 1);
+        assert!(
+            contract
+                .run
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("sql file not found"))
+        );
+        let step = &contract.steps[0];
+        assert_eq!(step.status.state, "failed");
+        assert!(
+            step.status
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("sql file not found"))
+        );
+        assert!(
+            step.check
+                .as_ref()
+                .and_then(|c| c.error.as_deref())
+                .is_some_and(|e| e.contains("sql file not found"))
+        );
+        let jsonl =
+            std::fs::read_to_string(check_dir.path().join("build/.arcform/runs/run-1.jsonl"))
+                .unwrap();
+        let lines: Vec<serde_json::Value> = jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l["step"] == "missing_check" && l["state"] == "failed")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l["event"] == "run_complete" && l["outcome"] == "error")
+        );
+
+        // 2. Directory at a SQL step's path (`FileRead` on a `sql:` step).
+        let dir_sql = tempfile::tempdir().unwrap();
+        let dir_yaml = "name: test\nsteps:\n  - name: dir_step\n    sql: models/as_dir.sql\n";
+        setup_project(dir_sql.path(), dir_yaml, &[]);
+        std::fs::create_dir_all(dir_sql.path().join("models/as_dir.sql")).unwrap();
+
+        let engine2 = MockEngine::new();
+        let state2 = MockStateBackend::new();
+        let err2 = run(dir_sql.path(), &engine2, &state2, false).unwrap_err();
+        assert!(matches!(err2, Error::FileRead { .. }), "{err2:?}");
+
+        assert_eq!(
+            state2.runs.borrow()[0]
+                .1
+                .as_ref()
+                .map(|(_, outcome)| outcome.as_str()),
+            Some("error"),
+            "state backend must finish with error on FileRead"
+        );
+        let contract2: Contract = serde_json::from_str(
+            &std::fs::read_to_string(dir_sql.path().join("build/.arcform/runs/run-1.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(contract2.run.outcome, "error");
+        assert!(
+            contract2
+                .run
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("failed to read"))
+        );
+        assert_eq!(contract2.steps[0].status.state, "failed");
+        assert!(
+            contract2.steps[0]
+                .status
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("failed to read"))
+        );
+        let jsonl2 =
+            std::fs::read_to_string(dir_sql.path().join("build/.arcform/runs/run-1.jsonl"))
+                .unwrap();
+        let lines2: Vec<serde_json::Value> = jsonl2
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            lines2
+                .iter()
+                .any(|l| l["step"] == "dir_step" && l["state"] == "failed")
         );
     }
 

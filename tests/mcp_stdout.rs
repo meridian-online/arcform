@@ -604,4 +604,30 @@ steps:
         .expect("spawn arc protocol spec");
     assert!(cli_plain.status.success());
     assert_eq!(String::from_utf8_lossy(&cli_plain.stdout), yaml);
+
+    // Confirm `arc protocol spec --models` on an invalid manifest reports why models are unavailable.
+    let bad_dir = tempfile::tempdir().unwrap();
+    let bad_yaml = "name: broken\nsteps:\n  - name: dup\n    sql: models/a.sql\n  - name: dup\n    sql: models/b.sql\n";
+    std::fs::write(bad_dir.path().join("arcform.yaml"), bad_yaml).unwrap();
+    let cli_bad_plain = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["protocol", "spec", "--dir"])
+        .arg(bad_dir.path())
+        .output()
+        .expect("spawn arc protocol spec on invalid manifest");
+    assert!(cli_bad_plain.status.success());
+    assert_eq!(String::from_utf8_lossy(&cli_bad_plain.stdout), bad_yaml);
+
+    let cli_bad_models = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["protocol", "spec", "--models", "--dir"])
+        .arg(bad_dir.path())
+        .output()
+        .expect("spawn arc protocol spec --models on invalid manifest");
+    assert!(cli_bad_models.status.success());
+    let stdout = String::from_utf8_lossy(&cli_bad_models.stdout);
+    assert!(
+        stdout.starts_with(bad_yaml)
+            && stdout.contains("# --- models unavailable (error:")
+            && stdout.contains("duplicate step name"),
+        "expected invalid manifest error marker in --models output, got:\n{stdout}"
+    );
 }
