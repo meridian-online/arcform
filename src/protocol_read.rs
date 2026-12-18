@@ -1,6 +1,7 @@
 //! What an application that opens a Protocol written by someone else needs to read from
-//! it, with arc's own rules: where its database is, which tables its newest run made and
-//! what they held, which run a legacy report names, and the versions its log records.
+//! it, with arc's own rules: where its database and run logs live, which tables its newest
+//! run made and what they held, which run a legacy report names, and the versions its
+//! version history records.
 //!
 //! Each function reads the filesystem and writes nothing.
 
@@ -29,6 +30,13 @@ pub fn protocol_db_path(dir: &Path) -> Result<PathBuf> {
 /// declare is refused. The file may not exist yet.
 pub fn protocol_db_path_for_target(dir: &Path, target: Option<&str>) -> Result<PathBuf> {
     Manifest::load_on_target(dir, target)?.db_path(dir)
+}
+
+/// Where `arc run` writes a run's contract (`<run_id>.json`) and live status stream
+/// (`<run_id>.jsonl`) for the Protocol in `dir`: `<dir>/build/.arcform/runs`. The
+/// directory may not exist yet.
+pub fn runs_dir(dir: &Path) -> PathBuf {
+    crate::contract::runs_dir(dir)
 }
 
 /// The tables a run made, each with the content hash its contract records.
