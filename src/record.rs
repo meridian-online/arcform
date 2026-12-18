@@ -9412,6 +9412,12 @@ impl Statement {
     }
 }
 
+/// DuckDB's tree of `text` from `json_serialize_sql` on the thread's in-memory
+/// reader connection, without binding or running anything.
+pub(crate) fn duckdb_sql_tree(text: &str) -> Option<serde_json::Value> {
+    on_reader(|con| tree(con, text)).flatten()
+}
+
 /// DuckDB's tree of `text`, from `json_serialize_sql` on `con`, or `None` when
 /// the query fails or answers something other than JSON. The function takes a
 /// `VARCHAR` and refuses a parameter of no type, and answers DuckDB's `JSON`
@@ -11648,7 +11654,7 @@ fn bare_select(tree: &serde_json::Value) -> bool {
 /// return, `usize`: [`one_statement`] admits only a `1` and refuses both a `0`
 /// and a count above one, with a distinct message for each, so the two need not
 /// be told apart by the type.
-fn duckdb_statement_count(sql: &str) -> usize {
+pub(crate) fn duckdb_statement_count(sql: &str) -> usize {
     use duckdb::ffi;
     // A NUL byte cannot reach DuckDB's C API, so such a string cannot be parsed
     // into statements here; it counts `0`, which the caller refuses.

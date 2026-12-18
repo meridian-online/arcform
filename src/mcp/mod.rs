@@ -90,7 +90,7 @@ const INSTRUCTIONS: &str = "Use arc whenever the user asks a question about tabu
     existing operator step's `with:` (and optional `description:`) in place preserving comments; \
     sql_rewrite rewrites a SQL step's model in \
     place; protocol_edit changes one thing in the spec, \
-    and protocol_write_file writes a table schema, a chart, a dashboard or the README. Run: protocol_run \
+    and protocol_write_file writes a table schema, a chart, a dashboard, a check query or the README. Run: protocol_run \
     runs the Protocol and returns its Protocol+Run contract, and run_checks reads a run's \
     checks, their risks and sample rows, and its measures, so a failed check can be traced. Check: table_validate tests a \
     table against a schema file with FineType's DuckDB extension, and chart_check reports a \

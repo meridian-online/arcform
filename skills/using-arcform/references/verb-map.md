@@ -57,6 +57,7 @@ Recording writes the step into `arcform.yaml` (and a model under `models/`) and 
 | Delete an element | `arc edit-protocol --dir <dir> delete <path>` | `protocol_edit` with `edit`, `path`, `dir` |
 | Move an item within a sequence | `arc edit-protocol --dir <dir> reorder <path> name=<item> before=<other>` (or `after=<other>`; two indices also work) | `protocol_edit` with `edit`, `path`, `from`, `to`, `dir` |
 | Write the requirements README | `arc protocol write-file README.md --dir <dir> < README.md` | `protocol_write_file` with `path`, `content`, `dir` |
+| Write a check query | `arc protocol write-file checks/<name>.sql --dir <dir> < check.sql` | `protocol_write_file` with `path`, `content`, `dir` |
 
 ## Run and check
 

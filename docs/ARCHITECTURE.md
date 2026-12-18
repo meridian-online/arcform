@@ -25,7 +25,7 @@ src/
   inspect.rs      # Read-only look inside a Protocol's database: `arc table describe`, `arc sql query`
   record.rs       # Recording a step: the operation catalogue, its argument gates, `arc operation record`, `arc sql record`, `arc sql rewrite`
   words.rs        # What each operation is called: its title, sentence and other tools' words, from the embedded `operations.json`, and its stage; published
-  protocol_files.rs # Writes a Protocol's schemas/, charts/, dashboards/ and README.md, each recorded in its own history: `arc protocol write-file`; moves an old panels/ folder to dashboards/: `arc chart move-panels`
+  protocol_files.rs # Writes a Protocol's schemas/, charts/, dashboards/, checks/ and README.md, each recorded in its own history: `arc protocol write-file`; moves an old panels/ folder to dashboards/: `arc chart move-panels`
   protocol_reading.rs # Reads a Protocol without running it: steps, statements, reads, creates, changes, declarations and assets (`arcform::spec::read_protocol`, `arc protocol read`)
   protocol_tree.rs # Tree-wide manifest loading (`arc protocol check`) and README step-block generation/checking (`arc protocol readme`)
   chart_check.rs  # Finds charts and dashboards that name a table, column or chart the Protocol does not make: `arc chart check`

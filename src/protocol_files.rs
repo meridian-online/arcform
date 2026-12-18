@@ -1,11 +1,12 @@
 //! The files beside a Protocol's spec that `arc protocol write-file` and the
-//! `protocol_write_file` tool write: a table's schema, a chart, a dashboard, the
-//! README; and the move of a Protocol's old `panels/` files into `dashboards/`.
+//! `protocol_write_file` tool write: a table's schema, a chart, a dashboard, a
+//! check query, the README; and the move of a Protocol's old `panels/` files
+//! into `dashboards/`.
 //!
 //! One function does the work for both surfaces, so the same request writes the
 //! same bytes from either. Every refusal is decided before anything is created,
 //! so a refused request leaves the folder as it was: no new `schemas/`,
-//! `charts/` or `dashboards/` folder, and no file.
+//! `charts/`, `dashboards/` or `checks/` folder, and no file.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -16,12 +17,16 @@ use crate::error::{Error, Result};
 use crate::history::LocalHistory;
 use crate::manifest::MANIFEST_FILENAME;
 
+/// The folder holding a Protocol's check SQL queries, relative to the Protocol's folder.
+pub(crate) const CHECKS_DIR: &str = "checks";
+
 /// What a path inside a Protocol's folder is, among the files this module writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProtocolFileKind {
     Schema,
     Chart,
     Dashboard,
+    Check,
     Readme,
     Report,
 }
@@ -29,7 +34,7 @@ pub(crate) enum ProtocolFileKind {
 impl ProtocolFileKind {
     /// The kind of the file at `rel`, a path relative to the Protocol's folder:
     /// `schemas/<name>.json`, `charts/<name>.yaml`, `dashboards/<name>.yaml`,
-    /// `README.md` or `report.md`.
+    /// `checks/<name>.sql`, `README.md` or `report.md`.
     /// Any other path is none.
     pub(crate) fn from_path(rel: &Path) -> Option<Self> {
         let parts: Vec<&str> = rel
@@ -50,6 +55,7 @@ impl ProtocolFileKind {
             ["schemas", file] if named(file, ".json") => Some(Self::Schema),
             [CHARTS_DIR, file] if named(file, ".yaml") => Some(Self::Chart),
             [DASHBOARDS_DIR, file] if named(file, ".yaml") => Some(Self::Dashboard),
+            [CHECKS_DIR, file] if named(file, ".sql") => Some(Self::Check),
             _ => None,
         }
     }
@@ -60,6 +66,7 @@ impl ProtocolFileKind {
             Self::Schema => "schema",
             Self::Chart => "chart",
             Self::Dashboard => "dashboard",
+            Self::Check => "check",
             Self::Readme => "readme",
             Self::Report => "report",
         }
@@ -141,15 +148,61 @@ pub(crate) fn replace_file_with_history(
     Ok(())
 }
 
+/// Why `content`, written as a check SQL file, is not one: `None` when DuckDB
+/// parses it as exactly one query (matching the shape `check:` steps accept
+/// when wrapped in `CREATE TEMP TABLE __arc_rows AS ...`). Parses in memory
+/// without binding or executing anything.
+pub(crate) fn not_a_check(content: &str) -> Option<String> {
+    if content.contains('\0') {
+        return Some("the check is not valid SQL: contains a NUL byte".to_string());
+    }
+    match crate::record::duckdb_statement_count(content) {
+        0 => Some(describe_unparsed_check(content)),
+        1 => {
+            let wrapped = format!("CREATE TEMP TABLE __arc_rows AS\n{content}");
+            if crate::record::duckdb_statement_count(&wrapped) != 1 {
+                Some(
+                    "the check holds a statement that is not a query; a check file holds \
+                     exactly one query"
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        }
+        count => Some(format!(
+            "the check holds {count} statements; a check file holds exactly one query"
+        )),
+    }
+}
+
+/// Explain why `content` yielded zero statements from DuckDB's statement
+/// extractor: either it holds no SQL statement (empty or comments only) or
+/// DuckDB rejected it with a parser error.
+fn describe_unparsed_check(content: &str) -> String {
+    if let Some(tree) = crate::record::duckdb_sql_tree(content) {
+        if tree["error"] == serde_json::Value::Bool(false) {
+            return "the check holds no SQL statement; a check file holds exactly one query"
+                .to_string();
+        }
+        if let Some(msg) = tree["error_message"].as_str() {
+            return format!("the check is not valid SQL: {msg}");
+        }
+    }
+    "the check is not valid SQL, or holds no statement; a check file holds exactly one query"
+        .to_string()
+}
+
 /// Write `content` to the file at `rel` in the Protocol folder `dir`, and
 /// record it in that file's history.
 ///
 /// Refused, with nothing written or created: a path that leaves the folder by
-/// name or through a link, a path that is none of the four places
+/// name or through a link, a path that is none of the five places
 /// [`ProtocolFileKind::from_path`] names, `report.md` (which has a verb of its
 /// own), a folder with no `arcform.yaml`, and content that does not read as its
-/// kind: a schema is JSON, a chart is YAML with one `plot` at its top level, and
-/// a dashboard is YAML holding a `plot` or naming a chart.
+/// kind: a schema is JSON, a chart is YAML with one `plot` at its top level, a
+/// dashboard is YAML holding a `plot` or naming a chart, and a check is one
+/// DuckDB SQL query.
 pub(crate) fn write_protocol_file(
     dir: &Path,
     rel: &Path,
@@ -179,7 +232,7 @@ pub(crate) fn write_protocol_file(
         }
         refuse(format!(
             "{} is not a file arc writes; the places are schemas/<name>.json, \
-             charts/<name>.yaml, dashboards/<name>.yaml, README.md and report.md",
+             charts/<name>.yaml, dashboards/<name>.yaml, checks/<name>.sql, README.md and report.md",
             rel.display()
         ))
     })?;
@@ -206,6 +259,11 @@ pub(crate) fn write_protocol_file(
         }
         ProtocolFileKind::Dashboard => {
             if let Some(reason) = crate::chart_check::not_a_dashboard(content) {
+                return Err(refuse(reason));
+            }
+        }
+        ProtocolFileKind::Check => {
+            if let Some(reason) = not_a_check(content) {
                 return Err(refuse(reason));
             }
         }
@@ -303,4 +361,98 @@ pub(crate) fn move_panels(dir: &Path, history: &LocalHistory) -> Result<Vec<(Pat
     // Left in place when it still holds something other than the files moved.
     let _ = fs::remove_dir(dir.join(PANELS_DIR));
     Ok(moves)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_path_recognises_checks_sql_and_rejects_bad_check_paths() {
+        assert_eq!(
+            ProtocolFileKind::from_path(Path::new("checks/no_nulls.sql")),
+            Some(ProtocolFileKind::Check)
+        );
+        assert_eq!(
+            ProtocolFileKind::from_path(Path::new("./checks/no_nulls.sql")),
+            Some(ProtocolFileKind::Check)
+        );
+        assert_eq!(ProtocolFileKind::Check.word(), "check");
+
+        for rejected in [
+            "checks/.sql",
+            "checks/sub/no_nulls.sql",
+            "checks/no_nulls.yaml",
+            "checks/no_nulls",
+        ] {
+            assert_eq!(
+                ProtocolFileKind::from_path(Path::new(rejected)),
+                None,
+                "{rejected} should not match"
+            );
+        }
+    }
+
+    #[test]
+    fn not_a_check_accepts_single_queries() {
+        for sql in [
+            "SELECT * FROM sales WHERE amount < 0;",
+            "SELECT * FROM sales WHERE amount < 0",
+            "-- leading comment\nWITH bad AS (SELECT 1 AS x) SELECT * FROM bad -- trailing comment",
+            "FROM sales WHERE amount < 0",
+            "VALUES (1, 'bad')",
+            "PIVOT sales ON cat USING sum(amount)",
+            "SELECT * FROM measures WHERE value < 0",
+        ] {
+            assert_eq!(not_a_check(sql), None, "expected valid check query: {sql}");
+        }
+    }
+
+    #[test]
+    fn not_a_check_refuses_empty_syntax_errors_multi_statement_and_non_queries() {
+        for empty in ["", "   \n\t ", "-- just a comment\n", ";"] {
+            let reason = not_a_check(empty).expect("empty check must be refused");
+            assert!(
+                reason.contains("no SQL statement"),
+                "{empty:?} gave unexpected reason: {reason}"
+            );
+        }
+
+        for broken in ["SELECT FROM WHERE", ".shell ls", "SELECT 1; NOT SQL"] {
+            let reason = not_a_check(broken).expect("syntax error must be refused");
+            assert!(
+                reason.contains("not valid SQL") && reason.to_lowercase().contains("syntax error"),
+                "{broken:?} gave unexpected reason: {reason}"
+            );
+        }
+
+        let nul = not_a_check("SELECT 1\0").expect("NUL byte must be refused");
+        assert!(nul.contains("NUL"), "{nul}");
+
+        for multi in ["SELECT 1; SELECT 2;", "SELECT 1; DROP TABLE sales;"] {
+            let reason = not_a_check(multi).expect("multi-statement check must be refused");
+            assert!(
+                reason.contains("2 statements"),
+                "{multi:?} gave unexpected reason: {reason}"
+            );
+        }
+
+        for non_query in [
+            "CREATE TABLE t AS SELECT 1;",
+            "DROP TABLE sales;",
+            "INSERT INTO sales VALUES (1);",
+            "UPDATE sales SET amount = 0;",
+            "DELETE FROM sales;",
+            "SET threads = 1;",
+            "COPY (SELECT 1) TO 'out.csv';",
+            "LOAD httpfs;",
+            "EXPLAIN SELECT 1;",
+        ] {
+            let reason = not_a_check(non_query).expect("non-query must be refused");
+            assert!(
+                reason.contains("not a query"),
+                "{non_query:?} gave unexpected reason: {reason}"
+            );
+        }
+    }
 }
