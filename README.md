@@ -162,6 +162,7 @@ Through these tools an agent can start a Protocol, look at its tables, query the
 | `operator_record` | Record an operator as a new step, its `with:` checked against the operator's schema. Runs nothing. |
 | `protocol_edit` | Make one edit to a Protocol's `arcform.yaml`, as `arc edit-protocol` does. The previous text stays in history. |
 | `history_list` | List the recorded versions of `arcform.yaml`, or of one file beside it. |
+| `history_show` | Read the recorded contents of one version of `arcform.yaml`, or of one file beside it. |
 | `history_restore` | Roll `arcform.yaml`, or one file beside it, back to a recorded version. |
 | `protocol_write_file` | Write a table schema (`schemas/<name>.json`), a chart (`charts/<name>.yaml`), a dashboard (`dashboards/<name>.yaml`) or `README.md`, keeping what it replaces in history. |
 | `table_profile` | Profile a table's columns with FineType, or give a JSON Schema its rows pass, read-only. |

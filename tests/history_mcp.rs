@@ -1,12 +1,15 @@
-//! The `arc mcp` tools `protocol_edit`, `history_list` and `history_restore`,
-//! asked of the real `arc` binary and held to what the commands do:
+//! The `arc mcp` tools `protocol_edit`, `history_list`, `history_show` and
+//! `history_restore`, asked of the real `arc` binary and held to what the
+//! commands do:
 //!
 //!   1. **edit** — `protocol_edit` writes the bytes `arc edit-protocol` writes
 //!      and returns the edited step list; a refused edit leaves the folder as it
 //!      was;
 //!   2. **list** — `history_list` returns the entries `arc history list --json`
 //!      prints, for the spec or for one file beside it;
-//!   3. **restore** — `history_restore` rolls the spec, or one file, back to an
+//!   3. **show** — `history_show` returns the exact bytes `arc history show`
+//!      prints, for the spec or for one file beside it, without writing;
+//!   4. **restore** — `history_restore` rolls the spec, or one file, back to an
 //!      entry and says what it restored.
 //!
 //! Every write is a version of the Protocol, so each run points
@@ -280,6 +283,8 @@ fn history_files_stay_inside_the_protocol() {
     for file in ["../x.yaml", absolute.as_str()] {
         let listed = protocol.call("history_list", json!({ "file": file }));
         assert_eq!(listed["isError"], true, "{file}: {listed}");
+        let shown = protocol.call("history_show", json!({ "id": id, "file": file }));
+        assert_eq!(shown["isError"], true, "{file}: {shown}");
         let restored = protocol.call("history_restore", json!({ "id": id, "file": file }));
         assert_eq!(restored["isError"], true, "{file}: {restored}");
         assert!(
@@ -296,6 +301,127 @@ fn history_files_stay_inside_the_protocol() {
             "{file}"
         );
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept\n");
+    }
+}
+
+#[test]
+fn history_show_matches_cli_for_spec() {
+    let protocol = Protocol::new();
+    let earlier = protocol.manifest();
+    protocol.record("first");
+    let after = protocol.manifest();
+    assert_ne!(after, earlier);
+
+    let entries = protocol.call_ok("history_list", json!({}));
+    let list = entries.as_array().unwrap();
+    assert!(list.len() >= 2, "expected versions before and after record");
+
+    let mut saw_earlier = false;
+    for entry in list {
+        let id = entry["id"].as_str().unwrap();
+        let cli_out = protocol.arc(&["history", "show", id]);
+        assert!(cli_out.status.success(), "{id}: {}", stderr(&cli_out));
+        let cli_text = String::from_utf8(cli_out.stdout).unwrap();
+
+        let raw = protocol.call("history_show", json!({ "id": id }));
+        assert_ne!(raw["isError"], true, "{id}: {raw}");
+        let shown: Value =
+            serde_json::from_str(raw["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(raw["structuredContent"], shown, "{id}");
+        assert_eq!(shown["id"], id);
+        assert_eq!(shown["file"], "arcform.yaml");
+        assert_eq!(shown["content"], cli_text);
+        if cli_text.as_bytes() == earlier.as_slice() {
+            saw_earlier = true;
+        }
+    }
+    assert!(saw_earlier, "history_show can inspect the pre-record spec");
+    assert_eq!(protocol.manifest(), after, "history_show writes nothing");
+    assert_eq!(
+        protocol.call_ok("history_list", json!({})),
+        entries,
+        "history_show records no new history entry"
+    );
+}
+
+#[test]
+fn history_show_for_chart_file() {
+    let protocol = Protocol::new();
+    let chart = protocol.dir.join("charts").join("x.yaml");
+    std::fs::create_dir_all(chart.parent().unwrap()).unwrap();
+    let store = LocalHistory::at_root(&protocol.history);
+    let id = store
+        .record_save_for_file(&chart, "mark: lineY\n")
+        .unwrap()
+        .expect("recorded")
+        .id;
+    std::fs::write(&chart, "mark: dot\n").unwrap();
+    let spec = protocol.manifest();
+
+    let shown = protocol.call_ok("history_show", json!({ "id": id, "file": "charts/x.yaml" }));
+    assert_eq!(shown["id"], id.as_str());
+    assert_eq!(shown["file"], "charts/x.yaml");
+    assert_eq!(shown["content"], "mark: lineY\n");
+    assert_eq!(std::fs::read_to_string(&chart).unwrap(), "mark: dot\n");
+    assert_eq!(protocol.manifest(), spec, "history_show writes nothing");
+
+    let wrong_file = protocol.call("history_show", json!({ "id": id }));
+    assert_eq!(
+        wrong_file["isError"], true,
+        "chart entry must not resolve under the spec's history: {wrong_file}"
+    );
+}
+
+#[test]
+fn history_show_given_a_dir_that_is_not_the_working_directory() {
+    let protocol = Protocol::new();
+    protocol.record("first");
+    let entries = protocol.call_ok("history_list", json!({}));
+    let id = entries[0]["id"].as_str().unwrap();
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(elsewhere.path())
+        .env("ARCFORM_HISTORY_DIR", &protocol.history)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "history_show", "arguments": { "id": id, "dir": protocol.dir } } })
+    )
+    .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let response: Value =
+        serde_json::from_slice(out.stdout.split(|b| *b == b'\n').next().unwrap()).unwrap();
+    assert_ne!(response["result"]["isError"], true, "{response}");
+    let from_elsewhere: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        from_elsewhere,
+        protocol.call_ok("history_show", json!({ "id": id }))
+    );
+}
+
+#[test]
+fn history_show_refuses_unknown_or_invalid_arguments() {
+    let protocol = Protocol::new();
+    protocol.record("first");
+    let entries = protocol.call_ok("history_list", json!({}));
+    let id = entries[0]["id"].as_str().unwrap();
+    for arguments in [
+        json!({ "id": "not-an-id" }),
+        json!({}),
+        json!({ "id": 7 }),
+        json!({ "id": id, "file": 7 }),
+        json!({ "id": id, "dir": 7 }),
+    ] {
+        let result = protocol.call("history_show", arguments.clone());
+        assert_eq!(result["isError"], true, "{arguments}: {result}");
     }
 }
 
@@ -383,6 +509,8 @@ fn history_files_do_not_follow_a_link_out_of_the_protocol() {
 
     let listed = protocol.call("history_list", json!({ "file": "out/x.yaml" }));
     assert_eq!(listed["isError"], true, "{listed}");
+    let shown = protocol.call("history_show", json!({ "id": id, "file": "out/x.yaml" }));
+    assert_eq!(shown["isError"], true, "{shown}");
     let restored = protocol.call("history_restore", json!({ "id": id, "file": "out/x.yaml" }));
     assert_eq!(restored["isError"], true, "{restored}");
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept\n");

@@ -385,7 +385,7 @@ pub enum Commands {
     /// `protocol_create` (make a new Protocol, as `arc create-protocol` does),
     /// `protocol_read` (read a Protocol without running it),
     /// `protocol_edit` (one edit to a Protocol's spec, as `arc edit-protocol` does),
-    /// `history_list` and `history_restore` (list and roll back the recorded states
+    /// `history_list`, `history_show` and `history_restore` (list, read and roll back the recorded states
     /// of a spec or of a file beside it), `protocol_write_file` (write a Protocol's
     /// schema, chart, dashboard or README file), `chart_check` (find charts and
     /// dashboards that name a table, column or chart the Protocol does not make),
@@ -2039,12 +2039,24 @@ pub fn history_show(
     history: &LocalHistory,
     out: &mut impl Write,
 ) -> Result<()> {
-    let text = match file {
-        None => history.read(dir, id)?,
-        Some(file) => history.read_for_file(&history_file(dir, file)?, id)?,
-    };
+    let text = history_show_text(dir, file, id, history)?;
     write!(out, "{text}")?;
     Ok(())
+}
+
+/// The exact recorded text [`history_show`] prints, without writing to a
+/// stream: `arc mcp`'s `history_show` reads through this one so both forms
+/// enforce the same `--file` containment rules and entry lookup.
+pub(crate) fn history_show_text(
+    dir: &Path,
+    file: Option<&Path>,
+    id: &str,
+    history: &LocalHistory,
+) -> Result<String> {
+    match file {
+        None => history.read(dir, id),
+        Some(file) => history.read_for_file(&history_file(dir, file)?, id),
+    }
 }
 
 /// Execute `arc history restore`: roll the spec, or given `file` that one
