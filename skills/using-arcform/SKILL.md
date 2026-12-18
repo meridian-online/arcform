@@ -38,7 +38,7 @@ A folder holding `arcform.yaml`, which lists the steps in order, and `models/`, 
 
 - **Tables** go into the Protocol's DuckDB database, outside the folder (in `~/.arcform/db/` unless the spec names a `db:`). Read them with `table_describe` and `sql_query`, never by opening the file.
 - **The run log** is `build/.arcform/runs/<run-id>.json` in the folder; `protocol_run` returns it. Read `run.outcome`, then each step's `status.state`, then each asset's `row_count`. A run that exits 0 can still have skipped a step or made an empty table.
-- **Files arc writes** (schemas, charts, dashboards, README, report) go in the folder, at the path you give.
+- **Files arc writes** (schemas, checks, charts, dashboards, README, report) go in the folder, at the path you give.
 - **History** lives in `~/.arcform/history/`, with one line per version in the folder's `protocol-versions.jsonl`.
 
 ## Sizes
