@@ -1748,7 +1748,7 @@ const DESCRIBED: &[Described] = &[
                 id: "finetype",
                 name: "FineType",
                 url: "https://github.com/meridian-online/finetype",
-                use_: "Its DuckDB extension's `finetype_validate` checks every column against the contract, inside arc's own DuckDB.",
+                use_: "Its DuckDB extension's `finetype_validate_text` verifies check digits, non-RE2 patterns and combinators; arc evaluates types, numeric bounds, enums, lengths and RE2 patterns directly in DuckDB SQL.",
             },
             Wraps {
                 id: "duckdb",
@@ -9241,26 +9241,29 @@ impl Operator for DatapackageDescribe {
 // terminal Parquet against a self-derived JSON-Schema contract.
 //
 // IN-ENGINE (no subprocess). The gate opens a throwaway in-memory DuckDB, LOADs the
-// finetype DuckDB extension, and runs its `finetype_validate(table, schema) → TABLE` macro —
-// the model-free (jsonschema-based, no model dir) validator. `finetype_validate` melts every
-// column to VARCHAR and checks each against its `$.properties.<col>` subschema,
-// returning a per-column report {column_name, total, rejects, sample_message}. Any
-// rejecting row → the run fails closed, and the offending columns are logged first.
-// Running the extension in-process (vs shelling a `finetype` CLI) means the gate needs
-// no `finetype`/`duckdb` on PATH: it resolves the extension from a per-step
-// `extension:` override (joined to the Protocol folder when relative), else the
-// `FINETYPE_DUCKDB_EXT` env var, else DuckDB's vetted community `finetype` extension
-// (loaded from DuckDB's local extension cache, or installed on first use).
+// finetype DuckDB extension, and runs `crate::table_validate::validate_view` over the
+// Parquet view against the JSON Schema file. Standard JSON Schema constraints for
+// `integer`, `number`, `boolean`, and `string` properties (including numeric bounds
+// `minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`/`multipleOf`, `enum`,
+// `const`, `minLength`/`maxLength`, and RE2-compatible `pattern` rules) are evaluated
+// natively in vectorised DuckDB SQL; columns needing FineType extension semantics
+// (check-digit verification via `x-finetype-label`, non-RE2 patterns, or complex
+// JSON Schema combinators) delegate to `finetype_validate_text` once per distinct
+// non-null value. Any rejecting row → the run fails closed, and the offending columns
+// and bounded offending-value samples are logged first. Running the extension
+// in-process (vs shelling a `finetype` CLI) means the gate needs no `finetype`/`duckdb`
+// on PATH: it resolves the extension from a per-step `extension:` override (joined to
+// the Protocol folder when relative), else the `FINETYPE_DUCKDB_EXT` env var, else
+// DuckDB's vetted community `finetype` extension (loaded from DuckDB's local extension
+// cache, or installed on first use).
 //
-// The contract per dataset is derived from that dataset's OWN produced Parquet, relaxed
-// to the string-surviving keywords `finetype_validate` enforces once columns are melted to
-// VARCHAR — `enum` (closed categorical domains), `pattern`, `minLength`/`maxLength`,
-// `const`, `type: string`. Because it is derived from the data, every current row
-// validates: the gate is a PASS-THROUGH today and a TRIPWIRE for future Runs (a value
-// outside a closed enum, a length past the envelope, a shape break → rejects → the run
-// fails). See each dataset's schema.finetype.json `$comment` for what is enforced (and
-// what is deliberately NOT: numeric ranges are inert once melted, and NULLs are
-// invisible — no not-null enforcement).
+// The contract per dataset is derived from that dataset's OWN produced Parquet (or
+// written with standard JSON Schema types and bounds). Because it is derived from the
+// data, every current row validates: the gate is a PASS-THROUGH today and a TRIPWIRE
+// for future Runs (a value outside a closed enum, a length or numeric range break, a
+// shape or check-digit break → rejects → the run fails). NULLs (and empty/whitespace/
+// `"null"` strings, matching FineType's null semantics) are skipped — no not-null
+// enforcement.
 //
 // CHECK-ONLY is load-bearing for byte-equivalence: the gate READS the Parquet via
 // `read_parquet` and never rewrites/reorders/drops rows, so the published bytes are
@@ -9323,10 +9326,9 @@ impl Operator for FinetypeValidate {
         let parquet = ctx.dir.join(&cfg.parquet);
         let schema = ctx.dir.join(&cfg.schema);
 
-        // The contract must exist before anything runs against it: `finetype_validate` given
-        // a path with nothing at it reports no columns, which reads as zero rejects, so
-        // a deleted or never-written contract would pass the gate. A missing file is a
-        // deterministic misconfiguration → non-retryable, like a missing extension.
+        // The contract must exist before opening DuckDB or loading the extension: a
+        // deleted or never-written schema file is a deterministic misconfiguration
+        // → non-retryable `StepExecution`, like a missing explicit extension.
         if !schema.is_file() {
             return Err(Error::StepExecution {
                 step: "finetype_validate".to_string(),
@@ -9356,20 +9358,21 @@ impl Operator for FinetypeValidate {
         ))
         .map_err(|e| gate_failed(format!("read_parquet {}: {e}", parquet.display())))?;
 
-        let report = ft_validate_report(&conn, "_ftv", &schema).map_err(gate_failed)?;
+        let validated =
+            crate::table_validate::validate_view(&conn, "_ftv", &schema).map_err(gate_failed)?;
 
         let mut total_rejects: i64 = 0;
         let mut offenders: Vec<(String, i64, i64, String)> = Vec::new();
-        for FtColumnReport {
+        for crate::table_validate::FtColumnReport {
             column,
             total,
             rejects,
             message,
-        } in report
+        } in &validated.report
         {
-            total_rejects += rejects;
-            if rejects > 0 {
-                offenders.push((column, total, rejects, message));
+            total_rejects += *rejects;
+            if *rejects > 0 {
+                offenders.push((column.clone(), *total, *rejects, message.clone()));
             }
         }
 
@@ -9392,11 +9395,18 @@ impl Operator for FinetypeValidate {
                     "\n  ✗ {col}: {rejects}/{total} row(s) reject — {}",
                     elide(msg, DRIFT_MESSAGE_WIDTH)
                 ));
-                match sample_offending_values(&conn, &schema, col, DRIFT_SAMPLE_LIMIT) {
-                    Ok(sample) => detail.push_str(&format!("\n{}", sample.render())),
+                match validated.sample_offending_values(&conn, "_ftv", col, DRIFT_SAMPLE_LIMIT) {
+                    Ok((values, distinct_total)) => {
+                        let sample = DriftSample {
+                            values,
+                            distinct_total,
+                            limit: DRIFT_SAMPLE_LIMIT,
+                        };
+                        detail.push_str(&format!("\n{}", sample.render()));
+                    }
                     // A sampling query that fails must not turn an actionable drift
-                    // refusal into a confusing one: the column, the counts and
-                    // finetype_validate's own message above are already reported, so say
+                    // refusal into a confusing one: the column, the counts and the
+                    // validator's sample message above are already reported, so say
                     // what could not be sampled and keep going.
                     Err(e) => detail.push_str(&format!(
                         "\n      offending values unavailable for {col}: {e}"
@@ -9430,7 +9440,7 @@ const DRIFT_SAMPLE_LIMIT: usize = 5;
 /// can hold a whole document; the point is to recognise the value, not to transport it.
 const DRIFT_VALUE_WIDTH: usize = 120;
 
-/// How wide `finetype_validate`'s own sample message may print. It quotes the offending value
+/// How wide the validator's sample message may print. It quotes the offending value
 /// back inside a sentence, so it is exactly as unbounded as the cell is — bounding the
 /// sampled values and not this one would leave the whole document in the refusal after
 /// all. Wider than [`DRIFT_VALUE_WIDTH`] because the value arrives wrapped in prose.
@@ -9451,11 +9461,11 @@ struct DriftSample {
 impl DriftSample {
     fn render(&self) -> String {
         if self.values.is_empty() {
-            // finetype_validate counted rejects for this column but the per-cell re-query
-            // found none — a real disagreement, worth saying rather than printing an
+            // The validation plan counted rejects for this column but the offending-value
+            // query found none — a real disagreement, worth saying rather than printing an
             // empty list that reads like "no values".
-            return "      offending values: none re-derived (finetype_validate and the \
-                    per-cell check disagree)"
+            return "      offending values: none re-derived (reject count and \
+                    offending-value query disagree)"
                 .to_string();
         }
         let cut = if (self.values.len() as i64) < self.distinct_total {
@@ -9485,71 +9495,6 @@ fn elide(s: &str, width: usize) -> String {
     }
     let head: String = s.chars().take(width).collect();
     format!("{head}…")
-}
-
-/// Re-derive the actual offending values for one drifted column.
-///
-/// `finetype_validate` reports per-column counts and ONE sample message; it does not report
-/// which values failed. `finetype_validate_text` — the per-cell engine that same macro calls
-/// under the hood — does, so this runs it over the column against the column's own
-/// `$.properties.<col>` subschema and groups the rejects. `LIMIT` bounds what is
-/// returned; the unbounded `count(*)` beside it is what makes "cut at 5 of 37" sayable.
-///
-/// Errors are returned as a string rather than an [`Error`]: the caller is already
-/// building a refusal and must not have it replaced by a failure to decorate it.
-fn sample_offending_values(
-    conn: &duckdb::Connection,
-    schema: &std::path::Path,
-    column: &str,
-    limit: usize,
-) -> std::result::Result<DriftSample, String> {
-    // The column name lands in two places with different escaping rules: a quoted
-    // identifier (`"` doubled) and a JSON path segment inside a SQL string literal
-    // (`'` doubled). The macro this mirrors quotes the same way.
-    let ident = column.replace('"', "\"\"");
-    let path = format!("$.\"properties\".\"{}\"", column.replace('"', "\\\""));
-    let sql = format!(
-        "WITH sub(j) AS (\
-           SELECT json_extract((SELECT content FROM read_text('{schema}')), '{path}')::VARCHAR\
-         ), bad AS (\
-           SELECT \"{ident}\"::VARCHAR AS v, \
-                  finetype_validate_text(\"{ident}\"::VARCHAR, (SELECT j FROM sub)) AS r FROM _ftv\
-         ), d AS (\
-           SELECT v, r['constraint'] AS clause, count(*)::BIGINT AS n \
-           FROM bad WHERE NOT r['valid'] GROUP BY v, r['constraint']\
-         ) \
-         SELECT v, clause, n, (SELECT count(*) FROM d)::BIGINT \
-         FROM d ORDER BY n DESC, v LIMIT {limit}",
-        schema = sql_lit(&schema.display().to_string()),
-        path = sql_lit(&path),
-    );
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| format!("prepare value sample: {e}"))?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                row.get::<_, Option<String>>(1)?
-                    .unwrap_or_else(|| "?".into()),
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })
-        .map_err(|e| format!("run value sample: {e}"))?;
-
-    let mut values = Vec::new();
-    let mut distinct_total = 0i64;
-    for row in rows {
-        let (v, clause, n, total) = row.map_err(|e| format!("read value sample: {e}"))?;
-        distinct_total = total;
-        values.push((v, clause, n));
-    }
-    Ok(DriftSample {
-        values,
-        distinct_total,
-        limit,
-    })
 }
 
 /// Where the finetype DuckDB extension comes from.
@@ -9687,47 +9632,6 @@ fn load_finetype_community(conn: &duckdb::Connection) -> std::result::Result<(),
                  to a local finetype.duckdb_extension file"
             )
         })
-}
-
-/// One column of `finetype_validate`'s report.
-pub(crate) struct FtColumnReport {
-    pub(crate) column: String,
-    pub(crate) total: i64,
-    pub(crate) rejects: i64,
-    pub(crate) message: String,
-}
-
-/// Run the model-free `finetype_validate` macro over the table or view `view` against the
-/// schema file at `schema`, and read its per-column report, the most rejecting first.
-/// The macro takes `schema` as a file path when it does not start with `{`;
-/// `coalesce` guards the nested-column skip rows, which carry NULL total and rejects.
-pub(crate) fn ft_validate_report(
-    conn: &duckdb::Connection,
-    view: &str,
-    schema: &Path,
-) -> std::result::Result<Vec<FtColumnReport>, String> {
-    let report_sql = format!(
-        "SELECT column_name, coalesce(total, 0)::BIGINT, coalesce(rejects, 0)::BIGINT, \
-         coalesce(sample_message, '') FROM finetype_validate('{}', '{}') \
-         ORDER BY coalesce(rejects, 0) DESC, column_name",
-        sql_lit(view),
-        sql_lit(&schema.display().to_string())
-    );
-    let mut stmt = conn
-        .prepare(&report_sql)
-        .map_err(|e| format!("prepare finetype_validate: {e}"))?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok(FtColumnReport {
-                column: row.get(0)?,
-                total: row.get(1)?,
-                rejects: row.get(2)?,
-                message: row.get(3)?,
-            })
-        })
-        .map_err(|e| format!("run finetype_validate: {e}"))?;
-    rows.map(|row| row.map_err(|e| format!("read finetype_validate report: {e}")))
-        .collect()
 }
 
 /// Map an in-engine gate failure (duckdb open / LOAD / query) to the retryable
@@ -16008,11 +15912,10 @@ out: build/records.jsonl
         assert!(assets_for("finetype_validate", Some(&bogus)).is_err());
     }
 
-    /// A drift contract that was deleted or never written must fail the gate, not pass
-    /// it: `finetype_validate` given a path with nothing at it reports no columns, which reads
-    /// as zero rejects. The refusal is non-retryable (a missing file will still be
-    /// missing on the next attempt) and names the path it looked at. No finetype
-    /// extension is needed: the schema is checked before the extension is resolved.
+    /// A drift contract that was deleted or never written must fail the gate before
+    /// DuckDB opens or the extension loads. The refusal is non-retryable (a missing file
+    /// will still be missing on the next attempt) and names the path it looked at. No
+    /// finetype extension is needed: the schema is checked before the extension is resolved.
     #[test]
     fn finetype_validate_fails_when_its_schema_file_is_missing() {
         let dir = tempfile::tempdir().unwrap();
@@ -16382,20 +16285,133 @@ out: build/records.jsonl
             "a value past the display bound is cut to the bound and marked; \
              got:\n{stderr}"
         );
-        // finetype_validate's own message quotes the cell too, and is cut at its own bound.
-        assert!(
-            stderr.contains(&format!("\"{}…", "b".repeat(DRIFT_MESSAGE_WIDTH - 1))),
-            "the validator's own message is cut at its bound; got:\n{stderr}"
-        );
         assert!(
             !stderr.contains(&over),
             "the whole over-wide value must not reach the message; got:\n{stderr}"
         );
+
+        // Single over-wide row: guarantees the validator's own sample message quotes `over`
+        // (independent of which row `any_value` picks) and is cut at `DRIFT_MESSAGE_WIDTH`.
+        write_parquet(
+            dir.path(),
+            "single_over.parquet",
+            &format!(
+                "SELECT repeat('b', {}) AS blob",
+                DRIFT_VALUE_WIDTH + DRIFT_MESSAGE_WIDTH
+            ),
+        );
+        let single_stderr = run_validate(dir.path(), &ext, "single_over.parquet", "short.json")
+            .expect_err("over-wide row violates maxLength, so the gate must refuse");
+        assert!(
+            single_stderr.contains(&format!("\"{}…", "b".repeat(DRIFT_MESSAGE_WIDTH - 1))),
+            "the validator's own message is cut at its bound; got:\n{single_stderr}"
+        );
+        assert!(
+            !single_stderr.contains(&over),
+            "the whole over-wide value must not reach the message; got:\n{single_stderr}"
+        );
     }
 
-    /// `finetype_validate` counting rejects while the per-cell re-query finds none is a
-    /// disagreement between two validators, and the message says so rather than
-    /// printing an empty list that reads like "no values".
+    /// `finetype_validate@1` honours JSON Schema `integer`/`number` types and numeric bounds,
+    /// passing clean typed Parquet files and sampling out-of-range values with `[minimum]`.
+    #[test]
+    fn finetype_validate_enforces_numeric_json_schema_types_and_samples_offenders() {
+        let Some(ext) = finetype_ext_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        write_parquet(
+            dir.path(),
+            "clean.parquet",
+            "SELECT * FROM (VALUES (1::BIGINT, 12.5::DOUBLE), (2::BIGINT, 0.0::DOUBLE)) t(vendor_id, fare)",
+        );
+        write_parquet(
+            dir.path(),
+            "drifted.parquet",
+            "SELECT * FROM (VALUES (1::BIGINT, 12.5::DOUBLE), (2::BIGINT, -5.0::DOUBLE)) t(vendor_id, fare)",
+        );
+        std::fs::write(
+            dir.path().join("numeric.json"),
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{
+                 "vendor_id":{"type":"integer","minimum":1,"maximum":6},
+                 "fare":{"type":"number","minimum":0}}}"#,
+        )
+        .unwrap();
+
+        let clean = run_validate(dir.path(), &ext, "clean.parquet", "numeric.json")
+            .expect("clean numeric Parquet must pass integer/number schema");
+        assert!(clean.stderr.is_empty());
+
+        let stderr = run_validate(dir.path(), &ext, "drifted.parquet", "numeric.json")
+            .expect_err("negative fare must fail minimum: 0");
+        assert!(stderr.contains("fare"), "must name fare; got:\n{stderr}");
+        assert!(
+            stderr.contains("'-5.0' ×1 [minimum]"),
+            "must sample the negative value with [minimum]; got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("vendor_id"),
+            "clean integer column must not appear as drifted; got:\n{stderr}"
+        );
+    }
+
+    /// `finetype_validate@1` drift sampling works on both `Hybrid` (numeric +
+    /// check-digit label, combining `[minimum]` and `[checksum]`) and `Fallback`
+    /// (string + check-digit label, `[checksum]`) columns.
+    #[test]
+    fn finetype_validate_samples_offenders_for_fallback_and_hybrid_checksum_columns() {
+        let Some(ext) = finetype_ext_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        write_parquet(
+            dir.path(),
+            "clean.parquet",
+            "SELECT * FROM (VALUES (9780306406157::BIGINT, '0306406152')) t(ean13, isbn10)",
+        );
+        write_parquet(
+            dir.path(),
+            "drifted.parquet",
+            "SELECT * FROM (VALUES \
+               (9780306406157::BIGINT, '0306406152'), \
+               (9780306406158::BIGINT, '0306406153'), \
+               (0::BIGINT, '0306406152')) t(ean13, isbn10)",
+        );
+        std::fs::write(
+            dir.path().join("isbn.json"),
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{
+                 "ean13":{"type":"integer","minimum":1,"x-finetype-label":"identity.commerce.isbn"},
+                 "isbn10":{"type":"string","pattern":"^[0-9]{9}[0-9X]$","x-finetype-label":"identity.commerce.isbn"}}}"#,
+        )
+        .unwrap();
+
+        let clean = run_validate(dir.path(), &ext, "clean.parquet", "isbn.json")
+            .expect("valid ISBN-13 and ISBN-10 must pass");
+        assert!(clean.stderr.is_empty());
+
+        let stderr = run_validate(dir.path(), &ext, "drifted.parquet", "isbn.json")
+            .expect_err("bad check digits and below-minimum value must refuse");
+        assert!(
+            stderr.contains("'9780306406158' ×1 [checksum]"),
+            "hybrid column must sample bad check digit with [checksum]; got:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("'0' ×1 [minimum]"),
+            "hybrid column must sample below-minimum value with [minimum]; got:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("'0306406153' ×1 [checksum]"),
+            "fallback string column must sample bad check digit with [checksum]; got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("offending values unavailable"),
+            "sampling queries must succeed; got:\n{stderr}"
+        );
+    }
+
+    /// Counting rejects while the offending-value query finds none is a
+    /// disagreement, and the message says so rather than printing an empty list
+    /// that reads like "no values".
     ///
     /// Asserted directly on `render` because the operator cannot be driven into that
     /// state through DuckDB; the claim that the refusal reaches the operator's caller
