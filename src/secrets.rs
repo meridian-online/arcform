@@ -3294,7 +3294,7 @@ secrets:
         // Execute the generated `CREATE TEMP SECRET` statements directly against in-process
         // DuckDB with `autoload_known_extensions = false` (DuckDB registers `TYPE http` built-in,
         // so this always runs and asserts in offline CI without skipping).
-        let conn = duckdb::Connection::open_in_memory().expect("open in-memory duckdb");
+        let conn = crate::scratch_duckdb::open_in_memory().expect("open in-memory duckdb");
         conn.execute_batch("SET autoload_known_extensions = false;")
             .expect("disable autoload");
         let create_batch = prelude.secret_statements[1..].join("\n");
@@ -3799,7 +3799,7 @@ secrets:
             "CREATE TEMP SECRET \"order\" (TYPE http, BEARER_TOKEN 'tok-ord-5678');"
         );
 
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch("SET autoload_known_extensions = false;")
             .unwrap();
         let batch = prelude.secret_statements[1..].join("\n");

@@ -1784,7 +1784,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("m.duckdb");
         {
-            let conn = duckdb::Connection::open(&db).unwrap();
+            let conn = crate::scratch_duckdb::open(&db).unwrap();
             conn.execute_batch(
                 "CREATE TABLE big AS SELECT n, n * 2 AS m FROM range(1000000) r(n);\
                  CREATE TABLE \"order\" AS SELECT * FROM range(2) r(n);\
@@ -1792,7 +1792,7 @@ mod tests {
             )
             .unwrap();
         }
-        let conn = duckdb::Connection::open(&db).unwrap();
+        let conn = crate::scratch_duckdb::open(&db).unwrap();
         let block_size: i64 = conn
             .query_row(
                 "SELECT block_size FROM pragma_database_size() \

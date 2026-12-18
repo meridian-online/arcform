@@ -15779,7 +15779,7 @@ mod tests {
             probe_items("SELECT 1 AS a, 2 AS b").map(|i| i.len()),
             Some(2)
         );
-        let con = duckdb::Connection::open_in_memory().unwrap();
+        let con = crate::scratch_duckdb::open_in_memory().unwrap();
         assert!(bare_select(&tree(&con, "SELECT amount * 2, note").unwrap()));
         for probe in [
             "SELECT 1 FROM orders",
@@ -16336,7 +16336,7 @@ mod tests {
     /// that column reddens this, with the word and the step it wrote.
     #[test]
     fn a_hide_of_a_column_named_with_each_keyword_duckdb_lists_leaves_out_that_column() {
-        let con = duckdb::Connection::open_in_memory().unwrap();
+        let con = crate::scratch_duckdb::open_in_memory().unwrap();
         let listed: Vec<String> = con
             .prepare("SELECT keyword_name FROM duckdb_keywords()")
             .unwrap()
@@ -16393,7 +16393,7 @@ mod tests {
     /// that column reddens this, with the word and the step it wrote.
     #[test]
     fn a_rename_of_a_column_named_with_each_keyword_duckdb_lists_renames_that_column() {
-        let con = duckdb::Connection::open_in_memory().unwrap();
+        let con = crate::scratch_duckdb::open_in_memory().unwrap();
         let listed: Vec<String> = con
             .prepare("SELECT keyword_name FROM duckdb_keywords()")
             .unwrap()
@@ -16461,7 +16461,7 @@ mod tests {
     /// read it bare reddens this, with the word and the step it wrote.
     #[test]
     fn a_filter_and_a_sort_on_a_table_named_with_each_keyword_duckdb_lists_read_that_table() {
-        let con = duckdb::Connection::open_in_memory().unwrap();
+        let con = crate::scratch_duckdb::open_in_memory().unwrap();
         let listed: Vec<String> = con
             .prepare("SELECT keyword_name FROM duckdb_keywords()")
             .unwrap()

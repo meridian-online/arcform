@@ -1343,7 +1343,7 @@ mod tests {
             format!("name: p\nengine: duckdb\ndb: data.duckdb\n{rest}"),
         )
         .unwrap();
-        let conn = Connection::open(dir.path().join("data.duckdb")).unwrap();
+        let conn = crate::scratch_duckdb::open(&dir.path().join("data.duckdb")).unwrap();
         let folder = dir.path().display().to_string().replace('\'', "''");
         conn.execute_batch(&setup.replace("{dir}", &folder))
             .unwrap();
@@ -1555,7 +1555,7 @@ mod tests {
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         let attached = attach_connections(
             &conn,
             &manifest,
@@ -1588,7 +1588,7 @@ mod tests {
             "{\"private_key\": \"k-123456\"}".to_string(),
         )]
         .into();
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         let before = std::fs::read_dir(dir.path()).unwrap().count();
         let attached = attach_connections(
             &conn,
@@ -1621,7 +1621,7 @@ mod tests {
              wh:\n    type: redshift\n    path: my-workgroup\n    options:\n      \
              region: us-east-1\nsteps: []\n",
         );
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         let attached = attach_connections(
             &conn,
             &manifest,
@@ -2029,7 +2029,7 @@ mod tests {
     fn an_error_is_scrubbed_and_names_why_its_connection_was_skipped() {
         let (dir, manifest) = manifest("name: p\ndb: data.duckdb\nsteps: []\n");
         let inspection = Inspection {
-            conn: Connection::open_in_memory().unwrap(),
+            conn: crate::scratch_duckdb::open_in_memory().unwrap(),
             path: PathBuf::from("data.duckdb"),
             manifest,
             dir: dir.path().to_path_buf(),

@@ -1720,7 +1720,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("m.duckdb");
         {
-            let conn = duckdb::Connection::open(&db).unwrap();
+            let conn = crate::scratch_duckdb::open(&db).unwrap();
             conn.execute_batch(
                 "CREATE TABLE t AS SELECT * FROM range(3) r(n); CREATE VIEW v AS SELECT 1 AS n;",
             )
@@ -1745,7 +1745,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("m.duckdb");
         {
-            let conn = duckdb::Connection::open(&db).unwrap();
+            let conn = crate::scratch_duckdb::open(&db).unwrap();
             conn.execute_batch("CREATE TABLE \"order\" AS SELECT * FROM range(2) r(n);")
                 .unwrap();
         }

@@ -1786,11 +1786,11 @@ mod tests {
             "name: p\ndb: run.duckdb\ntargets:\n  prod:\n    db: prod.duckdb\nsteps: []\n",
         )
         .unwrap();
-        duckdb::Connection::open(dir.path().join("run.duckdb"))
+        crate::scratch_duckdb::open(&dir.path().join("run.duckdb"))
             .unwrap()
             .execute_batch("CREATE TABLE t AS SELECT 'none' AS label")
             .unwrap();
-        duckdb::Connection::open(dir.path().join("prod.duckdb"))
+        crate::scratch_duckdb::open(&dir.path().join("prod.duckdb"))
             .unwrap()
             .execute_batch("CREATE TABLE t AS SELECT 'prod' AS label")
             .unwrap();
