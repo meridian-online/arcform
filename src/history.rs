@@ -388,7 +388,9 @@ pub enum HistoryKind {
 }
 
 impl HistoryKind {
-    fn tag(self) -> &'static str {
+    /// The word this kind is written as on a version history line and in a
+    /// snapshot file name (`"save"`, `"checkpoint"`, or `"unsaved"`).
+    pub fn tag(self) -> &'static str {
         match self {
             HistoryKind::Save => "save",
             HistoryKind::Checkpoint => "checkpoint",
@@ -396,7 +398,9 @@ impl HistoryKind {
         }
     }
 
-    fn from_tag(tag: &str) -> Option<Self> {
+    /// The kind a version history line's `kind` word names, or `None` for a
+    /// word arc does not write.
+    pub fn from_tag(tag: &str) -> Option<Self> {
         match tag {
             "save" => Some(HistoryKind::Save),
             "checkpoint" => Some(HistoryKind::Checkpoint),
@@ -1035,29 +1039,7 @@ impl LocalHistory {
     /// one [`key_dir`](Self::key_dir) gives the file's directory when the
     /// name is `arcform.yaml`, whether or not the file exists or is a link.
     fn file_key(&self, file: &Path) -> Result<(PathBuf, PathBuf)> {
-        let refuse = |why: &str| Error::FileRead {
-            path: file.to_path_buf(),
-            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, why),
-        };
-        // `Path::file_name` reads `a/..` as naming no file; `a/.` it reads as
-        // `a`, so the directory check below is what refuses that shape.
-        let name = file
-            .file_name()
-            .ok_or_else(|| refuse("the path names no file"))?;
-        if file.is_dir() {
-            return Err(refuse(
-                "the path is a directory; local history keeps a file's versions",
-            ));
-        }
-        let parent = match file.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        let canonical = parent.canonicalize().map_err(|e| Error::FileRead {
-            path: parent.to_path_buf(),
-            source: e,
-        })?;
-        Ok(self.adopted(self.key_for(canonical.join(name))))
+        Ok(self.adopted(self.key_for(canonical_file_path(file)?)))
     }
 
     /// `key`, a pair [`key_for`](Self::key_for) returns, once it holds the
@@ -1486,6 +1468,75 @@ fn protocol_name(folder: &Path) -> Option<String> {
     let spec: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
     let name = spec.get("name")?.as_str()?.trim();
     (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Where a Protocol's version history names a file's versions, and the name
+/// each line in it gives that file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionPlace {
+    /// The canonical Protocol folder whose version history names the file:
+    /// the file's own directory when it is named `arcform.yaml`, else the
+    /// nearest directory at or above it holding an `arcform.yaml`.
+    pub folder: PathBuf,
+    /// The version history file inside `folder`: [`VERSIONS_FILENAME`], or the
+    /// legacy filename when only that file is present.
+    pub versions_file: PathBuf,
+    /// The file's path inside `folder`, with `/` between its parts — the value
+    /// [`VersionLine::file`] holds.
+    pub file: String,
+}
+
+/// Resolve `file` to the Protocol folder whose version history names its
+/// versions, the version history file there, and the relative path each line
+/// records for `file`.
+///
+/// Follows the exact rules [`LocalHistory::record_save_for_file`] uses: the
+/// file's parent directory is canonicalised while the file name is not (so a
+/// file not yet written still resolves when its directory exists), a file
+/// named `arcform.yaml` belongs to its own directory even when not yet
+/// written or nested inside another Protocol, and any other file belongs to
+/// the nearest directory at or above it holding an `arcform.yaml`. Returns
+/// `None` for a directory, a path naming no file, a path whose parent
+/// directory cannot be canonicalised, or a file outside any Protocol folder.
+pub fn version_place(file: &Path) -> Option<VersionPlace> {
+    let canonical = canonical_file_path(file).ok()?;
+    let (folder, inside) = log_place(&canonical)?;
+    let folder = folder.to_path_buf();
+    let versions_file = versions_file(&folder);
+    Some(VersionPlace {
+        folder,
+        versions_file,
+        file: inside,
+    })
+}
+
+/// Canonicalise `file`'s parent directory while keeping its file name as
+/// written, refusing paths that name no file or point to an existing
+/// directory. Shared by [`LocalHistory::file_key`] and [`version_place`].
+fn canonical_file_path(file: &Path) -> Result<PathBuf> {
+    let refuse = |why: &str| Error::FileRead {
+        path: file.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, why),
+    };
+    // `Path::file_name` reads `a/..` as naming no file; `a/.` it reads as
+    // `a`, so the directory check below is what refuses that shape.
+    let name = file
+        .file_name()
+        .ok_or_else(|| refuse("the path names no file"))?;
+    if file.is_dir() {
+        return Err(refuse(
+            "the path is a directory; local history keeps a file's versions",
+        ));
+    }
+    let parent = match file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let canonical = parent.canonicalize().map_err(|e| Error::FileRead {
+        path: parent.to_path_buf(),
+        source: e,
+    })?;
+    Ok(canonical.join(name))
 }
 
 /// The protocol folder whose log names the versions of `file`, a path under a
@@ -2271,5 +2322,151 @@ mod tests {
             std::fs::copy(dir.join(name), copy.join(name)).unwrap();
         }
         assert_eq!(texts(&history, &copy), kept);
+    }
+
+    #[test]
+    fn history_kind_tag_and_from_tag_round_trip() {
+        for (kind, tag) in [
+            (HistoryKind::Save, "save"),
+            (HistoryKind::Checkpoint, "checkpoint"),
+            (HistoryKind::Unsaved, "unsaved"),
+        ] {
+            assert_eq!(kind.tag(), tag);
+            assert_eq!(HistoryKind::from_tag(tag), Some(kind));
+        }
+        for unknown in ["", "SAVE", "restore", "other"] {
+            assert_eq!(HistoryKind::from_tag(unknown), None);
+        }
+    }
+
+    #[test]
+    fn version_place_resolves_spec_nested_files_and_unwritten_manifests() {
+        let (tmp, history) = store();
+        let dir = protocol(&tmp);
+        let canon_dir = dir.canonicalize().unwrap();
+
+        // Protocol's own arcform.yaml belongs to its own folder.
+        let manifest = dir.join(MANIFEST_FILENAME);
+        assert_eq!(
+            version_place(&manifest),
+            Some(VersionPlace {
+                folder: canon_dir.clone(),
+                versions_file: canon_dir.join(VERSIONS_FILENAME),
+                file: MANIFEST_FILENAME.to_string(),
+            })
+        );
+
+        // A nested chart file resolves to the nearest ancestor holding arcform.yaml,
+        // even before the file itself exists on disk.
+        let nested = dir.join("charts").join("deep").join("spread.yaml");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        assert_eq!(
+            version_place(&nested),
+            Some(VersionPlace {
+                folder: canon_dir.clone(),
+                versions_file: canon_dir.join(VERSIONS_FILENAME),
+                file: "charts/deep/spread.yaml".to_string(),
+            })
+        );
+
+        // An unwritten arcform.yaml inside a subfolder of an outer Protocol
+        // belongs to its own subfolder, not the outer Protocol.
+        let fresh = dir.join("fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+        let canon_fresh = fresh.canonicalize().unwrap();
+        let unwritten_manifest = fresh.join(MANIFEST_FILENAME);
+        assert_eq!(
+            version_place(&unwritten_manifest),
+            Some(VersionPlace {
+                folder: canon_fresh.clone(),
+                versions_file: canon_fresh.join(VERSIONS_FILENAME),
+                file: MANIFEST_FILENAME.to_string(),
+            })
+        );
+
+        // Agreement with LocalHistory::record_save_for_file and read_versions.
+        for (path, text) in [
+            (&manifest, "name: p\nsteps: []\n# edited\n"),
+            (&nested, "plot: []\n"),
+            (&unwritten_manifest, "name: fresh\nsteps: []\n"),
+        ] {
+            let entry = history
+                .record_save_for_file(path, text)
+                .unwrap()
+                .expect("a recorded entry");
+            let place = version_place(path).expect("place resolves");
+            let lines = crate::protocol_read::read_versions(&place.folder).unwrap();
+            let matched = lines
+                .iter()
+                .find(|line| line.file == place.file && line.version == entry.id)
+                .expect("recorded line matches VersionPlace");
+            assert_eq!(HistoryKind::from_tag(&matched.kind), Some(entry.kind));
+            assert!(place.versions_file.is_file());
+        }
+    }
+
+    #[test]
+    fn version_place_honours_legacy_file_and_refuses_non_files_and_outside_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("stray.yaml");
+        assert_eq!(version_place(&outside), None);
+
+        let dir = protocol(&tmp);
+        let canon_dir = dir.canonicalize().unwrap();
+        // When only the legacy filename exists, versions_file points to it.
+        let old = dir.join(OLD_VERSIONS_FILENAME);
+        std::fs::write(&old, "").unwrap();
+        let chart = dir.join("charts").join("a.yaml");
+        std::fs::create_dir_all(chart.parent().unwrap()).unwrap();
+        assert_eq!(
+            version_place(&chart),
+            Some(VersionPlace {
+                folder: canon_dir.clone(),
+                versions_file: canon_dir.join(OLD_VERSIONS_FILENAME),
+                file: "charts/a.yaml".to_string(),
+            })
+        );
+        // Once the current filename exists, versions_file points to it.
+        std::fs::write(dir.join(VERSIONS_FILENAME), "").unwrap();
+        assert_eq!(
+            version_place(&chart).unwrap().versions_file,
+            canon_dir.join(VERSIONS_FILENAME)
+        );
+
+        // Directories, `.` / `..` endings, empty paths and missing parents return None.
+        assert_eq!(version_place(&dir), None);
+        assert_eq!(version_place(&dir.join(".")), None);
+        assert_eq!(version_place(&dir.join("charts").join("..")), None);
+        assert_eq!(version_place(Path::new("")), None);
+        assert_eq!(version_place(&dir.join("no-such-dir").join("a.yaml")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn version_place_canonicalises_parent_without_following_file_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = protocol(&tmp);
+        let canon_dir = dir.canonicalize().unwrap();
+        let charts = dir.join("charts");
+        std::fs::create_dir_all(&charts).unwrap();
+        let external = tmp.path().join("external.yaml");
+        std::fs::write(&external, "plot: []\n").unwrap();
+        let link = charts.join("linked.yaml");
+        std::os::unix::fs::symlink(&external, &link).unwrap();
+
+        // Parent is canonicalised, symlinked file name is preserved as written.
+        assert_eq!(
+            version_place(&link),
+            Some(VersionPlace {
+                folder: canon_dir.clone(),
+                versions_file: canon_dir.join(VERSIONS_FILENAME),
+                file: "charts/linked.yaml".to_string(),
+            })
+        );
+
+        // A symlink to a directory is refused as a directory.
+        let dir_link = charts.join("dir-link");
+        std::os::unix::fs::symlink(tmp.path(), &dir_link).unwrap();
+        assert_eq!(version_place(&dir_link), None);
     }
 }

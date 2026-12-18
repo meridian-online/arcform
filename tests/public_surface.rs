@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 149] = [
+const EXPORTED: [(&str, &str); 153] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -129,6 +129,8 @@ const EXPORTED: [(&str, &str); 149] = [
     // a caller that reads the log does not spell it a second time.
     ("VERSIONS_FILENAME", "history.rs"),
     ("VersionLine", "history.rs"),
+    ("VersionPlace", "history.rs"),
+    ("version_place", "history.rs"),
     // The variable that names the way the command line records under.
     ("HISTORY_WAY_ENV", "history.rs"),
     // Who made a version, named on its line beside the way, and the explorer's
@@ -148,12 +150,14 @@ const EXPORTED: [(&str, &str); 149] = [
     // names, and its version log.
     ("ChartFinding", "chart_check.rs"),
     ("CheckedCharts", "chart_check.rs"),
+    ("chart_tables", "chart_check.rs"),
     ("check_chart", "chart_check.rs"),
     ("check_charts", "chart_check.rs"),
     ("check_charts_for_target", "chart_check.rs"),
     ("RunTables", "protocol_read.rs"),
     ("protocol_db_path", "protocol_read.rs"),
     ("protocol_db_path_for_target", "protocol_read.rs"),
+    ("runs_dir", "protocol_read.rs"),
     ("run_tables", "protocol_read.rs"),
     ("report_run", "protocol_read.rs"),
     ("read_versions", "protocol_read.rs"),
@@ -437,7 +441,7 @@ const MODULE_FILES: [&str; 100] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 105] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 106] = [
     (
         "words.rs",
         "Alias",
@@ -802,6 +806,11 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 105] = [
         &["Debug", "Clone", "PartialEq", "Eq"],
     ),
     ("history.rs", "LocalHistory", &["Debug", "Clone"]),
+    (
+        "history.rs",
+        "VersionPlace",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
     (
         "history.rs",
         "VersionLine",
@@ -2006,7 +2015,12 @@ fn exported_modules_declare_only_contracted_items() {
             "HISTORY_MERGE_WINDOW",
             "VERSIONS_FILENAME",
             "VersionLine",
+            "VersionPlace",
+            "version_place",
             "HISTORY_WAY_ENV",
+            // `HistoryKind` wire words on version history lines and snapshot names.
+            "tag",
+            "from_tag",
             // The way: arc's two words, the one constructor a caller's own
             // word passes through — which refuses what cannot be stored, and
             // arc's own words spelt by a caller — and the word to print.
@@ -2089,6 +2103,7 @@ fn exported_modules_declare_only_contracted_items() {
             // Re-exported types and entry points.
             "ChartFinding",
             "CheckedCharts",
+            "chart_tables",
             "check_chart",
             "check_charts",
             "check_charts_for_target",
@@ -2104,6 +2119,7 @@ fn exported_modules_declare_only_contracted_items() {
             "RunTables",
             "protocol_db_path",
             "protocol_db_path_for_target",
+            "runs_dir",
             "run_tables",
             "report_run",
             "read_versions",

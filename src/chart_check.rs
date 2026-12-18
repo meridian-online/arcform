@@ -544,6 +544,40 @@ fn read_chart(dir: &Path, name: &str) -> std::result::Result<Value, bool> {
         .ok_or(true)
 }
 
+/// The database table `mark` reads (`data: { from: <name> }`), or `None` when
+/// the mark names no source, reads a table defined in `inline`, or names a
+/// three-part `catalog.schema.table` reference (which [`check_chart`] leaves alone).
+fn mark_database_table<'a>(mark: &'a Value, inline: &BTreeSet<String>) -> Option<&'a str> {
+    let from = mark
+        .get("data")
+        .and_then(|d| d.get("from"))
+        .and_then(Value::as_str)?;
+    if inline.contains(from) || from.matches('.').count() >= 2 {
+        return None;
+    }
+    Some(from)
+}
+
+/// The database tables the marks in `yaml` read directly (`data: { from: <name> }`
+/// under `plot`, `hconcat`, or `vconcat`) that its own top-level `data:` does not
+/// define, sorted and deduplicated as written.
+///
+/// `catalog.schema.table` names (two or more dots) are left out, matching
+/// [`check_chart`]. Returns an empty set when `yaml` is not valid YAML or holds
+/// no such marks.
+pub fn chart_tables(yaml: &str) -> BTreeSet<String> {
+    let Ok(file) = serde_yaml::from_str::<Value>(yaml) else {
+        return BTreeSet::new();
+    };
+    let inline: BTreeSet<String> = data_keys(&file).collect();
+    let (mut all, mut plots) = (Vec::new(), 0);
+    marks(&file, &mut all, &mut plots);
+    all.into_iter()
+        .filter_map(|mark| mark_database_table(mark, &inline))
+        .map(str::to_string)
+        .collect()
+}
+
 /// The file's findings against `catalogue`. `dir` is the Protocol's folder,
 /// where a dashboard's chart names are looked up.
 fn findings_in(file: &Value, kind: Kind, dir: &Path, catalogue: &Catalogue) -> Vec<ChartFinding> {
@@ -585,16 +619,9 @@ fn findings_in(file: &Value, kind: Kind, dir: &Path, catalogue: &Catalogue) -> V
         _ => {}
     }
     for mark in all {
-        let Some(from) = mark
-            .get("data")
-            .and_then(|d| d.get("from"))
-            .and_then(Value::as_str)
-        else {
+        let Some(from) = mark_database_table(mark, &inline) else {
             continue;
         };
-        if inline.contains(from) {
-            continue;
-        }
         let channels: Vec<String> = CHANNELS
             .iter()
             .filter_map(|name| {
@@ -702,4 +729,50 @@ pub fn check_charts_for_target(dir: &Path, target: Option<&str>) -> Result<Check
 /// `dashboards/` with the same name.
 pub(crate) fn dashboard_for_panel(rel: &Path) -> PathBuf {
     Path::new(DASHBOARDS_DIR).join(rel.file_name().unwrap_or(rel.as_os_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chart_tables_collects_marked_database_tables_and_skips_inline_and_three_part() {
+        let yaml = r#"
+data:
+  inline_rows:
+    - { x: 1, y: 2 }
+vconcat:
+  - plot:
+      - mark: barY
+        data: { from: Sales }
+        x: region
+        y: total
+      - mark: dot
+        data: { from: inline_rows }
+        x: x
+        y: y
+  - hconcat:
+      - plot:
+          - mark: lineY
+            data: { from: analytics.daily }
+            x: day
+            y: value
+          - mark: ruleY
+            data: { from: other_cat.main.external_tbl }
+            y: 0
+          - mark: barY
+            data: { from: Sales }
+"#;
+        let expected: BTreeSet<String> = ["Sales".to_string(), "analytics.daily".to_string()]
+            .into_iter()
+            .collect();
+        assert_eq!(chart_tables(yaml), expected);
+    }
+
+    #[test]
+    fn chart_tables_returns_empty_for_invalid_yaml_or_no_marks() {
+        assert!(chart_tables(":::not yaml").is_empty());
+        assert!(chart_tables("just a scalar").is_empty());
+        assert!(chart_tables("plot: []\n").is_empty());
+    }
 }

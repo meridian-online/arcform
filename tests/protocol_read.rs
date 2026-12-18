@@ -9,11 +9,13 @@
 //!      `manifest.report:` paths honoured;
 //!   4. **log** — every kind of line read, a line that is not the log's skipped.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use arcform::spec::{
-    VERSIONS_FILENAME, VersionLine, protocol_db_path, read_versions, report_run, run_tables,
+    HistoryKind, LocalHistory, MANIFEST_FILENAME, VERSIONS_FILENAME, VersionLine, VersionPlace,
+    chart_tables, protocol_db_path, read_versions, report_run, run_tables, runs_dir, version_place,
 };
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -98,7 +100,8 @@ fn db_path_follows_an_explicit_db() {
 #[test]
 fn run_tables_reads_the_newest_run() {
     let (_root, dir, _history) = ran_protocol();
-    let runs = dir.join("build/.arcform/runs");
+    let runs = runs_dir(&dir);
+    assert_eq!(runs, dir.join("build/.arcform/runs"));
     let newest = std::fs::read_dir(&runs)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -303,4 +306,79 @@ fn read_versions_names_the_file_it_could_not_read() {
     std::fs::create_dir(dir.path().join("arcform-log.txt")).unwrap();
     let e = read_versions(dir.path()).unwrap_err().to_string();
     assert!(e.contains("arcform-log.txt"), "{e}");
+}
+
+#[test]
+fn version_place_and_history_kind_match_recorded_versions() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("protocol");
+    std::fs::create_dir_all(dir.join("charts/deep")).unwrap();
+    std::fs::write(
+        dir.join(MANIFEST_FILENAME),
+        "name: p\nengine: duckdb\nsteps: []\nassets: {}\n",
+    )
+    .unwrap();
+    let chart = dir.join("charts/deep/a.yaml");
+    let store = LocalHistory::at_root(root.path().join("store"));
+    let saved = store
+        .record_save_for_file(&chart, "plot: []\n")
+        .unwrap()
+        .expect("saved");
+    let unsaved = store
+        .record_unsaved_for_file(&chart, "plot:\n  - mark: dot\n")
+        .unwrap()
+        .expect("unsaved");
+
+    let place = version_place(&chart).expect("chart resolves to protocol folder");
+    let canon_dir = dir.canonicalize().unwrap();
+    assert_eq!(
+        place,
+        VersionPlace {
+            folder: canon_dir.clone(),
+            versions_file: canon_dir.join(VERSIONS_FILENAME),
+            file: "charts/deep/a.yaml".to_string(),
+        }
+    );
+
+    let lines: Vec<VersionLine> = read_versions(&place.folder)
+        .unwrap()
+        .into_iter()
+        .filter(|l| l.file == place.file)
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0].version, saved.id);
+    assert_eq!(
+        HistoryKind::from_tag(&lines[0].kind),
+        Some(HistoryKind::Save)
+    );
+    assert_eq!(lines[1].version, unsaved.id);
+    assert_eq!(
+        HistoryKind::from_tag(&lines[1].kind),
+        Some(HistoryKind::Unsaved)
+    );
+    assert_eq!(HistoryKind::Checkpoint.tag(), "checkpoint");
+    assert_eq!(HistoryKind::from_tag("unknown"), None);
+}
+
+#[test]
+fn chart_tables_collects_database_tables_from_public_spec() {
+    let yaml = r#"
+data:
+  inline: [{ x: 1 }]
+hconcat:
+  - plot:
+      - mark: barY
+        data: { from: orders }
+      - mark: dot
+        data: { from: inline }
+  - plot:
+      - mark: lineY
+        data: { from: main.customers }
+      - mark: dot
+        data: { from: cat.main.remote }
+"#;
+    let expected: BTreeSet<String> = ["main.customers".to_string(), "orders".to_string()]
+        .into_iter()
+        .collect();
+    assert_eq!(chart_tables(yaml), expected);
 }

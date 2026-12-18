@@ -135,7 +135,9 @@
 //!   path — a chart file beside the spec, say — listed, bounded and restored
 //!   apart from every other file's, the spec's included
 //! - [`HistoryEntry`], [`HistoryKind`] — one recorded state: a save, a checkpoint,
-//!   or a text never written to its file
+//!   or a text never written to its file; [`HistoryKind::tag`] and
+//!   [`HistoryKind::from_tag`] convert between a kind and the word a version history
+//!   line records
 //! - [`HistoryWay`] — the way arc was reached when an entry was written:
 //!   `terminal`, `mcp`, or a caller's own word; a handle carries one through
 //!   [`LocalHistory::reached_by`] and every entry it records names it
@@ -153,7 +155,9 @@
 //!   as constants a surface can print beside the entries it governs
 //! - [`VERSIONS_FILENAME`] — the log in a protocol's folder that names each version
 //!   the store records of a file there, one line each, with no contents
-//! - [`VersionLine`] — one such line as a value, and [`HISTORY_WAY_ENV`], the variable
+//! - [`VersionLine`] — one such line as a value, [`VersionPlace`] and
+//!   [`version_place`] — where a file's version history lives and the relative path its
+//!   lines record for that file — and [`HISTORY_WAY_ENV`], the variable
 //!   that names the way the `arc` command line records under when a caller runs it
 //!
 //! Reading a Protocol written by someone else (the `protocol_read` module's docs
@@ -161,9 +165,11 @@
 //!
 //! - [`protocol_db_path`] — where the Protocol's database is, by arc's own rule, and
 //!   [`protocol_db_path_for_target`] — where a target's is
-//! - [`check_charts`], [`check_charts_for_target`], [`check_chart`], [`ChartFinding`],
-//!   [`CheckedCharts`] — what a chart or dashboard names that the Protocol does not make,
-//!   held to the database a run on no target, or on a target, uses
+//! - [`runs_dir`] — where `arc run` writes run contracts and live status streams
+//! - [`check_charts`], [`check_charts_for_target`], [`check_chart`], [`chart_tables`],
+//!   [`ChartFinding`], [`CheckedCharts`] — what a chart or dashboard names that the
+//!   Protocol does not make, held to the database a run on no target, or on a target,
+//!   uses, plus the database tables a chart or dashboard YAML's marks read directly
 //! - [`run_tables`], [`RunTables`] — the tables a run made, with their content hashes,
 //!   from the run's contract (sources it only read are not included)
 //! - [`report_run`] — the run id a legacy snapshot report names (`None` for bound
@@ -244,8 +250,9 @@
 //! step, opening any database, or writing to the Protocol's folder. [`operation_model`]
 //! writes an operation's SQL and runs none of it: the in-memory DuckDB it parses arguments
 //! on is the record path's, not a connection a caller reaches. Of the database and the run
-//! contract, [`protocol_db_path`] and [`run_tables`] give the database's path and the tables
-//! a run made with their hashes, and read neither further. Those internals are the engine's
+//! contract, [`protocol_db_path`], [`runs_dir`] and [`run_tables`] give the database's
+//! path, the runs directory and the tables a run made with their hashes, and read none
+//! of them further. Those internals are the engine's
 //! business and they move; the spec does not.
 //!
 //! The crate root carries one further item, `cli_main`, the `arc` binary's entry
@@ -359,7 +366,7 @@ pub use crate::author::{
     set_configured_author,
 };
 pub use crate::chart_check::{
-    ChartFinding, CheckedCharts, check_chart, check_charts, check_charts_for_target,
+    ChartFinding, CheckedCharts, chart_tables, check_chart, check_charts, check_charts_for_target,
 };
 pub use crate::connection::{
     Connection, ConnectionDescriptor, ConnectionPrelude, ConnectionType, IMPLICIT_ENGINE_ALIAS,
@@ -377,8 +384,8 @@ pub use crate::extension_meta::{
 };
 pub use crate::history::{
     HISTORY_MAX_ENTRIES, HISTORY_MERGE_WINDOW, HISTORY_WAY_ENV, HistoryEntry, HistoryKind,
-    HistoryWay, LocalHistory, VERSIONS_FILENAME, VersionLine, edit_spec_with_history,
-    record_step_with_history,
+    HistoryWay, LocalHistory, VERSIONS_FILENAME, VersionLine, VersionPlace, edit_spec_with_history,
+    record_step_with_history, version_place,
 };
 pub use crate::manifest::{
     AssetOverride, Defaults, HistoryWindow, Hooks, InputKind, InputSpec, MANIFEST_FILENAME,
@@ -387,7 +394,8 @@ pub use crate::manifest::{
 };
 pub use crate::precondition::{FreshConfig, ModifiedAfterConfig, Precondition, ToolConfig};
 pub use crate::protocol_read::{
-    RunTables, protocol_db_path, protocol_db_path_for_target, read_versions, report_run, run_tables,
+    RunTables, protocol_db_path, protocol_db_path_for_target, read_versions, report_run,
+    run_tables, runs_dir,
 };
 pub use crate::protocol_reading::{
     AssetReading, CheckWithResult, Declared, OperatorRef, OperatorRole, OperatorRoles,
