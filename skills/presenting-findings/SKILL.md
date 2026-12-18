@@ -111,11 +111,11 @@ Here the fixture gains an aggregate table, a `measure:` step, a `severity: warn`
 
 ```sh arc-example
 arc sql record "SELECT category, sum(amount) AS total FROM sales GROUP BY category ORDER BY total DESC" --name spend_by_category --description "Total spend in each category, highest first"
-mkdir -p measures checks
+mkdir -p measures
 cat <<'SQL' > measures/headline.sql
 SELECT sum(amount) AS total_spend FROM sales;
 SQL
-cat <<'SQL' > checks/no_negative_amounts.sql
+arc protocol write-file checks/no_negative_amounts.sql <<'SQL'
 SELECT order_date, amount FROM sales WHERE amount < 0;
 SQL
 arc edit-protocol append steps '  - name: headline

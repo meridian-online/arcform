@@ -1,9 +1,10 @@
 //! `arc protocol write-file` and the `arc mcp` tool `protocol_write_file`: a
-//! Protocol's schema, chart, dashboard and README files written through arc, each recorded
-//! in the file's own history, asked of the real `arc` binary.
+//! Protocol's schema, chart, dashboard, check query and README files written
+//! through arc, each recorded in the file's own history, asked of the real
+//! `arc` binary.
 //!
-//!   1. **write** — a schema, a chart, a dashboard and a README land where they belong and
-//!      each is a version of its file;
+//!   1. **write** — a schema, a chart, a dashboard, a check query and a README
+//!      land where they belong and each is a version of its file;
 //!   2. **refuse** — a path outside the Protocol, a place arc does not write,
 //!      content that does not parse, `report.md` and a folder with no spec are
 //!      each refused with the folder untouched;
@@ -122,6 +123,7 @@ fn stderr(out: &Output) -> String {
 
 const SCHEMA: &str = r#"{"fields": [{"name": "rate", "type": "number"}]}"#;
 const PANEL: &str = "plot:\n  mark: line\n";
+const CHECK_SQL: &str = "SELECT id, amount FROM sales WHERE amount < 0;\n";
 
 #[test]
 fn writes_schema_and_records_history() {
@@ -273,6 +275,7 @@ fn refuses_unlisted_path() {
         "schemas/<name>.json",
         "charts/<name>.yaml",
         "dashboards/<name>.yaml",
+        "checks/<name>.sql",
         "README.md",
         "report.md",
     ] {
@@ -378,4 +381,208 @@ fn a_failed_write_leaves_no_checkpoint_line_in_the_log() {
         std::fs::read_to_string(protocol.dir.join("README.md")).unwrap(),
         "by hand\n"
     );
+}
+
+#[test]
+fn writes_check_records_history_and_restores() {
+    let protocol = Protocol::new();
+    let out = protocol.write("checks/no_negatives.sql", CHECK_SQL);
+    assert!(out.status.success(), "write failed: {}", stderr(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("wrote checks/no_negatives.sql as a check"),
+        "{stdout}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(protocol.dir.join("checks/no_negatives.sql")).unwrap(),
+        CHECK_SQL
+    );
+    assert_eq!(protocol.history_lines("checks/no_negatives.sql"), 1);
+
+    let updated = "WITH bad AS (SELECT id FROM sales WHERE amount <= 0) SELECT * FROM bad;\n";
+    let out2 = protocol.write("checks/no_negatives.sql", updated);
+    assert!(out2.status.success(), "overwrite failed: {}", stderr(&out2));
+    assert_eq!(protocol.history_lines("checks/no_negatives.sql"), 2);
+
+    let list = protocol.run(
+        &protocol.dir,
+        &[
+            "history",
+            "list",
+            "--file",
+            "checks/no_negatives.sql",
+            "--json",
+        ],
+        None,
+    );
+    assert!(list.status.success(), "history list: {}", stderr(&list));
+    let entries: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let first_id = entries.as_array().unwrap()[0]["id"].as_str().unwrap();
+    let restore = protocol.run(
+        &protocol.dir,
+        &[
+            "history",
+            "restore",
+            first_id,
+            "--file",
+            "checks/no_negatives.sql",
+        ],
+        None,
+    );
+    assert!(restore.status.success(), "restore: {}", stderr(&restore));
+    assert_eq!(
+        std::fs::read_to_string(protocol.dir.join("checks/no_negatives.sql")).unwrap(),
+        CHECK_SQL
+    );
+}
+
+#[test]
+fn refuses_invalid_check_sql_and_paths() {
+    let protocol = Protocol::new();
+    let before = protocol.tree();
+
+    for (sql, needle) in [
+        ("", "no SQL statement"),
+        ("-- only a comment\n", "no SQL statement"),
+        ("SELECT FROM WHERE", "not valid SQL"),
+        ("SELECT 1; SELECT 2;", "2 statements"),
+        ("CREATE TABLE t AS SELECT 1;", "not a query"),
+        ("DROP TABLE sales;", "not a query"),
+    ] {
+        let out = protocol.write("checks/bad.sql", sql);
+        assert!(!out.status.success(), "{sql:?} should be refused");
+        let err = stderr(&out);
+        assert!(err.contains(needle), "{sql:?} gave: {err}");
+        assert_eq!(protocol.tree(), before, "{sql:?} changed the folder");
+    }
+
+    for bad_path in ["checks/.sql", "checks/nested/bad.sql", "checks/bad.txt"] {
+        let out = protocol.write(bad_path, CHECK_SQL);
+        assert!(!out.status.success(), "{bad_path} should be refused");
+        assert_eq!(protocol.tree(), before, "{bad_path} changed the folder");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_check_link_that_leaves_the_protocol() {
+    let protocol = Protocol::new();
+    let elsewhere = protocol._root.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, protocol.dir.join("checks")).unwrap();
+    let before = protocol.tree();
+    let out = protocol.write("checks/no_negatives.sql", CHECK_SQL);
+    assert!(!out.status.success());
+    assert_eq!(protocol.tree(), before);
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
+#[test]
+#[cfg(feature = "mcp")]
+fn mcp_writes_and_refuses_check_sql() {
+    let protocol = Protocol::new();
+    let result = protocol.call(json!({
+        "path": "checks/no_negatives.sql",
+        "content": CHECK_SQL,
+    }));
+    assert_ne!(result["isError"], true, "{result}");
+    let body: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["path"], "checks/no_negatives.sql");
+    assert_eq!(body["kind"], "check");
+    assert_eq!(body["warnings"], json!([]));
+    assert_eq!(
+        std::fs::read_to_string(protocol.dir.join("checks/no_negatives.sql")).unwrap(),
+        CHECK_SQL
+    );
+    assert_eq!(protocol.history_lines("checks/no_negatives.sql"), 1);
+
+    let before = protocol.tree();
+    for (sql, needle) in [
+        ("CREATE TABLE t AS SELECT 1;", "not a query"),
+        ("SELECT 1; SELECT 2;", "2 statements"),
+        ("SELECT FROM WHERE", "not valid SQL"),
+    ] {
+        let result = protocol.call(json!({
+            "path": "checks/rejected.sql",
+            "content": sql,
+        }));
+        assert_eq!(result["isError"], true, "{sql:?}: {result}");
+        let msg = result["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains(needle), "{sql:?}: {msg}");
+        assert_eq!(protocol.tree(), before, "{sql:?} changed the folder");
+    }
+}
+
+#[test]
+fn check_written_via_write_file_runs_as_check_step() {
+    let protocol = Protocol::new();
+    let rec = protocol.run(
+        &protocol.dir,
+        &[
+            "sql",
+            "record",
+            "SELECT 1 AS id, 10 AS amount UNION ALL SELECT 2 AS id, -5 AS amount",
+            "--name",
+            "sales",
+        ],
+        None,
+    );
+    assert!(rec.status.success(), "sql record: {}", stderr(&rec));
+
+    let write = protocol.write("checks/no_negatives.sql", CHECK_SQL);
+    assert!(write.status.success(), "write-file: {}", stderr(&write));
+
+    let edit = protocol.run(
+        &protocol.dir,
+        &[
+            "edit-protocol",
+            "append",
+            "steps",
+            "  - name: no_negatives\n    check: checks/no_negatives.sql\n    risk: negative amounts distort totals\n    severity: warn",
+        ],
+        None,
+    );
+    assert!(edit.status.success(), "edit-protocol: {}", stderr(&edit));
+
+    let run = protocol.run(&protocol.dir, &["run"], None);
+    assert!(run.status.success(), "arc run: {}", stderr(&run));
+
+    let checks = protocol.run(&protocol.dir, &["runs", "show", "--checks", "--json"], None);
+    assert!(checks.status.success(), "runs show: {}", stderr(&checks));
+    let report: Value = serde_json::from_slice(&checks.stdout).unwrap();
+    let check = &report["checks"][0];
+    assert_eq!(check["name"], "no_negatives");
+    assert_eq!(check["severity"], "warn");
+    assert_eq!(check["success"], false);
+    assert_eq!(check["rows_returned"], 1);
+}
+
+#[test]
+fn writes_check_in_declared_connection_dialect_and_refuses_non_queries() {
+    let protocol = Protocol::new();
+    std::fs::write(
+        protocol.dir.join("arcform.yaml"),
+        "name: bq\nconnections:\n  wh:\n    type: bigquery\n    database: my-proj\nsteps: []\n",
+    )
+    .unwrap();
+
+    let bq_query = "SELECT ARRAY<INT64>[1, 2] FROM `my-proj.analytics.orders`;\n";
+    let ok = protocol.write("checks/bq_negatives.sql", bq_query);
+    assert!(
+        ok.status.success(),
+        "bigquery check failed: {}",
+        stderr(&ok)
+    );
+    assert_eq!(
+        std::fs::read_to_string(protocol.dir.join("checks/bq_negatives.sql")).unwrap(),
+        bq_query
+    );
+
+    let before = protocol.tree();
+    let bad = protocol.write(
+        "checks/bq_drop.sql",
+        "DROP TABLE `my-proj.analytics.orders`;\n",
+    );
+    assert!(!bad.status.success(), "bigquery DROP should be refused");
+    assert_eq!(protocol.tree(), before);
 }

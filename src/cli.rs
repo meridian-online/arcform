@@ -388,7 +388,7 @@ pub enum Commands {
     /// `protocol_edit` (one edit to a Protocol's spec, as `arc edit-protocol` does),
     /// `history_list`, `history_show` and `history_restore` (list, read and roll back the recorded states
     /// of a spec or of a file beside it), `protocol_write_file` (write a Protocol's
-    /// schema, chart, dashboard or README file), `chart_check` (find charts and
+    /// schema, chart, dashboard, check query or README file), `chart_check` (find charts and
     /// dashboards that name a table, column or chart the Protocol does not make),
     /// `chart_move_panels` (move the files of an old `panels/` folder to
     /// `dashboards/`), `report_write` (validate and write a Protocol's bound
@@ -403,7 +403,7 @@ pub enum Commands {
 
     /// Read a protocol without running it, load and check a tree of manifests,
     /// check or rewrite each README's step block, or write one of its files:
-    /// table schemas, charts, dashboards and README.
+    /// table schemas, charts, dashboards, check queries and README.
     Protocol {
         #[command(subcommand)]
         cmd: ProtocolCmd,
@@ -800,8 +800,9 @@ pub enum ProtocolCmd {
     /// Write a file of the protocol from standard input: `schemas/<name>.json`
     /// (JSON), `charts/<name>.yaml` (a chart: YAML with one `plot` at its top
     /// level), `dashboards/<name>.yaml` (a dashboard: YAML holding a `plot` or
-    /// naming charts with `chart: <name>` in a `hconcat` or `vconcat` list) or
-    /// `README.md`. `panels/` is kept for the Panel and refused.
+    /// naming charts with `chart: <name>` in a `hconcat` or `vconcat` list),
+    /// `checks/<name>.sql` (a check: one SQL query returning failing rows, in
+    /// DuckDB SQL or a non-DuckDB dialect declared in `arcform.yaml`) or `README.md`. `panels/` is kept for the Panel and refused.
     /// The file is written whole, replacing one already there, and recorded in
     /// its own history. A path outside the protocol's folder, any other place,
     /// and content that does not read as its kind are refused with nothing
