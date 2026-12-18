@@ -2321,9 +2321,11 @@ mod tests {
             // Ignore SIGINT in a small `sh` wrapper before `exec`ing brush so
             // `Command::spawn` stays on `posix_spawn` instead of `fork()`ing the
             // full unit-test process (which can hit Linux ENOMEM after DuckDB tests).
-            // On macOS, SIP strips `DYLD_LIBRARY_PATH` when launching `/bin/sh`, so
-            // forward it through a non-DYLD variable and restore it right before `exec`
-            // so `arc` linked against `@rpath/libduckdb.dylib` still loads.
+            // On macOS, SIP strips `DYLD_*` variables when launching `/bin/sh`
+            // (including `DYLD_FALLBACK_LIBRARY_PATH`, which Cargo populates from
+            // `cargo:rustc-link-search`), so forward both library-path variables
+            // through non-DYLD helpers and restore them right before `exec` so
+            // `arc` linked against `@rpath/libduckdb.dylib` still loads.
             let inner = command(line);
             let mut cmd = Command::new("sh");
             cmd.arg("-c")
@@ -2333,6 +2335,10 @@ mod tests {
                          export DYLD_LIBRARY_PATH=\"$ARC_TEST_DYLD_LIBRARY_PATH\"; \
                          unset ARC_TEST_DYLD_LIBRARY_PATH; \
                      fi; \
+                     if [ -n \"${ARC_TEST_DYLD_FALLBACK_LIBRARY_PATH+x}\" ]; then \
+                         export DYLD_FALLBACK_LIBRARY_PATH=\"$ARC_TEST_DYLD_FALLBACK_LIBRARY_PATH\"; \
+                         unset ARC_TEST_DYLD_FALLBACK_LIBRARY_PATH; \
+                     fi; \
                      exec \"$@\"",
                 )
                 .arg("sh")
@@ -2341,9 +2347,12 @@ mod tests {
                 .current_dir(dir.path())
                 .process_group(0);
             let mut forwarded_dyld = std::env::var_os("DYLD_LIBRARY_PATH");
+            let mut forwarded_fallback = std::env::var_os("DYLD_FALLBACK_LIBRARY_PATH");
             for (k, v) in inner.get_envs() {
                 if k == "DYLD_LIBRARY_PATH" {
                     forwarded_dyld = v.map(|val| val.to_os_string());
+                } else if k == "DYLD_FALLBACK_LIBRARY_PATH" {
+                    forwarded_fallback = v.map(|val| val.to_os_string());
                 }
                 match v {
                     Some(v) => {
@@ -2354,10 +2363,15 @@ mod tests {
                     }
                 }
             }
-            if let Some(dyld) = forwarded_dyld {
-                cmd.env("ARC_TEST_DYLD_LIBRARY_PATH", dyld);
-            } else {
-                cmd.env_remove("ARC_TEST_DYLD_LIBRARY_PATH");
+            for (helper, val) in [
+                ("ARC_TEST_DYLD_LIBRARY_PATH", forwarded_dyld),
+                ("ARC_TEST_DYLD_FALLBACK_LIBRARY_PATH", forwarded_fallback),
+            ] {
+                if let Some(v) = val {
+                    cmd.env(helper, v);
+                } else {
+                    cmd.env_remove(helper);
+                }
             }
             let mut child = cmd.spawn().unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
