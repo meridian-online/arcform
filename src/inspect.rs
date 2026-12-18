@@ -2211,7 +2211,7 @@ mod tests {
     /// held-back bound is reached.
     #[test]
     fn run_statement_executes_once_and_stops_at_the_bound() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         let identity = |m: &str| m.to_string();
         conn.execute_batch("CREATE SEQUENCE run_once; CREATE SEQUENCE rows_evaluated;")
             .unwrap();
@@ -2273,7 +2273,7 @@ mod tests {
     /// renames every column by position before numbering rows.
     #[test]
     fn run_statement_handles_column_named_like_internal_row_number() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         let identity = |m: &str| m.to_string();
         let got = run_statement(
             &conn,
@@ -2302,7 +2302,7 @@ mod tests {
     /// leaves the connection usable for the next statement.
     #[test]
     fn run_statement_keeps_rows_when_a_later_chunk_fails() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         let scrub = |m: &str| m.replace("secret-token-123", "[REDACTED]");
         conn.execute_batch("SET streaming_buffer_size = '1KB'; SET threads = 1;")
             .unwrap();
@@ -2341,7 +2341,7 @@ mod tests {
     /// preserves DuckDB's Top-N rewrite and sort order on `ORDER BY` queries.
     #[test]
     fn bounded_limit_sits_below_row_number_for_top_n() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         let identity = |m: &str| m.to_string();
         let sql = bounded_query_sql(
             "SELECT range AS n FROM range(1000000) ORDER BY n DESC",
