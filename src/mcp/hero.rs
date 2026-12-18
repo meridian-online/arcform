@@ -532,7 +532,7 @@ fn operation_search_schema() -> Value {
 /// refusal is an error result naming what was wrong, with the Protocol's
 /// directory untouched.
 fn operation_record(args: &Value) -> ToolResult {
-    let dir = PathBuf::from(optional_string(args, "dir")?.unwrap_or("."));
+    let dir = dir_arg(args)?;
     let operation = required_string(args, "operation")?;
     let on = optional_string(args, "on")?;
     let reads = match args.get("reads") {
@@ -630,6 +630,12 @@ fn optional_string<'a>(args: &'a Value, key: &str) -> std::result::Result<Option
         Some(Value::String(value)) => Ok(Some(value)),
         Some(other) => Err(format!("`{key}` must be a string, not {other}")),
     }
+}
+
+/// The `dir` argument of a tool, defaulting to `.` (the server's working
+/// directory) when absent or null, and refused when it is not a string.
+fn dir_arg(args: &Value) -> std::result::Result<PathBuf, String> {
+    Ok(PathBuf::from(optional_string(args, "dir")?.unwrap_or(".")))
 }
 
 fn operation_record_schema() -> Value {
@@ -967,7 +973,7 @@ fn history_restore_schema() -> Value {
 /// Writes no file and runs nothing; a refusal is an error result naming what was
 /// wrong.
 fn operation_read(args: &Value) -> ToolResult {
-    let dir = PathBuf::from(optional_string(args, "dir")?.unwrap_or("."));
+    let dir = dir_arg(args)?;
     let step = required_string(args, "step")?;
     crate::record::read_step(&dir, step)
         .map(ToolOutput::json)
@@ -1024,7 +1030,7 @@ fn sql_recognise_schema() -> Value {
 /// table it was applied to under `on`. A refusal is an error result naming what
 /// was wrong, with the Protocol's directory untouched.
 fn sql_record(args: &Value) -> ToolResult {
-    let dir = PathBuf::from(optional_string(args, "dir")?.unwrap_or("."));
+    let dir = dir_arg(args)?;
     let sql = required_string(args, "sql")?;
     let name = required_string(args, "name")?;
     let description = match args.get("description") {
@@ -1078,7 +1084,7 @@ fn sql_record_schema() -> Value {
 /// `on`, and `changed`, false when the file already held it. A refusal is an
 /// error result naming what was wrong, with the Protocol's directory untouched.
 fn sql_rewrite(args: &Value) -> ToolResult {
-    let dir = PathBuf::from(optional_string(args, "dir")?.unwrap_or("."));
+    let dir = dir_arg(args)?;
     let sql = required_string(args, "sql")?;
     let step = required_string(args, "step")?;
     let history = open_history()?;
@@ -1332,11 +1338,7 @@ fn report_check_schema() -> Value {
 /// The database is opened read-only; the answer is the verb's JSON.
 fn table_describe(args: &Value) -> ToolResult {
     let table = required_string(args, "table")?;
-    let dir = match args.get("dir") {
-        None | Some(Value::Null) => PathBuf::from("."),
-        Some(Value::String(dir)) => PathBuf::from(dir),
-        Some(other) => return Err(format!("`dir` must be a string, not {other}")),
-    };
+    let dir = dir_arg(args)?;
     let target = target_arg(args)?;
     crate::inspect::describe_table(&dir, table, target.as_deref())
         .map(ToolOutput::json)
@@ -1432,14 +1434,6 @@ fn chart_check_schema() -> Value {
 // table_profile and table_validate
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn dir_arg(args: &Value) -> std::result::Result<PathBuf, String> {
-    match args.get("dir") {
-        None | Some(Value::Null) => Ok(PathBuf::from(".")),
-        Some(Value::String(dir)) => Ok(PathBuf::from(dir)),
-        Some(other) => Err(format!("`dir` must be a string, not {other}")),
-    }
-}
-
 /// FineType's profile of a table in the Protocol's database, as `arc table profile`
 /// prints it.
 fn table_profile(args: &Value) -> ToolResult {
@@ -1519,11 +1513,7 @@ fn table_validate_schema() -> Value {
 /// anything but SELECTs is refused before any of it runs.
 fn sql_query(args: &Value) -> ToolResult {
     let sql = required_string(args, "sql")?;
-    let dir = match args.get("dir") {
-        None | Some(Value::Null) => PathBuf::from("."),
-        Some(Value::String(dir)) => PathBuf::from(dir),
-        Some(other) => return Err(format!("`dir` must be a string, not {other}")),
-    };
+    let dir = dir_arg(args)?;
     let limit = match args.get("limit") {
         None | Some(Value::Null) => 100,
         Some(value) => value
@@ -2204,5 +2194,41 @@ mod tests {
         assert!(err.contains("`dir` must be a string, not 7"), "{err}");
         let err = report_check(&json!({ "target": 7 })).unwrap_err();
         assert!(err.contains("`target` must be a string, not 7"), "{err}");
+    }
+
+    #[test]
+    fn dir_arg_defaults_to_dot_and_refuses_non_string() {
+        assert_eq!(dir_arg(&json!({})).unwrap(), PathBuf::from("."));
+        assert_eq!(
+            dir_arg(&json!({ "dir": null })).unwrap(),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            dir_arg(&json!({ "dir": "protocols/demo" })).unwrap(),
+            PathBuf::from("protocols/demo")
+        );
+        let err = dir_arg(&json!({ "dir": 7 })).unwrap_err();
+        assert_eq!(err, "`dir` must be a string, not 7");
+
+        for (label, err) in [
+            (
+                "table_describe",
+                table_describe(&json!({ "table": "t", "dir": 7 })).unwrap_err(),
+            ),
+            (
+                "sql_query",
+                sql_query(&json!({ "sql": "SELECT 1", "dir": 7 })).unwrap_err(),
+            ),
+            (
+                "operation_read",
+                operation_read(&json!({ "step": "s", "dir": 7 })).unwrap_err(),
+            ),
+            (
+                "sql_rewrite",
+                sql_rewrite(&json!({ "step": "s", "sql": "SELECT 1", "dir": 7 })).unwrap_err(),
+            ),
+        ] {
+            assert_eq!(err, "`dir` must be a string, not 7", "{label}");
+        }
     }
 }
