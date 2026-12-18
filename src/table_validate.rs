@@ -60,7 +60,7 @@ pub(crate) type OffendingSample = (Vec<(String, String, i64)>, i64);
 enum DuckTypeKind {
     Integer,
     Float,
-    Decimal,
+    Decimal { precision: u8, scale: u8 },
     Boolean,
     Varchar,
     OtherScalar,
@@ -82,7 +82,10 @@ impl DuckTypeKind {
             "TINYINT" | "SMALLINT" | "INTEGER" | "INT" | "BIGINT" | "HUGEINT" | "UTINYINT"
             | "USMALLINT" | "UINTEGER" | "UBIGINT" | "UHUGEINT" => Self::Integer,
             "FLOAT" | "DOUBLE" => Self::Float,
-            "DECIMAL" | "NUMERIC" => Self::Decimal,
+            "DECIMAL" | "NUMERIC" => {
+                let (precision, scale) = parse_decimal_precision_scale(&upper).unwrap_or((38, 0));
+                Self::Decimal { precision, scale }
+            }
             "BOOLEAN" | "BOOL" => Self::Boolean,
             "VARCHAR" => Self::Varchar,
             _ => Self::OtherScalar,
@@ -90,7 +93,48 @@ impl DuckTypeKind {
     }
 
     fn is_numeric(self) -> bool {
-        matches!(self, Self::Integer | Self::Float | Self::Decimal)
+        matches!(self, Self::Integer | Self::Float | Self::Decimal { .. })
+    }
+}
+
+/// Extract `(precision, scale)` from a DuckDB `DECIMAL(p, s)` type string.
+fn parse_decimal_precision_scale(upper: &str) -> Option<(u8, u8)> {
+    let start = upper.find('(')?;
+    let end = upper.rfind(')')?;
+    let inner = &upper[start + 1..end];
+    let mut parts = inner.split(',').map(str::trim);
+    let precision: u8 = parts.next()?.parse().ok()?;
+    let scale: u8 = parts.next().unwrap_or("0").parse().ok()?;
+    Some((precision, scale))
+}
+
+/// If `val` is a plain positive decimal JSON number (no exponent) that fits
+/// with `(col_precision, col_scale)` inside DuckDB's 38-digit `DECIMAL` limit,
+/// return its SQL decimal literal so `(col % lit) = 0` stays exact fixed-point
+/// without silently widening to `DOUBLE`.
+fn exact_decimal_modulo_literal(val: &Value, col_precision: u8, col_scale: u8) -> Option<String> {
+    let raw = val.as_number()?.to_string();
+    if raw.starts_with('-') || raw.contains(['e', 'E']) {
+        return None;
+    }
+    let (int_part, frac_part) = match raw.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (raw.as_str(), ""),
+    };
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !frac_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let m_int_digits = usize::from(int_part != "0") * int_part.trim_start_matches('0').len();
+    let m_scale = frac_part.len();
+    let col_int_digits = usize::from(col_precision.saturating_sub(col_scale));
+    let needed_precision = col_int_digits.max(m_int_digits) + usize::from(col_scale).max(m_scale);
+    if needed_precision <= 38 {
+        Some(raw)
+    } else {
+        None
     }
 }
 
@@ -254,7 +298,7 @@ fn null_skip_sql(ident: &str, kind: DuckTypeKind) -> String {
     match kind {
         DuckTypeKind::Integer
         | DuckTypeKind::Float
-        | DuckTypeKind::Decimal
+        | DuckTypeKind::Decimal { .. }
         | DuckTypeKind::Boolean => format!("{ident} IS NULL"),
         DuckTypeKind::Varchar => {
             let trimmed = format!("trim({ident}, ' ' || chr(9) || chr(10) || chr(13))");
@@ -281,7 +325,7 @@ fn numeric_cmp_sql(
             NumBound::Int(i) => format!("({ident} {op} ({i})::HUGEINT)"),
             NumBound::Float(f) => format!("(({ident})::DOUBLE {op} ({f:?})::DOUBLE)"),
         },
-        DuckTypeKind::Decimal => match bound {
+        DuckTypeKind::Decimal { .. } => match bound {
             NumBound::Int(i) => format!("({ident} {op} ({i}))"),
             NumBound::Float(f) => format!("(({ident})::DOUBLE {op} ({f:?})::DOUBLE)"),
         },
@@ -308,7 +352,7 @@ fn numeric_cmp_sql(
 /// Numeric value as `DOUBLE` for floating-point `multipleOf`.
 fn numeric_double_sql(ident: &str, kind: DuckTypeKind) -> String {
     match kind {
-        DuckTypeKind::Integer | DuckTypeKind::Decimal => format!("({ident})::DOUBLE"),
+        DuckTypeKind::Integer | DuckTypeKind::Decimal { .. } => format!("({ident})::DOUBLE"),
         DuckTypeKind::Float => ident.to_string(),
         DuckTypeKind::Varchar | DuckTypeKind::OtherScalar => {
             format!("TRY_CAST({ident}::VARCHAR AS DOUBLE)")
@@ -359,10 +403,11 @@ fn is_known_constraint_key(key: &str) -> bool {
 /// `{"anyOf": [<schema>, {"type": "null"}]}` (or `oneOf`) when no sibling
 /// constraints exist on the outer object.
 fn unwrap_nullable_combinator(map: &Map<String, Value>) -> Option<&Map<String, Value>> {
-    let combinator = map.get("anyOf").or_else(|| map.get("oneOf"))?;
-    let has_other_constraints = map
-        .keys()
-        .any(|k| k != "anyOf" && k != "oneOf" && !is_annotation_key(k));
+    let (comb_key, combinator) = map
+        .get("anyOf")
+        .map(|v| ("anyOf", v))
+        .or_else(|| map.get("oneOf").map(|v| ("oneOf", v)))?;
+    let has_other_constraints = map.keys().any(|k| k != comb_key && !is_annotation_key(k));
     if has_other_constraints {
         return None;
     }
@@ -621,7 +666,7 @@ fn plan_numeric_column(
         DuckTypeKind::Integer => {
             // Every non-NULL value in an integer column is a finite integer.
         }
-        DuckTypeKind::Decimal => {
+        DuckTypeKind::Decimal { .. } => {
             if integer_only {
                 checks.push((format!("NOT ({ident} = trunc({ident}))"), "type"));
             }
@@ -712,14 +757,21 @@ fn plan_numeric_column(
             (DuckTypeKind::Integer, NumBound::Int(m)) => {
                 format!("NOT (({ident} % ({m})::HUGEINT) = 0)")
             }
-            (DuckTypeKind::Decimal, NumBound::Int(m)) => {
-                format!("NOT (({ident} % ({m})) = 0)")
+            (DuckTypeKind::Decimal { precision, scale }, _)
+                if exact_decimal_modulo_literal(v, precision, scale).is_some() =>
+            {
+                let lit = exact_decimal_modulo_literal(v, precision, scale).unwrap();
+                format!("NOT (({ident} % {lit}) = 0)")
             }
             _ => {
                 let d = numeric_double_sql(ident, kind);
                 let m = b.as_f64();
                 let q = format!("({d} / ({m:?})::DOUBLE)");
-                format!("NOT (isfinite({q}) AND abs({q} - round({q})) <= 1e-9)")
+                format!(
+                    "NOT (isfinite({q}) AND \
+                     abs({d} - round({q}) * ({m:?})::DOUBLE) <= \
+                     1e-12 * greatest(abs({d}), ({m:?})::DOUBLE))"
+                )
             }
         };
         checks.push((cond, "multiple_of"));
@@ -824,7 +876,7 @@ fn plan_boolean_column(
         }
         DuckTypeKind::Integer
         | DuckTypeKind::Float
-        | DuckTypeKind::Decimal
+        | DuckTypeKind::Decimal { .. }
         | DuckTypeKind::OtherScalar => {
             checks.push(("TRUE".to_string(), "type"));
             "FALSE".to_string()
@@ -1519,6 +1571,59 @@ mod tests {
             elapsed.as_secs() < 15,
             "300k-row validation took {:?}, far too close to MCP's 60s timeout",
             elapsed
+        );
+    }
+
+    #[test]
+    fn multiple_of_exact_decimal_and_magnitude_scaled_double() {
+        let setup = "CREATE TEMP VIEW _v AS SELECT * FROM (VALUES \
+            (500000.22::DECIMAL(10, 2), 1000000.19::DOUBLE, 100.00::DECIMAL(38, 2), 100.0000::DECIMAL(38, 4), 1.0::DOUBLE, 0.0::DOUBLE), \
+            (500000.225::DECIMAL(12, 3), 1000000.195::DOUBLE, 100.00::DECIMAL(38, 2), 100.0005::DECIMAL(38, 4), 1.0000000005::DOUBLE, 5e-10::DOUBLE) \
+        ) t(dec_cent, dbl_cent, dec_wide_ok, dec_wide_bad, near_one, tiny_non_zero);";
+        let schema = r#"{
+            "type": "object",
+            "properties": {
+                "dec_cent": {"type": "number", "multipleOf": 0.01},
+                "dbl_cent": {"type": "number", "multipleOf": 0.01},
+                "dec_wide_ok": {"type": "number", "multipleOf": 0.001},
+                "dec_wide_bad": {"type": "number", "multipleOf": 0.001},
+                "near_one": {"type": "number", "multipleOf": 1},
+                "tiny_non_zero": {"type": "number", "multipleOf": 1}
+            }
+        }"#;
+        let res = validate_sql(setup, schema);
+        assert_eq!(by_col(&res, "dec_wide_ok").rejects, 0);
+        // Row 1 passes every column; row 2 violates every other column.
+        for col in [
+            "dec_cent",
+            "dbl_cent",
+            "dec_wide_bad",
+            "near_one",
+            "tiny_non_zero",
+        ] {
+            let c = by_col(&res, col);
+            assert_eq!(c.total, 2, "{col}: {c:?}");
+            assert_eq!(c.rejects, 1, "{col}: {c:?}");
+            assert!(c.message.contains("multiple of"), "{col}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn sibling_any_of_and_one_of_does_not_unwrap_and_routes_to_fallback() {
+        let prop = serde_json::json!({
+            "anyOf": [{"type": "integer"}, {"type": "null"}],
+            "oneOf": [{"minimum": 100}, {"maximum": -100}]
+        });
+        assert!(
+            unwrap_nullable_combinator(prop.as_object().unwrap()).is_none(),
+            "combining anyOf and oneOf must not drop oneOf"
+        );
+        let conn = Connection::open_in_memory().unwrap();
+        let mut cache = HashMap::new();
+        let plan = plan_column(&conn, "x", DuckTypeKind::Integer, Some(&prop), &mut cache).unwrap();
+        assert!(
+            matches!(plan, ColumnPlan::Fallback { .. }),
+            "expected Fallback when both anyOf and oneOf are present, got {plan:?}"
         );
     }
 }

@@ -9241,26 +9241,29 @@ impl Operator for DatapackageDescribe {
 // terminal Parquet against a self-derived JSON-Schema contract.
 //
 // IN-ENGINE (no subprocess). The gate opens a throwaway in-memory DuckDB, LOADs the
-// finetype DuckDB extension, and runs its `finetype_validate(table, schema) → TABLE` macro —
-// the model-free (jsonschema-based, no model dir) validator. `finetype_validate` melts every
-// column to VARCHAR and checks each against its `$.properties.<col>` subschema,
-// returning a per-column report {column_name, total, rejects, sample_message}. Any
-// rejecting row → the run fails closed, and the offending columns are logged first.
-// Running the extension in-process (vs shelling a `finetype` CLI) means the gate needs
-// no `finetype`/`duckdb` on PATH: it resolves the extension from a per-step
-// `extension:` override (joined to the Protocol folder when relative), else the
-// `FINETYPE_DUCKDB_EXT` env var, else DuckDB's vetted community `finetype` extension
-// (loaded from DuckDB's local extension cache, or installed on first use).
+// finetype DuckDB extension, and runs `crate::table_validate::validate_view` over the
+// Parquet view against the JSON Schema file. Standard JSON Schema constraints for
+// `integer`, `number`, `boolean`, and `string` properties (including numeric bounds
+// `minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`/`multipleOf`, `enum`,
+// `const`, `minLength`/`maxLength`, and RE2-compatible `pattern` rules) are evaluated
+// natively in vectorised DuckDB SQL; columns needing FineType extension semantics
+// (check-digit verification via `x-finetype-label`, non-RE2 patterns, or complex
+// JSON Schema combinators) delegate to `finetype_validate_text` once per distinct
+// non-null value. Any rejecting row → the run fails closed, and the offending columns
+// and bounded offending-value samples are logged first. Running the extension
+// in-process (vs shelling a `finetype` CLI) means the gate needs no `finetype`/`duckdb`
+// on PATH: it resolves the extension from a per-step `extension:` override (joined to
+// the Protocol folder when relative), else the `FINETYPE_DUCKDB_EXT` env var, else
+// DuckDB's vetted community `finetype` extension (loaded from DuckDB's local extension
+// cache, or installed on first use).
 //
-// The contract per dataset is derived from that dataset's OWN produced Parquet, relaxed
-// to the string-surviving keywords `finetype_validate` enforces once columns are melted to
-// VARCHAR — `enum` (closed categorical domains), `pattern`, `minLength`/`maxLength`,
-// `const`, `type: string`. Because it is derived from the data, every current row
-// validates: the gate is a PASS-THROUGH today and a TRIPWIRE for future Runs (a value
-// outside a closed enum, a length past the envelope, a shape break → rejects → the run
-// fails). See each dataset's schema.finetype.json `$comment` for what is enforced (and
-// what is deliberately NOT: numeric ranges are inert once melted, and NULLs are
-// invisible — no not-null enforcement).
+// The contract per dataset is derived from that dataset's OWN produced Parquet (or
+// written with standard JSON Schema types and bounds). Because it is derived from the
+// data, every current row validates: the gate is a PASS-THROUGH today and a TRIPWIRE
+// for future Runs (a value outside a closed enum, a length or numeric range break, a
+// shape or check-digit break → rejects → the run fails). NULLs (and empty/whitespace/
+// `"null"` strings, matching FineType's null semantics) are skipped — no not-null
+// enforcement.
 //
 // CHECK-ONLY is load-bearing for byte-equivalence: the gate READS the Parquet via
 // `read_parquet` and never rewrites/reorders/drops rows, so the published bytes are

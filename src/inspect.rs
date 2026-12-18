@@ -1398,12 +1398,15 @@ pub(crate) fn profile_table(
 }
 
 /// Validate the table or view `table` of the Protocol's database against the
-/// JSON Schema file `schema` (relative to `dir`, and inside it) with FineType's
-/// DuckDB extension: the database is attached read-only to an in-memory
-/// connection that has the extension loaded, and `finetype_validate` is run over the
-/// table. The answer is `{table, schema, valid, columns}`, each column with
-/// `column_name`, `total`, `rejects` and `sample_message`; `valid` is true when
-/// no row of any column is rejected.
+/// JSON Schema file `schema` (relative to `dir`, and inside it) in DuckDB with
+/// FineType's extension loaded: the database is attached read-only to an
+/// in-memory connection and validated via [`crate::table_validate::ft_validate_report`],
+/// which evaluates numeric, boolean, and string JSON Schema constraints natively
+/// in DuckDB SQL and delegates extension-only checks (`x-finetype-label` check
+/// digits, non-RE2 patterns, complex combinators) to `finetype_validate_text`
+/// once per distinct non-null value. The answer is `{table, schema, valid, columns}`,
+/// each column with `column_name`, `total`, `rejects` and `sample_message`;
+/// `valid` is true when no row of any column is rejected.
 pub(crate) fn validate_table(
     dir: &Path,
     table: &str,
@@ -1430,8 +1433,7 @@ pub(crate) fn validate_table(
             schema_path.display()
         )));
     }
-    // Absolute, so `finetype_validate` never reads the name as inline JSON (it does for a
-    // value that starts with `{`).
+    // Canonicalise once the containment check above has verified the file lives inside `dir`.
     let schema_path = schema_path.canonicalize()?;
     let ext = crate::operator::resolve_finetype_ext(None, None).map_err(|(_, m)| refusal(m))?;
 
