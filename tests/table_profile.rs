@@ -705,3 +705,51 @@ fn validate_table_handles_large_table_within_mcp_timeout() {
         elapsed
     );
 }
+
+#[test]
+fn validate_refuses_malformed_schema_file() {
+    if !extension_present() {
+        return;
+    }
+    let protocol = Protocol::new(CONTACTS);
+    std::fs::create_dir_all(protocol.dir.join("schemas")).unwrap();
+    // 1. Invalid JSON must fail closed rather than returning an empty (passing) report.
+    std::fs::write(protocol.dir.join("schemas/corrupt.json"), "{not valid json").unwrap();
+    let out = protocol.arc(&[
+        "table",
+        "validate",
+        "contacts",
+        "--schema",
+        "schemas/corrupt.json",
+    ]);
+    assert!(!out.status.success(), "corrupt JSON schema must be refused");
+    assert!(
+        stderr(&out).contains("parse schema"),
+        "expected schema parse error; got: {}",
+        stderr(&out)
+    );
+    assert!(out.stdout.is_empty(), "refusal must not emit a JSON report");
+
+    // 2. Non-object `properties` must also fail closed.
+    std::fs::write(
+        protocol.dir.join("schemas/bad_props.json"),
+        r#"{"type":"object","properties":"nope"}"#,
+    )
+    .unwrap();
+    let out = protocol.arc(&[
+        "table",
+        "validate",
+        "contacts",
+        "--schema",
+        "schemas/bad_props.json",
+    ]);
+    assert!(
+        !out.status.success(),
+        "non-object properties must be refused"
+    );
+    assert!(
+        stderr(&out).contains("properties"),
+        "expected properties error; got: {}",
+        stderr(&out)
+    );
+}

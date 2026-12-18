@@ -1626,4 +1626,41 @@ mod tests {
             "expected Fallback when both anyOf and oneOf are present, got {plan:?}"
         );
     }
+
+    #[test]
+    fn annotation_keys_untyped_numeric_boolean_enums_and_non_positive_multiple_of() {
+        // Annotations (description, title, x-finetype-pii) stay on the native path,
+        // and untyped schemas on numeric/boolean columns infer the right mode natively.
+        let setup = "CREATE TEMP VIEW _v AS SELECT * FROM (VALUES \
+            (1::BIGINT, 10.5::DOUBLE, true), \
+            (9::BIGINT, -1.0::DOUBLE, false) \
+        ) t(code, amt, flag);";
+        let schema = r#"{
+            "type": "object",
+            "properties": {
+                "code": {"description": "valid codes", "x-finetype-pii": false, "enum": [1, 2, null]},
+                "amt": {"title": "amount", "minimum": 0},
+                "flag": {"enum": [true, null]}
+            }
+        }"#;
+        let res = validate_sql(setup, schema);
+        for col in ["code", "amt", "flag"] {
+            let c = by_col(&res, col);
+            assert_eq!(c.total, 2, "{col}: {c:?}");
+            assert_eq!(c.rejects, 1, "{col}: {c:?}");
+        }
+
+        // Non-positive `multipleOf` is invalid JSON Schema and must route to Fallback.
+        let conn = Connection::open_in_memory().unwrap();
+        let mut cache = HashMap::new();
+        for bad in [serde_json::json!(0), serde_json::json!(-2)] {
+            let prop = serde_json::json!({"type": "integer", "multipleOf": bad});
+            let plan =
+                plan_column(&conn, "x", DuckTypeKind::Integer, Some(&prop), &mut cache).unwrap();
+            assert!(
+                matches!(plan, ColumnPlan::Fallback { .. }),
+                "multipleOf {bad} must route to Fallback, got {plan:?}"
+            );
+        }
+    }
 }
