@@ -105,7 +105,7 @@ arc table describe large_sales
 "row_count": 0
 ```
 
-**Write a rule the data must keep as a check, not as a SQL step that calls `error()`.** Write the query that returns the rows breaking the rule to `checks/<name>.sql` with `protocol_write_file` (`arc protocol write-file checks/<name>.sql --dir <dir> < check.sql`, which validates that it is one DuckDB SQL query and keeps versions in history), and add it to `arcform.yaml` as a `check:` step with a `risk:` line saying what would go wrong in the published data without it. No rows means it passes. The run log then shows the check by name, with how many rows broke the rule and a sample of them; a `sql:` step calling `error()` is just another failed step. A check stops the run by default; `severity: warn` lets the run carry on and report it. Keep `error()` for a load model that must stop the moment a source file looks wrong.
+**Write a rule the data must keep as a check, not as a SQL step that calls `error()`.** Write the query that returns the rows breaking the rule to `checks/<name>.sql` with `protocol_write_file` (`arc protocol write-file checks/<name>.sql --dir <dir> < check.sql`, which validates that it is one SQL query and keeps versions in history), and add it to `arcform.yaml` as a `check:` step with a `risk:` line saying what would go wrong in the published data without it. No rows means it passes. The run log then shows the check by name, with how many rows broke the rule and a sample of them; a `sql:` step calling `error()` is just another failed step. A check stops the run by default; `severity: warn` lets the run carry on and report it. Keep `error()` for a load model that must stop the moment a source file looks wrong.
 
 ```yaml
 - name: unique_orders

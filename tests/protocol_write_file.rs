@@ -556,3 +556,33 @@ fn check_written_via_write_file_runs_as_check_step() {
     assert_eq!(check["success"], false);
     assert_eq!(check["rows_returned"], 1);
 }
+
+#[test]
+fn writes_check_in_declared_connection_dialect_and_refuses_non_queries() {
+    let protocol = Protocol::new();
+    std::fs::write(
+        protocol.dir.join("arcform.yaml"),
+        "name: bq\nconnections:\n  wh:\n    type: bigquery\n    database: my-proj\nsteps: []\n",
+    )
+    .unwrap();
+
+    let bq_query = "SELECT ARRAY<INT64>[1, 2] FROM `my-proj.analytics.orders`;\n";
+    let ok = protocol.write("checks/bq_negatives.sql", bq_query);
+    assert!(
+        ok.status.success(),
+        "bigquery check failed: {}",
+        stderr(&ok)
+    );
+    assert_eq!(
+        std::fs::read_to_string(protocol.dir.join("checks/bq_negatives.sql")).unwrap(),
+        bq_query
+    );
+
+    let before = protocol.tree();
+    let bad = protocol.write(
+        "checks/bq_drop.sql",
+        "DROP TABLE `my-proj.analytics.orders`;\n",
+    );
+    assert!(!bad.status.success(), "bigquery DROP should be refused");
+    assert_eq!(protocol.tree(), before);
+}

@@ -801,8 +801,8 @@ pub enum ProtocolCmd {
     /// (JSON), `charts/<name>.yaml` (a chart: YAML with one `plot` at its top
     /// level), `dashboards/<name>.yaml` (a dashboard: YAML holding a `plot` or
     /// naming charts with `chart: <name>` in a `hconcat` or `vconcat` list),
-    /// `checks/<name>.sql` (a check: one DuckDB SQL query returning failing
-    /// rows) or `README.md`. `panels/` is kept for the Panel and refused.
+    /// `checks/<name>.sql` (a check: one SQL query returning failing rows, in
+    /// DuckDB SQL or a non-DuckDB dialect declared in `arcform.yaml`) or `README.md`. `panels/` is kept for the Panel and refused.
     /// The file is written whole, replacing one already there, and recorded in
     /// its own history. A path outside the protocol's folder, any other place,
     /// and content that does not read as its kind are refused with nothing

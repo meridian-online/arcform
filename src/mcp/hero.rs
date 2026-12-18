@@ -1291,7 +1291,7 @@ fn protocol_write_file_schema() -> Value {
         "type": "object",
         "properties": {
             "path": { "type": "string", "description": "The file's path relative to the Protocol directory: schemas/<name>.json, charts/<name>.yaml, dashboards/<name>.yaml, checks/<name>.sql or README.md." },
-            "content": { "type": "string", "description": "The whole file. A schema must be JSON; a chart YAML with one `plot` at its top level; a dashboard YAML holding a `plot` or naming charts with `chart: <name>` entries in a `hconcat` or `vconcat` list; a check one DuckDB SQL query returning failing rows." },
+            "content": { "type": "string", "description": "The whole file. A schema must be JSON; a chart YAML with one `plot` at its top level; a dashboard YAML holding a `plot` or naming charts with `chart: <name>` entries in a `hconcat` or `vconcat` list; a check one SQL query returning failing rows (DuckDB SQL, or a non-DuckDB dialect declared in `arcform.yaml`)." },
             "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
         },
         "required": ["path", "content"]
@@ -1763,7 +1763,7 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "protocol_write_file",
-            description: "Write one file of a Protocol, as `arc protocol write-file` does: a table's schema (schemas/<name>.json, JSON), a chart (charts/<name>.yaml, YAML with one `plot` at its top level), a dashboard (dashboards/<name>.yaml, YAML holding a `plot`, or arranging charts by name with `chart: <name>` entries in a `hconcat` or `vconcat` list), a check query (checks/<name>.sql, one DuckDB SQL query returning failing rows) or README.md. panels/ is kept for the Panel and refused. The file is written whole, replacing one already there, and the state it replaces is kept in its history. A path outside the Protocol's folder, any other place and content that does not read as its kind are refused with nothing written; report.md has a tool of its own, report_write. Runs nothing.",
+            description: "Write one file of a Protocol, as `arc protocol write-file` does: a table's schema (schemas/<name>.json, JSON), a chart (charts/<name>.yaml, YAML with one `plot` at its top level), a dashboard (dashboards/<name>.yaml, YAML holding a `plot`, or arranging charts by name with `chart: <name>` entries in a `hconcat` or `vconcat` list), a check query (checks/<name>.sql, one SQL query returning failing rows in DuckDB SQL or a non-DuckDB dialect declared in `arcform.yaml`) or README.md. panels/ is kept for the Panel and refused. The file is written whole, replacing one already there, and the state it replaces is kept in its history. A path outside the Protocol's folder, any other place and content that does not read as its kind are refused with nothing written; report.md has a tool of its own, report_write. Runs nothing.",
             input_schema: protocol_write_file_schema,
             handler: protocol_write_file,
             annotations: Annotations::EDITS,

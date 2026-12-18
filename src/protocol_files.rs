@@ -193,6 +193,45 @@ fn describe_unparsed_check(content: &str) -> String {
         .to_string()
 }
 
+/// Why `content`, written as a check SQL file in `dir`, is not one: `None` when
+/// DuckDB parses it as one query, or when a non-DuckDB dialect declared by the
+/// Protocol's manifest (a non-runnable `engine:` or a connection's
+/// [`crate::connection::ConnectionType::passthrough_dialect`]) parses it as one
+/// query. Parses in memory without binding or running anything.
+fn not_a_check_in_dir(dir: &Path, content: &str) -> Option<String> {
+    let duckdb_reason = not_a_check(content)?;
+    if content.contains('\0') {
+        return Some(duckdb_reason);
+    }
+    let Ok(manifest) = crate::manifest::Manifest::load(dir) else {
+        return Some(duckdb_reason);
+    };
+    let mut dialects: Vec<&str> = Vec::new();
+    if !crate::connection::engine_is_runnable(&manifest.engine) {
+        dialects.push(&manifest.engine);
+    }
+    for conn in manifest.connections.values() {
+        let dialect = conn.r#type.passthrough_dialect();
+        if dialect != "duckdb" {
+            dialects.push(dialect);
+        }
+    }
+    if dialects
+        .into_iter()
+        .any(|dialect| is_single_query_in_dialect(content, dialect))
+    {
+        return None;
+    }
+    Some(duckdb_reason)
+}
+
+/// Whether sqlparser-rs reads `content` in the non-DuckDB `dialect` as exactly
+/// one query with no unread statements.
+fn is_single_query_in_dialect(content: &str, dialect: &str) -> bool {
+    let read = crate::introspect::read_sql_for_engine_with(content, dialect, None);
+    read.unread.is_empty() && read.statements.len() == 1 && read.is_query[0]
+}
+
 /// Write `content` to the file at `rel` in the Protocol folder `dir`, and
 /// record it in that file's history.
 ///
@@ -202,7 +241,7 @@ fn describe_unparsed_check(content: &str) -> String {
 /// own), a folder with no `arcform.yaml`, and content that does not read as its
 /// kind: a schema is JSON, a chart is YAML with one `plot` at its top level, a
 /// dashboard is YAML holding a `plot` or naming a chart, and a check is one
-/// DuckDB SQL query.
+/// SQL query (DuckDB, or a non-DuckDB dialect declared in `arcform.yaml`).
 pub(crate) fn write_protocol_file(
     dir: &Path,
     rel: &Path,
@@ -263,7 +302,7 @@ pub(crate) fn write_protocol_file(
             }
         }
         ProtocolFileKind::Check => {
-            if let Some(reason) = not_a_check(content) {
+            if let Some(reason) = not_a_check_in_dir(dir, content) {
                 return Err(refuse(reason));
             }
         }
@@ -454,5 +493,71 @@ mod tests {
                 "{non_query:?} gave unexpected reason: {reason}"
             );
         }
+    }
+
+    #[test]
+    fn not_a_check_in_dir_accepts_declared_connection_and_non_runnable_dialects() {
+        let bq_query = "SELECT ARRAY<INT64>[1, 2] FROM `my-proj.analytics.orders`;";
+        let bq_drop = "DROP TABLE `my-proj.analytics.orders`;";
+        let bq_multi = "SELECT ARRAY<INT64>[1] FROM `my-proj.analytics.orders`; SELECT ARRAY<INT64>[2] FROM `my-proj.analytics.items`;";
+        let pg_query = "SELECT DISTINCT ON (k) k, data #>> '{a}' AS a FROM events;";
+
+        // Plain DuckDB protocol refuses BigQuery typed-array and Postgres-only syntax.
+        let duckdb_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            duckdb_dir.path().join("arcform.yaml"),
+            "name: d\nsteps: []\n",
+        )
+        .unwrap();
+        assert!(not_a_check_in_dir(duckdb_dir.path(), bq_query).is_some());
+        assert!(not_a_check_in_dir(duckdb_dir.path(), pg_query).is_some());
+
+        // Runnable non-DuckDB engine with no connections still runs checks in DuckDB.
+        let pg_engine_only = tempfile::tempdir().unwrap();
+        fs::write(
+            pg_engine_only.path().join("arcform.yaml"),
+            "name: p\nengine: postgres\nsteps: []\n",
+        )
+        .unwrap();
+        assert!(not_a_check_in_dir(pg_engine_only.path(), pg_query).is_some());
+
+        // DuckDB-backed connection (sqlite -> passthrough_dialect == "duckdb") does not unlock
+        // non-DuckDB syntax.
+        let sqlite_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            sqlite_dir.path().join("arcform.yaml"),
+            "name: sq\nconnections:\n  local:\n    type: sqlite\n    path: local.db\nsteps: []\n",
+        )
+        .unwrap();
+        assert!(not_a_check_in_dir(sqlite_dir.path(), bq_query).is_some());
+
+        // Protocol with a BigQuery connection accepts a single BigQuery query,
+        // while still refusing non-queries, multi-statement SQL, syntax errors, and NUL bytes.
+        let bq_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            bq_dir.path().join("arcform.yaml"),
+            "name: bq\nconnections:\n  wh:\n    type: bigquery\n    database: my-proj\nsteps: []\n",
+        )
+        .unwrap();
+        assert_eq!(not_a_check_in_dir(bq_dir.path(), bq_query), None);
+        assert!(not_a_check_in_dir(bq_dir.path(), bq_drop).is_some());
+        assert!(not_a_check_in_dir(bq_dir.path(), bq_multi).is_some());
+        assert!(not_a_check_in_dir(bq_dir.path(), "SELECT FROM WHERE").is_some());
+        let nul = not_a_check_in_dir(
+            bq_dir.path(),
+            "SELECT 'a\0b' FROM `my-proj.analytics.orders`",
+        )
+        .expect("NUL byte must be refused");
+        assert!(nul.contains("NUL"), "{nul}");
+
+        // Non-runnable engine protocol accepts single queries in its engine's dialect.
+        let custom_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            custom_dir.path().join("arcform.yaml"),
+            "name: c\nengine: custom\nsteps: []\n",
+        )
+        .unwrap();
+        assert_eq!(not_a_check_in_dir(custom_dir.path(), pg_query), None);
+        assert!(not_a_check_in_dir(custom_dir.path(), "DROP TABLE events;").is_some());
     }
 }
