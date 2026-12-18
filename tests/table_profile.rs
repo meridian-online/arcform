@@ -816,6 +816,58 @@ fn validate_table_enforces_checksum_label_via_extension_fallback() {
             "{col_name}: {got}"
         );
     }
+
+    // Untyped label-only schema on a DOUBLE column strips trailing `.0` too.
+    float_dec_clean.write_schema(
+        "schemas/ean_label_only.json",
+        r#"{
+            "type": "object",
+            "properties": {
+                "ean_dbl": {"x-finetype-label": "identity.commerce.isbn"}
+            }
+        }"#,
+    );
+    let ok = stdout_json(&float_dec_clean.arc(&[
+        "table",
+        "validate",
+        "ean_float_dec",
+        "--schema",
+        "schemas/ean_label_only.json",
+    ]));
+    assert_eq!(ok["valid"], true, "{ok}");
+
+    float_dec_bad.write_schema(
+        "schemas/ean_label_only.json",
+        r#"{
+            "type": "object",
+            "properties": {
+                "ean_dbl": {"x-finetype-label": "identity.commerce.isbn"}
+            }
+        }"#,
+    );
+    let fail = float_dec_bad.arc(&[
+        "table",
+        "validate",
+        "ean_float_dec",
+        "--schema",
+        "schemas/ean_label_only.json",
+    ]);
+    assert_eq!(fail.status.code(), Some(1), "{}", stderr(&fail));
+    let got: Value = serde_json::from_slice(&fail.stdout).expect("stdout is JSON");
+    let ean_dbl = got["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["column_name"] == "ean_dbl")
+        .unwrap();
+    assert_eq!(ean_dbl["rejects"], 1, "{got}");
+    assert!(
+        ean_dbl["sample_message"]
+            .as_str()
+            .unwrap()
+            .contains("check digit"),
+        "{got}"
+    );
 }
 
 #[test]

@@ -12,7 +12,7 @@ Checks a Parquet file against a JSON Schema contract with FineType, failing the 
 
 ### What it wraps
 
-- [FineType](https://github.com/meridian-online/finetype): Its DuckDB extension's `finetype_validate` checks every column against the contract, inside arc's own DuckDB.
+- [FineType](https://github.com/meridian-online/finetype): Its DuckDB extension's `finetype_validate_text` verifies check digits, non-RE2 patterns and combinators; arc evaluates types, numeric bounds, enums, lengths and RE2 patterns directly in DuckDB SQL.
 - [DuckDB](https://duckdb.org): Runs the extension in-process, so no `finetype` or `duckdb` command is needed.
 
 ### Reads

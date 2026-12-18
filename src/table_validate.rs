@@ -752,7 +752,11 @@ fn plan_column(
                 // delegate to extension for exact JSON Schema semantics.
                 Ok(fallback())
             } else if checksum_label.is_some() {
-                Ok(fallback())
+                Ok(ColumnPlan::Fallback {
+                    prop_json: prop_val.to_string(),
+                    kind,
+                    strip_integral_fraction: kind.is_numeric(),
+                })
             } else {
                 Ok(plan_string_column(conn, &ident, kind, map).unwrap_or_else(fallback))
             }

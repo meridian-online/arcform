@@ -1748,7 +1748,7 @@ const DESCRIBED: &[Described] = &[
                 id: "finetype",
                 name: "FineType",
                 url: "https://github.com/meridian-online/finetype",
-                use_: "Its DuckDB extension's `finetype_validate` checks every column against the contract, inside arc's own DuckDB.",
+                use_: "Its DuckDB extension's `finetype_validate_text` verifies check digits, non-RE2 patterns and combinators; arc evaluates types, numeric bounds, enums, lengths and RE2 patterns directly in DuckDB SQL.",
             },
             Wraps {
                 id: "duckdb",
