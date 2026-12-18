@@ -1120,6 +1120,34 @@ fn run_statement(
     run_statement_bounded(conn, number, statement, limit, HELD_BACK_BOUND)
 }
 
+/// Build the single-pass bounded SQL for `statement`: renames columns by position
+/// (`c0`, `c1`, ...), applies `LIMIT fetch` directly over the statement so DuckDB
+/// keeps Top-N eligibility on `ORDER BY` queries, numbers the bounded rows, and
+/// converts only the first `limit` rows to JSON.
+fn bounded_query_sql(
+    statement: &str,
+    described: &[(String, String)],
+    limit: usize,
+    fetch: usize,
+) -> String {
+    let renamed: Vec<String> = (0..described.len()).map(|i| format!("c{i}")).collect();
+    let values: Vec<String> = described
+        .iter()
+        .zip(&renamed)
+        .map(|((_, ty), column)| {
+            format!(
+                "CASE WHEN q.__arc_rn <= {limit} THEN {} END",
+                json_value_sql(&format!("q.{column}"), ty)
+            )
+        })
+        .collect();
+    let wrapped = format!("({statement}) AS q({})", renamed.join(", "));
+    format!(
+        "SELECT {} FROM (SELECT *, row_number() OVER () AS __arc_rn FROM (SELECT * FROM {wrapped} LIMIT {fetch})) AS q",
+        values.join(", ")
+    )
+}
+
 /// [`run_statement`] with an explicit held-back counting bound (passed
 /// [`HELD_BACK_BOUND`] in production and smaller values in unit tests when needed).
 fn run_statement_bounded(
@@ -1136,29 +1164,8 @@ fn run_statement_bounded(
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
 
-    // The statement's columns are renamed `c0`, `c1`, ... by position, and read
-    // qualified by the subquery's alias, so no name the statement chose (two
-    // columns called `a`, a column called like the alias or `__arc_rn`) can shadow
-    // another. Only the first `limit` rows are converted to JSON; rows past `limit`
-    // are counted in the same bounded streaming pass up to `held_back_bound` plus
-    // one probe row to tell "exact at the bound" from "past the bound".
-    let renamed: Vec<String> = (0..described.len()).map(|i| format!("c{i}")).collect();
-    let values: Vec<String> = described
-        .iter()
-        .zip(&renamed)
-        .map(|((_, ty), column)| {
-            format!(
-                "CASE WHEN q.__arc_rn <= {limit} THEN {} END",
-                json_value_sql(&format!("q.{column}"), ty)
-            )
-        })
-        .collect();
-    let wrapped = format!("({statement}) AS q({})", renamed.join(", "));
     let fetch = limit.saturating_add(held_back_bound).saturating_add(1);
-    let sql = format!(
-        "SELECT {} FROM (SELECT *, row_number() OVER () AS __arc_rn FROM {wrapped} LIMIT {fetch}) AS q",
-        values.join(", ")
-    );
+    let sql = bounded_query_sql(statement, &described, limit, fetch);
 
     let mut rows: Vec<Value> = Vec::new();
     let mut total_seen: usize = 0;
@@ -2298,5 +2305,25 @@ mod tests {
         assert_eq!(next["capped"], false);
         assert_eq!(next["rows_held_back"], Value::Null);
         assert_eq!(next["rows_held_back_exact"], true);
+    }
+
+    /// Placing `LIMIT {fetch}` directly over the statement before `row_number() OVER ()`
+    /// preserves DuckDB's Top-N rewrite on `ORDER BY` queries.
+    #[test]
+    fn bounded_limit_sits_below_row_number_for_top_n() {
+        let conn = Connection::open_in_memory().unwrap();
+        let sql = bounded_query_sql(
+            "SELECT range AS n FROM range(1000000) ORDER BY n DESC",
+            &[("n".to_string(), "BIGINT".to_string())],
+            10,
+            500,
+        );
+        let plan: String = conn
+            .query_row(&format!("EXPLAIN {sql}"), [], |r| r.get(1))
+            .unwrap();
+        assert!(
+            plan.contains("TOP_N") || plan.contains("Top N"),
+            "expected Top-N plan below Streaming Window, got:\n{plan}"
+        );
     }
 }
