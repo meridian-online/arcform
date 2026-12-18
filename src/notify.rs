@@ -698,6 +698,7 @@ mod tests {
             status: StatusInfo {
                 state: state.to_string(),
                 skip_reason: None,
+                error: None,
             },
             attempts: if state == "skipped" { 0 } else { 1 },
             start_sec: None,
@@ -763,6 +764,7 @@ mod tests {
                 started_at: Some("2026-12-15T00:00:00Z".to_string()),
                 finished_at: Some("2026-12-15T00:00:05Z".to_string()),
                 outcome: "partial".to_string(),
+                error: None,
                 checks: ChecksSummary {
                     passed: 2,
                     warned: 2,

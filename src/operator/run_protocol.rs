@@ -1690,6 +1690,7 @@ mod tests {
                 started_at: None,
                 finished_at: None,
                 outcome: outcome.to_string(),
+                error: None,
                 checks,
                 notify: None,
             },
@@ -2886,6 +2887,7 @@ allow_publish: false
             status: StatusInfo {
                 state: "failed".to_string(),
                 skip_reason: None,
+                error: None,
             },
             attempts: 1,
             start_sec: Some(0.0),
@@ -3042,6 +3044,7 @@ allow_publish: false
             status: StatusInfo {
                 state: "success".to_string(),
                 skip_reason: None,
+                error: None,
             },
             attempts: 1,
             start_sec: Some(0.0),
@@ -3076,6 +3079,7 @@ allow_publish: false
             status: StatusInfo {
                 state: "failed".to_string(),
                 skip_reason: None,
+                error: None,
             },
             attempts: 1,
             start_sec: Some(0.1),

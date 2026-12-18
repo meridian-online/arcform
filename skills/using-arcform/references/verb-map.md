@@ -8,6 +8,7 @@ In the CLI column, `--dir` defaults to the current directory; for `arc edit-prot
 
 | What it does | CLI | MCP |
 | --- | --- | --- |
+| Read a Protocol's `arcform.yaml` (and optionally its SQL models) without running it or opening a database | `arc protocol spec --dir <dir>` (add `--models` for SQL files, `--json` for JSON) | `protocol_spec` with `dir`, `models` |
 | Read a Protocol without running it: steps, statements, reads, creates, changes, declared dependencies and assets | `arc protocol read --dir <dir>` | `protocol_read` with `dir` |
 | Describe a table already in a Protocol's database: row count, column types, null counts, five sample rows | `arc table describe <table> --dir <dir>` | `table_describe` with `table`, `dir` |
 | Run read-only SELECTs and return the rows | `arc sql query "<select>" --limit 100 --dir <dir>` | `sql_query` with `sql`, `limit`, `dir` |

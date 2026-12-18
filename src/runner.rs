@@ -1876,6 +1876,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                         state: "skipped".to_string(),
                         attempts: 0,
                         skip_reason,
+                        error: None,
                         start_sec: None,
                         duration_sec: None,
                         report: None,
@@ -1904,38 +1905,91 @@ pub(crate) fn run_with_overrides_and_scrubber(
                             None,
                         )
                     );
-                    let _ = state.finish_run(&run_id, executed, "timeout", total_retries);
-                    return Err(Error::PipelineTimeout {
+                    let err = Error::PipelineTimeout {
                         step: step.name.clone(),
                         elapsed_sec: elapsed.as_secs_f64(),
+                    };
+                    let _ = state.finish_run(&run_id, executed, "timeout", total_retries);
+                    stream.step(&step.name, "failed");
+                    let check = step.is_check().then(|| {
+                        let mut c = check::not_run(step, &err);
+                        scrubber.scrub_check_section(&mut c);
+                        c
                     });
+                    step_outcomes.insert(
+                        step.name.clone(),
+                        contract::StepOutcome {
+                            state: "failed".to_string(),
+                            attempts: 0,
+                            skip_reason: None,
+                            error: Some(step_error_text(&err, &scrubber)),
+                            start_sec: None,
+                            duration_sec: None,
+                            report: None,
+                            check,
+                            measure: None,
+                            packs: Vec::new(),
+                            child_run: None,
+                        },
+                    );
+                    return Err(err);
                 }
             }
 
             // Compute the SQL hash for this step (for state recording).
             let sql_hash = if let Some(sql) = step.sql_file() {
                 let sql_path = dir.join(sql);
-                if !sql_path.exists() {
-                    println!(
-                        "{}",
-                        terminal::format_verb_line(
-                            stdout_style,
-                            VerbTone::Fail,
-                            "Failed",
-                            &step.name,
-                            None,
-                            None,
-                        )
-                    );
-                    return Err(Error::SqlFileNotFound {
+                let sql_err = if !sql_path.exists() {
+                    Err(Error::SqlFileNotFound {
                         step: step.name.clone(),
-                        path: sql_path,
-                    });
-                }
-                let content = std::fs::read(&sql_path).map_err(|e| Error::FileRead {
-                    path: sql_path.clone(),
-                    source: e,
-                })?;
+                        path: sql_path.clone(),
+                    })
+                } else {
+                    std::fs::read(&sql_path).map_err(|e| Error::FileRead {
+                        path: sql_path.clone(),
+                        source: e,
+                    })
+                };
+                let content = match sql_err {
+                    Ok(content) => content,
+                    Err(err) => {
+                        println!(
+                            "{}",
+                            terminal::format_verb_line(
+                                stdout_style,
+                                VerbTone::Fail,
+                                "Failed",
+                                &step.name,
+                                None,
+                                None,
+                            )
+                        );
+                        let _ = state.finish_run(&run_id, executed, "error", total_retries);
+                        stream.step(&step.name, "failed");
+                        let check = step.is_check().then(|| {
+                            let mut c = check::not_run(step, &err);
+                            scrubber.scrub_check_section(&mut c);
+                            c
+                        });
+                        step_outcomes.insert(
+                            step.name.clone(),
+                            contract::StepOutcome {
+                                state: "failed".to_string(),
+                                attempts: 0,
+                                skip_reason: None,
+                                error: Some(step_error_text(&err, &scrubber)),
+                                start_sec: None,
+                                duration_sec: None,
+                                report: None,
+                                check,
+                                measure: None,
+                                packs: Vec::new(),
+                                child_run: None,
+                            },
+                        );
+                        return Err(err);
+                    }
+                };
                 sql_config_hash(
                     &manifest,
                     step,
@@ -2579,6 +2633,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                                 state: "success".to_string(),
                                 attempts: attempt,
                                 skip_reason: None,
+                                error: None,
                                 start_sec: Some(start_sec),
                                 duration_sec: Some(step_elapsed.as_secs_f64()),
                                 report: output.report,
@@ -2697,6 +2752,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                                 state: "failed".to_string(),
                                 attempts: attempt,
                                 skip_reason: None,
+                                error: Some(step_error_text(&e, &scrubber)),
                                 start_sec: Some(start_sec),
                                 duration_sec: Some(step_elapsed.as_secs_f64()),
                                 report: None,
@@ -2748,6 +2804,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                         state: "failed".to_string(),
                         attempts: attempts_made,
                         skip_reason: None,
+                        error: Some(step_error_text(&err, &scrubber)),
                         start_sec: Some(start_sec),
                         duration_sec: Some(step_elapsed.as_secs_f64()),
                         report: None,
@@ -2933,6 +2990,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
             Err(_) if succeeded > 0 => "partial",
             Err(_) => "error",
         };
+        let error = result.as_ref().err().map(|e| step_error_text(e, &scrubber));
         let steps_engine = manifest.has_sql_steps().then(|| {
             contract::steps_engine(
                 engine.report(extensions.recorded()),
@@ -2950,6 +3008,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
             started_at: &started_at,
             finished_at: &finished_at,
             outcome,
+            error,
             params: contract_params.clone(),
             step_outcomes: &step_outcomes,
             steps_engine,
@@ -3103,6 +3162,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                 // The record on disk says the same, so history, the record and the exit
                 // code agree.
                 run_contract.run.outcome = "error".to_string();
+                run_contract.run.error = Some(step_error_text(&e, &scrubber));
                 stream.complete("error");
                 write_record(&run_contract, true);
                 (Err(e), None)
@@ -3182,6 +3242,18 @@ pub(crate) fn run_with_overrides_and_scrubber(
         }
         Err(e) => Err(scrubber.scrub_error(e)),
     }
+}
+
+/// Format a failing step or run error for the run contract: ANSI escapes stripped,
+/// known secret values scrubbed, and trailing whitespace trimmed.
+fn step_error_text(err: &Error, scrubber: &crate::secrets::SecretScrubber) -> String {
+    let raw = match err {
+        Error::StepFailed { step, code, stderr } if stderr.trim().is_empty() => {
+            format!("step '{step}' failed (exit code {code})")
+        }
+        _ => err.to_string(),
+    };
+    strip_ansi(&scrubber.scrub(&raw)).trim_end().to_string()
 }
 
 /// Populate `ARC_FAILED_STEP` and `ARC_EXIT_CODE` on hook environments when a step fails.
@@ -3444,6 +3516,10 @@ fn public_record(
     /// What the published copy says in place of a check's error.
     const PUBLISHED_CHECK_ERROR: &str =
         "the check's query did not run; the local run log holds DuckDB's message";
+    /// What the published copy says in place of a failed run's error.
+    const PUBLISHED_RUN_ERROR: &str = "the run failed; the local run log holds the error message";
+    /// What the published copy says in place of a failed step's error.
+    const PUBLISHED_STEP_ERROR: &str = "the step failed; the local run log holds the error message";
 
     /// SQL text and command lines give way to their SHA-256, and a parameter that
     /// came from a dotenv file gives up its value: none of them belongs in a public
@@ -3580,8 +3656,24 @@ fn public_record(
             );
         }
     };
+    if let Some(run) = record.get_mut("run").and_then(|r| r.as_object_mut())
+        && run.get("error").is_some_and(|e| !e.is_null())
+    {
+        run.insert(
+            "error".to_string(),
+            serde_json::Value::String(PUBLISHED_RUN_ERROR.to_string()),
+        );
+    }
     if let Some(steps) = record.get_mut("steps").and_then(|s| s.as_array_mut()) {
         for step in steps {
+            if let Some(status) = step.get_mut("status").and_then(|s| s.as_object_mut())
+                && status.get("error").is_some_and(|e| !e.is_null())
+            {
+                status.insert(
+                    "error".to_string(),
+                    serde_json::Value::String(PUBLISHED_STEP_ERROR.to_string()),
+                );
+            }
             if let Some(check) = step.get_mut("check").and_then(|c| c.as_object_mut()) {
                 scrub_check(check);
             }
@@ -5794,6 +5886,93 @@ mod run_log_upload_tests {
             );
             assert_eq!(v["steps"][1]["check"]["error"], serde_json::Value::Null);
         }
+    }
+
+    #[test]
+    fn a_failed_run_or_step_error_is_replaced_in_the_published_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/testuser".to_string());
+        let record = serde_json::json!({
+            "run": {
+                "outcome": "partial",
+                "error": format!("step 'load' failed: cannot read {home}/private.csv (jane.doe@example.com)")
+            },
+            "steps": [
+                {
+                    "name": "ok",
+                    "status": { "state": "success", "skip_reason": null }
+                },
+                {
+                    "name": "load",
+                    "status": {
+                        "state": "failed",
+                        "skip_reason": null,
+                        "error": format!("step 'load' failed: cannot read {home}/private.csv (jane.doe@example.com)")
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let out = public_record(record.as_bytes(), dir.path(), &[], true).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("jane.doe"), "{text}");
+        assert!(!text.contains(&home), "{text}");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            v["run"]["error"],
+            "the run failed; the local run log holds the error message"
+        );
+        assert!(v["steps"][0]["status"].get("error").is_none());
+        assert_eq!(
+            v["steps"][1]["status"]["error"],
+            "the step failed; the local run log holds the error message"
+        );
+
+        // Explicit JSON null error fields stay null rather than becoming the placeholder.
+        let with_nulls = serde_json::json!({
+            "run": { "outcome": "success", "error": null },
+            "steps": [{ "name": "ok", "status": { "state": "success", "error": null } }]
+        })
+        .to_string();
+        let out_nulls = public_record(with_nulls.as_bytes(), dir.path(), &[], true).unwrap();
+        let v_nulls: serde_json::Value = serde_json::from_slice(&out_nulls).unwrap();
+        assert_eq!(v_nulls["run"]["error"], serde_json::Value::Null);
+        assert_eq!(
+            v_nulls["steps"][0]["status"]["error"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn step_error_text_formats_empty_stderr_strips_ansi_and_scrubs_secrets() {
+        let scrubber =
+            crate::secrets::SecretScrubber::new(vec!["super-secret-token-value".to_string()]);
+
+        let empty_stderr = Error::StepFailed {
+            step: "load".into(),
+            code: 2,
+            stderr: "   \n".into(),
+        };
+        assert_eq!(
+            step_error_text(&empty_stderr, &scrubber),
+            "step 'load' failed (exit code 2)"
+        );
+
+        let noisy = Error::StepFailed {
+            step: "load".into(),
+            code: 1,
+            stderr: "\x1b[31mfailed with super-secret-token-value\x1b[0m\n\n".into(),
+        };
+        let formatted = step_error_text(&noisy, &scrubber);
+        assert_eq!(
+            formatted,
+            "step 'load' failed (exit code 1):\nfailed with ***REDACTED***"
+        );
+
+        let other = Error::StepTimeout {
+            step: "slow".into(),
+        };
+        assert_eq!(step_error_text(&other, &scrubber), "step 'slow' timed out");
     }
 
     /// With samples off, a sample cell holding a dotenv secret is emptied before the secret
@@ -12565,7 +12744,20 @@ steps:
         let s1 = contract.steps.iter().find(|s| s.name == "s1").unwrap();
         let s2 = contract.steps.iter().find(|s| s.name == "s2").unwrap();
         assert_eq!(s1.status.state, "success");
+        assert_eq!(s1.status.error, None);
         assert_eq!(s2.status.state, "failed");
+        let s2_err = s2
+            .status
+            .error
+            .as_deref()
+            .expect("failed step records error");
+        assert!(s2_err.contains("boom"), "s2 error: {s2_err}");
+        let run_err = contract
+            .run
+            .error
+            .as_deref()
+            .expect("failed run records run.error");
+        assert!(run_err.contains("boom"), "run error: {run_err}");
 
         let jsonl =
             std::fs::read_to_string(dir.path().join("build/.arcform/runs/run-1.jsonl")).unwrap();
@@ -12582,6 +12774,196 @@ steps:
             lines
                 .iter()
                 .any(|l| l["event"] == "run_complete" && l["outcome"] == "partial")
+        );
+    }
+
+    #[test]
+    fn early_sql_file_failures_keep_state_stream_checks_and_contract_aligned() {
+        use crate::contract::Contract;
+
+        // 1. Missing check SQL file (`SqlFileNotFound` on a `check:` step).
+        let check_dir = tempfile::tempdir().unwrap();
+        let check_yaml = "name: test\nsteps:\n  - name: missing_check\n    check: checks/missing.sql\n    risk: missing check query\n";
+        setup_project(check_dir.path(), check_yaml, &[]);
+
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err = run(check_dir.path(), &engine, &state, false).unwrap_err();
+        assert!(matches!(err, Error::SqlFileNotFound { .. }), "{err:?}");
+
+        assert_eq!(
+            state.runs.borrow()[0]
+                .1
+                .as_ref()
+                .map(|(_, outcome)| outcome.as_str()),
+            Some("error"),
+            "state backend must finish with error on SqlFileNotFound"
+        );
+        let contract: Contract = serde_json::from_str(
+            &std::fs::read_to_string(check_dir.path().join("build/.arcform/runs/run-1.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(contract.run.outcome, "error");
+        assert_eq!(contract.run.checks.failed, 1);
+        assert!(
+            contract
+                .run
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("sql file not found"))
+        );
+        let step = &contract.steps[0];
+        assert_eq!(step.status.state, "failed");
+        assert!(
+            step.status
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("sql file not found"))
+        );
+        assert!(
+            step.check
+                .as_ref()
+                .and_then(|c| c.error.as_deref())
+                .is_some_and(|e| e.contains("sql file not found"))
+        );
+        let jsonl =
+            std::fs::read_to_string(check_dir.path().join("build/.arcform/runs/run-1.jsonl"))
+                .unwrap();
+        let lines: Vec<serde_json::Value> = jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l["step"] == "missing_check" && l["state"] == "failed")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l["event"] == "run_complete" && l["outcome"] == "error")
+        );
+
+        // 2. Directory at a SQL step's path (`FileRead` on a `sql:` step).
+        let dir_sql = tempfile::tempdir().unwrap();
+        let dir_yaml = "name: test\nsteps:\n  - name: dir_step\n    sql: models/as_dir.sql\n";
+        setup_project(dir_sql.path(), dir_yaml, &[]);
+        std::fs::create_dir_all(dir_sql.path().join("models/as_dir.sql")).unwrap();
+
+        let engine2 = MockEngine::new();
+        let state2 = MockStateBackend::new();
+        let err2 = run(dir_sql.path(), &engine2, &state2, false).unwrap_err();
+        assert!(matches!(err2, Error::FileRead { .. }), "{err2:?}");
+
+        assert_eq!(
+            state2.runs.borrow()[0]
+                .1
+                .as_ref()
+                .map(|(_, outcome)| outcome.as_str()),
+            Some("error"),
+            "state backend must finish with error on FileRead"
+        );
+        let contract2: Contract = serde_json::from_str(
+            &std::fs::read_to_string(dir_sql.path().join("build/.arcform/runs/run-1.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(contract2.run.outcome, "error");
+        assert!(
+            contract2
+                .run
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("failed to read"))
+        );
+        assert_eq!(contract2.steps[0].status.state, "failed");
+        assert!(
+            contract2.steps[0]
+                .status
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("failed to read"))
+        );
+        let jsonl2 =
+            std::fs::read_to_string(dir_sql.path().join("build/.arcform/runs/run-1.jsonl"))
+                .unwrap();
+        let lines2: Vec<serde_json::Value> = jsonl2
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            lines2
+                .iter()
+                .any(|l| l["step"] == "dir_step" && l["state"] == "failed")
+        );
+
+        // 3. Pipeline timeout before a check step starts (`PipelineTimeout`).
+        let timeout_dir = tempfile::tempdir().unwrap();
+        let timeout_yaml = "\
+name: test
+timeout_sec: 0.000000001
+steps:
+  - name: timeout_check
+    check: checks/ok.sql
+    risk: check timed out before running
+";
+        setup_project(
+            timeout_dir.path(),
+            timeout_yaml,
+            &[("checks/ok.sql", "SELECT 1;\n")],
+        );
+        let engine3 = MockEngine::new();
+        let state3 = MockStateBackend::new();
+        let err3 = run(timeout_dir.path(), &engine3, &state3, false).unwrap_err();
+        assert!(matches!(err3, Error::PipelineTimeout { .. }), "{err3:?}");
+        assert_eq!(
+            state3.runs.borrow()[0]
+                .1
+                .as_ref()
+                .map(|(_, outcome)| outcome.as_str()),
+            Some("timeout")
+        );
+        let contract3: Contract = serde_json::from_str(
+            &std::fs::read_to_string(timeout_dir.path().join("build/.arcform/runs/run-1.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(contract3.run.outcome, "error");
+        assert_eq!(contract3.run.checks.failed, 1);
+        assert!(
+            contract3
+                .run
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("pipeline timeout"))
+        );
+        assert_eq!(contract3.steps[0].status.state, "failed");
+        assert!(
+            contract3.steps[0]
+                .status
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("pipeline timeout"))
+        );
+        assert!(
+            contract3.steps[0]
+                .check
+                .as_ref()
+                .and_then(|c| c.error.as_deref())
+                .is_some_and(|e| e.contains("pipeline timeout"))
+        );
+        let jsonl3 =
+            std::fs::read_to_string(timeout_dir.path().join("build/.arcform/runs/run-1.jsonl"))
+                .unwrap();
+        let lines3: Vec<serde_json::Value> = jsonl3
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            lines3
+                .iter()
+                .any(|l| l["step"] == "timeout_check" && l["state"] == "failed")
         );
     }
 

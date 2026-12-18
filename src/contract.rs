@@ -121,6 +121,9 @@ pub struct RunInfo {
     pub finished_at: Option<String>,
     /// `"success"`, `"error"`, or `"partial"`.
     pub outcome: String,
+    /// Why the run failed; absent when `outcome` is `"success"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     /// How the run's checks fared. Added under `b5/1`; a record written before it reads
     /// with every count zero.
     #[serde(default)]
@@ -534,6 +537,9 @@ pub struct StatusInfo {
     pub state: String,
     /// For a skipped step, the typed reason it was fresh; `null` for steps that executed.
     pub skip_reason: Option<crate::state::SkipReason>,
+    /// For a failed step, the error message; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// The effective retry policy for a step.
@@ -816,6 +822,8 @@ pub struct StepOutcome {
     pub attempts: u32,
     /// For a skipped step, why it was fresh; `None` for steps that executed.
     pub skip_reason: Option<crate::state::SkipReason>,
+    /// For a failed step, the error message; `None` otherwise.
+    pub error: Option<String>,
     /// Seconds from the run's start to the step's start; `None` when skipped or never
     /// reached.
     pub start_sec: Option<f64>,
@@ -907,6 +915,8 @@ pub struct ContractInputs<'a> {
     pub started_at: &'a str,
     pub finished_at: &'a str,
     pub outcome: &'a str,
+    /// Why the run failed; `None` when `outcome` is `"success"`.
+    pub error: Option<String>,
     pub params: Vec<ParamEntry>,
     /// Per-step terminal outcome, keyed by step name.
     pub step_outcomes: &'a HashMap<String, StepOutcome>,
@@ -986,6 +996,7 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
             started_at: Some(inp.started_at.to_string()),
             finished_at: Some(inp.finished_at.to_string()),
             outcome: inp.outcome.to_string(),
+            error: inp.error,
             checks: {
                 let mut checks = ChecksSummary::count(
                     inp.step_outcomes.values().filter_map(|o| o.check.as_ref()),
@@ -1512,6 +1523,7 @@ fn build_step(
         state: "skipped".to_string(),
         attempts: 0,
         skip_reason: None,
+        error: None,
         start_sec: None,
         duration_sec: None,
         report: None,
@@ -1547,6 +1559,7 @@ fn build_step(
         status: StatusInfo {
             state: outcome.state,
             skip_reason: outcome.skip_reason,
+            error: outcome.error,
         },
         attempts: outcome.attempts,
         start_sec: outcome.start_sec,
@@ -1957,6 +1970,7 @@ steps:
             state: "success".into(),
             attempts: 1,
             skip_reason: None,
+            error: None,
             start_sec: Some(0.0),
             duration_sec: Some(0.1),
             report: None,
@@ -2837,6 +2851,7 @@ steps:
                 status: StatusInfo {
                     state: "success".to_string(),
                     skip_reason: None,
+                    error: None,
                 },
                 attempts: 1,
                 start_sec: Some(0.0),
@@ -2881,6 +2896,7 @@ steps:
                 started_at: None,
                 finished_at: None,
                 outcome: "error".to_string(),
+                error: None,
                 checks: ChecksSummary::default(),
                 notify: None,
             },
@@ -3043,6 +3059,7 @@ steps:
                 started_at: Some("2026-12-15T01:02:03Z".to_string()),
                 finished_at: Some("2026-12-15T01:02:04Z".to_string()),
                 outcome: "success".to_string(),
+                error: Some(format!("run error quoting {secret} and postgres")),
                 checks: ChecksSummary::default(),
                 notify: Some(NotifyDelivery {
                     delivered: false,
@@ -3082,6 +3099,7 @@ steps:
                     status: StatusInfo {
                         state: "success".to_string(),
                         skip_reason: None,
+                        error: None,
                     },
                     attempts: 1,
                     start_sec: Some(0.0),
@@ -3110,6 +3128,7 @@ steps:
                     status: StatusInfo {
                         state: "failed".to_string(),
                         skip_reason: None,
+                        error: Some(format!("step error quoting {secret} and postgres")),
                     },
                     attempts: 1,
                     start_sec: Some(0.1),
@@ -3151,6 +3170,7 @@ steps:
                     status: StatusInfo {
                         state: "success".to_string(),
                         skip_reason: None,
+                        error: None,
                     },
                     attempts: 1,
                     start_sec: Some(0.2),
@@ -3230,11 +3250,20 @@ steps:
             "carries ***REDACTED*** and ***REDACTED***"
         );
         assert_eq!(
+            loaded.run.error.as_deref(),
+            Some("run error quoting ***REDACTED*** and ***REDACTED***")
+        );
+        assert_eq!(
             loaded.run.notify.as_ref().unwrap().error.as_deref(),
             Some("webhook failed with ***REDACTED*** on ***REDACTED***")
         );
         assert_eq!(loaded.assets[0].name, "postgres_orders");
         assert_eq!(loaded.steps[0].name, "postgres_step");
+        assert_eq!(loaded.steps[0].status.error, None);
+        assert_eq!(
+            loaded.steps[1].status.error.as_deref(),
+            Some("step error quoting ***REDACTED*** and ***REDACTED***")
+        );
         assert_eq!(
             loaded.steps[0].sql.as_ref().unwrap().sql_text,
             sql_text,
@@ -3393,6 +3422,7 @@ steps:
                 state: "success".to_string(),
                 attempts: 1,
                 skip_reason: None,
+                error: None,
                 start_sec: Some(0.0),
                 duration_sec: Some(0.1),
                 report: None,
@@ -3408,6 +3438,7 @@ steps:
                 state: "success".to_string(),
                 attempts: 1,
                 skip_reason: None,
+                error: None,
                 start_sec: Some(0.1),
                 duration_sec: Some(0.2),
                 report: None,
@@ -3423,6 +3454,7 @@ steps:
                 state: "skipped".to_string(),
                 attempts: 0,
                 skip_reason: Some(crate::state::SkipReason::HashClean),
+                error: None,
                 start_sec: None,
                 duration_sec: None,
                 report: None,
@@ -3442,6 +3474,7 @@ steps:
             started_at: "2026-12-15T00:00:00Z",
             finished_at: "2026-12-15T00:00:01Z",
             outcome: "success",
+            error: None,
             params: Vec::new(),
             step_outcomes: &success_outcomes,
             steps_engine: None,
@@ -3504,6 +3537,7 @@ steps:
                 state: "failed".to_string(),
                 attempts: 1,
                 skip_reason: None,
+                error: Some("child run failed".to_string()),
                 start_sec: Some(0.0),
                 duration_sec: Some(0.2),
                 report: None,
@@ -3522,6 +3556,7 @@ steps:
             started_at: "2026-12-15T00:00:00Z",
             finished_at: "2026-12-15T00:00:01Z",
             outcome: "error",
+            error: Some("child run failed".to_string()),
             params: Vec::new(),
             step_outcomes: &fail_outcomes,
             steps_engine: None,

@@ -1783,12 +1783,18 @@ impl SecretScrubber {
         for param in &mut contract.run.params {
             param.value = self.scrub(&param.value);
         }
+        if let Some(ref mut err) = contract.run.error {
+            *err = self.scrub(err);
+        }
         if let Some(ref mut notify) = contract.run.notify
             && let Some(ref mut err) = notify.error
         {
             *err = self.scrub(err);
         }
         for step in &mut contract.steps {
+            if let Some(ref mut err) = step.status.error {
+                *err = self.scrub(err);
+            }
             if let Some(ref mut with) = step.resolved_with {
                 self.scrub_json_values(with);
             }

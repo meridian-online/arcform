@@ -384,6 +384,7 @@ pub enum Commands {
     /// `sql_rewrite` (rewrite an existing SQL step's model in place),
     /// `protocol_create` (make a new Protocol, as `arc create-protocol` does),
     /// `protocol_read` (read a Protocol without running it),
+    /// `protocol_spec` (read a Protocol's `arcform.yaml` and optionally its SQL models without running it),
     /// `protocol_edit` (one edit to a Protocol's spec, as `arc edit-protocol` does),
     /// `history_list` and `history_restore` (list and roll back the recorded states
     /// of a spec or of a file beside it), `protocol_write_file` (write a Protocol's
@@ -726,6 +727,23 @@ pub enum ProtocolCmd {
         dir: PathBuf,
 
         /// Print the reading as JSON instead of a summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a protocol's `arcform.yaml` (and optionally its referenced SQL models)
+    /// without running it or opening a database.
+    Spec {
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        /// Include the SQL text of every model, check, measure and hook file referenced
+        /// by `arcform.yaml`.
+        #[arg(long)]
+        models: bool,
+
+        /// Print JSON (`path`, `yaml`, parsed `spec`, and optional `models`) instead of
+        /// raw YAML.
         #[arg(long)]
         json: bool,
     },
@@ -3875,6 +3893,7 @@ fn dispatch_protocol(
 ) -> Result<()> {
     match cmd {
         ProtocolCmd::Read { dir, json } => protocol_read(&dir, json, out),
+        ProtocolCmd::Spec { dir, models, json } => protocol_spec(&dir, models, json, out),
         ProtocolCmd::Check { dirs, min, floors } => crate::protocol_tree::run_protocol_check(
             &dirs,
             &floors,
@@ -3924,6 +3943,38 @@ fn protocol_read(dir: &Path, json: bool, out: &mut impl Write) -> Result<()> {
         writeln!(out, "{:#}", serde_json::json!(reading))?;
     } else {
         write!(out, "{}", format_protocol_reading_summary(&reading))?;
+    }
+    Ok(())
+}
+
+/// Execute `arc protocol spec`: print `arcform.yaml` (and optionally its referenced SQL
+/// models) without opening a database or running any step.
+fn protocol_spec(dir: &Path, models: bool, json: bool, out: &mut impl Write) -> Result<()> {
+    let spec = crate::protocol_reading::read_protocol_spec(dir, models)?;
+    if json {
+        writeln!(out, "{:#}", serde_json::json!(spec))?;
+    } else {
+        write!(out, "{}", spec.yaml)?;
+        if models {
+            if !spec.yaml.is_empty() && !spec.yaml.ends_with('\n') {
+                writeln!(out)?;
+            }
+            if let Some(err) = &spec.error {
+                writeln!(out, "\n# --- models unavailable (error: {err}) ---")?;
+            }
+            if let Some(files) = &spec.models {
+                for (path, content) in files {
+                    writeln!(out, "\n# --- {path} ---")?;
+                    write!(out, "{content}")?;
+                    if !content.is_empty() && !content.ends_with('\n') {
+                        writeln!(out)?;
+                    }
+                }
+            }
+            for (path, err) in &spec.model_errors {
+                writeln!(out, "\n# --- {path} (error: {err}) ---")?;
+            }
+        }
     }
     Ok(())
 }
