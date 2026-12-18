@@ -659,7 +659,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        for expected in [
+        const EXPECTED: &[&str] = &[
             "infer",
             "profile",
             "taxonomy",
@@ -695,13 +695,18 @@ mod tests {
             "chart_check",
             "chart_move_panels",
             "run_checks",
-        ] {
+        ];
+        for expected in EXPECTED {
             assert!(
-                names.contains(&expected),
+                names.contains(expected),
                 "missing tool `{expected}` in {names:?}"
             );
         }
-        assert_eq!(names.len(), 34, "unexpected tool set: {names:?}");
+        assert_eq!(
+            names.len(),
+            EXPECTED.len(),
+            "unexpected tool set: {names:?}"
+        );
         // Every tool advertises an object input schema.
         for tool in listed["tools"].as_array().unwrap() {
             assert!(tool["description"].is_string());
