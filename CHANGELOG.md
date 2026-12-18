@@ -38,6 +38,10 @@ Rationale for each change is recorded in the project's design notes and commit h
 - **`arc protocol read` reads a runnable non-DuckDB `engine:` Protocol as `arc run` runs it.** Each `sql:` step without `connection:` is read as passthrough on the connection the `engine:` implies (or `connections.<engine>` when one is declared): the tables it reads appear as `_engine.<table>`, and a step holding several statements or a write is reported as refused. The check that refuses an unqualified name matching a table an earlier step landed locally runs only in `arc run`. A Protocol whose `engine:` arc cannot run is still read in that engine's dialect.
 - **Library users: new public fields and types.** `Manifest.connections`, `Manifest.secrets`, `Step.connection`, `Step.extensions`, `Step.secrets`, `OperationModel.extensions`, `RecordedStep.extensions`, `ProtocolReading.connections` and `StepReading.connection` (reached through `arcform::spec`), along with `OperationWords.kind` and `Hit.kind` (of the new `arcform::words::OperationKind` enum), are new, so code building these structs with struct literals must set them (an empty map, an empty list, `None`, or `OperationKind::Operation`). `arcform::words::operations()`, `of()`, and `search()` now also return explorer-facing operator entries alongside SQL operations. The run log's JSON also gains `run.engine.connections` and each step's optional `connection`.
 
+### Removed
+
+- **Removed the temporary compatible `manifest.json` writer from `ducklake_write@1`.** Now that every lake reader reads the DuckLake catalogue, run logs and readable copies directly, `ducklake_write@1` no longer accepts `manifest:` or `tables[].manifest_extra:` (both are refused as unknown fields at manifest load), writes no `manifest.json` on a live publish, and omits `manifest_written` from its step report.
+
 ## [0.3.0] - 2026-12-12
 
 arc 0.3.0 ships the analyst skills, expands `arc mcp` for end-to-end analysis, widens the SQL operation catalogue across connect, shape and model stages, and adds checks, measures, tests, targets and DuckLake publishing.

@@ -48,13 +48,11 @@ use crate::error::{Error, Result};
 #[cfg(feature = "http-fetch")]
 use crate::lake::commit::{CommitOutcome, TableChange, TableInput};
 #[cfg(feature = "http-fetch")]
-use crate::lake::manifest::{ManifestEntry, update_manifest};
-#[cfg(feature = "http-fetch")]
 use crate::lake::meta::table_descriptor;
 use crate::lake::meta::{META_SCHEMA, OnDescriptorChange};
 #[cfg(feature = "http-fetch")]
 use crate::lake::publish::{
-    ExtraFile, Lake, Published, UploadedObject, Watch, publish, publish_with_landing,
+    ExtraFile, Lake, Published, UploadedObject, publish, publish_with_landing,
 };
 #[cfg(feature = "http-fetch")]
 use crate::lake::store::{DirStore, ObjectStore, S3Store};
@@ -65,7 +63,7 @@ pub(super) struct DucklakeWrite;
 
 const NAME: &str = "ducklake_write";
 
-/// How many times a publish, or a manifest write, is tried when another writer wins.
+/// How many times a publish is tried when another writer wins.
 const MAX_ATTEMPTS: u32 = 5;
 
 #[derive(Deserialize)]
@@ -83,8 +81,6 @@ pub(super) struct DucklakeWriteConfig {
     tables: Vec<TableConfig>,
     #[serde(default)]
     files: Vec<FileConfig>,
-    #[serde(default)]
-    manifest: Option<String>,
     /// The key prefix, ending in `/`, the run log is uploaded under.
     #[serde(default = "default_runs")]
     runs: String,
@@ -115,9 +111,6 @@ struct TableConfig {
     on_schema_change: OnSchemaChange,
     #[serde(default)]
     on_descriptor_change: OnDescriptorChange,
-    /// Further keys for the table's entry in the compatible manifest.
-    #[serde(default)]
-    manifest_extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq)]
@@ -277,9 +270,6 @@ impl DucklakeWriteConfig {
                 self.runs
             )));
         }
-        if let Some(manifest) = &self.manifest {
-            check_key("manifest", manifest)?;
-        }
         if Path::new(&self.local_catalog).file_name().is_none() {
             return Err(invalid(format!(
                 "`local_catalog: {}` must name a catalogue file",
@@ -316,17 +306,14 @@ impl DucklakeWriteConfig {
     }
 
     /// DuckLake's orphan cleanup deletes what it does not know under the data path,
-    /// so the catalogue, manifest, run logs and pinned copies stay out of it.
+    /// so the catalogue, run logs and pinned copies stay out of it.
     fn check_out_of_the_data_path(&self) -> Result<()> {
         let data = self.data_prefix();
-        let mut owned: Vec<(&str, String)> = vec![
+        let owned: Vec<(&str, String)> = vec![
             ("catalog", self.catalog.clone()),
             ("catalog", pinned_prefix(&self.catalog)),
             ("runs", self.runs.clone()),
         ];
-        if let Some(m) = &self.manifest {
-            owned.push(("manifest", m.clone()));
-        }
         for (field, key) in owned {
             if key.starts_with(&data) {
                 return Err(invalid(format!(
@@ -339,19 +326,16 @@ impl DucklakeWriteConfig {
     }
 
     /// A readable copy or a `files.to` key must not land on the lake's own objects:
-    /// the catalogue, the manifest, the data path, the pinned catalogue prefix or the
-    /// run logs. Equal, under a prefix, or a prefix of one all collide.
+    /// the catalogue, the data path, the pinned catalogue prefix or the run logs.
+    /// Equal, under a prefix, or a prefix of one all collide.
     fn check_keys_apart(&self) -> Result<()> {
         // (field, value, is a prefix)
-        let mut owned: Vec<(&str, String, bool)> = vec![
+        let owned: Vec<(&str, String, bool)> = vec![
             ("catalog", self.catalog.clone(), false),
             ("data_path", self.data_prefix(), true),
             ("catalog", pinned_prefix(&self.catalog), true),
             ("runs", self.runs.clone(), true),
         ];
-        if let Some(m) = &self.manifest {
-            owned.push(("manifest", m.clone(), false));
-        }
         // (field, key, whether the key may also be a folder's prefix)
         let mut keys: Vec<(&str, &str, bool)> = Vec::new();
         for t in &self.tables {
@@ -455,10 +439,9 @@ impl TableConfig {
 }
 
 /// What a step from `with` acts on for each key: the files it uploads and their
-/// keys, the manifest it keeps, each table's match key and manifest keys, and the
-/// credential's values, with `lookup` standing in for the environment and
-/// `primary_key` for each descriptor's. For the test that holds a key left out to
-/// taking no value.
+/// keys, each table's match key, and the credential's values, with `lookup` standing
+/// in for the environment and `primary_key` for each descriptor's. For the test that
+/// holds a key left out to taking no value.
 #[cfg(test)]
 pub(super) fn plan(
     with: &Value,
@@ -479,10 +462,8 @@ pub(super) fn plan(
             .map(|(from, key)| (from.display().to_string(), serde_json::json!(key)))
             .collect::<serde_json::Map<_, _>>(),
         "files": cfg.extra_files(dir),
-        "manifest": cfg.manifest,
         "tables": cfg.tables.iter().map(|t| serde_json::json!({
             "key": t.match_key(primary_key),
-            "manifest_extra": t.manifest_extra,
         })).collect::<Vec<_>>(),
         "credential": {
             "bucket": credential.bucket,
@@ -757,9 +738,6 @@ struct Report {
     /// Live only: where the run's record is uploaded when the run ends.
     #[serde(skip_serializing_if = "Option::is_none")]
     run_log: Option<String>,
-    /// Live only, with `manifest:` set: whether the manifest was rewritten.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    manifest_written: Option<bool>,
     /// Local only: the variables the live lake needs.
     #[serde(skip_serializing_if = "Option::is_none")]
     missing_credential: Option<Vec<String>>,
@@ -785,7 +763,6 @@ impl Report {
                 .collect(),
             pinned_catalog: published.pinned_catalog,
             run_log: None,
-            manifest_written: None,
             missing_credential: None,
         }
     }
@@ -930,9 +907,9 @@ impl Job<'_> {
         self.publish_live(store, &lake, Some(&credential.secret_sql()))
     }
 
-    /// Publish into `lake` in `store`, then keep the manifest. The run log is
-    /// queued as soon as the catalogue holds the snapshot, since the snapshot names
-    /// it: a failure after that still leaves the record owed.
+    /// Publish into `lake` in `store`. The run log is queued as soon as the
+    /// catalogue holds the snapshot, since the snapshot names it: a failure after
+    /// that still leaves the record owed.
     fn publish_live(
         &self,
         store: Arc<dyn ObjectStore>,
@@ -951,8 +928,7 @@ impl Job<'_> {
         let work = Work::new()?;
         let mut queued = false;
         let mut on_landed = |outcome: &CommitOutcome| {
-            // An unchanged publish committed nothing, so no snapshot names a record;
-            // a manifest entry written below can still name it.
+            // An unchanged publish committed nothing, so no snapshot names a record.
             if outcome.committed {
                 crate::lake::queue_run_log_upload(
                     Arc::clone(&store),
@@ -975,98 +951,9 @@ impl Job<'_> {
             MAX_ATTEMPTS,
             &mut on_landed,
         )?;
-        let manifest_written = match &self.cfg.manifest {
-            Some(key) => {
-                Some(self.write_manifest(store.as_ref(), lake, &work.0, &published, key)?)
-            }
-            None => None,
-        };
-        // A manifest write that changed the manifest may have entered this run's
-        // record as an entry's `run.log`, so the record is owed even though no
-        // snapshot names it.
-        if !queued && manifest_written == Some(true) {
-            crate::lake::queue_run_log_upload(
-                Arc::clone(&store),
-                log_key.clone(),
-                queued_url.clone(),
-                published.outcome.snapshot_id,
-            );
-            queued = true;
-        }
         let mut report = Report::new("live", lake, published);
         report.run_log = queued.then_some(log_key);
-        report.manifest_written = manifest_written;
         Ok(report)
-    }
-
-    /// Bring each published table's entry in the compatible manifest up to date,
-    /// leaving any a newer snapshot owns. An entry whose copy is unchanged keeps the
-    /// time and run it was published with (see [`update_manifest`]), so a publish
-    /// that changed nothing leaves the manifest as it was.
-    fn write_manifest(
-        &self,
-        store: &dyn ObjectStore,
-        lake: &Lake,
-        work: &Path,
-        published: &Published,
-        key: &str,
-    ) -> Result<bool> {
-        let snapshot = published.outcome.snapshot_id;
-        let time = snapshot_time(&work.join("catalog.ducklake"), snapshot)?;
-        let run = json!({
-            "id": self.run_id,
-            "log": format!(
-                "{}{}",
-                self.cfg.public_base,
-                self.cfg.log_key(self.run_id.as_deref().unwrap_or_default())
-            ),
-        });
-        let mut entries: Vec<(String, ManifestEntry)> = Vec::new();
-        for (t, p) in self.cfg.tables.iter().zip(&self.prepared) {
-            let Some(copy) = &t.readable_copy else {
-                continue;
-            };
-            let (bytes, sha256) = file_digest(&p.input.parquet)?;
-            entries.push((
-                t.table.clone(),
-                ManifestEntry {
-                    address: copy.strip_suffix(".parquet").unwrap_or(copy).to_string(),
-                    url: format!("{}{copy}", self.cfg.public_base),
-                    rows: p.rows,
-                    bytes,
-                    sha256,
-                    published: time.clone(),
-                    run: run.clone(),
-                    extra: t.manifest_extra.clone(),
-                },
-            ));
-        }
-        let pinned = published
-            .pinned_catalog
-            .as_ref()
-            .map(|k| format!("{}{k}", self.cfg.public_base));
-        let watch = Watch::new(
-            store,
-            lake,
-            work,
-            snapshot,
-            published.catalog_etag.clone(),
-            published.seen.clone(),
-        );
-        let current = || -> Result<(Vec<ManifestEntry>, Option<String>)> {
-            let live = watch.live_etag()?;
-            let mut current = Vec::with_capacity(entries.len());
-            for (table, entry) in &entries {
-                if !watch.newer_at(live.as_ref(), &[table.as_str()])? {
-                    current.push(entry.clone());
-                }
-            }
-            let pinned = pinned
-                .clone()
-                .filter(|_| live.as_ref() == Some(&published.catalog_etag));
-            Ok((current, pinned))
-        };
-        update_manifest(store, key, &current, MAX_ATTEMPTS)
     }
 }
 
@@ -1081,29 +968,6 @@ fn file_digest(path: &Path) -> Result<(u64, String)> {
     Ok((bytes, format!("{:x}", hasher.finalize())))
 }
 
-/// The commit time of `snapshot`, RFC 3339, read from the catalogue file as a plain
-/// DuckDB database (DuckLake keeps its snapshots in `ducklake_snapshot`).
-#[cfg(feature = "http-fetch")]
-fn snapshot_time(catalog_file: &Path, snapshot: i64) -> Result<String> {
-    let context = |e: duckdb::Error| failed(format!("read the snapshot's commit time: {e}"));
-    let conn = crate::scratch_duckdb::open_in_memory().map_err(context)?;
-    conn.execute_batch(&format!(
-        "ATTACH {} AS arc_catalog (READ_ONLY);",
-        sql_string_literal(&catalog_file.display().to_string())
-    ))
-    .map_err(context)?;
-    let micros: i64 = conn
-        .query_row(
-            "SELECT epoch_us(snapshot_time) FROM arc_catalog.ducklake_snapshot WHERE snapshot_id = ?",
-            [snapshot],
-            |r| r.get(0),
-        )
-        .map_err(context)?;
-    let at = std::time::UNIX_EPOCH
-        + std::time::Duration::from_micros(u64::try_from(micros).unwrap_or_default());
-    Ok(humantime::format_rfc3339_seconds(at).to_string())
-}
-
 impl Operator for DucklakeWrite {
     fn name(&self) -> &'static str {
         NAME
@@ -1115,7 +979,7 @@ impl Operator for DucklakeWrite {
 
     /// A publish runs every time: a run that published locally is not one that
     /// published live, `--publish` changes what the step must do, and an unchanged
-    /// publish commits nothing while still repairing a manifest left behind.
+    /// publish commits nothing while still repairing a stale readable copy.
     fn always_runs(&self) -> bool {
         true
     }
@@ -1390,6 +1254,16 @@ credential:
         assert!(refusal(&s3).contains("credential.env.endpoint"));
         let s3 = s3.replace("account_id: A", "endpoint: E, region: R");
         assert!(DucklakeWriteConfig::parse(&with(&s3)).is_ok());
+        // The compatible manifest is no longer written, so naming its retired keys is
+        // refused as an unknown field, not ignored.
+        assert!(refusal(&format!("{BASE}manifest: manifest.json\n")).contains("unknown field"));
+        assert!(
+            refusal(&BASE.replace(
+                "    readable_copy: demo/codes.parquet\n",
+                "    readable_copy: demo/codes.parquet\n    manifest_extra: { searchRows: 3 }\n",
+            ))
+            .contains("unknown field")
+        );
     }
 
     #[test]
@@ -1787,23 +1661,17 @@ credential:
         assert_eq!(queued[0].snapshot_id, 1);
     }
 
-    /// The live path's own work past `publish`, the manifest and the commit metadata,
-    /// run against a store on disk: `publish` and the store are the lake module's,
-    /// tested there.
+    /// The live path's own work past `publish` and the commit metadata, run against a
+    /// store on disk: `publish` and the store are the lake module's, tested there.
     #[test]
-    fn a_publish_writes_the_manifest_and_its_snapshot_names_the_run() {
+    fn a_publish_writes_no_manifest_and_its_snapshot_names_the_run() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
         write_codes(p);
-        let yaml = BASE
-            .replace(
-                "files:\n  - from: build/search/\n    to: demo/search/\n",
-                "manifest: manifest.json\n",
-            )
-            .replace(
-                "    readable_copy: demo/codes.parquet\n",
-                "    readable_copy: demo/codes.parquet\n    manifest_extra: { searchRows: 3 }\n",
-            );
+        let yaml = BASE.replace(
+            "files:\n  - from: build/search/\n    to: demo/search/\n",
+            "",
+        );
         let cfg = DucklakeWriteConfig::parse(&with(&yaml)).unwrap();
         let prepared = vec![prepare(p, &cfg.tables[0]).unwrap()];
         let job = Job {
@@ -1815,7 +1683,7 @@ credential:
         };
         let root = p.join("store");
         std::fs::create_dir_all(&root).unwrap();
-        let store = DirStore::new(&root);
+        let store: Arc<dyn ObjectStore> = Arc::new(DirStore::new(&root));
         let lake = Lake {
             catalog_key: cfg.catalog.clone(),
             data_path: format!("{}/lake/", root.display()),
@@ -1823,45 +1691,15 @@ credential:
             write_path: format!("{}/lake/", root.display()),
             pinned_prefix: Some(pinned_prefix(&cfg.catalog)),
         };
-        let work = Work::new().unwrap();
-        let published = job
-            .publish(
-                &store,
-                &lake,
-                None,
-                &work.0,
-                Some("https://lake.example/runs/run-1.json".into()),
-            )
-            .unwrap();
-        assert!(published.outcome.committed);
+        let report = job.publish_live(Arc::clone(&store), &lake, None).unwrap();
+        assert!(report.committed);
         assert!(
-            job.write_manifest(&store, &lake, &work.0, &published, "manifest.json")
-                .unwrap()
+            !root.join("manifest.json").exists(),
+            "a live publish writes no compatible manifest"
         );
+        let _ = crate::lake::take_run_log_uploads();
 
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(root.join("manifest.json")).unwrap()).unwrap();
-        let entry = &manifest["datasets"]["demo/codes"];
-        assert_eq!(entry["url"], "https://lake.example/demo/codes.parquet");
-        assert_eq!(entry["rows"], 3);
-        assert_eq!(entry["searchRows"], 3);
-        assert_eq!(entry["run"]["id"], "run-1");
-        assert_eq!(entry["run"]["log"], "https://lake.example/runs/run-1.json");
         let (bytes, sha256) = file_digest(&p.join("data/codes.parquet")).unwrap();
-        assert_eq!(entry["bytes"], bytes);
-        assert_eq!(entry["sha256"], sha256);
-        let published_at = entry["published"].as_str().unwrap();
-        assert!(
-            humantime::parse_rfc3339(published_at).is_ok(),
-            "{published_at}"
-        );
-        assert_eq!(
-            manifest["catalog"]["url"],
-            format!(
-                "https://lake.example/{}",
-                published.pinned_catalog.as_deref().unwrap()
-            )
-        );
 
         // The snapshot names the run and its record.
         let info: String = {
@@ -1889,18 +1727,15 @@ credential:
                 "run_id": "run-1",
                 "run_log": "https://lake.example/runs/run-1.json",
                 "tables": [{ "table": "demo.codes", "rows": 3 }],
-                // The readable copy it meant to serve, as the manifest entry states it.
                 "copies": [{
                     "url": "https://lake.example/demo/codes.parquet",
-                    "bytes": entry["bytes"],
-                    "sha256": entry["sha256"],
+                    "bytes": bytes,
+                    "sha256": sha256,
                 }],
             })
         );
 
-        // Published again unchanged, by another run: nothing in the store is
-        // rewritten, the manifest still naming the run that committed the snapshot.
-        let manifest_before = std::fs::read(root.join("manifest.json")).unwrap();
+        // Published again unchanged, by another run: nothing in the store is rewritten.
         let rerun = Job {
             cfg: &cfg,
             dir: p,
@@ -1908,35 +1743,19 @@ credential:
             run_id: Some("run-2".into()),
             target: None,
         };
-        let counting = Counting::new(&root);
-        let work = Work::new().unwrap();
+        let counting = Arc::new(Counting::new(&root));
         let again = rerun
-            .publish(
-                &counting,
-                &lake,
-                None,
-                &work.0,
-                Some("https://lake.example/runs/run-2.json".into()),
-            )
+            .publish_live(Arc::clone(&counting) as Arc<dyn ObjectStore>, &lake, None)
             .unwrap();
-        assert!(!again.outcome.committed);
+        assert!(!again.committed);
         assert!(again.uploaded.is_empty(), "{:?}", again.uploaded);
         assert_eq!(again.unchanged, ["demo/codes.parquet"]);
-        assert!(
-            !rerun
-                .write_manifest(&counting, &lake, &work.0, &again, "manifest.json")
-                .unwrap()
-        );
         assert_eq!(counting.puts(), Vec::<String>::new());
-        assert_eq!(
-            std::fs::read(root.join("manifest.json")).unwrap(),
-            manifest_before
-        );
+        assert!(!root.join("manifest.json").exists());
 
         // A copy left stale is still repaired.
         std::fs::write(root.join("demo/codes.parquet"), b"stale").unwrap();
-        let work = Work::new().unwrap();
-        let repaired = rerun.publish(&store, &lake, None, &work.0, None).unwrap();
+        let repaired = rerun.publish_live(Arc::clone(&store), &lake, None).unwrap();
         assert_eq!(
             repaired
                 .uploaded
@@ -1951,8 +1770,8 @@ credential:
         );
     }
 
-    /// Where nothing moves after the catalogue lands, the uploads and the manifest
-    /// read the catalogue's version, and fetch none of its bytes.
+    /// Where nothing moves after the catalogue lands, the uploads read the
+    /// catalogue's version and fetch none of its bytes.
     #[test]
     fn a_publish_fetches_the_catalogue_once_when_nothing_moves() {
         let dir = tempfile::tempdir().unwrap();
@@ -1968,11 +1787,10 @@ credential:
         for part in ["a", "b", "c"] {
             std::fs::write(p.join(format!("build/search/{part}.json")), part).unwrap();
         }
-        let yaml = BASE
-            .replace(
-                "files:\n",
-                "  - table: demo.more\n    from: data/more.parquet\n    descriptor: more.datapackage.json\n    readable_copy: demo/more.parquet\nmanifest: manifest.json\nfiles:\n",
-            );
+        let yaml = BASE.replace(
+            "files:\n",
+            "  - table: demo.more\n    from: data/more.parquet\n    descriptor: more.datapackage.json\n    readable_copy: demo/more.parquet\nfiles:\n",
+        );
         let cfg = DucklakeWriteConfig::parse(&with(&yaml)).unwrap();
         let root = p.join("store");
         std::fs::create_dir_all(&root).unwrap();
@@ -1992,17 +1810,18 @@ credential:
                 target: None,
             };
             let store = Arc::new(Counting::new(&root));
-            let report = job
+            let _report = job
                 .publish_live(Arc::clone(&store) as Arc<dyn ObjectStore>, &lake, None)
                 .unwrap();
-            assert_eq!(report.manifest_written, Some(run == "run-1"), "{run}");
+            let _ = crate::lake::take_run_log_uploads();
             // The attempt's own fetch, and none after the catalogue lands.
             assert_eq!(store.gets(&cfg.catalog), 1, "{run}");
+            assert!(!root.join("manifest.json").exists(), "{run}");
         }
     }
 
     /// Only a publish that committed a snapshot owes a run log: an unchanged
-    /// re-run queues nothing, since no snapshot or manifest entry would name it.
+    /// re-run queues nothing, since no snapshot would name it.
     #[test]
     fn an_unchanged_live_publish_queues_no_run_log() {
         let dir = tempfile::tempdir().unwrap();
@@ -2037,112 +1856,6 @@ credential:
             assert_eq!(queued.len(), usize::from(committed), "{run}");
             assert_eq!(report.run_log.is_some(), committed, "{run}");
         }
-    }
-
-    /// A manifest entry names this run's record, so an unchanged publish whose
-    /// manifest write adds the entry still owes that record.
-    #[test]
-    fn a_manifest_entry_naming_the_run_queues_its_record_without_a_commit() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path();
-        write_codes(p);
-        let plain = BASE.replace(
-            "files:\n  - from: build/search/\n    to: demo/search/\n",
-            "",
-        );
-        let with_manifest = BASE.replace(
-            "files:\n  - from: build/search/\n    to: demo/search/\n",
-            "manifest: manifest.json\n",
-        );
-        let plain_cfg = DucklakeWriteConfig::parse(&with(&plain)).unwrap();
-        let cfg = DucklakeWriteConfig::parse(&with(&with_manifest)).unwrap();
-        let root = p.join("store");
-        std::fs::create_dir_all(&root).unwrap();
-        let lake = Lake {
-            catalog_key: cfg.catalog.clone(),
-            data_path: format!("{}/lake/", root.display()),
-            data_prefix: "lake/".into(),
-            write_path: format!("{}/lake/", root.display()),
-            pinned_prefix: Some(pinned_prefix(&cfg.catalog)),
-        };
-        let store: Arc<dyn ObjectStore> = Arc::new(DirStore::new(&root));
-        for (run, c) in [("run-1", &plain_cfg), ("run-2", &cfg)] {
-            let job = Job {
-                cfg: c,
-                dir: p,
-                prepared: c.tables.iter().map(|t| prepare(p, t).unwrap()).collect(),
-                run_id: Some(run.into()),
-                target: None,
-            };
-            let report = job.publish_live(Arc::clone(&store), &lake, None).unwrap();
-            let queued = crate::lake::take_run_log_uploads();
-            if run == "run-2" {
-                assert!(!report.committed);
-                assert_eq!(report.manifest_written, Some(true));
-                assert_eq!(queued.len(), 1);
-                assert_eq!(queued[0].key, "runs/run-2.json");
-                assert!(report.run_log.is_some());
-                let manifest = std::fs::read_to_string(root.join("manifest.json")).unwrap();
-                assert!(manifest.contains("runs/run-2.json"), "{manifest}");
-            }
-        }
-    }
-
-    /// A manifest entry names the run that published its copy: an unchanged rerun
-    /// of one step, after another step committed to the same catalogue, leaves the
-    /// manifest byte for byte as it was.
-    #[test]
-    fn an_unchanged_rerun_keeps_its_entry_after_another_step_publishes() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path();
-        write_codes(p);
-        std::fs::copy(p.join("data/codes.parquet"), p.join("data/more.parquet")).unwrap();
-        std::fs::copy(
-            p.join("codes.datapackage.json"),
-            p.join("more.datapackage.json"),
-        )
-        .unwrap();
-        let a_yaml = BASE.replace(
-            "files:\n  - from: build/search/\n    to: demo/search/\n",
-            "manifest: manifest.json\n",
-        );
-        let b_yaml = a_yaml
-            .replace("demo.codes", "demo.more")
-            .replace("data/codes.parquet", "data/more.parquet")
-            .replace("codes.datapackage.json", "more.datapackage.json")
-            .replace("demo/codes.parquet", "demo/more.parquet");
-        let a_cfg = DucklakeWriteConfig::parse(&with(&a_yaml)).unwrap();
-        let b_cfg = DucklakeWriteConfig::parse(&with(&b_yaml)).unwrap();
-        let root = p.join("store");
-        std::fs::create_dir_all(&root).unwrap();
-        let lake = Lake {
-            catalog_key: a_cfg.catalog.clone(),
-            data_path: format!("{}/lake/", root.display()),
-            data_prefix: "lake/".into(),
-            write_path: format!("{}/lake/", root.display()),
-            pinned_prefix: Some(pinned_prefix(&a_cfg.catalog)),
-        };
-        let store: Arc<dyn ObjectStore> = Arc::new(DirStore::new(&root));
-        let publish = |cfg: &DucklakeWriteConfig, run: &str| {
-            let job = Job {
-                cfg,
-                dir: p,
-                prepared: vec![prepare(p, &cfg.tables[0]).unwrap()],
-                run_id: Some(run.into()),
-                target: None,
-            };
-            job.publish_live(Arc::clone(&store), &lake, None).unwrap()
-        };
-        assert!(publish(&a_cfg, "run-1").committed);
-        assert!(publish(&b_cfg, "run-2").committed);
-        let before = std::fs::read(root.join("manifest.json")).unwrap();
-        let rerun = publish(&a_cfg, "run-3");
-        assert!(!rerun.committed);
-        assert_eq!(rerun.manifest_written, Some(false));
-        assert_eq!(std::fs::read(root.join("manifest.json")).unwrap(), before);
-        let manifest: serde_json::Value = serde_json::from_slice(&before).unwrap();
-        assert_eq!(manifest["datasets"]["demo/codes"]["run"]["id"], "run-1");
-        assert_eq!(manifest["datasets"]["demo/more"]["run"]["id"], "run-2");
     }
 
     /// No reader fetches the local lake's catalogue by a pinned address, so a local

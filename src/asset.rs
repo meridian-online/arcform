@@ -2160,7 +2160,7 @@ mod tests {
             (
                 "gleif/arcform.yaml",
                 include_str!("../tests/fixtures/open_analytics/gleif/arcform.yaml"),
-                "a359d7583d9389a3d396d599c1a6534fe04dddbbd0087e9e69dee312969c382c",
+                "70c6f717070a4fa57606c29c5d54d29c2eed1e6e58260ae5bbbe13773d716db6",
             ),
             (
                 "gleif/models/load.sql",
@@ -2180,7 +2180,7 @@ mod tests {
             (
                 "naics/arcform.yaml",
                 include_str!("../tests/fixtures/open_analytics/naics/arcform.yaml"),
-                "de59d3c664fb68f50d92cb1fac94c7e5748f5919e526cc9e6b7f571080c8511d",
+                "eb210f50a3bc5d2cf86cefad0e22eac314224aafa95e864c9d52e989ad0fc9e3",
             ),
             (
                 "naics/models/load.sql",
@@ -2195,7 +2195,7 @@ mod tests {
             (
                 "edgar/arcform.yaml",
                 include_str!("../tests/fixtures/open_analytics/edgar/arcform.yaml"),
-                "d9c22a2d1ac9aec3b5694c67e4fde0a4af313acd5acdfffb4be270047f7ba7f6",
+                "b1d81abdcc574ddd5410d32f96897449e8c3b2eb311d7dbe243cc7fef9bbe5b8",
             ),
             (
                 "edgar/models/load.sql",
@@ -2210,7 +2210,7 @@ mod tests {
             (
                 "edgar_gleif/arcform.yaml",
                 include_str!("../tests/fixtures/open_analytics/edgar_gleif/arcform.yaml"),
-                "8e7a77ec747a148913fbb4db635dd92e6054a65d6ab4e766f65b1112652f3a81",
+                "4fc9ddbdf09b324500eb10e35e99657d1fca2bd682b7a624cc8db28f694c16f2",
             ),
             (
                 "edgar_gleif/models/sec_entities.sql",

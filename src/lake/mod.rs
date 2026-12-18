@@ -21,9 +21,6 @@ pub(crate) mod commit;
 pub(crate) mod descriptor;
 
 #[cfg(feature = "http-fetch")]
-pub(crate) mod manifest;
-
-#[cfg(feature = "http-fetch")]
 pub(crate) mod publish;
 
 #[cfg(feature = "http-fetch")]
@@ -44,7 +41,7 @@ pub(crate) mod test_server;
 pub(crate) struct RunLogUpload {
     pub store: Arc<dyn ObjectStore>,
     /// The record's key, `<runs><run_id>.json`: `runs` is the configured prefix
-    /// (default `runs/`), and a manifest entry's `run.log` is `public_base` plus this.
+    /// (default `runs/`).
     pub key: String,
     /// Where the record can be read once uploaded: `public_base` plus `key`.
     pub url: String,

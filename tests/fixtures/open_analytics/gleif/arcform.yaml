@@ -297,7 +297,6 @@ steps:
       catalog: catalog/open.ducklake
       data_path: lake/
       runs: runs/
-      manifest: manifest.json
       local_catalog: build/lake/open.ducklake
       # on_descriptor_change: fail refuses the publish, writing nothing, when a field's FineType
       # label moved against the descriptor the lake holds and the field is not nominated;
@@ -308,9 +307,6 @@ steps:
           descriptor: build/datapackage.json
           on_descriptor_change: fail
           readable_copy: gleif/lei.parquet
-          manifest_extra:
-            searchUrls:
-              - https://openlake.meridian.online/gleif/lei/search.parquet
       files:
         - from: build/gleif_search.parquet
           to: gleif/lei/search.parquet

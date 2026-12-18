@@ -16,7 +16,9 @@ and tie-break were rebuilt; and `edgar` and `gleif` adjust their `export`, `desc
 under `build/stage/` (matching `naics` and `edgar_gleif`'s `--out`/`--out-descriptor`
 one-writer-per-file layout, which `Manifest::load` now requires; upstream restructured
 those two manifests to `build/stage/` in `9743f38` alongside moving them onto
-`lake_descriptor@1`).
+`lake_descriptor@1`); and all four drop the retired `manifest:` key (and
+`gleif` its `manifest_extra:`) from their `ducklake_write@1` step (upstream
+dropped them in `16f273f`).
 
 `all_open_analytics_manifests_have_not_drifted_from_their_vendored_checksums` (in
 `src/asset.rs`) pins each file's SHA-256 so an accidental edit to a *vendored copy*
