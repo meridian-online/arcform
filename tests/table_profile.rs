@@ -519,3 +519,189 @@ fn refuses_a_sample_size_of_nothing() {
     }
     assert_eq!(protocol.tree(), before);
 }
+
+#[test]
+fn validate_table_handles_numeric_and_boolean_json_schema_types() {
+    if !extension_present() {
+        return;
+    }
+    let protocol = Protocol::new(
+        "CREATE TABLE trips (
+            vendor_id BIGINT,
+            passenger_count DOUBLE,
+            fare_amount DOUBLE,
+            mta_tax DECIMAL(10, 2),
+            is_airport BOOLEAN,
+            zone_code VARCHAR
+        );
+        INSERT INTO trips VALUES
+            (1, 2.0, 18.50, 0.50, true, '132'),
+            (2, NULL, 0.00, 0.50, false, '138'),
+            (1, 1.0, 42.25, 0.50, true, '');",
+    );
+    protocol.write_schema(
+        "schemas/trips_ok.json",
+        r#"{
+            "type": "object",
+            "properties": {
+                "vendor_id": {"type": "integer", "minimum": 1, "maximum": 6, "enum": [1, 2]},
+                "passenger_count": {"type": ["integer", "null"], "minimum": 1},
+                "fare_amount": {"type": "number", "minimum": 0, "maximum": 500},
+                "mta_tax": {"type": "number", "const": 0.5},
+                "is_airport": {"type": "boolean"},
+                "zone_code": {"type": "integer", "minimum": 1, "maximum": 265}
+            }
+        }"#,
+    );
+    let out = protocol.arc(&[
+        "table",
+        "validate",
+        "trips",
+        "--schema",
+        "schemas/trips_ok.json",
+    ]);
+    let got = stdout_json(&out);
+    assert_eq!(got["valid"], true, "{got}");
+
+    #[cfg(feature = "mcp")]
+    {
+        let result = protocol.call(
+            "table_validate",
+            json!({ "table": "trips", "schema": "schemas/trips_ok.json" }),
+        );
+        assert_ne!(result["isError"], true, "{result}");
+        assert_eq!(result["structuredContent"]["valid"], true, "{result}");
+    }
+
+    // Tighten bounds so rows genuinely reject (pairing with the passing schema above).
+    protocol.write_schema(
+        "schemas/trips_strict.json",
+        r#"{
+            "type": "object",
+            "properties": {
+                "vendor_id": {"type": "integer", "enum": [1]},
+                "fare_amount": {"type": "number", "exclusiveMinimum": 0},
+                "is_airport": {"type": "boolean", "const": true}
+            }
+        }"#,
+    );
+    let fail = protocol.arc(&[
+        "table",
+        "validate",
+        "trips",
+        "--schema",
+        "schemas/trips_strict.json",
+    ]);
+    assert_eq!(fail.status.code(), Some(1), "{}", stderr(&fail));
+    let report: Value = serde_json::from_slice(&fail.stdout).expect("stdout is JSON");
+    assert_eq!(report["valid"], false, "{report}");
+    for col_name in ["vendor_id", "fare_amount", "is_airport"] {
+        let col = report["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["column_name"] == col_name)
+            .unwrap_or_else(|| panic!("missing {col_name} in {report}"));
+        assert_eq!(col["rejects"], 1, "{col_name}: {report}");
+        assert!(!col["sample_message"].as_str().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn validate_table_enforces_checksum_label_via_extension_fallback() {
+    if !extension_present() {
+        return;
+    }
+    let protocol = Protocol::new(
+        "CREATE TABLE books (isbn VARCHAR);
+         INSERT INTO books VALUES ('0306406152'), ('0306406152'), ('0306406153');",
+    );
+    protocol.write_schema(
+        "schemas/books.json",
+        r#"{
+            "type": "object",
+            "properties": {
+                "isbn": {
+                    "type": "string",
+                    "pattern": "^[0-9]{9}[0-9X]$",
+                    "x-finetype-label": "identity.commerce.isbn"
+                }
+            }
+        }"#,
+    );
+    let out = protocol.arc(&[
+        "table",
+        "validate",
+        "books",
+        "--schema",
+        "schemas/books.json",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let got: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    assert_eq!(got["valid"], false, "{got}");
+    let isbn = got["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["column_name"] == "isbn")
+        .unwrap();
+    assert_eq!(isbn["total"], 3, "{got}");
+    assert_eq!(isbn["rejects"], 1, "{got}");
+    assert!(
+        isbn["sample_message"]
+            .as_str()
+            .unwrap()
+            .contains("check digit"),
+        "{got}"
+    );
+}
+
+#[test]
+#[cfg(feature = "mcp")]
+fn validate_table_handles_large_table_within_mcp_timeout() {
+    if !extension_present() {
+        return;
+    }
+    let protocol = Protocol::new(
+        "CREATE TABLE large_trips AS SELECT
+            (range % 6 + 1)::BIGINT AS vendor_id,
+            CASE WHEN range = 299999 THEN -10.0 ELSE (range % 1000) / 10.0 END AS fare_amount,
+            CASE WHEN range % 2 = 0 THEN 'Y' ELSE 'N' END AS flag,
+            strftime(TIMESTAMP '2024-01-01 00:00:00' + INTERVAL (range) SECOND, '%Y-%m-%d %H:%M:%S') AS pickup_ts
+         FROM range(300000);",
+    );
+    protocol.write_schema(
+        "schemas/large_trips.json",
+        r#"{
+            "type": "object",
+            "properties": {
+                "vendor_id": {"type": "integer", "minimum": 1, "maximum": 6},
+                "fare_amount": {"type": "number", "minimum": 0, "maximum": 500},
+                "flag": {"type": "string", "enum": ["Y", "N"]},
+                "pickup_ts": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$"}
+            }
+        }"#,
+    );
+    let start = std::time::Instant::now();
+    let result = protocol.call(
+        "table_validate",
+        json!({ "table": "large_trips", "schema": "schemas/large_trips.json" }),
+    );
+    let elapsed = start.elapsed();
+    assert_ne!(result["isError"], true, "{result}");
+    let sc = &result["structuredContent"];
+    assert_eq!(sc["valid"], false, "{sc}");
+    let fare = sc["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["column_name"] == "fare_amount")
+        .unwrap();
+    assert_eq!(fare["total"], 300_000, "{sc}");
+    assert_eq!(fare["rejects"], 1, "{sc}");
+    assert!(
+        elapsed.as_secs() < 15,
+        "300k-row MCP table_validate took {:?}, risking MCP's 60s timeout",
+        elapsed
+    );
+}

@@ -1459,8 +1459,8 @@ pub(crate) fn validate_table(
             db_error(e)
         }
     })?;
-    let report =
-        crate::operator::ft_validate_report(&conn, "_arc_table", &schema_path).map_err(refusal)?;
+    let report = crate::table_validate::ft_validate_report(&conn, "_arc_table", &schema_path)
+        .map_err(refusal)?;
 
     let valid = report.iter().all(|c| c.rejects == 0);
     let columns: Vec<Value> = report
