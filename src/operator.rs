@@ -13339,7 +13339,7 @@ mod tests {
     /// asserts the scramble is real before it relies on it.
     fn pq_fixture(dir: &Path) -> PathBuf {
         let db = dir.join("pipeline.duckdb");
-        let conn = duckdb::Connection::open(&db).unwrap();
+        let conn = crate::scratch_duckdb::open(&db).unwrap();
         conn.execute_batch(
             "CREATE TABLE t AS SELECT i AS id, 'name' || i AS name \
              FROM range(1000) AS r(i) ORDER BY (i * 7919) % 1000;",
@@ -13404,7 +13404,7 @@ mod tests {
             ),
         );
 
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         let path = dir.join("out/stamped.parquet");
         let mut stmt = conn
             .prepare(&format!(
@@ -13441,7 +13441,7 @@ mod tests {
 
         // The reference: the exact statement `run` built before `metadata` existed.
         let reference_path = dir.join("reference.parquet");
-        let conn = duckdb::Connection::open(&db).unwrap();
+        let conn = crate::scratch_duckdb::open(&db).unwrap();
         conn.execute_batch(&format!(
             "COPY (SELECT * FROM t ORDER BY id) TO '{}' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 122880);",
             reference_path.display()
@@ -13601,7 +13601,7 @@ mod tests {
     }
 
     fn footer_descriptor(path: &Path) -> Option<String> {
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.query_row(
             &format!(
                 "SELECT decode(value) FROM parquet_kv_metadata('{}') WHERE decode(key) = 'datapackage.json'",
@@ -13781,7 +13781,7 @@ mod tests {
         std::fs::write(&described, pq_descriptor("2026-01-01T00:00:00Z")).unwrap();
         pq_run_output(dir, &db, PQ_DESCRIBED).unwrap();
 
-        duckdb::Connection::open(&db)
+        crate::scratch_duckdb::open(&db)
             .unwrap()
             .execute_batch("INSERT INTO t VALUES (1000, 'name1000');")
             .unwrap();
@@ -15426,7 +15426,7 @@ out: build/records.jsonl
     /// A Parquet of `rows` rows at `dir/name`, written by DuckDB in process.
     fn parquet_of_rows(dir: &Path, name: &str, rows: u64) -> PathBuf {
         let path = dir.join(name);
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(&format!(
             "COPY (SELECT range AS id, range * 0.5 AS x FROM range({rows})) TO '{}' \
              (FORMAT parquet);",
@@ -16074,7 +16074,7 @@ out: build/records.jsonl
     /// `read_parquet`, so the fixtures are materialised by DuckDB itself.
     fn write_parquet(dir: &Path, name: &str, select: &str) -> PathBuf {
         let path = dir.join(name);
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(&format!(
             "COPY ({select}) TO '{}' (FORMAT parquet);",
             sql_lit(&path.display().to_string())
@@ -16121,7 +16121,7 @@ out: build/records.jsonl
         // gate reads Parquet via `read_parquet`, so materialise it with DuckDB itself.
         let parquet = dir.path().join("data.parquet");
         {
-            let conn = duckdb::Connection::open_in_memory().unwrap();
+            let conn = crate::scratch_duckdb::open_in_memory().unwrap();
             conn.execute_batch(&format!(
                 "COPY (SELECT 'US' AS code UNION ALL SELECT 'GB') TO '{}' (FORMAT parquet);",
                 sql_lit(&parquet.display().to_string())
@@ -16547,7 +16547,7 @@ out: build/records.jsonl
     #[test]
     fn load_finetype_community_failure_says_what_to_do() {
         let bad = tempfile::NamedTempFile::new().unwrap();
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(&format!(
             "SET extension_directory = '{}';",
             sql_lit(&bad.path().display().to_string())
@@ -16574,7 +16574,7 @@ out: build/records.jsonl
     #[test]
     #[ignore = "reads the community finetype build from DuckDB's cache; release.yml runs it against the live registry"]
     fn load_finetype_community_loads_cached_extension_from_other_origin() {
-        let probe = duckdb::Connection::open_in_memory().unwrap();
+        let probe = crate::scratch_duckdb::open_in_memory().unwrap();
         if probe.execute_batch("LOAD finetype;").is_err() {
             assert!(
                 std::env::var_os("ARCFORM_REQUIRE_FINETYPE_EXT").is_none(),
@@ -16618,7 +16618,7 @@ out: build/records.jsonl
         )
         .unwrap();
 
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(&format!(
             "SET extension_directory = '{}';",
             sql_lit(&scratch.path().display().to_string())

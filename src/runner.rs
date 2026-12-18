@@ -12231,7 +12231,7 @@ steps:
         // live row-count measure has something to count. Scoped so the connection
         // closes before the run opens the same file.
         {
-            let conn = duckdb::Connection::open(dir.path().join("pipeline.duckdb")).unwrap();
+            let conn = crate::scratch_duckdb::open(&dir.path().join("pipeline.duckdb")).unwrap();
             conn.execute_batch(
                 "CREATE TABLE widgets (id INTEGER, name TEXT); \
                  INSERT INTO widgets VALUES (1,'a'),(2,'b'),(3,'c');",
@@ -12958,7 +12958,7 @@ steps:
         // arc's data folder.
         {
             let db_path = dir.path().join("test.duckdb");
-            let conn = duckdb::Connection::open(&db_path).unwrap();
+            let conn = crate::scratch_duckdb::open(&db_path).unwrap();
             conn.execute_batch("CREATE TABLE customers AS SELECT 1 AS id, 'a' AS name;")
                 .unwrap();
         }

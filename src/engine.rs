@@ -5707,7 +5707,7 @@ mod tests {
     // version, or it looks its extensions up under a commit hash.
     #[test]
     fn the_linked_duckdb_reports_the_release_version() {
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         let version: String = conn
             .query_row("SELECT version()", [], |r| r.get(0))
             .unwrap();
@@ -5721,7 +5721,7 @@ mod tests {
     // The bundled build compiles ICU in, so a time-zone expression needs no `INSTALL icu`.
     #[test]
     fn the_linked_duckdb_has_icu() {
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(
             "SET autoinstall_known_extensions = false; SET autoload_known_extensions = false",
         )
@@ -7132,7 +7132,7 @@ mod extension_tests {
     /// run a single `SELECT` alone, so neither can run a `SET`, however its name is escaped.
     #[test]
     fn serialized_sql_reaches_no_parser_switch_on_the_linked_duckdb() {
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         let first = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, String>(0));
         let serialized = first("SELECT json_serialize_sql('FROM query(''SELECT 42 AS a'')')")
             .unwrap()

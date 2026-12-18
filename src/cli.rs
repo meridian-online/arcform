@@ -6013,7 +6013,7 @@ mod tests {
             "name: p\nengine: duckdb\ndb: data.duckdb\nsteps: []\nassets: {}\n",
         )
         .unwrap();
-        duckdb::Connection::open(dir.path().join("data.duckdb")).unwrap();
+        crate::scratch_duckdb::open(&dir.path().join("data.duckdb")).unwrap();
         let cmd = SqlCmd::Query {
             sql: "SELECT 1".to_string(),
             dir: dir.path().to_path_buf(),
@@ -6032,7 +6032,7 @@ mod tests {
             "name: p\nengine: duckdb\ndb: data.duckdb\nsteps: []\nassets: {}\n",
         )
         .unwrap();
-        duckdb::Connection::open(dir.path().join("data.duckdb"))
+        crate::scratch_duckdb::open(&dir.path().join("data.duckdb"))
             .unwrap()
             .execute_batch("CREATE TABLE t AS SELECT 1 AS i")
             .unwrap();

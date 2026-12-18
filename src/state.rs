@@ -810,7 +810,7 @@ mod tests {
     fn state_backend_migrates_pre_pack_hash_database_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("old.duckdb");
-        duckdb::Connection::open(&db)
+        crate::scratch_duckdb::open(&db)
             .unwrap()
             .execute_batch(
                 "CREATE TABLE _arcform_state (step_name TEXT PRIMARY KEY, sql_hash TEXT NOT NULL, \
@@ -875,7 +875,7 @@ mod tests {
     fn state_backend_migrates_pre_param_hash_database_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("old.duckdb");
-        duckdb::Connection::open(&db)
+        crate::scratch_duckdb::open(&db)
             .unwrap()
             .execute_batch(
                 "CREATE TABLE _arcform_state (step_name TEXT PRIMARY KEY, sql_hash TEXT NOT NULL, \
@@ -941,7 +941,7 @@ mod tests {
     fn state_backend_migrates_pre_remote_state_database_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("pre_remote.duckdb");
-        duckdb::Connection::open(&db)
+        crate::scratch_duckdb::open(&db)
             .unwrap()
             .execute_batch(
                 "CREATE TABLE _arcform_state (step_name TEXT PRIMARY KEY, sql_hash TEXT NOT NULL, \
@@ -1009,7 +1009,7 @@ mod tests {
     fn state_backend_migrates_pre_input_hash_database_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("pre_input.duckdb");
-        duckdb::Connection::open(&db)
+        crate::scratch_duckdb::open(&db)
             .unwrap()
             .execute_batch(
                 "CREATE TABLE _arcform_state (step_name TEXT PRIMARY KEY, sql_hash TEXT NOT NULL, \
@@ -1041,7 +1041,7 @@ mod tests {
     fn a_snapshot_of_a_state_table_before_artifact_hashing_reads_it_empty() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("old.duckdb");
-        duckdb::Connection::open(&db)
+        crate::scratch_duckdb::open(&db)
             .unwrap()
             .execute_batch(
                 "CREATE TABLE _arcform_state (step_name TEXT PRIMARY KEY, sql_hash TEXT NOT NULL, \
@@ -1164,7 +1164,7 @@ mod tests {
         backend.init().unwrap();
 
         // Verify tables exist by querying them.
-        let conn = duckdb::Connection::open(&db_path).unwrap();
+        let conn = crate::scratch_duckdb::open(&db_path).unwrap();
         let count: i64 = conn
             .query_row("SELECT count(*) FROM _arcform_state", [], |row| row.get(0))
             .unwrap();
@@ -1233,7 +1233,7 @@ mod tests {
         let run_id = backend.start_run().unwrap();
         backend.finish_run(&run_id, 5, "success", 0).unwrap();
 
-        let conn = duckdb::Connection::open(&db_path).unwrap();
+        let conn = crate::scratch_duckdb::open(&db_path).unwrap();
         let (steps, outcome): (i64, String) = conn
             .query_row(
                 "SELECT steps_executed, outcome FROM _arcform_runs WHERE run_id = ?1",
