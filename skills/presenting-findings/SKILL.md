@@ -78,13 +78,13 @@ Say it in the chat, in this order, before anything else:
 1. **The answer**, in one sentence, with its number and its unit, in the user's words.
 2. **How it was derived**, in a line or two: the tables it reads and the steps that matter (a filter that dropped rows, a join). The detail is in the Protocol.
 3. **The caveats from profiling** that bear on it: rows dropped and how many, columns that failed validation, a source that covers only part of the period. Say what each does to the answer.
-4. **What else was found**, and **the next steps**: the question the answer raises, the data that would settle a caveat. Offer at least one outright, as something the user could do next and what it would tell them; opening, re-running or sharing the Protocol is not a next step.
+4. **What else was found**, and **the next steps**: the question the answer raises, the data that would settle a caveat. Offer at least one outright in the chat reply itself (even when `report.md` also lists next steps), as something the user could do next and what it would tell them; opening, re-running or sharing the Protocol is not a next step.
 
-Every size stops for the user here; for a quick look it is the only checkpoint. A quick look skips the report, but still gets a chart when one helps, the pointer to Brightfield and the handover of the folder.
+Every size stops for the user here; for a quick look it is the only checkpoint. A quick look skips the report, but still gets at least one checked chart under `charts/` (write it via `protocol_write_file` and check it via `chart_check`, do not merely offer to make one; skip a chart only when the answer is a single scalar with nothing to plot or compare), a concrete analytical next step in the reply, an explicit pointer to Brightfield and the handover of the folder.
 
 ## 4. Guide them to Brightfield
 
-The guided route ends in Brightfield. Tell the user to open the Protocol folder in Brightfield: it draws the charts and dashboards against the Protocol's tables and shows the steps that made them, so they can see how the answer was derived and explore from there. Name the charts and dashboards you wrote.
+The guided route ends in Brightfield. Always name Brightfield explicitly in the final reply: tell the user to open the Protocol folder in Brightfield, which draws the charts and dashboards against the Protocol's tables and shows the steps that made them, so they can see how the answer was derived and explore from there. Name the charts and dashboards you wrote.
 
 For someone who will not open Brightfield, offer the report.
 
@@ -162,7 +162,7 @@ arc report check
 checked 5 bindings, 1 chart, 1 guard
 ```
 
-The PDF, with the charts drawn in it, comes from Brightfield's export. That release of Brightfield is planned and has not shipped, so there is no command to give yet: offer `report.md` now, and say the PDF will come from Brightfield's export once that release is out.
+The PDF, with the charts drawn from the Protocol's tables, comes from Brightfield's export (`brightfield export-pdf <dir>` shipped in Brightfield v0.1.7; bound-report rendering with `charts/` and `dashboards/` embeds, `--allow-failed-guards` and in-window *Export report as PDF* on the Publish tab require a release newer than v0.1.9). From a shell, run `brightfield export-pdf <dir>` (pass `--out <file>` to choose the output path, and `--allow-failed-guards` only when exporting despite a failed guard check), or open the Protocol folder in Brightfield and export from the Publish tab. It runs offline on the machine's GPU and refuses a failed, stale or unresolved report. Do not make a PDF with another tool: a chart drawn separately is not the chart the Protocol holds.
 
 ## 6. Hand over the folder
 
@@ -200,5 +200,7 @@ End by telling the user the Protocol folder can be committed to git or shared as
 | `table '<t>' is a view, not a materialized table` | Materialise the view as a table (`CREATE OR REPLACE TABLE ...`) to bind it in a report |
 | `guard targets '<check>', which has severity: error` | A `severity: error` check stops the run before rendering; use `severity: warn` on checks backing report guards |
 | `arc report check` fails on a guard (`failed guards: <name>`) | Read the flagged check with `run_checks` (`arc runs show --checks`); fix the data or narrative so the claim matches the data |
-| The user asks for a PDF | Brightfield's headless export is not released yet. Give them `report.md` and the Protocol folder; do not draw the charts with another tool |
+| The user asks for a PDF | Write and check `report.md` first, then export the PDF through Brightfield (`brightfield export-pdf <dir>`, or *Export report as PDF* in Brightfield's window); never draw the charts or build a PDF with another tool |
+| You are about to reply without writing a chart under `charts/`, or by only offering to make one | Write at least one chart under `charts/` via `protocol_write_file` and verify it via `chart_check` before replying (even on a quick look, unless the answer is a single scalar with nothing to plot or compare) |
+| You are about to send the final reply without a concrete next step or without naming Brightfield | End the chat reply with at least one analytical next step offered outright (even if `report.md` also lists next steps) and tell the user by name to open the Protocol folder in Brightfield |
 | You are about to compute a figure for the answer with `sql_query` | Record the step that makes it, run, and read it from the table |

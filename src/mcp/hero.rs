@@ -647,7 +647,7 @@ fn operation_record_schema() -> Value {
             "reads": { "type": "object", "description": "Each role the operation reads, as operation_describe lists them, to a table name or a list of names; `table` may be given as `on` instead.", "additionalProperties": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] } },
             "name": { "type": "string", "description": "The new step's name, which is also the name of the table it makes." },
             "arguments": { "type": "object", "description": "The operation's arguments, as the `parameters` JSON Schema operation_describe returns for it describes them." },
-            "description": { "type": "string", "description": "One line saying what the step does and why, written on the step for the person who reads the Protocol next." },
+            "description": { "type": "string", "description": "Always pass one line saying what the step does and why, written on the step for the person who reads the Protocol next." },
             "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
         },
         "required": ["operation", "name"]
@@ -704,7 +704,7 @@ fn operator_record_schema() -> Value {
             "operator": { "type": "string", "description": "The operator's name or versioned reference (e.g. `http_fetch` or `parquet_export@1`), as operator_describe lists them." },
             "name": { "type": "string", "description": "The new step's name." },
             "with": { "type": "object", "description": "The step's `with:` block, as the JSON Schema operator_describe returns for the operator describes it." },
-            "description": { "type": "string", "description": "One line saying what the step does and why, written on the step for the person who reads the Protocol next." },
+            "description": { "type": "string", "description": "Always pass one line saying what the step does and why, written on the step for the person who reads the Protocol next." },
             "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
         },
         "required": ["operator", "name", "with"]
@@ -1064,7 +1064,7 @@ fn sql_record_schema() -> Value {
         "properties": {
             "sql": { "type": "string", "description": "One SQL statement, as typed." },
             "name": { "type": "string", "description": "The new step's name, which is also the name of the table it makes when the statement is a SELECT or a filter." },
-            "description": { "type": "string", "description": "One line saying what the step does and why, written on the step for the person who reads the Protocol next." },
+            "description": { "type": "string", "description": "Always pass one line saying what the step does and why, written on the step for the person who reads the Protocol next." },
             "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
         },
         "required": ["sql", "name"]

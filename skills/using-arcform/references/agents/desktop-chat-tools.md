@@ -1,6 +1,13 @@
 # A desktop chat app
 
-A desktop chat app, such as Claude Desktop, usually has no shell. It reaches arc only through the MCP tools, so follow the MCP column of each skill and never the `arc ...` commands. The environment check's "With only the server's tools" column is the one that applies.
+A desktop chat app, such as Claude Desktop, has no local shell on the user's machine. It reaches local `arc` through the MCP tools, so follow the MCP column of each skill and never the `arc ...` commands. The environment check's "With only the server's tools" column is the one that applies.
+
+## Built-in cloud containers, web fetch and browser tools
+
+Some desktop chat apps also expose a built-in cloud bash container (such as `/home/claude`), web fetch or a browser connector. Do not use those to fetch, parse or analyse tabular data or run one-off Python or shell scripts:
+
+- **Prefer local `arc` MCP from the start.** `arc mcp` runs on the user's machine and writes the Protocol folder directly onto local disk so the user can re-run it, commit it and open it in Brightfield. Work done in an ephemeral cloud container leaves no local Protocol behind.
+- **Local network access beats sandboxed egress.** Cloud containers often block outbound requests to public APIs or dataset hosts. Never give up when a cloud container or web fetch cannot reach a URL: create the Protocol with `protocol_create`, record an `http_fetch` step through `operator_record` (or a raw SQL URL load through `sql_record`) and run `protocol_run`, which fetches directly over the user's local network.
 
 ## Loading the skills
 

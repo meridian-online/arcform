@@ -7,6 +7,8 @@ metadata:
 
 # Building and checking a Protocol
 
+If no Protocol has been scoped and profiled yet for this question, load `using-arcform`, `scoping-an-analysis` and `profiling-and-typing-data` first rather than recording or running steps straight away.
+
 Build records the steps that turn the profiled data into the tables the answer reads. Check runs them and reads what the run really did. The two stages loop: record, run, read, and record again until every table holds the rows you expect.
 
 Recording runs nothing. A run replaces the tables its steps make, and the files its export steps write, with no earlier version kept: before a run that re-makes tables the user has seen, say which. History covers the spec, the steps you record and the files written through `protocol_write_file` or `report_write`, so an edit can be undone; a run cannot.
@@ -53,7 +55,7 @@ Take the first that fits; `references/step-kinds.md` has the forms and the reaso
 
 ## 4. Describe every step
 
-Every record verb takes a description: `--description "<why>"` from a shell, `description` over MCP. Write one line saying what the step does and why, in the user's words ("Keep only paid orders, since refunds are counted separately"). The record verbs quote it for you. It is what the user, Brightfield and the next agent read; a step without one is a step nobody can check.
+Every record verb takes a description: `--description "<why>"` from a shell, `description` over MCP. Pass it on every `sql_record`, `operation_record` and `operator_record` call (raw, cleaned and aggregate steps alike), writing one line saying what the step does and why in the user's words ("Keep only paid orders, since refunds are counted separately"). The record verbs quote it for you. It is what the user, Brightfield and the next agent read; a step without one is a step nobody can check.
 
 | Step | CLI | MCP |
 | --- | --- | --- |
@@ -149,4 +151,5 @@ A restore keeps the state it replaces, so a wrong restore is undone by restoring
 | A step is `skipped`, its `skip_reason` null | It never ran: an earlier step failed. Fix that one |
 | `succeeded but does not appear to have produced: <name>` | A `produces:` names something the step does not write. Name the file or table it really writes, or drop the `produces:` (an operator's output file is already known) |
 | You are about to compute the answer with `sql_query` | `sql_query` is for looking. Record the step and run it, so the Protocol reproduces the answer |
+| A recorded step has no `description:` in `arcform.yaml` | Pass `--description "<why>"` (CLI) or `description` (MCP) on every `sql_record`, `operation_record` and `operator_record` call; add a missing description via `protocol_edit` (`arc edit-protocol`) before presenting |
 | You are about to add a shell command step | Check `operator_describe` first; a command is the last resort, and arc cannot see what it reads or writes |

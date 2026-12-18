@@ -35,9 +35,9 @@ Say the size in one line with its reason, and let the user override it: "This is
 
 Before anything is built, tell the user three things: the data source (the file, URL or table, and how it gets in), the stages you will run, and what they will get. Keep it to a few lines.
 
-- **A quick look:** state the plan in the same message as the size, end that message with the offer to override it ("Say if you want more than that."), and carry on; the checkpoint is at the end. The offer is what gives the user a say in a quick look, so leaving it out is the trap.
-- **An analysis:** stop your turn after playing back the plan and wait for the user's reply before creating the Protocol, fetching data or recording steps.
-- **A project:** create the Protocol and write the requirements into `README.md` (step 4), show them to the user, and stop your turn until the user agrees before fetching or profiling data.
+- **A quick look:** emit this in a visible message in the conversation (not only in internal thinking or reasoning blocks) before calling `protocol_create` (`arc create-protocol`) or recording any step. State the plan in the same message as the size, end that message with the offer to override it ("Say if you want more than that."), and carry on; the checkpoint is at the end. The visible message and override offer are what give the user a say in a quick look, so leaving either out or putting it only in internal reasoning is the trap.
+- **An analysis:** stop your turn after playing back the plan and wait for the user's reply before creating the Protocol, fetching data or recording steps - even in a CLI or single-prompt session, unless the user explicitly told you not to wait. Do not assume the user is away or finish the analysis in one turn.
+- **A project:** create the Protocol and write the requirements into `README.md` (step 4), show them to the user, and stop your turn until the user agrees before fetching, profiling or recording analysis steps - even in a CLI or single-prompt session, unless the user explicitly told you not to wait. Do not assume the user is away or build the report in the same turn.
 
 ## 4. Create the Protocol, and for a project write the requirements
 
@@ -93,7 +93,8 @@ wrote README.md as a readme in monthly_sales
 | Error or symptom | Fix |
 | --- | --- |
 | You are about to write a README, or wait for agreement, on a one-number question | It is a quick look. Say the size, the plan and the offer to override the size in one message and carry on |
-| You are about to fetch, profile or build an analysis or project in the same turn as scoping | Stop the turn after playing back the plan (or showing `README.md` for a project) and wait for the user to agree or redirect before loading data |
+| You are about to fetch, profile or build an analysis or project in the same turn as scoping (including in a CLI or single-prompt run) | Stop your turn after playing back the plan (or showing `README.md` for a project) and wait for the user to agree or redirect before loading data; do not assume the user is away unless they explicitly said not to wait |
+| You drafted a quick-look playback only in internal thinking or reasoning before calling `protocol_create` | Emit the quick-look size, plan and override offer ("Say if you want more than that.") as visible conversation text before creating the Protocol or recording any step |
 | You sized the work up because the data looked messy | Size by the question, not the data. Profiling deals with the mess |
 | `a spec already exists at <dir>/arcform.yaml` | A Protocol is already there. Use it, or create the new one in its own folder |
 | `<dir> holds no arcform.yaml; make the Protocol first` | Create the Protocol before writing its README |
