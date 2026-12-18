@@ -746,6 +746,76 @@ fn validate_table_enforces_checksum_label_via_extension_fallback() {
             .contains("check digit"),
         "{got}"
     );
+
+    // DOUBLE and DECIMAL columns holding integral ISBN-13 values under
+    // `type: integer` must strip trailing `.0`/`.00` before check-digit
+    // verification so valid identifiers pass and bad check digits fail.
+    let float_dec_clean = Protocol::new(
+        "CREATE TABLE ean_float_dec (ean_dbl DOUBLE, ean_dec DECIMAL(15, 2));
+         INSERT INTO ean_float_dec VALUES (9780306406157.0, 9780306406157.00), (NULL, NULL);",
+    );
+    float_dec_clean.write_schema(
+        "schemas/ean_fd.json",
+        r#"{
+            "type": "object",
+            "properties": {
+                "ean_dbl": {"type": "integer", "x-finetype-label": "identity.commerce.isbn"},
+                "ean_dec": {"type": "integer", "x-finetype-label": "identity.commerce.isbn"}
+            }
+        }"#,
+    );
+    let ok = stdout_json(&float_dec_clean.arc(&[
+        "table",
+        "validate",
+        "ean_float_dec",
+        "--schema",
+        "schemas/ean_fd.json",
+    ]));
+    assert_eq!(ok["valid"], true, "{ok}");
+
+    let float_dec_bad = Protocol::new(
+        "CREATE TABLE ean_float_dec (ean_dbl DOUBLE, ean_dec DECIMAL(15, 2));
+         INSERT INTO ean_float_dec VALUES
+            (9780306406157.0, 9780306406157.00),
+            (9780306406158.0, 9780306406158.00);",
+    );
+    float_dec_bad.write_schema(
+        "schemas/ean_fd.json",
+        r#"{
+            "type": "object",
+            "properties": {
+                "ean_dbl": {"type": "integer", "x-finetype-label": "identity.commerce.isbn"},
+                "ean_dec": {"type": "integer", "x-finetype-label": "identity.commerce.isbn"}
+            }
+        }"#,
+    );
+    let fail = float_dec_bad.arc(&[
+        "table",
+        "validate",
+        "ean_float_dec",
+        "--schema",
+        "schemas/ean_fd.json",
+    ]);
+    assert_eq!(fail.status.code(), Some(1), "{}", stderr(&fail));
+    let got: Value = serde_json::from_slice(&fail.stdout).expect("stdout is JSON");
+    assert_eq!(got["valid"], false, "{got}");
+    for col_name in ["ean_dbl", "ean_dec"] {
+        let c = got["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["column_name"] == col_name)
+            .unwrap();
+        assert_eq!(c["total"], 2, "{col_name}: {got}");
+        assert_eq!(c["rejects"], 1, "{col_name}: {got}");
+        assert!(
+            c["sample_message"]
+                .as_str()
+                .unwrap()
+                .contains("check digit"),
+            "{col_name}: {got}"
+        );
+    }
 }
 
 #[test]

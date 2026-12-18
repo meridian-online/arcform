@@ -273,8 +273,15 @@ enum ColumnPlan {
         msg_ctx: Box<MessageContext>,
     },
     /// Column requires FineType's DuckDB extension (`finetype_validate_text`),
-    /// evaluated once per distinct non-null value.
-    Fallback { prop_json: String },
+    /// evaluated once per distinct non-null value. `strip_integral_fraction` is
+    /// set when a numeric `Float`/`Decimal` column delegates its check digit as
+    /// text, so integral values like `9780306406157.0` or `9780306406157.00`
+    /// render without a trailing fractional suffix.
+    Fallback {
+        prop_json: String,
+        kind: DuckTypeKind,
+        strip_integral_fraction: bool,
+    },
     /// Numeric or boolean column that enforces `type` and native bounds in
     /// DuckDB SQL first, then runs `finetype_validate_text` once per distinct
     /// passing value for extension-only checks (such as `x-finetype-label`
@@ -283,6 +290,7 @@ enum ColumnPlan {
         native_err_expr: String,
         msg_ctx: Box<MessageContext>,
         ext_prop_json: String,
+        kind: DuckTypeKind,
     },
 }
 
@@ -553,6 +561,33 @@ fn schema_uses_typed_non_string_keywords(val: &Value) -> bool {
     false
 }
 
+/// Render a cell value as `VARCHAR` for `finetype_validate_text`.
+///
+/// When `strip_integral_fraction` is true on a `Float` or `Decimal` column,
+/// integral values (`9780306406157.0`, `9780306406157.00`) are formatted
+/// without their trailing fractional part so check-digit verification sees
+/// `"9780306406157"`.
+fn ext_text_expr(val_expr: &str, kind: DuckTypeKind, strip_integral_fraction: bool) -> String {
+    if !strip_integral_fraction {
+        return format!("{val_expr}::VARCHAR");
+    }
+    match kind {
+        DuckTypeKind::Float => format!(
+            "CASE WHEN isfinite({val_expr}) AND {val_expr} = trunc({val_expr}) \
+             AND TRY_CAST({val_expr} AS HUGEINT) IS NOT NULL \
+             THEN TRY_CAST({val_expr} AS HUGEINT)::VARCHAR \
+             ELSE {val_expr}::VARCHAR END"
+        ),
+        DuckTypeKind::Decimal { .. } => format!(
+            "CASE WHEN {val_expr} = trunc({val_expr}) \
+             AND TRY_CAST({val_expr} AS HUGEINT) IS NOT NULL \
+             THEN TRY_CAST({val_expr} AS HUGEINT)::VARCHAR \
+             ELSE {val_expr}::VARCHAR END"
+        ),
+        _ => format!("{val_expr}::VARCHAR"),
+    }
+}
+
 /// Build the string-only schema fragment sent to `finetype_validate_text` for
 /// check-digit verification on a column whose numeric/boolean type and bounds
 /// are enforced natively in DuckDB.
@@ -582,6 +617,8 @@ fn plan_column(
     };
     let fallback = || ColumnPlan::Fallback {
         prop_json: prop_val.to_string(),
+        kind,
+        strip_integral_fraction: false,
     };
 
     let map = unwrap_nullable_combinator(orig_map).unwrap_or(orig_map);
@@ -643,11 +680,14 @@ fn plan_column(
         (plan, None) => plan,
         (ColumnPlan::Unconstrained, Some(lbl)) => ColumnPlan::Fallback {
             prop_json: checksum_ext_schema(lbl),
+            kind,
+            strip_integral_fraction: kind.is_numeric(),
         },
         (ColumnPlan::Native { err_expr, msg_ctx }, Some(lbl)) => ColumnPlan::Hybrid {
             native_err_expr: err_expr,
             msg_ctx,
             ext_prop_json: checksum_ext_schema(lbl),
+            kind,
         },
         (other, Some(_)) => other,
     };
@@ -1155,6 +1195,16 @@ pub(crate) fn validate_view(
     view: &str,
     schema: &Path,
 ) -> std::result::Result<ValidatedView, String> {
+    validate_view_with_batch_size(conn, view, schema, NATIVE_BATCH_SIZE)
+}
+
+fn validate_view_with_batch_size(
+    conn: &Connection,
+    view: &str,
+    schema: &Path,
+    batch_size: usize,
+) -> std::result::Result<ValidatedView, String> {
+    let batch_size = batch_size.max(1);
     let raw = std::fs::read_to_string(schema)
         .map_err(|e| format!("read schema {}: {e}", schema.display()))?;
     let schema_json: Value = serde_json::from_str(&raw)
@@ -1180,8 +1230,8 @@ pub(crate) fn validate_view(
     let mut report: Vec<FtColumnReport> = Vec::with_capacity(cols.len());
     let mut plans: HashMap<String, ColumnPlan> = HashMap::with_capacity(cols.len());
     let mut native_batch: Vec<(String, ColumnPlan)> = Vec::new();
-    let mut fallbacks: Vec<(String, String)> = Vec::new();
-    let mut hybrids: Vec<(String, String, Box<MessageContext>, String)> = Vec::new();
+    let mut fallbacks: Vec<(String, String, DuckTypeKind, bool)> = Vec::new();
+    let mut hybrids: Vec<(String, String, Box<MessageContext>, String, DuckTypeKind)> = Vec::new();
     let mut checksum_cache: HashMap<String, bool> = HashMap::new();
 
     for (col_name, col_type) in cols {
@@ -1208,36 +1258,54 @@ pub(crate) fn validate_view(
             ColumnPlan::Unconstrained | ColumnPlan::Native { .. } => {
                 native_batch.push((col_name.clone(), plan.clone()));
             }
-            ColumnPlan::Fallback { prop_json } => {
-                fallbacks.push((col_name.clone(), prop_json.clone()));
+            ColumnPlan::Fallback {
+                prop_json,
+                kind,
+                strip_integral_fraction,
+            } => {
+                fallbacks.push((
+                    col_name.clone(),
+                    prop_json.clone(),
+                    *kind,
+                    *strip_integral_fraction,
+                ));
             }
             ColumnPlan::Hybrid {
                 native_err_expr,
                 msg_ctx,
                 ext_prop_json,
+                kind,
             } => {
                 hybrids.push((
                     col_name.clone(),
                     native_err_expr.clone(),
                     msg_ctx.clone(),
                     ext_prop_json.clone(),
+                    *kind,
                 ));
             }
         }
         plans.insert(col_name, plan);
     }
 
-    for chunk in native_batch.chunks(NATIVE_BATCH_SIZE) {
+    for chunk in native_batch.chunks(batch_size) {
         let chunk_reports = run_native_batch(conn, &view_ident, chunk)?;
         report.extend(chunk_reports);
     }
 
-    for (col_name, prop_json) in fallbacks {
-        let col_report = run_fallback_column(conn, &view_ident, &col_name, &prop_json)?;
+    for (col_name, prop_json, kind, strip_integral_fraction) in fallbacks {
+        let col_report = run_fallback_column(
+            conn,
+            &view_ident,
+            &col_name,
+            &prop_json,
+            kind,
+            strip_integral_fraction,
+        )?;
         report.push(col_report);
     }
 
-    for (col_name, native_err_expr, msg_ctx, ext_prop_json) in hybrids {
+    for (col_name, native_err_expr, msg_ctx, ext_prop_json, kind) in hybrids {
         let col_report = run_hybrid_column(
             conn,
             &view_ident,
@@ -1245,6 +1313,7 @@ pub(crate) fn validate_view(
             &native_err_expr,
             &msg_ctx,
             &ext_prop_json,
+            kind,
         )?;
         report.push(col_report);
     }
@@ -1291,46 +1360,57 @@ impl ValidatedView {
                  SELECT v, clause, n, (SELECT count(*) FROM d)::BIGINT \
                  FROM d ORDER BY n DESC, v LIMIT {limit}"
             ),
-            Some(ColumnPlan::Fallback { prop_json }) => format!(
-                "WITH uniq AS (\
-                   SELECT {ident}::VARCHAR AS v, count(*)::BIGINT AS n \
-                   FROM {view_ident} WHERE {ident} IS NOT NULL GROUP BY 1\
-                 ), checked AS MATERIALIZED (\
-                   SELECT v, n, finetype_validate_text(v, '{prop}') AS r FROM uniq\
-                 ), d AS (\
-                   SELECT v, r['constraint'] AS clause, n FROM checked WHERE NOT r['valid']\
-                 ) \
-                 SELECT v, clause, n, (SELECT count(*) FROM d)::BIGINT \
-                 FROM d ORDER BY n DESC, v LIMIT {limit}",
-                prop = sql_lit(prop_json),
-            ),
+            Some(ColumnPlan::Fallback {
+                prop_json,
+                kind,
+                strip_integral_fraction,
+            }) => {
+                let v_expr = ext_text_expr(&ident, *kind, *strip_integral_fraction);
+                format!(
+                    "WITH uniq AS (\
+                       SELECT {v_expr} AS v, count(*)::BIGINT AS n \
+                       FROM {view_ident} WHERE {ident} IS NOT NULL GROUP BY 1\
+                     ), checked AS MATERIALIZED (\
+                       SELECT v, n, finetype_validate_text(v, '{prop}') AS r FROM uniq\
+                     ), d AS (\
+                       SELECT v, r['constraint'] AS clause, n FROM checked WHERE NOT r['valid']\
+                     ) \
+                     SELECT v, clause, n, (SELECT count(*) FROM d)::BIGINT \
+                     FROM d ORDER BY n DESC, v LIMIT {limit}",
+                    prop = sql_lit(prop_json),
+                )
+            }
             Some(ColumnPlan::Hybrid {
                 native_err_expr,
                 ext_prop_json,
+                kind,
                 ..
-            }) => format!(
-                "WITH staged AS (\
-                   SELECT {ident}::VARCHAR AS v, ({native_err_expr}) AS native_clause \
-                   FROM {view_ident} WHERE {ident} IS NOT NULL\
-                 ), native_bad AS (\
-                   SELECT v, native_clause AS clause, count(*)::BIGINT AS n \
-                   FROM staged WHERE native_clause IS NOT NULL GROUP BY v, native_clause\
-                 ), ext_uniq AS (\
-                   SELECT v, count(*)::BIGINT AS n \
-                   FROM staged WHERE native_clause IS NULL GROUP BY 1\
-                 ), ext_checked AS MATERIALIZED (\
-                   SELECT v, n, finetype_validate_text(v, '{prop}') AS r FROM ext_uniq\
-                 ), ext_bad AS (\
-                   SELECT v, r['constraint'] AS clause, n FROM ext_checked WHERE NOT r['valid']\
-                 ), d AS (\
-                   SELECT v, clause, n FROM native_bad \
-                   UNION ALL \
-                   SELECT v, clause, n FROM ext_bad\
-                 ) \
-                 SELECT v, clause, n, (SELECT count(*) FROM d)::BIGINT \
-                 FROM d ORDER BY n DESC, v LIMIT {limit}",
-                prop = sql_lit(ext_prop_json),
-            ),
+            }) => {
+                let ext_v = ext_text_expr("raw_val", *kind, kind.is_numeric());
+                format!(
+                    "WITH staged AS (\
+                       SELECT {ident} AS raw_val, ({native_err_expr}) AS native_clause \
+                       FROM {view_ident} WHERE {ident} IS NOT NULL\
+                     ), native_bad AS (\
+                       SELECT raw_val::VARCHAR AS v, native_clause AS clause, count(*)::BIGINT AS n \
+                       FROM staged WHERE native_clause IS NOT NULL GROUP BY raw_val::VARCHAR, native_clause\
+                     ), ext_uniq AS (\
+                       SELECT {ext_v} AS v, count(*)::BIGINT AS n \
+                       FROM staged WHERE native_clause IS NULL GROUP BY 1\
+                     ), ext_checked AS MATERIALIZED (\
+                       SELECT v, n, finetype_validate_text(v, '{prop}') AS r FROM ext_uniq\
+                     ), ext_bad AS (\
+                       SELECT v, r['constraint'] AS clause, n FROM ext_checked WHERE NOT r['valid']\
+                     ), d AS (\
+                       SELECT v, clause, n FROM native_bad \
+                       UNION ALL \
+                       SELECT v, clause, n FROM ext_bad\
+                     ) \
+                     SELECT v, clause, n, (SELECT count(*) FROM d)::BIGINT \
+                     FROM d ORDER BY n DESC, v LIMIT {limit}",
+                    prop = sql_lit(ext_prop_json),
+                )
+            }
             Some(ColumnPlan::Unconstrained) | None => {
                 return Ok((Vec::new(), 0));
             }
@@ -1471,11 +1551,14 @@ fn run_fallback_column(
     view_ident: &str,
     col_name: &str,
     prop_json: &str,
+    kind: DuckTypeKind,
+    strip_integral_fraction: bool,
 ) -> std::result::Result<FtColumnReport, String> {
     let ident = sql_ident(col_name);
+    let v_expr = ext_text_expr(&ident, kind, strip_integral_fraction);
     let sql = format!(
         "WITH uniq AS (\
-           SELECT {ident}::VARCHAR AS v, count(*)::BIGINT AS n \
+           SELECT {v_expr} AS v, count(*)::BIGINT AS n \
            FROM {view_ident} WHERE {ident} IS NOT NULL GROUP BY 1\
          ), checked AS MATERIALIZED (\
            SELECT v, n, finetype_validate_text(v, '{prop}') AS r FROM uniq\
@@ -1509,8 +1592,10 @@ fn run_hybrid_column(
     native_err_expr: &str,
     msg_ctx: &MessageContext,
     ext_prop_json: &str,
+    kind: DuckTypeKind,
 ) -> std::result::Result<FtColumnReport, String> {
     let ident = sql_ident(col_name);
+    let ext_v = ext_text_expr("raw_val", kind, kind.is_numeric());
     let sql = format!(
         "WITH staged AS (\
            SELECT {ident} AS raw_val, ({native_err_expr}) AS native_clause FROM {view_ident}\
@@ -1522,7 +1607,7 @@ fn run_hybrid_column(
                THEN raw_val::VARCHAR END)) FILTER (WHERE native_clause IS NOT NULL) AS native_sample \
            FROM staged\
          ), ext_uniq AS (\
-           SELECT raw_val::VARCHAR AS v, count(*)::BIGINT AS n \
+           SELECT {ext_v} AS v, count(*)::BIGINT AS n \
            FROM staged WHERE raw_val IS NOT NULL AND native_clause IS NULL GROUP BY 1\
          ), ext_checked AS MATERIALIZED (\
            SELECT v, n, finetype_validate_text(v, '{prop}') AS r FROM ext_uniq\
@@ -1918,6 +2003,57 @@ mod tests {
             let c = by_col(&res, col);
             assert_eq!(c.total, 2, "{col}: {c:?}");
             assert_eq!(c.rejects, 0, "{col}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn multi_batch_native_validation_maps_each_column_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema_path = dir.path().join("schema.json");
+        std::fs::write(
+            &schema_path,
+            r#"{
+                "type": "object",
+                "properties": {
+                    "c0": {"type": "integer", "minimum": 1},
+                    "c1": {"type": "integer", "minimum": 2},
+                    "c2": {"type": "integer", "minimum": 3},
+                    "c3": {"type": "integer", "minimum": 4},
+                    "c4": {"type": "integer", "minimum": 5}
+                }
+            }"#,
+        )
+        .unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TEMP VIEW _v AS SELECT \
+               range::BIGINT AS c0, \
+               range::BIGINT AS c1, \
+               range::BIGINT AS c2, \
+               range::BIGINT AS c3, \
+               range::BIGINT AS c4 \
+             FROM range(1, 6);",
+        )
+        .unwrap();
+        // Batch size of 2 across 5 columns crosses three batches (2 + 2 + 1).
+        let validated = validate_view_with_batch_size(&conn, "_v", &schema_path, 2).unwrap();
+        for (idx, (col, expected_rejects, bound)) in [
+            ("c0", 0, None),
+            ("c1", 1, Some("minimum of 2")),
+            ("c2", 2, Some("minimum of 3")),
+            ("c3", 3, Some("minimum of 4")),
+            ("c4", 4, Some("minimum of 5")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let c = by_col(&validated, col);
+            assert_eq!(c.total, 5, "col {idx} ({col}): {c:?}");
+            assert_eq!(c.rejects, expected_rejects, "col {idx} ({col}): {c:?}");
+            match bound {
+                None => assert!(c.message.is_empty(), "{col}: {c:?}"),
+                Some(b) => assert!(c.message.contains(b), "{col}: expected {b}, got {c:?}"),
+            }
         }
     }
 
