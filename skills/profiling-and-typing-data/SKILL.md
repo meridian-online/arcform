@@ -182,6 +182,7 @@ arc table profile raw_orders
 | --- | --- |
 | You have a profile and are about to build | Save the schema, validate, describe and report first. A profile catches no bad rows |
 | `profile` fails on a URL or a spreadsheet | Load it with a raw step, run it, and use `table_profile` |
+| A cloud container or web fetch blocks egress to a dataset URL or API | Do not give up or switch away from arc: record an `http_fetch` step through `operator_record` (or a raw SQL URL load through `sql_record`) and run `protocol_run` through local `arc mcp`, which uses the user's machine's local network |
 | `finetype <version> is older than the minimum 0.6.54` | Tell the user to upgrade finetype to 0.6.54 or later: an older one types eight-digit numbers as dates |
 | `no database for this Protocol yet` | Run the load step, then profile |
 | `<table> has no rows to infer a schema from` | The load made an empty table. Read the run log and trace it upstream before profiling again |

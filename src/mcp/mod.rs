@@ -54,18 +54,23 @@ const SERVER_NAME: &str = "arc-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const INSTRUCTIONS: &str = "Use arc whenever the user asks a question about tabular data (CSV, \
-    Excel, JSON, Parquet, database tables or web tables), instead of writing a Python, pandas, \
-    polars, curl, duckdb, jq or awk one-liner: quick totals, trends, comparisons, cleaned \
+    Excel, JSON, GeoJSON, Parquet, API feeds, database tables or web tables), instead of using a \
+    built-in cloud bash container or sandbox, web fetch, browser tool, or writing a Python, \
+    pandas, polars, curl, duckdb, jq or awk one-liner: quick totals, trends, comparisons, cleaned \
     extracts, charts or reports. Start by loading the using-arcform skill when skills are \
-    available; arc records each step in a local DuckDB Protocol the user can inspect in \
-    Brightfield, re-run and share. Skip arc only for a single figure read off a few pasted lines \
-    or non-tabular data.\n\n\
-    The workflow has five stages. Scope: agree the question, the data and the size of \
-    the work (scoping-an-analysis). Profile: type the columns and report data-quality findings \
-    (profiling-and-typing-data). Build: record each step into the Protocol \
-    (building-and-checking-a-protocol). Check: run it and test the tables it makes \
-    (building-and-checking-a-protocol). Present: give the answer, how it was derived and what \
-    else turned up (presenting-findings). When the user asks to see what is in a dataset, or for \
+    available; arc runs locally on the user's machine with direct local network access (even when \
+    a cloud container blocks egress to an API or dataset URL) and records each step in a local \
+    DuckDB Protocol the user can inspect in Brightfield, re-run and share. Skip arc only for a \
+    single figure read off a few pasted lines or non-tabular data.\n\n\
+    The workflow has five stages. Scope: agree the question, the data and the size of the work, \
+    play the plan back before building, and stop your turn for user agreement on analyses and \
+    projects even in single-prompt CLI runs (scoping-an-analysis). Profile: type the columns and \
+    report data-quality findings (profiling-and-typing-data). Build: record each step into the \
+    Protocol with a description saying what it does and why (building-and-checking-a-protocol). \
+    Check: run it and test the tables it makes (building-and-checking-a-protocol). Present: write \
+    and check at least one chart under charts/, give the answer with caveats and at least one \
+    concrete analytical next step in the reply, and tell the user to open the Protocol folder in \
+    Brightfield (presenting-findings). When the user asks to see what is in a dataset, or for \
     a dashboard, rather than a specific question, load (dashboard-from-data) instead. Start \
     with the using-arcform skill where skills are available.\n\n\
     The tools below are listed in the order you use them: Discover serves Scope and Profile, \
@@ -556,6 +561,21 @@ mod tests {
     #[test]
     fn instructions_open_with_when_to_use_arc_and_name_every_tool() {
         assert!(INSTRUCTIONS.starts_with("Use arc when"));
+        let opening = INSTRUCTIONS
+            .split("\n\n")
+            .next()
+            .expect("INSTRUCTIONS has an opening paragraph");
+        for phrase in [
+            "cloud bash container or sandbox",
+            "web fetch",
+            "browser tool",
+            "direct local network access",
+        ] {
+            assert!(
+                opening.contains(phrase),
+                "opening paragraph omits {phrase:?}"
+            );
+        }
         for t in tools() {
             assert!(
                 INSTRUCTIONS.contains(t.name),
