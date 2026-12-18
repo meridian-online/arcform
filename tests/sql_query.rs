@@ -89,6 +89,7 @@ fn select_returns_rows_as_json() {
                 "row_count": 3,
                 "capped": false,
                 "rows_held_back": null,
+                "rows_held_back_exact": true,
             }],
             "keep": KEEP,
         })
@@ -105,6 +106,7 @@ fn query_over_cap_is_capped_and_says_so() {
     assert_eq!(result["row_count"], 100);
     assert_eq!(result["capped"], true);
     assert_eq!(result["rows_held_back"], 50);
+    assert_eq!(result["rows_held_back_exact"], true);
 }
 
 #[test]
@@ -115,10 +117,83 @@ fn limit_flag_changes_cap() {
     assert_eq!(result["rows"].as_array().unwrap().len(), 10);
     assert_eq!(result["capped"], true);
     assert_eq!(result["rows_held_back"], 140);
+    assert_eq!(result["rows_held_back_exact"], true);
 
     let got = query_json(dir.path(), &["SELECT i FROM t", "--limit", "3"]);
     assert_eq!(got["results"][0]["capped"], false);
     assert_eq!(got["results"][0]["rows_held_back"], Value::Null);
+    assert_eq!(got["results"][0]["rows_held_back_exact"], true);
+
+    // Zero limit returns no rows, counts all held-back rows on non-empty results,
+    // and stays uncapped on empty results.
+    let got = query_json(dir.path(), &["SELECT n FROM many", "--limit", "0"]);
+    let result = &got["results"][0];
+    assert_eq!(result["rows"], json!([]));
+    assert_eq!(result["row_count"], 0);
+    assert_eq!(result["capped"], true);
+    assert_eq!(result["rows_held_back"], 150);
+    assert_eq!(result["rows_held_back_exact"], true);
+
+    let got = query_json(dir.path(), &["SELECT i FROM t WHERE false", "--limit", "0"]);
+    let result = &got["results"][0];
+    assert_eq!(result["rows"], json!([]));
+    assert_eq!(result["row_count"], 0);
+    assert_eq!(result["capped"], false);
+    assert_eq!(result["rows_held_back"], Value::Null);
+    assert_eq!(result["rows_held_back_exact"], true);
+}
+
+#[test]
+fn held_back_count_stops_at_the_100000_row_bound() {
+    let dir = protocol_with_data();
+
+    // Exactly 100,000 rows past limit: exact.
+    let got = query_json(
+        dir.path(),
+        &["SELECT range AS n FROM range(100010)", "--limit", "10"],
+    );
+    let result = &got["results"][0];
+    assert_eq!(result["row_count"], 10);
+    assert_eq!(result["rows"][0], json!([0]));
+    assert_eq!(result["rows"][9], json!([9]));
+    assert_eq!(result["capped"], true);
+    assert_eq!(result["rows_held_back"], 100_000);
+    assert_eq!(result["rows_held_back_exact"], true);
+
+    // One row past the bound (100,001 held back): lower bound of 100,000, not exact.
+    let got = query_json(
+        dir.path(),
+        &["SELECT range AS n FROM range(100011)", "--limit", "10"],
+    );
+    let result = &got["results"][0];
+    assert_eq!(result["row_count"], 10);
+    assert_eq!(result["capped"], true);
+    assert_eq!(result["rows_held_back"], 100_000);
+    assert_eq!(result["rows_held_back_exact"], false);
+
+    // Well past the bound, with ORDER BY and a second statement afterwards: ordering
+    // is preserved and the connection stays clean for the next statement.
+    let got = query_json(
+        dir.path(),
+        &[
+            "SELECT range AS n FROM range(150000) ORDER BY n DESC; SELECT 2 AS b",
+            "--limit",
+            "5",
+        ],
+    );
+    let results = got["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(
+        results[0]["rows"],
+        json!([[149999], [149998], [149997], [149996], [149995]])
+    );
+    assert_eq!(results[0]["capped"], true);
+    assert_eq!(results[0]["rows_held_back"], 100_000);
+    assert_eq!(results[0]["rows_held_back_exact"], false);
+    assert_eq!(results[1]["rows"], json!([[2]]));
+    assert_eq!(results[1]["capped"], false);
+    assert_eq!(results[1]["rows_held_back"], Value::Null);
+    assert_eq!(results[1]["rows_held_back_exact"], true);
 }
 
 #[test]
@@ -252,27 +327,70 @@ fn a_failing_statement_keeps_the_others_results() {
     assert_eq!(got["keep"], KEEP);
 }
 
-/// A view that fails only under the query that counts the rows held back (the one
-/// reading `count(*) FROM (`): the statement reports that error, not a count of nothing.
+/// A query that fails only while counting rows past `--limit` (in a later chunk
+/// after the returned rows have already been fetched) keeps its fetched rows with
+/// `capped: true`, `rows_held_back: null`, and `rows_held_back_exact: false`, and a
+/// following statement still runs cleanly. A failure within the rows being fetched
+/// still fails the statement.
 #[test]
-fn a_failing_count_of_the_rows_held_back_is_reported() {
+fn a_failing_count_past_limit_keeps_fetched_rows() {
     let dir = protocol_with_data();
     let conn = duckdb::Connection::open(dir.path().join("data.duckdb")).unwrap();
     conn.execute_batch(
-        "CREATE VIEW count_fails AS
-           SELECT n FROM many
-           WHERE CASE WHEN current_query() ILIKE '%count(*) FROM (%' THEN error('count boom') ELSE true END;",
+        "CREATE VIEW count_fails_late AS
+           SELECT range AS n FROM range(100000)
+           WHERE CASE WHEN range = 50000 THEN error('count boom') ELSE true END;
+         CREATE VIEW fails_early AS
+           SELECT range AS n FROM range(10000)
+           WHERE CASE WHEN range = 5 THEN error('early boom') ELSE true END;",
     )
     .unwrap();
     drop(conn);
-    let out = query(dir.path(), &["--limit", "10", "SELECT n FROM count_fails"]);
+
+    // Late failure after chunk 0 (2048 rows > limit 10): rows kept, exit 0, next statement runs.
+    let got = query_json(
+        dir.path(),
+        &[
+            "--limit",
+            "10",
+            "SELECT n FROM count_fails_late; SELECT 2 AS b",
+        ],
+    );
+    let results = got["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    let first = &results[0];
+    assert!(first.get("error").is_none(), "{first}");
+    assert_eq!(first["row_count"], 10);
+    assert_eq!(first["rows"][0], json!([0]));
+    assert_eq!(first["rows"][9], json!([9]));
+    assert_eq!(first["capped"], true);
+    assert_eq!(first["rows_held_back"], Value::Null);
+    assert_eq!(first["rows_held_back_exact"], false);
+    assert!(
+        first["rows_held_back_error"]
+            .as_str()
+            .unwrap()
+            .contains("count boom"),
+        "{first}"
+    );
+    assert_eq!(results[1]["rows"], json!([[2]]));
+    assert_eq!(results[1]["capped"], false);
+    assert_eq!(results[1]["rows_held_back_exact"], true);
+    assert!(
+        results[1].get("rows_held_back_error").is_none(),
+        "{results:?}"
+    );
+
+    // Early failure within the fetched rows: statement errors and exits 1.
+    let out = query(dir.path(), &["--limit", "10", "SELECT n FROM fails_early"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let got: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
     let result = &got["results"][0];
     assert!(
-        result["error"].as_str().unwrap().contains("count boom"),
+        result["error"].as_str().unwrap().contains("early boom"),
         "{result}"
     );
+    assert!(result.get("rows").is_none(), "{result}");
     assert!(result.get("rows_held_back").is_none(), "{result}");
 }
 

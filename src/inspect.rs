@@ -592,10 +592,67 @@ fn is_wide_decimal(ty: &str) -> bool {
 /// One cell of `to_json` text as a JSON value. DuckDB writes a non-finite double as
 /// a bare `NaN`, `Infinity` or `-Infinity`, which is not JSON; a cell that does not
 /// parse is kept as a JSON string of DuckDB's text, never an error.
-fn cell_value(text: Option<String>) -> Value {
+fn cell_value(text: Option<&str>) -> Value {
     match text {
         None => Value::Null,
-        Some(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        Some(text) => {
+            serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
+        }
+    }
+}
+
+/// Read one string cell from an Arrow column produced by DuckDB's `to_json` projection.
+fn arrow_string_cell(
+    column: &duckdb::arrow::array::ArrayRef,
+    column_index: usize,
+    row: usize,
+) -> std::result::Result<Option<&str>, duckdb::Error> {
+    use duckdb::arrow::array::{LargeStringArray, StringArray, StringViewArray};
+    use duckdb::arrow::datatypes::DataType;
+
+    if column.is_null(row) {
+        return Ok(None);
+    }
+    match column.data_type() {
+        DataType::Utf8 => column
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .map(|a| Some(a.value(row)))
+            .ok_or_else(|| {
+                duckdb::Error::InvalidColumnType(
+                    column_index,
+                    "Utf8".into(),
+                    duckdb::types::Type::Text,
+                )
+            }),
+        DataType::LargeUtf8 => column
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .map(|a| Some(a.value(row)))
+            .ok_or_else(|| {
+                duckdb::Error::InvalidColumnType(
+                    column_index,
+                    "LargeUtf8".into(),
+                    duckdb::types::Type::Text,
+                )
+            }),
+        DataType::Utf8View => column
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .map(|a| Some(a.value(row)))
+            .ok_or_else(|| {
+                duckdb::Error::InvalidColumnType(
+                    column_index,
+                    "Utf8View".into(),
+                    duckdb::types::Type::Text,
+                )
+            }),
+        DataType::Null => Ok(None),
+        other => Err(duckdb::Error::InvalidColumnType(
+            column_index,
+            format!("{other:?}"),
+            duckdb::types::Type::Text,
+        )),
     }
 }
 
@@ -610,7 +667,10 @@ fn json_rows(
     let mut stmt = conn.prepare(sql)?;
     stmt.query_map([], |r| {
         (0..width)
-            .map(|i| r.get::<_, Option<String>>(i).map(cell_value))
+            .map(|i| {
+                r.get::<_, Option<String>>(i)
+                    .map(|text| cell_value(text.as_deref()))
+            })
             .collect::<std::result::Result<Vec<_>, _>>()
             .map(Value::Array)
     })?
@@ -841,6 +901,10 @@ const GATE_REFUSAL: &str =
 /// The most rows `query` returns for each statement.
 pub(crate) const MAX_LIMIT: usize = 100_000;
 
+/// How many rows past `limit` [`query`] counts in the same pass before stopping
+/// and reporting a lower bound (`rows_held_back_exact: false`).
+const HELD_BACK_BOUND: usize = 100_000;
+
 /// The query nodes a SELECT statement is made of, as `json_serialize_sql` names them:
 /// a plain SELECT, a UNION and its kin, and a WITH.
 const SELECT_NODES: [&str; 4] = [
@@ -866,11 +930,16 @@ const SELECT_NODES: [&str; 4] = [
 /// gives no other way to have a statement's text from its split. Each statement's
 /// columns and types come from `DESCRIBE`, and its rows from the statement wrapped
 /// as a subquery whose columns are renamed by position, so a column name cannot
-/// shadow another, each value read as [`describe_table`]'s sample is. When more
-/// than `limit` rows come back, `capped` is true and `rows_held_back` says how many
-/// rows past `limit` the statement returns. That is a recount: the statement runs a
-/// second time under `count(*)`, so over data that changed in between it is the
-/// second run's count, never below 0.
+/// shadow another, each value read as [`describe_table`]'s sample is. The statement
+/// runs once in a single bounded streaming pass: only the first `limit` rows are
+/// converted to JSON, and rows past `limit` are counted up to [`HELD_BACK_BOUND`]
+/// (100,000) more rows. When more than `limit` rows come back, `capped` is true,
+/// `rows_held_back` says how many rows past `limit` were counted, and
+/// `rows_held_back_exact` says whether that count is exact (`false` when the count
+/// hits the 100,000-row bound, making `rows_held_back` a lower bound). If counting
+/// fails after the `limit` rows have been fetched and `capped` is known to be true,
+/// the fetched rows are kept with `rows_held_back` null, `rows_held_back_exact`
+/// false, and `rows_held_back_error` carrying the scrubbed message.
 ///
 /// **Connections.** The Protocol's connections are attached read-only where they can
 /// be ([`open_with_connections`]), so a statement may read `<connection>.<table>` and a
@@ -879,9 +948,14 @@ const SELECT_NODES: [&str; 4] = [
 /// ([`sends_sql_to_a_connection`]). A connection left unattached is not an error until a statement
 /// names its catalogue; that statement's error then says why it was left.
 ///
-/// **Errors.** A statement that fails while running gives `{"statement": n,
-/// "error": <DuckDB's message>}` in its place, and the others' results are kept.
-/// DuckDB's message has every credential of an attached connection scrubbed.
+/// **Errors.** A statement that fails while fetching its rows (or before capping is
+/// observed) gives `{"statement": n, "error": <DuckDB's message>}` in its place,
+/// and the others' results are kept. When a statement fails in a later chunk while
+/// counting rows past `limit` after the `limit` rows were fetched and capping is
+/// already observed, those rows are kept with `capped: true`, `rows_held_back: null`,
+/// `rows_held_back_exact: false`, and `rows_held_back_error` carrying the scrubbed
+/// message (not listed by [`failed_statements`]). DuckDB's message has every
+/// credential of an attached connection scrubbed.
 /// The `Err` this returns is a refusal before anything ran: the gate, a `limit`
 /// above [`MAX_LIMIT`], a database that is missing or held by another process.
 pub(crate) fn query(dir: &Path, sql: &str, limit: usize, target: Option<&str>) -> Result<Value> {
@@ -892,16 +966,23 @@ pub(crate) fn query(dir: &Path, sql: &str, limit: usize, target: Option<&str>) -
     }
     let inspection = open_with_connections(dir, target)?;
     let conn = &inspection.conn;
+    // Keep DuckDB's streaming result buffer small so `run_statement` receives
+    // chunks incrementally instead of pre-buffering up to 10 MiB before
+    // yielding the first chunk; a failure while counting later chunks then
+    // leaves the already-fetched rows intact.
+    conn.execute_batch("SET streaming_buffer_size = '1KB'")
+        .map_err(db_error)?;
     let statements = gate(conn, sql, inspection.has_connections)
         .map_err(|e| inspection.explain_error(e, None))?;
+    let explain = |message: &str| inspection.explain(message, None);
     let results: Vec<Value> = statements
         .iter()
         .enumerate()
         .map(|(index, statement)| {
-            run_statement(conn, index + 1, statement, limit).unwrap_or_else(|e| {
+            run_statement(conn, index + 1, statement, limit, &explain).unwrap_or_else(|e| {
                 json!({
                     "statement": index + 1,
-                    "error": inspection.explain(&e.to_string(), None),
+                    "error": explain(&e.to_string()),
                 })
             })
         })
@@ -1041,6 +1122,48 @@ fn run_statement(
     number: usize,
     statement: &str,
     limit: usize,
+    explain: &dyn Fn(&str) -> String,
+) -> std::result::Result<Value, duckdb::Error> {
+    run_statement_bounded(conn, number, statement, limit, HELD_BACK_BOUND, explain)
+}
+
+/// Build the single-pass bounded SQL for `statement`: renames columns by position
+/// (`c0`, `c1`, ...), applies `LIMIT fetch` directly over the statement so DuckDB
+/// keeps Top-N eligibility on `ORDER BY` queries, numbers the bounded rows, and
+/// converts only the first `limit` rows to JSON.
+fn bounded_query_sql(
+    statement: &str,
+    described: &[(String, String)],
+    limit: usize,
+    fetch: usize,
+) -> String {
+    let renamed: Vec<String> = (0..described.len()).map(|i| format!("c{i}")).collect();
+    let values: Vec<String> = described
+        .iter()
+        .zip(&renamed)
+        .map(|((_, ty), column)| {
+            format!(
+                "CASE WHEN q.__arc_rn <= {limit} THEN {} END",
+                json_value_sql(&format!("q.{column}"), ty)
+            )
+        })
+        .collect();
+    let wrapped = format!("({statement}) AS q({})", renamed.join(", "));
+    format!(
+        "SELECT {} FROM (SELECT *, row_number() OVER () AS __arc_rn FROM (SELECT * FROM {wrapped} LIMIT {fetch})) AS q",
+        values.join(", ")
+    )
+}
+
+/// [`run_statement`] with an explicit held-back counting bound (passed
+/// [`HELD_BACK_BOUND`] in production and smaller values in unit tests when needed).
+fn run_statement_bounded(
+    conn: &Connection,
+    number: usize,
+    statement: &str,
+    limit: usize,
+    held_back_bound: usize,
+    explain: &dyn Fn(&str) -> String,
 ) -> std::result::Result<Value, duckdb::Error> {
     let mut stmt = conn.prepare(&format!(
         "SELECT column_name, column_type FROM (DESCRIBE ({statement}))"
@@ -1049,44 +1172,74 @@ fn run_statement(
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
 
-    // The statement's columns are renamed `c0`, `c1`, ... by position, and read
-    // qualified by the subquery's alias, so no name the statement chose (two
-    // columns called `a`, a column called like the alias) can shadow another.
-    let renamed: Vec<String> = (0..described.len()).map(|i| format!("c{i}")).collect();
-    let values: Vec<String> = described
-        .iter()
-        .zip(&renamed)
-        .map(|((_, ty), column)| json_value_sql(&format!("q.{column}"), ty))
-        .collect();
-    let wrapped = format!("({statement}) AS q({})", renamed.join(", "));
-    let fetch = limit.saturating_add(1);
-    let mut rows = json_rows(
-        conn,
-        &format!("SELECT {} FROM {wrapped} LIMIT {fetch}", values.join(", ")),
-        described.len(),
-    )?;
+    let fetch = limit.saturating_add(held_back_bound).saturating_add(1);
+    let sql = bounded_query_sql(statement, &described, limit, fetch);
 
-    let capped = rows.len() > limit;
-    let held_back = if capped {
-        rows.truncate(limit);
-        let total: i64 =
-            conn.query_row(&format!("SELECT count(*) FROM {wrapped}"), [], |r| r.get(0))?;
-        json!((total - limit as i64).max(0))
+    let mut rows: Vec<Value> = Vec::new();
+    let mut total_seen: usize = 0;
+    let mut count_error: Option<String> = None;
+
+    let mut run_stmt = conn.prepare(&sql)?;
+    let stream = run_stmt.stream_arrow([])?;
+    for batch_result in stream {
+        let batch = match batch_result {
+            Ok(batch) => batch,
+            Err(e) if total_seen > limit => {
+                count_error = Some(explain(&e.to_string()));
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        let batch_rows = batch.num_rows();
+        if rows.len() < limit {
+            let take = (limit - rows.len()).min(batch_rows);
+            for r in 0..take {
+                let mut row_vals = Vec::with_capacity(described.len());
+                for c in 0..described.len() {
+                    let cell = arrow_string_cell(batch.column(c), c, r)?;
+                    row_vals.push(cell_value(cell));
+                }
+                rows.push(Value::Array(row_vals));
+            }
+        }
+        total_seen = total_seen.saturating_add(batch_rows);
+        if total_seen >= fetch {
+            break;
+        }
+    }
+
+    let capped = total_seen > limit;
+    let (held_back, held_back_exact) = if !capped {
+        (Value::Null, true)
+    } else if count_error.is_some() {
+        (Value::Null, false)
     } else {
-        Value::Null
+        let over = total_seen - limit;
+        if over > held_back_bound {
+            (json!(held_back_bound), false)
+        } else {
+            (json!(over), true)
+        }
     };
     let columns: Vec<Value> = described
         .iter()
         .map(|(name, ty)| json!({ "name": name, "type": ty }))
         .collect();
-    Ok(json!({
+    let mut out = json!({
         "statement": number,
         "columns": columns,
         "row_count": rows.len(),
         "rows": rows,
         "capped": capped,
         "rows_held_back": held_back,
-    }))
+        "rows_held_back_exact": held_back_exact,
+    });
+    if let Some(message) = count_error
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("rows_held_back_error".to_string(), Value::String(message));
+    }
+    Ok(out)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2052,5 +2205,174 @@ mod tests {
         );
         let unrelated = inspection.explain("Catalog Error: \"app_dbx.t\" does not exist", None);
         assert!(!unrelated.contains("not attached"), "{unrelated}");
+    }
+
+    /// A capped statement executes once, not twice, and stops reading once the
+    /// held-back bound is reached.
+    #[test]
+    fn run_statement_executes_once_and_stops_at_the_bound() {
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        let identity = |m: &str| m.to_string();
+        conn.execute_batch("CREATE SEQUENCE run_once; CREATE SEQUENCE rows_evaluated;")
+            .unwrap();
+
+        // A materialised CTE advances `run_once` once per statement execution.
+        let got = run_statement(
+            &conn,
+            1,
+            "WITH once AS MATERIALIZED (SELECT nextval('run_once') AS run_id) \
+             SELECT run_id, range AS n FROM once, range(150)",
+            10,
+            &identity,
+        )
+        .unwrap();
+        assert_eq!(got["row_count"], 10);
+        assert_eq!(got["capped"], true);
+        assert_eq!(got["rows_held_back"], 140);
+        assert_eq!(got["rows_held_back_exact"], true);
+        assert!(got.get("rows_held_back_error").is_none(), "{got}");
+        let executions: i64 = conn
+            .query_row(
+                "SELECT last_value FROM duckdb_sequences() WHERE sequence_name = 'run_once'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(executions, 1, "capped statement ran more than once");
+
+        // Over 250,000 rows with a bound of 5,000, the pass stops well before the end.
+        let got = run_statement_bounded(
+            &conn,
+            1,
+            "SELECT nextval('rows_evaluated') AS n FROM range(250000)",
+            10,
+            5_000,
+            &identity,
+        )
+        .unwrap();
+        assert_eq!(got["row_count"], 10);
+        assert_eq!(got["capped"], true);
+        assert_eq!(got["rows_held_back"], 5_000);
+        assert_eq!(got["rows_held_back_exact"], false);
+        assert!(got.get("rows_held_back_error").is_none(), "{got}");
+        let evaluated: i64 = conn
+            .query_row(
+                "SELECT last_value FROM duckdb_sequences() WHERE sequence_name = 'rows_evaluated'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // DuckDB pulls 2048-row vectors up to the LIMIT (5011), nowhere near 250,000.
+        assert!(
+            evaluated <= 10_000,
+            "expected bounded scan, but evaluated {evaluated} rows"
+        );
+    }
+
+    /// A statement whose columns include `__arc_rn` still works because the subquery
+    /// renames every column by position before numbering rows.
+    #[test]
+    fn run_statement_handles_column_named_like_internal_row_number() {
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        let identity = |m: &str| m.to_string();
+        let got = run_statement(
+            &conn,
+            1,
+            "SELECT 42 AS __arc_rn, 'ok' AS label FROM range(5)",
+            2,
+            &identity,
+        )
+        .unwrap();
+        assert_eq!(
+            got["columns"],
+            json!([
+                {"name": "__arc_rn", "type": "INTEGER"},
+                {"name": "label", "type": "VARCHAR"}
+            ])
+        );
+        assert_eq!(got["rows"], json!([[42, "ok"], [42, "ok"]]));
+        assert_eq!(got["capped"], true);
+        assert_eq!(got["rows_held_back"], 3);
+        assert_eq!(got["rows_held_back_exact"], true);
+    }
+
+    /// A failure in a later chunk while counting held-back rows keeps the fetched
+    /// rows, reports `capped: true`, `rows_held_back: null`,
+    /// `rows_held_back_exact: false`, and scrubbed `rows_held_back_error`, and
+    /// leaves the connection usable for the next statement.
+    #[test]
+    fn run_statement_keeps_rows_when_a_later_chunk_fails() {
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        let scrub = |m: &str| m.replace("secret-token-123", "[REDACTED]");
+        conn.execute_batch("SET streaming_buffer_size = '1KB'; SET threads = 1;")
+            .unwrap();
+        let got = run_statement(
+            &conn,
+            1,
+            "SELECT range AS n FROM range(10000) \
+             WHERE CASE WHEN range = 5000 THEN error('late boom: secret-token-123') ELSE true END",
+            10,
+            &scrub,
+        )
+        .unwrap();
+        assert_eq!(got["row_count"], 10);
+        assert_eq!(got["rows"][0], json!([0]));
+        assert_eq!(got["rows"][9], json!([9]));
+        assert_eq!(got["capped"], true);
+        assert_eq!(got["rows_held_back"], Value::Null);
+        assert_eq!(got["rows_held_back_exact"], false);
+        let count_err = got["rows_held_back_error"]
+            .as_str()
+            .expect("late count failure should report rows_held_back_error");
+        assert!(count_err.contains("late boom"), "{count_err}");
+        assert!(!count_err.contains("secret-token-123"), "{count_err}");
+        assert!(count_err.contains("[REDACTED]"), "{count_err}");
+
+        // Next statement on the same connection succeeds and has no count error.
+        let next = run_statement(&conn, 2, "SELECT 2 AS b", 10, &scrub).unwrap();
+        assert_eq!(next["rows"], json!([[2]]));
+        assert_eq!(next["capped"], false);
+        assert_eq!(next["rows_held_back"], Value::Null);
+        assert_eq!(next["rows_held_back_exact"], true);
+        assert!(next.get("rows_held_back_error").is_none(), "{next}");
+    }
+
+    /// Placing `LIMIT {fetch}` directly over the statement before `row_number() OVER ()`
+    /// preserves DuckDB's Top-N rewrite and sort order on `ORDER BY` queries.
+    #[test]
+    fn bounded_limit_sits_below_row_number_for_top_n() {
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        let identity = |m: &str| m.to_string();
+        let sql = bounded_query_sql(
+            "SELECT range AS n FROM range(1000000) ORDER BY n DESC",
+            &[("n".to_string(), "BIGINT".to_string())],
+            10,
+            500,
+        );
+        let plan: String = conn
+            .query_row(&format!("EXPLAIN {sql}"), [], |r| r.get(1))
+            .unwrap();
+        assert!(
+            plan.contains("TOP_N") || plan.contains("Top N"),
+            "expected Top-N plan below Streaming Window, got:\n{plan}"
+        );
+
+        // Execute an ORDER BY DESC query through the Top-N path and confirm row order
+        // and bounded held-back count.
+        let got = run_statement_bounded(
+            &conn,
+            1,
+            "SELECT range AS n FROM range(1000) ORDER BY n DESC",
+            3,
+            5,
+            &identity,
+        )
+        .unwrap();
+        assert_eq!(got["rows"], json!([[999], [998], [997]]));
+        assert_eq!(got["row_count"], 3);
+        assert_eq!(got["capped"], true);
+        assert_eq!(got["rows_held_back"], 5);
+        assert_eq!(got["rows_held_back_exact"], false);
+        assert!(got.get("rows_held_back_error").is_none(), "{got}");
     }
 }
