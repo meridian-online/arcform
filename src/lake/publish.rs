@@ -78,11 +78,10 @@ pub struct Published {
     /// Readable copies and extra files skipped because a newer snapshot changed
     /// their table: a newer publish owns them.
     pub superseded: Vec<String>,
-    /// What the uploads learned about newer snapshots, for the manifest's check.
-    pub seen: Seen,
     /// The pinned catalogue's key; `None` when the lake pins no copies.
     pub pinned_catalog: Option<String>,
     /// The stable catalogue's ETag as this publish wrote or verified it.
+    #[cfg(test)]
     pub catalog_etag: ETag,
     pub attempts: u32,
 }
@@ -226,7 +225,7 @@ fn attempt(
     match fetched {
         Some((fetched_bytes, fetched_etag)) if !outcome.committed => {
             // Nothing changed. The catalogue stands as fetched, unless another
-            // publish moved it meanwhile; pin it so a manifest can name it.
+            // publish moved it meanwhile; pin it if missing so the report names it.
             let now = store
                 .etag(key)
                 .map_err(store_failed("read the version of", key))?;
@@ -436,9 +435,8 @@ fn copy_condition(head: Option<&ObjectHead>) -> PutCondition {
 /// newer than the landed one changed a table. Each question costs one HEAD; the
 /// catalogue is fetched only when its ETag has moved from the landed one, once per
 /// ETag, and each table's answer is cached per ETag. A table found changed stays
-/// changed. Shared by the uploads and the manifest, so a publish where nothing
-/// moves fetches no catalogue after landing.
-pub struct Watch<'a> {
+/// changed, so a publish where nothing moves fetches no catalogue after landing.
+struct Watch<'a> {
     store: &'a dyn ObjectStore,
     lake: &'a Lake,
     work: &'a Path,
@@ -447,36 +445,23 @@ pub struct Watch<'a> {
     seen: RefCell<Seen>,
 }
 
-/// What a [`Watch`] has learned, carried in [`Published`] so the manifest's watch
-/// starts where the uploads' left off.
-#[derive(Default, Clone)]
-pub struct Seen {
+/// What a [`Watch`] has learned across one publish's uploads.
+#[derive(Default)]
+struct Seen {
     /// The newest catalogue fetched, and its ETag.
     fetched: Option<(ETag, std::sync::Arc<Vec<u8>>)>,
     checked: HashMap<(String, String), bool>,
     newer_tables: HashSet<String>,
 }
 
-impl std::fmt::Debug for Seen {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Seen")
-            .field("fetched", &self.fetched.as_ref().map(|(etag, _)| etag))
-            .field("checked", &self.checked)
-            .field("newer_tables", &self.newer_tables)
-            .finish()
-    }
-}
-
 impl<'a> Watch<'a> {
-    /// A watch for the publish that landed `snapshot` with the catalogue at `landed`,
-    /// knowing what `seen` holds (for a fresh watch, `Seen::default()`).
-    pub fn new(
+    /// A watch for the publish that landed `snapshot` with the catalogue at `landed`.
+    fn new(
         store: &'a dyn ObjectStore,
         lake: &'a Lake,
         work: &'a Path,
         snapshot: i64,
         landed: ETag,
-        seen: Seen,
     ) -> Self {
         Watch {
             store,
@@ -484,17 +469,12 @@ impl<'a> Watch<'a> {
             work,
             snapshot,
             landed,
-            seen: RefCell::new(seen),
+            seen: RefCell::new(Seen::default()),
         }
     }
 
-    /// What the watch has learned, for a later watch of the same publish.
-    pub fn into_seen(self) -> Seen {
-        self.seen.into_inner()
-    }
-
     /// The live catalogue's ETag, by HEAD.
-    pub fn live_etag(&self) -> Result<Option<ETag>> {
+    fn live_etag(&self) -> Result<Option<ETag>> {
         let key = self.lake.catalog_key.as_str();
         self.store
             .etag(key)
@@ -509,7 +489,7 @@ impl<'a> Watch<'a> {
 
     /// Whether a snapshot newer than the landed one changed any of `tables`, asking
     /// the store for the catalogue's version now.
-    pub fn newer(&self, tables: &[&str]) -> Result<bool> {
+    fn newer(&self, tables: &[&str]) -> Result<bool> {
         if self.known_newer(tables) {
             return Ok(true);
         }
@@ -518,7 +498,7 @@ impl<'a> Watch<'a> {
     }
 
     /// [`Self::newer`], for a catalogue version `live` the caller has just read.
-    pub fn newer_at(&self, live: Option<&ETag>, tables: &[&str]) -> Result<bool> {
+    fn newer_at(&self, live: Option<&ETag>, tables: &[&str]) -> Result<bool> {
         if self.known_newer(tables) {
             return Ok(true);
         }
@@ -682,7 +662,6 @@ pub fn publish_with_landing(
         work,
         landed.outcome.snapshot_id,
         landed.etag.clone(),
-        Seen::default(),
     );
     for (file, key, owners, local) in files {
         if guard.known_newer(&owners) {
@@ -741,8 +720,8 @@ pub fn publish_with_landing(
         uploaded,
         unchanged,
         superseded,
-        seen: guard.into_seen(),
         pinned_catalog: landed.pinned,
+        #[cfg(test)]
         catalog_etag: landed.etag,
         attempts,
     })
@@ -1607,208 +1586,5 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("ns/a.parquet") && err.contains('3'), "{err}");
-    }
-
-    /// The entry a caller (the operator) would build for a table's readable copy.
-    fn manifest_entry(
-        address: &str,
-        url: &str,
-        bytes: &[u8],
-    ) -> crate::lake::manifest::ManifestEntry {
-        crate::lake::manifest::ManifestEntry {
-            address: address.to_string(),
-            url: url.to_string(),
-            rows: 20,
-            bytes: bytes.len() as u64,
-            sha256: sha256_hex(bytes),
-            published: "2026-11-13T00:00:00Z".to_string(),
-            run: json!({"id": "r", "log": "runs/r.json"}),
-            extra: serde_json::Map::new(),
-        }
-    }
-
-    #[test]
-    fn a_newer_publish_of_one_table_leaves_only_its_entry_alone() {
-        use crate::lake::manifest::update_manifest;
-        let fx = Fixture::new();
-        let a = fx.parquet("a.parquet", &rows(20, "a"));
-        let b1 = fx.parquet("b1.parquet", &rows(20, "b"));
-        let b2 = fx.parquet("b2.parquet", &rows(25, "newer"));
-        let first = fx
-            .publish(&[input("s.a", &a), input("s.b", &b1)], &[])
-            .unwrap();
-        let snapshot = first.outcome.snapshot_id;
-        // A newer publish changes table B only.
-        fx.publish(&[input("s.b", &b2)], &[]).unwrap();
-        let mut kept = Vec::new();
-        for (table, address, file) in [("s.a", "ns/a", &a), ("s.b", "ns/b", &b1)] {
-            let changed = newer_change(&fx.store, &fx.lake, &fx.work(), snapshot, table).unwrap();
-            if !changed {
-                kept.push(manifest_entry(address, "u", &std::fs::read(file).unwrap()));
-            }
-        }
-        assert_eq!(
-            kept.iter().map(|e| e.address.as_str()).collect::<Vec<_>>(),
-            ["ns/a"]
-        );
-        assert!(
-            update_manifest(&fx.store, "manifest.json", &|| Ok((kept.clone(), None)), 3).unwrap()
-        );
-        let doc: serde_json::Value =
-            serde_json::from_slice(&fx.object("manifest.json").unwrap().0).unwrap();
-        assert!(doc["datasets"]["ns/a"].is_object());
-        assert!(doc["datasets"].get("ns/b").is_none());
-    }
-
-    #[test]
-    fn an_unchanged_publish_repairs_a_stale_manifest_entry() {
-        use crate::lake::manifest::update_manifest;
-        let fx = Fixture::new();
-        let a = fx.parquet("a.parquet", &rows(20, "a"));
-        let bytes = std::fs::read(&a).unwrap();
-        let entry = manifest_entry("ns/a", "u", &bytes);
-        let first = fx.publish(&[input("s.a", &a)], &[]).unwrap();
-        let pinned = first.pinned_catalog.clone().unwrap();
-        update_manifest(
-            &fx.store,
-            "manifest.json",
-            &|| Ok((vec![entry.clone()], Some(pinned.clone()))),
-            3,
-        )
-        .unwrap();
-
-        // An interrupted publish left the manifest behind.
-        let mut stale = entry.clone();
-        stale.sha256 = "0".repeat(64);
-        assert!(
-            update_manifest(
-                &fx.store,
-                "manifest.json",
-                &|| Ok((
-                    vec![stale.clone()],
-                    Some("catalog/open-old.ducklake".to_string())
-                )),
-                3,
-            )
-            .unwrap()
-        );
-        let doc = manifest_doc(&fx);
-        assert_eq!(doc["datasets"]["ns/a"]["sha256"], "0".repeat(64));
-        assert_eq!(doc["catalog"]["url"], "catalog/open-old.ducklake");
-
-        // The next publish changes nothing, yet the caller's filtered write repairs both.
-        let again = fx.publish(&[input("s.a", &a)], &[]).unwrap();
-        assert!(!again.outcome.committed);
-        assert_eq!(
-            fx.store.etag(CATALOG).unwrap(),
-            Some(again.catalog_etag.clone())
-        );
-        assert!(
-            !newer_change(
-                &fx.store,
-                &fx.lake,
-                &fx.work(),
-                again.outcome.snapshot_id,
-                "s.a"
-            )
-            .unwrap()
-        );
-        let pinned = again.pinned_catalog.clone().unwrap();
-        assert!(
-            update_manifest(
-                &fx.store,
-                "manifest.json",
-                &|| Ok((vec![entry.clone()], Some(pinned.clone()))),
-                3
-            )
-            .unwrap()
-        );
-        let doc = manifest_doc(&fx);
-        assert_eq!(doc["datasets"]["ns/a"]["sha256"], entry.sha256);
-        assert_eq!(doc["catalog"]["url"], pinned);
-    }
-
-    fn manifest_doc(fx: &Fixture) -> serde_json::Value {
-        serde_json::from_slice(&fx.object("manifest.json").unwrap().0).unwrap()
-    }
-
-    /// What the operator computes for one table: its entry only if no newer snapshot
-    /// changed the table, and the pinned address only while the live catalogue is
-    /// still the one this publish wrote.
-    fn filtered(
-        fx: &Fixture,
-        published: &Published,
-        table: &str,
-        address: &str,
-        file: &Path,
-    ) -> crate::error::Result<(Vec<crate::lake::manifest::ManifestEntry>, Option<String>)> {
-        let mut entries = Vec::new();
-        if !newer_change(
-            &fx.store,
-            &fx.lake,
-            &fx.work(),
-            published.outcome.snapshot_id,
-            table,
-        )? {
-            entries.push(manifest_entry(address, "u", &std::fs::read(file).unwrap()));
-        }
-        let pinned = if fx.store.etag(CATALOG).unwrap() == Some(published.catalog_etag.clone()) {
-            published.pinned_catalog.clone()
-        } else {
-            None
-        };
-        Ok((entries, pinned))
-    }
-
-    #[test]
-    fn a_refused_manifest_write_does_not_reapply_a_stale_entry_over_a_newer_publish() {
-        use crate::lake::manifest::{BeforeFirstPut, update_manifest};
-        let fx = Fixture::new();
-        let a1 = fx.parquet("a1.parquet", &rows(20, "one"));
-        let a2 = fx.parquet("a2.parquet", &rows(22, "two"));
-        let a3 = fx.parquet("a3.parquet", &rows(25, "three"));
-        let first = fx.publish(&[input("s.a", &a1)], &[]).unwrap();
-        let (e, p) = filtered(&fx, &first, "s.a", "ns/a", &a1).unwrap();
-        update_manifest(
-            &fx.store,
-            "manifest.json",
-            &|| Ok((e.clone(), p.clone())),
-            3,
-        )
-        .unwrap();
-
-        // An older publish (2) reads the manifest; before its write, a newer publish
-        // (3) of the same table lands and writes its own entry.
-        let second = fx.publish(&[input("s.a", &a2)], &[]).unwrap();
-        let store = BeforeFirstPut::new(&fx.store, || {
-            let third = fx.publish(&[input("s.a", &a3)], &[]).unwrap();
-            let (e, p) = filtered(&fx, &third, "s.a", "ns/a", &a3).unwrap();
-            update_manifest(
-                &fx.store,
-                "manifest.json",
-                &|| Ok((e.clone(), p.clone())),
-                3,
-            )
-            .unwrap();
-        });
-        update_manifest(
-            &store,
-            "manifest.json",
-            &|| filtered(&fx, &second, "s.a", "ns/a", &a2),
-            3,
-        )
-        .unwrap();
-
-        let doc = manifest_doc(&fx);
-        assert_eq!(
-            doc["datasets"]["ns/a"]["sha256"],
-            sha256_hex(&std::fs::read(&a3).unwrap())
-        );
-        let live_pin = fx.store.etag(CATALOG).unwrap();
-        assert!(live_pin.is_some());
-        assert_ne!(
-            doc["catalog"]["url"].as_str().unwrap(),
-            second.pinned_catalog.as_deref().unwrap()
-        );
     }
 }
