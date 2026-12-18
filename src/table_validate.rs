@@ -695,9 +695,10 @@ fn plan_column(
     match non_null_types {
         Some(ref types) if types.iter().all(|t| matches!(*t, "integer" | "number")) => {
             let integer_only = !types.contains("number");
-            match plan_numeric_column(&ident, kind, map, integer_only) {
-                Some(plan) => Ok(combine_with_checksum(plan, checksum_label)),
-                None => Ok(fallback()),
+            match plan_numeric_column(conn, &ident, kind, map, integer_only, false) {
+                Ok(Some(plan)) => Ok(combine_with_checksum(plan, checksum_label)),
+                Ok(None) => Ok(fallback()),
+                Err(e) => Err(format!("column {col_name}: {e}")),
             }
         }
         Some(ref types) if types.len() == 1 && types.contains("boolean") => {
@@ -735,9 +736,10 @@ fn plan_column(
                     || map.get("const").is_some_and(Value::is_number)
                     || is_numeric_enum(map.get("enum")))
             {
-                match plan_numeric_column(&ident, kind, map, false) {
-                    Some(plan) => Ok(combine_with_checksum(plan, checksum_label)),
-                    None => Ok(fallback()),
+                match plan_numeric_column(conn, &ident, kind, map, false, true) {
+                    Ok(Some(plan)) => Ok(combine_with_checksum(plan, checksum_label)),
+                    Ok(None) => Ok(fallback()),
+                    Err(e) => Err(format!("column {col_name}: {e}")),
                 }
             } else if kind == DuckTypeKind::Boolean
                 && (map.get("const").is_some_and(Value::is_boolean)
@@ -801,14 +803,21 @@ fn is_boolean_enum(val: Option<&Value>) -> bool {
 }
 
 /// Build the native DuckDB validation plan for a numeric (`integer`/`number`)
-/// column. Returns `None` if any numeric keyword is malformed (causing the
-/// caller to fall back to the extension so it emits a `schema error:`).
+/// column. Returns `Ok(None)` if any keyword is malformed (causing the caller
+/// to fall back to the extension so it emits a `schema error:`), or `Err` if an
+/// untyped numeric schema mixes numeric bounds with a non-RE2 regex pattern.
+/// When `also_check_string_rules` is true (untyped schema on a numeric column),
+/// any co-present `minLength`, `maxLength`, and `pattern` keywords are enforced
+/// against the column's text representation in the same `CASE` expression so
+/// adding a numeric bound never silently drops string rules.
 fn plan_numeric_column(
+    conn: &Connection,
     ident: &str,
     kind: DuckTypeKind,
     map: &Map<String, Value>,
     integer_only: bool,
-) -> Option<ColumnPlan> {
+    also_check_string_rules: bool,
+) -> std::result::Result<Option<ColumnPlan>, String> {
     let expected_type = if integer_only { "integer" } else { "number" };
     let mut msg_ctx = MessageContext {
         expected_type: Some(expected_type),
@@ -865,12 +874,14 @@ fn plan_numeric_column(
                 "type",
             ));
         }
-        DuckTypeKind::Nested => return None,
+        DuckTypeKind::Nested => return Ok(None),
     }
 
     // 2. Range bounds
     if let Some(v) = map.get("minimum") {
-        let b = NumBound::from_json(v)?;
+        let Some(b) = NumBound::from_json(v) else {
+            return Ok(None);
+        };
         msg_ctx.minimum = Some(b.display_text());
         checks.push((
             format!(
@@ -881,7 +892,9 @@ fn plan_numeric_column(
         ));
     }
     if let Some(v) = map.get("maximum") {
-        let b = NumBound::from_json(v)?;
+        let Some(b) = NumBound::from_json(v) else {
+            return Ok(None);
+        };
         msg_ctx.maximum = Some(b.display_text());
         checks.push((
             format!(
@@ -892,7 +905,9 @@ fn plan_numeric_column(
         ));
     }
     if let Some(v) = map.get("exclusiveMinimum") {
-        let b = NumBound::from_json(v)?;
+        let Some(b) = NumBound::from_json(v) else {
+            return Ok(None);
+        };
         msg_ctx.exclusive_minimum = Some(b.display_text());
         checks.push((
             format!(
@@ -903,7 +918,9 @@ fn plan_numeric_column(
         ));
     }
     if let Some(v) = map.get("exclusiveMaximum") {
-        let b = NumBound::from_json(v)?;
+        let Some(b) = NumBound::from_json(v) else {
+            return Ok(None);
+        };
         msg_ctx.exclusive_maximum = Some(b.display_text());
         checks.push((
             format!(
@@ -914,9 +931,11 @@ fn plan_numeric_column(
         ));
     }
     if let Some(v) = map.get("multipleOf") {
-        let b = NumBound::from_json(v)?;
+        let Some(b) = NumBound::from_json(v) else {
+            return Ok(None);
+        };
         if !b.is_positive() {
-            return None;
+            return Ok(None);
         }
         msg_ctx.multiple_of = Some(b.display_text());
         let cond = match (kind, &b) {
@@ -933,10 +952,15 @@ fn plan_numeric_column(
                 let d = numeric_double_sql(ident, kind);
                 let m = b.as_f64();
                 let q = format!("({d} / ({m:?})::DOUBLE)");
+                // IEEE-754 double ULP-scaled tolerance (16 * f64::EPSILON):
+                // absorbs binary division rounding for exact decimal multiples
+                // across magnitudes (e.g. 500000.22 / 0.01, 6e9 / 0.01) while
+                // still rejecting half-step non-multiples (6e9 + 0.005, 1e8 +
+                // 0.00005) and near-integer non-multiples (1.0000000005, 5e-10).
                 format!(
                     "NOT (isfinite({q}) AND \
-                     abs({d} - round({q}) * ({m:?})::DOUBLE) <= \
-                     1e-12 * greatest(abs({d}), ({m:?})::DOUBLE))"
+                     abs({q} - round({q})) <= \
+                     16.0 * 2.220446049250313e-16 * greatest(1.0, abs({q})))"
                 )
             }
         };
@@ -965,9 +989,11 @@ fn plan_numeric_column(
 
     // 4. `enum`
     if let Some(e) = map.get("enum") {
-        let items = e.as_array()?;
+        let Some(items) = e.as_array() else {
+            return Ok(None);
+        };
         if items.is_empty() {
-            return None;
+            return Ok(None);
         }
         msg_ctx.enum_display = Some(e.to_string());
         let mut num_members: Vec<NumBound> = Vec::new();
@@ -1001,15 +1027,52 @@ fn plan_numeric_column(
         }
     }
 
+    // 5. Co-present string rules on an untyped numeric column (so adding a
+    // numeric bound never silently drops `pattern` / `minLength` / `maxLength`).
+    if also_check_string_rules {
+        let val_expr = format!("{ident}::VARCHAR");
+        if let Some(v) = map.get("minLength") {
+            let Some(n) = v.as_u64() else {
+                return Ok(None);
+            };
+            msg_ctx.min_length = Some(n);
+            checks.push((format!("NOT (length({val_expr}) >= {n})"), "min_length"));
+        }
+        if let Some(v) = map.get("maxLength") {
+            let Some(n) = v.as_u64() else {
+                return Ok(None);
+            };
+            msg_ctx.max_length = Some(n);
+            checks.push((format!("NOT (length({val_expr}) <= {n})"), "max_length"));
+        }
+        if let Some(v) = map.get("pattern") {
+            let Some(pat) = v.as_str() else {
+                return Ok(None);
+            };
+            if !pattern_supported_by_duckdb(conn, pat) {
+                return Err(
+                    "schema combines numeric constraints with a regex pattern unsupported by \
+                     DuckDB RE2; simplify the pattern or split the check into SQL"
+                        .to_string(),
+                );
+            }
+            msg_ctx.pattern = Some(pat.to_string());
+            checks.push((
+                format!("NOT regexp_matches({val_expr}, '{}')", sql_lit(pat)),
+                "pattern",
+            ));
+        }
+    }
+
     if checks.is_empty() {
-        return Some(ColumnPlan::Unconstrained);
+        return Ok(Some(ColumnPlan::Unconstrained));
     }
 
     let err_expr = build_case_expr(&null_skip_sql(ident, kind), &checks);
-    Some(ColumnPlan::Native {
+    Ok(Some(ColumnPlan::Native {
         err_expr,
         msg_ctx: Box::new(msg_ctx),
-    })
+    }))
 }
 
 /// Build the native DuckDB validation plan for a `boolean` column.
@@ -1911,14 +1974,16 @@ mod tests {
     #[test]
     fn multiple_of_exact_decimal_and_magnitude_scaled_double() {
         let setup = "CREATE TEMP VIEW _v AS SELECT * FROM (VALUES \
-            (500000.22::DECIMAL(10, 2), 1000000.19::DOUBLE, 100.00::DECIMAL(38, 2), 100.0000::DECIMAL(38, 4), 1.0::DOUBLE, 0.0::DOUBLE), \
-            (500000.225::DECIMAL(12, 3), 1000000.195::DOUBLE, 100.00::DECIMAL(38, 2), 100.0005::DECIMAL(38, 4), 1.0000000005::DOUBLE, 5e-10::DOUBLE) \
-        ) t(dec_cent, dbl_cent, dec_wide_ok, dec_wide_bad, near_one, tiny_non_zero);";
+            (500000.22::DECIMAL(10, 2), 1000000.19::DOUBLE, 6000000000.00::DOUBLE, 100000000.0001::DOUBLE, 100.00::DECIMAL(38, 2), 100.0000::DECIMAL(38, 4), 1.0::DOUBLE, 0.0::DOUBLE), \
+            (500000.225::DECIMAL(12, 3), 1000000.195::DOUBLE, 6000000000.005::DOUBLE, 100000000.00005::DOUBLE, 100.00::DECIMAL(38, 2), 100.0005::DECIMAL(38, 4), 1.0000000005::DOUBLE, 5e-10::DOUBLE) \
+        ) t(dec_cent, dbl_cent, dbl_large_cent, dbl_large_bps, dec_wide_ok, dec_wide_bad, near_one, tiny_non_zero);";
         let schema = r#"{
             "type": "object",
             "properties": {
                 "dec_cent": {"type": "number", "multipleOf": 0.01},
                 "dbl_cent": {"type": "number", "multipleOf": 0.01},
+                "dbl_large_cent": {"type": "number", "multipleOf": 0.01},
+                "dbl_large_bps": {"type": "number", "multipleOf": 0.0001},
                 "dec_wide_ok": {"type": "number", "multipleOf": 0.001},
                 "dec_wide_bad": {"type": "number", "multipleOf": 0.001},
                 "near_one": {"type": "number", "multipleOf": 1},
@@ -1931,6 +1996,8 @@ mod tests {
         for col in [
             "dec_cent",
             "dbl_cent",
+            "dbl_large_cent",
+            "dbl_large_bps",
             "dec_wide_bad",
             "near_one",
             "tiny_non_zero",
@@ -1940,6 +2007,26 @@ mod tests {
             assert_eq!(c.rejects, 1, "{col}: {c:?}");
             assert!(c.message.contains("multiple of"), "{col}: {c:?}");
         }
+    }
+
+    #[test]
+    fn untyped_numeric_column_enforces_both_numeric_and_string_rules() {
+        let setup = "CREATE TEMP VIEW _v AS SELECT * FROM (VALUES \
+            (12345::BIGINT), \
+            (123::BIGINT), \
+            (-1234::BIGINT) \
+        ) t(zip);";
+        let schema = r#"{
+            "type": "object",
+            "properties": {
+                "zip": {"minimum": 0, "pattern": "^[0-9]{5}$"}
+            }
+        }"#;
+        let res = validate_sql(setup, schema);
+        let zip = by_col(&res, "zip");
+        assert_eq!(zip.total, 3, "{zip:?}");
+        // 12345 passes both; 123 fails pattern; -1234 fails minimum.
+        assert_eq!(zip.rejects, 2, "{zip:?}");
     }
 
     #[test]
