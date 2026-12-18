@@ -243,6 +243,10 @@ fn protocol_run_failed_on_init_returns_the_record() {
     let result = protocol_run(dir.path(), json!({}));
     assert_eq!(result["isError"], false, "protocol_run failed: {result}");
     assert_eq!(result["structuredContent"]["run"]["outcome"], "error");
+    let run_err = result["structuredContent"]["run"]["error"]
+        .as_str()
+        .expect("failed on_init records run.error");
+    assert!(run_err.contains("exit code 3"), "{run_err}");
     assert_eq!(
         step_states(&result),
         vec![
@@ -255,10 +259,11 @@ fn protocol_run_failed_on_init_returns_the_record() {
 #[test]
 fn protocol_run_failure_with_a_record_returns_the_record() {
     let dir = copy_fixture("mcp_stdout");
-    with_command(dir.path(), "echo marker-xyz; exit 3");
+    with_command(dir.path(), "echo marker-xyz >&2; exit 3");
     let result = protocol_run(dir.path(), json!({}));
     // A run that fails after it writes its record answers with the record, as a run
-    // that succeeds does: the failure is in the record's outcome and the step's state.
+    // that succeeds does: the failure is in the record's outcome, run.error and the
+    // failing step's status.error.
     assert_eq!(result["isError"], false, "protocol_run failed: {result}");
     assert_ne!(result["structuredContent"]["run"]["outcome"], "success");
     assert_eq!(
@@ -268,6 +273,19 @@ fn protocol_run_failure_with_a_record_returns_the_record() {
             ("echo_step".to_string(), "failed".to_string()),
         ]
     );
+    let steps = result["structuredContent"]["steps"].as_array().unwrap();
+    assert!(steps[0]["status"].get("error").is_none());
+    let step_err = steps[1]["status"]["error"]
+        .as_str()
+        .expect("failed command step records status.error");
+    assert!(
+        step_err.contains("marker-xyz") && step_err.contains("exit code 3"),
+        "{step_err}"
+    );
+    let run_err = result["structuredContent"]["run"]["error"]
+        .as_str()
+        .expect("failed run records run.error");
+    assert!(run_err.contains("marker-xyz"), "{run_err}");
 }
 
 #[test]
@@ -422,4 +440,168 @@ fn protocol_run_refuses_a_param_key_the_command_line_cannot_carry() {
         !dir.path().join("build/.arcform/runs").exists(),
         "a refused call ran the Protocol"
     );
+}
+
+#[test]
+fn protocol_run_records_failed_operator_and_sql_step_errors() {
+    // 1. Failing operator step: parquet_export reading a table that does not exist.
+    let op_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        op_dir.path().join("arcform.yaml"),
+        "\
+name: op_fail
+db: build/op_fail.duckdb
+steps:
+  - name: export_missing
+    op: parquet_export@1
+    with:
+      input: nonexistent_table
+      dest: build/out.parquet
+",
+    )
+    .unwrap();
+    let op_res = protocol_run(op_dir.path(), json!({}));
+    assert_eq!(op_res["isError"], false, "{op_res}");
+    assert_eq!(op_res["structuredContent"]["run"]["outcome"], "error");
+    let op_err = op_res["structuredContent"]["steps"][0]["status"]["error"]
+        .as_str()
+        .expect("failed operator step records status.error");
+    assert!(
+        op_err.contains("nonexistent_table"),
+        "expected operator error naming missing table, got: {op_err}"
+    );
+    assert!(
+        op_res["structuredContent"]["run"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("nonexistent_table")),
+        "run.error missing operator error: {op_res}"
+    );
+
+    // 2. Failing SQL step: DuckDB error recorded in status.error and run.error.
+    let sql_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(sql_dir.path().join("models")).unwrap();
+    std::fs::write(
+        sql_dir.path().join("arcform.yaml"),
+        "\
+name: sql_fail
+db: build/sql_fail.duckdb
+steps:
+  - name: broken
+    sql: models/broken.sql
+",
+    )
+    .unwrap();
+    std::fs::write(
+        sql_dir.path().join("models/broken.sql"),
+        "CREATE TABLE broken AS SELECT * FROM missing_source_tbl;\n",
+    )
+    .unwrap();
+    let sql_res = protocol_run(sql_dir.path(), json!({}));
+    assert_eq!(sql_res["isError"], false, "{sql_res}");
+    assert_eq!(sql_res["structuredContent"]["run"]["outcome"], "error");
+    let sql_err = sql_res["structuredContent"]["steps"][0]["status"]["error"]
+        .as_str()
+        .expect("failed SQL step records status.error");
+    assert!(
+        sql_err.contains("missing_source_tbl"),
+        "expected DuckDB error naming missing table, got: {sql_err}"
+    );
+
+    // 3. Fix the SQL step and re-run twice (run + unchanged re-run): no error fields.
+    std::fs::write(
+        sql_dir.path().join("models/broken.sql"),
+        "CREATE OR REPLACE TABLE broken AS SELECT 1 AS id;\n",
+    )
+    .unwrap();
+    for pass in ["first green run", "unchanged rerun"] {
+        let ok_res = protocol_run(sql_dir.path(), json!({}));
+        assert_eq!(ok_res["isError"], false, "{pass}: {ok_res}");
+        assert_eq!(ok_res["structuredContent"]["run"]["outcome"], "success");
+        assert!(
+            ok_res["structuredContent"]["run"].get("error").is_none(),
+            "{pass} should omit run.error: {ok_res}"
+        );
+        assert!(
+            ok_res["structuredContent"]["steps"][0]["status"]
+                .get("error")
+                .is_none(),
+            "{pass} should omit status.error: {ok_res}"
+        );
+    }
+}
+
+#[test]
+fn protocol_spec_reads_yaml_and_models_before_first_run_and_matches_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = "\
+# Unrun Protocol
+name: fresh_proto
+params:
+  region:
+    default: au
+steps:
+  - name: raw_sales
+    description: Load raw sales
+    sql: models/raw_sales.sql
+";
+    let sql = "CREATE OR REPLACE TABLE raw_sales AS SELECT 1 AS id;\n";
+    std::fs::write(dir.path().join("arcform.yaml"), yaml).unwrap();
+    std::fs::create_dir_all(dir.path().join("models")).unwrap();
+    std::fs::write(dir.path().join("models/raw_sales.sql"), sql).unwrap();
+
+    // Call protocol_spec over MCP before any run (no database exists).
+    let lines = mcp_session(
+        dir.path(),
+        &[
+            initialize(1),
+            tools_call(2, "protocol_spec", json!({ "dir": dir.path() })),
+            tools_call(
+                3,
+                "protocol_spec",
+                json!({ "dir": dir.path(), "models": true }),
+            ),
+        ],
+    );
+    let spec_only = &response(&lines, 2)["result"];
+    assert_eq!(spec_only["isError"], false, "{spec_only}");
+    assert_eq!(spec_only["structuredContent"]["path"], "arcform.yaml");
+    assert_eq!(spec_only["structuredContent"]["yaml"], yaml);
+    assert_eq!(
+        spec_only["structuredContent"]["spec"]["name"],
+        "fresh_proto"
+    );
+    assert!(spec_only["structuredContent"].get("models").is_none());
+
+    let with_models = &response(&lines, 3)["result"];
+    assert_eq!(with_models["isError"], false, "{with_models}");
+    assert_eq!(
+        with_models["structuredContent"]["models"]["models/raw_sales.sql"],
+        sql
+    );
+
+    // Confirm no database was created.
+    assert!(!dir.path().join("build").exists());
+
+    // Confirm CLI `arc protocol spec --models --json` matches MCP verbatim.
+    let cli_json = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["protocol", "spec", "--models", "--json", "--dir"])
+        .arg(dir.path())
+        .output()
+        .expect("spawn arc protocol spec --json");
+    assert!(
+        cli_json.status.success(),
+        "cli failed: {}",
+        String::from_utf8_lossy(&cli_json.stderr)
+    );
+    let cli_val: Value = serde_json::from_slice(&cli_json.stdout).unwrap();
+    assert_eq!(cli_val, with_models["structuredContent"]);
+
+    // Confirm plain-text CLI `arc protocol spec` prints arcform.yaml verbatim.
+    let cli_plain = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["protocol", "spec", "--dir"])
+        .arg(dir.path())
+        .output()
+        .expect("spawn arc protocol spec");
+    assert!(cli_plain.status.success());
+    assert_eq!(String::from_utf8_lossy(&cli_plain.stdout), yaml);
 }

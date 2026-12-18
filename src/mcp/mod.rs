@@ -77,8 +77,9 @@ const INSTRUCTIONS: &str = "Use arc whenever the user asks a question about tabu
     operation_search finds an operation from a word for it, such as another tool's name, \
     sql_recognise says what arc reads a SQL statement as, operation_read says what a recorded \
     step's operation and arguments were, step_describe shows what an operator step is given \
-    beside its operator's description and data bounds, and protocol_read reads a Protocol's \
-    steps, statements and asset graph without running anything. Record: protocol_create makes a \
+    beside its operator's description and data bounds, protocol_read reads a Protocol's \
+    steps, statements and asset graph without running anything, and protocol_spec reads \
+    `arcform.yaml` (and optionally its SQL models) without running anything or opening a database. Record: protocol_create makes a \
     Protocol, then sql_record, operation_record and operator_record add a step each, an \
     operator's `with:` checked against its schema and typed config; operator_update updates an \
     existing operator step's `with:` (and optional `description:`) in place preserving comments; \
@@ -477,6 +478,7 @@ mod tests {
             "operation_search",
             "operation_read",
             "protocol_read",
+            "protocol_spec",
             "sql_recognise",
             "chart_check",
             "report_check",
@@ -520,6 +522,22 @@ mod tests {
         assert_eq!(
             tool(&list, "protocol_read")["inputSchema"]["properties"]["dir"]["type"],
             "string"
+        );
+        assert_eq!(
+            tool(&list, "protocol_spec")["annotations"]["openWorldHint"],
+            false
+        );
+        assert_eq!(
+            tool(&list, "protocol_spec")["annotations"]["destructiveHint"],
+            false
+        );
+        assert_eq!(
+            tool(&list, "protocol_spec")["inputSchema"]["properties"]["dir"]["type"],
+            "string"
+        );
+        assert_eq!(
+            tool(&list, "protocol_spec")["inputSchema"]["properties"]["models"]["type"],
+            "boolean"
         );
         for name in ["operation_record", "sql_record", "operator_record"] {
             assert_eq!(
@@ -632,6 +650,7 @@ mod tests {
             "sql_rewrite",
             "protocol_create",
             "protocol_read",
+            "protocol_spec",
             "protocol_write_file",
             "report_write",
             "report_check",
@@ -648,7 +667,7 @@ mod tests {
                 "missing tool `{expected}` in {names:?}"
             );
         }
-        assert_eq!(names.len(), 33, "unexpected tool set: {names:?}");
+        assert_eq!(names.len(), 34, "unexpected tool set: {names:?}");
         // Every tool advertises an object input schema.
         for tool in listed["tools"].as_array().unwrap() {
             assert!(tool["description"].is_string());
@@ -681,6 +700,28 @@ mod tests {
             .expect("operator_describe is registered");
         assert_eq!(result["isError"], false);
         assert!(result["structuredContent"]["operators"].is_array());
+    }
+
+    #[test]
+    fn protocol_spec_reachable_through_tools_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = "name: demo\nsteps:\n  - name: s1\n    sql: models/s1.sql\n";
+        std::fs::write(dir.path().join("arcform.yaml"), yaml).unwrap();
+        std::fs::create_dir_all(dir.path().join("models")).unwrap();
+        std::fs::write(dir.path().join("models/s1.sql"), "SELECT 1 AS a;\n").unwrap();
+
+        let result = tools_call(&json!({
+            "name": "protocol_spec",
+            "arguments": { "dir": dir.path().to_str().unwrap(), "models": true }
+        }))
+        .expect("protocol_spec is registered");
+        assert_eq!(result["isError"], false, "{result}");
+        assert_eq!(result["structuredContent"]["yaml"], yaml);
+        assert_eq!(result["structuredContent"]["spec"]["name"], "demo");
+        assert_eq!(
+            result["structuredContent"]["models"]["models/s1.sql"],
+            "SELECT 1 AS a;\n"
+        );
     }
 
     #[test]
@@ -779,6 +820,7 @@ mod tests {
             "sql_recognise",
             "operation_read",
             "protocol_read",
+            "protocol_spec",
             "sql_record",
             "sql_rewrite",
             "run_checks",

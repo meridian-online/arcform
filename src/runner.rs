@@ -1876,6 +1876,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                         state: "skipped".to_string(),
                         attempts: 0,
                         skip_reason,
+                        error: None,
                         start_sec: None,
                         duration_sec: None,
                         report: None,
@@ -1904,11 +1905,29 @@ pub(crate) fn run_with_overrides_and_scrubber(
                             None,
                         )
                     );
-                    let _ = state.finish_run(&run_id, executed, "timeout", total_retries);
-                    return Err(Error::PipelineTimeout {
+                    let err = Error::PipelineTimeout {
                         step: step.name.clone(),
                         elapsed_sec: elapsed.as_secs_f64(),
-                    });
+                    };
+                    let _ = state.finish_run(&run_id, executed, "timeout", total_retries);
+                    stream.step(&step.name, "failed");
+                    step_outcomes.insert(
+                        step.name.clone(),
+                        contract::StepOutcome {
+                            state: "failed".to_string(),
+                            attempts: 0,
+                            skip_reason: None,
+                            error: Some(step_error_text(&err, &scrubber)),
+                            start_sec: None,
+                            duration_sec: None,
+                            report: None,
+                            check: None,
+                            measure: None,
+                            packs: Vec::new(),
+                            child_run: None,
+                        },
+                    );
+                    return Err(err);
                 }
             }
 
@@ -1927,10 +1946,28 @@ pub(crate) fn run_with_overrides_and_scrubber(
                             None,
                         )
                     );
-                    return Err(Error::SqlFileNotFound {
+                    let err = Error::SqlFileNotFound {
                         step: step.name.clone(),
                         path: sql_path,
-                    });
+                    };
+                    stream.step(&step.name, "failed");
+                    step_outcomes.insert(
+                        step.name.clone(),
+                        contract::StepOutcome {
+                            state: "failed".to_string(),
+                            attempts: 0,
+                            skip_reason: None,
+                            error: Some(step_error_text(&err, &scrubber)),
+                            start_sec: None,
+                            duration_sec: None,
+                            report: None,
+                            check: None,
+                            measure: None,
+                            packs: Vec::new(),
+                            child_run: None,
+                        },
+                    );
+                    return Err(err);
                 }
                 let content = std::fs::read(&sql_path).map_err(|e| Error::FileRead {
                     path: sql_path.clone(),
@@ -2579,6 +2616,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                                 state: "success".to_string(),
                                 attempts: attempt,
                                 skip_reason: None,
+                                error: None,
                                 start_sec: Some(start_sec),
                                 duration_sec: Some(step_elapsed.as_secs_f64()),
                                 report: output.report,
@@ -2697,6 +2735,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                                 state: "failed".to_string(),
                                 attempts: attempt,
                                 skip_reason: None,
+                                error: Some(step_error_text(&e, &scrubber)),
                                 start_sec: Some(start_sec),
                                 duration_sec: Some(step_elapsed.as_secs_f64()),
                                 report: None,
@@ -2748,6 +2787,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                         state: "failed".to_string(),
                         attempts: attempts_made,
                         skip_reason: None,
+                        error: Some(step_error_text(&err, &scrubber)),
                         start_sec: Some(start_sec),
                         duration_sec: Some(step_elapsed.as_secs_f64()),
                         report: None,
@@ -2933,6 +2973,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
             Err(_) if succeeded > 0 => "partial",
             Err(_) => "error",
         };
+        let error = result.as_ref().err().map(|e| step_error_text(e, &scrubber));
         let steps_engine = manifest.has_sql_steps().then(|| {
             contract::steps_engine(
                 engine.report(extensions.recorded()),
@@ -2950,6 +2991,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
             started_at: &started_at,
             finished_at: &finished_at,
             outcome,
+            error,
             params: contract_params.clone(),
             step_outcomes: &step_outcomes,
             steps_engine,
@@ -3103,6 +3145,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                 // The record on disk says the same, so history, the record and the exit
                 // code agree.
                 run_contract.run.outcome = "error".to_string();
+                run_contract.run.error = Some(step_error_text(&e, &scrubber));
                 stream.complete("error");
                 write_record(&run_contract, true);
                 (Err(e), None)
@@ -3182,6 +3225,18 @@ pub(crate) fn run_with_overrides_and_scrubber(
         }
         Err(e) => Err(scrubber.scrub_error(e)),
     }
+}
+
+/// Format a failing step or run error for the run contract: ANSI escapes stripped,
+/// known secret values scrubbed, and trailing whitespace trimmed.
+fn step_error_text(err: &Error, scrubber: &crate::secrets::SecretScrubber) -> String {
+    let raw = match err {
+        Error::StepFailed { step, code, stderr } if stderr.trim().is_empty() => {
+            format!("step '{step}' failed (exit code {code})")
+        }
+        _ => err.to_string(),
+    };
+    strip_ansi(&scrubber.scrub(&raw)).trim_end().to_string()
 }
 
 /// Populate `ARC_FAILED_STEP` and `ARC_EXIT_CODE` on hook environments when a step fails.
@@ -3444,6 +3499,10 @@ fn public_record(
     /// What the published copy says in place of a check's error.
     const PUBLISHED_CHECK_ERROR: &str =
         "the check's query did not run; the local run log holds DuckDB's message";
+    /// What the published copy says in place of a failed run's error.
+    const PUBLISHED_RUN_ERROR: &str = "the run failed; the local run log holds the error message";
+    /// What the published copy says in place of a failed step's error.
+    const PUBLISHED_STEP_ERROR: &str = "the step failed; the local run log holds the error message";
 
     /// SQL text and command lines give way to their SHA-256, and a parameter that
     /// came from a dotenv file gives up its value: none of them belongs in a public
@@ -3580,8 +3639,24 @@ fn public_record(
             );
         }
     };
+    if let Some(run) = record.get_mut("run").and_then(|r| r.as_object_mut())
+        && run.get("error").is_some_and(|e| !e.is_null())
+    {
+        run.insert(
+            "error".to_string(),
+            serde_json::Value::String(PUBLISHED_RUN_ERROR.to_string()),
+        );
+    }
     if let Some(steps) = record.get_mut("steps").and_then(|s| s.as_array_mut()) {
         for step in steps {
+            if let Some(status) = step.get_mut("status").and_then(|s| s.as_object_mut())
+                && status.get("error").is_some_and(|e| !e.is_null())
+            {
+                status.insert(
+                    "error".to_string(),
+                    serde_json::Value::String(PUBLISHED_STEP_ERROR.to_string()),
+                );
+            }
             if let Some(check) = step.get_mut("check").and_then(|c| c.as_object_mut()) {
                 scrub_check(check);
             }
@@ -5794,6 +5869,47 @@ mod run_log_upload_tests {
             );
             assert_eq!(v["steps"][1]["check"]["error"], serde_json::Value::Null);
         }
+    }
+
+    #[test]
+    fn a_failed_run_or_step_error_is_replaced_in_the_published_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/testuser".to_string());
+        let record = serde_json::json!({
+            "run": {
+                "outcome": "partial",
+                "error": format!("step 'load' failed: cannot read {home}/private.csv (jane.doe@example.com)")
+            },
+            "steps": [
+                {
+                    "name": "ok",
+                    "status": { "state": "success", "skip_reason": null }
+                },
+                {
+                    "name": "load",
+                    "status": {
+                        "state": "failed",
+                        "skip_reason": null,
+                        "error": format!("step 'load' failed: cannot read {home}/private.csv (jane.doe@example.com)")
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let out = public_record(record.as_bytes(), dir.path(), &[], true).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("jane.doe"), "{text}");
+        assert!(!text.contains(&home), "{text}");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            v["run"]["error"],
+            "the run failed; the local run log holds the error message"
+        );
+        assert!(v["steps"][0]["status"].get("error").is_none());
+        assert_eq!(
+            v["steps"][1]["status"]["error"],
+            "the step failed; the local run log holds the error message"
+        );
     }
 
     /// With samples off, a sample cell holding a dotenv secret is emptied before the secret
@@ -12565,7 +12681,20 @@ steps:
         let s1 = contract.steps.iter().find(|s| s.name == "s1").unwrap();
         let s2 = contract.steps.iter().find(|s| s.name == "s2").unwrap();
         assert_eq!(s1.status.state, "success");
+        assert_eq!(s1.status.error, None);
         assert_eq!(s2.status.state, "failed");
+        let s2_err = s2
+            .status
+            .error
+            .as_deref()
+            .expect("failed step records error");
+        assert!(s2_err.contains("boom"), "s2 error: {s2_err}");
+        let run_err = contract
+            .run
+            .error
+            .as_deref()
+            .expect("failed run records run.error");
+        assert!(run_err.contains("boom"), "run error: {run_err}");
 
         let jsonl =
             std::fs::read_to_string(dir.path().join("build/.arcform/runs/run-1.jsonl")).unwrap();

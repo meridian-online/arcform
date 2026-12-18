@@ -61,6 +61,9 @@
 //!   from either.
 //! - `protocol_read` reads a Protocol without running it, through `read_protocol`,
 //!   returning the same JSON `arc protocol read --json` prints.
+//! - `protocol_spec` reads a Protocol's `arcform.yaml` (and optionally its SQL
+//!   models) without running it or opening a database, returning the same JSON
+//!   `arc protocol spec --json` prints.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -1187,6 +1190,41 @@ fn protocol_read_schema() -> Value {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// protocol_spec
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Read a Protocol's `arcform.yaml` (and optionally its referenced SQL models)
+/// without running anything or opening a database, as `arc protocol spec --json`
+/// prints it.
+fn protocol_spec(args: &Value) -> ToolResult {
+    let dir = dir_arg(args)?;
+    let models = match args.get("models") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(models)) => *models,
+        Some(other) => return Err(format!("`models` must be a boolean, not {other}")),
+    };
+    let spec =
+        crate::protocol_reading::read_protocol_spec(&dir, models).map_err(|e| e.to_string())?;
+    Ok(ToolOutput::json(json!(spec)))
+}
+
+fn protocol_spec_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "dir": {
+                "type": "string",
+                "description": "Protocol directory (where arcform.yaml lives). Defaults to the server's working directory."
+            },
+            "models": {
+                "type": "boolean",
+                "description": "Also return the SQL text of each model, check, measure and hook file referenced by arcform.yaml. Defaults to false."
+            }
+        }
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // protocol_write_file
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1555,7 +1593,7 @@ pub(super) fn tools() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "protocol_run",
-            description: "Run an arc Protocol and return its live Protocol+Run contract (protocol, engine, params, assets, per-step outcome). A file beside arcform.yaml that may be a copy a synced drive set aside, which the run did not read, is named with its warning in run.protocol.possible_copies.",
+            description: "Run an arc Protocol and return its live Protocol+Run contract (protocol, engine, params, assets, per-step outcome; a failed step's error sits in status.error and a failed run's error in run.error). A file beside arcform.yaml that may be a copy a synced drive set aside, which the run did not read, is named with its warning in run.protocol.possible_copies.",
             input_schema: protocol_run_schema,
             handler: protocol_run,
             annotations: Annotations::RUNS,
@@ -1684,6 +1722,13 @@ pub(super) fn tools() -> Vec<ToolDef> {
             description: "Read a Protocol without running it, as `arc protocol read --json` does: each step's kind, resolved operator, per-statement SQL lineage, reads, creates, changes and declared dependencies, plus the pipeline's assets and any graph warnings. Refuses the same defects `arc run` refuses before running; runs no step, opens no database and writes nothing.",
             input_schema: protocol_read_schema,
             handler: protocol_read,
+            annotations: Annotations::READ_ONLY,
+        },
+        ToolDef {
+            name: "protocol_spec",
+            description: "Read a Protocol's `arcform.yaml` (and with `models: true`, the SQL text of each model, check, measure and hook file it references) without running anything or opening a database, as `arc protocol spec --json` does. Returns the raw `yaml` and parsed `spec` (or `error` when the spec fails to parse or validate), so it works before the first run and even when the spec has an error to fix. Changes nothing.",
+            input_schema: protocol_spec_schema,
+            handler: protocol_spec,
             annotations: Annotations::READ_ONLY,
         },
         ToolDef {

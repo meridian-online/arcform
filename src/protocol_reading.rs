@@ -346,6 +346,124 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
     })
 }
 
+/// The Protocol's raw `arcform.yaml`, its parsed manifest (when valid), and optionally
+/// the SQL files referenced by its steps and hooks.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct ProtocolSpec {
+    /// Always `"arcform.yaml"`.
+    pub path: String,
+    /// Exact text of `arcform.yaml` as read from disk.
+    pub yaml: String,
+    /// Parsed manifest as JSON when `arcform.yaml` loads cleanly; `None` when it fails
+    /// to parse or validate.
+    pub spec: Option<serde_json::Value>,
+    /// Parse or validation error when `spec` is `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// SQL text of each model, check, measure and hook file referenced by `arcform.yaml`,
+    /// keyed by its manifest path, when `include_models` is true and the manifest parsed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<BTreeMap<String, String>>,
+    /// Any referenced SQL file that could not be read when `include_models` is true.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_errors: BTreeMap<String, String>,
+}
+
+/// Read a Protocol's `arcform.yaml` (and optionally its referenced SQL files) without
+/// opening a database, running any step, or writing anything.
+///
+/// Works even before a Protocol has ever run and even when `arcform.yaml` fails
+/// validation or graph-order checks (returning `yaml` alongside `error` when parsing or
+/// validation fails). Refuses a missing `arcform.yaml` or any manifest/model path that
+/// resolves outside `dir`.
+pub(crate) fn read_protocol_spec(dir: &Path, include_models: bool) -> Result<ProtocolSpec> {
+    let path = dir.join(MANIFEST_FILENAME);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::ManifestNotFound);
+        }
+        Err(e) => return Err(Error::FileRead { path, source: e }),
+    }
+    if !crate::protocol_files::resolves_inside(dir, &path)? {
+        return Err(Error::ManifestValidation(format!(
+            "{MANIFEST_FILENAME} resolves outside the Protocol directory"
+        )));
+    }
+    let yaml = std::fs::read_to_string(&path).map_err(|e| Error::FileRead {
+        path: path.clone(),
+        source: e,
+    })?;
+
+    match Manifest::from_yaml_str(&yaml) {
+        Ok(manifest) => {
+            let spec = serde_json::to_value(&manifest)
+                .map_err(|e| Error::ManifestValidation(e.to_string()))?;
+            let (models, model_errors) = if include_models {
+                let mut paths = BTreeSet::new();
+                for step in &manifest.steps {
+                    if let Some(sql) = step.sql_file() {
+                        paths.insert(sql.to_string());
+                    }
+                }
+                for hook in [
+                    &manifest.hooks.on_init,
+                    &manifest.hooks.on_success,
+                    &manifest.hooks.on_failure,
+                    &manifest.hooks.on_exit,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Some(ref sql) = hook.sql {
+                        paths.insert(sql.clone());
+                    }
+                }
+                let mut models = BTreeMap::new();
+                let mut errors = BTreeMap::new();
+                for rel in paths {
+                    let rel_path = Path::new(&rel);
+                    let full = dir.join(rel_path);
+                    if !crate::protocol_files::stays_inside_by_name(rel_path)
+                        || !crate::protocol_files::resolves_inside(dir, &full)?
+                    {
+                        return Err(Error::ManifestValidation(format!(
+                            "SQL path '{rel}' resolves outside the Protocol directory"
+                        )));
+                    }
+                    match std::fs::read_to_string(&full) {
+                        Ok(content) => {
+                            models.insert(rel, content);
+                        }
+                        Err(e) => {
+                            errors.insert(rel, e.to_string());
+                        }
+                    }
+                }
+                (Some(models), errors)
+            } else {
+                (None, BTreeMap::new())
+            };
+            Ok(ProtocolSpec {
+                path: MANIFEST_FILENAME.to_string(),
+                yaml,
+                spec: Some(spec),
+                error: None,
+                models,
+                model_errors,
+            })
+        }
+        Err(err) => Ok(ProtocolSpec {
+            path: MANIFEST_FILENAME.to_string(),
+            yaml,
+            spec: None,
+            error: Some(err.to_string()),
+            models: None,
+            model_errors: BTreeMap::new(),
+        }),
+    }
+}
+
 /// Every connection's non-secret descriptor. Built from the prelude with no environment
 /// and nothing installed, so it needs no credential, database or network, and lists each
 /// connection whether or not it could be attached.
@@ -620,7 +738,11 @@ mod tests {
     fn write(dir: &Path, yaml: &str, files: &[(&str, &str)]) {
         std::fs::write(dir.join(MANIFEST_FILENAME), yaml).unwrap();
         for (path, content) in files {
-            std::fs::write(dir.join(path), content).unwrap();
+            let full = dir.join(path);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(full, content).unwrap();
         }
     }
 
@@ -828,5 +950,146 @@ steps:
                 && refused.contains("inputs.parts"),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn read_protocol_spec_returns_raw_yaml_and_parsed_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = "\
+# leading comment preserved
+name: shop
+params:
+  month:
+    default: \"2026-01\"
+steps:
+  - name: load
+    description: Load raw sales
+    sql: models/load.sql
+";
+        write(
+            dir.path(),
+            yaml,
+            &[("models/load.sql", "CREATE TABLE load AS SELECT 1 AS id;\n")],
+        );
+        let spec = read_protocol_spec(dir.path(), false).unwrap();
+        assert_eq!(spec.path, "arcform.yaml");
+        assert_eq!(spec.yaml, yaml);
+        assert!(spec.error.is_none());
+        assert!(spec.models.is_none());
+        assert!(spec.model_errors.is_empty());
+        let parsed = spec.spec.expect("valid manifest parses");
+        assert_eq!(parsed["name"], "shop");
+        assert_eq!(parsed["steps"][0]["name"], "load");
+        assert_eq!(parsed["steps"][0]["description"], "Load raw sales");
+    }
+
+    #[test]
+    fn read_protocol_spec_includes_models_and_reports_missing_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = "\
+name: shop
+hooks:
+  on_init:
+    name: init_sql
+    sql: hooks/init.sql
+steps:
+  - name: load
+    sql: models/load.sql
+  - name: check_ok
+    check: checks/ok.sql
+    risk: bad data
+  - name: missing_step
+    sql: models/missing.sql
+";
+        write(
+            dir.path(),
+            yaml,
+            &[
+                ("hooks/init.sql", "SELECT 1;\n"),
+                ("models/load.sql", "CREATE TABLE load AS SELECT 1 AS id;\n"),
+                ("checks/ok.sql", "SELECT * FROM load WHERE id IS NULL;\n"),
+            ],
+        );
+        let spec = read_protocol_spec(dir.path(), true).unwrap();
+        let models = spec.models.expect("models requested");
+        assert_eq!(
+            models.get("hooks/init.sql").map(String::as_str),
+            Some("SELECT 1;\n")
+        );
+        assert_eq!(
+            models.get("models/load.sql").map(String::as_str),
+            Some("CREATE TABLE load AS SELECT 1 AS id;\n")
+        );
+        assert_eq!(
+            models.get("checks/ok.sql").map(String::as_str),
+            Some("SELECT * FROM load WHERE id IS NULL;\n")
+        );
+        assert!(spec.model_errors.contains_key("models/missing.sql"));
+    }
+
+    #[test]
+    fn read_protocol_spec_returns_yaml_and_error_when_manifest_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_yaml = "name: shop\nsteps:\n  - name: a\n    sql: models/a.sql\n  - name: a\n    sql: models/b.sql\n";
+        write(dir.path(), bad_yaml, &[]);
+        let spec = read_protocol_spec(dir.path(), true).unwrap();
+        assert_eq!(spec.yaml, bad_yaml);
+        assert!(spec.spec.is_none());
+        assert!(spec.models.is_none());
+        let err = spec.error.expect("invalid manifest records error");
+        assert!(err.contains("duplicate step name"), "{err}");
+    }
+
+    #[test]
+    fn read_protocol_spec_refuses_missing_manifest_and_escaping_paths() {
+        let empty = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            read_protocol_spec(empty.path(), false),
+            Err(Error::ManifestNotFound)
+        ));
+
+        let escape_dir = tempfile::tempdir().unwrap();
+        write(
+            escape_dir.path(),
+            "name: shop\nsteps:\n  - name: bad\n    sql: ../outside.sql\n",
+            &[],
+        );
+        let err = read_protocol_spec(escape_dir.path(), true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("outside"), "{err}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempfile::tempdir().unwrap();
+            let secret = outside.path().join("outside.yaml");
+            std::fs::write(&secret, "name: secret\nsteps: []\n").unwrap();
+            let link_dir = tempfile::tempdir().unwrap();
+            symlink(&secret, link_dir.path().join("arcform.yaml")).unwrap();
+            let err = read_protocol_spec(link_dir.path(), false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("outside"), "{err}");
+
+            let model_outside = outside.path().join("outside.sql");
+            std::fs::write(&model_outside, "SELECT 1;\n").unwrap();
+            let model_link_dir = tempfile::tempdir().unwrap();
+            write(
+                model_link_dir.path(),
+                "name: shop\nsteps:\n  - name: leak\n    sql: models/leak.sql\n",
+                &[],
+            );
+            std::fs::create_dir_all(model_link_dir.path().join("models")).unwrap();
+            symlink(
+                &model_outside,
+                model_link_dir.path().join("models/leak.sql"),
+            )
+            .unwrap();
+            let err = read_protocol_spec(model_link_dir.path(), true)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("outside"), "{err}");
+        }
     }
 }

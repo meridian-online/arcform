@@ -16,7 +16,7 @@ From a shell, `arc run` prints the same graph: each asset with its row count, th
 | --- | --- | --- |
 | A table's rows, types, null counts and five sample rows | `arc table describe <table> --dir <dir>` | `table_describe` with `table`, `dir` |
 | Ask a question of a table, read-only | `arc sql query "<select>" --limit 20 --dir <dir>` | `sql_query` with `sql`, `limit`, `dir` |
-| Read a step's model | Read `models/<file>.sql` in the Protocol folder | `protocol_run` returns the run log, where each SQL step's sql entry carries its model's text (this runs the Protocol; use the record you already have) |
+| Read the spec and each step's model without running | `arc protocol spec --models --dir <dir>` | `protocol_spec` with `dir`, `models` |
 
 ## What the layer tells you
 
