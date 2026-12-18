@@ -285,6 +285,13 @@ fn history_files_stay_inside_the_protocol() {
         assert_eq!(listed["isError"], true, "{file}: {listed}");
         let shown = protocol.call("history_show", json!({ "id": id, "file": file }));
         assert_eq!(shown["isError"], true, "{file}: {shown}");
+        assert!(
+            shown["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("outside the Protocol folder"),
+            "{file}: {shown}"
+        );
         let restored = protocol.call("history_restore", json!({ "id": id, "file": file }));
         assert_eq!(restored["isError"], true, "{file}: {restored}");
         assert!(
@@ -413,15 +420,23 @@ fn history_show_refuses_unknown_or_invalid_arguments() {
     protocol.record("first");
     let entries = protocol.call_ok("history_list", json!({}));
     let id = entries[0]["id"].as_str().unwrap();
-    for arguments in [
-        json!({ "id": "not-an-id" }),
-        json!({}),
-        json!({ "id": 7 }),
-        json!({ "id": id, "file": 7 }),
-        json!({ "id": id, "dir": 7 }),
+    for (arguments, expected) in [
+        (json!({ "id": "not-an-id" }), "not-an-id"),
+        (json!({}), "`id` is required"),
+        (json!({ "id": 7 }), "`id` must be a string, not 7"),
+        (
+            json!({ "id": id, "file": 7 }),
+            "`file` must be a string, not 7",
+        ),
+        (
+            json!({ "id": id, "dir": 7 }),
+            "`dir` must be a string, not 7",
+        ),
     ] {
         let result = protocol.call("history_show", arguments.clone());
         assert_eq!(result["isError"], true, "{arguments}: {result}");
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains(expected), "{arguments}: {text}");
     }
 }
 
@@ -511,6 +526,13 @@ fn history_files_do_not_follow_a_link_out_of_the_protocol() {
     assert_eq!(listed["isError"], true, "{listed}");
     let shown = protocol.call("history_show", json!({ "id": id, "file": "out/x.yaml" }));
     assert_eq!(shown["isError"], true, "{shown}");
+    assert!(
+        shown["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("outside the Protocol folder"),
+        "{shown}"
+    );
     let restored = protocol.call("history_restore", json!({ "id": id, "file": "out/x.yaml" }));
     assert_eq!(restored["isError"], true, "{restored}");
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept\n");

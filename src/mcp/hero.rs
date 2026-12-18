@@ -2271,4 +2271,18 @@ mod tests {
             assert_eq!(err, "`dir` must be a string, not 7", "{label}");
         }
     }
+
+    #[test]
+    fn history_show_refuses_missing_or_non_string_arguments() {
+        for args in [json!({}), json!({ "id": null })] {
+            let err = history_show(&args).unwrap_err();
+            assert!(err.contains("`id` is required"), "{args}: {err}");
+        }
+        let err = history_show(&json!({ "id": 7 })).unwrap_err();
+        assert!(err.contains("`id` must be a string, not 7"), "{err}");
+        let err = history_show(&json!({ "id": "abc", "file": 7 })).unwrap_err();
+        assert!(err.contains("`file` must be a string, not 7"), "{err}");
+        let err = history_show(&json!({ "id": "abc", "dir": 7 })).unwrap_err();
+        assert!(err.contains("`dir` must be a string, not 7"), "{err}");
+    }
 }

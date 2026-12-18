@@ -5560,6 +5560,39 @@ mod tests {
         assert!(matches!(err, Error::HistoryEntryNotFound { .. }), "{err}");
     }
 
+    #[test]
+    fn history_show_text_reads_spec_and_file_and_refuses_outside_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("proto");
+        let history = LocalHistory::at_root(tmp.path().join("history"));
+        create_protocol(&dir, Some("demo".into()), None, None, &history).unwrap();
+        let spec_entries = history.entries(&dir).unwrap();
+        let spec_id = &spec_entries[0].id;
+        assert_eq!(
+            history_show_text(&dir, None, spec_id, &history).unwrap(),
+            fs::read_to_string(dir.join("arcform.yaml")).unwrap()
+        );
+
+        let chart = dir.join("charts").join("c.yaml");
+        fs::create_dir_all(chart.parent().unwrap()).unwrap();
+        let chart_id = history
+            .record_save_for_file(&chart, "mark: lineY\n")
+            .unwrap()
+            .expect("recorded")
+            .id;
+        assert_eq!(
+            history_show_text(&dir, Some(Path::new("charts/c.yaml")), &chart_id, &history).unwrap(),
+            "mark: lineY\n"
+        );
+
+        let err = history_show_text(&dir, Some(Path::new("../escape.yaml")), &chart_id, &history)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("outside the Protocol folder"),
+            "{err}"
+        );
+    }
+
     // module documentation contains the four vocabulary anchors.
     #[test]
     fn test_registry_module_doc_contains_anchors() {
