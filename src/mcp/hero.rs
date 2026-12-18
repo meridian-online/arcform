@@ -39,9 +39,9 @@
 //!   path `arc edit-protocol` takes, and returns the edited step list.
 //! - `run_checks` reads a run's checks, samples and measures from its record, the JSON
 //!   `arc runs show --json` prints, both from `notify::checks_json`.
-//! - `history_list` and `history_restore` list the recorded states of a Protocol's
-//!   spec, or of one file beside it, and roll it back to one, as `arc history list
-//!   --json` and `arc history restore` do.
+//! - `history_list`, `history_show` and `history_restore` list the recorded states of a Protocol's
+//!   spec, or of one file beside it, read one version's recorded contents, and roll it back to one,
+//!   as `arc history list --json`, `arc history show` and `arc history restore` do.
 //! - `operation_read` answers what a step of a Protocol was recorded as: the
 //!   object `arc operation read` prints, from the record its generated model carries.
 //! - `sql_recognise` answers what arc reads a SQL statement as: the object `arc sql
@@ -874,7 +874,7 @@ fn protocol_edit_schema() -> Value {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// history_list, history_restore
+// history_list, history_show, history_restore
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The file an optional `file` argument names, read from `dir` when relative, as
@@ -923,6 +923,39 @@ fn history_list_schema() -> Value {
             "file": { "type": "string", "description": "List this file's own history instead of the spec's, such as a chart file beside the spec. The path is relative to the Protocol folder (`dir`) and must stay inside it; absolute paths and `..` are refused." },
             "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
         }
+    })
+}
+
+/// Read the exact recorded contents of a history entry for a Protocol's spec,
+/// or given `file` for that one file, as `arc history show` prints it. Reads
+/// only: nothing is written and no checkpoint is recorded.
+fn history_show(args: &Value) -> ToolResult {
+    let dir = dir_arg(args)?;
+    let id = required_string(args, "id")?;
+    let file = optional_file(args)?;
+    let history = open_history_to_read()?;
+    let content = crate::cli::history_show_text(&dir, file.as_deref(), id, &history)
+        .map_err(|e| e.to_string())?;
+    Ok(ToolOutput::json(json!({
+        "id": id,
+        // Relative to the Protocol, as history_restore, protocol_write_file and report_write give theirs.
+        "file": file
+            .unwrap_or_else(|| PathBuf::from(crate::spec::MANIFEST_FILENAME))
+            .display()
+            .to_string(),
+        "content": content,
+    })))
+}
+
+fn history_show_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string", "description": "The entry's id, as history_list returns it for the same file." },
+            "file": { "type": "string", "description": "Read the entry from this file's own history instead of the spec's. The path is relative to the Protocol folder (`dir`) and must stay inside it; absolute paths and `..` are refused." },
+            "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
+        },
+        "required": ["id"]
     })
 }
 
@@ -1667,9 +1700,16 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "history_list",
-            description: "List the recorded states of a Protocol's arcform.yaml, or with `file` of one file beside it, oldest first: each entry's `id`, `kind` (save, checkpoint or unsaved), `at`, `bytes` and `way` arc was reached by. The ids are what history_restore takes. Changes nothing.",
+            description: "List the recorded states of a Protocol's arcform.yaml, or with `file` of one file beside it, oldest first: each entry's `id`, `kind` (save, checkpoint or unsaved), `at`, `bytes` and `way` arc was reached by. The ids are what history_show and history_restore take. Changes nothing.",
             input_schema: history_list_schema,
             handler: history_list,
+            annotations: Annotations::READ_ONLY,
+        },
+        ToolDef {
+            name: "history_show",
+            description: "Read the recorded contents of one history_list entry for a Protocol's arcform.yaml, or with `file` for that one file beside it, returning `id`, `file` and `content` (the exact bytes recorded). Inspect a version before rolling back with history_restore. Changes nothing.",
+            input_schema: history_show_schema,
+            handler: history_show,
             annotations: Annotations::READ_ONLY,
         },
         ToolDef {
@@ -2275,5 +2315,19 @@ mod tests {
         ] {
             assert_eq!(err, "`dir` must be a string, not 7", "{label}");
         }
+    }
+
+    #[test]
+    fn history_show_refuses_missing_or_non_string_arguments() {
+        for args in [json!({}), json!({ "id": null })] {
+            let err = history_show(&args).unwrap_err();
+            assert!(err.contains("`id` is required"), "{args}: {err}");
+        }
+        let err = history_show(&json!({ "id": 7 })).unwrap_err();
+        assert!(err.contains("`id` must be a string, not 7"), "{err}");
+        let err = history_show(&json!({ "id": "abc", "file": 7 })).unwrap_err();
+        assert!(err.contains("`file` must be a string, not 7"), "{err}");
+        let err = history_show(&json!({ "id": "abc", "dir": 7 })).unwrap_err();
+        assert!(err.contains("`dir` must be a string, not 7"), "{err}");
     }
 }

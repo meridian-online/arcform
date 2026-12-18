@@ -88,10 +88,10 @@ The command line is canonical and `arc mcp` does not exceed it: each tool mirror
 | `sql_recognise`, `sql_record`, `sql_rewrite`, `sql_query` | `arc sql recognise`, `record`, `rewrite`, `query` |
 | `protocol_run`, `run_checks` | `arc run`, `arc runs show --json` |
 | `table_describe`, `table_profile`, `table_validate` | `arc table describe`, `profile`, `validate` |
-| `history_list`, `history_restore` | `arc history list --json`, `arc history restore` |
+| `history_list`, `history_show`, `history_restore` | `arc history list --json`, `arc history show`, `arc history restore` |
 | `chart_check`, `chart_move_panels`, `report_write`, `report_check` | `arc chart check`, `arc chart move-panels`, `arc report write`, `arc report check` |
 
-`tools_list_registers_every_tool` in `src/mcp/mod.rs` pins the list. There is no cap on the number of tools: an earlier aim to keep under 20 was dropped once the loop needed 30, because the rule that each tool mirrors a verb already bounds what `arc mcp` can do. Out of scope, so on the command line only: `init`, `upgrade`, `extensions`, `secrets`, `registry`, `shell`, `test`, `lake`, `object`, `assets`, `skills`, `history show`, `protocol check` and `protocol readme`. A new tool needs its verb first. `arc mcp` serves no `arcform://` resources (`protocol_read` and `history_list` answer what they would have held), and it does not proxy any tool but `finetype`. `finetype mcp` is gone: finetype's command now only names `arc mcp`.
+`tools_list_registers_every_tool` in `src/mcp/mod.rs` pins the list. There is no cap on the number of tools: an earlier aim to keep under 20 was dropped once the loop needed 30, because the rule that each tool mirrors a verb already bounds what `arc mcp` can do. Out of scope, so on the command line only: `init`, `upgrade`, `extensions`, `secrets`, `registry`, `shell`, `test`, `lake`, `object`, `assets`, `skills`, `protocol check` and `protocol readme`. A new tool needs its verb first. `arc mcp` serves no `arcform://` resources (`protocol_read`, `history_list` and `history_show` answer what they would have held), and it does not proxy any tool but `finetype`. `finetype mcp` is gone: finetype's command now only names `arc mcp`.
 
 ### `arc mcp` and `protocol_run`
 

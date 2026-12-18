@@ -66,8 +66,8 @@ Recording writes the step into `arcform.yaml` (and a model under `models/`) and 
 | Re-run every step, fresh or not (offer it; do not default to it) | `arc run --force --dir <dir>` | `protocol_run` with `dir`, `force` |
 | Check whether declared secret environment variables are set (never prints values) | `arc secrets check --dir <dir>` (optional `--runnable`, `--target <name>`, `--publish`, `--json`) | None: secrets are checked and injected on the command line or in Brightfield |
 | List the recorded versions of the spec, or of one file | `arc history list --json --file <file> --dir <dir>` | `history_list` with `file`, `dir` |
-| Print the bytes one version recorded | `arc history show <id> --file <file> --dir <dir>` | None: no tool prints a version |
-| Roll the spec, or one file, back to a version | `arc history restore <id> --file <file> --dir <dir>` | `history_restore` with `id`, `file`, `dir`. Over MCP you cannot read a version first, so choose the id by its place in the history list (oldest first, newest last), its at time and its bytes; a wrong choice is undone by restoring the checkpoint the restore itself made |
+| Print the bytes one version recorded | `arc history show <id> --file <file> --dir <dir>` | `history_show` with `id`, `file`, `dir` |
+| Roll the spec, or one file, back to a version | `arc history restore <id> --file <file> --dir <dir>` | `history_restore` with `id`, `file`, `dir` |
 
 ## Present
 

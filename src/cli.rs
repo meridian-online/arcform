@@ -386,7 +386,7 @@ pub enum Commands {
     /// `protocol_read` (read a Protocol without running it),
     /// `protocol_spec` (read a Protocol's `arcform.yaml` and optionally its SQL models without running it),
     /// `protocol_edit` (one edit to a Protocol's spec, as `arc edit-protocol` does),
-    /// `history_list` and `history_restore` (list and roll back the recorded states
+    /// `history_list`, `history_show` and `history_restore` (list, read and roll back the recorded states
     /// of a spec or of a file beside it), `protocol_write_file` (write a Protocol's
     /// schema, chart, dashboard or README file), `chart_check` (find charts and
     /// dashboards that name a table, column or chart the Protocol does not make),
@@ -2057,12 +2057,24 @@ pub fn history_show(
     history: &LocalHistory,
     out: &mut impl Write,
 ) -> Result<()> {
-    let text = match file {
-        None => history.read(dir, id)?,
-        Some(file) => history.read_for_file(&history_file(dir, file)?, id)?,
-    };
+    let text = history_show_text(dir, file, id, history)?;
     write!(out, "{text}")?;
     Ok(())
+}
+
+/// The exact recorded text [`history_show`] prints, without writing to a
+/// stream: `arc mcp`'s `history_show` reads through this one so both forms
+/// enforce the same `--file` containment rules and entry lookup.
+pub(crate) fn history_show_text(
+    dir: &Path,
+    file: Option<&Path>,
+    id: &str,
+    history: &LocalHistory,
+) -> Result<String> {
+    match file {
+        None => history.read(dir, id),
+        Some(file) => history.read_for_file(&history_file(dir, file)?, id),
+    }
 }
 
 /// Execute `arc history restore`: roll the spec, or given `file` that one
@@ -5597,6 +5609,39 @@ mod tests {
         let mut sink = Vec::new();
         let err = history_restore(&dir, None, "not-an-id", &history, &mut sink).unwrap_err();
         assert!(matches!(err, Error::HistoryEntryNotFound { .. }), "{err}");
+    }
+
+    #[test]
+    fn history_show_text_reads_spec_and_file_and_refuses_outside_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("proto");
+        let history = LocalHistory::at_root(tmp.path().join("history"));
+        create_protocol(&dir, Some("demo".into()), None, None, &history).unwrap();
+        let spec_entries = history.entries(&dir).unwrap();
+        let spec_id = &spec_entries[0].id;
+        assert_eq!(
+            history_show_text(&dir, None, spec_id, &history).unwrap(),
+            fs::read_to_string(dir.join("arcform.yaml")).unwrap()
+        );
+
+        let chart = dir.join("charts").join("c.yaml");
+        fs::create_dir_all(chart.parent().unwrap()).unwrap();
+        let chart_id = history
+            .record_save_for_file(&chart, "mark: lineY\n")
+            .unwrap()
+            .expect("recorded")
+            .id;
+        assert_eq!(
+            history_show_text(&dir, Some(Path::new("charts/c.yaml")), &chart_id, &history).unwrap(),
+            "mark: lineY\n"
+        );
+
+        let err = history_show_text(&dir, Some(Path::new("../escape.yaml")), &chart_id, &history)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("outside the Protocol folder"),
+            "{err}"
+        );
     }
 
     // module documentation contains the four vocabulary anchors.

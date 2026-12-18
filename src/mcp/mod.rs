@@ -101,8 +101,9 @@ const INSTRUCTIONS: &str = "Use arc whenever the user asks a question about tabu
     value bindings, table directives, chart embeds and narrative guards, and report_check \
     validates that report against the latest run, database and charts.\n\n\
     Recording runs nothing and a run runs: it can write tables and files and reach the \
-    network. history_list shows the recorded states of the spec, or of one file beside it, and \
-    history_restore rolls it back to one, so a change can be undone. protocol_edit, \
+    network. history_list shows the recorded states of the spec, or of one file beside it, \
+    history_show reads one version's recorded contents, and \
+    history_restore rolls it back to one, so a change can be inspected and undone. protocol_edit, \
     sql_rewrite, protocol_write_file and report_write replace content, but what they replace stays in \
     history. table_describe, sql_query, table_profile and table_validate never write the \
     database, though the SQL they run may read files and URLs it names. The FineType tools \
@@ -574,6 +575,18 @@ mod tests {
             tool(&list, "history_list")["annotations"]["readOnlyHint"],
             true
         );
+        assert_eq!(
+            tool(&list, "history_show")["annotations"]["readOnlyHint"],
+            true
+        );
+        assert_eq!(
+            tool(&list, "history_show")["annotations"]["destructiveHint"],
+            false
+        );
+        assert_eq!(
+            tool(&list, "history_show")["annotations"]["openWorldHint"],
+            false
+        );
     }
 
     #[test]
@@ -665,6 +678,7 @@ mod tests {
             "sql_recognise",
             "protocol_edit",
             "history_list",
+            "history_show",
             "history_restore",
             "sql_record",
             "sql_rewrite",
@@ -863,6 +877,7 @@ mod tests {
             "operator_update",
             "protocol_edit",
             "history_list",
+            "history_show",
             "history_restore",
             "sql_recognise",
             "operation_read",

@@ -122,7 +122,7 @@ The Check stage's checkpoint is anything that changes the meaning of the answer:
 | Step | CLI | MCP |
 | --- | --- | --- |
 | List the recorded versions of the spec | `arc history list --json --dir <dir>` | `history_list` with `dir` |
-| Print one version | `arc history show <id> --dir <dir>` | None: no tool prints a version. Entries come oldest first, so choose the id by position, `at` and `bytes`; the newest is last |
+| Print one version | `arc history show <id> --dir <dir>` | `history_show` with `id`, `dir` |
 | Roll the spec back to a version | `arc history restore <id> --dir <dir>` | `history_restore` with `id`, `dir` |
 
 A restore keeps the state it replaces, so a wrong restore is undone by restoring the entry it made. Restoring the spec removes the steps recorded after that version; a model file a removed step wrote stays in `models/`, unused. History does not bring back a table: after a restore, run again so the tables match the spec.
