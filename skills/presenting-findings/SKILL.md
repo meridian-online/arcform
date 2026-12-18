@@ -162,7 +162,7 @@ arc report check
 checked 5 bindings, 1 chart, 1 guard
 ```
 
-The PDF, with the charts drawn from the Protocol's tables, comes from Brightfield's export (shipped in Brightfield v0.1.7 onwards). In Brightfield's window, open the Protocol folder and use the Report view's *Export report as PDF* on the Publish tab; from a shell, run `brightfield export-pdf <dir>` (pass `--out <file>` to choose the output path, and `--allow-failed-guards` only when exporting despite a failed guard check). It runs offline on the machine's GPU and refuses a failed, stale or unresolved report. Do not make a PDF with another tool: a chart drawn separately is not the chart the Protocol holds.
+The PDF, with the charts drawn from the Protocol's tables, comes from Brightfield's export (`brightfield export-pdf <dir>` shipped in Brightfield v0.1.7; bound-report rendering with `charts/` and `dashboards/` embeds, `--allow-failed-guards` and in-window *Export report as PDF* on the Publish tab require a release newer than v0.1.9). From a shell, run `brightfield export-pdf <dir>` (pass `--out <file>` to choose the output path, and `--allow-failed-guards` only when exporting despite a failed guard check), or open the Protocol folder in Brightfield and export from the Publish tab. It runs offline on the machine's GPU and refuses a failed, stale or unresolved report. Do not make a PDF with another tool: a chart drawn separately is not the chart the Protocol holds.
 
 ## 6. Hand over the folder
 
