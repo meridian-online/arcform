@@ -982,6 +982,11 @@ fn plan_numeric_column(
                     "const",
                 ));
             }
+        } else if also_check_string_rules && let Some(s) = c.as_str() {
+            checks.push((
+                format!("NOT ({ident}::VARCHAR = '{}')", sql_lit(s)),
+                "const",
+            ));
         } else {
             checks.push(("TRUE".to_string(), "const"));
         }
@@ -1005,7 +1010,23 @@ fn plan_numeric_column(
                 num_members.push(b);
             }
         }
-        if num_members.is_empty() {
+        if num_members.is_empty() && also_check_string_rules {
+            let folded: Option<Vec<String>> = items
+                .iter()
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    v.as_str()
+                        .map(|s| format!("'{}'", sql_lit(&s.to_lowercase())))
+                })
+                .collect();
+            match folded {
+                Some(vals) if !vals.is_empty() => checks.push((
+                    format!("NOT (lower({ident}::VARCHAR) IN ({}))", vals.join(", ")),
+                    "enum",
+                )),
+                _ => checks.push(("TRUE".to_string(), "enum")),
+            }
+        } else if num_members.is_empty() {
             checks.push(("TRUE".to_string(), "enum"));
         } else if kind == DuckTypeKind::Integer
             && num_members.iter().all(|b| matches!(b, NumBound::Int(_)))
@@ -2012,14 +2033,16 @@ mod tests {
     #[test]
     fn untyped_numeric_column_enforces_both_numeric_and_string_rules() {
         let setup = "CREATE TEMP VIEW _v AS SELECT * FROM (VALUES \
-            (12345::BIGINT), \
-            (123::BIGINT), \
-            (-1234::BIGINT) \
-        ) t(zip);";
+            (12345::BIGINT, 1::BIGINT, 1::BIGINT), \
+            (123::BIGINT, 2::BIGINT, 1::BIGINT), \
+            (-1234::BIGINT, 3::BIGINT, 2::BIGINT) \
+        ) t(zip, code, pinned);";
         let schema = r#"{
             "type": "object",
             "properties": {
-                "zip": {"minimum": 0, "pattern": "^[0-9]{5}$"}
+                "zip": {"minimum": 0, "pattern": "^[0-9]{5}$"},
+                "code": {"minimum": 0, "enum": ["1", "2"]},
+                "pinned": {"minimum": 0, "const": "1"}
             }
         }"#;
         let res = validate_sql(setup, schema);
@@ -2027,6 +2050,10 @@ mod tests {
         assert_eq!(zip.total, 3, "{zip:?}");
         // 12345 passes both; 123 fails pattern; -1234 fails minimum.
         assert_eq!(zip.rejects, 2, "{zip:?}");
+        // 1 and 2 pass both minimum and string enum; 3 fails enum.
+        assert_eq!(by_col(&res, "code").rejects, 1);
+        // 1 passes both minimum and string const; 2 fails const.
+        assert_eq!(by_col(&res, "pinned").rejects, 1);
     }
 
     #[test]

@@ -9326,10 +9326,9 @@ impl Operator for FinetypeValidate {
         let parquet = ctx.dir.join(&cfg.parquet);
         let schema = ctx.dir.join(&cfg.schema);
 
-        // The contract must exist before anything runs against it: `finetype_validate` given
-        // a path with nothing at it reports no columns, which reads as zero rejects, so
-        // a deleted or never-written contract would pass the gate. A missing file is a
-        // deterministic misconfiguration → non-retryable, like a missing extension.
+        // The contract must exist before opening DuckDB or loading the extension: a
+        // deleted or never-written schema file is a deterministic misconfiguration
+        // → non-retryable `StepExecution`, like a missing explicit extension.
         if !schema.is_file() {
             return Err(Error::StepExecution {
                 step: "finetype_validate".to_string(),
@@ -9406,8 +9405,8 @@ impl Operator for FinetypeValidate {
                         detail.push_str(&format!("\n{}", sample.render()));
                     }
                     // A sampling query that fails must not turn an actionable drift
-                    // refusal into a confusing one: the column, the counts and
-                    // finetype_validate's own message above are already reported, so say
+                    // refusal into a confusing one: the column, the counts and the
+                    // validator's sample message above are already reported, so say
                     // what could not be sampled and keep going.
                     Err(e) => detail.push_str(&format!(
                         "\n      offending values unavailable for {col}: {e}"
@@ -9441,7 +9440,7 @@ const DRIFT_SAMPLE_LIMIT: usize = 5;
 /// can hold a whole document; the point is to recognise the value, not to transport it.
 const DRIFT_VALUE_WIDTH: usize = 120;
 
-/// How wide `finetype_validate`'s own sample message may print. It quotes the offending value
+/// How wide the validator's sample message may print. It quotes the offending value
 /// back inside a sentence, so it is exactly as unbounded as the cell is — bounding the
 /// sampled values and not this one would leave the whole document in the refusal after
 /// all. Wider than [`DRIFT_VALUE_WIDTH`] because the value arrives wrapped in prose.
@@ -9462,11 +9461,11 @@ struct DriftSample {
 impl DriftSample {
     fn render(&self) -> String {
         if self.values.is_empty() {
-            // finetype_validate counted rejects for this column but the per-cell re-query
-            // found none — a real disagreement, worth saying rather than printing an
+            // The validation plan counted rejects for this column but the offending-value
+            // query found none — a real disagreement, worth saying rather than printing an
             // empty list that reads like "no values".
-            return "      offending values: none re-derived (finetype_validate and the \
-                    per-cell check disagree)"
+            return "      offending values: none re-derived (reject count and \
+                    offending-value query disagree)"
                 .to_string();
         }
         let cut = if (self.values.len() as i64) < self.distinct_total {
@@ -15913,11 +15912,10 @@ out: build/records.jsonl
         assert!(assets_for("finetype_validate", Some(&bogus)).is_err());
     }
 
-    /// A drift contract that was deleted or never written must fail the gate, not pass
-    /// it: `finetype_validate` given a path with nothing at it reports no columns, which reads
-    /// as zero rejects. The refusal is non-retryable (a missing file will still be
-    /// missing on the next attempt) and names the path it looked at. No finetype
-    /// extension is needed: the schema is checked before the extension is resolved.
+    /// A drift contract that was deleted or never written must fail the gate before
+    /// DuckDB opens or the extension loads. The refusal is non-retryable (a missing file
+    /// will still be missing on the next attempt) and names the path it looked at. No
+    /// finetype extension is needed: the schema is checked before the extension is resolved.
     #[test]
     fn finetype_validate_fails_when_its_schema_file_is_missing() {
         let dir = tempfile::tempdir().unwrap();
@@ -16357,9 +16355,63 @@ out: build/records.jsonl
         );
     }
 
-    /// `finetype_validate` counting rejects while the per-cell re-query finds none is a
-    /// disagreement between two validators, and the message says so rather than
-    /// printing an empty list that reads like "no values".
+    /// `finetype_validate@1` drift sampling works on both `Hybrid` (numeric +
+    /// check-digit label, combining `[minimum]` and `[checksum]`) and `Fallback`
+    /// (string + check-digit label, `[checksum]`) columns.
+    #[test]
+    fn finetype_validate_samples_offenders_for_fallback_and_hybrid_checksum_columns() {
+        let Some(ext) = finetype_ext_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        write_parquet(
+            dir.path(),
+            "clean.parquet",
+            "SELECT * FROM (VALUES (9780306406157::BIGINT, '0306406152')) t(ean13, isbn10)",
+        );
+        write_parquet(
+            dir.path(),
+            "drifted.parquet",
+            "SELECT * FROM (VALUES \
+               (9780306406157::BIGINT, '0306406152'), \
+               (9780306406158::BIGINT, '0306406153'), \
+               (0::BIGINT, '0306406152')) t(ean13, isbn10)",
+        );
+        std::fs::write(
+            dir.path().join("isbn.json"),
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{
+                 "ean13":{"type":"integer","minimum":1,"x-finetype-label":"identity.commerce.isbn"},
+                 "isbn10":{"type":"string","pattern":"^[0-9]{9}[0-9X]$","x-finetype-label":"identity.commerce.isbn"}}}"#,
+        )
+        .unwrap();
+
+        let clean = run_validate(dir.path(), &ext, "clean.parquet", "isbn.json")
+            .expect("valid ISBN-13 and ISBN-10 must pass");
+        assert!(clean.stderr.is_empty());
+
+        let stderr = run_validate(dir.path(), &ext, "drifted.parquet", "isbn.json")
+            .expect_err("bad check digits and below-minimum value must refuse");
+        assert!(
+            stderr.contains("'9780306406158' ×1 [checksum]"),
+            "hybrid column must sample bad check digit with [checksum]; got:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("'0' ×1 [minimum]"),
+            "hybrid column must sample below-minimum value with [minimum]; got:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("'0306406153' ×1 [checksum]"),
+            "fallback string column must sample bad check digit with [checksum]; got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("offending values unavailable"),
+            "sampling queries must succeed; got:\n{stderr}"
+        );
+    }
+
+    /// Counting rejects while the offending-value query finds none is a
+    /// disagreement, and the message says so rather than printing an empty list
+    /// that reads like "no values".
     ///
     /// Asserted directly on `render` because the operator cannot be driven into that
     /// state through DuckDB; the claim that the refusal reaches the operator's caller
