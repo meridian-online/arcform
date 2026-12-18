@@ -366,9 +366,20 @@ fn a_failing_count_past_limit_keeps_fetched_rows() {
     assert_eq!(first["capped"], true);
     assert_eq!(first["rows_held_back"], Value::Null);
     assert_eq!(first["rows_held_back_exact"], false);
+    assert!(
+        first["rows_held_back_error"]
+            .as_str()
+            .unwrap()
+            .contains("count boom"),
+        "{first}"
+    );
     assert_eq!(results[1]["rows"], json!([[2]]));
     assert_eq!(results[1]["capped"], false);
     assert_eq!(results[1]["rows_held_back_exact"], true);
+    assert!(
+        results[1].get("rows_held_back_error").is_none(),
+        "{results:?}"
+    );
 
     // Early failure within the fetched rows: statement errors and exits 1.
     let out = query(dir.path(), &["--limit", "10", "SELECT n FROM fails_early"]);

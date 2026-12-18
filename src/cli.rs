@@ -1083,12 +1083,13 @@ pub enum SqlCmd {
     /// there. Each statement runs once in a bounded pass, counting up to 100000
     /// rows past `--limit` (`rows_held_back_exact` is false when the count hits
     /// that bound, making `rows_held_back` a lower bound, or when counting fails
-    /// after the returned rows were fetched, leaving `rows_held_back` null while
-    /// keeping the rows). Before anything runs, DuckDB reads the whole text, and a
-    /// text holding anything but SELECTs is refused whole. A statement that fails
-    /// while running gives its error in its place and the others are kept; the
-    /// command then exits 1. A SELECT may read the files and URLs it names; the
-    /// database is opened read-only, so nothing here changes it.
+    /// after the returned rows were fetched, leaving `rows_held_back` null with
+    /// `rows_held_back_error` explaining why while keeping the rows). Before
+    /// anything runs, DuckDB reads the whole text, and a text holding anything but
+    /// SELECTs is refused whole. A statement that fails while fetching its rows
+    /// gives its error in its place and the others are kept; the command then
+    /// exits 1. A SELECT may read the files and URLs it names; the database is
+    /// opened read-only, so nothing here changes it.
     Query {
         /// One or more SELECT statements, as typed.
         #[arg(allow_hyphen_values = true)]
