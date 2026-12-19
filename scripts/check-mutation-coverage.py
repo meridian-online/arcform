@@ -1357,8 +1357,8 @@ _NOT_A_LITERAL = re.compile(r"\b(struct|enum|union|trait|impl|mod|fn)\b")
 _FIELD_LINE = re.compile(r"^(\s*)(?:r#)?[a-z_][A-Za-z0-9_]*\s*:(?!:)\s*")
 # Values `Default::default()` already equals for their type: replacing them
 # changes nothing a test could see, so the mutant is equivalent by construction.
-# Any `Type::default()` is skipped: a struct field takes no coercion, so `Type`
-# is the field's type and the mutant calls the same method.  `Type::new()` is
+# Any `Type::default()` is skipped: short of an unsizing coercion, `Type` is the
+# field's type and the mutant calls the same method.  `Type::new()` is
 # skipped only for the std and indexmap types whose empty constructor is their
 # `Default`; a user type's `new()` may differ from its `Default`.
 TRIVIAL_FIELD_VALUE = re.compile(
@@ -1371,6 +1371,26 @@ TRIVIAL_FIELD_VALUE = re.compile(
     r"|PathBuf|OsString)"
     r"(?:::<[^()]*>)?::new\(\)"
 )
+
+
+# Wrappers whose `Default` holds the default of what they wrap, so
+# `RefCell::new(Seen::default())` and `AtomicU32::new(0)` equal their default.
+_DEFAULT_WRAPPER = re.compile(
+    r"(?:(?:std::)?(?:cell::|sync::(?:atomic::)?|rc::|boxed::)?)"
+    r"(?:RefCell|Cell|Mutex|RwLock|Rc|Arc|Box|Atomic[A-Za-z0-9]+)(?:::<[^()]*>)?::new\((.*)\)"
+)
+
+
+def _trivial_field_value(value: str) -> bool:
+    """Does `value` already equal `Default::default()` for its field's type?"""
+    for _ in range(4):
+        if TRIVIAL_FIELD_VALUE.fullmatch(value):
+            return True
+        wrapped = _DEFAULT_WRAPPER.fullmatch(value)
+        if wrapped is None:
+            return False
+        value = wrapped.group(1).strip()
+    return False
 
 
 def _struct_literal_at(lines, masks, i: int) -> bool:
@@ -1452,7 +1472,7 @@ def op_field_default(lines, masks, i, path, fn) -> list[Mutant]:
             return []
     value_start = m.end()
     value = line[value_start:value_end].strip()
-    if not value or TRIVIAL_FIELD_VALUE.fullmatch(value):
+    if not value or _trivial_field_value(value):
         return []
     # A string value is masked, so the last code column can sit before it.
     if value_end <= value_start or not _balanced(line, mask, value_start, value_end):

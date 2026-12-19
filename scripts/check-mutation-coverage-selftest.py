@@ -401,6 +401,9 @@ def _() -> None:
         "IoInfo::default()",
         "Self::default()",
         "PathBuf::new()",
+        "RefCell::new(Seen::default())",
+        "AtomicU32::new(0)",
+        "Arc::new(Mutex::new(Vec::new()))",
     ):
         one = f"fn f() -> Pair {{\n    Pair {{\n        seen: {trivial},\n    }}\n}}\n"
         offered = [m for m in mc.generate("src/x.rs", one, {2}) if m.operator == "FIELD_DEFAULT"]
@@ -434,6 +437,9 @@ def _() -> None:
     one = "fn f() -> Pair {\n    Pair {\n        seen: Registry::new(),\n    }\n}\n"
     offered = [m for m in mc.generate("src/x.rs", one, {2}) if m.operator == "FIELD_DEFAULT"]
     check("a user type's `new()` is not assumed to be its default", len(offered) == 1, offered)
+    one = "fn f() -> Pair {\n    Pair {\n        seen: RefCell::new(Registry::new()),\n    }\n}\n"
+    offered = [m for m in mc.generate("src/x.rs", one, {2}) if m.operator == "FIELD_DEFAULT"]
+    check("nor when a wrapper holds it", len(offered) == 1, offered)
     check(
         "a last field with no comma keeps none",
         got[20].after == "        total: Default::default()\n",
