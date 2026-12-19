@@ -13210,30 +13210,38 @@ mod tests {
     /// lists them. DuckDB writes the map into the footer in the order given, so an
     /// unordered map would move the file's bytes between runs and destroy the
     /// reproducibility `order_by` exists to provide.
+    ///
+    /// Eight keys, so a map with no order (a `HashMap`) lands on the sorted order
+    /// about once in 40,320 runs rather than half the time, as two keys did.
     #[test]
     fn parquet_export_metadata_emits_in_sorted_key_order() {
-        let declared_forwards =
-            pq_cfg("input: t\ndest: o.parquet\nmetadata:\n  aaa: '1'\n  zzz: '2'");
-        let declared_backwards =
-            pq_cfg("input: t\ndest: o.parquet\nmetadata:\n  zzz: '2'\n  aaa: '1'");
-        let forwards = parquet_export_sql(
-            &declared_forwards,
-            &declared_forwards.metadata,
-            Path::new("/tmp/o.parquet"),
-        );
-        let backwards = parquet_export_sql(
-            &declared_backwards,
-            &declared_backwards.metadata,
-            Path::new("/tmp/o.parquet"),
-        );
-        assert_eq!(
-            forwards, backwards,
-            "declaration order must not reach the statement"
-        );
-        assert!(
-            forwards.contains("KV_METADATA {'aaa': '1', 'zzz': '2'}"),
-            "entries must be sorted by key; got: {forwards}"
-        );
+        const KEYS: [&str; 8] = ["aaa", "bbb", "ccc", "ddd", "eee", "fff", "ggg", "hhh"];
+        let metadata_block = |keys: &[&str]| -> String {
+            keys.iter()
+                .map(|k| format!("\n  {k}: '{k}'"))
+                .collect::<String>()
+        };
+        let mut backwards = KEYS;
+        backwards.reverse();
+        let scrambled = ["eee", "aaa", "hhh", "ccc", "ggg", "bbb", "fff", "ddd"];
+        let sorted_entries = KEYS
+            .iter()
+            .map(|k| format!("'{k}': '{k}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let expected = format!("KV_METADATA {{{sorted_entries}}}");
+        for declared in [&KEYS[..], &backwards[..], &scrambled[..]] {
+            let cfg = pq_cfg(&format!(
+                "input: t\ndest: o.parquet\nmetadata:{}",
+                metadata_block(declared)
+            ));
+            let sql = parquet_export_sql(&cfg, &cfg.metadata, Path::new("/tmp/o.parquet"));
+            assert!(
+                sql.contains(&expected),
+                "entries must be sorted by key whatever the declaration order \
+                 ({declared:?}); got: {sql}"
+            );
+        }
     }
 
     /// A pipeline DB with a two-column table, for the byte-level tests below.
