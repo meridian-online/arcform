@@ -45,11 +45,14 @@ Exit 0 all cases passed · 1 at least one failed · 3 the harness could not run.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True  # see the pyc trap note below
@@ -1173,6 +1176,315 @@ def _() -> None:
     check("failed summed", run.failed == 1, run.failed)
     check("ignored summed, a line without it read as none", run.ignored == 10, run.ignored)
     check("and printed beside them", mc.baseline_line(run) == "12 passed, 1 failed, 10 ignored")
+
+
+@case("each suite run has HOME at a scratch folder it removes, the toolchain kept")
+def _() -> None:
+    # A mutant that drops arc's data-folder variable sends each arc the tests
+    # spawn to the home directory.  Run under the developer's own HOME, that
+    # leaves keyed databases in their ~/.arcform naming test folders long gone.
+    # The caller's HOME here is itself a stand-in, so a regression writes into a
+    # temporary folder and never into the real home.
+    script = (
+        "import json, os, pathlib, subprocess, sys, time\n"
+        "home = pathlib.Path(os.environ['HOME'])\n"
+        "ext = home / '.duckdb' / 'extensions' / 'v9' / 'httpfs.duckdb_extension'\n"
+        "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+        "    'HOME': str(home),\n"
+        "    'CARGO_HOME': os.environ['CARGO_HOME'],\n"
+        "    'RUSTUP_HOME': os.environ['RUSTUP_HOME'],\n"
+        "    'extension': ext.is_file() and ext.read_text(),\n"
+        "    'linked': (ext.parent / 'json.duckdb_extension').is_file()\n"
+        "        and (ext.parent / 'json.duckdb_extension').read_text(),\n"
+        "    'secrets': (home / '.duckdb' / 'stored_secrets').exists(),\n"
+        "}))\n"
+        "(home / '.arcform').mkdir()\n"
+        "(home / '.arcform' / 'left.duckdb').write_text('x')\n"
+        "if sys.argv[1] == 'hang':\n"
+        "    # A grandchild in the same group, as a test binary or an arc it\n"
+        "    # started would be, that writes into HOME after the timeout.  Its\n"
+        "    # output goes elsewhere, so nothing waits on it to close a pipe.\n"
+        "    subprocess.Popen([sys.executable, '-c',\n"
+        "        'import os, pathlib, time; time.sleep(2); '\n"
+        "        'p = pathlib.Path(os.environ[\"HOME\"]) / \".arcform\"; '\n"
+        "        'p.mkdir(parents=True, exist_ok=True); (p / \"late.duckdb\").write_text(\"x\")'],\n"
+        "        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "    # Partial libtest output on stdout alone, stderr left empty.\n"
+        "    print('test result: ok. 3 passed; 0 failed; 1 ignored', flush=True)\n"
+        "    time.sleep(30)\n"
+        "sys.exit(int(sys.argv[1]) if sys.argv[1] != 'hang' else 0)\n"
+    )
+    saved = {k: os.environ.get(k) for k in ("HOME", "CARGO_HOME", "RUSTUP_HOME")}
+    with tempfile.TemporaryDirectory() as tmp:
+        caller = Path(tmp) / "caller-home"
+        # The version folder is a relative link into a cache beside it, as an
+        # installation may be laid out; it must still resolve in the scratch home.
+        cache = caller / ".duckdb" / "extension-cache" / "v9"
+        cache.mkdir(parents=True)
+        (caller / ".duckdb" / "extensions").mkdir()
+        (caller / ".duckdb" / "extensions" / "v9").symlink_to(Path("..") / "extension-cache" / "v9")
+        installed = cache / "httpfs.duckdb_extension"
+        installed.write_text("staged")
+        # And one extension file is itself a relative link to a cache outside
+        # the extensions folder.
+        (caller / ".duckdb" / "blobs").mkdir()
+        (caller / ".duckdb" / "blobs" / "json").write_text("linked file")
+        (cache / "json.duckdb_extension").symlink_to(
+            Path("..") / ".." / "blobs" / "json"
+        )
+        (caller / ".duckdb" / "stored_secrets").mkdir()
+        os.environ["HOME"] = str(caller)
+        os.environ.pop("CARGO_HOME", None)
+        os.environ.pop("RUSTUP_HOME", None)
+        try:
+            for outcome, timeout in (("0", 30), ("1", 30), ("hang", 1)):
+                report = Path(tmp) / f"report-{outcome}.json"
+                run = mc.run_suite(
+                    Path(tmp), [sys.executable, "-c", script, outcome, str(report)], timeout
+                )
+                time.sleep(3 if outcome == "hang" else 0)
+                check(f"{outcome}: the run reported", report.is_file(), run.exit_code)
+                seen = json.loads(report.read_text())
+                home = Path(seen["HOME"])
+                check(f"{outcome}: HOME is not the caller's", home != caller, home)
+                check(f"{outcome}: the scratch folder is gone", not home.exists(), home)
+                check(
+                    f"{outcome}: the caller's home is untouched",
+                    not (caller / ".arcform").exists(),
+                    sorted(p.name for p in caller.iterdir()),
+                )
+                check(
+                    f"{outcome}: CARGO_HOME and RUSTUP_HOME are the real toolchain's",
+                    (seen["CARGO_HOME"], seen["RUSTUP_HOME"])
+                    == (str(caller / ".cargo"), str(caller / ".rustup")),
+                    seen,
+                )
+                check(
+                    f"{outcome}: the installed DuckDB extensions are there",
+                    seen["extension"] == "staged",
+                    seen["extension"],
+                )
+                check(
+                    f"{outcome}: a linked extension file reads through",
+                    seen["linked"] == "linked file",
+                    seen["linked"],
+                )
+                check(f"{outcome}: stored secrets are not", not seen["secrets"], seen)
+                check(
+                    f"{outcome}: the verdict inputs are unchanged",
+                    (run.exit_code, run.timed_out)
+                    == {"0": (0, False), "1": (1, False), "hang": (124, True)}[outcome],
+                    (run.exit_code, run.timed_out),
+                )
+            check(
+                "a timed-out run keeps the output it printed",
+                (run.passed, run.ignored) == (3, 1),
+                (run.passed, run.ignored),
+            )
+            check("the staged extension survives", installed.read_text() == "staged")
+            # A file where the extensions folder should be stages nothing and
+            # says so, rather than starting a suite with no extensions.
+            other = Path(tmp) / "other-home"
+            (other / ".duckdb").mkdir(parents=True)
+            (other / ".duckdb" / "extensions").write_text("not a folder")
+            os.environ["HOME"] = str(other)
+            try:
+                mc.run_suite(Path(tmp), [sys.executable, "-c", "pass"], 30)
+            except mc.Harness as exc:
+                check("an extensions file is named", "not a folder" in str(exc), exc)
+            else:
+                check("an extensions file is a setup error", False)
+            finally:
+                os.environ["HOME"] = str(caller)
+            # No usable temporary folder, and no home to stand in for: both are
+            # setup errors (exit 3), never the survivor code a traceback gives.
+            shared, mc.tempfile.tempdir = mc.tempfile.tempdir, str(Path(tmp) / "absent")
+            try:
+                mc.run_suite(Path(tmp), [sys.executable, "-c", "pass"], 30)
+            except mc.Harness as exc:
+                check("a missing temporary folder says so", "scratch home" in str(exc), exc)
+            else:
+                check("a missing temporary folder is a setup error", False)
+            finally:
+                mc.tempfile.tempdir = shared
+            # Path.home's own descriptor, put back as it was found.
+            owner = next(c for c in Path.__mro__ if "home" in vars(c))
+            home_of = vars(owner)["home"]
+
+            def no_home() -> Path:
+                raise RuntimeError("Could not determine home directory.")
+
+            mc.Path.home = staticmethod(no_home)
+            try:
+                mc.run_suite(Path(tmp), [sys.executable, "-c", "pass"], 30)
+            except mc.Harness as exc:
+                check("an unknown home says so", "home directory" in str(exc), exc)
+            else:
+                check("an unknown home is a setup error", False)
+            finally:
+                if owner is Path:
+                    Path.home = home_of
+                else:
+                    del Path.home
+            try:
+                mc.run_suite(Path(tmp), [str(Path(tmp) / "no-such-cargo")], 30)
+            except mc.Harness as exc:
+                check("a command that cannot start names itself", "no-such-cargo" in str(exc), exc)
+            else:
+                check("a command that cannot start is a setup error", False)
+            # A read-only extensions folder is copied with its modes, and the
+            # scratch home must still be removed; an unreadable one is a setup
+            # error, not a crash.
+            installed.parent.chmod(0o555)
+            try:
+                report = Path(tmp) / "report-readonly.json"
+                run = mc.run_suite(
+                    Path(tmp), [sys.executable, "-c", script, "0", str(report)], 30
+                )
+                home = Path(json.loads(report.read_text())["HOME"])
+                check("a read-only extensions folder is still removed", not home.exists(), home)
+                check("and the caller's keeps its mode", installed.parent.stat().st_mode & 0o777 == 0o555)
+                # A file that cannot be read, injected so the case holds as root.
+                def unreadable(src: str, dst: str) -> None:
+                    raise PermissionError(13, "Permission denied", src)
+
+                linked = mc._link_or_copy
+                mc._link_or_copy = unreadable
+                # Scratch homes go to a folder of this case's own, so another
+                # gate running beside it cannot look like a leak.
+                private = Path(tmp) / "scratch"
+                private.mkdir()
+                shared, mc.tempfile.tempdir = mc.tempfile.tempdir, str(private)
+                try:
+                    mc.run_suite(Path(tmp), [sys.executable, "-c", "pass"], 30)
+                except mc.Harness as exc:
+                    check("an unreadable one names its folder", "could not stage" in str(exc), exc)
+                else:
+                    check("an unreadable extensions folder is a setup error", False)
+                finally:
+                    mc._link_or_copy = linked
+                    mc.tempfile.tempdir = shared
+                left = list(private.iterdir())
+                check("and leaves no scratch home behind", not left, left)
+            finally:
+                installed.parent.chmod(0o755)
+            os.environ["CARGO_HOME"] = "/elsewhere/cargo"
+            env = mc.scratch_environment(Path("/scratch"))
+            check(
+                "a CARGO_HOME the caller set is kept",
+                env["CARGO_HOME"] == "/elsewhere/cargo",
+                env.get("CARGO_HOME"),
+            )
+            check("and HOME still moves", env["HOME"] == "/scratch", env["HOME"])
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+
+@case("a timed-out run returns when a descendant in its own group holds its output open")
+def _() -> None:
+    # A shell test starts arc in a process group of its own; a mutant that stops
+    # it exiting leaves it holding the suite's pipes after the group is killed.
+    script = (
+        "import pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+        "                         start_new_session=True)\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid))\n"
+        "# Partial libtest output on stderr alone, stdout left empty.\n"
+        "print('test result: ok. 2 passed; 0 failed', file=sys.stderr, flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    saved = mc.AFTER_KILL_SECONDS
+    mc.AFTER_KILL_SECONDS = 1
+    real_home = os.environ.get("HOME")
+    with tempfile.TemporaryDirectory() as tmp:
+        # An empty stand-in home, so staging the real extensions takes no time.
+        os.environ["HOME"] = tmp
+        pid_file = Path(tmp) / "pid"
+        started = time.monotonic()
+        try:
+            run = mc.run_suite(Path(tmp), [sys.executable, "-c", script, str(pid_file)], 1)
+        finally:
+            mc.AFTER_KILL_SECONDS = saved
+            if real_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = real_home
+            if pid_file.is_file():
+                try:
+                    os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        elapsed = time.monotonic() - started
+        check("the descendant started", pid_file.is_file())
+    check("it returned well before the descendant's 60s", elapsed < 15, f"{elapsed:.1f}s")
+    check("as a timeout", (run.exit_code, run.timed_out) == (124, True), run.exit_code)
+    check("keeping the output that arrived", run.passed == 2, run.passed)
+
+
+@case("a gate sent SIGTERM mid-run stops its suite and removes the scratch home")
+def _() -> None:
+    # The suite runs in a session of its own, so the signal does not reach it;
+    # the gate has to unwind through its own cleanup and kill the suite's group.
+    with tempfile.TemporaryDirectory() as tmp:
+        report = Path(tmp) / "home"
+        suite = (
+            "import json, os, pathlib, sys, time\n"
+            "pathlib.Path(sys.argv[1]).write_text(\n"
+            "    json.dumps({'home': os.environ['HOME'], 'pid': os.getpid()}))\n"
+            "time.sleep(60)\n"
+        )
+        driver = (
+            "import importlib.util, sys\n"
+            "from pathlib import Path\n"
+            "spec = importlib.util.spec_from_file_location('mc', sys.argv[1])\n"
+            "mc = importlib.util.module_from_spec(spec)\n"
+            "sys.modules['mc'] = mc\n"
+            "spec.loader.exec_module(mc)\n"
+            "mc.exit_on_termination()\n"
+            "mc.run_suite(Path(sys.argv[2]), [sys.executable, '-c', sys.argv[3], sys.argv[4]], 60)\n"
+        )
+        # An empty stand-in home, so staging the real extensions takes no time.
+        caller = Path(tmp) / "caller-home"
+        caller.mkdir()
+        gate = subprocess.Popen(
+            [sys.executable, "-B", "-c", driver, str(GATE), tmp, suite, str(report)],
+            env=dict(os.environ, HOME=str(caller)),
+        )
+        pid = None
+        try:
+            deadline = time.monotonic() + 20
+            while not report.is_file() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            time.sleep(0.2)
+            check("the suite started", report.is_file())
+            seen = json.loads(report.read_text())
+            home, pid = seen["home"], seen["pid"]
+            gate.send_signal(signal.SIGTERM)
+            try:
+                code = gate.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                code = None
+            time.sleep(0.5)
+            try:
+                os.kill(pid, 0)
+                alive = True
+            except ProcessLookupError:
+                alive = False
+        finally:
+            if gate.poll() is None:
+                gate.kill()
+            if pid is not None:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        check("the gate exits as terminated", code == 128 + signal.SIGTERM, code)
+        check("the suite is stopped", not alive, pid)
+        check("the scratch home is removed", not Path(home).exists(), home)
 
 
 @case("a kill is attributed to a test, the compiler or a timeout")
