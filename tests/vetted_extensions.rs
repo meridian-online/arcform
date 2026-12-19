@@ -3473,6 +3473,74 @@ fn the_record_gives_the_duckdb_the_steps_ran_on_beside_the_library_arc_is_linked
         assert!(engine[key].is_null(), "{key}: {engine}");
     }
     assert_eq!(engine["arc"], env!("CARGO_PKG_VERSION"));
+
+    // A Protocol of command steps whose only SQL is a hook runs that SQL on DuckDB, so it is
+    // asked, and its record names the DuckDB the hook ran on.
+    let hooked = Protocol::with(
+        "name: vetted\ndb: vetted.duckdb\nsteps:\n  - name: c\n    command: echo hi\nhooks:\n  on_success:\n    name: notify\n    sql: models/notify.sql\n",
+        &[("models/notify.sql".to_string(), "SELECT 1;\n")],
+    );
+    let run = hooked.run_on(REPORTS_V202, &[]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        run.engine_calls.iter().any(|call| is_report(call)),
+        "DuckDB was asked: {:?}",
+        run.engine_calls
+    );
+    let engine = &hooked.record()["run"]["engine"];
+    assert_eq!(engine["duckdb_cli"], "v2.0.2", "{engine}");
+    assert_eq!(engine["platform"], "fake_amd64", "{engine}");
+    assert_eq!(engine["extensions"], serde_json::json!([]), "{engine}");
+}
+
+/// The run log names the build of each extension the SQL installs as the `on_exit` hook left
+/// it: a hook that installs an extension by name, as `FORCE INSTALL` or `UPDATE EXTENSIONS`
+/// can replace a build, is recorded with the file it left and the version DuckDB then reports,
+/// not the ones the steps left. The fake engine writes a new build over the file, and the
+/// version it reports for it, when it runs the hook's SQL.
+#[test]
+fn the_record_names_the_build_an_on_exit_hook_installs() {
+    let protocol = Protocol::with(
+        "name: rec\ndb: rec.duckdb\nsteps:\n  - name: s\n    sql: models/s.sql\nhooks:\n  on_exit:\n    name: refresh\n    sql: models/refresh.sql\n",
+        &[
+            ("models/s.sql".to_string(), "CREATE TABLE t AS SELECT 1;\n"),
+            (
+                "models/refresh.sql".to_string(),
+                "FORCE INSTALL zipfs FROM community;\n",
+            ),
+        ],
+    );
+    let root = protocol.root.path();
+    let (zipfs, version) = (
+        root.join("zipfs.duckdb_extension"),
+        root.join("zipfs.version"),
+    );
+    fs::write(&zipfs, b"the build before the hook").unwrap();
+    let before = sha256(&zipfs);
+    fs::write(&version, "v2.0.0").unwrap();
+    let run = protocol.run_on(
+        &format!(
+            "case \"$1\" in\n\
+             --version) echo 'v2.0.0 (fake) 0000000000' ;;\n\
+             -noheader) case \"$4\" in *'version()'*) printf 'arc-answer:version\\tv2.0.0\\narc-answer:platform\\tlinux_amd64\\narc-answer:extension\\tzipfs\\tcommunity\\t%s\\t{0}\\n' \"$(cat '{1}')\" ;; esac ;;\n\
+             esac\n\
+             case \"$3\" in */models/refresh.sql) printf 'the build the hook installed' > '{0}'; printf 'v2.0.1' > '{1}' ;; esac\n",
+            zipfs.display(),
+            version.display()
+        ),
+        &[],
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let after = sha256(&zipfs);
+    assert_ne!(after, before, "the hook replaced the build");
+    let extensions = &protocol.record()["run"]["engine"]["extensions"];
+    assert_eq!(
+        *extensions,
+        serde_json::json!([
+            { "name": "zipfs", "repository": "community", "version": "v2.0.1", "sha256": after },
+        ]),
+        "the build the hook left"
+    );
 }
 
 /// The Protocols in [`recording_what_duckdb_does_not_give_changes_nothing_about_the_run`]:
