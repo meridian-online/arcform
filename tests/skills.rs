@@ -1057,6 +1057,38 @@ fn strip_ansi(s: &str) -> String {
         .into_owned()
 }
 
+/// macOS strips `DYLD_*` variables when it starts `/bin/sh`, a protected binary, so an
+/// `arc` linked against `@rpath/libduckdb.dylib` and started from an example script would
+/// not find the library a development build points `DYLD_LIBRARY_PATH` at. Cargo also fills
+/// `DYLD_FALLBACK_LIBRARY_PATH` from the link search path. `forward_dyld_across_sh` carries
+/// both into `sh` under names macOS leaves alone, and `RESTORE_DYLD`, put at the top of the
+/// script, exports them again under their own names before the example runs.
+fn forward_dyld_across_sh(sh: &mut Command) {
+    for (var, helper) in [
+        ("DYLD_LIBRARY_PATH", "ARC_TEST_DYLD_LIBRARY_PATH"),
+        (
+            "DYLD_FALLBACK_LIBRARY_PATH",
+            "ARC_TEST_DYLD_FALLBACK_LIBRARY_PATH",
+        ),
+    ] {
+        match std::env::var_os(var) {
+            Some(v) => sh.env(helper, v),
+            None => sh.env_remove(helper),
+        };
+    }
+}
+
+const RESTORE_DYLD: &str = "\
+if [ -n \"${ARC_TEST_DYLD_LIBRARY_PATH+x}\" ]; then
+    export DYLD_LIBRARY_PATH=\"$ARC_TEST_DYLD_LIBRARY_PATH\"
+    unset ARC_TEST_DYLD_LIBRARY_PATH
+fi
+if [ -n \"${ARC_TEST_DYLD_FALLBACK_LIBRARY_PATH+x}\" ]; then
+    export DYLD_FALLBACK_LIBRARY_PATH=\"$ARC_TEST_DYLD_FALLBACK_LIBRARY_PATH\"
+    unset ARC_TEST_DYLD_FALLBACK_LIBRARY_PATH
+fi
+";
+
 fn check_examples(docs: &[Doc]) -> Vec<String> {
     let mut errors = Vec::new();
     let bin = tempfile::tempdir().unwrap();
@@ -1145,9 +1177,11 @@ fn check_examples(docs: &[Doc]) -> Vec<String> {
             let work = tempfile::tempdir().unwrap();
             let cwd = work.path().join("protocol");
             copy_dir(&source, &cwd);
-            let out = Command::new("sh")
+            let mut sh = Command::new("sh");
+            forward_dyld_across_sh(&mut sh);
+            let out = sh
                 .arg("-c")
-                .arg(format!("set -e\n{}", b.body))
+                .arg(format!("{RESTORE_DYLD}set -e\n{}", b.body))
                 .current_dir(&cwd)
                 .env("PATH", &path)
                 .env("ARCFORM_HISTORY_DIR", work.path().join("history"))
