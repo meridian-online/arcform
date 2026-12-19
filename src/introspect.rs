@@ -2451,41 +2451,56 @@ mod tests {
     #[test]
     fn the_reader_mapping_cases_are_read_by_the_same_rules_under_either_reader() {
         use AssetKind::{File, Pattern, Table};
-        // Each step, what it reads with the kind of each, and the table it makes.
+        // Each step, what it reads with the kind of each, the table it makes, and the
+        // table functions it calls that arc cannot read.
         type Case = (
             &'static str,
             &'static [(&'static str, AssetKind)],
             &'static str,
+            &'static [&'static str],
         );
-        let cases: [Case; 6] = [
+        let cases: [Case; 8] = [
             // Each path in a list is a file the reader reads.
             (
                 recorded_steps::READ_JSON_LIST,
                 &[("a.json", File), ("b.json", File)],
                 "j",
+                &[],
             ),
             // A named argument's string is an option, not a path.
-            (recorded_steps::READ_CSV_NAMED, &[("x.csv", File)], "c"),
+            (recorded_steps::READ_CSV_NAMED, &[("x.csv", File)], "c", &[]),
             (
                 recorded_steps::STRING_ARGUMENT,
                 &[("data/in.parquet", File)],
                 "p",
+                &[],
             ),
             // A call with no string or quoted name is a table macro, read under its name.
             (
                 recorded_steps::EXPRESSION_ARGUMENT,
                 &[("recent", Table)],
                 "w",
+                &[],
             ),
+            // A string inside an expression, or inside a list, names something the call
+            // reads that arc cannot see, so the call is listed and not read as a table.
+            (
+                recorded_steps::EXPRESSION_WITH_STRING,
+                &[],
+                "e",
+                &["my_ext_fit"],
+            ),
+            (recorded_steps::LIST_ARGUMENT, &[], "l", &["my_ext_fit"]),
             // A table is named in lower case, quoted or not.
             (
                 recorded_steps::MIXED_CASE,
                 &[("mytable", Table), ("other", Table)],
                 "out",
+                &[],
             ),
-            (recorded_steps::GLOB, &[("data/*.csv", Pattern)], "d"),
+            (recorded_steps::GLOB, &[("data/*.csv", Pattern)], "d", &[]),
         ];
-        for (sql, inputs, output) in cases {
+        for (sql, inputs, output, unread) in cases {
             let read = read_by_duckdb(sql);
             assert_eq!(read, read_by_sqlparser(sql), "{sql}");
             assert_eq!(read.len(), 1, "{sql}");
@@ -2495,7 +2510,11 @@ mod tests {
                 assert_eq!(read[0].kinds.get(*name), Some(kind), "{name} in {sql}");
             }
             assert_eq!(read[0].outputs, set(&[output]), "produces of {sql}");
-            assert_eq!(read[0].unread_table_functions, set(&[]), "{sql}");
+            assert_eq!(
+                read[0].unread_table_functions,
+                set(unread),
+                "unread functions of {sql}"
+            );
         }
     }
 
