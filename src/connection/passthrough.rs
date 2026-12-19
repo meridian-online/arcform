@@ -168,6 +168,11 @@ pub(crate) fn extract_passthrough_query(
 /// `MERGE` as its body (`WITH x AS (...) DELETE FROM t` parses as a query), the same in
 /// any CTE or subquery at any depth (`WITH d AS (DELETE ... RETURNING *) SELECT ...`), or
 /// a `SELECT ... INTO`, which creates a table on the connection.
+/// Whether `query` writes anywhere inside it, as [`refuse_writes`] finds.
+pub(crate) fn query_writes(query: &Query) -> bool {
+    query.visit(&mut FindWrite).is_break()
+}
+
 fn refuse_writes(step_name: &str, query: &Query) -> Result<()> {
     match query.visit(&mut FindWrite) {
         ControlFlow::Continue(()) => Ok(()),

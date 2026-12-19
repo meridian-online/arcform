@@ -71,12 +71,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # umap_project.py runs under `uv` with umap-learn, numpy and DuckDB — none of
-      # which this runner has, and the end-to-end tests that would exercise it skip
-      # here for exactly that reason. So the script imports those three INSIDE
+      # which this runner has; the end-to-end tests that exercise it run only in the
+      # build job, which installs `uv`. So the script imports those three INSIDE
       # `main()`, and the half above them that decides things — which column types can
       # be placed on a map, how many features each contributes, the SQL quoting — is
-      # importable and tested with the standard library alone. Without this step every
-      # line of that script is invisible to CI.
+      # importable and tested with the standard library alone, here, in seconds.
       - name: umap_project tests
         run: python3 operators/umap_project/test_umap_project.py
       # splink.py is the same shape: Splink, DuckDB and pyarrow arrive under `uv`, so the
@@ -460,6 +459,13 @@ jobs:
 
       - name: frictionless_validate through arc
         run: cargo test --workspace --test frictionless_validate -- --include-ignored
+
+      # `umap_project` driven through `arc run`: real projections under `uv`, whose
+      # umap-learn set the persisted-fit step above has already resolved. Its tests
+      # are #[ignore]d so a machine without `uv` reports them as ignored rather than
+      # as passes; this step is where they run.
+      - name: umap_project through arc
+        run: cargo test --workspace --test umap_project -- --include-ignored
 
       # tests/text_embed.rs and tests/text_embed_parity.rs carry #[ignore]d tests that
       # need a built subtoken extension, which this runner does not stage — and,

@@ -153,7 +153,7 @@ Through these tools an agent can start a Protocol, look at its tables, query the
 | `sql_query` | Run SELECT statements against a Protocol's database, read-only, and return the rows. |
 | `sql_recognise` | Say what arc reads a SQL statement as: an operation it holds, or none. |
 | `sql_record` | Record a SQL statement as a new step. Runs nothing. |
-| `sql_rewrite` | Rewrite an existing SQL step's model in place: a statement arc reads as an operation keeps the generated header, anything else (a script of several statements included) becomes your own SQL. The replaced text stays in history. Runs nothing. |
+| `sql_rewrite` | Rewrite an existing SQL step's model in place: a statement arc reads as an operation keeps the generated header, anything else (a script of several statements included) becomes your own SQL. A check or measure step's query is rewritten in place as typed. The replaced text stays in history. Runs nothing. |
 | `operation_describe` | List the SQL operations arc holds, or describe what one takes. |
 | `operation_search` | Find the SQL operations and explorer-facing operators a word names, such as `keep only`, `fill_null` or `write_parquet`, best first, with each hit's `kind` (`operation` for `operation_record`, `operator` for `operator_record`) and how it matched. |
 | `operation_record` | Record an operation, such as `filter-rows`, as a new step. Runs nothing. |

@@ -381,7 +381,7 @@ pub enum Commands {
     /// (update an existing operator step's `with:` and optional `description:`
     /// in place, preserving surrounding manifest comments), `sql_recognise` (what arc reads a SQL statement as),
     /// `sql_record` (record a SQL statement as a step of a Protocol),
-    /// `sql_rewrite` (rewrite an existing SQL step's model in place),
+    /// `sql_rewrite` (rewrite an existing SQL, check or measure step's file in place),
     /// `protocol_create` (make a new Protocol, as `arc create-protocol` does),
     /// `protocol_read` (read a Protocol without running it),
     /// `protocol_spec` (read a Protocol's `arcform.yaml` and optionally its SQL models without running it),
@@ -1062,14 +1062,15 @@ pub enum SqlCmd {
     /// current text, edited: arc's header, its operation-emitted `LOAD` lines
     /// and its `CREATE OR REPLACE TABLE` line are read off first. DuckDB parses
     /// the SQL before anything is written; the file is replaced atomically and
-    /// the text it held is kept in its history. Runs nothing; `arc run` runs the
-    /// step.
+    /// the text it held is kept in its history. A `check:` or `measure:` step's
+    /// file is rewritten in place too, as typed, once it parses as one query.
+    /// Runs nothing; `arc run` runs the step.
     Rewrite {
         /// The new SQL: one statement or a script of several, as typed.
         #[arg(allow_hyphen_values = true)]
         sql: String,
 
-        /// The name of the SQL step whose model is rewritten.
+        /// The name of the SQL, check or measure step whose file is rewritten.
         #[arg(long)]
         step: String,
 
@@ -4567,7 +4568,10 @@ fn sql_rewrite(
     let kind = match &rewritten.operation {
         Some((operation, Some(on))) => format!("{operation} on {on}"),
         Some((operation, None)) => (*operation).to_string(),
-        None => "a SQL step of your own".to_string(),
+        None => match rewritten.query_kind {
+            Some(query_kind) => format!("its {query_kind} query"),
+            None => "a SQL step of your own".to_string(),
+        },
     };
     if rewritten.changed {
         writeln!(

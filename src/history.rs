@@ -272,7 +272,7 @@ pub const VERSIONS_FILENAME: &str = "protocol-versions.jsonl";
 /// The name the version history had before it was [`VERSIONS_FILENAME`]. A
 /// folder holding only this file still has its versions read from it, and the
 /// next version recorded in the folder renames it.
-const OLD_VERSIONS_FILENAME: &str = "arcform-log.txt";
+pub(crate) const OLD_VERSIONS_FILENAME: &str = "arcform-log.txt";
 
 /// The version history of the protocol folder `folder` as the place a reader
 /// names: the file under its name, or under its old name when only that is there.
@@ -296,9 +296,33 @@ pub(crate) fn read_versions_text(
 ) -> std::result::Result<Option<String>, (PathBuf, std::io::Error)> {
     let read = |name: &str| {
         let path = folder.join(name);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Ok(Some(text)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // Only a regular file in the folder is read. A symbolic link could reach
+        // outside it and is passed over, as the writer passes it over; anything
+        // else (a folder, a FIFO or a device, which could block or never end) is
+        // named as unreadable. The file is opened without following a link and
+        // without blocking, and the opened handle is what is checked and read.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = match options.open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+            Err(e) => return Err((path, e)),
+        };
+        match file.metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err((path, std::io::Error::other("not a regular file"))),
+            Err(e) => return Err((path, e)),
+        }
+        let mut text = String::new();
+        match std::io::Read::read_to_string(&mut file, &mut text) {
+            Ok(_) => Ok(Some(text)),
             Err(e) => Err((path, e)),
         }
     };
@@ -1440,11 +1464,28 @@ fn append_log_line(
     // A rename that fails costs the rename, not the line: a reader reads both names.
     let _ = rename_old_versions_file(folder);
 
-    let mut log = std::fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .open(folder.join(VERSIONS_FILENAME))?;
+    // A log that is a symbolic link could carry the line out of the folder:
+    // the open refuses to follow one, so it gets no line (the caller passes
+    // over the error), as a folder that is no protocol's gets none.
+    let log_path = folder.join(VERSIONS_FILENAME);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut log = options.open(&log_path)?;
+    // A log hard-linked to another file (the spec, say) would carry the line
+    // into that file too: it gets no line, as a linked log gets none.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = log.metadata()?;
+        if !meta.is_file() || meta.nlink() > 1 {
+            return Ok(());
+        }
+    }
     let mut bytes = Vec::new();
     if log.metadata()?.len() > 0 {
         let mut last = [0u8; 1];
@@ -1852,6 +1893,24 @@ fn prune(key_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_version_log_is_passed_over_and_its_target_never_read() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("p");
+        std::fs::create_dir_all(&folder).unwrap();
+        let outside = root.path().join("outside.jsonl");
+        std::fs::write(&outside, "{\"outside\":true}\n").unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join(VERSIONS_FILENAME)).unwrap();
+        assert_eq!(read_versions_text(&folder).unwrap(), None);
+
+        std::fs::write(folder.join(OLD_VERSIONS_FILENAME), "{\"old\":true}\n").unwrap();
+        assert_eq!(
+            read_versions_text(&folder).unwrap().as_deref(),
+            Some("{\"old\":true}\n")
+        );
+    }
 
     fn store() -> (tempfile::TempDir, LocalHistory) {
         let tmp = tempfile::tempdir().unwrap();

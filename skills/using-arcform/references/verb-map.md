@@ -46,7 +46,7 @@ Recording writes the step into `arcform.yaml` (and a model under `models/`) and 
 | --- | --- | --- |
 | Make a new Protocol | `arc create-protocol <dir> --name <name>` | `protocol_create` with `dir`, `name` |
 | Record a SQL statement as a step | `arc sql record "<statement>" --name <step> --description "<why>" --dir <dir>` | `sql_record` with `sql`, `name`, `description`, `dir` |
-| Change the SQL of a step already recorded, in place | `arc sql rewrite "<sql>" --step <step> --dir <dir>` | `sql_rewrite` with `sql`, `step`, `dir` |
+| Change the SQL of a step already recorded (a SQL, check or measure step), in place | `arc sql rewrite "<sql>" --step <step> --dir <dir>` | `sql_rewrite` with `sql`, `step`, `dir` |
 | Record an operation arc holds (such as `filter-rows`) as a step | `arc operation record <long-name> --on <table> --name <step> --arg <key>=<value> --description "<why>" --dir <dir>` | `operation_record` with `operation`, `on`, `name`, `arguments`, `description`, `dir` |
 | Record an operator step (accepts `name` or `name@<semver>`), its `with:` checked against schema and typed config | `arc operator record <operator> --name <step> --with '<json>' --description "<why>" --dir <dir>` | `operator_record` with `operator`, `name`, `with`, `description`, `dir` |
 | Update an existing operator step's `with:` (and optional `description:`) in place, preserving surrounding comments | `arc operator update --step <step> --with '<json>' --description "<why>" --dir <dir>` (omit `--description` to keep existing; pass `--clear-description` to clear) | `operator_update` with `step`, `with`, `description`, `dir` (omit `description` to keep, pass null to clear) |

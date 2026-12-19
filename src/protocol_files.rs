@@ -102,10 +102,16 @@ pub(crate) fn resolves_inside(dir: &Path, path: &Path) -> Result<bool> {
     }
 }
 
-/// Whether `path` may be atomically replaced inside `dir`: allows [`resolves_inside`],
-/// plus a dangling symbolic link at the leaf `path` itself when its parent resolves
-/// inside `dir` (an atomic rename replaces the link without writing to its target).
+/// Whether `path` may be atomically replaced inside `dir`. The replacement is renamed
+/// into `path`'s folder, so that folder must resolve inside `dir` (a linked folder
+/// outside holding a link back in is refused); then `path` itself must resolve inside
+/// [`resolves_inside`], or be a dangling symbolic link (an atomic rename replaces the
+/// link without writing to its target).
 pub(crate) fn resolves_inside_for_replace(dir: &Path, path: &Path) -> Result<bool> {
+    match path.parent() {
+        Some(parent) if resolves_inside(dir, parent)? => {}
+        _ => return Ok(false),
+    }
     if resolves_inside(dir, path)? {
         return Ok(true);
     }
@@ -198,7 +204,7 @@ fn describe_unparsed_check(content: &str) -> String {
 /// Protocol's manifest (a non-runnable `engine:` or a connection's
 /// [`crate::connection::ConnectionType::passthrough_dialect`]) parses it as one
 /// query. Parses in memory without binding or running anything.
-fn not_a_check_in_dir(dir: &Path, content: &str) -> Option<String> {
+pub(crate) fn not_a_check_in_dir(dir: &Path, content: &str) -> Option<String> {
     let duckdb_reason = not_a_check(content)?;
     if content.contains('\0') {
         return Some(duckdb_reason);
@@ -225,11 +231,17 @@ fn not_a_check_in_dir(dir: &Path, content: &str) -> Option<String> {
     Some(duckdb_reason)
 }
 
-/// Whether sqlparser-rs reads `content` in the non-DuckDB `dialect` as exactly
-/// one query with no unread statements.
+/// Whether sqlparser-rs parses `content` in the non-DuckDB `dialect` as exactly
+/// one query that writes nothing. The parse is strict: the lineage reader's
+/// fallback, which stands `1` in for a projection it cannot parse, would let
+/// malformed SQL through. A query that writes (`WITH x AS (...) DELETE ...`, a
+/// write in a CTE, `SELECT ... INTO`) is refused, as a run would refuse it.
 fn is_single_query_in_dialect(content: &str, dialect: &str) -> bool {
-    let read = crate::introspect::read_sql_for_engine_with(content, dialect, None);
-    read.unread.is_empty() && read.statements.len() == 1 && read.is_query[0]
+    let dialect = crate::introspect::dialect_for_engine(dialect);
+    match sqlparser::parser::Parser::parse_sql(&*dialect, content).as_deref() {
+        Ok([sqlparser::ast::Statement::Query(query)]) => !crate::connection::query_writes(query),
+        _ => false,
+    }
 }
 
 /// Write `content` to the file at `rel` in the Protocol folder `dir`, and
@@ -405,6 +417,35 @@ pub(crate) fn move_panels(dir: &Path, history: &LocalHistory) -> Result<Vec<(Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_a_linked_folder_outside_is_not_written_even_when_it_links_back_in() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("arcform.yaml"), "name: p\nsteps: []\n").unwrap();
+        std::fs::write(dir.join("inside.sql"), "SELECT 1\n").unwrap();
+        let away = root.path().join("away");
+        std::fs::create_dir_all(&away).unwrap();
+        std::os::unix::fs::symlink(dir.join("inside.sql"), away.join("q.sql")).unwrap();
+        std::os::unix::fs::symlink(&away, dir.join("checks")).unwrap();
+        assert!(!resolves_inside_for_replace(&dir, &dir.join("checks/q.sql")).unwrap());
+
+        let history = LocalHistory::at_root(root.path().join("history"));
+        let written = write_protocol_file(&dir, Path::new("checks/q.sql"), "SELECT 2", &history);
+        assert!(written.is_err());
+        assert!(
+            std::fs::symlink_metadata(away.join("q.sql"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("inside.sql")).unwrap(),
+            "SELECT 1\n"
+        );
+    }
 
     #[test]
     fn from_path_recognises_checks_sql_and_rejects_bad_check_paths() {

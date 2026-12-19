@@ -87,10 +87,10 @@ Places each row of a Parquet file on a two-dimensional map with UMAP, from the n
 (`src/operator.rs`) sets `metric:`, `neighbors:` and `min_dist:` in a manifest and
 asserts the built `uv run` invocation carries each value verbatim. That closes a real
 gap: it used to be possible for a knob to be silently dropped between the manifest and
-the subprocess argv **with every test still green under CI conditions** — that is, on
-a runner with no `uv`, which is every routine runner here. With a real `uv` the
-pre-existing byte test already reddened for `metric:`. The qualifier is the whole
-claim: what was missing was cover on the machines that actually run the suite.
+the subprocess argv **with every test still green on a machine with no `uv`**. With a
+real `uv` the pre-existing byte test already reddened for `metric:`. The qualifier is
+the whole claim: what was missing was cover on machines that run the suite without
+`uv`, where the end-to-end tests in `tests/umap_project.rs` are ignored.
 
 **Inside the frozen script, `min_dist:` and `metric:` are proven to reach the UMAP
 parameter their names promise; `neighbors:` is not.** `operators/umap_project/umap_project.py`
