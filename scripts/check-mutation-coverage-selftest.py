@@ -248,6 +248,24 @@ def _() -> None:
     )
     wrapped = next(m for m in got if m.start == 9)
     check("and spans the whole attribute", (wrapped.start, wrapped.end) == (9, 12), (wrapped.start, wrapped.end))
+    commented = (
+        "pub struct C {\n"  # 0
+        "    #[serde(\n"  # 1
+        "        default, // older files omit it\n"  # 2
+        '        rename = "a // b" // a string keeps its slashes\n'  # 3
+        "    )]\n"  # 4
+        "    pub kind: Kind, // the enum variant\n"  # 5
+        "}\n"  # 6
+    )
+    afters = {
+        m.after: m.function
+        for m in mc.generate("src/x.rs", commented, {2}) if m.operator == "SERDE_ARG_DROP"
+    }
+    check(
+        "a comment in a wrapped attribute is dropped, a string's slashes kept",
+        afters == {'    #[serde(rename = "a // b")]\n': "C.kind", "    #[serde(default)]\n": "C.kind"},
+        afters,
+    )
     only_inner = [m.start for m in mc.generate("src/x.rs", source, {11}) if m.operator == "SERDE_ARG_DROP"]
     check("a change to an argument's own line reaches it", only_inner == [9, 9], only_inner)
     check("a sole argument deletes the line", by_line[1] == [""], by_line[1])

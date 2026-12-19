@@ -1557,7 +1557,7 @@ def _attribute_item(lines: list[str], masks: list[list[bool]], i: int, head: int
         stripped = lines[j].lstrip()
         if not stripped.strip() or stripped.startswith(("#[", "//")):
             continue
-        m = _ITEM_NAME.search(lines[j])
+        m = _ITEM_NAME.search(_code_text(lines[j], masks[j], len(lines[j])))
         if m:
             return m.group(1)
         position = _tuple_position(lines, masks, j)
@@ -1637,9 +1637,11 @@ def op_serde_arg_drop(lines, masks, i, path, fn) -> list[Mutant]:
     args: list[str] = []
     current: list[str] = []
     depth = 0
+    if any("/*" in lines[j] for j in range(head, end + 1)):
+        return []  # a block comment can sit between arguments; not cut here
     for j in range(head, end + 1):
         lo = open_col + 1 if j == head else 0
-        hi = close_col if j == end else len(lines[j])
+        hi = close_col if j == end else _line_comment_start(lines[j], masks[j])
         for pos in range(lo, hi):
             ch = lines[j][pos]
             code = pos < len(masks[j]) and masks[j][pos]
@@ -1678,6 +1680,20 @@ def op_serde_arg_drop(lines, masks, i, path, fn) -> list[Mutant]:
             )
         )
     return out
+
+
+def _line_comment_start(line: str, mask: list[bool]) -> int:
+    """Where a trailing `//` comment begins on `line`, or the line's length.
+
+    The mask hides a string and a comment alike, but a comment runs to the end
+    of the line: so the first character after the last code character opens
+    either a string (`"…"`, kept) or the comment (`//`, dropped).
+    """
+    code = [p for p in range(min(len(line), len(mask))) if mask[p]]
+    after = code[-1] + 1 if code else 0
+    while after < len(line) and line[after].isspace():
+        after += 1
+    return after if line.startswith("//", after) else len(line)
 
 
 def serde_attribute_start(lines: list[str], masks: list[list[bool]], i: int) -> int | None:
