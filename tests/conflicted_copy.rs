@@ -12,9 +12,11 @@
 //!      and is not `arcform.yaml`, so a name neither drive gives is named too;
 //!   3. **unchanged** — the run exits, prints and leaves its tables as it does without
 //!      the file;
-//!   4. **quiet** — a directory with no such file, or only `arcform.yaml.bak` or
-//!      `my-arcform.yaml`, raises no line;
-//!   5. **an agent is told** — `arc mcp`'s `protocol_run` carries the same warning.
+//!   4. **quiet** — a directory with no such file, or only `arcform.yaml.bak`,
+//!      `my-arcform.yaml`, `Arcform-old.yaml` (the match keeps the name's case) or a
+//!      directory named `arcform-old.yaml`, raises no line;
+//!   5. **in name order** — several copies are each named once, sorted by name;
+//!   6. **an agent is told** — `arc mcp`'s `protocol_run` carries the same warning.
 
 #[allow(dead_code)]
 mod common;
@@ -298,6 +300,71 @@ fn no_line_without_a_copy_nor_for_a_backup_or_a_name_that_does_not_start_with_ar
             "a line was raised beside {others:?}"
         );
     }
+}
+
+#[test]
+fn several_copies_are_each_named_once_in_name_order() {
+    // Five names, so a listing the filesystem happens to give in name order is unlikely.
+    let copies = [
+        "arcform-zed.yaml",
+        "arcform (conflicted copy).yaml",
+        "arcform-LAPTOP.yaml",
+        "arcform-alpha.yaml",
+        "arcform old.yaml",
+    ];
+    let mut files = vec![("arcform.yaml", SPEAKING_PROTOCOL)];
+    files.extend(copies.iter().map(|name| (*name, SPEAKING_PROTOCOL)));
+    let dir = project(&files);
+    let out = arc_run(dir.path());
+    let err = stderr(&out);
+    assert!(out.status.success(), "arc run failed:\n{err}");
+
+    let mut sorted = copies.to_vec();
+    sorted.sort();
+    let named: Vec<String> = copy_lines(&err)
+        .iter()
+        .map(|line| {
+            let start = line.find('`').expect("the line quotes a name") + 1;
+            let len = line[start..].find('`').expect("the quote closes");
+            line[start..start + len].to_string()
+        })
+        .collect();
+    assert_eq!(
+        named, sorted,
+        "the copies are not each named once in name order:\n{err}"
+    );
+}
+
+#[test]
+fn a_directory_named_like_a_copy_raises_no_line() {
+    let dir = project(&[("arcform.yaml", SPEAKING_PROTOCOL)]);
+    std::fs::create_dir(dir.path().join("arcform-old.yaml")).expect("make the directory");
+    let out = arc_run(dir.path());
+    let err = stderr(&out);
+    assert!(out.status.success(), "arc run failed:\n{err}");
+    assert!(err.contains(STEP_MARKER), "the step never ran:\n{err}");
+    assert_eq!(
+        copy_lines(&err),
+        Vec::<String>::new(),
+        "a directory named `arcform-old.yaml` was named"
+    );
+}
+
+#[test]
+fn a_name_starting_arcform_in_another_case_raises_no_line() {
+    let dir = project(&[
+        ("arcform.yaml", SPEAKING_PROTOCOL),
+        ("Arcform-old.yaml", SPEAKING_PROTOCOL),
+    ]);
+    let out = arc_run(dir.path());
+    let err = stderr(&out);
+    assert!(out.status.success(), "arc run failed:\n{err}");
+    assert!(err.contains(STEP_MARKER), "the step never ran:\n{err}");
+    assert_eq!(
+        copy_lines(&err),
+        Vec::<String>::new(),
+        "`Arcform-old.yaml` was named, though the rule matches in the case the name is written in"
+    );
 }
 
 #[cfg(feature = "mcp")]
