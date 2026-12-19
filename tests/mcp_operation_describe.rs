@@ -352,6 +352,7 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "finetype_validate",
         "frictionless_validate",
         "splink",
+        "ydf",
         "dlt",
         "umap_project",
         "text_embed",

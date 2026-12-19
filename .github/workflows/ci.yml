@@ -84,6 +84,11 @@ jobs:
       # starts, are tested here with the standard library alone.
       - name: splink tests
         run: python3 operators/splink/test_splink.py
+      # ydf_forest.py, the ydf operator's script, imports YDF and pyarrow inside
+      # `main()`, so its refusals and how a raw prediction becomes a class are tested
+      # here with the standard library alone.
+      - name: ydf tests
+        run: python3 operators/ydf/test_ydf.py
       # rest_fetch.py, the dlt operator's script, likewise imports dlt inside `fetch()`,
       # so its refusals and its canonical, atomic write are tested here with the
       # standard library alone.
@@ -414,6 +419,13 @@ jobs:
       - name: splink end to end
         run: uv run operators/splink/test_splink_e2e.py
 
+      # `ydf@1` end to end: real training under `uv`, which the `operators` job has none
+      # of. It pins what the stdlib suite cannot reach: that the predictions are
+      # byte-identical across two runs, keep the scored file's row order and come back
+      # as the label's type, and that a saved model is replaced in place.
+      - name: ydf end to end
+        run: uv run operators/ydf/test_ydf_e2e.py
+
       # `dlt@1` end to end: the script pages a local three-page API through dlt under
       # `uv`, which the `operators` job has none of. It pins what the stdlib suite cannot
       # reach: that bracketed query keys reach the request unchanged, that following
@@ -427,6 +439,11 @@ jobs:
       # once imported itself.
       - name: splink through arc
         run: cargo test --workspace --test splink -- --include-ignored
+
+      # `ydf@1` driven through `arc run`, from the script materialised in the temp
+      # directory, where a script named for its package would import itself.
+      - name: ydf through arc
+        run: cargo test --workspace --test ydf -- --include-ignored
 
       # `frictionless_validate@1` end to end: real Frictionless validation under `uv`
       # (both standalone and driven through `arc run`).

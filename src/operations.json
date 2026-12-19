@@ -5587,6 +5587,33 @@
   {
    "aliases": [
     {
+     "word": "Classification"
+    },
+    {
+     "word": "Decision forest"
+    },
+    {
+     "word": "Gradient boosted trees"
+    },
+    {
+     "word": "Random forest"
+    },
+    {
+     "word": "Regression"
+    },
+    {
+     "source": "YDF",
+     "word": "YDF"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "ydf",
+   "sentence": "Train a gradient boosted trees, random forest or CART model on a Parquet file with YDF and write its predictions, and the model when asked.",
+   "title": "Train and apply a decision forest with YDF"
+  },
+  {
+   "aliases": [
+    {
      "word": "2D projection"
     },
     {

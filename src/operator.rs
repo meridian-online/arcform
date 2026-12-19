@@ -334,6 +334,7 @@ static DATAPACKAGE_DESCRIBE: DatapackageDescribe = DatapackageDescribe;
 static FINETYPE_VALIDATE: FinetypeValidate = FinetypeValidate;
 static FRICTIONLESS_VALIDATE: FrictionlessValidate = FrictionlessValidate;
 static SPLINK: Splink = Splink;
+static YDF: Ydf = Ydf;
 static DLT: Dlt = Dlt;
 static UMAP_PROJECT: UmapProject = UmapProject;
 static TEXT_EMBED: TextEmbed = TextEmbed;
@@ -366,6 +367,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &FINETYPE_VALIDATE,
         &FRICTIONLESS_VALIDATE,
         &SPLINK,
+        &YDF,
         &DLT,
         &UMAP_PROJECT,
         &TEXT_EMBED,
@@ -783,6 +785,22 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 json!(["threshold_match_probability", "threshold_match_weight"]);
             schema
         }
+        "ydf" => object(
+            json!({
+                "train": { "type": "string", "description": "The Parquet file the model is trained on, relative to the protocol directory." },
+                "label": { "type": "string", "description": "The column the model learns to predict. A training row with a NULL label is refused: filter it out in a SQL step first." },
+                "task": { "type": "string", "enum": YDF_TASKS, "default": "classification", "description": "What the label is. `classification`: a class, held as text, an integer or a boolean (a floating-point label is refused), and the prediction is the most probable class. `regression`: a number, and the prediction is a number." },
+                "learner": { "type": "string", "enum": YDF_LEARNERS, "default": "gradient_boosted_trees", "description": "The decision-forest learner: a single CART tree, gradient boosted trees, or a random forest." },
+                "features": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The columns the model learns from, in order. Leave it out to learn from every column of `train` but the label, which includes an id column if the table has one; name the features to leave such a column out." },
+                "num_trees": { "type": "integer", "minimum": 1, "description": "How many trees to grow. Unset, YDF's default for the learner (300). Refused with `learner: cart`, which grows one tree." },
+                "seed": { "type": "integer", "minimum": 0, "default": 123456, "description": "The random seed. The same seed and data train the same model: training runs on one thread, because YDF's training is the same for a seed only at the same thread count." },
+                "score": { "type": "string", "description": "The Parquet file the model is applied to, relative to the protocol directory. Unset, the training table is scored. It needs every feature, with the same types; it need not hold the label." },
+                "out": { "type": "string", "description": "The Parquet file predictions are written to: every row and column of the scored table, in the file's order, plus the prediction column, and for classification `<prediction column>_probability`, the probability of the predicted class. Two runs on the same inputs and seed write the same bytes." },
+                "prediction_column": { "type": "string", "default": "prediction", "description": "The name of the prediction column in `out`. The prediction has the label's type for classification and is DOUBLE for regression. Refused when the scored table already has the column." },
+                "model": { "type": "string", "description": "A directory the trained model is saved to, in YDF's own format, which YDF's tools read. Replaced on every run, so it must be absent, empty or a YDF model already; the step refuses to replace any other directory. YDF's saved files differ in their bytes from run to run even when the model is the same, so a step reading the directory re-runs after every training." }
+            }),
+            &["train", "label", "out"],
+        ),
         "dlt" => object(
             json!({
                 "source": { "type": "object", "description": "dlt's own `rest_api` source configuration, as dlt's documentation describes it: the client's base URL, headers and paginator, and exactly one resource with its endpoint, query parameters and data selector. Passed to dlt as JSON, so a bracketed query key stays as written and an integer stays an integer. Refused, before any request: no `client.base_url`; other than one resource; a key named `incremental`, `auth` or `processing_steps` anywhere except inside a request's own `params`, `headers`, `json` or `data`, where such a name is the API's business; a literal `Authorization` or `Cookie` header under `headers:` (declare credentials under `with.auth:` instead); a parameter of `type: resolve` or `type: incremental`; a `write_disposition` other than `replace`." },
@@ -1853,6 +1871,59 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The Parquet file Splink's predictions are written to.",
         )],
+        sources: &[],
+    },
+    Described {
+        name: "ydf",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Trains a decision forest with YDF on a Parquet file and writes its predictions, and the model when asked.",
+        wraps: &[
+            Wraps {
+                id: "ydf",
+                name: "YDF (Yggdrasil Decision Forests)",
+                url: "https://ydf.readthedocs.io",
+                use_: "Trains the gradient boosted trees, random forest or CART model, applies it, and saves it in its own format.",
+            },
+            Wraps {
+                id: "pyarrow",
+                name: "Apache Arrow (pyarrow)",
+                url: "https://arrow.apache.org/docs/python/",
+                use_: "Reads the Parquet inputs and writes the predictions.",
+            },
+        ],
+        example: r#"- name: predict_churn
+  op: ydf@1
+  with:
+    train: build/customers_train.parquet
+    label: churned
+    features: [tenure_months, plan, monthly_spend]
+    score: build/customers_current.parquet
+    out: build/churn_predictions.parquet
+    model: build/churn_model
+"#,
+        reads: &[
+            role("train", "file", "The Parquet file the model is trained on."),
+            column_of("label", "train", "The column the model learns to predict."),
+            column_of("features", "train", "The columns the model learns from."),
+            role(
+                "score",
+                "file",
+                "The Parquet file the model is applied to; the training table when unset.",
+            ),
+        ],
+        writes: &[
+            role(
+                "out",
+                "file",
+                "The Parquet file of predictions: the scored rows plus the prediction column.",
+            ),
+            role(
+                "model",
+                "directory",
+                "The trained model, in YDF's own format.",
+            ),
+        ],
         sources: &[],
     },
     Described {
@@ -2964,6 +3035,7 @@ mod with_schema_tests {
             "finetype_validate" => configuration_fields::<FinetypeValidateConfig>(),
             "frictionless_validate" => configuration_fields::<FrictionlessValidateConfig>(),
             "splink" => configuration_fields::<SplinkConfig>(),
+            "ydf" => configuration_fields::<YdfConfig>(),
             "dlt" => configuration_fields::<DltConfig>(),
             "umap_project" => configuration_fields::<UmapProjectConfig>(),
             "text_embed" => configuration_fields::<TextEmbedConfig>(),
@@ -3951,9 +4023,10 @@ mod with_schema_tests {
     }
 
     /// The operators that run a frozen Python script.
-    const SCRIPT_OPERATORS: [&str; 5] = [
+    const SCRIPT_OPERATORS: [&str; 6] = [
         "frictionless_validate",
         "splink",
+        "ydf",
         "dlt",
         "umap_project",
         "text_embed",
@@ -3975,6 +4048,11 @@ mod with_schema_tests {
                 let cfg = SplinkConfig::parse(with)?;
                 cfg.validate()?;
                 splink_invocation(&cfg, dir)
+            }
+            "ydf" => {
+                let cfg = YdfConfig::parse(with)?;
+                cfg.validate()?;
+                ydf_invocation(&cfg, dir)
             }
             "dlt" => {
                 let cfg = DltConfig::parse(with)?;
@@ -5488,6 +5566,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "finetype_validate" => read_as::<FinetypeValidateConfig>(with),
             "frictionless_validate" => read_as::<FrictionlessValidateConfig>(with),
             "splink" => read_as::<SplinkConfig>(with),
+            "ydf" => read_as::<YdfConfig>(with),
             "dlt" => read_as::<DltConfig>(with),
             "umap_project" => read_as::<UmapProjectConfig>(with),
             "text_embed" => read_as::<TextEmbedConfig>(with),
@@ -10674,6 +10753,221 @@ fn splink_invocation(cfg: &SplinkConfig, dir: &Path) -> Result<Vec<String>> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// ydf (model) — train a decision forest with YDF and apply it. The training table,
+// label, features and learner all come from `with:`; the frozen script trains one
+// model on `train`, writes `score` (or `train`) back with a prediction column to `out`,
+// and saves the model to `model` when asked. `op: ydf@1` addresses the exact script
+// bytes embedded below.
+//
+// Why a managed environment: no DuckDB extension trains gradient boosted trees and
+// keeps the model as a file a later step can read, and no Rust crate offers YDF's
+// learners; YDF's own interface is its Python package.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The ydf script, pinned into the binary. `@1` == these exact bytes.
+const YDF_PY: &str = include_str!("../operators/ydf/ydf_forest.py");
+
+/// The script's file name in its cache directory: never `ydf.py`, which would shadow
+/// the `ydf` package (see [`materialize_frozen_script_as`]).
+const YDF_SCRIPT_FILE: &str = "ydf_forest.py";
+
+/// The script cache directory `materialize_frozen_script_as` builds for this operator.
+/// Test-only, for the same reason [`UMAP_PROJECT_CACHE_DIR`] is.
+#[cfg(test)]
+const YDF_CACHE_DIR: &str = "arcform-op-ydf-1.0.0";
+
+/// The learning tasks `ydf@1` trains for, as the script names them.
+const YDF_TASKS: &[&str] = &["classification", "regression"];
+
+/// The learners `ydf@1` trains with, as the script names them.
+const YDF_LEARNERS: &[&str] = &["cart", "gradient_boosted_trees", "random_forest"];
+
+struct Ydf;
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug))]
+#[serde(deny_unknown_fields)]
+struct YdfConfig {
+    /// The training Parquet (a `reads` asset).
+    train: String,
+    /// The column the model learns to predict.
+    label: String,
+    /// `classification` or `regression`; the script's default when unset.
+    #[serde(default)]
+    task: Option<String>,
+    /// One of [`YDF_LEARNERS`]; the script's default when unset.
+    #[serde(default)]
+    learner: Option<String>,
+    /// The columns learnt from, in order. Empty: every column but the label.
+    #[serde(default)]
+    features: Option<Vec<String>>,
+    #[serde(default)]
+    num_trees: Option<u64>,
+    #[serde(default)]
+    seed: Option<u64>,
+    /// The Parquet scored (a `reads` asset); `train` when unset.
+    #[serde(default)]
+    score: Option<String>,
+    /// The predictions Parquet (a `produces` asset).
+    out: String,
+    #[serde(default)]
+    prediction_column: Option<String>,
+    /// The directory the trained model is saved to (a `produces` asset).
+    #[serde(default)]
+    model: Option<String>,
+}
+
+impl YdfConfig {
+    fn parse(with: &Value) -> Result<Self> {
+        serde_yaml::from_value(with.clone())
+            .map_err(|e| Error::ManifestValidation(format!("ydf: invalid `with:` config: {}", e)))
+    }
+
+    /// Refuse, at manifest load, what is decidable without reading a file. The script
+    /// repeats each rule, so it refuses the same things when run outside arc.
+    fn validate(&self) -> Result<()> {
+        let refuse = |why: String| Err(Error::ManifestValidation(format!("ydf: {why}")));
+        if let Some(task) = &self.task
+            && !YDF_TASKS.contains(&task.as_str())
+        {
+            return refuse(format!(
+                "`task: {task}` is not one of {}",
+                YDF_TASKS.join(", ")
+            ));
+        }
+        if let Some(learner) = &self.learner
+            && !YDF_LEARNERS.contains(&learner.as_str())
+        {
+            return refuse(format!(
+                "`learner: {learner}` is not one of {}",
+                YDF_LEARNERS.join(", ")
+            ));
+        }
+        if self.learner.as_deref() == Some("cart") && self.num_trees.is_some() {
+            return refuse("`num_trees` is set, but a cart learner grows one tree".to_string());
+        }
+        if self.num_trees == Some(0) {
+            return refuse("`num_trees: 0` — a forest needs at least one tree".to_string());
+        }
+        if self.label.is_empty() {
+            return refuse("`label` is empty".to_string());
+        }
+        if let Some(features) = &self.features {
+            if features.is_empty() {
+                return refuse(
+                    "`features` is empty — leave it out to learn from every column but the \
+                     label"
+                        .to_string(),
+                );
+            }
+            for (at, feature) in features.iter().enumerate() {
+                if feature == &self.label {
+                    return refuse(format!(
+                        "feature {feature:?} is the label — a model cannot learn from its own \
+                         answer"
+                    ));
+                }
+                if features[..at].contains(feature) {
+                    return refuse(format!("feature {feature:?} is named more than once"));
+                }
+            }
+        }
+        if self.prediction_column.as_deref() == Some("") {
+            return refuse("`prediction_column` is empty".to_string());
+        }
+        // What the step writes stays inside the Protocol's folder: the model directory
+        // is replaced whole on every run.
+        let written: Vec<String> = std::iter::once(&self.out)
+            .chain(&self.model)
+            .cloned()
+            .collect();
+        crate::manifest::validate_relative_output_paths(&written, "ydf: with")?;
+        for read in std::iter::once(&self.train).chain(&self.score) {
+            let read_at = crate::manifest::normalize_declared_path(read);
+            for write in &written {
+                if crate::manifest::normalized_paths_overlap(
+                    &read_at,
+                    &crate::manifest::normalize_declared_path(write),
+                ) {
+                    return refuse(format!(
+                        "{write:?} is written over {read:?}, which the step reads"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Operator for Ydf {
+    fn name(&self) -> &'static str {
+        "ydf"
+    }
+
+    fn version(&self) -> semver::Version {
+        semver::Version::new(1, 0, 0)
+    }
+
+    fn assets(&self, with: &Value) -> Result<OpAssets> {
+        let cfg = YdfConfig::parse(with)?;
+        cfg.validate()?;
+        let mut assets = OpAssets::default();
+        assets.record_reads(cfg.train.clone(), crate::asset_kind::AssetKind::File);
+        if let Some(score) = &cfg.score {
+            assets.record_reads(score.clone(), crate::asset_kind::AssetKind::File);
+        }
+        assets.record_produces(cfg.out.clone(), crate::asset_kind::AssetKind::File);
+        if let Some(model) = &cfg.model {
+            assets.record_produces(model.clone(), crate::asset_kind::AssetKind::Directory);
+        }
+        Ok(assets)
+    }
+
+    fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
+        let cfg = YdfConfig::parse(with)?;
+        cfg.validate()?;
+        if let Some(parent) = ctx.dir.join(&cfg.out).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let args = ydf_invocation(&cfg, ctx.dir)?;
+        run_process("uv", &args, ctx, OutputMode::Inherit, "ydf")
+    }
+}
+
+/// The full argv `run` hands `uv`: materialise the frozen script and build its
+/// arguments. One `--feature` per feature in manifest order; every optional key only
+/// when the manifest set it, so the script's defaults are the one place they are
+/// written down.
+fn ydf_invocation(cfg: &YdfConfig, dir: &Path) -> Result<Vec<String>> {
+    let script = materialize_frozen_script_as("ydf", "1.0.0", YDF_SCRIPT_FILE, YDF_PY)?;
+    let at = |p: &str| dir.join(p).display().to_string();
+    let mut extra = vec![
+        "--train".to_string(),
+        at(&cfg.train),
+        "--label".to_string(),
+        cfg.label.clone(),
+    ];
+    let mut option = |flag: &str, value: Option<String>| {
+        if let Some(value) = value {
+            extra.push(flag.to_string());
+            extra.push(value);
+        }
+    };
+    option("--task", cfg.task.clone());
+    option("--learner", cfg.learner.clone());
+    for feature in cfg.features.iter().flatten() {
+        option("--feature", Some(feature.clone()));
+    }
+    option("--num-trees", cfg.num_trees.map(|n| n.to_string()));
+    option("--seed", cfg.seed.map(|n| n.to_string()));
+    option("--score", cfg.score.as_deref().map(at));
+    option("--out", Some(at(&cfg.out)));
+    option("--prediction-column", cfg.prediction_column.clone());
+    option("--model", cfg.model.as_deref().map(at));
+    Ok(uv_run_args(&script.to_string_lossy(), &extra))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // dlt (ingress) — page one resource of a REST API through dlt's `rest_api` source
 // and write its records as sorted JSON Lines.
 //
@@ -13956,6 +14250,156 @@ mod tests {
         assert!(!argv.iter().any(|a| a.starts_with("--threshold")));
     }
 
+    // ── ydf ──────────────────────────────────────────────────────────────────
+
+    fn ydf_with(extra: &str) -> Value {
+        serde_yaml::from_str(&format!(
+            "train: build/train.parquet\nlabel: kind\nout: build/out.parquet\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    fn ydf_refusal(extra: &str) -> String {
+        assets_for("ydf", Some(&ydf_with(extra)))
+            .expect_err("the step is refused")
+            .to_string()
+    }
+
+    #[test]
+    fn ydf_reads_the_tables_and_writes_the_predictions_and_the_model_directory() {
+        let a = assets_for(
+            "ydf",
+            Some(&ydf_with(
+                "score: build/new.parquet\nmodel: build/kind_model",
+            )),
+        )
+        .unwrap();
+        assert_eq!(a.reads, vec!["build/train.parquet", "build/new.parquet"]);
+        assert_eq!(a.produces, vec!["build/out.parquet", "build/kind_model"]);
+        assert_eq!(
+            a.kinds["build/kind_model"],
+            crate::asset_kind::AssetKind::Directory
+        );
+        let bare = assets_for("ydf", Some(&ydf_with(""))).unwrap();
+        assert_eq!(bare.reads, vec!["build/train.parquet"]);
+        assert_eq!(bare.produces, vec!["build/out.parquet"]);
+    }
+
+    #[test]
+    fn ydf_refuses_what_the_script_would_before_uv_starts() {
+        for (extra, says) in [
+            ("task: ranking", "`task: ranking`"),
+            ("learner: boosted", "`learner: boosted`"),
+            (
+                "learner: cart\nnum_trees: 10",
+                "a cart learner grows one tree",
+            ),
+            ("num_trees: 0", "at least one tree"),
+            ("features: []", "leave it out"),
+            ("features: [size, kind]", "is the label"),
+            ("features: [size, size]", "more than once"),
+            ("prediction_column: ''", "`prediction_column` is empty"),
+            ("threads: 4", "unknown field"),
+        ] {
+            let err = ydf_refusal(extra);
+            assert!(err.contains(says), "{extra}: {err}");
+        }
+        assert!(
+            assets_for(
+                "ydf",
+                Some(&serde_yaml::from_str("train: t.parquet\nlabel: kind").unwrap())
+            )
+            .is_err(),
+            "`out` is required"
+        );
+    }
+
+    /// The model directory is replaced whole on every run, so neither it nor the
+    /// predictions may name a path outside the Protocol, or one the step reads.
+    #[test]
+    fn ydf_writes_only_inside_the_protocol_and_never_over_what_it_reads() {
+        for extra in [
+            "model: ..",
+            "model: /tmp/model",
+            "model: build/../..",
+            "model: .",
+            "model: build/out.parquet",
+            "model: build",
+            "model: build/train.parquet",
+            "score: build/out.parquet",
+        ] {
+            assert!(
+                assets_for("ydf", Some(&ydf_with(extra))).is_err(),
+                "{extra} is refused"
+            );
+        }
+        let out_over_train: Value =
+            serde_yaml::from_str("train: ./t.parquet\nlabel: kind\nout: t.parquet").unwrap();
+        let err = assets_for("ydf", Some(&out_over_train))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("which the step reads"), "{err}");
+    }
+
+    #[test]
+    fn ydf_resolves_by_semver() {
+        assert!(resolve("ydf").is_ok());
+        assert!(resolve("ydf@1").is_ok());
+        assert!(resolve("ydf@2").is_err());
+    }
+
+    #[test]
+    fn ydf_argv_carries_each_feature_in_order_and_only_the_keys_set() {
+        let dir = Path::new("proto");
+        let with = ydf_with(
+            "task: regression\nlearner: random_forest\nfeatures: [size, colour]\nnum_trees: 50\nseed: 7\nscore: build/new.parquet\nprediction_column: guess\nmodel: build/m",
+        );
+        let argv = ydf_invocation(&YdfConfig::parse(&with).unwrap(), dir).unwrap();
+        assert_eq!(&argv[..2], ["run", "--script"]);
+        assert!(argv[2].ends_with(YDF_SCRIPT_FILE), "{}", argv[2]);
+        assert_eq!(
+            &argv[3..],
+            [
+                "--train",
+                "proto/build/train.parquet",
+                "--label",
+                "kind",
+                "--task",
+                "regression",
+                "--learner",
+                "random_forest",
+                "--feature",
+                "size",
+                "--feature",
+                "colour",
+                "--num-trees",
+                "50",
+                "--seed",
+                "7",
+                "--score",
+                "proto/build/new.parquet",
+                "--out",
+                "proto/build/out.parquet",
+                "--prediction-column",
+                "guess",
+                "--model",
+                "proto/build/m",
+            ]
+        );
+        let argv = ydf_invocation(&YdfConfig::parse(&ydf_with("")).unwrap(), dir).unwrap();
+        assert_eq!(
+            &argv[3..],
+            [
+                "--train",
+                "proto/build/train.parquet",
+                "--label",
+                "kind",
+                "--out",
+                "proto/build/out.parquet",
+            ]
+        );
+    }
+
     // ── dlt ──────────────────────────────────────────────────────────────────
 
     /// A step paging a cursor API whose query keys carry brackets and whose page size
@@ -15098,6 +15542,16 @@ out: build/records.jsonl
                         SPLINK_CACHE_DIR,
                     )
                 }
+                "ydf" => {
+                    let with: Value =
+                        serde_yaml::from_str("train: in.parquet\nlabel: kind\nout: out.parquet")
+                            .unwrap();
+                    (
+                        Ydf.run(&with, &ctx)
+                            .expect_err("a script cache that cannot be written must stop the step"),
+                        YDF_CACHE_DIR,
+                    )
+                }
                 "dlt" => {
                     let with: Value = serde_yaml::from_str(
                         "source: {client: {base_url: 'https://api.example.org/'}, resources: [r]}\nout: out.jsonl",
@@ -15145,6 +15599,7 @@ out: build/records.jsonl
             ("umap_project", UMAP_PROJECT_CACHE_DIR, "umap_project.py"),
             ("text_embed", TEXT_EMBED_CACHE_DIR, "text_embed.py"),
             ("splink", SPLINK_CACHE_DIR, "splink.py"),
+            ("ydf", YDF_CACHE_DIR, YDF_SCRIPT_FILE),
             ("dlt", DLT_CACHE_DIR, DLT_SCRIPT_FILE),
             (
                 "frictionless_validate",

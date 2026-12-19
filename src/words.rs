@@ -972,6 +972,7 @@ mod tests {
             ("convert_charset", Stage::Shape),
             ("encrypt_column", Stage::Shape),
             ("splink", Stage::Model),
+            ("ydf", Stage::Model),
             ("umap_project", Stage::Model),
             ("text_embed", Stage::Model),
             ("parquet_export", Stage::Publish),
