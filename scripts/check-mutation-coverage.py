@@ -144,6 +144,12 @@ that needs a tool some machines lack, such as `uv`, is #[ignore]d, and the gate
 never passes --include-ignored, so such a test is counted as ignored on every
 machine, with or without the tool, and never as a pass.
 
+EACH RUN GETS ITS OWN HOME.  The baseline, every mutant and every probe run with
+HOME at a new scratch folder, removed when the run ends however it ends, and
+CARGO_HOME and RUSTUP_HOME kept on the real toolchain.  A mutant that drops arc's
+data-folder variable would otherwise leave keyed databases in the developer's own
+~/.arcform.
+
 Exit codes: 0 clean · 1 at least one UNPINNED or UNPROBED survivor, or under
 --strict an UNREACHED one · 2 usage · 3 the harness could not run (no baseline,
 dirty tree, cargo missing).
@@ -1925,8 +1931,32 @@ class SuiteRun:
     ignored: int = 0
 
 
+def scratch_environment(home: Path) -> dict[str, str]:
+    """The caller's environment with HOME moved to `home`.
+
+    arc keeps its keyed databases, run history and fetch cache under the home
+    directory unless a variable names another folder.  A mutant that drops that
+    variable sends every arc the tests spawn to the developer's own ~/.arcform,
+    which then holds databases naming test folders long gone.  Cargo and rustup
+    find the toolchain from HOME too, so CARGO_HOME and RUSTUP_HOME are pinned to
+    where the real home puts them, or kept if the caller set them.
+    """
+    env = dict(os.environ)
+    real_home = Path.home()
+    env.setdefault("CARGO_HOME", str(real_home / ".cargo"))
+    env.setdefault("RUSTUP_HOME", str(real_home / ".rustup"))
+    env["HOME"] = str(home)
+    return env
+
+
 def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
+    """Run `command` in `root` with HOME at a scratch folder, removed afterwards.
+
+    The folder is new for each run, so nothing one mutant's tests leave in it can
+    reach the next run, and it is removed whether the run passed, failed or timed out.
+    """
     started = time.monotonic()
+    home = Path(tempfile.mkdtemp(prefix="mutation-coverage-home-"))
     try:
         proc = subprocess.run(
             command,
@@ -1934,16 +1964,22 @@ def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=scratch_environment(home),
         )
         out = proc.stdout + proc.stderr
         code = proc.returncode
         timed_out = False
     except subprocess.TimeoutExpired as exc:
-        out = (exc.stdout or "") + (exc.stderr or "")
-        if isinstance(out, bytes):
-            out = out.decode("utf-8", "replace")
+        # A timed-out run's partial output comes back as bytes even with
+        # text=True, and an empty stream as None, so each is decoded alone.
+        out = "".join(
+            part.decode("utf-8", "replace") if isinstance(part, bytes) else part
+            for part in (exc.stdout or "", exc.stderr or "")
+        )
         code = 124
         timed_out = True
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
     seconds = time.monotonic() - started
     passed = sum(int(m.group(1)) for m in TEST_RESULT.finditer(out))
     failed = sum(int(m.group(2)) for m in TEST_RESULT.finditer(out))
@@ -2332,6 +2368,7 @@ def environment(command: list[str]) -> list[tuple[str, str]]:
     return [
         ("uv", f"{uv or 'not on PATH'} (tests that need it are ignored either way)"),
         ("duckdb library", duckdb),
+        ("home", "a scratch folder for each run, removed after it"),
     ]
 
 

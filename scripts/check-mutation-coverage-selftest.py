@@ -1175,6 +1175,82 @@ def _() -> None:
     check("and printed beside them", mc.baseline_line(run) == "12 passed, 1 failed, 10 ignored")
 
 
+@case("each suite run has HOME at a scratch folder it removes, the toolchain kept")
+def _() -> None:
+    # A mutant that drops arc's data-folder variable sends each arc the tests
+    # spawn to the home directory.  Run under the developer's own HOME, that
+    # leaves keyed databases in their ~/.arcform naming test folders long gone.
+    real_home = Path.home()
+    script = (
+        "import os, pathlib, sys, time\n"
+        "home = pathlib.Path(os.environ['HOME'])\n"
+        "print('HOME=' + str(home))\n"
+        "print('CARGO_HOME=' + os.environ['CARGO_HOME'])\n"
+        "print('RUSTUP_HOME=' + os.environ['RUSTUP_HOME'], flush=True)\n"
+        # mkdir without exist_ok: a run that wrongly got the real HOME, whose
+        # ~/.arcform may exist, stops here rather than writing into it.
+        "(home / '.arcform').mkdir()\n"
+        "(home / '.arcform' / 'left.duckdb').write_text('x')\n"
+        "if sys.argv[1] == 'hang': time.sleep(30)\n"
+        "sys.exit(int(sys.argv[1]) if sys.argv[1] != 'hang' else 0)\n"
+    )
+    saved = {k: os.environ.pop(k, None) for k in ("CARGO_HOME", "RUSTUP_HOME")}
+    try:
+        for outcome, timeout in (("0", 30), ("1", 30), ("hang", 2)):
+            captured: list[str] = []
+            original = subprocess.run
+
+            def spy(*args, **kwargs):
+                try:
+                    proc = original(*args, **kwargs)
+                    captured.append(proc.stdout)
+                    return proc
+                except subprocess.TimeoutExpired as exc:
+                    out = exc.stdout or ""
+                    captured.append(out.decode() if isinstance(out, bytes) else out)
+                    raise
+
+            mc.subprocess.run = spy
+            try:
+                run = mc.run_suite(Path.cwd(), [sys.executable, "-c", script, outcome], timeout)
+            finally:
+                mc.subprocess.run = original
+            seen = dict(
+                line.split("=", 1) for line in captured[0].splitlines() if "=" in line
+            )
+            home = Path(seen.get("HOME", ""))
+            check(f"{outcome}: the run saw HOME", "HOME" in seen, captured)
+            check(f"{outcome}: HOME is not the caller's", home != real_home, home)
+            check(f"{outcome}: the scratch folder is removed", not home.exists(), home)
+            check(
+                f"{outcome}: CARGO_HOME is the real toolchain's",
+                seen.get("CARGO_HOME") == str(real_home / ".cargo"),
+                seen,
+            )
+            check(
+                f"{outcome}: RUSTUP_HOME is the real toolchain's",
+                seen.get("RUSTUP_HOME") == str(real_home / ".rustup"),
+                seen,
+            )
+            check(
+                f"{outcome}: the verdict inputs are unchanged",
+                (run.exit_code, run.timed_out)
+                == {"0": (0, False), "1": (1, False), "hang": (124, True)}[outcome],
+                (run.exit_code, run.timed_out),
+            )
+        os.environ["CARGO_HOME"] = "/elsewhere/cargo"
+        env = mc.scratch_environment(Path("/scratch"))
+        check("a CARGO_HOME the caller set is kept", env["CARGO_HOME"] == "/elsewhere/cargo", env)
+        check("and HOME still moves", env["HOME"] == "/scratch", env["HOME"])
+        check("the caller's own HOME is untouched", Path.home() == real_home, Path.home())
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 @case("a kill is attributed to a test, the compiler or a timeout")
 def _() -> None:
     red = mc.SuiteRun(101, 1, 1, ["t"], compile_error=False, timed_out=False, seconds=1.0)
