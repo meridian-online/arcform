@@ -47,7 +47,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Fixed
 
-- **`arc sql rewrite` refuses a file it could write outside the Protocol or over its own records.** A step file in a linked folder outside the Protocol is refused even when the file links back in, and a step citing a spec or a version log (the Protocol's own or a nested Protocol's, by name, through a link or under another name) is refused before anything is written. `protocol_write_file` applies the same linked-folder check. The version log is no longer read or appended to through a symbolic link, is not appended to when hard-linked to another file, and is not read when it is not a regular file. A check file written for a Protocol with a non-DuckDB connection is now parsed strictly in that dialect and must write nothing, so a malformed projection or a `WITH ... DELETE` is refused rather than read past.
+- **`arc sql rewrite` refuses a file it could write outside the Protocol or over its own records.** A step file in a linked folder outside the Protocol is refused even when the file links back in, and a step citing a spec or a version log (the Protocol's own or a nested Protocol's, by name, through a link or under another name) is refused before anything is written. `protocol_write_file` applies the same linked-folder check. The version log is no longer read or appended to through a symbolic link, is not appended to when hard-linked to another file, and is not read when it is not a regular file. A check file DuckDB cannot read, checked instead in a non-DuckDB dialect the Protocol declares, is now parsed strictly in that dialect and must write nothing, so a malformed projection or a `WITH ... DELETE` is refused rather than read past.
 
 ### Removed
 
