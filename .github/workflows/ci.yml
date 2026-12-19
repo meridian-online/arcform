@@ -335,13 +335,27 @@ jobs:
 
       # `default = ["cli"]` in Cargo.toml, so the step above compiles — and lints —
       # none of src/mcp/ and none of the code behind `opendal`: a warning there
-      # would reach main with the clippy step green. The non-default features are the
-      # ones `[features]` defines that `default` does not reach through `cli` and
-      # `http-fetch`: `mcp` and `opendal`. This lints both at once, so the
-      # `opendal` dependency graph is resolved once. The default run above stays:
-      # it is the only one that lints the `cfg(not(feature = "opendal"))` code.
-      - name: clippy (mcp, opendal features)
-        run: cargo clippy --workspace --all-targets --features mcp,opendal -- -D warnings
+      # would reach main with the clippy step green. So this step lints every feature
+      # `[features]` defines, read from `cargo metadata` rather than named here, so a
+      # feature added later is linted without anyone editing this file. The default
+      # run above stays: it is the only one that lints the `cfg(not(feature = ...))`
+      # code.
+      #
+      # One feature is left out by rule: `bundled-duckdb` compiles DuckDB's C++ from
+      # source, tens of minutes, and only switches how DuckDB is linked. It gates no
+      # Rust code, and the step fails if any source file starts gating code behind it,
+      # since that code would then go unlinted.
+      - name: clippy (every feature but bundled-duckdb)
+        run: |
+          set -euo pipefail
+          if grep -rnE --include='*.rs' --exclude-dir=target --exclude-dir=.git 'feature *= *"bundled-duckdb"' .; then
+            echo "::error::code is gated behind bundled-duckdb, which this step does not lint"
+            exit 1
+          fi
+          features=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '[.packages[].features | keys[] | select(. != "default" and . != "bundled-duckdb")] | unique | join(",")')
+          echo "Linting with --features $features"
+          cargo clippy --workspace --all-targets --features "$features" -- -D warnings
 
       # This includes tests/plugin_manifests.rs, which runs scripts/generate-plugins.py
       # with the runner's python3 and fails when a committed agent plugin manifest is not
