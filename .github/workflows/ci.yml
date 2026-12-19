@@ -725,8 +725,11 @@ jobs:
   #
   # BOUNDED, and the bound is stated rather than hoped for. MUTATION_BUDGET_SECONDS
   # caps the mutation loop at ten minutes of wall clock; whatever it did not reach
-  # is printed as NOT CHECKED rather than dropped in silence. With the baseline
-  # build and run in front of it the ceiling is the timeout below.
+  # is printed as NOT CHECKED rather than dropped in silence, and a green that
+  # left any is labelled PASS (PARTIAL) with a warning. Candidates run newest
+  # change first, so a review-round fix is checked before the branch's older
+  # lines. With the baseline build and run in front of it the ceiling is the
+  # timeout below.
   #
   # BLOCKING, and the line it draws is about evidence. A mutation the tests
   # DEMONSTRABLY execute — proved by a second run with a `panic!` at the same
