@@ -63,6 +63,15 @@ The operators, and the failure each is modelled on:
                              `=>` — the diff changed, and neither touches the last
                              arm of a match; the comment above `op_arm_delete`
                              says why.
+  FIELD_DEFAULT              a struct literal's `name: value` becomes
+                             `name: Default::default()`.  A shipped build added a
+                             field to a literal, tests held it, and the gate found
+                             no mutable code on the change.
+  SERDE_ARG_DROP             one argument of a `#[serde(..)]` attribute removed,
+                             or the attribute when it has one.  The same build
+                             added `skip_serializing_if` to a field; removing it
+                             reddened several tests, and no operator offered to.
+                             The only operator run on an attribute line.
 
 FOUR TIERS IN THE REPORT, and the split is the point.  A real codebase produces
 surviving mutations that are *equivalent* — the code cannot be reached in
@@ -97,7 +106,8 @@ one, what that probe answered:
 
 Each entry in OPERATORS attaches a probe to every mutant it emits,
 so UNPROBED means a probe was built and could not be run — never that none was
-offered.  The probe splits the "unreachable in production" half of the
+offered.  SERDE_ARG_DROP is the one exception, and its survivor's line says so:
+an attribute takes only paths, so there is nowhere in it a `panic!` can go.  The probe splits the "unreachable in production" half of the
 equivalent-mutant problem automatically and cannot split the "observable only in
 a warning" half; that one needs a ruling, which is what the registry is for.
 
@@ -115,14 +125,15 @@ UNPROBED has no measurement behind it at all.  A survivor with no evidence eithe
 way is not safer than one with evidence against it, and the registry is where a
 survivor goes when a person has decided it cannot change behaviour.
 
-SET ASIDE is not a tier of survivors.  A mutation from ARM_DELETE or ARM_WIDEN
-that the compiler refuses has tested nothing: deleting an arm can leave a match
-that is not exhaustive, and widening a pattern can drop a binding the arm uses.
+SET ASIDE is not a tier of survivors.  A mutation from ARM_DELETE, ARM_WIDEN or
+FIELD_DEFAULT that the compiler refuses has tested nothing: deleting an arm can
+leave a match that is not exhaustive, widening a pattern can drop a binding the
+arm uses, and a field's type may have no `Default`.
 It is counted on a line of its own and listed, and it neither counts as killed
 nor fails the job.  The other operators still count a compiler refusal as a kill,
 but the report counts kills by a test, by the compiler and by a timeout apart, so
 a reader can tell a green earned by the tests from one earned by the type checker.
-Those two reasons are the refusals meant here.  An arm is found from its first
+Those three reasons are the refusals meant here.  An arm is found from its first
 token, a leading string, char or raw-string literal included, so a literal-led
 arm's widening is not refused over text the gate itself built.
 
@@ -185,6 +196,25 @@ TRIVIAL_CALLEES = {
 # --------------------------------------------------------------------------- #
 
 
+# The state `code_mask` carries when an ordinary string literal is still open at a
+# line's end.  No raw string's closing delimiter can be a lone backslash.
+OPEN_STRING = "\\"
+
+
+def _string_end(line: str, i: int) -> int | None:
+    """The column after the `"` closing an ordinary string whose content starts at
+    column `i`, honouring backslash escapes; None when the line ends first."""
+    n = len(line)
+    while i < n:
+        if line[i] == "\\":
+            i += 2
+            continue
+        if line[i] == '"':
+            return i + 1
+        i += 1
+    return None
+
+
 def code_mask(
     line: str, in_block_comment: bool = False, raw_close: str | None = None
 ) -> tuple[list[bool], bool, str | None]:
@@ -205,10 +235,20 @@ def code_mask(
     Measured on `src/operator.rs`: the module was detected as ending at line 5932
     of 8016.  `raw_close` is the closing delimiter still being looked for, carried
     across lines by `masks_for`.
+
+    An ordinary string is state too, for the same reason: an error message written
+    as `"… \\` and continued on the next line left that line read as code, and a
+    `(` in its prose broke the bracket walk that decides which braces a line sits
+    inside.  `OPEN_STRING` in `raw_close` marks one still open at the line's end.
     """
     mask = [False] * len(line)
     i = 0
     n = len(line)
+    if raw_close == OPEN_STRING:
+        i = _string_end(line, 0)
+        if i is None:
+            return mask, in_block_comment, OPEN_STRING
+        raw_close = None
     while i < n:
         if raw_close is not None:
             end = line.find(raw_close, i)
@@ -246,22 +286,23 @@ def code_mask(
                 i = end + len(close)
                 continue
         if c == '"':
-            i += 1
-            while i < n:
-                if line[i] == "\\":
-                    i += 2
-                    continue
-                if line[i] == '"':
-                    i += 1
-                    break
-                i += 1
+            i = _string_end(line, i + 1)
+            if i is None:
+                return mask, in_block_comment, OPEN_STRING
             continue
         if c == "'":
             # A lifetime (`'a`) is code; a char literal is not.  Both start the
-            # same way, so look for the closing quote within four characters.
-            close = line.find("'", i + 1)
-            if close != -1 and close - i <= 4:
-                i = close + 1
+            # same way: a char literal is one character and a quote, or an
+            # escape (`'\''`, `'\n'`, `'\u{1F600}'`) and a quote.  The escape
+            # matters: read as "the next quote within four", `'\''` ended at its
+            # escaped quote and left a stray one that opened a string.
+            if line[i + 1 : i + 2] == "\\":
+                close = line.find("'", i + 3)
+                if close != -1 and close - i <= 11:
+                    i = close + 1
+                    continue
+            elif line[i + 2 : i + 3] == "'":
+                i += 3
                 continue
             mask[i] = True
             i += 1
@@ -1284,6 +1325,423 @@ def op_arm_widen(lines, masks, i, path, fn) -> list[Mutant]:
     ]
 
 
+def _enclosing_brace(lines, masks, line: int, col: int) -> tuple[int, int] | None:
+    """The unmatched `{` that (line, col) sits directly inside, or None when the
+    nearest unmatched bracket is a `(` or `[`, or there is none."""
+    depth = 0
+    for j, p, ch in _code_before(lines, masks, line, col):
+        if ch in ")]}":
+            depth += 1
+        elif ch in "([{":
+            if depth == 0:
+                return (j, p) if ch == "{" else None
+            depth -= 1
+    return None
+
+
+def _code_text(line: str, mask: list[bool], stop: int) -> str:
+    """`line[:stop]` with everything that is not code blanked to spaces."""
+    return "".join(line[p] if p < len(mask) and mask[p] else " " for p in range(min(stop, len(line))))
+
+
+# The path a struct literal opens with: `Name {`, `module::Name {`, `Self {`,
+# `Enum::Variant {`, `Name::<T> {`.  The last segment is a type or a variant, so
+# it starts upper case; `Self` does too.
+_LITERAL_PATH = re.compile(
+    r"(?:^|[^A-Za-z0-9_:>])(?:[A-Za-z_][A-Za-z0-9_]*::)*([A-Z][A-Za-z0-9_]*)(?:::<[^{}]*>)?\s*$"
+)
+# Keywords that, before a `Name {`, make the brace a definition or a block rather
+# than a literal: `struct Pair {`, `impl Pair {`, `fn f() -> Pair {`.
+_NOT_A_LITERAL = re.compile(r"\b(struct|enum|union|trait|impl|mod|fn)\b")
+# A field line: `name: value` and nothing else, the value on the same line.
+_FIELD_LINE = re.compile(r"^(\s*)(?:r#)?[a-z_][A-Za-z0-9_]*\s*:(?!:)\s*")
+# Values `Default::default()` already equals for their type: replacing them
+# changes nothing a test could see, so the mutant is equivalent by construction.
+# Any `Type::default()` is skipped: short of an unsizing coercion, `Type` is the
+# field's type and the mutant calls the same method.  `Type::new()` is
+# skipped only for the std and indexmap types whose empty constructor is their
+# `Default`; a user type's `new()` may differ from its `Default`.
+TRIVIAL_FIELD_VALUE = re.compile(
+    r"Default::default\(\)"
+    r"|None|false|\"\"|vec!\[\]|String::from\(\"\"\)"
+    r"|0(?:\.0)?(?:_?(?:[iu](?:8|16|32|64|128|size)|f32|f64))?"
+    r"|(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*(?:::<[^()]*>)?::default\(\)"
+    r"|(?:(?:std::)?(?:collections::|path::|ffi::)?|indexmap::)?"
+    r"(?:Vec|VecDeque|String|BTreeMap|BTreeSet|HashMap|HashSet|IndexMap|IndexSet|BinaryHeap"
+    r"|PathBuf|OsString)"
+    r"(?:::<[^()]*>)?::new\(\)"
+)
+
+
+# Wrappers whose `Default` holds the default of what they wrap, so
+# `RefCell::new(Seen::default())` and `AtomicU32::new(0)` equal their default.
+_DEFAULT_WRAPPER = re.compile(
+    r"(?:(?:std::)?(?:cell::|sync::(?:atomic::)?|rc::|boxed::)?)"
+    r"(?:RefCell|Cell|Mutex|RwLock|Rc|Arc|Box|Atomic[A-Za-z0-9]+)(?:::<[^()]*>)?::new\((.*)\)"
+)
+
+
+def _trivial_field_value(value: str) -> bool:
+    """Does `value` already equal `Default::default()` for its field's type?"""
+    for _ in range(4):
+        if TRIVIAL_FIELD_VALUE.fullmatch(value):
+            return True
+        wrapped = _DEFAULT_WRAPPER.fullmatch(value)
+        if wrapped is None:
+            return False
+        value = wrapped.group(1).strip()
+    return False
+
+
+def _struct_literal_at(lines, masks, i: int) -> bool:
+    """Is line `i` directly inside a struct literal's braces?
+
+    The brace has to follow a type path (`Pair {`, `Self {`, `Kind::Named {`) on
+    its own line, with no keyword that makes it a definition, and must not sit
+    inside an `enum`'s braces, which would make it a struct-like variant's
+    declaration.  A struct *pattern* — `let Pair { a, .. } = p`, a match arm, an
+    `if let` — reads the same up to its closing brace, so what follows that brace
+    decides, past any `)` or `]` of a pattern around it: `=`, `=>`, `|`, `in` or
+    a match guard's `if` after it is a pattern.
+    """
+    opener = _enclosing_brace(lines, masks, i, 0)
+    if opener is None:
+        return False
+    oj, op = opener
+    prefix = _code_text(lines[oj], masks[oj], op)
+    if not _LITERAL_PATH.search(prefix) or _NOT_A_LITERAL.search(prefix):
+        return False
+    outer = _enclosing_brace(lines, masks, oj, op)
+    if outer is not None:
+        text = _code_text(lines[outer[0]], masks[outer[0]], outer[1])
+        head = text.strip()
+        if not head or head.startswith(">") or re.search(r"\bwhere\b", text):
+            # An item's own `{` after split generics or a `where` clause: its
+            # `enum` line is above, within the item's header.  A line that
+            # cannot be in a type's header ends the search, so a `fn` below
+            # an enum is not read as one of its variants.
+            for j in range(outer[0] - 1, max(-1, outer[0] - 12), -1):
+                above = _code_text(lines[j], masks[j], len(lines[j]))
+                if _ITEM_NAME.search(above):
+                    text = above
+                    break
+                if re.search(r"\bfn\b|=>|[;{}|]", above):
+                    break
+        if re.search(r"\benum\b", text):
+            return False
+    depth = 0
+    for j, p, ch in _code_after(lines, masks, oj, op):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                # Past the brackets of an enclosing pattern, `Err(E::V { .. })`
+                # or `Some([P { .. }])`, to what decides it.
+                after = _first_code(lines, masks, j, p + 1)
+                while after is not None and lines[after[0]][after[1]] in ")]":
+                    after = _first_code(lines, masks, after[0], after[1] + 1)
+                if after is None:
+                    return True
+                rest = lines[after[0]][after[1] :]
+                # `|` is an or-pattern; `||` is a boolean after a call.
+                or_pattern = rest.startswith("|") and not rest.startswith("||")
+                if rest.startswith("=>") or or_pattern or re.match(r"(?:in|if)\b", rest):
+                    return False
+                return not (rest.startswith("=") and not rest.startswith("=="))
+    return False
+
+
+def op_field_default(lines, masks, i, path, fn) -> list[Mutant]:
+    """A struct literal's `name: value,` becomes `name: Default::default(),`.
+
+    Modelled on a pull request whose change was a field added to a literal (and a
+    serde attribute, and tests): no other operator touches a field's value, so
+    the gate reported no mutable code and exited 0 on a change several tests held.
+
+    Only a field whose whole value is on its line, brackets balanced, ending the
+    line with or without its comma.  The shorthand `name,` is left alone.  A value
+    `Default::default()` already equals (`None`, `0`, `Vec::new()` …) is skipped,
+    since the mutant would be equivalent by construction.  A type with no
+    `Default` makes the compiler refuse the mutant, which says nothing about the
+    tests, so `classify` sets that refusal aside rather than counting it a kill.
+
+    The probe wraps the value, `name: { panic!(..); value },`, which fires
+    exactly when a test builds this literal.
+    """
+    line, mask = lines[i], masks[i]
+    m = _FIELD_LINE.match(line)
+    if not m or not all(mask[m.start(0) + len(m.group(1)) : m.end()]):
+        return []
+    columns = _code_columns(line, mask)
+    if not columns:
+        return []
+    last = columns[-1]
+    value_end = last if line[last] == "," else last + 1
+    if line[last] != ",":
+        # With no comma the value ends the line only if the literal's `}` is
+        # next; otherwise it goes on, `.method()` on the line below, and only
+        # its head is on this one.
+        following = _first_code(lines, masks, i, last + 1)
+        if following is None or lines[following[0]][following[1]] != "}":
+            return []
+    value_start = m.end()
+    value = line[value_start:value_end].strip()
+    if not value or _trivial_field_value(value):
+        return []
+    # A string value is masked, so the last code column can sit before it.
+    if value_end <= value_start or not _balanced(line, mask, value_start, value_end):
+        return []
+    if not _struct_literal_at(lines, masks, i):
+        return []
+    head, tail = line[:value_start], line[value_end:]
+    raw = line[value_start:value_end]
+    return [
+        Mutant(
+            path=path,
+            start=i,
+            end=i,
+            operator="FIELD_DEFAULT",
+            before=line,
+            after=f"{head}Default::default(){tail}",
+            probe=f'{head}{{ panic!("{PROBE_MESSAGE}"); {raw.strip()} }}{tail}',
+            function=fn,
+        )
+    ]
+
+
+# How many lines a wrapped `#[serde(..)]` attribute may span.
+SERDE_ATTR_LINES = 12
+_SERDE_ATTR = re.compile(r"^(\s*)#\[serde\(")
+_ITEM_NAME = re.compile(r"\b(?:struct|enum|union)\s+([A-Za-z_][A-Za-z0-9_]*)")
+_MEMBER_NAME = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*([:,({=]|$)")
+_OPENER_NAME = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^{}]*>)?\s*$")
+
+
+def _enclosing_paren(lines, masks, line: int, col: int) -> tuple[int, int] | None:
+    """The unmatched `(` that (line, col) sits directly inside, or None."""
+    depth = 0
+    for j, p, ch in _code_before(lines, masks, line, col):
+        if ch in ")]}":
+            depth += 1
+        elif ch in "([{":
+            if depth == 0:
+                return (j, p) if ch == "(" else None
+            depth -= 1
+    return None
+
+
+def _tuple_position(lines, masks, i: int) -> int | None:
+    """Which positional field of a tuple struct or variant line `i` begins, from 0,
+    or None when the nearest unmatched bracket is not a `(`.  A comma inside a
+    field's generics (`HashMap<K, V>`) separates no fields, so `<` and `>` nest
+    here, an arrow's `>` aside."""
+    depth = 0
+    angle = 0
+    commas = 0
+    for j, p, ch in _code_before(lines, masks, i, 0):
+        if ch in ")]}":
+            depth += 1
+        elif ch in "([{":
+            if depth == 0:
+                return commas if ch == "(" else None
+            depth -= 1
+        elif ch == ">" and lines[j][p - 1 : p] != "-":
+            angle += 1
+        elif ch == "<":
+            angle -= 1
+        elif ch == "," and depth == 0 and angle <= 0:
+            commas += 1
+    return None
+
+
+def _attribute_item(lines: list[str], masks: list[list[bool]], i: int, head: int | None = None) -> str:
+    """What an attribute on line `i` belongs to, for the report and the key.
+
+    A container attribute is followed (past further attributes and doc comments)
+    by the `struct` or `enum` line itself, and is named for the type.  A field's
+    or a variant's is named for its place: `Type.field`, `Enum::Variant.field`,
+    `Enum.Variant`, or `Type.0` for a tuple's first field.  The same attribute on
+    two fields is the usual pattern, and the key holds no line number, so a name
+    that left the member out would give both one key: `generate` would run the
+    first and drop the second as a duplicate.  `i` is the attribute's last line
+    and `head` its first, when it spans several.
+    """
+    member = None
+    for j in range(i + 1, min(i + 12, len(lines))):
+        stripped = lines[j].lstrip()
+        if not stripped.strip() or stripped.startswith(("#[", "//")):
+            continue
+        m = _ITEM_NAME.search(_code_text(lines[j], masks[j], len(lines[j])))
+        if m:
+            return m.group(1)
+        position = _tuple_position(lines, masks, j)
+        if position is not None:
+            member = str(position)
+        else:
+            m = _MEMBER_NAME.match(lines[j])
+            member = m.group(1) if m else None
+        break
+    # The names of the braces the attribute sits inside, innermost last:
+    # `enum E {` then `A {` gives `E::A`.
+    names: list[str] = []
+    at = (i if head is None else head, 0)
+    while True:
+        # A tuple's `(` when no brace is nearer: its name stands before it.
+        opener = _enclosing_brace(lines, masks, *at) or _enclosing_paren(lines, masks, *at)
+        if opener is None:
+            break
+        text = _code_text(lines[opener[0]], masks[opener[0]], opener[1])
+        item = _ITEM_NAME.search(text)
+        if item is None and (not _OPENER_NAME.search(text) or re.search(r"\bwhere\b", text)):
+            # The item's own brace on a line that names nothing (a bare `{`,
+            # `> {` closing generics split across lines) or after a `where`
+            # clause: the `struct` line is above it, and its name is the
+            # type's, not the bound's last word.
+            for j in range(opener[0] - 1, max(-1, opener[0] - 12), -1):
+                item = _ITEM_NAME.search(_code_text(lines[j], masks[j], len(lines[j])))
+                if item:
+                    break
+        if item is not None:
+            names.insert(0, item.group(1))
+            break
+        m = _OPENER_NAME.search(text)
+        if m:
+            names.insert(0, m.group(1))
+        at = opener
+    owner = "::".join(names) or "<file scope>"
+    return f"{owner}.{member}" if member else owner
+
+
+def op_serde_arg_drop(lines, masks, i, path, fn) -> list[Mutant]:
+    """Remove one argument of a `#[serde(..)]` attribute; the line, if it is the only one.
+
+    Modelled on a pull request whose change was `#[serde(skip_serializing_if =
+    "Option::is_none")]` on a field, a field in a struct literal, and tests: the
+    gate reported no mutable code, though removing that attribute reddens several
+    tests.  Removing an argument is the one mutation that applies to every serde
+    argument alike (`default`, `rename`, `skip_serializing_if`, `flatten` …), and
+    it is the change a careless edit makes.
+
+    The attribute may span lines, as rustfmt wraps a long one; a change to any of
+    its lines mutates the whole of it, written back on one line.  Nothing but the
+    closing `]` may follow its `)`.  Commas inside a string argument are not
+    separators: the code mask hides the string.
+
+    It carries no probe, and that is a fact about attributes, not a gap: serde
+    takes only a path where a value could go, so no `panic!` can be put inside
+    one.  A survivor is reported UNPROBED and fails the job until a test reddens
+    or a dated ruling names why it is equivalent.  A compiler refusal (dropping
+    `skip` on a field whose type cannot be serialised) counts as a kill: the
+    attribute is held, by the compiler.
+    """
+    head = serde_attribute_start(lines, masks, i)
+    if head is None:
+        return []
+    m = _SERDE_ATTR.match(lines[head])
+    assert m is not None
+    open_col = m.end() - 1
+    close = match_paren(lines, masks, head, open_col)
+    assert close is not None
+    end, close_col = close
+    rest = [p for p in _code_columns(lines[end], masks[end]) if p > close_col]
+    if [lines[end][p] for p in rest] != ["]"]:
+        return []
+    # The arguments, each as its text with whitespace collapsed, split at the
+    # commas at depth 0 across however many lines the attribute spans.
+    args: list[str] = []
+    current: list[tuple[str, bool]] = []
+
+    def finish() -> str:
+        # Whitespace collapses between tokens and never inside a string, or the
+        # mutant would rename `"first  name"` as well as drop an argument.
+        text = []
+        for ch, code in current:
+            if code and ch.isspace():
+                if text and text[-1] != " ":
+                    text.append(" ")
+            else:
+                text.append(ch)
+        return "".join(text).strip()
+
+    depth = 0
+    if any("/*" in lines[j] for j in range(head, end + 1)):
+        return []  # a block comment can sit between arguments; not cut here
+    for j in range(head, end + 1):
+        lo = open_col + 1 if j == head else 0
+        hi = close_col if j == end else _line_comment_start(lines[j], masks[j])
+        for pos in range(lo, hi):
+            ch = lines[j][pos]
+            code = pos < len(masks[j]) and masks[j][pos]
+            if code and ch in "([{":
+                depth += 1
+            elif code and ch in ")]}":
+                depth -= 1
+            elif code and ch == "," and depth == 0:
+                args.append(finish())
+                current = []
+                continue
+            current.append((ch, code or ch == "\n"))
+        current.append((" ", True))
+    args.append(finish())
+    args = [arg for arg in args if arg]
+    if not args:
+        return []
+    indent = m.group(1)
+    last = lines[end]
+    newline = last[len(last.rstrip("\r\n")) :]
+    before = "".join(lines[head : end + 1])
+    item = _attribute_item(lines, masks, end, head)
+    out = []
+    for k in range(len(args)):
+        kept = [arg for n, arg in enumerate(args) if n != k]
+        after = f"{indent}#[serde({', '.join(kept)})]{newline}" if kept else ""
+        out.append(
+            Mutant(
+                path=path,
+                start=head,
+                end=end,
+                operator="SERDE_ARG_DROP",
+                before=before,
+                after=after,
+                probe=None,
+                function=item,
+            )
+        )
+    return out
+
+
+def _line_comment_start(line: str, mask: list[bool]) -> int:
+    """Where a trailing `//` comment begins on `line`, or the line's length.
+
+    The mask hides a string and a comment alike, but a comment runs to the end
+    of the line: so the first character after the last code character opens
+    either a string (`"…"`, kept) or the comment (`//`, dropped).
+    """
+    code = [p for p in range(min(len(line), len(mask))) if mask[p]]
+    after = code[-1] + 1 if code else 0
+    while after < len(line) and line[after].isspace():
+        after += 1
+    return after if line.startswith("//", after) else len(line)
+
+
+def serde_attribute_start(lines: list[str], masks: list[list[bool]], i: int) -> int | None:
+    """The line a `#[serde(` attribute holding line `i` opens on, or None.
+
+    rustfmt wraps a long attribute one argument to a line, so a changed argument
+    can sit several lines below the `#[serde(` that owns it.
+    """
+    for head in range(i, max(-1, i - SERDE_ATTR_LINES), -1):
+        m = _SERDE_ATTR.match(lines[head])
+        if m is None or not masks[head][m.end() - 1]:
+            continue
+        close = match_paren(lines, masks, head, m.end() - 1)
+        if close is not None and close[0] >= i:
+            return head
+        return None
+    return None
+
+
 # Every operator's span must stay inside the item its first line belongs to.
 # Nothing re-checks it downstream: a filter that did was removed after a planted
 # failure proved no operator can reach the case, and a check nothing can redden
@@ -1299,13 +1757,27 @@ OPERATORS = [
     op_fn_body_default,
     op_arm_delete,
     op_arm_widen,
+    op_field_default,
+]
+
+# Operators for a changed line that is an attribute, which `generate` offers to
+# nothing in OPERATORS: none of those has code to rewrite on an attribute line.
+ATTRIBUTE_OPERATORS = [
+    op_serde_arg_drop,
 ]
 
 # Operators whose mutation the compiler may refuse for a reason that is no test's
-# doing: a deleted arm can leave a match that is not exhaustive, and a widened
-# pattern can drop a binding the arm uses.  `classify` sets such a refusal aside
-# rather than counting it as a kill.
-SET_ASIDE_WHEN_REFUSED = {"ARM_DELETE", "ARM_WIDEN"}
+# doing: a deleted arm can leave a match that is not exhaustive, a widened
+# pattern can drop a binding the arm uses, and a field's type may have no
+# `Default`.  `classify` sets such a refusal aside rather than counting it as a
+# kill.
+SET_ASIDE_WHEN_REFUSED = {"ARM_DELETE", "ARM_WIDEN", "FIELD_DEFAULT"}
+
+# Why an operator offers no probe, printed beside its survivor.  An operator
+# missing from here that returns a mutant with no probe is a defect in it.
+NO_PROBE_REASON = {
+    "SERDE_ARG_DROP": "an attribute takes only paths, so no panic can be put in one",
+}
 
 
 def generate(path: str, source: str, changed: set[int]) -> list[Mutant]:
@@ -1319,10 +1791,12 @@ def generate(path: str, source: str, changed: set[int]) -> list[Mutant]:
         if i >= len(lines) or i in skip:
             continue
         stripped = lines[i].lstrip()
-        if stripped.startswith("//") or stripped.startswith("#[") or not stripped.strip():
+        if stripped.startswith("//") or not stripped.strip():
             continue
+        in_attribute = stripped.startswith("#[") or serde_attribute_start(lines, masks, i) is not None
+        operators = ATTRIBUTE_OPERATORS if in_attribute else OPERATORS
         fn = enclosing_function(lines, i)
-        for operator in OPERATORS:
+        for operator in operators:
             for mutant in operator(lines, masks, i, path, fn):
                 if mutant.after == mutant.before:
                     continue
@@ -1797,7 +2271,7 @@ def probe_reachability(
     as a reached line puts a survivor in the blocking tier on no evidence.
     """
     if mutant.probe is None:
-        return "not probed", "this operator built no probe"
+        return "not probed", NO_PROBE_REASON.get(mutant.operator, "this operator built no probe")
     tree.apply(mutant, mutant.probe)
     try:
         run = run_suite(tree.root, command, timeout)
@@ -1982,8 +2456,9 @@ def report(
         print()
         print("-" * 78)
         print(f"SET ASIDE — the compiler refused these, so they say nothing of the tests ({len(set_aside)})")
-        print("A deleted arm can leave a match that is not exhaustive, and a widened pattern")
-        print("can drop a binding the arm uses.  Not counted as killed; they do not fail the job.")
+        print("A deleted arm can leave a match that is not exhaustive, a widened pattern can")
+        print("drop a binding the arm uses, and a field's type may have no `Default`.  Not")
+        print("counted as killed; they do not fail the job.")
         print("-" * 78)
         for m in set_aside:
             print(f"  {m.path}:{m.start + 1}  fn {m.function}  [{m.operator}]")
