@@ -553,13 +553,11 @@ fn validate_connection(manifest: &Manifest, name: &str, conn: &Connection) -> Re
                 }
             }
         }
-        ConnectionType::Motherduck => {
-            if blank(&conn.database) && blank(&conn.path) {
-                return Err(refuse(format!(
-                    "{at}: a motherduck connection needs database: or path: to say which \
-                     database to attach"
-                )));
-            }
+        ConnectionType::Motherduck if blank(&conn.database) && blank(&conn.path) => {
+            return Err(refuse(format!(
+                "{at}: a motherduck connection needs database: or path: to say which \
+                 database to attach"
+            )));
         }
         _ => {}
     }

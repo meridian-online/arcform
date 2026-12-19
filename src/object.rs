@@ -471,7 +471,7 @@ pub(crate) fn descriptor(target: &str, out: &mut impl Write) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Write as _};
+    use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
 
     use serde_json::json;
