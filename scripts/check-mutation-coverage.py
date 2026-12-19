@@ -1357,15 +1357,19 @@ _NOT_A_LITERAL = re.compile(r"\b(struct|enum|union|trait|impl|mod|fn)\b")
 _FIELD_LINE = re.compile(r"^(\s*)(?:r#)?[a-z_][A-Za-z0-9_]*\s*:(?!:)\s*")
 # Values `Default::default()` already equals for their type: replacing them
 # changes nothing a test could see, so the mutant is equivalent by construction.
-# Only collections whose empty constructor is their `Default` are named; a user
-# type's `new()` may differ from its `Default`, so `Type::new()` is not skipped.
+# Any `Type::default()` is skipped: a struct field takes no coercion, so `Type`
+# is the field's type and the mutant calls the same method.  `Type::new()` is
+# skipped only for the std and indexmap types whose empty constructor is their
+# `Default`; a user type's `new()` may differ from its `Default`.
 TRIVIAL_FIELD_VALUE = re.compile(
     r"Default::default\(\)"
     r"|None|false|\"\"|vec!\[\]|String::from\(\"\"\)"
     r"|0(?:\.0)?(?:_?(?:[iu](?:8|16|32|64|128|size)|f32|f64))?"
-    r"|(?:(?:std::)?(?:collections::)?|indexmap::)?"
-    r"(?:Vec|VecDeque|String|BTreeMap|BTreeSet|HashMap|HashSet|IndexMap|IndexSet|BinaryHeap)"
-    r"(?:::<[^()]*>)?::(?:new|default)\(\)"
+    r"|(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*(?:::<[^()]*>)?::default\(\)"
+    r"|(?:(?:std::)?(?:collections::|path::|ffi::)?|indexmap::)?"
+    r"(?:Vec|VecDeque|String|BTreeMap|BTreeSet|HashMap|HashSet|IndexMap|IndexSet|BinaryHeap"
+    r"|PathBuf|OsString)"
+    r"(?:::<[^()]*>)?::new\(\)"
 )
 
 

@@ -398,6 +398,9 @@ def _() -> None:
         "std::collections::VecDeque::new()",
         "0usize",
         'String::from("")',
+        "IoInfo::default()",
+        "Self::default()",
+        "PathBuf::new()",
     ):
         one = f"fn f() -> Pair {{\n    Pair {{\n        seen: {trivial},\n    }}\n}}\n"
         offered = [m for m in mc.generate("src/x.rs", one, {2}) if m.operator == "FIELD_DEFAULT"]
