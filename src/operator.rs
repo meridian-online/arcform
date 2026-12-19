@@ -13234,27 +13234,32 @@ mod tests {
         // Every production overrides file sets `resource` and `primaryKey` at the
         // TOP LEVEL of descriptor.overrides.json — these are handled structurally
         // (folded into resources[0] / its schema) and must never ALSO land as
-        // sibling keys on the package root next to title/description/etc.
+        // sibling keys on the package root next to title/description/etc. The
+        // literal list is walked as well as the constant, so dropping a name from
+        // `MERGE_STRUCTURAL` fails here rather than leaking that key to the root.
         let base = base_descriptor(vec![field("id", serde_json::json!({}))]);
         let overrides = serde_json::json!({
             "title": "Widgets",
             "resource": { "path": "https://example.com/widgets.parquet" },
             "fields": { "id": { "description": "the id" } },
-            "primaryKey": ["id"]
+            "primaryKey": ["id"],
+            "foreignKeys": [{ "fields": ["id"], "reference": { "resource": "gleif", "fields": ["lei"] } }]
         });
         let merged = merge_datapackage(base, &overrides).unwrap();
         assert_eq!(merged["title"], "Widgets");
-        assert!(
-            merged.get("resource").is_none(),
-            "`resource` must not leak onto the package root: {merged:#}"
-        );
-        assert!(
-            merged.get("fields").is_none(),
-            "`fields` must not leak onto the package root: {merged:#}"
-        );
-        assert!(
-            merged.get("primaryKey").is_none(),
-            "`primaryKey` must not leak onto the package root: {merged:#}"
+        let structural = ["resource", "fields", "primaryKey", "foreignKeys"]
+            .into_iter()
+            .chain(MERGE_STRUCTURAL.iter().copied());
+        for key in structural {
+            assert!(
+                merged.get(key).is_none(),
+                "`{key}` must not leak onto the package root: {merged:#}"
+            );
+        }
+        // The foreign keys land where a reader looks for them: in the schema.
+        assert_eq!(
+            merged["resources"][0]["schema"]["foreignKeys"],
+            overrides["foreignKeys"]
         );
     }
 
