@@ -2304,7 +2304,8 @@ enum ExtensionSql {
     /// `LOAD <name> FROM <repository>`, the name lower-cased as DuckDB does. Bare `LOAD <name>`
     /// with no `FROM` is not emitted here.
     Load { name: String, from: InstallFrom },
-    /// `LOAD '<path>' FROM <repository>`: a name holding a `.`, a `/` or a `\`.
+    /// `LOAD '<path>' [FROM <repository>]`: a name holding a `.`, a `/` or a `\`, which
+    /// DuckDB loads as the file it names.
     LoadPath(String),
     /// `CREATE [OR REPLACE] EXTENSION REPOSITORY …`: admitted only for `query_farm` with the
     /// exact prefix and both pinned public keys.
@@ -3288,18 +3289,21 @@ fn scan_tokens(toks: &[(Tok, usize)]) -> Vec<(ExtensionSql, usize)> {
                 Some((Tok::Str { raw, .. }, _)) => raw,
                 _ => continue,
             };
-            if is_kw(toks.get(k + 2), "from") && toks.len() > k + 3 {
-                if name.contains(['.', '/', '\\']) {
-                    found.push((ExtensionSql::LoadPath(name.clone()), *line));
-                } else if let Some(from) = parse_install_from(&toks[k + 3..]) {
-                    found.push((
-                        ExtensionSql::Load {
-                            name: name.to_lowercase(),
-                            from,
-                        },
-                        *line,
-                    ));
-                }
+            // DuckDB loads a name holding a `.`, a `/` or a `\` as the file it names, with or
+            // without a `FROM`: a build no pin covers, so it is refused either way.
+            if name.contains(['.', '/', '\\']) {
+                found.push((ExtensionSql::LoadPath(name.clone()), *line));
+            } else if is_kw(toks.get(k + 2), "from")
+                && toks.len() > k + 3
+                && let Some(from) = parse_install_from(&toks[k + 3..])
+            {
+                found.push((
+                    ExtensionSql::Load {
+                        name: name.to_lowercase(),
+                        from,
+                    },
+                    *line,
+                ));
             }
             continue;
         }
@@ -6645,13 +6649,25 @@ mod extension_tests {
     }
 
     #[test]
+    fn scan_reads_a_load_of_a_name_holding_a_path_character_as_a_path() {
+        assert_eq!(
+            scan(r#"LOAD mlpack; LOAD '/tmp/x.duckdb_extension'; LOAD 'a.b'; LOAD "c\d";"#),
+            vec![
+                ExtensionSql::LoadPath("/tmp/x.duckdb_extension".into()),
+                ExtensionSql::LoadPath("a.b".into()),
+                ExtensionSql::LoadPath(r"c\d".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn scan_skips_what_is_not_an_install_statement() {
         assert_eq!(scan("SELECT t.install FROM community;"), vec![]);
         assert_eq!(scan("SELECT t.install x FROM community;"), vec![]);
         assert_eq!(scan("SELECT install FROM community;"), vec![]);
         assert_eq!(scan(r#"SELECT "install" x FROM community;"#), vec![]);
         assert_eq!(scan("INSTALL x FROM; INSTALL; INSTALL"), vec![]);
-        assert_eq!(scan("LOAD zipfs; LOAD '/tmp/x.duckdb_extension';"), vec![]);
+        assert_eq!(scan("LOAD zipfs; LOAD 'httpfs';"), vec![]);
         assert_eq!(
             scan(
                 "-- INSTALL a FROM community;\n/* INSTALL b FROM community; */ SELECT 'INSTALL c FROM community';"

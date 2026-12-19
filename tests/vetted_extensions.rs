@@ -321,7 +321,7 @@ fn an_install_from_an_address_or_another_repository_is_refused_by_name() {
 }
 
 #[test]
-fn a_repository_setting_and_an_install_by_path_are_refused_by_name() {
+fn a_repository_setting_and_an_install_or_load_by_path_are_refused_by_name() {
     for (sql, named) in [
         (
             "SET custom_extension_repository = '/tmp/ext'; INSTALL zipfs;",
@@ -330,6 +330,10 @@ fn a_repository_setting_and_an_install_by_path_are_refused_by_name() {
         (
             "INSTALL '/tmp/ext/zipfs.duckdb_extension';",
             "installs the extension at '/tmp/ext/zipfs.duckdb_extension'",
+        ),
+        (
+            "LOAD '/tmp/ext/zipfs.duckdb_extension';",
+            "loads the extension at '/tmp/ext/zipfs.duckdb_extension'",
         ),
     ] {
         let run = Protocol::steps(&[("s", sql)]).run(VETTED_ON);
