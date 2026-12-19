@@ -10529,7 +10529,8 @@ pub(crate) struct SqlRewritten {
 /// Refused, with the Protocol untouched: a Protocol arc cannot load; no step of
 /// that name; a `command:` or `op:` step, which has no SQL file; a check or
 /// measure that is not one query; a model path, or its folder, that leaves the
-/// Protocol's folder by name or through a link; a model that is `arcform.yaml`; a model that is
+/// Protocol's folder by name or through a link; a model that is `arcform.yaml`
+/// or the Protocol's version log; a model that is
 /// not there; SQL DuckDB cannot parse, or that holds no statement; a statement
 /// read as an operation the record path refuses, a table no step makes among
 /// them; and a statement whose first line is the [`GENERATED_MARKER`] once the
@@ -10596,15 +10597,19 @@ fn rewrite_sql_with_catalogue(
     if !parent_inside || !resolves_inside(dir, &sql_abs)? {
         return Err(outside());
     }
-    if let (Ok(file), Ok(spec)) = (
-        std::fs::canonicalize(&sql_abs),
-        std::fs::canonicalize(dir.join(MANIFEST_FILENAME)),
-    ) && file == spec
-    {
-        return Err(refused(format!(
-            "step `{step_name}` cites {sql_rel}, which is the Protocol's {MANIFEST_FILENAME}; \
-             arc does not write SQL over the spec"
-        )));
+    if let Ok(file) = std::fs::canonicalize(&sql_abs) {
+        for own in [
+            MANIFEST_FILENAME,
+            crate::history::VERSIONS_FILENAME,
+            crate::history::OLD_VERSIONS_FILENAME,
+        ] {
+            if std::fs::canonicalize(dir.join(own)).is_ok_and(|kept| kept == file) {
+                return Err(refused(format!(
+                    "step `{step_name}` cites {sql_rel}, which is the Protocol's {own}; arc \
+                     does not write SQL over the spec or its version log"
+                )));
+            }
+        }
     }
     let current = std::fs::read_to_string(&sql_abs).map_err(|_| Error::SqlFileNotFound {
         step: step_name.to_string(),
@@ -17049,10 +17054,15 @@ mod tests {
         let dir = root.path().join("p");
         std::fs::create_dir_all(dir.join("models")).unwrap();
         let manifest = "name: p\nsteps:\n  - name: count\n    measure: arcform.yaml\n  \
-                        - name: model\n    sql: arcform.yaml\n";
+                        - name: model\n    sql: arcform.yaml\n  \
+                        - name: log\n    measure: protocol-versions.jsonl\n  \
+                        - name: old_log\n    check: arcform-log.txt\n    risk: r\n";
         std::fs::write(dir.join(MANIFEST_FILENAME), manifest).unwrap();
+        let log = "{\"line\":1}\n";
+        std::fs::write(dir.join("protocol-versions.jsonl"), log).unwrap();
+        std::fs::write(dir.join("arcform-log.txt"), log).unwrap();
         let history = crate::history::LocalHistory::at_root(root.path().join("history"));
-        for step in ["count", "model"] {
+        for step in ["count", "model", "log", "old_log"] {
             let err = rewrite_sql(&dir, step, "SELECT 1", &history)
                 .expect_err("refused")
                 .to_string();
@@ -17062,6 +17072,63 @@ mod tests {
             std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap(),
             manifest
         );
+        for kept in ["protocol-versions.jsonl", "arcform-log.txt"] {
+            assert_eq!(std::fs::read_to_string(dir.join(kept)).unwrap(), log);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rewrite_leaves_a_linked_version_log_and_its_target_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = shop_with_a_check_and_a_measure(root.path());
+        let outside = root.path().join("outside.jsonl");
+        std::fs::write(&outside, "kept\n").unwrap();
+        let log = dir.join(crate::history::VERSIONS_FILENAME);
+        let _ = std::fs::remove_file(&log);
+        std::os::unix::fs::symlink(&outside, &log).unwrap();
+
+        rewrite_sql(&dir, "order_count", "SELECT 2 AS two", &history).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("measures/order_count.sql")).unwrap(),
+            "SELECT 2 AS two"
+        );
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept\n");
+        assert!(
+            std::fs::symlink_metadata(&log)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn a_check_malformed_in_every_dialect_the_protocol_declares_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = shop_with_a_check_and_a_measure(root.path());
+        let manifest = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            format!(
+                "{manifest}connections:\n  app:\n    type: postgres\n    host: localhost\n    \
+                 database: app\n"
+            ),
+        )
+        .unwrap();
+        let check = dir.join("checks/unique_ids.sql");
+        let before = std::fs::read_to_string(&check).unwrap();
+
+        let err = rewrite_sql(&dir, "unique_ids", "SELECT sum(1 + ) FROM orders", &history)
+            .expect_err("refused")
+            .to_string();
+        assert!(err.contains("is a check"), "{err}");
+        assert_eq!(std::fs::read_to_string(&check).unwrap(), before);
+        assert!(history.entries_for_file(&check).unwrap().is_empty());
+
+        // A query only Postgres reads is still taken.
+        let postgres_only = "SELECT id FROM orders WHERE id = ANY(ARRAY[1, 2]) FOR UPDATE";
+        rewrite_sql(&dir, "unique_ids", postgres_only, &history).unwrap();
+        assert_eq!(std::fs::read_to_string(&check).unwrap(), postgres_only);
     }
 
     #[cfg(unix)]

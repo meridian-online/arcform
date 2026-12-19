@@ -272,7 +272,7 @@ pub const VERSIONS_FILENAME: &str = "protocol-versions.jsonl";
 /// The name the version history had before it was [`VERSIONS_FILENAME`]. A
 /// folder holding only this file still has its versions read from it, and the
 /// next version recorded in the folder renames it.
-const OLD_VERSIONS_FILENAME: &str = "arcform-log.txt";
+pub(crate) const OLD_VERSIONS_FILENAME: &str = "arcform-log.txt";
 
 /// The version history of the protocol folder `folder` as the place a reader
 /// names: the file under its name, or under its old name when only that is there.
@@ -1440,11 +1440,21 @@ fn append_log_line(
     // A rename that fails costs the rename, not the line: a reader reads both names.
     let _ = rename_old_versions_file(folder);
 
-    let mut log = std::fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .open(folder.join(VERSIONS_FILENAME))?;
+    // A log that is a symbolic link could carry the line out of the folder:
+    // it gets no line, as a folder that is no protocol's does.
+    let log_path = folder.join(VERSIONS_FILENAME);
+    if std::fs::symlink_metadata(&log_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok(());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Closes the gap between the check above and the open.
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut log = options.open(&log_path)?;
     let mut bytes = Vec::new();
     if log.metadata()?.len() > 0 {
         let mut last = [0u8; 1];

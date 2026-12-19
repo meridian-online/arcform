@@ -225,11 +225,15 @@ pub(crate) fn not_a_check_in_dir(dir: &Path, content: &str) -> Option<String> {
     Some(duckdb_reason)
 }
 
-/// Whether sqlparser-rs reads `content` in the non-DuckDB `dialect` as exactly
-/// one query with no unread statements.
+/// Whether sqlparser-rs parses `content` in the non-DuckDB `dialect` as exactly
+/// one query. The parse is strict: the lineage reader's fallback, which stands
+/// `1` in for a projection it cannot parse, would let malformed SQL through.
 fn is_single_query_in_dialect(content: &str, dialect: &str) -> bool {
-    let read = crate::introspect::read_sql_for_engine_with(content, dialect, None);
-    read.unread.is_empty() && read.statements.len() == 1 && read.is_query[0]
+    let dialect = crate::introspect::dialect_for_engine(dialect);
+    matches!(
+        sqlparser::parser::Parser::parse_sql(&*dialect, content).as_deref(),
+        Ok([sqlparser::ast::Statement::Query(_)])
+    )
 }
 
 /// Write `content` to the file at `rel` in the Protocol folder `dir`, and
