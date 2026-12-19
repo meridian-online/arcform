@@ -1399,13 +1399,20 @@ def _() -> None:
     )
     saved = mc.AFTER_KILL_SECONDS
     mc.AFTER_KILL_SECONDS = 1
+    real_home = os.environ.get("HOME")
     with tempfile.TemporaryDirectory() as tmp:
+        # An empty stand-in home, so staging the real extensions takes no time.
+        os.environ["HOME"] = tmp
         pid_file = Path(tmp) / "pid"
         started = time.monotonic()
         try:
             run = mc.run_suite(Path(tmp), [sys.executable, "-c", script, str(pid_file)], 1)
         finally:
             mc.AFTER_KILL_SECONDS = saved
+            if real_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = real_home
             if pid_file.is_file():
                 try:
                     os.kill(int(pid_file.read_text()), signal.SIGKILL)
@@ -1425,8 +1432,9 @@ def _() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "home"
         suite = (
-            "import os, pathlib, sys, time\n"
-            "pathlib.Path(sys.argv[1]).write_text(os.environ['HOME'] + ' ' + str(os.getpid()))\n"
+            "import json, os, pathlib, sys, time\n"
+            "pathlib.Path(sys.argv[1]).write_text(\n"
+            "    json.dumps({'home': os.environ['HOME'], 'pid': os.getpid()}))\n"
             "time.sleep(60)\n"
         )
         driver = (
@@ -1439,27 +1447,41 @@ def _() -> None:
             "mc.exit_on_termination()\n"
             "mc.run_suite(Path(sys.argv[2]), [sys.executable, '-c', sys.argv[3], sys.argv[4]], 60)\n"
         )
+        # An empty stand-in home, so staging the real extensions takes no time.
+        caller = Path(tmp) / "caller-home"
+        caller.mkdir()
         gate = subprocess.Popen(
-            [sys.executable, "-B", "-c", driver, str(GATE), tmp, suite, str(report)]
+            [sys.executable, "-B", "-c", driver, str(GATE), tmp, suite, str(report)],
+            env=dict(os.environ, HOME=str(caller)),
         )
-        deadline = time.monotonic() + 20
-        while not report.is_file() and time.monotonic() < deadline:
-            time.sleep(0.1)
-        check("the suite started", report.is_file())
-        home, pid = report.read_text().split()
-        gate.send_signal(signal.SIGTERM)
+        pid = None
         try:
-            code = gate.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            gate.kill()
-            code = None
-        time.sleep(0.5)
-        try:
-            os.kill(int(pid), 0)
-            alive = True
-            os.kill(int(pid), signal.SIGKILL)
-        except ProcessLookupError:
-            alive = False
+            deadline = time.monotonic() + 20
+            while not report.is_file() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            time.sleep(0.2)
+            check("the suite started", report.is_file())
+            seen = json.loads(report.read_text())
+            home, pid = seen["home"], seen["pid"]
+            gate.send_signal(signal.SIGTERM)
+            try:
+                code = gate.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                code = None
+            time.sleep(0.5)
+            try:
+                os.kill(pid, 0)
+                alive = True
+            except ProcessLookupError:
+                alive = False
+        finally:
+            if gate.poll() is None:
+                gate.kill()
+            if pid is not None:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         check("the gate exits as terminated", code == 128 + signal.SIGTERM, code)
         check("the suite is stopped", not alive, pid)
         check("the scratch home is removed", not Path(home).exists(), home)
