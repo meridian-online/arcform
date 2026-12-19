@@ -2272,6 +2272,17 @@ fn block_child_indent(text: &str, start: usize, end: usize, first_key: usize) ->
 /// truncation. (Same-directory placement is what makes the rename atomic: a
 /// rename across filesystems degrades to copy-and-delete.)
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_observed(path, bytes, |_| {})
+}
+
+/// [`write_atomic`], calling `before_rename` with the temp file's path once it
+/// is written and flushed and before it is renamed over `path`. Tests use it
+/// to see where the temp file is made.
+fn write_atomic_observed(
+    path: &Path,
+    bytes: &[u8],
+    before_rename: impl FnOnce(&Path),
+) -> Result<()> {
     use std::io::Write;
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -2299,6 +2310,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
+    before_rename(&tmp);
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
@@ -3214,6 +3226,46 @@ steps:
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, [MANIFEST_FILENAME], "no temp files left behind");
+    }
+
+    /// The temp file is made in the target's own directory, so the rename
+    /// stays on one filesystem and is atomic. Made anywhere else (such as the
+    /// system temp directory), a Protocol folder on another volume would see
+    /// the rename fail or stop being atomic.
+    #[test]
+    fn write_atomic_makes_its_temp_file_beside_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MANIFEST_FILENAME);
+        std::fs::write(&path, "old").unwrap();
+        let mut seen = None;
+        write_atomic_observed(&path, b"new bytes", |tmp| {
+            let mut listed: Vec<String> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            listed.sort();
+            seen = Some((
+                tmp.to_path_buf(),
+                std::fs::read(tmp).unwrap(),
+                std::fs::read_to_string(&path).unwrap(),
+                listed,
+            ));
+        })
+        .unwrap();
+        let (tmp, tmp_bytes, target_then, listed) = seen.expect("called before the rename");
+        assert_eq!(
+            tmp.parent(),
+            Some(dir.path()),
+            "temp file beside the target"
+        );
+        assert_eq!(tmp_bytes, b"new bytes", "temp file holds the new bytes");
+        assert_eq!(target_then, "old", "target untouched until the rename");
+        let tmp_name = tmp.file_name().unwrap().to_string_lossy().into_owned();
+        let mut expected = vec![tmp_name, MANIFEST_FILENAME.to_string()];
+        expected.sort();
+        assert_eq!(listed, expected, "the target directory holds the temp file");
+        assert!(!tmp.exists(), "renamed away");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new bytes");
     }
 
     fn nest(path: &[&str], keys: &[&str], under: &str) -> SpecEdit {
