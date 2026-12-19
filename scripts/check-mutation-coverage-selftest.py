@@ -391,6 +391,20 @@ def _() -> None:
         note.probe == f'        note: {{ panic!("{mc.PROBE_MESSAGE}"); Some(format!("{{n}}")) }},\n',
         note.probe,
     )
+    for trivial in (
+        "BTreeSet::new()",
+        "IndexMap::new()",
+        "HashMap::<String, u8>::default()",
+        "std::collections::VecDeque::new()",
+        "0usize",
+        'String::from("")',
+    ):
+        one = f"fn f() -> Pair {{\n    Pair {{\n        seen: {trivial},\n    }}\n}}\n"
+        offered = [m for m in mc.generate("src/x.rs", one, {2}) if m.operator == "FIELD_DEFAULT"]
+        check(f"`{trivial}` already equals its default", not offered, offered)
+    one = "fn f() -> Pair {\n    Pair {\n        seen: Registry::new(),\n    }\n}\n"
+    offered = [m for m in mc.generate("src/x.rs", one, {2}) if m.operator == "FIELD_DEFAULT"]
+    check("a user type's `new()` is not assumed to be its default", len(offered) == 1, offered)
     check(
         "a last field with no comma keeps none",
         got[20].after == "        total: Default::default()\n",

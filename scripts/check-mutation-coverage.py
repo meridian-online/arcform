@@ -1355,22 +1355,18 @@ _LITERAL_PATH = re.compile(
 _NOT_A_LITERAL = re.compile(r"\b(struct|enum|union|trait|impl|mod|fn)\b")
 # A field line: `name: value` and nothing else, the value on the same line.
 _FIELD_LINE = re.compile(r"^(\s*)(?:r#)?[a-z_][A-Za-z0-9_]*\s*:(?!:)\s*")
-# Values `Default::default()` already equals, or that are already as trivial:
-# replacing them changes nothing a test could see.
-TRIVIAL_FIELD_VALUES = {
-    "Default::default()",
-    "None",
-    "Vec::new()",
-    "String::new()",
-    "vec![]",
-    "0",
-    "0.0",
-    "false",
-    '""',
-    "String::default()",
-    "BTreeMap::new()",
-    "HashMap::new()",
-}
+# Values `Default::default()` already equals for their type: replacing them
+# changes nothing a test could see, so the mutant is equivalent by construction.
+# Only collections whose empty constructor is their `Default` are named; a user
+# type's `new()` may differ from its `Default`, so `Type::new()` is not skipped.
+TRIVIAL_FIELD_VALUE = re.compile(
+    r"Default::default\(\)"
+    r"|None|false|\"\"|vec!\[\]|String::from\(\"\"\)"
+    r"|0(?:\.0)?(?:_?(?:[iu](?:8|16|32|64|128|size)|f32|f64))?"
+    r"|(?:(?:std::)?(?:collections::)?|indexmap::)?"
+    r"(?:Vec|VecDeque|String|BTreeMap|BTreeSet|HashMap|HashSet|IndexMap|IndexSet|BinaryHeap)"
+    r"(?:::<[^()]*>)?::(?:new|default)\(\)"
+)
 
 
 def _struct_literal_at(lines, masks, i: int) -> bool:
@@ -1445,7 +1441,7 @@ def op_field_default(lines, masks, i, path, fn) -> list[Mutant]:
             return []
     value_start = m.end()
     value = line[value_start:value_end].strip()
-    if not value or value in TRIVIAL_FIELD_VALUES:
+    if not value or TRIVIAL_FIELD_VALUE.fullmatch(value):
         return []
     # A string value is masked, so the last code column can sit before it.
     if value_end <= value_start or not _balanced(line, mask, value_start, value_end):
