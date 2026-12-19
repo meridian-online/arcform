@@ -46,9 +46,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import duckdb
-import numpy as np
-
 HERE = Path(__file__).resolve().parent
 
 
@@ -62,7 +59,14 @@ def _load():
     return module
 
 
+# Loaded before numpy and duckdb are imported: the operator pins every thread count to
+# one at import, and numpy, numba and DuckDB each read theirs once, at their own import.
+# Loaded after them, the fits here would run under multi-threaded BLAS, unlike the
+# operator under `uv run`.
 up = _load()
+
+import duckdb  # noqa: E402
+import numpy as np  # noqa: E402
 
 
 def _write(path: Path, columns: list[str], rows) -> None:
