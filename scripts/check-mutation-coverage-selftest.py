@@ -405,6 +405,29 @@ def _() -> None:
         one = f"fn f() -> Pair {{\n    Pair {{\n        seen: {trivial},\n    }}\n}}\n"
         offered = [m for m in mc.generate("src/x.rs", one, {2}) if m.operator == "FIELD_DEFAULT"]
         check(f"`{trivial}` already equals its default", not offered, offered)
+    # A struct pattern inside another pattern: what follows its `}` is the
+    # outer `)`, and what decides it comes after that.
+    nested = (
+        "fn f(r: R, x: Option<P>) {\n"  # 0
+        "    match r {\n"  # 1
+        "        Err(E::V {\n"  # 2
+        "            a: b,\n"  # 3
+        "        }) => {}\n"  # 4
+        "        Ok(P {\n"  # 5
+        "            a: c,\n"  # 6
+        "        }) if c > 1 => {}\n"  # 7
+        "        _ => {}\n"  # 8
+        "    }\n"  # 9
+        "    if let Some(P {\n"  # 10
+        "        a: d,\n"  # 11
+        "    }) = x {}\n"  # 12
+        "    g(Some(P {\n"  # 13
+        "        a: e + 1,\n"  # 14
+        "    }));\n"  # 15
+        "}\n"  # 16
+    )
+    offered = [m.start for m in mc.generate("src/x.rs", nested, set(range(17))) if m.operator == "FIELD_DEFAULT"]
+    check("a nested struct pattern is a pattern; a nested literal is a literal", offered == [14], offered)
     one = "fn f() -> Pair {\n    Pair {\n        seen: Registry::new(),\n    }\n}\n"
     offered = [m for m in mc.generate("src/x.rs", one, {2}) if m.operator == "FIELD_DEFAULT"]
     check("a user type's `new()` is not assumed to be its default", len(offered) == 1, offered)

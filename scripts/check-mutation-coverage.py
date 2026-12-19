@@ -1381,7 +1381,8 @@ def _struct_literal_at(lines, masks, i: int) -> bool:
     inside an `enum`'s braces, which would make it a struct-like variant's
     declaration.  A struct *pattern* — `let Pair { a, .. } = p`, a match arm, an
     `if let` — reads the same up to its closing brace, so what follows that brace
-    decides: `=`, `=>`, `|` or `in` after it is a pattern.
+    decides, past any `)` or `]` of a pattern around it: `=`, `=>`, `|`, `in` or
+    a match guard's `if` after it is a pattern.
     """
     opener = _enclosing_brace(lines, masks, i, 0)
     if opener is None:
@@ -1400,11 +1401,15 @@ def _struct_literal_at(lines, masks, i: int) -> bool:
         elif ch in ")]}":
             depth -= 1
             if depth == 0:
+                # Past the brackets of an enclosing pattern, `Err(E::V { .. })`
+                # or `Some([P { .. }])`, to what decides it.
                 after = _first_code(lines, masks, j, p + 1)
+                while after is not None and lines[after[0]][after[1]] in ")]":
+                    after = _first_code(lines, masks, after[0], after[1] + 1)
                 if after is None:
                     return True
                 rest = lines[after[0]][after[1] :]
-                if rest.startswith("=>") or rest.startswith("|") or re.match(r"in\b", rest):
+                if rest.startswith(("=>", "|")) or re.match(r"(?:in|if)\b", rest):
                     return False
                 return not (rest.startswith("=") and not rest.startswith("=="))
     return False
