@@ -10551,7 +10551,9 @@ fn rewrite_sql_with_catalogue(
     history: &crate::history::LocalHistory,
     catalogue: &[Operation],
 ) -> Result<SqlRewritten> {
-    use crate::protocol_files::{replace_file_with_history, resolves_inside, stays_inside_by_name};
+    use crate::protocol_files::{
+        replace_file_with_history, resolves_inside_for_replace, stays_inside_by_name,
+    };
 
     let manifest = Manifest::load(dir)?;
     let Some(step) = manifest.steps.iter().find(|s| s.name == step_name) else {
@@ -10587,30 +10589,10 @@ fn rewrite_sql_with_catalogue(
         return Err(outside());
     }
     let sql_abs = dir.join(sql_rel);
-    // The file is replaced by renaming a new one into its folder, so that
-    // folder must lie inside the Protocol as well as whatever the name
-    // resolves to: a linked folder outside with a link back in is refused.
-    let parent_inside = match sql_abs.parent() {
-        Some(parent) => resolves_inside(dir, parent)?,
-        None => false,
-    };
-    if !parent_inside || !resolves_inside(dir, &sql_abs)? {
+    if !resolves_inside_for_replace(dir, &sql_abs)? {
         return Err(outside());
     }
-    // A spec or a version log, this Protocol's or a nested one's, is never a
-    // step's SQL file: refused by the name it resolves to, wherever it sits.
-    if let Some(own) = std::fs::canonicalize(&sql_abs)
-        .ok()
-        .and_then(|file| file.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .filter(|name| {
-            [
-                MANIFEST_FILENAME,
-                crate::history::VERSIONS_FILENAME,
-                crate::history::OLD_VERSIONS_FILENAME,
-            ]
-            .contains(&name.as_str())
-        })
-    {
+    if let Some(own) = protected_destination(dir, &sql_abs) {
         return Err(refused(format!(
             "step `{step_name}` cites {sql_rel}, which is a Protocol's {own}; arc does not \
              write SQL over a spec or a version log"
@@ -10716,6 +10698,38 @@ fn rewrite_sql_with_catalogue(
         operation,
         changed: sql_changed || extensions_changed,
         query_kind,
+    })
+}
+
+/// The name of the spec or version log `path` would write over, if any: by the
+/// name the step cites, by the name it resolves to, or by being the same file as
+/// the spec or a version log of `dir` or of the Protocol nearest `path` (which may
+/// be one nested in `dir`), under any name.
+fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
+    const PROTECTED: [&str; 3] = [
+        MANIFEST_FILENAME,
+        crate::history::VERSIONS_FILENAME,
+        crate::history::OLD_VERSIONS_FILENAME,
+    ];
+    let named = |p: &Path| {
+        let name = p.file_name()?.to_str()?;
+        PROTECTED.into_iter().find(|own| *own == name)
+    };
+    if let Some(own) = named(path) {
+        return Some(own);
+    }
+    let file = std::fs::canonicalize(path).ok()?;
+    if let Some(own) = named(&file) {
+        return Some(own);
+    }
+    let mut folders = vec![dir.to_path_buf()];
+    if let Some(place) = crate::history::version_place(path) {
+        folders.push(place.folder);
+    }
+    folders.iter().find_map(|folder| {
+        PROTECTED
+            .into_iter()
+            .find(|own| std::fs::canonicalize(folder.join(own)).is_ok_and(|kept| kept == file))
     })
 }
 
@@ -17175,6 +17189,48 @@ mod tests {
         let postgres_only = "SELECT id FROM orders WHERE id = ANY(ARRAY[1, 2]) FOR UPDATE";
         rewrite_sql(&dir, "unique_ids", postgres_only, &history).unwrap();
         assert_eq!(std::fs::read_to_string(&check).unwrap(), postgres_only);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_spec_behind_a_link_and_a_hard_linked_log_are_left_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        std::fs::create_dir_all(dir.join("measures")).unwrap();
+        let manifest = "name: p\nsteps:\n  - name: link\n    measure: arcform.yaml\n  \
+                        - name: target\n    measure: spec.yaml\n  \
+                        - name: count\n    measure: measures/count.sql\n";
+        std::fs::write(dir.join("spec.yaml"), manifest).unwrap();
+        std::os::unix::fs::symlink("spec.yaml", dir.join(MANIFEST_FILENAME)).unwrap();
+        std::fs::write(dir.join("measures/count.sql"), "SELECT 1 AS one;\n").unwrap();
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+
+        for step in ["link", "target"] {
+            let err = rewrite_sql(&dir, step, "SELECT 1", &history)
+                .expect_err("refused")
+                .to_string();
+            assert!(err.contains("does not write SQL over a spec"), "{err}");
+        }
+        assert!(
+            std::fs::symlink_metadata(dir.join(MANIFEST_FILENAME))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("spec.yaml")).unwrap(),
+            manifest
+        );
+
+        // A version log hard-linked to the spec gets no line from a rewrite.
+        let log = dir.join(crate::history::VERSIONS_FILENAME);
+        let _ = std::fs::remove_file(&log);
+        std::fs::hard_link(dir.join("spec.yaml"), &log).unwrap();
+        rewrite_sql(&dir, "count", "SELECT 2 AS two", &history).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("spec.yaml")).unwrap(),
+            manifest
+        );
     }
 
     #[cfg(unix)]

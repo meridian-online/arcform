@@ -299,18 +299,34 @@ pub(crate) fn read_versions_text(
         // Only a regular file in the folder is read. A symbolic link could reach
         // outside it and is passed over, as the writer passes it over; anything
         // else (a folder, a FIFO or a device, which could block or never end) is
-        // named as unreadable without being opened.
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() {
-                return Ok(None);
-            }
-            if !meta.file_type().is_file() {
-                return Err((path, std::io::Error::other("not a regular file")));
-            }
+        // named as unreadable. The file is opened without following a link and
+        // without blocking, and the opened handle is what is checked and read, so
+        // nothing swapped in between a check and the open is read.
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Ok(None);
         }
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Ok(Some(text)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = match options.open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+            Err(e) => return Err((path, e)),
+        };
+        match file.metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err((path, std::io::Error::other("not a regular file"))),
+            Err(e) => return Err((path, e)),
+        }
+        let mut text = String::new();
+        match std::io::Read::read_to_string(&mut file, &mut text) {
+            Ok(_) => Ok(Some(text)),
             Err(e) => Err((path, e)),
         }
     };
@@ -1467,6 +1483,16 @@ fn append_log_line(
         options.custom_flags(libc::O_NOFOLLOW);
     }
     let mut log = options.open(&log_path)?;
+    // A log hard-linked to another file (the spec, say) would carry the line
+    // into that file too: it gets no line, as a linked log gets none.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = log.metadata()?;
+        if !meta.is_file() || meta.nlink() > 1 {
+            return Ok(());
+        }
+    }
     let mut bytes = Vec::new();
     if log.metadata()?.len() > 0 {
         let mut last = [0u8; 1];

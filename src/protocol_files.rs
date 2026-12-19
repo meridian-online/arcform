@@ -102,10 +102,16 @@ pub(crate) fn resolves_inside(dir: &Path, path: &Path) -> Result<bool> {
     }
 }
 
-/// Whether `path` may be atomically replaced inside `dir`: allows [`resolves_inside`],
-/// plus a dangling symbolic link at the leaf `path` itself when its parent resolves
-/// inside `dir` (an atomic rename replaces the link without writing to its target).
+/// Whether `path` may be atomically replaced inside `dir`. The replacement is renamed
+/// into `path`'s folder, so that folder must resolve inside `dir` (a linked folder
+/// outside holding a link back in is refused); then `path` itself must resolve inside
+/// [`resolves_inside`], or be a dangling symbolic link (an atomic rename replaces the
+/// link without writing to its target).
 pub(crate) fn resolves_inside_for_replace(dir: &Path, path: &Path) -> Result<bool> {
+    match path.parent() {
+        Some(parent) if resolves_inside(dir, parent)? => {}
+        _ => return Ok(false),
+    }
     if resolves_inside(dir, path)? {
         return Ok(true);
     }
@@ -411,6 +417,35 @@ pub(crate) fn move_panels(dir: &Path, history: &LocalHistory) -> Result<Vec<(Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_a_linked_folder_outside_is_not_written_even_when_it_links_back_in() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("arcform.yaml"), "name: p\nsteps: []\n").unwrap();
+        std::fs::write(dir.join("inside.sql"), "SELECT 1\n").unwrap();
+        let away = root.path().join("away");
+        std::fs::create_dir_all(&away).unwrap();
+        std::os::unix::fs::symlink(dir.join("inside.sql"), away.join("q.sql")).unwrap();
+        std::os::unix::fs::symlink(&away, dir.join("checks")).unwrap();
+        assert!(!resolves_inside_for_replace(&dir, &dir.join("checks/q.sql")).unwrap());
+
+        let history = LocalHistory::at_root(root.path().join("history"));
+        let written = write_protocol_file(&dir, Path::new("checks/q.sql"), "SELECT 2", &history);
+        assert!(written.is_err());
+        assert!(
+            std::fs::symlink_metadata(away.join("q.sql"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("inside.sql")).unwrap(),
+            "SELECT 1\n"
+        );
+    }
 
     #[test]
     fn from_path_recognises_checks_sql_and_rejects_bad_check_paths() {
