@@ -206,6 +206,25 @@ fn describes_with_no_python_on_path() {
     assert!(text.contains("\n  \"name\""), "keys are two-space indented");
 }
 
+/// `x-finetype-version` is stamped after the sidecar merge, so a sidecar that
+/// supplies its own value is overwritten by the version of the finetype that ran.
+/// Were the stamp an insert-if-absent, the forged value below would survive.
+#[test]
+fn an_override_cannot_supply_the_finetype_version() {
+    let (_tmp, project, out) =
+        describe_widgets(r#"{"title": "Widgets", "x-finetype-version": "0.0.1"}"#);
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let descriptor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(project.join("datapackage.json")).unwrap()).unwrap();
+    assert_eq!(descriptor["title"], "Widgets");
+    assert_eq!(descriptor["x-finetype-version"], "9.9.9");
+}
+
 #[test]
 fn override_wins_generated_fills_the_rest() {
     let tmp = tempfile::tempdir().unwrap();
