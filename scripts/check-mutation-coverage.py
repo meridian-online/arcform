@@ -128,8 +128,10 @@ arm's widening is not refused over text the gate itself built.
 
 WHAT THE GREEN WAS EARNED UNDER.  The suite covers different code on different
 machines.  The report prints whether `uv` is on PATH and which DuckDB library the
-build links, and the baseline's ignored count beside passed and failed: a test
-that needs a missing tool is #[ignore]d, so it is counted there and not as a pass.
+build links, and the baseline's ignored count beside passed and failed.  A test
+that needs a tool some machines lack, such as `uv`, is #[ignore]d, and the gate
+never passes --include-ignored, so such a test is counted as ignored on every
+machine, with or without the tool, and never as a pass.
 
 Exit codes: 0 clean · 1 at least one UNPINNED or UNPROBED survivor, or under
 --strict an UNREACHED one · 2 usage · 3 the harness could not run (no baseline,
@@ -1834,9 +1836,10 @@ DUCKDB_LIBRARIES = ("libduckdb.so", "libduckdb.dylib", "duckdb.dll")
 def environment(command: list[str]) -> list[tuple[str, str]]:
     """What the suite had to run against, as (label, state) lines.
 
-    The same suite covers different code on different machines: a test that
-    needs `uv` is #[ignore]d and counted in the baseline's ignored total, and the
-    DuckDB library decides which DuckDB every test ran.  A report that leaves these out cannot say
+    The same suite covers different code on different machines, and the DuckDB
+    library decides which DuckDB every test ran.  A test that needs `uv` is
+    #[ignore]d and the gate never passes --include-ignored, so it is in the
+    baseline's ignored total whatever the `uv` line says.  A report that leaves these out cannot say
     what its green was earned under."""
     uv = shutil.which("uv")
     if "bundled-duckdb" in " ".join(command):
@@ -1853,7 +1856,7 @@ def environment(command: list[str]) -> list[tuple[str, str]]:
                 else f"DUCKDB_LIB_DIR={lib_dir} holds no DuckDB library"
             )
     return [
-        ("uv", uv or "not on PATH"),
+        ("uv", f"{uv or 'not on PATH'} (tests that need it are ignored either way)"),
         ("duckdb library", duckdb),
     ]
 
