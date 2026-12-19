@@ -230,23 +230,40 @@ fn a_warned_run_posts_one_signed_v1_payload_the_receiver_verifies() {
         &[("ARC_NOTIFY_URL", &url), ("ARC_NOTIFY_SECRET", SECRET)],
     );
     assert_eq!(code, Some(0), "{stdout}\n{stderr}");
-    let received = handle.join().unwrap();
-    assert_eq!(received.len(), 1);
+    // What arc recorded of the delivery, checked before the receiver is joined: a post
+    // that never arrived would leave the receiver waiting, and a failure says how the
+    // post went as arc saw it, beside arc's own stderr.
+    let (record, text) = read_record(dir.path());
+    let seen = format!("arc recorded {}\n{stderr}", record["run"]["notify"]);
+    assert_eq!(
+        record["run"]["notify"],
+        serde_json::json!({ "delivered": true, "attempts": 1, "status": 200 }),
+        "{seen}"
+    );
+    let received = handle
+        .join()
+        .unwrap_or_else(|e| panic!("the receiver failed ({e:?})\n{seen}"));
+    assert_eq!(received.len(), 1, "{seen}");
     let request = &received[0];
 
     let mut headers = http::HeaderMap::new();
     for (name, value) in &request.headers {
         headers.insert(
             http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
-            http::HeaderValue::from_str(value).unwrap(),
+            http::HeaderValue::from_str(value)
+                .unwrap_or_else(|e| panic!("header {name}: {e}: {value:?}")),
         );
     }
-    standardwebhooks::Webhook::new(SECRET)
+    if let Err(e) = standardwebhooks::Webhook::new(SECRET)
         .unwrap()
         .verify(&request.body, &headers)
-        .expect("the receiver verifies the signature");
+    {
+        panic!(
+            "the receiver could not verify the signature ({e:?}): headers {:?}\n{seen}",
+            request.headers
+        );
+    }
 
-    let (record, text) = read_record(dir.path());
     let payload: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
     assert_eq!(
         payload,
@@ -266,10 +283,6 @@ fn a_warned_run_posts_one_signed_v1_payload_the_receiver_verifies() {
     assert!(
         !body.contains("11-1"),
         "the payload carries a data row: {body}"
-    );
-    assert_eq!(
-        record["run"]["notify"],
-        serde_json::json!({ "delivered": true, "attempts": 1, "status": 200 })
     );
     assert_never_names(&url, &[&stdout, &stderr, &text]);
 }
