@@ -10529,8 +10529,8 @@ pub(crate) struct SqlRewritten {
 /// Refused, with the Protocol untouched: a Protocol arc cannot load; no step of
 /// that name; a `command:` or `op:` step, which has no SQL file; a check or
 /// measure that is not one query; a model path, or its folder, that leaves the
-/// Protocol's folder by name or through a link; a model that is `arcform.yaml`
-/// or the Protocol's version log; a model that is
+/// Protocol's folder by name or through a link; a model that resolves to a
+/// spec or a version log, the Protocol's or a nested one's; a model that is
 /// not there; SQL DuckDB cannot parse, or that holds no statement; a statement
 /// read as an operation the record path refuses, a table no step makes among
 /// them; and a statement whose first line is the [`GENERATED_MARKER`] once the
@@ -10597,19 +10597,24 @@ fn rewrite_sql_with_catalogue(
     if !parent_inside || !resolves_inside(dir, &sql_abs)? {
         return Err(outside());
     }
-    if let Ok(file) = std::fs::canonicalize(&sql_abs) {
-        for own in [
-            MANIFEST_FILENAME,
-            crate::history::VERSIONS_FILENAME,
-            crate::history::OLD_VERSIONS_FILENAME,
-        ] {
-            if std::fs::canonicalize(dir.join(own)).is_ok_and(|kept| kept == file) {
-                return Err(refused(format!(
-                    "step `{step_name}` cites {sql_rel}, which is the Protocol's {own}; arc \
-                     does not write SQL over the spec or its version log"
-                )));
-            }
-        }
+    // A spec or a version log, this Protocol's or a nested one's, is never a
+    // step's SQL file: refused by the name it resolves to, wherever it sits.
+    if let Some(own) = std::fs::canonicalize(&sql_abs)
+        .ok()
+        .and_then(|file| file.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|name| {
+            [
+                MANIFEST_FILENAME,
+                crate::history::VERSIONS_FILENAME,
+                crate::history::OLD_VERSIONS_FILENAME,
+            ]
+            .contains(&name.as_str())
+        })
+    {
+        return Err(refused(format!(
+            "step `{step_name}` cites {sql_rel}, which is a Protocol's {own}; arc does not \
+             write SQL over a spec or a version log"
+        )));
     }
     let current = std::fs::read_to_string(&sql_abs).map_err(|_| Error::SqlFileNotFound {
         step: step_name.to_string(),
@@ -17066,7 +17071,7 @@ mod tests {
             let err = rewrite_sql(&dir, step, "SELECT 1", &history)
                 .expect_err("refused")
                 .to_string();
-            assert!(err.contains("does not write SQL over the spec"), "{err}");
+            assert!(err.contains("does not write SQL over a spec"), "{err}");
         }
         assert_eq!(
             std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap(),
@@ -17075,6 +17080,32 @@ mod tests {
         for kept in ["protocol-versions.jsonl", "arcform-log.txt"] {
             assert_eq!(std::fs::read_to_string(dir.join(kept)).unwrap(), log);
         }
+
+        // A nested Protocol's spec and log are refused too.
+        let child = dir.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join(MANIFEST_FILENAME), "name: child\nsteps: []\n").unwrap();
+        std::fs::write(child.join("protocol-versions.jsonl"), log).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            "name: p\nsteps:\n  - name: spec\n    measure: child/arcform.yaml\n  \
+             - name: log\n    measure: child/protocol-versions.jsonl\n",
+        )
+        .unwrap();
+        for step in ["spec", "log"] {
+            let err = rewrite_sql(&dir, step, "SELECT 1", &history)
+                .expect_err("refused")
+                .to_string();
+            assert!(err.contains("does not write SQL over a spec"), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(child.join(MANIFEST_FILENAME)).unwrap(),
+            "name: child\nsteps: []\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(child.join("protocol-versions.jsonl")).unwrap(),
+            log
+        );
     }
 
     #[cfg(unix)]
@@ -17087,6 +17118,10 @@ mod tests {
         let log = dir.join(crate::history::VERSIONS_FILENAME);
         let _ = std::fs::remove_file(&log);
         std::os::unix::fs::symlink(&outside, &log).unwrap();
+        // A FIFO under the old name would block any read of it forever.
+        let fifo = dir.join(crate::history::OLD_VERSIONS_FILENAME);
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.is_ok_and(|s| s.success()), "mkfifo");
 
         rewrite_sql(&dir, "order_count", "SELECT 2 AS two", &history).unwrap();
         assert_eq!(
@@ -17124,6 +17159,17 @@ mod tests {
         assert!(err.contains("is a check"), "{err}");
         assert_eq!(std::fs::read_to_string(&check).unwrap(), before);
         assert!(history.entries_for_file(&check).unwrap().is_empty());
+
+        let err = rewrite_sql(
+            &dir,
+            "unique_ids",
+            "WITH x AS (SELECT 1) DELETE FROM orders",
+            &history,
+        )
+        .expect_err("refused")
+        .to_string();
+        assert!(err.contains("is a check"), "{err}");
+        assert_eq!(std::fs::read_to_string(&check).unwrap(), before);
 
         // A query only Postgres reads is still taken.
         let postgres_only = "SELECT id FROM orders WHERE id = ANY(ARRAY[1, 2]) FOR UPDATE";

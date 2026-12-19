@@ -47,7 +47,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Fixed
 
-- **`arc sql rewrite` refuses a file it could write outside the Protocol or over its own records.** A step file in a linked folder outside the Protocol is refused even when the file links back in, and a step citing `arcform.yaml` or the version log is refused before anything is written. The version log is no longer appended to through a symbolic link. A check file written for a Protocol with a non-DuckDB connection is now parsed strictly in that dialect, so a malformed projection is refused rather than read past.
+- **`arc sql rewrite` refuses a file it could write outside the Protocol or over its own records.** A step file in a linked folder outside the Protocol is refused even when the file links back in, and a step citing a spec or a version log (the Protocol's own or a nested Protocol's) is refused before anything is written. The version log is no longer read or appended to through a symbolic link, and a log that is not a regular file is not read. A check file written for a Protocol with a non-DuckDB connection is now parsed strictly in that dialect and must write nothing, so a malformed projection or a `WITH ... DELETE` is refused rather than read past.
 
 ### Removed
 

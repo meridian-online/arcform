@@ -226,14 +226,16 @@ pub(crate) fn not_a_check_in_dir(dir: &Path, content: &str) -> Option<String> {
 }
 
 /// Whether sqlparser-rs parses `content` in the non-DuckDB `dialect` as exactly
-/// one query. The parse is strict: the lineage reader's fallback, which stands
-/// `1` in for a projection it cannot parse, would let malformed SQL through.
+/// one query that writes nothing. The parse is strict: the lineage reader's
+/// fallback, which stands `1` in for a projection it cannot parse, would let
+/// malformed SQL through. A query that writes (`WITH x AS (...) DELETE ...`, a
+/// write in a CTE, `SELECT ... INTO`) is refused, as a run would refuse it.
 fn is_single_query_in_dialect(content: &str, dialect: &str) -> bool {
     let dialect = crate::introspect::dialect_for_engine(dialect);
-    matches!(
-        sqlparser::parser::Parser::parse_sql(&*dialect, content).as_deref(),
-        Ok([sqlparser::ast::Statement::Query(_)])
-    )
+    match sqlparser::parser::Parser::parse_sql(&*dialect, content).as_deref() {
+        Ok([sqlparser::ast::Statement::Query(query)]) => !crate::connection::query_writes(query),
+        _ => false,
+    }
 }
 
 /// Write `content` to the file at `rel` in the Protocol folder `dir`, and

@@ -296,6 +296,18 @@ pub(crate) fn read_versions_text(
 ) -> std::result::Result<Option<String>, (PathBuf, std::io::Error)> {
     let read = |name: &str| {
         let path = folder.join(name);
+        // Only a regular file in the folder is read. A symbolic link could reach
+        // outside it and is passed over, as the writer passes it over; anything
+        // else (a folder, a FIFO or a device, which could block or never end) is
+        // named as unreadable without being opened.
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return Ok(None);
+            }
+            if !meta.file_type().is_file() {
+                return Err((path, std::io::Error::other("not a regular file")));
+            }
+        }
         match std::fs::read_to_string(&path) {
             Ok(text) => Ok(Some(text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
