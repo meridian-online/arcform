@@ -144,6 +144,13 @@ that needs a tool some machines lack, such as `uv`, is #[ignore]d, and the gate
 never passes --include-ignored, so such a test is counted as ignored on every
 machine, with or without the tool, and never as a pass.
 
+EACH RUN GETS ITS OWN HOME.  The baseline, every mutant and every probe run with
+HOME at a new scratch folder holding links to the real home's DuckDB
+extensions, removed when the run ends however it ends, and CARGO_HOME and
+RUSTUP_HOME kept on the real toolchain.  A mutant that drops arc's
+data-folder variable would otherwise leave keyed databases in the developer's own
+~/.arcform.
+
 Exit codes: 0 clean · 1 at least one UNPINNED or UNPROBED survivor, or under
 --strict an UNREACHED one · 2 usage · 3 the harness could not run (no baseline,
 dirty tree, cargo missing).
@@ -157,6 +164,8 @@ import json
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1925,25 +1934,163 @@ class SuiteRun:
     ignored: int = 0
 
 
+def caller_home() -> Path:
+    """The home the gate was started with, which the scratch homes stand in for."""
+    try:
+        return Path.home()
+    except RuntimeError as exc:
+        raise Harness(f"could not find the home directory: {exc}") from exc
+
+
+def scratch_environment(home: Path) -> dict[str, str]:
+    """The caller's environment with HOME moved to `home`.
+
+    arc keeps its keyed databases, run history and fetch cache under the home
+    directory unless a variable names another folder.  A mutant that drops that
+    variable sends every arc the tests spawn to the developer's own ~/.arcform,
+    which then holds databases naming test folders long gone.  Cargo and rustup
+    find the toolchain from HOME too, so CARGO_HOME and RUSTUP_HOME are pinned to
+    where the real home puts them, or kept if the caller set them.
+    """
+    env = dict(os.environ)
+    real_home = caller_home()
+    env.setdefault("CARGO_HOME", str(real_home / ".cargo"))
+    env.setdefault("RUSTUP_HOME", str(real_home / ".rustup"))
+    env["HOME"] = str(home)
+    return env
+
+
+def _link_or_copy(src: str, dst: str) -> None:
+    # Linked to its target, not to a link that would dangle in the scratch home.
+    src = os.path.realpath(src)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def seed_scratch_home(home: Path) -> None:
+    """Give a scratch home the DuckDB extensions the real home has installed.
+
+    DuckDB installs extensions under ~/.duckdb/extensions, and CI stages ducklake
+    and httpfs there before the gate runs so no test downloads them.  An empty
+    home would hide them, and a registry that serves nothing would then redden
+    the baseline or kill an unrelated mutant.  Only the extensions folder is
+    carried over, hard-linked where the file system allows: the rest of ~/.duckdb
+    can hold stored secrets.
+    """
+    source = caller_home() / ".duckdb" / "extensions"
+    target = home / ".duckdb" / "extensions"
+    try:
+        mode = os.stat(source).st_mode
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise Harness(f"could not read the DuckDB extensions folder {source}: {exc}") from exc
+    if not stat.S_ISDIR(mode):
+        raise Harness(f"{source} is not a folder, so no DuckDB extensions can be staged from it")
+    try:
+        # Links are followed: a relative one would dangle in the scratch home.
+        shutil.copytree(source, target, symlinks=False, copy_function=_link_or_copy)
+    except OSError as exc:
+        raise Harness(
+            f"could not stage the DuckDB extensions in {source} into a scratch home: {exc}"
+        ) from exc
+    finally:
+        # The copied directories keep a read-only source's modes, which would
+        # stop the scratch home being removed.  Only directories are touched:
+        # the files are hard links to the caller's own.
+        _make_directories_writable(home)
+
+
+def _make_directories_writable(root: Path) -> None:
+    for directory, _, _ in os.walk(root):
+        try:
+            mode = os.lstat(directory).st_mode
+            os.chmod(directory, mode | stat.S_IRWXU)
+        except OSError:
+            pass
+
+
+def remove_scratch_home(home: Path) -> None:
+    """Remove a scratch home, or say it could not, rather than leave it silently."""
+    _make_directories_writable(home)
+    shutil.rmtree(home, ignore_errors=True)
+    if home.exists():
+        raise Harness(f"could not remove the scratch home {home}")
+
+
+# How long a timed-out run's output may take to drain once its group is killed.
+AFTER_KILL_SECONDS = 10
+
+
+def _as_text(part: str | bytes | None) -> str:
+    """Partial output from a timeout is bytes even with text=True."""
+    if isinstance(part, bytes):
+        return part.decode("utf-8", "replace")
+    return part or ""
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
+    """Run `command` in `root` with HOME at a scratch folder, removed afterwards.
+
+    The folder is new for each run, so nothing one mutant's tests leave in it can
+    reach the next run, and it is removed whether the run passed, failed or timed
+    out.  The suite runs in its own process group, killed before the folder is
+    removed: on a timeout, killing cargo alone would leave a test binary, or an arc
+    it started, writing into the home after it was cleaned up.
+    """
     started = time.monotonic()
     try:
-        proc = subprocess.run(
-            command,
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        out = proc.stdout + proc.stderr
-        code = proc.returncode
-        timed_out = False
-    except subprocess.TimeoutExpired as exc:
-        out = (exc.stdout or "") + (exc.stderr or "")
-        if isinstance(out, bytes):
-            out = out.decode("utf-8", "replace")
-        code = 124
-        timed_out = True
+        home = Path(tempfile.mkdtemp(prefix="mutation-coverage-home-"))
+    except OSError as exc:
+        raise Harness(f"could not make a scratch home: {exc}") from exc
+    try:
+        seed_scratch_home(home)
+        try:
+            proc = subprocess.Popen(
+                command,
+                cwd=root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                env=scratch_environment(home),
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise Harness(f"could not start {command[0]}: {exc}") from exc
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            code = proc.returncode
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            try:
+                stdout, stderr = proc.communicate(timeout=AFTER_KILL_SECONDS)
+            except subprocess.TimeoutExpired as late:
+                # A descendant that made its own process group outlives the
+                # kill and can hold the pipes open; keep what arrived and stop.
+                stdout, stderr = _as_text(late.stdout), _as_text(late.stderr)
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
+                proc.wait()
+            code = 124
+            timed_out = True
+        finally:
+            # A test may leave a process behind even on a pass or a failure.
+            _kill_group(proc)
+        out = (stdout or "") + (stderr or "")
+    finally:
+        remove_scratch_home(home)
     seconds = time.monotonic() - started
     passed = sum(int(m.group(1)) for m in TEST_RESULT.finditer(out))
     failed = sum(int(m.group(2)) for m in TEST_RESULT.finditer(out))
@@ -2414,6 +2561,7 @@ def environment(command: list[str]) -> list[tuple[str, str]]:
     return [
         ("uv", f"{uv or 'not on PATH'} (tests that need it are ignored either way)"),
         ("duckdb library", duckdb),
+        ("home", "a scratch folder for each run, removed after it"),
     ]
 
 
@@ -2682,7 +2830,26 @@ def locate(path: Path, before: str) -> tuple[int, int] | None:
 # --------------------------------------------------------------------------- #
 
 
+def exit_on_termination() -> None:
+    """Turn SIGTERM and SIGHUP into an exit that unwinds through `finally`.
+
+    The suite runs in a session of its own, so a signal sent to the gate's
+    process group does not reach it.  Python's default for these signals ends
+    the gate without running any cleanup, which would leave the suite running
+    and its scratch home behind; raising SystemExit runs the same cleanup a
+    finished run does: the suite's group killed, the scratch home removed, the
+    mutated file restored.
+    """
+
+    def terminate(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, terminate)
+
+
 def main(argv: list[str] | None = None) -> int:
+    exit_on_termination()
     parser = argparse.ArgumentParser(
         description="Report changed code no test would notice being broken.",
     )
