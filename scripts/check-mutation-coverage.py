@@ -1414,13 +1414,18 @@ def _struct_literal_at(lines, masks, i: int) -> bool:
     outer = _enclosing_brace(lines, masks, oj, op)
     if outer is not None:
         text = _code_text(lines[outer[0]], masks[outer[0]], outer[1])
-        if not _OPENER_NAME.search(text) or re.search(r"\bwhere\b", text):
-            # The enum's `{` after split generics or a `where` clause: its
-            # `enum` line is above.
+        head = text.strip()
+        if not head or head.startswith(">") or re.search(r"\bwhere\b", text):
+            # An item's own `{` after split generics or a `where` clause: its
+            # `enum` line is above, within the item's header.  A line that
+            # cannot be in a type's header ends the search, so a `fn` below
+            # an enum is not read as one of its variants.
             for j in range(outer[0] - 1, max(-1, outer[0] - 12), -1):
                 above = _code_text(lines[j], masks[j], len(lines[j]))
                 if _ITEM_NAME.search(above):
                     text = above
+                    break
+                if re.search(r"\bfn\b|=>|[;{}|]", above):
                     break
         if re.search(r"\benum\b", text):
             return False

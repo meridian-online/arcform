@@ -409,6 +409,18 @@ def _() -> None:
     split_enum = "pub enum G<\n    T,\n> {\n    V {\n        a: T,\n    },\n}\n"
     declared = [m.start for m in mc.generate("src/x.rs", split_enum, {4}) if m.operator == "FIELD_DEFAULT"]
     check("a variant of an enum whose `{` names nothing is a declaration", not declared, declared)
+    below_enum = (
+        "pub enum Mode { A, B }\n"  # 0
+        "pub fn build(\n"  # 1
+        "    a: u8,\n"  # 2
+        ") {\n"  # 3
+        "    let p = Pair {\n"  # 4
+        "        total: a + 1,\n"  # 5
+        "    };\n"  # 6
+        "}\n"  # 7
+    )
+    built = [m.start for m in mc.generate("src/x.rs", below_enum, {5}) if m.operator == "FIELD_DEFAULT"]
+    check("a literal in a fn below an enum is still a literal", built == [5], built)
     check(
         "only the literal's own, non-trivial, one-line values",
         sorted(got) == [19, 20],
