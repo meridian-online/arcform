@@ -696,6 +696,47 @@ def _() -> None:
     check("names the test", "test_directory_content_change" in detail, detail)
 
 
+@case("a red run keeps each failing test's panic message, by name")
+def _() -> None:
+    out = (
+        "running 2 tests\n"
+        "test a::first ... FAILED\n"
+        "test b::second ... FAILED\n"
+        "\n"
+        "failures:\n"
+        "\n"
+        "---- a::first stdout ----\n"
+        "\n"
+        "thread 'a::first' panicked at tests/a.rs:3:5:\n"
+        "assertion `left == right` failed\n"
+        "\n"
+        "---- b::second stdout ----\n"
+        "thread 'b::second' panicked at tests/b.rs:9:1:\n"
+        "no receiver\n"
+        "\n"
+        "\n"
+        "failures:\n"
+        "    a::first\n"
+        "    b::second\n"
+        "\n"
+        "test result: FAILED. 0 passed; 2 failed; 0 ignored\n"
+    )
+    got = mc.failure_output(out)
+    check("both tests", sorted(got) == ["a::first", "b::second"], got)
+    check(
+        "the first stops at the next header",
+        got.get("a::first")
+        == "thread 'a::first' panicked at tests/a.rs:3:5:\nassertion `left == right` failed",
+        got.get("a::first"),
+    )
+    check(
+        "the last stops at the list of names",
+        got.get("b::second") == "thread 'b::second' panicked at tests/b.rs:9:1:\nno receiver",
+        got.get("b::second"),
+    )
+    check("a green run has none", mc.failure_output("test result: ok. 3 passed; 0 failed\n") == {})
+
+
 @case("a green run is SURVIVED and the detail is a count, not a percentage")
 def _() -> None:
     run = mc.SuiteRun(
@@ -1629,6 +1670,8 @@ def _() -> None:
         code, out = run_gate(root, "--quiet")
         check("exit 3", code == 3, f"exit {code}\n{out[-2000:]}")
         check("says why", "not green before any mutation" in out, out[-1500:])
+        check("names the test", "failing: broken::this_test_fails_on_purpose" in out, out[-1500:])
+        check("repeats its panic", "assertion `left == right` failed" in out, out[-1500:])
 
 
 # --------------------------------------------------------------------------- #

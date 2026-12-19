@@ -1397,6 +1397,23 @@ class Harness(Exception):
 TEST_RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed", re.M)
 FAILED_TEST = re.compile(r"^---- (\S+) stdout ----", re.M)
 FAILURE_LIST = re.compile(r"^failures:\n((?:    \S+\n)+)", re.M)
+# The end of one failing test's captured output: the next test's header, or the
+# list of names libtest prints after every captured output.
+FAILURE_SECTION_END = re.compile(r"^(?:---- \S+ stdout ----|failures:)$", re.M)
+# The most lines of one failing test's output the baseline report repeats.
+FAILURE_OUTPUT_LINES = 60
+
+
+def failure_output(out: str) -> dict[str, str]:
+    """Each failing test's captured output (its panic message and anything it
+    printed), by name, as libtest prints it between `---- <name> stdout ----` and
+    the next such header or the `failures:` list."""
+    sections: dict[str, str] = {}
+    for header in FAILED_TEST.finditer(out):
+        rest = out[header.end():]
+        end = FAILURE_SECTION_END.search(rest)
+        sections[header.group(1)] = (rest[: end.start()] if end else rest).strip("\n")
+    return sections
 
 
 @dataclass
@@ -1413,6 +1430,9 @@ class SuiteRun:
     # one target — is not evidence that the probed line executed, and reading the
     # exit code alone cannot tell the two apart.
     probe_fired: bool = False
+    # Each failing test's captured output, by name: the panic message a red
+    # baseline repeats, so a failure seen once in CI can be read, not only named.
+    failure_output: dict[str, str] = field(default_factory=dict)
 
 
 def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
@@ -1451,6 +1471,7 @@ def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
         timed_out=timed_out,
         seconds=seconds,
         probe_fired=PROBE_MESSAGE in out,
+        failure_output=failure_output(out),
     )
 
 
@@ -2108,6 +2129,11 @@ def main(argv: list[str] | None = None) -> int:
             print("       Nothing below would mean anything; fix the branch first.")
             for name in baseline.failing_tests[:10]:
                 print(f"       failing: {name}")
+                lines = baseline.failure_output.get(name, "").splitlines()
+                for line in lines[:FAILURE_OUTPUT_LINES]:
+                    print(f"         {line}")
+                if len(lines) > FAILURE_OUTPUT_LINES:
+                    print(f"         ... {len(lines) - FAILURE_OUTPUT_LINES} more lines")
             return 3
         if baseline.passed == 0:
             print("SETUP: the baseline run executed zero tests.")
