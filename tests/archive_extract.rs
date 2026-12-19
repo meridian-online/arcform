@@ -60,7 +60,7 @@ fn build_dated_zip(entries: &[DatedZipEntry<'_>]) -> Vec<u8> {
                 let mut payload = [0u8; 5];
                 payload[0] = 1; // modification time present
                 payload[1..5].copy_from_slice(&utc.to_le_bytes());
-                opts.add_extra_data(0x5455, payload, false).unwrap();
+                opts.add_extra_field(0x5455, payload, false).unwrap();
             }
             zw.start_file(entry.name, opts).unwrap();
             zw.write_all(entry.bytes).unwrap();

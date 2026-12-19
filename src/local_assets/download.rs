@@ -743,7 +743,13 @@ pub(crate) fn extract_zip(
             pack_id: pack_id.to_string(),
             detail: format!("cannot read zip entry #{i}: {e}"),
         })?;
-        let raw_name = entry.name().to_string();
+        let raw_name = entry
+            .name()
+            .map_err(|e| Error::LocalAssetExtract {
+                pack_id: pack_id.to_string(),
+                detail: format!("cannot read zip entry #{i} name: {e}"),
+            })?
+            .into_owned();
 
         let is_unix_symlink = entry
             .unix_mode()

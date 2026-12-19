@@ -10097,8 +10097,9 @@ fn ieee_crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// Decode a CP437 byte sequence (used by zip central directory entries when the UTF-8
-/// flag bit 11 is unset and no Unicode Path extra field applies).
+/// Decode a CP437 byte sequence (used for a zip central-directory name that is not
+/// valid UTF-8 and has no CRC-matching Unicode Path extra field, whatever the UTF-8
+/// flag says).
 fn decode_cp437(bytes: &[u8]) -> String {
     #[rustfmt::skip]
     const UPPER: [char; 128] = [
@@ -10185,7 +10186,6 @@ fn read_central_directory_file_names<R: std::io::Read + std::io::Seek>(
             .read_exact(&mut rest)
             .map_err(|e| fetch_failed(format!("archive_extract: read central header: {}", e)))?;
         // Offsets relative to the 46-byte header, shifted by 4 bytes for `sig`.
-        let flags = u16::from_le_bytes([rest[4], rest[5]]);
         let name_len = u16::from_le_bytes([rest[24], rest[25]]) as usize;
         let extra_len = u16::from_le_bytes([rest[26], rest[27]]) as usize;
         let comment_len = u16::from_le_bytes([rest[28], rest[29]]) as usize;
@@ -10209,11 +10209,14 @@ fn read_central_directory_file_names<R: std::io::Read + std::io::Seek>(
                 })?;
         }
 
+        // Decode the name the way `zip::ZipFile::name` does, so this count and the
+        // extraction pass below select the same members: a CRC-matching Info-ZIP Unicode
+        // Path field wins, then the raw name when it is valid UTF-8 (whatever the
+        // UTF-8 flag says), then CP437.
         let name = unicode_path_from_extra(&extra_raw, &name_raw).unwrap_or_else(|| {
-            if flags & (1 << 11) != 0 {
-                String::from_utf8_lossy(&name_raw).into_owned()
-            } else {
-                decode_cp437(&name_raw)
+            match std::str::from_utf8(&name_raw) {
+                Ok(utf8) => utf8.to_string(),
+                Err(_) => decode_cp437(&name_raw),
             }
         });
         if name.ends_with('/') || name.ends_with('\\') {
@@ -10296,7 +10299,10 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|e| fetch_failed(format!("archive_extract: entry {} name: {}", i, e)))?
+            .into_owned();
         if !member_selected(&name, members, pattern) {
             continue;
         }
@@ -17068,6 +17074,81 @@ out: build/records.jsonl
         assert!(!dir.path().join("REGISTRANT.tsv.part").exists());
     }
 
+    /// Clear the UTF-8 flag (general purpose bit 11) on every local and central header
+    /// of `zip_bytes`, and replace each `from` byte of member names with `to`, so a test
+    /// can hold a name the writer would otherwise flag or refuse.
+    fn unflag_names(mut zip_bytes: Vec<u8>, from: u8, to: u8) -> Vec<u8> {
+        let mut i = 0;
+        while i + 46 <= zip_bytes.len() {
+            let (flag_at, name_len_at, name_at) = match &zip_bytes[i..i + 4] {
+                [0x50, 0x4b, 0x03, 0x04] => (i + 6, i + 26, i + 30),
+                [0x50, 0x4b, 0x01, 0x02] => (i + 8, i + 28, i + 46),
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            zip_bytes[flag_at + 1] &= !0x08;
+            let name_len =
+                u16::from_le_bytes([zip_bytes[name_len_at], zip_bytes[name_len_at + 1]]) as usize;
+            for b in &mut zip_bytes[name_at..name_at + name_len] {
+                if *b == from {
+                    *b = to;
+                }
+            }
+            i = name_at + name_len;
+        }
+        zip_bytes
+    }
+
+    /// Both passes of `extract_members` (the central-directory count and the extraction
+    /// itself) must decode a member's name alike: an unflagged name that is valid UTF-8
+    /// reads as UTF-8, and one that is not reads as CP437.
+    #[test]
+    fn extract_members_decodes_unflagged_names_alike_in_both_passes() {
+        // Valid UTF-8 written without the UTF-8 flag.
+        let dir = tempfile::tempdir().unwrap();
+        let zip_bytes = unflag_names(
+            build_zip(&[("café.tsv", b"utf8")], zip::CompressionMethod::Stored),
+            0,
+            0,
+        );
+        let written = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            dir.path(),
+            &["café.tsv".to_string()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(written, vec![dir.path().join("café.tsv")]);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("café.tsv")).unwrap(),
+            "utf8"
+        );
+
+        // CP437 0x82 is `é`; the byte alone is not valid UTF-8.
+        let dir = tempfile::tempdir().unwrap();
+        let zip_bytes = unflag_names(
+            build_zip(&[("caf~.tsv", b"cp437")], zip::CompressionMethod::Stored),
+            b'~',
+            0x82,
+        );
+        let written = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            dir.path(),
+            &["café.tsv".to_string()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(written, vec![dir.path().join("café.tsv")]);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("café.tsv")).unwrap(),
+            "cp437"
+        );
+    }
+
     #[test]
     fn extract_members_selects_by_pattern() {
         let dir = tempfile::tempdir().unwrap();
@@ -17143,7 +17224,7 @@ out: build/records.jsonl
                     let mut payload = [0u8; 5];
                     payload[0] = 1; // flags: modification time present
                     payload[1..5].copy_from_slice(&utc.to_le_bytes());
-                    opts.add_extra_data(0x5455, payload, false).unwrap();
+                    opts.add_extra_field(0x5455, payload, false).unwrap();
                 }
                 zw.start_file(entry.name, opts).unwrap();
                 zw.write_all(entry.bytes).unwrap();

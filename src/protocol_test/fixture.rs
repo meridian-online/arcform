@@ -878,7 +878,7 @@ mod tests {
                 r#"<dimension ref="A1:D10"/>"#,
                 &format!(r#"<dimension ref="{range}"/>"#),
             );
-            entries.push((entry.name().to_string(), text));
+            entries.push((entry.name().unwrap().into_owned(), text));
         }
         let borrowed: Vec<(&str, &str)> = entries
             .iter()
