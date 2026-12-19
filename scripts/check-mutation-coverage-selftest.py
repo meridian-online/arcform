@@ -266,6 +266,9 @@ def _() -> None:
         afters == {'    #[serde(rename = "a // b")]\n': "C.kind", "    #[serde(default)]\n": "C.kind"},
         afters,
     )
+    spaced = 'pub struct S {\n    #[serde(default, rename = "first  name")]\n    pub n: u8,\n}\n'
+    kept = [m.after for m in mc.generate("src/x.rs", spaced, {1}) if m.operator == "SERDE_ARG_DROP"]
+    check("a kept string keeps its spacing", '    #[serde(rename = "first  name")]\n' in kept, kept)
     only_inner = [m.start for m in mc.generate("src/x.rs", source, {11}) if m.operator == "SERDE_ARG_DROP"]
     check("a change to an argument's own line reaches it", only_inner == [9, 9], only_inner)
     check("a sole argument deletes the line", by_line[1] == [""], by_line[1])
@@ -403,6 +406,9 @@ def _() -> None:
         "}\n"  # 29
     )
     got = {m.start: m for m in mc.generate("src/x.rs", source, set(range(30))) if m.operator == "FIELD_DEFAULT"}
+    split_enum = "pub enum G<\n    T,\n> {\n    V {\n        a: T,\n    },\n}\n"
+    declared = [m.start for m in mc.generate("src/x.rs", split_enum, {4}) if m.operator == "FIELD_DEFAULT"]
+    check("a variant of an enum whose `{` names nothing is a declaration", not declared, declared)
     check(
         "only the literal's own, non-trivial, one-line values",
         sorted(got) == [19, 20],

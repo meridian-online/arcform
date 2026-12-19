@@ -1412,8 +1412,18 @@ def _struct_literal_at(lines, masks, i: int) -> bool:
     if not _LITERAL_PATH.search(prefix) or _NOT_A_LITERAL.search(prefix):
         return False
     outer = _enclosing_brace(lines, masks, oj, op)
-    if outer is not None and re.search(r"\benum\b", _code_text(lines[outer[0]], masks[outer[0]], outer[1])):
-        return False
+    if outer is not None:
+        text = _code_text(lines[outer[0]], masks[outer[0]], outer[1])
+        if not _OPENER_NAME.search(text) or re.search(r"\bwhere\b", text):
+            # The enum's `{` after split generics or a `where` clause: its
+            # `enum` line is above.
+            for j in range(outer[0] - 1, max(-1, outer[0] - 12), -1):
+                above = _code_text(lines[j], masks[j], len(lines[j]))
+                if _ITEM_NAME.search(above):
+                    text = above
+                    break
+        if re.search(r"\benum\b", text):
+            return False
     depth = 0
     for j, p, ch in _code_after(lines, masks, oj, op):
         if ch in "([{":
@@ -1635,7 +1645,20 @@ def op_serde_arg_drop(lines, masks, i, path, fn) -> list[Mutant]:
     # The arguments, each as its text with whitespace collapsed, split at the
     # commas at depth 0 across however many lines the attribute spans.
     args: list[str] = []
-    current: list[str] = []
+    current: list[tuple[str, bool]] = []
+
+    def finish() -> str:
+        # Whitespace collapses between tokens and never inside a string, or the
+        # mutant would rename `"first  name"` as well as drop an argument.
+        text = []
+        for ch, code in current:
+            if code and ch.isspace():
+                if text and text[-1] != " ":
+                    text.append(" ")
+            else:
+                text.append(ch)
+        return "".join(text).strip()
+
     depth = 0
     if any("/*" in lines[j] for j in range(head, end + 1)):
         return []  # a block comment can sit between arguments; not cut here
@@ -1650,11 +1673,12 @@ def op_serde_arg_drop(lines, masks, i, path, fn) -> list[Mutant]:
             elif code and ch in ")]}":
                 depth -= 1
             elif code and ch == "," and depth == 0:
-                args.append(" ".join("".join(current).split()))
+                args.append(finish())
                 current = []
                 continue
-            current.append(ch)
-    args.append(" ".join("".join(current).split()))
+            current.append((ch, code or ch == "\n"))
+        current.append((" ", True))
+    args.append(finish())
     args = [arg for arg in args if arg]
     if not args:
         return []
