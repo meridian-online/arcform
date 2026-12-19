@@ -1538,9 +1538,11 @@ def _attribute_item(lines: list[str], masks: list[list[bool]], i: int) -> str:
             break
         text = _code_text(lines[opener[0]], masks[opener[0]], opener[1])
         item = _ITEM_NAME.search(text)
-        if item is None and (not text.strip() or re.search(r"\bwhere\b", text)):
-            # The item's own brace, after a `where` clause: the `struct` line
-            # is above it.  Its name is the type's, not the bound's last word.
+        if item is None and (not _OPENER_NAME.search(text) or re.search(r"\bwhere\b", text)):
+            # The item's own brace on a line that names nothing (a bare `{`,
+            # `> {` closing generics split across lines) or after a `where`
+            # clause: the `struct` line is above it, and its name is the
+            # type's, not the bound's last word.
             for j in range(opener[0] - 1, max(-1, opener[0] - 12), -1):
                 item = _ITEM_NAME.search(_code_text(lines[j], masks[j], len(lines[j])))
                 if item:
@@ -1552,9 +1554,7 @@ def _attribute_item(lines: list[str], masks: list[list[bool]], i: int) -> str:
         if m:
             names.insert(0, m.group(1))
         at = opener
-    if not names:
-        return "<file scope>"
-    owner = "::".join(names)
+    owner = "::".join(names) or "<file scope>"
     return f"{owner}.{member}" if member else owner
 
 

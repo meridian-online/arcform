@@ -304,14 +304,22 @@ def _() -> None:
         "        x: T,\n"  # 33
         "    }\n"  # 34
         "}\n"  # 35
+        "pub struct G<\n"  # 36
+        "    T,\n"  # 37
+        "> {\n"  # 38
+        "    #[serde(default)]\n"  # 39
+        "    a: T,\n"  # 40
+        "    #[serde(default)]\n"  # 41
+        "    b: T,\n"  # 42
+        "}\n"  # 43
     )
     named = {
         m.start: m.function
-        for m in mc.generate("src/x.rs", shapes, set(range(36)))
+        for m in mc.generate("src/x.rs", shapes, set(range(44)))
         if m.operator == "SERDE_ARG_DROP"
     }
     check(
-        "a variant's field, a tuple's position and a where-clause type are named",
+        "a variant's field, a tuple's position, a where-clause and a split-generics type are named",
         named
         == {
             2: "E::A.x",
@@ -323,6 +331,8 @@ def _() -> None:
             20: "D.B",
             28: "W.x",
             32: "V.x",
+            39: "G.a",
+            41: "G.b",
         },
         named,
     )
