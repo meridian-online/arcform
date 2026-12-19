@@ -1495,6 +1495,8 @@ def op_field_default(lines, masks, i, path, fn) -> list[Mutant]:
     ]
 
 
+# How many lines a wrapped `#[serde(..)]` attribute may span.
+SERDE_ATTR_LINES = 12
 _SERDE_ATTR = re.compile(r"^(\s*)#\[serde\(")
 _ITEM_NAME = re.compile(r"\b(?:struct|enum|union)\s+([A-Za-z_][A-Za-z0-9_]*)")
 _MEMBER_NAME = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*([:,({=]|$)")
@@ -1538,7 +1540,7 @@ def _tuple_position(lines, masks, i: int) -> int | None:
     return None
 
 
-def _attribute_item(lines: list[str], masks: list[list[bool]], i: int) -> str:
+def _attribute_item(lines: list[str], masks: list[list[bool]], i: int, head: int | None = None) -> str:
     """What an attribute on line `i` belongs to, for the report and the key.
 
     A container attribute is followed (past further attributes and doc comments)
@@ -1547,7 +1549,8 @@ def _attribute_item(lines: list[str], masks: list[list[bool]], i: int) -> str:
     `Enum.Variant`, or `Type.0` for a tuple's first field.  The same attribute on
     two fields is the usual pattern, and the key holds no line number, so a name
     that left the member out would give both one key: `generate` would run the
-    first and drop the second as a duplicate.
+    first and drop the second as a duplicate.  `i` is the attribute's last line
+    and `head` its first, when it spans several.
     """
     member = None
     for j in range(i + 1, min(i + 12, len(lines))):
@@ -1567,7 +1570,7 @@ def _attribute_item(lines: list[str], masks: list[list[bool]], i: int) -> str:
     # The names of the braces the attribute sits inside, innermost last:
     # `enum E {` then `A {` gives `E::A`.
     names: list[str] = []
-    at = (i, 0)
+    at = (i if head is None else head, 0)
     while True:
         # A tuple's `(` when no brace is nearer: its name stands before it.
         opener = _enclosing_brace(lines, masks, *at) or _enclosing_paren(lines, masks, *at)
@@ -1605,9 +1608,10 @@ def op_serde_arg_drop(lines, masks, i, path, fn) -> list[Mutant]:
     argument alike (`default`, `rename`, `skip_serializing_if`, `flatten` …), and
     it is the change a careless edit makes.
 
-    Only an attribute that is the whole of its line, its parentheses closing on
-    it.  Commas inside a string argument are not separators: the code mask hides
-    the string.
+    The attribute may span lines, as rustfmt wraps a long one; a change to any of
+    its lines mutates the whole of it, written back on one line.  Nothing but the
+    closing `]` may follow its `)`.  Commas inside a string argument are not
+    separators: the code mask hides the string.
 
     It carries no probe, and that is a fact about attributes, not a gap: serde
     takes only a path where a value could go, so no `panic!` can be put inside
@@ -1616,54 +1620,81 @@ def op_serde_arg_drop(lines, masks, i, path, fn) -> list[Mutant]:
     `skip` on a field whose type cannot be serialised) counts as a kill: the
     attribute is held, by the compiler.
     """
-    line, mask = lines[i], masks[i]
-    m = _SERDE_ATTR.match(line)
-    if not m:
+    head = serde_attribute_start(lines, masks, i)
+    if head is None:
         return []
+    m = _SERDE_ATTR.match(lines[head])
+    assert m is not None
     open_col = m.end() - 1
-    close = match_paren(lines, masks, i, open_col)
-    if close is None or close[0] != i:
+    close = match_paren(lines, masks, head, open_col)
+    assert close is not None
+    end, close_col = close
+    rest = [p for p in _code_columns(lines[end], masks[end]) if p > close_col]
+    if [lines[end][p] for p in rest] != ["]"]:
         return []
-    rest = [p for p in _code_columns(line, mask) if p > close[1]]
-    if [line[p] for p in rest] != ["]"]:
-        return []
-    args: list[tuple[int, int]] = []
+    # The arguments, each as its text with whitespace collapsed, split at the
+    # commas at depth 0 across however many lines the attribute spans.
+    args: list[str] = []
+    current: list[str] = []
     depth = 0
-    start = open_col + 1
-    for pos in range(open_col + 1, close[1] + 1):
-        if pos < close[1] and (pos >= len(mask) or not mask[pos]):
-            continue
-        ch = line[pos]
-        if ch in "([{" and pos < close[1]:
-            depth += 1
-        elif ch in ")]}" and pos < close[1]:
-            depth -= 1
-        elif (ch == "," and depth == 0) or pos == close[1]:
-            if line[start:pos].strip():
-                args.append((start, pos))
-            start = pos + 1
+    for j in range(head, end + 1):
+        lo = open_col + 1 if j == head else 0
+        hi = close_col if j == end else len(lines[j])
+        for pos in range(lo, hi):
+            ch = lines[j][pos]
+            code = pos < len(masks[j]) and masks[j][pos]
+            if code and ch in "([{":
+                depth += 1
+            elif code and ch in ")]}":
+                depth -= 1
+            elif code and ch == "," and depth == 0:
+                args.append(" ".join("".join(current).split()))
+                current = []
+                continue
+            current.append(ch)
+    args.append(" ".join("".join(current).split()))
+    args = [arg for arg in args if arg]
     if not args:
         return []
     indent = m.group(1)
-    newline = line[len(line.rstrip("\r\n")) :]
-    item = _attribute_item(lines, masks, i)
+    last = lines[end]
+    newline = last[len(last.rstrip("\r\n")) :]
+    before = "".join(lines[head : end + 1])
+    item = _attribute_item(lines, masks, end, head)
     out = []
     for k in range(len(args)):
-        kept = [line[s:e].strip() for n, (s, e) in enumerate(args) if n != k]
+        kept = [arg for n, arg in enumerate(args) if n != k]
         after = f"{indent}#[serde({', '.join(kept)})]{newline}" if kept else ""
         out.append(
             Mutant(
                 path=path,
-                start=i,
-                end=i,
+                start=head,
+                end=end,
                 operator="SERDE_ARG_DROP",
-                before=line,
+                before=before,
                 after=after,
                 probe=None,
                 function=item,
             )
         )
     return out
+
+
+def serde_attribute_start(lines: list[str], masks: list[list[bool]], i: int) -> int | None:
+    """The line a `#[serde(` attribute holding line `i` opens on, or None.
+
+    rustfmt wraps a long attribute one argument to a line, so a changed argument
+    can sit several lines below the `#[serde(` that owns it.
+    """
+    for head in range(i, max(-1, i - SERDE_ATTR_LINES), -1):
+        m = _SERDE_ATTR.match(lines[head])
+        if m is None or not masks[head][m.end() - 1]:
+            continue
+        close = match_paren(lines, masks, head, m.end() - 1)
+        if close is not None and close[0] >= i:
+            return head
+        return None
+    return None
 
 
 # Every operator's span must stay inside the item its first line belongs to.
@@ -1717,7 +1748,8 @@ def generate(path: str, source: str, changed: set[int]) -> list[Mutant]:
         stripped = lines[i].lstrip()
         if stripped.startswith("//") or not stripped.strip():
             continue
-        operators = ATTRIBUTE_OPERATORS if stripped.startswith("#[") else OPERATORS
+        in_attribute = stripped.startswith("#[") or serde_attribute_start(lines, masks, i) is not None
+        operators = ATTRIBUTE_OPERATORS if in_attribute else OPERATORS
         fn = enclosing_function(lines, i)
         for operator in operators:
             for mutant in operator(lines, masks, i, path, fn):

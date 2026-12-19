@@ -230,16 +230,26 @@ def _() -> None:
         '    #[cfg_attr(feature = "x", serde(default))]\n'  # 7
         "    pub flag: bool,\n"  # 8
         "    #[serde(\n"  # 9
-        "        default\n"  # 10
-        "    )]\n"  # 11
-        "    pub other: u8,\n"  # 12
-        "}\n"  # 13
+        "        default,\n"  # 10
+        '        skip_serializing_if = "Vec::is_empty"\n'  # 11
+        "    )]\n"  # 12
+        "    pub other: Vec<u8>,\n"  # 13
+        "}\n"  # 14
     )
-    got = [m for m in mc.generate("src/x.rs", source, set(range(14))) if m.operator == "SERDE_ARG_DROP"]
+    got = [m for m in mc.generate("src/x.rs", source, set(range(15))) if m.operator == "SERDE_ARG_DROP"]
     by_line: dict[int, list[str]] = {}
     for m in got:
         by_line.setdefault(m.start, []).append(m.after)
-    check("only one-line serde attributes are mutated", sorted(by_line) == [1, 3, 5], sorted(by_line))
+    check("every serde attribute is mutated, a wrapped one from its first line", sorted(by_line) == [1, 3, 5, 9], sorted(by_line))
+    check(
+        "a wrapped attribute is rewritten on one line, one argument dropped",
+        by_line[9] == ['    #[serde(skip_serializing_if = "Vec::is_empty")]\n', "    #[serde(default)]\n"],
+        by_line[9],
+    )
+    wrapped = next(m for m in got if m.start == 9)
+    check("and spans the whole attribute", (wrapped.start, wrapped.end) == (9, 12), (wrapped.start, wrapped.end))
+    only_inner = [m.start for m in mc.generate("src/x.rs", source, {11}) if m.operator == "SERDE_ARG_DROP"]
+    check("a change to an argument's own line reaches it", only_inner == [9, 9], only_inner)
     check("a sole argument deletes the line", by_line[1] == [""], by_line[1])
     check(
         "each of two arguments is dropped in turn",
@@ -250,7 +260,7 @@ def _() -> None:
     check("a comma inside a string is not a separator", by_line[5] == [""], by_line[5])
     check(
         "the report names the type and the field, not the function above it",
-        {m.start: m.function for m in got} == {1: "Record", 3: "Record.note", 5: "Record.id"},
+        {m.start: m.function for m in got} == {1: "Record", 3: "Record.note", 5: "Record.id", 9: "Record.other"},
         {m.start: m.function for m in got},
     )
     # The same attribute on two fields is the usual pattern, and the key holds
