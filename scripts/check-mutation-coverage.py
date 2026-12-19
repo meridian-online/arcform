@@ -165,6 +165,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1969,13 +1970,37 @@ def seed_scratch_home(home: Path) -> None:
     can hold stored secrets.
     """
     source = Path.home() / ".duckdb" / "extensions"
-    if source.is_dir():
-        shutil.copytree(
-            source,
-            home / ".duckdb" / "extensions",
-            symlinks=True,
-            copy_function=_link_or_copy,
-        )
+    if not source.is_dir():
+        return
+    target = home / ".duckdb" / "extensions"
+    try:
+        shutil.copytree(source, target, symlinks=True, copy_function=_link_or_copy)
+    except OSError as exc:
+        raise Harness(
+            f"could not stage the DuckDB extensions in {source} into a scratch home: {exc}"
+        ) from exc
+    finally:
+        # The copied directories keep a read-only source's modes, which would
+        # stop the scratch home being removed.  Only directories are touched:
+        # the files are hard links to the caller's own.
+        _make_directories_writable(home)
+
+
+def _make_directories_writable(root: Path) -> None:
+    for directory, _, _ in os.walk(root):
+        try:
+            mode = os.lstat(directory).st_mode
+            os.chmod(directory, mode | stat.S_IRWXU)
+        except OSError:
+            pass
+
+
+def remove_scratch_home(home: Path) -> None:
+    """Remove a scratch home, or say it could not, rather than leave it silently."""
+    _make_directories_writable(home)
+    shutil.rmtree(home, ignore_errors=True)
+    if home.exists():
+        raise Harness(f"could not remove the scratch home {home}")
 
 
 # How long a timed-out run's output may take to drain once its group is killed.
@@ -2042,7 +2067,7 @@ def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
             _kill_group(proc)
         out = (stdout or "") + (stderr or "")
     finally:
-        shutil.rmtree(home, ignore_errors=True)
+        remove_scratch_home(home)
     seconds = time.monotonic() - started
     passed = sum(int(m.group(1)) for m in TEST_RESULT.finditer(out))
     failed = sum(int(m.group(2)) for m in TEST_RESULT.finditer(out))

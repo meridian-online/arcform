@@ -1207,6 +1207,8 @@ def _() -> None:
         "        'p = pathlib.Path(os.environ[\"HOME\"]) / \".arcform\"; '\n"
         "        'p.mkdir(parents=True, exist_ok=True); (p / \"late.duckdb\").write_text(\"x\")'],\n"
         "        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "    # Partial libtest output on stdout alone, stderr left empty.\n"
+        "    print('test result: ok. 3 passed; 0 failed; 1 ignored', flush=True)\n"
         "    time.sleep(30)\n"
         "sys.exit(int(sys.argv[1]) if sys.argv[1] != 'hang' else 0)\n"
     )
@@ -1255,7 +1257,36 @@ def _() -> None:
                     == {"0": (0, False), "1": (1, False), "hang": (124, True)}[outcome],
                     (run.exit_code, run.timed_out),
                 )
+            check(
+                "a timed-out run keeps the output it printed",
+                (run.passed, run.ignored) == (3, 1),
+                (run.passed, run.ignored),
+            )
             check("the staged extension survives", installed.read_text() == "staged")
+            # A read-only extensions folder is copied with its modes, and the
+            # scratch home must still be removed; an unreadable one is a setup
+            # error, not a crash.
+            installed.parent.chmod(0o555)
+            try:
+                report = Path(tmp) / "report-readonly.json"
+                run = mc.run_suite(
+                    Path(tmp), [sys.executable, "-c", script, "0", str(report)], 30
+                )
+                home = Path(json.loads(report.read_text())["HOME"])
+                check("a read-only extensions folder is still removed", not home.exists(), home)
+                check("and the caller's keeps its mode", installed.parent.stat().st_mode & 0o777 == 0o555)
+                installed.parent.chmod(0o000)
+                before = set(Path(tempfile.gettempdir()).glob("mutation-coverage-home-*"))
+                try:
+                    mc.run_suite(Path(tmp), [sys.executable, "-c", "pass"], 30)
+                except mc.Harness as exc:
+                    check("an unreadable one names its folder", "could not stage" in str(exc), exc)
+                else:
+                    check("an unreadable extensions folder is a setup error", False)
+                after = set(Path(tempfile.gettempdir()).glob("mutation-coverage-home-*"))
+                check("and leaves no scratch home behind", after <= before, after - before)
+            finally:
+                installed.parent.chmod(0o755)
             os.environ["CARGO_HOME"] = "/elsewhere/cargo"
             env = mc.scratch_environment(Path("/scratch"))
             check(
@@ -1281,6 +1312,8 @@ def _() -> None:
         "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
         "                         start_new_session=True)\n"
         "pathlib.Path(sys.argv[1]).write_text(str(child.pid))\n"
+        "# Partial libtest output on stderr alone, stdout left empty.\n"
+        "print('test result: ok. 2 passed; 0 failed', file=sys.stderr, flush=True)\n"
         "time.sleep(60)\n"
     )
     saved = mc.AFTER_KILL_SECONDS
@@ -1301,6 +1334,7 @@ def _() -> None:
         check("the descendant started", pid_file.is_file())
     check("it returned well before the descendant's 60s", elapsed < 15, f"{elapsed:.1f}s")
     check("as a timeout", (run.exit_code, run.timed_out) == (124, True), run.exit_code)
+    check("keeping the output that arrived", run.passed == 2, run.passed)
 
 
 @case("a kill is attributed to a test, the compiler or a timeout")
