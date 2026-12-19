@@ -300,11 +300,7 @@ pub(crate) fn read_versions_text(
         // outside it and is passed over, as the writer passes it over; anything
         // else (a folder, a FIFO or a device, which could block or never end) is
         // named as unreadable. The file is opened without following a link and
-        // without blocking, and the opened handle is what is checked and read, so
-        // nothing swapped in between a check and the open is read.
-        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Ok(None);
-        }
+        // without blocking, and the opened handle is what is checked and read.
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -1469,17 +1465,14 @@ fn append_log_line(
     let _ = rename_old_versions_file(folder);
 
     // A log that is a symbolic link could carry the line out of the folder:
-    // it gets no line, as a folder that is no protocol's does.
+    // the open refuses to follow one, so it gets no line (the caller passes
+    // over the error), as a folder that is no protocol's gets none.
     let log_path = folder.join(VERSIONS_FILENAME);
-    if std::fs::symlink_metadata(&log_path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Ok(());
-    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true).append(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // Closes the gap between the check above and the open.
         options.custom_flags(libc::O_NOFOLLOW);
     }
     let mut log = options.open(&log_path)?;
@@ -1900,6 +1893,24 @@ fn prune(key_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_version_log_is_passed_over_and_its_target_never_read() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("p");
+        std::fs::create_dir_all(&folder).unwrap();
+        let outside = root.path().join("outside.jsonl");
+        std::fs::write(&outside, "{\"outside\":true}\n").unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join(VERSIONS_FILENAME)).unwrap();
+        assert_eq!(read_versions_text(&folder).unwrap(), None);
+
+        std::fs::write(folder.join(OLD_VERSIONS_FILENAME), "{\"old\":true}\n").unwrap();
+        assert_eq!(
+            read_versions_text(&folder).unwrap().as_deref(),
+            Some("{\"old\":true}\n")
+        );
+    }
 
     fn store() -> (tempfile::TempDir, LocalHistory) {
         let tmp = tempfile::tempdir().unwrap();
