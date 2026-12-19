@@ -1460,7 +1460,7 @@ def op_field_default(lines, masks, i, path, fn) -> list[Mutant]:
 
 _SERDE_ATTR = re.compile(r"^(\s*)#\[serde\(")
 _ITEM_NAME = re.compile(r"\b(?:struct|enum|union)\s+([A-Za-z_][A-Za-z0-9_]*)")
-_MEMBER_NAME = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*([:,({]|$)")
+_MEMBER_NAME = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*([:,({=]|$)")
 _OPENER_NAME = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^{}]*>)?\s*$")
 
 
@@ -1479,8 +1479,11 @@ def _enclosing_paren(lines, masks, line: int, col: int) -> tuple[int, int] | Non
 
 def _tuple_position(lines, masks, i: int) -> int | None:
     """Which positional field of a tuple struct or variant line `i` begins, from 0,
-    or None when the nearest unmatched bracket is not a `(`."""
+    or None when the nearest unmatched bracket is not a `(`.  A comma inside a
+    field's generics (`HashMap<K, V>`) separates no fields, so `<` and `>` nest
+    here, an arrow's `>` aside."""
     depth = 0
+    angle = 0
     commas = 0
     for j, p, ch in _code_before(lines, masks, i, 0):
         if ch in ")]}":
@@ -1489,7 +1492,11 @@ def _tuple_position(lines, masks, i: int) -> int | None:
             if depth == 0:
                 return commas if ch == "(" else None
             depth -= 1
-        elif ch == "," and depth == 0:
+        elif ch == ">" and lines[j][p - 1 : p] != "-":
+            angle += 1
+        elif ch == "<":
+            angle -= 1
+        elif ch == "," and depth == 0 and angle <= 0:
             commas += 1
     return None
 
@@ -1525,30 +1532,28 @@ def _attribute_item(lines: list[str], masks: list[list[bool]], i: int) -> str:
     names: list[str] = []
     at = (i, 0)
     while True:
-        opener = _enclosing_brace(lines, masks, *at)
+        # A tuple's `(` when no brace is nearer: its name stands before it.
+        opener = _enclosing_brace(lines, masks, *at) or _enclosing_paren(lines, masks, *at)
         if opener is None:
-            # A tuple's `(`: its name stands before it, on the same line.
-            opener = _enclosing_paren(lines, masks, *at)
-            if opener is None:
-                break
-            m = _OPENER_NAME.search(_code_text(lines[opener[0]], masks[opener[0]], opener[1]))
-            if m:
-                names.insert(0, m.group(1))
-        else:
-            m = _OPENER_NAME.search(_code_text(lines[opener[0]], masks[opener[0]], opener[1]))
-            if m:
-                names.insert(0, m.group(1))
-        if _ITEM_NAME.search(_code_text(lines[opener[0]], masks[opener[0]], opener[1])):
             break
+        text = _code_text(lines[opener[0]], masks[opener[0]], opener[1])
+        item = _ITEM_NAME.search(text)
+        if item is None and (not text.strip() or re.search(r"\bwhere\b", text)):
+            # The item's own brace, after a `where` clause: the `struct` line
+            # is above it.  Its name is the type's, not the bound's last word.
+            for j in range(opener[0] - 1, max(-1, opener[0] - 12), -1):
+                item = _ITEM_NAME.search(_code_text(lines[j], masks[j], len(lines[j])))
+                if item:
+                    break
+        if item is not None:
+            names.insert(0, item.group(1))
+            break
+        m = _OPENER_NAME.search(text)
+        if m:
+            names.insert(0, m.group(1))
         at = opener
     if not names:
-        for j in range(i, -1, -1):
-            m = _ITEM_NAME.search(lines[j])
-            if m and not lines[j].lstrip().startswith("//"):
-                names = [m.group(1)]
-                break
-        else:
-            return "<file scope>"
+        return "<file scope>"
     owner = "::".join(names)
     return f"{owner}.{member}" if member else owner
 

@@ -281,19 +281,49 @@ def _() -> None:
         "}\n"  # 10
         "pub struct T(\n"  # 11
         "    #[serde(default)]\n"  # 12
-        "    pub u8,\n"  # 13
+        "    pub HashMap<u8, u8>,\n"  # 13
         "    #[serde(default)]\n"  # 14
         "    pub u8,\n"  # 15
         ");\n"  # 16
+        "pub enum D {\n"  # 17
+        "    #[serde(skip)]\n"  # 18
+        "    A = 1,\n"  # 19
+        "    #[serde(skip)]\n"  # 20
+        "    B = 2,\n"  # 21
+        "}\n"  # 22
+        "mod inner {\n"  # 23
+        "    pub struct W<T>\n"  # 24
+        "    where\n"  # 25
+        "        T: Clone,\n"  # 26
+        "    {\n"  # 27
+        "        #[serde(default)]\n"  # 28
+        "        x: T,\n"  # 29
+        "    }\n"  # 30
+        "    pub struct V<T> where T: Bound {\n"  # 31
+        "        #[serde(default)]\n"  # 32
+        "        x: T,\n"  # 33
+        "    }\n"  # 34
+        "}\n"  # 35
     )
     named = {
         m.start: m.function
-        for m in mc.generate("src/x.rs", shapes, set(range(17)))
+        for m in mc.generate("src/x.rs", shapes, set(range(36)))
         if m.operator == "SERDE_ARG_DROP"
     }
     check(
-        "a variant's field and a tuple's position are named",
-        named == {2: "E::A.x", 5: "E.B", 7: "E::B.x", 12: "T.0", 14: "T.1"},
+        "a variant's field, a tuple's position and a where-clause type are named",
+        named
+        == {
+            2: "E::A.x",
+            5: "E.B",
+            7: "E::B.x",
+            12: "T.0",
+            14: "T.1",
+            18: "D.A",
+            20: "D.B",
+            28: "W.x",
+            32: "V.x",
+        },
         named,
     )
     check("it offers no probe", all(m.probe is None for m in got), [m.probe for m in got])
