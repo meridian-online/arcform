@@ -1194,6 +1194,8 @@ def _() -> None:
         "    'CARGO_HOME': os.environ['CARGO_HOME'],\n"
         "    'RUSTUP_HOME': os.environ['RUSTUP_HOME'],\n"
         "    'extension': ext.is_file() and ext.read_text(),\n"
+        "    'linked': (ext.parent / 'json.duckdb_extension').is_file()\n"
+        "        and (ext.parent / 'json.duckdb_extension').read_text(),\n"
         "    'secrets': (home / '.duckdb' / 'stored_secrets').exists(),\n"
         "}))\n"
         "(home / '.arcform').mkdir()\n"
@@ -1223,6 +1225,13 @@ def _() -> None:
         (caller / ".duckdb" / "extensions" / "v9").symlink_to(Path("..") / "extension-cache" / "v9")
         installed = cache / "httpfs.duckdb_extension"
         installed.write_text("staged")
+        # And one extension file is itself a relative link to a cache outside
+        # the extensions folder.
+        (caller / ".duckdb" / "blobs").mkdir()
+        (caller / ".duckdb" / "blobs" / "json").write_text("linked file")
+        (cache / "json.duckdb_extension").symlink_to(
+            Path("..") / ".." / "blobs" / "json"
+        )
         (caller / ".duckdb" / "stored_secrets").mkdir()
         os.environ["HOME"] = str(caller)
         os.environ.pop("CARGO_HOME", None)
@@ -1254,6 +1263,11 @@ def _() -> None:
                     f"{outcome}: the installed DuckDB extensions are there",
                     seen["extension"] == "staged",
                     seen["extension"],
+                )
+                check(
+                    f"{outcome}: a linked extension file reads through",
+                    seen["linked"] == "linked file",
+                    seen["linked"],
                 )
                 check(f"{outcome}: stored secrets are not", not seen["secrets"], seen)
                 check(

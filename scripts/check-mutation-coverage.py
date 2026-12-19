@@ -1961,6 +1961,8 @@ def scratch_environment(home: Path) -> dict[str, str]:
 
 
 def _link_or_copy(src: str, dst: str) -> None:
+    # Linked to its target, not to a link that would dangle in the scratch home.
+    src = os.path.realpath(src)
     try:
         os.link(src, dst)
     except OSError:
