@@ -424,10 +424,13 @@ def _() -> None:
         "    g(Some(P {\n"  # 13
         "        a: e + 1,\n"  # 14
         "    }));\n"  # 15
-        "}\n"  # 16
+        "    if ok(&P {\n"  # 16
+        "        a: e + 2,\n"  # 17
+        "    }) || y {}\n"  # 18
+        "}\n"  # 19
     )
-    offered = [m.start for m in mc.generate("src/x.rs", nested, set(range(17))) if m.operator == "FIELD_DEFAULT"]
-    check("a nested struct pattern is a pattern; a nested literal is a literal", offered == [14], offered)
+    offered = [m.start for m in mc.generate("src/x.rs", nested, set(range(20))) if m.operator == "FIELD_DEFAULT"]
+    check("a nested struct pattern is a pattern; a nested literal is a literal", offered == [14, 17], offered)
     one = "fn f() -> Pair {\n    Pair {\n        seen: Registry::new(),\n    }\n}\n"
     offered = [m for m in mc.generate("src/x.rs", one, {2}) if m.operator == "FIELD_DEFAULT"]
     check("a user type's `new()` is not assumed to be its default", len(offered) == 1, offered)

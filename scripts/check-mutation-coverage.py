@@ -1409,7 +1409,9 @@ def _struct_literal_at(lines, masks, i: int) -> bool:
                 if after is None:
                     return True
                 rest = lines[after[0]][after[1] :]
-                if rest.startswith(("=>", "|")) or re.match(r"(?:in|if)\b", rest):
+                # `|` is an or-pattern; `||` is a boolean after a call.
+                or_pattern = rest.startswith("|") and not rest.startswith("||")
+                if rest.startswith("=>") or or_pattern or re.match(r"(?:in|if)\b", rest):
                     return False
                 return not (rest.startswith("=") and not rest.startswith("=="))
     return False
@@ -2357,8 +2359,9 @@ def report(
         print()
         print("-" * 78)
         print(f"SET ASIDE — the compiler refused these, so they say nothing of the tests ({len(set_aside)})")
-        print("A deleted arm can leave a match that is not exhaustive, and a widened pattern")
-        print("can drop a binding the arm uses.  Not counted as killed; they do not fail the job.")
+        print("A deleted arm can leave a match that is not exhaustive, a widened pattern can")
+        print("drop a binding the arm uses, and a field's type may have no `Default`.  Not")
+        print("counted as killed; they do not fail the job.")
         print("-" * 78)
         for m in set_aside:
             print(f"  {m.path}:{m.start + 1}  fn {m.function}  [{m.operator}]")
