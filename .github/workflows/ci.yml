@@ -453,6 +453,13 @@ jobs:
       - name: frictionless_validate through arc
         run: cargo test --workspace --test frictionless_validate -- --include-ignored
 
+      # `umap_project` driven through `arc run`: real projections under `uv`, whose
+      # umap-learn set the persisted-fit step above has already resolved. Its tests
+      # are #[ignore]d so a machine without `uv` reports them as ignored rather than
+      # as passes; this step is where they run.
+      - name: umap_project through arc
+        run: cargo test --workspace --test umap_project -- --include-ignored
+
       # tests/text_embed.rs and tests/text_embed_parity.rs carry #[ignore]d tests that
       # need a built subtoken extension, which this runner does not stage — and,
       # for the projection half, the several hundred megabytes `uv` resolves for
