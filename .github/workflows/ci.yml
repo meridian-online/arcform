@@ -413,6 +413,14 @@ jobs:
       - name: umap_project persisted-fit end to end
         run: uv run operators/umap_project/test_umap_project_fit.py
 
+      # The knobs' direction: a larger `min_dist` spreads neighbouring points further
+      # apart, and `metric: cosine` places rows by direction rather than magnitude. Six
+      # real fits in one process, about 20s. tests/umap_project.rs only checks that a
+      # knob changes the output's bytes, which a value sent to the wrong UMAP keyword
+      # also does; this reddens on that misrouting.
+      - name: umap_project knobs move the map the way their names say
+        run: uv run operators/umap_project/test_umap_project_knobs.py
+
       # `splink@1` end to end: a real Splink scoring run under `uv`, which the
       # `operators` job has none of. It pins what the stdlib suite cannot reach, that the
       # predictions come out sorted and byte-identical across two runs.
