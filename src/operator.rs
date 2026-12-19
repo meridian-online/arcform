@@ -12236,8 +12236,8 @@ impl Operator for TextEmbed {
 
 /// Everything that has to be decided BEFORE `uv` is spawned: refuse a model that is
 /// not on disk, materialise the frozen script, and build the full argv. Split out for
-/// the same reason [`umap_project_invocation`] is — every CI runner here is a machine
-/// without `uv`, and this is the half of `run` such a machine can still drive.
+/// the same reason [`umap_project_invocation`] is — a machine without `uv`, as most CI
+/// jobs here are, can still drive this half of `run`.
 fn text_embed_invocation(cfg: &TextEmbedConfig, dir: &Path) -> Result<Vec<String>> {
     let input = dir.join(&cfg.input);
     let extension = dir.join(&cfg.extension);
@@ -15329,8 +15329,8 @@ out: build/records.jsonl
 
     /// What is handed to `uv`, decided without spawning it: the frozen script is
     /// materialised, it is named first, and the bytes on disk are the bytes `@1`
-    /// addresses. This is the half of `run` a machine with no `uv` can still check —
-    /// and every CI runner here is one.
+    /// addresses. This is the half of `run` a machine with no `uv` can still check,
+    /// as every CI job but the build job's end-to-end step is.
     ///
     /// All three optional knobs are set here, to distinct non-default values, rather
     /// than left unset as an argv-builder test alone would: `umap_project_args_*`
