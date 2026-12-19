@@ -1988,7 +1988,8 @@ def seed_scratch_home(home: Path) -> None:
     if not stat.S_ISDIR(mode):
         raise Harness(f"{source} is not a folder, so no DuckDB extensions can be staged from it")
     try:
-        shutil.copytree(source, target, symlinks=True, copy_function=_link_or_copy)
+        # Links are followed: a relative one would dangle in the scratch home.
+        shutil.copytree(source, target, symlinks=False, copy_function=_link_or_copy)
     except OSError as exc:
         raise Harness(
             f"could not stage the DuckDB extensions in {source} into a scratch home: {exc}"

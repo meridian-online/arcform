@@ -1215,8 +1215,13 @@ def _() -> None:
     saved = {k: os.environ.get(k) for k in ("HOME", "CARGO_HOME", "RUSTUP_HOME")}
     with tempfile.TemporaryDirectory() as tmp:
         caller = Path(tmp) / "caller-home"
-        installed = caller / ".duckdb" / "extensions" / "v9" / "httpfs.duckdb_extension"
-        installed.parent.mkdir(parents=True)
+        # The version folder is a relative link into a cache beside it, as an
+        # installation may be laid out; it must still resolve in the scratch home.
+        cache = caller / ".duckdb" / "extension-cache" / "v9"
+        cache.mkdir(parents=True)
+        (caller / ".duckdb" / "extensions").mkdir()
+        (caller / ".duckdb" / "extensions" / "v9").symlink_to(Path("..") / "extension-cache" / "v9")
+        installed = cache / "httpfs.duckdb_extension"
         installed.write_text("staged")
         (caller / ".duckdb" / "stored_secrets").mkdir()
         os.environ["HOME"] = str(caller)
