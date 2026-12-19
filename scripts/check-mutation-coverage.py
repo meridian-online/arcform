@@ -2037,16 +2037,19 @@ def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
         raise Harness(f"could not make a scratch home under {tempfile.gettempdir()}: {exc}") from exc
     try:
         seed_scratch_home(home)
-        proc = subprocess.Popen(
-            command,
-            cwd=root,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            env=scratch_environment(home),
-            start_new_session=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                command,
+                cwd=root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                env=scratch_environment(home),
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise Harness(f"could not start {command[0]}: {exc}") from exc
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
             code = proc.returncode

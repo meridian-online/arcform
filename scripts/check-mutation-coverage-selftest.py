@@ -1263,6 +1263,12 @@ def _() -> None:
                 (run.passed, run.ignored),
             )
             check("the staged extension survives", installed.read_text() == "staged")
+            try:
+                mc.run_suite(Path(tmp), [str(Path(tmp) / "no-such-cargo")], 30)
+            except mc.Harness as exc:
+                check("a command that cannot start names itself", "no-such-cargo" in str(exc), exc)
+            else:
+                check("a command that cannot start is a setup error", False)
             # A read-only extensions folder is copied with its modes, and the
             # scratch home must still be removed; an unreadable one is a setup
             # error, not a crash.
