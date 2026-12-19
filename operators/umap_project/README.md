@@ -87,10 +87,10 @@ Places each row of a Parquet file on a two-dimensional map with UMAP, from the n
 (`src/operator.rs`) sets `metric:`, `neighbors:` and `min_dist:` in a manifest and
 asserts the built `uv run` invocation carries each value verbatim. That closes a real
 gap: it used to be possible for a knob to be silently dropped between the manifest and
-the subprocess argv **with every test still green under CI conditions** — that is, on
-a runner with no `uv`, which is every routine runner here. With a real `uv` the
-pre-existing byte test already reddened for `metric:`. The qualifier is the whole
-claim: what was missing was cover on the machines that actually run the suite.
+the subprocess argv **with every test still green on a machine with no `uv`**. With a
+real `uv` the pre-existing byte test already reddened for `metric:`. The qualifier is
+the whole claim: what was missing was cover on machines that run the suite without
+`uv`, where the end-to-end tests in `tests/umap_project.rs` are ignored.
 
 **What it does not prove is that, once inside the frozen script, each value is wired to
 the UMAP parameter its name promises rather than to a different one.**
@@ -113,14 +113,13 @@ this repository's suite would fail if that swap actually happened.
 A test that told the two apart would need to assert something about *which way* the
 layout moved as the knob moved — mean pairwise distance rising as `min_dist` rises is
 the obvious candidate for that knob — rather than only that it moved at all. That test
-does not exist, and adding it would not close it as a CI gate regardless: it needs real
-`umap-learn`, `main()` imports `umap`, `numpy` and `duckdb` inside itself precisely so
-the rest of this script (and `test_umap_project.py`) stays importable and runnable on a
-machine with none of the three, which is every CI runner (see "Which tier this sits at"
-below) — and the one workflow that does stage a real environment
-(`text-embed-parity.yml`) runs on a schedule, not on a pull request. Until a test like
-that exists and runs somewhere a defect in it is guaranteed to be seen, this
-repository does not independently verify that a manifest's `metric:`, `neighbors:` or
+does not exist. It would need real `umap-learn`, which the `operators` job does not
+have: `main()` imports `umap`, `numpy` and `duckdb` inside itself precisely so the
+rest of this script (and `test_umap_project.py`) stays importable and runnable on a
+machine with none of the three (see "Which tier this sits at" below). Added to
+`tests/umap_project.rs`, it would run on every pull request, in ci.yml's build job,
+which installs `uv` and runs that file with `--include-ignored`. Until a test like
+that exists, this repository does not independently verify that a manifest's `metric:`, `neighbors:` or
 `min_dist:` moves the layout the way its name says. What it verifies is that the value
 the manifest set is what reaches the script.
 

@@ -1061,6 +1061,87 @@ def _() -> None:
     check("reason", "compiler" in detail, detail)
 
 
+@case("the baseline counts ignored tests apart from passed ones")
+def _() -> None:
+    # A test that needs a missing tool is #[ignore]d so its skip is visible.  If
+    # the parser dropped the ignored count, the report would print the same
+    # green for a suite that ran everything and one that skipped half of it.
+    out = (
+        "test result: ok. 5 passed; 0 failed; 8 ignored; 0 measured; 0 filtered out\n"
+        "test result: ok. 3 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out\n"
+        "test result: ok. 4 passed; 0 failed\n"
+    )
+    run = mc.run_suite(
+        Path.cwd(), [sys.executable, "-c", f"import sys; sys.stdout.write({out!r})"], 30
+    )
+    check("passed summed", run.passed == 12, run.passed)
+    check("failed summed", run.failed == 1, run.failed)
+    check("ignored summed, a line without it read as none", run.ignored == 10, run.ignored)
+    check("and printed beside them", mc.baseline_line(run) == "12 passed, 1 failed, 10 ignored")
+
+
+@case("a kill is attributed to a test, the compiler or a timeout")
+def _() -> None:
+    red = mc.SuiteRun(101, 1, 1, ["t"], compile_error=False, timed_out=False, seconds=1.0)
+    refused = mc.SuiteRun(101, 0, 0, [], compile_error=True, timed_out=False, seconds=1.0)
+    hung = mc.SuiteRun(124, 0, 0, [], compile_error=False, timed_out=True, seconds=9.0)
+    check("a red test", mc.kill_cause(red) == "test", mc.kill_cause(red))
+    check("a compiler refusal", mc.kill_cause(refused) == "compiler", mc.kill_cause(refused))
+    check("a timeout", mc.kill_cause(hung) == "timeout", mc.kill_cause(hung))
+
+
+@case("the report counts kills by a test apart from kills by the compiler")
+def _() -> None:
+    import contextlib
+    import io
+
+    def mutant(name: str, killed_by: str) -> object:
+        m = mc.Mutant(
+            path="src/x.rs", start=0, end=0, operator="GUARD_FALSE",
+            before=f"{name}\n", after="x\n", probe=None, function=name,
+        )
+        m.verdict, m.killed_by = "KILLED", killed_by
+        return m
+
+    done = [mutant("a", "test"), mutant("b", "compiler"), mutant("c", "compiler"), mutant("d", "timeout")]
+    baseline = mc.SuiteRun(0, 7, 0, [], compile_error=False, timed_out=False, seconds=1.0, ignored=3)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = mc.report(done, [], {}, baseline, ["cargo", "test"], 60.0, False)
+    out = buf.getvalue()
+    check("still a pass", code == 0, out)
+    check("the total", "  killed          4\n" in out, out)
+    check("by a test", "    by a test         1\n" in out, out)
+    check("by the compiler", "    by the compiler   2 " in out, out)
+    check("by a timeout", "    by a timeout      1\n" in out, out)
+    check("the baseline's ignored count", "7 passed, 0 failed, 3 ignored" in out, out)
+    check("whether uv was found", "\nuv                " in out, out)
+    check("which DuckDB library", "\nduckdb library    " in out, out)
+
+
+@case("the report says which DuckDB library the build links")
+def _() -> None:
+    saved = os.environ.get("DUCKDB_LIB_DIR")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["DUCKDB_LIB_DIR"] = tmp
+            state = dict(mc.environment(["cargo", "test"]))["duckdb library"]
+            check("an empty directory is named as holding none", "holds no DuckDB library" in state, state)
+            (Path(tmp) / "libduckdb.so").write_bytes(b"")
+            state = dict(mc.environment(["cargo", "test"]))["duckdb library"]
+            check("a library there is named", state.endswith("libduckdb.so"), state)
+            state = dict(mc.environment(["cargo", "test", "--features", "mcp,bundled-duckdb"]))["duckdb library"]
+            check("a bundled build links none", "compiled in" in state, state)
+        del os.environ["DUCKDB_LIB_DIR"]
+        state = dict(mc.environment(["cargo", "test"]))["duckdb library"]
+        check("unset is said", "unset" in state, state)
+    finally:
+        if saved is None:
+            os.environ.pop("DUCKDB_LIB_DIR", None)
+        else:
+            os.environ["DUCKDB_LIB_DIR"] = saved
+
+
 @case("a malformed ruling is refused rather than read as an empty registry")
 def _() -> None:
     with tempfile.TemporaryDirectory() as tmp:
