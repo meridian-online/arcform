@@ -2075,7 +2075,8 @@ def report(
         print()
         print("-" * 78)
         print(f"NOT CHECKED ({len(skipped)}) — the budget ran out before these")
-        print("Candidates run newest change first, so these are the oldest changed lines.")
+        print("Candidates run newest change first where git blame could date their lines, so\n"
+              "these are the oldest of those, then any it could not date.")
         print("-" * 78)
         for m in skipped[:20]:
             print(f"  {m.path}:{m.start + 1}  fn {m.function}  [{m.operator}]")
