@@ -11980,8 +11980,8 @@ impl Operator for UmapProject {
 /// Split out of [`Operator::run`] rather than left inline, and the reason is that the
 /// projection needs a `uv` on PATH while the decision to attempt it does not. Inline,
 /// every one of these lines was reachable only through a test that runs Python — so on
-/// a machine without `uv`, which is every CI runner here, nothing checked that the
-/// script materialised at all, that `op@1` addressed the embedded bytes, or that an
+/// a machine without `uv`, which is every CI job but the build job's end-to-end step,
+/// nothing checked that the script materialised at all, that `op@1` addressed the embedded bytes, or that an
 /// out-of-range knob stopped the step. As a function it is driven directly, argv and
 /// all, by a test that spawns nothing.
 fn umap_project_invocation(cfg: &UmapProjectConfig, dir: &Path) -> Result<Vec<String>> {
