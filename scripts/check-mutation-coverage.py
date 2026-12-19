@@ -1460,18 +1460,50 @@ def op_field_default(lines, masks, i, path, fn) -> list[Mutant]:
 
 _SERDE_ATTR = re.compile(r"^(\s*)#\[serde\(")
 _ITEM_NAME = re.compile(r"\b(?:struct|enum|union)\s+([A-Za-z_][A-Za-z0-9_]*)")
-_MEMBER_NAME = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:r#)?([A-Za-z_][A-Za-z0-9_]*)")
+_MEMBER_NAME = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*([:,({]|$)")
+_OPENER_NAME = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^{}]*>)?\s*$")
 
 
-def _attribute_item(lines: list[str], i: int) -> str:
+def _enclosing_paren(lines, masks, line: int, col: int) -> tuple[int, int] | None:
+    """The unmatched `(` that (line, col) sits directly inside, or None."""
+    depth = 0
+    for j, p, ch in _code_before(lines, masks, line, col):
+        if ch in ")]}":
+            depth += 1
+        elif ch in "([{":
+            if depth == 0:
+                return (j, p) if ch == "(" else None
+            depth -= 1
+    return None
+
+
+def _tuple_position(lines, masks, i: int) -> int | None:
+    """Which positional field of a tuple struct or variant line `i` begins, from 0,
+    or None when the nearest unmatched bracket is not a `(`."""
+    depth = 0
+    commas = 0
+    for j, p, ch in _code_before(lines, masks, i, 0):
+        if ch in ")]}":
+            depth += 1
+        elif ch in "([{":
+            if depth == 0:
+                return commas if ch == "(" else None
+            depth -= 1
+        elif ch == "," and depth == 0:
+            commas += 1
+    return None
+
+
+def _attribute_item(lines: list[str], masks: list[list[bool]], i: int) -> str:
     """What an attribute on line `i` belongs to, for the report and the key.
 
     A container attribute is followed (past further attributes and doc comments)
     by the `struct` or `enum` line itself, and is named for the type.  A field's
-    or a variant's is followed by the member, and is named `Type.member`: the
-    same attribute on two fields of one type is the usual pattern, and a name
-    that left the member out would give both one key, so `generate` would run
-    the first and drop the second as a duplicate.
+    or a variant's is named for its place: `Type.field`, `Enum::Variant.field`,
+    `Enum.Variant`, or `Type.0` for a tuple's first field.  The same attribute on
+    two fields is the usual pattern, and the key holds no line number, so a name
+    that left the member out would give both one key: `generate` would run the
+    first and drop the second as a duplicate.
     """
     member = None
     for j in range(i + 1, min(i + 12, len(lines))):
@@ -1481,14 +1513,44 @@ def _attribute_item(lines: list[str], i: int) -> str:
         m = _ITEM_NAME.search(lines[j])
         if m:
             return m.group(1)
-        m = _MEMBER_NAME.match(lines[j])
-        member = m.group(1) if m else None
+        position = _tuple_position(lines, masks, j)
+        if position is not None:
+            member = str(position)
+        else:
+            m = _MEMBER_NAME.match(lines[j])
+            member = m.group(1) if m else None
         break
-    for j in range(i, -1, -1):
-        m = _ITEM_NAME.search(lines[j])
-        if m and not lines[j].lstrip().startswith("//"):
-            return f"{m.group(1)}.{member}" if member else m.group(1)
-    return "<file scope>"
+    # The names of the braces the attribute sits inside, innermost last:
+    # `enum E {` then `A {` gives `E::A`.
+    names: list[str] = []
+    at = (i, 0)
+    while True:
+        opener = _enclosing_brace(lines, masks, *at)
+        if opener is None:
+            # A tuple's `(`: its name stands before it, on the same line.
+            opener = _enclosing_paren(lines, masks, *at)
+            if opener is None:
+                break
+            m = _OPENER_NAME.search(_code_text(lines[opener[0]], masks[opener[0]], opener[1]))
+            if m:
+                names.insert(0, m.group(1))
+        else:
+            m = _OPENER_NAME.search(_code_text(lines[opener[0]], masks[opener[0]], opener[1]))
+            if m:
+                names.insert(0, m.group(1))
+        if _ITEM_NAME.search(_code_text(lines[opener[0]], masks[opener[0]], opener[1])):
+            break
+        at = opener
+    if not names:
+        for j in range(i, -1, -1):
+            m = _ITEM_NAME.search(lines[j])
+            if m and not lines[j].lstrip().startswith("//"):
+                names = [m.group(1)]
+                break
+        else:
+            return "<file scope>"
+    owner = "::".join(names)
+    return f"{owner}.{member}" if member else owner
 
 
 def op_serde_arg_drop(lines, masks, i, path, fn) -> list[Mutant]:
@@ -1542,7 +1604,7 @@ def op_serde_arg_drop(lines, masks, i, path, fn) -> list[Mutant]:
         return []
     indent = m.group(1)
     newline = line[len(line.rstrip("\r\n")) :]
-    item = _attribute_item(lines, i)
+    item = _attribute_item(lines, masks, i)
     out = []
     for k in range(len(args)):
         kept = [line[s:e].strip() for n, (s, e) in enumerate(args) if n != k]

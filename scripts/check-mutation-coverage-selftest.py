@@ -265,6 +265,37 @@ def _() -> None:
     )
     both = [m.start for m in mc.generate("src/x.rs", twice, set(range(6))) if m.operator == "SERDE_ARG_DROP"]
     check("one mutant for each field's identical attribute", both == [1, 3], both)
+    # And where the field's own name repeats: two struct-like variants of one
+    # enum, and a tuple's positional fields.
+    shapes = (
+        "pub enum E {\n"  # 0
+        "    A {\n"  # 1
+        "        #[serde(default)]\n"  # 2
+        "        x: u8,\n"  # 3
+        "    },\n"  # 4
+        "    #[serde(default)]\n"  # 5
+        "    B {\n"  # 6
+        "        #[serde(default)]\n"  # 7
+        "        x: u8,\n"  # 8
+        "    },\n"  # 9
+        "}\n"  # 10
+        "pub struct T(\n"  # 11
+        "    #[serde(default)]\n"  # 12
+        "    pub u8,\n"  # 13
+        "    #[serde(default)]\n"  # 14
+        "    pub u8,\n"  # 15
+        ");\n"  # 16
+    )
+    named = {
+        m.start: m.function
+        for m in mc.generate("src/x.rs", shapes, set(range(17)))
+        if m.operator == "SERDE_ARG_DROP"
+    }
+    check(
+        "a variant's field and a tuple's position are named",
+        named == {2: "E::A.x", 5: "E.B", 7: "E::B.x", 12: "T.0", 14: "T.1"},
+        named,
+    )
     check("it offers no probe", all(m.probe is None for m in got), [m.probe for m in got])
     check("and says why", "SERDE_ARG_DROP" in mc.NO_PROBE_REASON, mc.NO_PROBE_REASON)
 
