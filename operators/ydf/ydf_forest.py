@@ -140,8 +140,16 @@ def predicted(raw, classes: list[str] | None) -> tuple[list, list[float] | None]
     return labels, probabilities
 
 
+def plain(path: str) -> str:
+    """`path` without trailing separators, which would make a check follow a symbolic
+    link at the path itself and a rename to it fail."""
+    stripped = path.rstrip("/" + os.sep)
+    return stripped or path
+
+
 def model_dir_problem(path: str) -> str | None:
     """Why `path` may not be replaced by a saved model, or None when it may."""
+    path = plain(path)
     if not os.path.lexists(path):
         return None
     if os.path.islink(path) or not os.path.isdir(path):
@@ -178,7 +186,12 @@ def _refuse(lines: list[str]) -> int:
 
 
 def _replace(staged: str, final: str) -> None:
-    """Move `staged` to `final`, a file or a model directory, replacing what is there."""
+    """Move `staged` to `final`, a file or a model directory, replacing what is there.
+
+    A model directory already at `final` is moved aside first and removed once the new
+    one is in place; if the move into place fails, the old one is put back.
+    """
+    final = plain(final)
     if os.path.isdir(staged):
         old = None
         if os.path.lexists(final):
@@ -186,7 +199,12 @@ def _replace(staged: str, final: str) -> None:
             old = tempfile.mkdtemp(prefix=".ydf-replaced-", dir=os.path.dirname(staged))
             os.rmdir(old)
             os.rename(final, old)
-        os.rename(staged, final)
+        try:
+            os.rename(staged, final)
+        except BaseException:
+            if old is not None:
+                os.rename(old, final)
+            raise
         if old is not None:
             shutil.rmtree(old)
     else:

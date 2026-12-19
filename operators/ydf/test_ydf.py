@@ -131,6 +131,46 @@ class ModelDir(unittest.TestCase):
             link = os.path.join(d, "link")
             os.symlink(model, link)
             self.assertIn("is not a directory", op.model_dir_problem(link))
+            # A trailing separator does not make the check follow the link.
+            self.assertIn("is not a directory", op.model_dir_problem(link + "/"))
+            file_link = os.path.join(d, "file_link")
+            os.symlink(a_file, file_link)
+            self.assertIn("is not a directory", op.model_dir_problem(file_link + "/"))
+            dangling = os.path.join(d, "dangling")
+            os.symlink(os.path.join(d, "nowhere"), dangling)
+            self.assertIn("is not a directory", op.model_dir_problem(dangling + "/"))
+
+    def test_a_model_replaced_through_a_trailing_separator_lands_at_its_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            final = os.path.join(d, "model")
+            for content in (b"first", b"second"):
+                staged = tempfile.mkdtemp(dir=d)
+                Path(staged, "header.pb").write_bytes(content)
+                op._replace(staged, final + "/")
+                self.assertEqual(Path(final, "header.pb").read_bytes(), content)
+            self.assertEqual(os.listdir(d), ["model"])
+
+    def test_a_failed_move_into_place_puts_the_old_model_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            final = os.path.join(d, "model")
+            os.mkdir(final)
+            Path(final, "header.pb").write_bytes(b"old")
+            missing = os.path.join(d, "never-staged")
+            os.mkdir(missing)
+            real_rename = os.rename
+
+            def failing(src, dst):
+                if src == missing:
+                    raise OSError("refused")
+                return real_rename(src, dst)
+
+            op.os.rename = failing
+            try:
+                with self.assertRaises(OSError):
+                    op._replace(missing, final)
+            finally:
+                op.os.rename = real_rename
+            self.assertEqual(Path(final, "header.pb").read_bytes(), b"old")
 
 
 class Arguments(unittest.TestCase):

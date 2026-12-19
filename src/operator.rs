@@ -10926,6 +10926,7 @@ impl Operator for Ydf {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = YdfConfig::parse(with)?;
         cfg.validate()?;
+        ydf_refuse_writes_outside(&cfg, ctx.dir)?;
         if let Some(parent) = ctx.dir.join(&cfg.out).parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -10934,13 +10935,45 @@ impl Operator for Ydf {
     }
 }
 
+/// Refuse an `out` or `model` that resolves outside the Protocol's folder on disk,
+/// before anything is created: [`YdfConfig::validate`] checks the paths by their
+/// names, and a symbolic link inside the folder (`build` pointing elsewhere) could
+/// still carry a write, or the model directory's replacement, out of it. A dangling
+/// link at `out` itself is allowed, since the script renames its file over the link.
+fn ydf_refuse_writes_outside(cfg: &YdfConfig, dir: &Path) -> Result<()> {
+    let out = dir.join(crate::manifest::normalize_declared_path(&cfg.out));
+    let mut outside = Vec::new();
+    if !crate::protocol_files::resolves_inside_for_replace(dir, &out)? {
+        outside.push(("out", &cfg.out));
+    }
+    if let Some(model) = &cfg.model {
+        let at = dir.join(crate::manifest::normalize_declared_path(model));
+        if !crate::protocol_files::resolves_inside(dir, &at)? {
+            outside.push(("model", model));
+        }
+    }
+    match outside.first() {
+        None => Ok(()),
+        Some((key, path)) => Err(Error::ManifestValidation(format!(
+            "ydf: `{key}: {path}` resolves outside the Protocol's folder through a symbolic \
+             link, and the step writes only inside it"
+        ))),
+    }
+}
+
 /// The full argv `run` hands `uv`: materialise the frozen script and build its
-/// arguments. One `--feature` per feature in manifest order; every optional key only
+/// arguments. Paths are joined to the Protocol's folder as their normal spelling,
+/// with no trailing `/`, which would make the script follow a symbolic link at the
+/// model's path. One `--feature` per feature in manifest order; every optional key only
 /// when the manifest set it, so the script's defaults are the one place they are
 /// written down.
 fn ydf_invocation(cfg: &YdfConfig, dir: &Path) -> Result<Vec<String>> {
     let script = materialize_frozen_script_as("ydf", "1.0.0", YDF_SCRIPT_FILE, YDF_PY)?;
-    let at = |p: &str| dir.join(p).display().to_string();
+    let at = |p: &str| {
+        dir.join(crate::manifest::normalize_declared_path(p))
+            .display()
+            .to_string()
+    };
     let mut extra = vec![
         "--train".to_string(),
         at(&cfg.train),
@@ -14339,6 +14372,45 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("which the step reads"), "{err}");
+    }
+
+    /// A symbolic link inside the Protocol that points out of it cannot carry the
+    /// predictions or the model directory, which is replaced whole, outside: the
+    /// step refuses before it creates a folder or starts `uv`.
+    #[cfg(unix)]
+    #[test]
+    fn ydf_refuses_a_write_a_symbolic_link_carries_outside_the_protocol() {
+        let protocol = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), protocol.path().join("build")).unwrap();
+        let env = HashMap::new();
+        let ctx = test_ctx(protocol.path(), &env);
+        for (with, key) in [
+            (
+                "train: t.parquet\nlabel: kind\nout: build/out.parquet",
+                "out",
+            ),
+            (
+                "train: t.parquet\nlabel: kind\nout: out.parquet\nmodel: build/m/",
+                "model",
+            ),
+        ] {
+            let with: Value = serde_yaml::from_str(with).unwrap();
+            let err = Ydf.run(&with, &ctx).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("`{key}: ")) && err.contains("outside the Protocol"),
+                "{err}"
+            );
+            assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        }
+        // A path inside, a folder yet to be made, passes the check.
+        let inside: Value = serde_yaml::from_str(
+            "train: t.parquet\nlabel: kind\nout: new/out.parquet\nmodel: new/m/",
+        )
+        .unwrap();
+        ydf_refuse_writes_outside(&YdfConfig::parse(&inside).unwrap(), protocol.path()).unwrap();
+        let argv = ydf_invocation(&YdfConfig::parse(&inside).unwrap(), Path::new("proto")).unwrap();
+        assert!(argv.ends_with(&["--model".to_string(), "proto/new/m".to_string()]));
     }
 
     #[test]
