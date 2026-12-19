@@ -1980,8 +1980,14 @@ def seed_scratch_home(home: Path) -> None:
     source = caller_home() / ".duckdb" / "extensions"
     target = home / ".duckdb" / "extensions"
     try:
-        if not source.is_dir():
-            return
+        mode = os.stat(source).st_mode
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise Harness(f"could not read the DuckDB extensions folder {source}: {exc}") from exc
+    if not stat.S_ISDIR(mode):
+        raise Harness(f"{source} is not a folder, so no DuckDB extensions can be staged from it")
+    try:
         shutil.copytree(source, target, symlinks=True, copy_function=_link_or_copy)
     except OSError as exc:
         raise Harness(

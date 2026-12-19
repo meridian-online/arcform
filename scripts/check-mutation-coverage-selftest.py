@@ -1263,6 +1263,20 @@ def _() -> None:
                 (run.passed, run.ignored),
             )
             check("the staged extension survives", installed.read_text() == "staged")
+            # A file where the extensions folder should be stages nothing and
+            # says so, rather than starting a suite with no extensions.
+            other = Path(tmp) / "other-home"
+            (other / ".duckdb").mkdir(parents=True)
+            (other / ".duckdb" / "extensions").write_text("not a folder")
+            os.environ["HOME"] = str(other)
+            try:
+                mc.run_suite(Path(tmp), [sys.executable, "-c", "pass"], 30)
+            except mc.Harness as exc:
+                check("an extensions file is named", "not a folder" in str(exc), exc)
+            else:
+                check("an extensions file is a setup error", False)
+            finally:
+                os.environ["HOME"] = str(caller)
             # No usable temporary folder, and no home to stand in for: both are
             # setup errors (exit 3), never the survivor code a traceback gives.
             shared, mc.tempfile.tempdir = mc.tempfile.tempdir, str(Path(tmp) / "absent")
