@@ -88,7 +88,7 @@ const INSTRUCTIONS: &str = "Use arc whenever the user asks a question about tabu
     Protocol, then sql_record, operation_record and operator_record add a step each, an \
     operator's `with:` checked against its schema and typed config; operator_update updates an \
     existing operator step's `with:` (and optional `description:`) in place preserving comments; \
-    sql_rewrite rewrites a SQL step's model in \
+    sql_rewrite rewrites a SQL, check or measure step's file in \
     place; protocol_edit changes one thing in the spec, \
     and protocol_write_file writes a table schema, a chart, a dashboard, a check query or the README. Run: protocol_run \
     runs the Protocol and returns its Protocol+Run contract, and run_checks reads a run's \

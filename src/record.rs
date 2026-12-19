@@ -10471,6 +10471,9 @@ pub(crate) struct SqlRewritten {
     /// changed. `false` when neither changed, in which case nothing was written
     /// or recorded.
     pub(crate) changed: bool,
+    /// `"check"` or `"measure"` when the step is a check or measure step, whose
+    /// file holds one query written as typed; `None` for a `sql:` step.
+    pub(crate) query_kind: Option<&'static str>,
 }
 
 /// Rewrite the model of the SQL step `step_name` of the Protocol at `dir` from
@@ -10518,9 +10521,16 @@ pub(crate) struct SqlRewritten {
 /// since the model being replaced may be an analyst's own text. A rewrite that
 /// leaves the bytes as they are writes and records nothing.
 ///
+/// A `check:` or `measure:` step's file is rewritten the same way, in place,
+/// but as typed: it holds one query, which DuckDB (or a non-DuckDB dialect the
+/// manifest declares) must parse as one, and no operation is read from it, no
+/// table line added and `step.extensions` left as it is.
+///
 /// Refused, with the Protocol untouched: a Protocol arc cannot load; no step of
-/// that name; a `command:` or `op:` step, which has no SQL file; a model path
-/// that leaves the Protocol's folder by name or through a link; a model that is
+/// that name; a `command:` or `op:` step, which has no SQL file; a check or
+/// measure that is not one query; a model path, or its folder, that leaves the
+/// Protocol's folder by name or through a link; a model that resolves to a
+/// spec or a version log, the Protocol's or a nested one's; a model that is
 /// not there; SQL DuckDB cannot parse, or that holds no statement; a statement
 /// read as an operation the record path refuses, a table no step makes among
 /// them; and a statement whose first line is the [`GENERATED_MARKER`] once the
@@ -10541,7 +10551,9 @@ fn rewrite_sql_with_catalogue(
     history: &crate::history::LocalHistory,
     catalogue: &[Operation],
 ) -> Result<SqlRewritten> {
-    use crate::protocol_files::{replace_file_with_history, resolves_inside, stays_inside_by_name};
+    use crate::protocol_files::{
+        replace_file_with_history, resolves_inside_for_replace, stays_inside_by_name,
+    };
 
     let manifest = Manifest::load(dir)?;
     let Some(step) = manifest.steps.iter().find(|s| s.name == step_name) else {
@@ -10551,11 +10563,20 @@ fn rewrite_sql_with_catalogue(
             names.join(", ")
         )));
     };
-    let Some(sql_rel) = step.sql.as_deref() else {
+    let Some(sql_rel) = step.sql_file() else {
         return Err(refused(format!(
-            "step `{step_name}` has no `sql:` file to rewrite; only a SQL step's model is \
-             rewritten in place"
+            "step `{step_name}` has no SQL file to rewrite; only a `sql:`, `check:` or \
+             `measure:` step's file is rewritten in place"
         )));
+    };
+    let query_kind = if step.sql.is_some() {
+        None
+    } else if step.is_check() {
+        Some("check")
+    } else if step.is_measure() {
+        Some("measure")
+    } else {
+        None
     };
     let outside = || {
         refused(format!(
@@ -10568,8 +10589,21 @@ fn rewrite_sql_with_catalogue(
         return Err(outside());
     }
     let sql_abs = dir.join(sql_rel);
-    if !resolves_inside(dir, &sql_abs)? {
+    if !resolves_inside_for_replace(dir, &sql_abs)? {
         return Err(outside());
+    }
+    if let Some(own) = protected_destination(dir, &sql_abs) {
+        return Err(refused(format!(
+            "step `{step_name}` cites {sql_rel}, which is a Protocol's {own}; arc does not \
+             write SQL over a spec or a version log"
+        )));
+    }
+    // Only a regular file is read: a FIFO or a device could block the read forever.
+    if std::fs::metadata(&sql_abs).is_ok_and(|m| !m.is_file()) {
+        return Err(refused(format!(
+            "step `{step_name}` cites {sql_rel}, which is not a regular file; arc rewrites \
+             only a file"
+        )));
     }
     let current = std::fs::read_to_string(&sql_abs).map_err(|_| Error::SqlFileNotFound {
         step: step_name.to_string(),
@@ -10581,8 +10615,32 @@ fn rewrite_sql_with_catalogue(
     if sql == current {
         return Ok(SqlRewritten {
             model: PathBuf::from(sql_rel),
-            operation: recorded_operation_with_catalogue(&current, catalogue),
+            operation: if query_kind.is_some() {
+                None
+            } else {
+                recorded_operation_with_catalogue(&current, catalogue)
+            },
             changed: false,
+            query_kind,
+        });
+    }
+    // A check or measure file holds one query, as typed: no operation is read
+    // from it, no table header is added, and `step.extensions` is left alone.
+    if let Some(what) = query_kind {
+        if let Some(why) = crate::protocol_files::not_a_check_in_dir(dir, sql) {
+            let why = why
+                .replacen("the check", &format!("the {what}"), 1)
+                .replacen("a check file", &format!("a {what} file"), 1);
+            return Err(refused(format!(
+                "step `{step_name}` is a {what}: {why}, so arc does not write it"
+            )));
+        }
+        replace_file_with_history(&sql_abs, sql, history)?;
+        return Ok(SqlRewritten {
+            model: PathBuf::from(sql_rel),
+            operation: None,
+            changed: true,
+            query_kind,
         });
     }
     let (contents, operation, new_extensions) =
@@ -10646,6 +10704,39 @@ fn rewrite_sql_with_catalogue(
         model: PathBuf::from(sql_rel),
         operation,
         changed: sql_changed || extensions_changed,
+        query_kind,
+    })
+}
+
+/// The name of the spec or version log `path` would write over, if any: by the
+/// name the step cites, by the name it resolves to, or by being the same file as
+/// the spec or a version log of `dir` or of the Protocol nearest `path` (which may
+/// be one nested in `dir`), under any name.
+fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
+    const PROTECTED: [&str; 3] = [
+        MANIFEST_FILENAME,
+        crate::history::VERSIONS_FILENAME,
+        crate::history::OLD_VERSIONS_FILENAME,
+    ];
+    let named = |p: &Path| {
+        let name = p.file_name()?.to_str()?;
+        PROTECTED.into_iter().find(|own| *own == name)
+    };
+    if let Some(own) = named(path) {
+        return Some(own);
+    }
+    let file = std::fs::canonicalize(path).ok()?;
+    if let Some(own) = named(&file) {
+        return Some(own);
+    }
+    let mut folders = vec![dir.to_path_buf()];
+    if let Some(place) = crate::history::version_place(path) {
+        folders.push(place.folder);
+    }
+    folders.iter().find_map(|folder| {
+        PROTECTED
+            .into_iter()
+            .find(|own| std::fs::canonicalize(folder.join(own)).is_ok_and(|kept| kept == file))
     })
 }
 
@@ -16833,6 +16924,373 @@ mod tests {
         assert_eq!(model_of(&dir), model);
     }
 
+    /// The shop of two tables with a check step, `unique_ids`, and a measure
+    /// step, `order_count`, each reading `orders`, and the history store.
+    fn shop_with_a_check_and_a_measure(root: &Path) -> (PathBuf, crate::history::LocalHistory) {
+        let dir = root.join("shop");
+        shop_of_two_tables(&dir);
+        std::fs::create_dir_all(dir.join("checks")).unwrap();
+        std::fs::create_dir_all(dir.join("measures")).unwrap();
+        let mut manifest = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
+        manifest.push_str(
+            "  - name: unique_ids\n    check: checks/unique_ids.sql\n    \
+             risk: An order counted twice.\n  \
+             - name: order_count\n    measure: measures/order_count.sql\n",
+        );
+        std::fs::write(dir.join(MANIFEST_FILENAME), manifest).unwrap();
+        std::fs::write(
+            dir.join("checks/unique_ids.sql"),
+            "SELECT id FROM orders GROUP BY id HAVING count(*) > 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("measures/order_count.sql"),
+            "SELECT count(*) AS orders FROM orders;\n",
+        )
+        .unwrap();
+        let history = crate::history::LocalHistory::at_root(root.join("history"));
+        (dir, history)
+    }
+
+    #[test]
+    fn a_check_and_a_measure_are_rewritten_in_place_as_typed() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = shop_with_a_check_and_a_measure(root.path());
+        let manifest = std::fs::read(dir.join(MANIFEST_FILENAME)).unwrap();
+
+        for (step, kind, file, sql) in [
+            (
+                "unique_ids",
+                "check",
+                "checks/unique_ids.sql",
+                // A filter arc would read as an operation in a `sql:` step stays
+                // the analyst's query here: no header, no table line.
+                "-- ids below one\nSELECT * FROM orders WHERE id < 1",
+            ),
+            (
+                "order_count",
+                "measure",
+                "measures/order_count.sql",
+                "SELECT count(*) AS orders, max(id) AS top FROM orders;\n",
+            ),
+        ] {
+            let path = dir.join(file);
+            let before = std::fs::read_to_string(&path).unwrap();
+            let rewritten = rewrite_sql(&dir, step, sql, &history).unwrap();
+            assert_eq!(rewritten.model, Path::new(file));
+            assert_eq!(rewritten.operation, None);
+            assert_eq!(rewritten.query_kind, Some(kind));
+            assert!(rewritten.changed);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), sql);
+
+            // The text it replaced is in the file's history.
+            let texts: Vec<String> = history
+                .entries_for_file(&path)
+                .unwrap()
+                .iter()
+                .map(|entry| history.read_for_file(&path, &entry.id).unwrap())
+                .collect();
+            assert!(texts.contains(&before), "{texts:#?}");
+
+            // Sent back unchanged, it writes nothing.
+            let entries = history.entries_for_file(&path).unwrap().len();
+            let again = rewrite_sql(&dir, step, sql, &history).unwrap();
+            assert!(!again.changed);
+            assert_eq!(again.operation, None);
+            assert_eq!(history.entries_for_file(&path).unwrap().len(), entries);
+        }
+
+        // The steps keep their names, kinds and places.
+        assert_eq!(
+            std::fs::read(dir.join(MANIFEST_FILENAME)).unwrap(),
+            manifest
+        );
+        let loaded = Manifest::load(&dir).unwrap();
+        let names: Vec<&str> = loaded.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["orders", "customers", "unique_ids", "order_count"]);
+    }
+
+    #[test]
+    fn a_check_or_measure_rewrite_that_is_not_one_query_is_refused_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = shop_with_a_check_and_a_measure(root.path());
+        let check = std::fs::read_to_string(dir.join("checks/unique_ids.sql")).unwrap();
+        let measure = std::fs::read_to_string(dir.join("measures/order_count.sql")).unwrap();
+        let refusal = |step: &str, sql: &str| {
+            rewrite_sql(&dir, step, sql, &history)
+                .expect_err("refused")
+                .to_string()
+        };
+
+        let err = refusal("unique_ids", "SELECT 1; SELECT 2;");
+        assert!(
+            err.contains("is a check") && err.contains("2 statements"),
+            "{err}"
+        );
+        let err = refusal("unique_ids", "CREATE TABLE t AS SELECT 1");
+        assert!(err.contains("not a query"), "{err}");
+        let err = refusal("order_count", "SELEC count(*) FROM orders");
+        assert!(
+            err.contains("is a measure") && err.contains("the measure is not valid SQL"),
+            "{err}"
+        );
+        let err = refusal("order_count", "-- only a comment");
+        assert!(err.contains("no SQL statement"), "{err}");
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join("checks/unique_ids.sql")).unwrap(),
+            check
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("measures/order_count.sql")).unwrap(),
+            measure
+        );
+    }
+
+    #[test]
+    fn a_check_file_outside_the_folder_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        std::fs::create_dir_all(dir.join("checks")).unwrap();
+        let outside = root.path().join("outside.sql");
+        std::fs::write(&outside, "SELECT 1;\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, dir.join("checks/linked.sql")).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            "name: p\nsteps:\n  - name: escapes\n    check: ../outside.sql\n    risk: r\n  \
+             - name: linked\n    measure: checks/linked.sql\n",
+        )
+        .unwrap();
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        let refusal = |step: &str| {
+            rewrite_sql(&dir, step, "SELECT 2", &history)
+                .expect_err("refused")
+                .to_string()
+        };
+        assert!(refusal("escapes").contains("outside the Protocol folder"));
+        #[cfg(unix)]
+        assert!(refusal("linked").contains("outside the Protocol folder"));
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "SELECT 1;\n");
+    }
+
+    #[test]
+    fn a_step_whose_file_is_the_spec_is_refused_with_the_spec_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        let manifest = "name: p\nsteps:\n  - name: count\n    measure: arcform.yaml\n  \
+                        - name: model\n    sql: arcform.yaml\n  \
+                        - name: log\n    measure: protocol-versions.jsonl\n  \
+                        - name: old_log\n    check: arcform-log.txt\n    risk: r\n";
+        std::fs::write(dir.join(MANIFEST_FILENAME), manifest).unwrap();
+        let log = "{\"line\":1}\n";
+        std::fs::write(dir.join("protocol-versions.jsonl"), log).unwrap();
+        std::fs::write(dir.join("arcform-log.txt"), log).unwrap();
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        for step in ["count", "model", "log", "old_log"] {
+            let err = rewrite_sql(&dir, step, "SELECT 1", &history)
+                .expect_err("refused")
+                .to_string();
+            assert!(err.contains("does not write SQL over a spec"), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap(),
+            manifest
+        );
+        for kept in ["protocol-versions.jsonl", "arcform-log.txt"] {
+            assert_eq!(std::fs::read_to_string(dir.join(kept)).unwrap(), log);
+        }
+
+        // A nested Protocol's spec and log are refused too.
+        let child = dir.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join(MANIFEST_FILENAME), "name: child\nsteps: []\n").unwrap();
+        std::fs::write(child.join("protocol-versions.jsonl"), log).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            "name: p\nsteps:\n  - name: spec\n    measure: child/arcform.yaml\n  \
+             - name: log\n    measure: child/protocol-versions.jsonl\n",
+        )
+        .unwrap();
+        for step in ["spec", "log"] {
+            let err = rewrite_sql(&dir, step, "SELECT 1", &history)
+                .expect_err("refused")
+                .to_string();
+            assert!(err.contains("does not write SQL over a spec"), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(child.join(MANIFEST_FILENAME)).unwrap(),
+            "name: child\nsteps: []\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(child.join("protocol-versions.jsonl")).unwrap(),
+            log
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rewrite_leaves_a_linked_version_log_and_its_target_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = shop_with_a_check_and_a_measure(root.path());
+        let outside = root.path().join("outside.jsonl");
+        std::fs::write(&outside, "kept\n").unwrap();
+        let log = dir.join(crate::history::VERSIONS_FILENAME);
+        let _ = std::fs::remove_file(&log);
+        std::os::unix::fs::symlink(&outside, &log).unwrap();
+        // A FIFO under the old name would block any read of it forever.
+        let fifo = dir.join(crate::history::OLD_VERSIONS_FILENAME);
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.is_ok_and(|s| s.success()), "mkfifo");
+
+        rewrite_sql(&dir, "order_count", "SELECT 2 AS two", &history).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("measures/order_count.sql")).unwrap(),
+            "SELECT 2 AS two"
+        );
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept\n");
+        assert!(
+            std::fs::symlink_metadata(&log)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn a_check_malformed_in_every_dialect_the_protocol_declares_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = shop_with_a_check_and_a_measure(root.path());
+        let manifest = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            format!(
+                "{manifest}connections:\n  app:\n    type: postgres\n    host: localhost\n    \
+                 database: app\n"
+            ),
+        )
+        .unwrap();
+        let check = dir.join("checks/unique_ids.sql");
+        let before = std::fs::read_to_string(&check).unwrap();
+
+        let err = rewrite_sql(&dir, "unique_ids", "SELECT sum(1 + ) FROM orders", &history)
+            .expect_err("refused")
+            .to_string();
+        assert!(err.contains("is a check"), "{err}");
+        assert_eq!(std::fs::read_to_string(&check).unwrap(), before);
+        assert!(history.entries_for_file(&check).unwrap().is_empty());
+
+        let err = rewrite_sql(
+            &dir,
+            "unique_ids",
+            "WITH x AS (SELECT 1) DELETE FROM orders",
+            &history,
+        )
+        .expect_err("refused")
+        .to_string();
+        assert!(err.contains("is a check"), "{err}");
+        assert_eq!(std::fs::read_to_string(&check).unwrap(), before);
+
+        // A query only Postgres reads is still taken.
+        let postgres_only = "SELECT id FROM orders WHERE id = ANY(ARRAY[1, 2]) FOR UPDATE";
+        rewrite_sql(&dir, "unique_ids", postgres_only, &history).unwrap();
+        assert_eq!(std::fs::read_to_string(&check).unwrap(), postgres_only);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_spec_behind_a_link_and_a_hard_linked_log_are_left_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        std::fs::create_dir_all(dir.join("measures")).unwrap();
+        let manifest = "name: p\nsteps:\n  - name: link\n    measure: arcform.yaml\n  \
+                        - name: target\n    measure: spec.yaml\n  \
+                        - name: count\n    measure: measures/count.sql\n";
+        std::fs::write(dir.join("spec.yaml"), manifest).unwrap();
+        std::os::unix::fs::symlink("spec.yaml", dir.join(MANIFEST_FILENAME)).unwrap();
+        std::fs::write(dir.join("measures/count.sql"), "SELECT 1 AS one;\n").unwrap();
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+
+        for step in ["link", "target"] {
+            let err = rewrite_sql(&dir, step, "SELECT 1", &history)
+                .expect_err("refused")
+                .to_string();
+            assert!(err.contains("does not write SQL over a spec"), "{err}");
+        }
+        assert!(
+            std::fs::symlink_metadata(dir.join(MANIFEST_FILENAME))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("spec.yaml")).unwrap(),
+            manifest
+        );
+
+        // A version log hard-linked to the spec gets no line from a rewrite.
+        let log = dir.join(crate::history::VERSIONS_FILENAME);
+        let _ = std::fs::remove_file(&log);
+        std::fs::hard_link(dir.join("spec.yaml"), &log).unwrap();
+        rewrite_sql(&dir, "count", "SELECT 2 AS two", &history).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("spec.yaml")).unwrap(),
+            manifest
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_step_file_that_is_a_fifo_is_refused_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = shop_with_a_check_and_a_measure(root.path());
+        let file = dir.join("measures/order_count.sql");
+        std::fs::remove_file(&file).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&file).status();
+        assert!(made.is_ok_and(|s| s.success()), "mkfifo");
+        let err = rewrite_sql(&dir, "order_count", "SELECT 1", &history)
+            .expect_err("refused")
+            .to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_a_linked_folder_outside_is_refused_even_when_it_links_back_in() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("inside.sql"), "SELECT 1;\n").unwrap();
+        let away = root.path().join("away");
+        std::fs::create_dir_all(&away).unwrap();
+        std::os::unix::fs::symlink(dir.join("inside.sql"), away.join("q.sql")).unwrap();
+        std::os::unix::fs::symlink(&away, dir.join("checks")).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            "name: p\nsteps:\n  - name: c\n    check: checks/q.sql\n    risk: r\n  \
+             - name: m\n    sql: checks/q.sql\n",
+        )
+        .unwrap();
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        for step in ["c", "m"] {
+            let err = rewrite_sql(&dir, step, "SELECT 2", &history)
+                .expect_err("refused")
+                .to_string();
+            assert!(err.contains("outside the Protocol folder"), "{err}");
+        }
+        assert!(
+            std::fs::symlink_metadata(away.join("q.sql"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("inside.sql")).unwrap(),
+            "SELECT 1;\n"
+        );
+    }
+
     #[test]
     fn a_step_with_no_model_or_one_outside_the_folder_is_refused() {
         let root = tempfile::tempdir().unwrap();
@@ -16857,7 +17315,7 @@ mod tests {
                 .to_string()
         };
 
-        assert!(refusal("shell").contains("no `sql:` file"));
+        assert!(refusal("shell").contains("no SQL file"));
         assert!(refusal("escapes").contains("outside the Protocol folder"));
         #[cfg(unix)]
         assert!(refusal("linked").contains("outside the Protocol folder"));
