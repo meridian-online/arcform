@@ -14,7 +14,8 @@
 //!      oldest entry and none of another file's, whether or not the entries'
 //!      file names carry a way;
 //!   5. **a text never written to its file** — recorded as an unsaved entry,
-//!      it lists as a kind of its own and reads back byte for byte, leaves the
+//!      it lists as a kind of its own at the time it was recorded and reads
+//!      back byte for byte, leaves the
 //!      file as it was, never merges with a save either side of it, counts
 //!      toward the bound, and sits beside a file's saves and checkpoints
 //!      without changing how they list or restore.
@@ -24,6 +25,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arcform::spec::{
     Error, HISTORY_MAX_ENTRIES, HISTORY_MERGE_WINDOW, HistoryEntry, HistoryKind, HistoryWay,
@@ -575,6 +577,59 @@ fn a_text_never_written_to_its_file_lists_as_unsaved_and_reads_back_byte_for_byt
         f.history.read_for_file(&f.a, &recorded.id).unwrap(),
         UNSAVED
     );
+}
+
+/// `t` cut to the whole millisecond an entry's time is stored at.
+fn to_millis(t: SystemTime) -> SystemTime {
+    let millis = t.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    UNIX_EPOCH + Duration::from_millis(millis)
+}
+
+/// Record an unsaved `text` for `file` between two readings of the clock, and
+/// assert the entry, as returned and as listed, carries a time between them.
+fn assert_unsaved_lists_at_the_time_it_was_recorded(
+    history: &LocalHistory,
+    file: &Path,
+    text: &str,
+) {
+    let before = to_millis(SystemTime::now());
+    let recorded = history
+        .record_unsaved_for_file(file, text)
+        .unwrap()
+        .expect("recorded");
+    let after = SystemTime::now();
+
+    let listed = history
+        .entries_for_file(file)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id == recorded.id)
+        .expect("listed");
+    for (how, at) in [("returned", recorded.at), ("listed", listed.at)] {
+        assert!(
+            before <= at && at <= after,
+            "the unsaved entry {how} at {at:?}, outside the {before:?} to {after:?} it was recorded in"
+        );
+    }
+}
+
+#[test]
+fn an_unsaved_entry_first_or_later_lists_at_the_time_it_was_recorded() {
+    let f = setup();
+    // The file's first entry: nothing before it to lift its stamp.
+    assert_unsaved_lists_at_the_time_it_was_recorded(&f.history, &f.a, UNSAVED);
+
+    // A later entry, after a save, once the clock has left the save's
+    // millisecond: a stamp lifted to the save's time falls before the window.
+    let save = f
+        .history
+        .record_save_for_file(&f.a, "mark: lineY\n")
+        .unwrap()
+        .expect("recorded");
+    while to_millis(SystemTime::now()) <= save.at {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_unsaved_lists_at_the_time_it_was_recorded(&f.history, &f.a, "mark: areaY\n");
 }
 
 #[test]
