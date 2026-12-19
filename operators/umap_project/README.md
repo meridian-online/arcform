@@ -92,36 +92,37 @@ real `uv` the pre-existing byte test already reddened for `metric:`. The qualifi
 the whole claim: what was missing was cover on machines that run the suite without
 `uv`, where the end-to-end tests in `tests/umap_project.rs` are ignored.
 
-**What it does not prove is that, once inside the frozen script, each value is wired to
-the UMAP parameter its name promises rather than to a different one.**
-`operators/umap_project/umap_project.py` passes them straight through —
-`min_dist=args.min_dist`, `metric=args.metric` — in the one call to `umap.UMAP(...)`
-inside `main()`.
+**Inside the frozen script, `min_dist:` and `metric:` are proven to reach the UMAP
+parameter their names promise; `neighbors:` is not.** `operators/umap_project/umap_project.py`
+passes them straight through (`n_neighbors=k`, `min_dist=args.min_dist`,
+`metric=args.metric`) in the one call to `umap.UMAP(...)` inside `main()`.
 
-There **is** an existing check aimed at exactly this —
 `the_knobs_a_manifest_sets_change_the_map_not_just_the_argv` in `tests/umap_project.rs`
-runs four real projections through a real `uv` and `umap-learn` and asserts each
-knobbed run's output bytes differ from the default run's — and it is not enough,
-measured rather than assumed. Mutating the call above to
-`min_dist=DEFAULT_MIN_DIST, metric=args.metric, set_op_mix_ratio=args.min_dist` — the
-manifest's `min_dist:` silently controlling `set_op_mix_ratio` instead, a real UMAP
-keyword that also takes a float in `[0, 1)` — and re-running that one test leaves it
-`ok`, `1 passed; 0 failed`, exit 0. The bytes still move (a different keyword still
-changes the fit), so `assert_ne!` is satisfied for the wrong reason, and nothing in
-this repository's suite would fail if that swap actually happened.
+runs four real projections and asserts each knobbed run's output bytes differ from the
+default run's. That cannot tell a knob from a misrouted one: mutating the call to
+`min_dist=DEFAULT_MIN_DIST, metric=args.metric, set_op_mix_ratio=args.min_dist` (the
+manifest's `min_dist:` silently controlling `set_op_mix_ratio`, a real UMAP keyword that
+also takes a float in `[0, 1)`) still moves the bytes, and that test stays green.
 
-A test that told the two apart would need to assert something about *which way* the
-layout moved as the knob moved — mean pairwise distance rising as `min_dist` rises is
-the obvious candidate for that knob — rather than only that it moved at all. That test
-does not exist. It would need real `umap-learn`, which the `operators` job does not
-have: `main()` imports `umap`, `numpy` and `duckdb` inside itself precisely so the
-rest of this script (and `test_umap_project.py`) stays importable and runnable on a
-machine with none of the three (see "Which tier this sits at" below). Added to
-`tests/umap_project.rs`, it would run on every pull request, in ci.yml's build job,
-which installs `uv` and runs that file with `--include-ignored`. Until a test like
-that exists, this repository does not independently verify that a manifest's `metric:`, `neighbors:` or
-`min_dist:` moves the layout the way its name says. What it verifies is that the value
-the manifest set is what reaches the script.
+`test_umap_project_knobs.py` asserts the direction each knob moves the layout, and CI's
+`build` job runs it under `uv` on every pull request:
+
+- **`min_dist:`** Over four clusters, the mean nearest-neighbour distance on the map,
+  divided by the mean pairwise distance, has to rise at each step of `min_dist` 0.0, 0.1,
+  0.5, 0.9, and end more than twice where it started. Measured: 0.0063, 0.0085, 0.0179,
+  0.0289. Under the `set_op_mix_ratio` mutation above: 0.0081, 0.0087, 0.0073, 0.0088,
+  and the test fails.
+- **`metric:`** Rows at four magnitudes along four directions. Under euclidean, a row's
+  nearest neighbour on the map shares its magnitude (measured: every row); under cosine,
+  which reads only direction, the test allows under half (measured: 0.4%). With `metric` dropped
+  from the call, cosine also reads every row, and the test fails.
+
+**`neighbors:` has no such test.** Over 200 points along a line, how well the map keeps
+the input's pairwise distances in rank order rose from 0.87 at `neighbors: 5` to 0.99 at
+`120`, but a mutation sending the value to `n_epochs` and leaving `n_neighbors` at 15
+moved it the same way (0.82 to 0.99), and points in eight clusters showed no direction
+at all. So for `neighbors:`, what this repository verifies is that the value the
+manifest set is what reaches the script, and that the bound below holds.
 
 **Two sentences that used to stand here have been deleted rather than rewritten, and
 what replaced them is smaller on purpose.** One offered umap-learn's own documentation

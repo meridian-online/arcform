@@ -440,6 +440,10 @@ fn projection_fit_id_moves_when_a_value_changes_with_the_shape_held_fixed() {
 /// its own defaults would satisfy it completely, while every Protocol setting any of
 /// them silently got a map it did not ask for. So this projects the same columns of
 /// the same table four times, moving one knob at a time, and compares the bytes.
+///
+/// Bytes moving is all this proves: a knob sent to the wrong UMAP keyword moves them
+/// too. Which way `min_dist:` and `metric:` move the layout is asserted in
+/// `operators/umap_project/test_umap_project_knobs.py`, which CI runs under `uv`.
 #[test]
 #[ignore = "needs `uv`: ci.yml's build job installs it and runs this file with --include-ignored"]
 fn the_knobs_a_manifest_sets_change_the_map_not_just_the_argv() {
