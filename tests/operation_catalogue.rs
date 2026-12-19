@@ -100,13 +100,14 @@ const TOKENISE_TEXT: &str = "tokenise-text";
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
 /// `lake_descriptor` and `opendal_fetch`.
-const OPERATORS: [&str; 19] = [
+const OPERATORS: [&str; 20] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
     "finetype_validate",
     "frictionless_validate",
     "splink",
+    "ydf",
     "dlt",
     "umap_project",
     "text_embed",
@@ -128,7 +129,7 @@ const OPERATORS: [&str; 19] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 16] = [
+const EXPLORER_OPERATORS: [&str; 17] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
@@ -137,6 +138,7 @@ const EXPLORER_OPERATORS: [&str; 16] = [
     "finetype_validate",
     "frictionless_validate",
     "splink",
+    "ydf",
     "dlt",
     "umap_project",
     "text_embed",
