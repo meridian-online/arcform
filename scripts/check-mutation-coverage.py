@@ -1978,6 +1978,17 @@ def seed_scratch_home(home: Path) -> None:
         )
 
 
+# How long a timed-out run's output may take to drain once its group is killed.
+AFTER_KILL_SECONDS = 10
+
+
+def _as_text(part: str | bytes | None) -> str:
+    """Partial output from a timeout is bytes even with text=True."""
+    if isinstance(part, bytes):
+        return part.decode("utf-8", "replace")
+    return part or ""
+
+
 def _kill_group(proc: subprocess.Popen) -> None:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
@@ -2014,7 +2025,16 @@ def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
             timed_out = False
         except subprocess.TimeoutExpired:
             _kill_group(proc)
-            stdout, stderr = proc.communicate()
+            try:
+                stdout, stderr = proc.communicate(timeout=AFTER_KILL_SECONDS)
+            except subprocess.TimeoutExpired as late:
+                # A descendant that made its own process group outlives the
+                # kill and can hold the pipes open; keep what arrived and stop.
+                stdout, stderr = _as_text(late.stdout), _as_text(late.stderr)
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
+                proc.wait()
             code = 124
             timed_out = True
         finally:

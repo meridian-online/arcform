@@ -48,6 +48,7 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1257,7 +1258,11 @@ def _() -> None:
             check("the staged extension survives", installed.read_text() == "staged")
             os.environ["CARGO_HOME"] = "/elsewhere/cargo"
             env = mc.scratch_environment(Path("/scratch"))
-            check("a CARGO_HOME the caller set is kept", env["CARGO_HOME"] == "/elsewhere/cargo", env)
+            check(
+                "a CARGO_HOME the caller set is kept",
+                env["CARGO_HOME"] == "/elsewhere/cargo",
+                env.get("CARGO_HOME"),
+            )
             check("and HOME still moves", env["HOME"] == "/scratch", env["HOME"])
         finally:
             for key, value in saved.items():
@@ -1265,6 +1270,37 @@ def _() -> None:
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
+
+
+@case("a timed-out run returns when a descendant in its own group holds its output open")
+def _() -> None:
+    # A shell test starts arc in a process group of its own; a mutant that stops
+    # it exiting leaves it holding the suite's pipes after the group is killed.
+    script = (
+        "import pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+        "                         start_new_session=True)\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid))\n"
+        "time.sleep(60)\n"
+    )
+    saved = mc.AFTER_KILL_SECONDS
+    mc.AFTER_KILL_SECONDS = 1
+    with tempfile.TemporaryDirectory() as tmp:
+        pid_file = Path(tmp) / "pid"
+        started = time.monotonic()
+        try:
+            run = mc.run_suite(Path(tmp), [sys.executable, "-c", script, str(pid_file)], 1)
+        finally:
+            mc.AFTER_KILL_SECONDS = saved
+            if pid_file.is_file():
+                try:
+                    os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        elapsed = time.monotonic() - started
+        check("the descendant started", pid_file.is_file())
+    check("it returned well before the descendant's 60s", elapsed < 15, f"{elapsed:.1f}s")
+    check("as a timeout", (run.exit_code, run.timed_out) == (124, True), run.exit_code)
 
 
 @case("a kill is attributed to a test, the compiler or a timeout")
