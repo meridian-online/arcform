@@ -10598,6 +10598,13 @@ fn rewrite_sql_with_catalogue(
              write SQL over a spec or a version log"
         )));
     }
+    // Only a regular file is read: a FIFO or a device could block the read forever.
+    if std::fs::metadata(&sql_abs).is_ok_and(|m| !m.is_file()) {
+        return Err(refused(format!(
+            "step `{step_name}` cites {sql_rel}, which is not a regular file; arc rewrites \
+             only a file"
+        )));
+    }
     let current = std::fs::read_to_string(&sql_abs).map_err(|_| Error::SqlFileNotFound {
         step: step_name.to_string(),
         path: sql_abs.clone(),
@@ -17231,6 +17238,21 @@ mod tests {
             std::fs::read_to_string(dir.join("spec.yaml")).unwrap(),
             manifest
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_step_file_that_is_a_fifo_is_refused_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = shop_with_a_check_and_a_measure(root.path());
+        let file = dir.join("measures/order_count.sql");
+        std::fs::remove_file(&file).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&file).status();
+        assert!(made.is_ok_and(|s| s.success()), "mkfifo");
+        let err = rewrite_sql(&dir, "order_count", "SELECT 1", &history)
+            .expect_err("refused")
+            .to_string();
+        assert!(err.contains("not a regular file"), "{err}");
     }
 
     #[cfg(unix)]
