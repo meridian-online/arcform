@@ -145,8 +145,9 @@ never passes --include-ignored, so such a test is counted as ignored on every
 machine, with or without the tool, and never as a pass.
 
 EACH RUN GETS ITS OWN HOME.  The baseline, every mutant and every probe run with
-HOME at a new scratch folder, removed when the run ends however it ends, and
-CARGO_HOME and RUSTUP_HOME kept on the real toolchain.  A mutant that drops arc's
+HOME at a new scratch folder holding links to the real home's DuckDB
+extensions, removed when the run ends however it ends, and CARGO_HOME and
+RUSTUP_HOME kept on the real toolchain.  A mutant that drops arc's
 data-folder variable would otherwise leave keyed databases in the developer's own
 ~/.arcform.
 
@@ -163,6 +164,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1949,35 +1951,76 @@ def scratch_environment(home: Path) -> dict[str, str]:
     return env
 
 
+def _link_or_copy(src: str, dst: str) -> None:
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def seed_scratch_home(home: Path) -> None:
+    """Give a scratch home the DuckDB extensions the real home has installed.
+
+    DuckDB installs extensions under ~/.duckdb/extensions, and CI stages ducklake
+    and httpfs there before the gate runs so no test downloads them.  An empty
+    home would hide them, and a registry that serves nothing would then redden
+    the baseline or kill an unrelated mutant.  Only the extensions folder is
+    carried over, hard-linked where the file system allows: the rest of ~/.duckdb
+    can hold stored secrets.
+    """
+    source = Path.home() / ".duckdb" / "extensions"
+    if source.is_dir():
+        shutil.copytree(
+            source,
+            home / ".duckdb" / "extensions",
+            symlinks=True,
+            copy_function=_link_or_copy,
+        )
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
     """Run `command` in `root` with HOME at a scratch folder, removed afterwards.
 
     The folder is new for each run, so nothing one mutant's tests leave in it can
-    reach the next run, and it is removed whether the run passed, failed or timed out.
+    reach the next run, and it is removed whether the run passed, failed or timed
+    out.  The suite runs in its own process group, killed before the folder is
+    removed: on a timeout, killing cargo alone would leave a test binary, or an arc
+    it started, writing into the home after it was cleaned up.
     """
     started = time.monotonic()
     home = Path(tempfile.mkdtemp(prefix="mutation-coverage-home-"))
     try:
-        proc = subprocess.run(
+        seed_scratch_home(home)
+        proc = subprocess.Popen(
             command,
             cwd=root,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
+            errors="replace",
             env=scratch_environment(home),
+            start_new_session=True,
         )
-        out = proc.stdout + proc.stderr
-        code = proc.returncode
-        timed_out = False
-    except subprocess.TimeoutExpired as exc:
-        # A timed-out run's partial output comes back as bytes even with
-        # text=True, and an empty stream as None, so each is decoded alone.
-        out = "".join(
-            part.decode("utf-8", "replace") if isinstance(part, bytes) else part
-            for part in (exc.stdout or "", exc.stderr or "")
-        )
-        code = 124
-        timed_out = True
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            code = proc.returncode
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            stdout, stderr = proc.communicate()
+            code = 124
+            timed_out = True
+        finally:
+            # A test may leave a process behind even on a pass or a failure.
+            _kill_group(proc)
+        out = (stdout or "") + (stderr or "")
     finally:
         shutil.rmtree(home, ignore_errors=True)
     seconds = time.monotonic() - started

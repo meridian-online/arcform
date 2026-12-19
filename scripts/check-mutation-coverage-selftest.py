@@ -45,11 +45,13 @@ Exit 0 all cases passed · 1 at least one failed · 3 the harness could not run.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True  # see the pyc trap note below
@@ -1180,75 +1182,89 @@ def _() -> None:
     # A mutant that drops arc's data-folder variable sends each arc the tests
     # spawn to the home directory.  Run under the developer's own HOME, that
     # leaves keyed databases in their ~/.arcform naming test folders long gone.
-    real_home = Path.home()
+    # The caller's HOME here is itself a stand-in, so a regression writes into a
+    # temporary folder and never into the real home.
     script = (
-        "import os, pathlib, sys, time\n"
+        "import json, os, pathlib, subprocess, sys, time\n"
         "home = pathlib.Path(os.environ['HOME'])\n"
-        "print('HOME=' + str(home))\n"
-        "print('CARGO_HOME=' + os.environ['CARGO_HOME'])\n"
-        "print('RUSTUP_HOME=' + os.environ['RUSTUP_HOME'], flush=True)\n"
-        # mkdir without exist_ok: a run that wrongly got the real HOME, whose
-        # ~/.arcform may exist, stops here rather than writing into it.
+        "ext = home / '.duckdb' / 'extensions' / 'v9' / 'httpfs.duckdb_extension'\n"
+        "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+        "    'HOME': str(home),\n"
+        "    'CARGO_HOME': os.environ['CARGO_HOME'],\n"
+        "    'RUSTUP_HOME': os.environ['RUSTUP_HOME'],\n"
+        "    'extension': ext.is_file() and ext.read_text(),\n"
+        "    'secrets': (home / '.duckdb' / 'stored_secrets').exists(),\n"
+        "}))\n"
         "(home / '.arcform').mkdir()\n"
         "(home / '.arcform' / 'left.duckdb').write_text('x')\n"
-        "if sys.argv[1] == 'hang': time.sleep(30)\n"
+        "if sys.argv[1] == 'hang':\n"
+        "    # A grandchild in the same group, as a test binary or an arc it\n"
+        "    # started would be, that writes into HOME after the timeout.  Its\n"
+        "    # output goes elsewhere, so nothing waits on it to close a pipe.\n"
+        "    subprocess.Popen([sys.executable, '-c',\n"
+        "        'import os, pathlib, time; time.sleep(2); '\n"
+        "        'p = pathlib.Path(os.environ[\"HOME\"]) / \".arcform\"; '\n"
+        "        'p.mkdir(parents=True, exist_ok=True); (p / \"late.duckdb\").write_text(\"x\")'],\n"
+        "        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "    time.sleep(30)\n"
         "sys.exit(int(sys.argv[1]) if sys.argv[1] != 'hang' else 0)\n"
     )
-    saved = {k: os.environ.pop(k, None) for k in ("CARGO_HOME", "RUSTUP_HOME")}
-    try:
-        for outcome, timeout in (("0", 30), ("1", 30), ("hang", 2)):
-            captured: list[str] = []
-            original = subprocess.run
-
-            def spy(*args, **kwargs):
-                try:
-                    proc = original(*args, **kwargs)
-                    captured.append(proc.stdout)
-                    return proc
-                except subprocess.TimeoutExpired as exc:
-                    out = exc.stdout or ""
-                    captured.append(out.decode() if isinstance(out, bytes) else out)
-                    raise
-
-            mc.subprocess.run = spy
-            try:
-                run = mc.run_suite(Path.cwd(), [sys.executable, "-c", script, outcome], timeout)
-            finally:
-                mc.subprocess.run = original
-            seen = dict(
-                line.split("=", 1) for line in captured[0].splitlines() if "=" in line
-            )
-            home = Path(seen.get("HOME", ""))
-            check(f"{outcome}: the run saw HOME", "HOME" in seen, captured)
-            check(f"{outcome}: HOME is not the caller's", home != real_home, home)
-            check(f"{outcome}: the scratch folder is removed", not home.exists(), home)
-            check(
-                f"{outcome}: CARGO_HOME is the real toolchain's",
-                seen.get("CARGO_HOME") == str(real_home / ".cargo"),
-                seen,
-            )
-            check(
-                f"{outcome}: RUSTUP_HOME is the real toolchain's",
-                seen.get("RUSTUP_HOME") == str(real_home / ".rustup"),
-                seen,
-            )
-            check(
-                f"{outcome}: the verdict inputs are unchanged",
-                (run.exit_code, run.timed_out)
-                == {"0": (0, False), "1": (1, False), "hang": (124, True)}[outcome],
-                (run.exit_code, run.timed_out),
-            )
-        os.environ["CARGO_HOME"] = "/elsewhere/cargo"
-        env = mc.scratch_environment(Path("/scratch"))
-        check("a CARGO_HOME the caller set is kept", env["CARGO_HOME"] == "/elsewhere/cargo", env)
-        check("and HOME still moves", env["HOME"] == "/scratch", env["HOME"])
-        check("the caller's own HOME is untouched", Path.home() == real_home, Path.home())
-    finally:
-        for key, value in saved.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+    saved = {k: os.environ.get(k) for k in ("HOME", "CARGO_HOME", "RUSTUP_HOME")}
+    with tempfile.TemporaryDirectory() as tmp:
+        caller = Path(tmp) / "caller-home"
+        installed = caller / ".duckdb" / "extensions" / "v9" / "httpfs.duckdb_extension"
+        installed.parent.mkdir(parents=True)
+        installed.write_text("staged")
+        (caller / ".duckdb" / "stored_secrets").mkdir()
+        os.environ["HOME"] = str(caller)
+        os.environ.pop("CARGO_HOME", None)
+        os.environ.pop("RUSTUP_HOME", None)
+        try:
+            for outcome, timeout in (("0", 30), ("1", 30), ("hang", 1)):
+                report = Path(tmp) / f"report-{outcome}.json"
+                run = mc.run_suite(
+                    Path(tmp), [sys.executable, "-c", script, outcome, str(report)], timeout
+                )
+                time.sleep(3 if outcome == "hang" else 0)
+                check(f"{outcome}: the run reported", report.is_file(), run.exit_code)
+                seen = json.loads(report.read_text())
+                home = Path(seen["HOME"])
+                check(f"{outcome}: HOME is not the caller's", home != caller, home)
+                check(f"{outcome}: the scratch folder is gone", not home.exists(), home)
+                check(
+                    f"{outcome}: the caller's home is untouched",
+                    not (caller / ".arcform").exists(),
+                    sorted(p.name for p in caller.iterdir()),
+                )
+                check(
+                    f"{outcome}: CARGO_HOME and RUSTUP_HOME are the real toolchain's",
+                    (seen["CARGO_HOME"], seen["RUSTUP_HOME"])
+                    == (str(caller / ".cargo"), str(caller / ".rustup")),
+                    seen,
+                )
+                check(
+                    f"{outcome}: the installed DuckDB extensions are there",
+                    seen["extension"] == "staged",
+                    seen["extension"],
+                )
+                check(f"{outcome}: stored secrets are not", not seen["secrets"], seen)
+                check(
+                    f"{outcome}: the verdict inputs are unchanged",
+                    (run.exit_code, run.timed_out)
+                    == {"0": (0, False), "1": (1, False), "hang": (124, True)}[outcome],
+                    (run.exit_code, run.timed_out),
+                )
+            check("the staged extension survives", installed.read_text() == "staged")
+            os.environ["CARGO_HOME"] = "/elsewhere/cargo"
+            env = mc.scratch_environment(Path("/scratch"))
+            check("a CARGO_HOME the caller set is kept", env["CARGO_HOME"] == "/elsewhere/cargo", env)
+            check("and HOME still moves", env["HOME"] == "/scratch", env["HOME"])
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
 
 @case("a kill is attributed to a test, the compiler or a timeout")
