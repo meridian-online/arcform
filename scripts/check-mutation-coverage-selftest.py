@@ -1418,6 +1418,53 @@ def _() -> None:
     check("keeping the output that arrived", run.passed == 2, run.passed)
 
 
+@case("a gate sent SIGTERM mid-run stops its suite and removes the scratch home")
+def _() -> None:
+    # The suite runs in a session of its own, so the signal does not reach it;
+    # the gate has to unwind through its own cleanup and kill the suite's group.
+    with tempfile.TemporaryDirectory() as tmp:
+        report = Path(tmp) / "home"
+        suite = (
+            "import os, pathlib, sys, time\n"
+            "pathlib.Path(sys.argv[1]).write_text(os.environ['HOME'] + ' ' + str(os.getpid()))\n"
+            "time.sleep(60)\n"
+        )
+        driver = (
+            "import importlib.util, sys\n"
+            "from pathlib import Path\n"
+            "spec = importlib.util.spec_from_file_location('mc', sys.argv[1])\n"
+            "mc = importlib.util.module_from_spec(spec)\n"
+            "sys.modules['mc'] = mc\n"
+            "spec.loader.exec_module(mc)\n"
+            "mc.exit_on_termination()\n"
+            "mc.run_suite(Path(sys.argv[2]), [sys.executable, '-c', sys.argv[3], sys.argv[4]], 60)\n"
+        )
+        gate = subprocess.Popen(
+            [sys.executable, "-B", "-c", driver, str(GATE), tmp, suite, str(report)]
+        )
+        deadline = time.monotonic() + 20
+        while not report.is_file() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        check("the suite started", report.is_file())
+        home, pid = report.read_text().split()
+        gate.send_signal(signal.SIGTERM)
+        try:
+            code = gate.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            gate.kill()
+            code = None
+        time.sleep(0.5)
+        try:
+            os.kill(int(pid), 0)
+            alive = True
+            os.kill(int(pid), signal.SIGKILL)
+        except ProcessLookupError:
+            alive = False
+        check("the gate exits as terminated", code == 128 + signal.SIGTERM, code)
+        check("the suite is stopped", not alive, pid)
+        check("the scratch home is removed", not Path(home).exists(), home)
+
+
 @case("a kill is attributed to a test, the compiler or a timeout")
 def _() -> None:
     red = mc.SuiteRun(101, 1, 1, ["t"], compile_error=False, timed_out=False, seconds=1.0)

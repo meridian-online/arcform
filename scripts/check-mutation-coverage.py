@@ -2733,7 +2733,26 @@ def locate(path: Path, before: str) -> tuple[int, int] | None:
 # --------------------------------------------------------------------------- #
 
 
+def exit_on_termination() -> None:
+    """Turn SIGTERM and SIGHUP into an exit that unwinds through `finally`.
+
+    The suite runs in a session of its own, so a signal sent to the gate's
+    process group does not reach it.  Python's default for these signals ends
+    the gate without running any cleanup, which would leave the suite running
+    and its scratch home behind; raising SystemExit runs the same cleanup a
+    finished run does: the suite's group killed, the scratch home removed, the
+    mutated file restored.
+    """
+
+    def terminate(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, terminate)
+
+
 def main(argv: list[str] | None = None) -> int:
+    exit_on_termination()
     parser = argparse.ArgumentParser(
         description="Report changed code no test would notice being broken.",
     )
