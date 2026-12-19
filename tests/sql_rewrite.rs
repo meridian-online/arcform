@@ -9,7 +9,9 @@
 //!      makes its table from the new SQL;
 //!   3. **a script** — several statements are written as typed and run;
 //!   4. **refuse** — SQL DuckDB cannot parse leaves the Protocol untouched;
-//!   5. **mcp** — `sql_rewrite` writes the bytes the command writes.
+//!   5. **mcp** — `sql_rewrite` writes the bytes the command writes;
+//!   6. **check and measure** — a check or measure step's query is rewritten in
+//!      place as typed, and the Protocol runs it.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -95,6 +97,30 @@ impl Protocol {
             .map(Result::unwrap)
             .collect()
     }
+}
+
+/// The shop with a check, `no_free_orders`, and a measure, `order_count`, after
+/// `big_orders`.
+fn with_a_check_and_a_measure(protocol: &Protocol) {
+    let mut manifest = protocol.manifest();
+    manifest.push_str(
+        "  - name: no_free_orders\n    check: checks/no_free_orders.sql\n    \
+         risk: A free order skews the totals.\n  \
+         - name: order_count\n    measure: measures/order_count.sql\n",
+    );
+    std::fs::write(protocol.dir.join("arcform.yaml"), manifest).unwrap();
+    std::fs::create_dir_all(protocol.dir.join("checks")).unwrap();
+    std::fs::create_dir_all(protocol.dir.join("measures")).unwrap();
+    std::fs::write(
+        protocol.dir.join("checks/no_free_orders.sql"),
+        "SELECT * FROM orders WHERE amount = 0;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        protocol.dir.join("measures/order_count.sql"),
+        "SELECT count(*) AS orders FROM orders;\n",
+    )
+    .unwrap();
 }
 
 fn ok(out: &Output, what: &str) {
@@ -218,6 +244,40 @@ steps:
     );
 }
 
+#[test]
+fn a_check_and_a_measure_are_rewritten_in_place_as_typed_and_run() {
+    let protocol = Protocol::new();
+    with_a_check_and_a_measure(&protocol);
+    let manifest = protocol.manifest();
+
+    let check = "SELECT * FROM orders WHERE amount < 10";
+    let out = protocol.arc(&["sql", "rewrite", check, "--step", "no_free_orders"]);
+    ok(&out, "arc sql rewrite of a check");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("as its check query"), "{stdout}");
+    let measure = "SELECT count(*) AS orders, sum(amount) AS total FROM orders";
+    let out = protocol.arc(&["sql", "rewrite", measure, "--step", "order_count"]);
+    ok(&out, "arc sql rewrite of a measure");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("as its measure query"));
+
+    let read = |file: &str| std::fs::read_to_string(protocol.dir.join(file)).unwrap();
+    assert_eq!(read("checks/no_free_orders.sql"), check);
+    assert_eq!(read("measures/order_count.sql"), measure);
+    assert_eq!(protocol.manifest(), manifest);
+    ok(&protocol.arc(&["run"]), "arc run");
+
+    let out = protocol.arc(&[
+        "sql",
+        "rewrite",
+        "SELECT 1; SELECT 2",
+        "--step",
+        "order_count",
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is a measure"));
+    assert_eq!(read("measures/order_count.sql"), measure);
+}
+
 #[cfg(feature = "mcp")]
 mod mcp {
     use std::io::Write;
@@ -280,6 +340,47 @@ mod mcp {
         assert_eq!(result["structuredContent"]["changed"], false, "{result}");
         assert_eq!(result["structuredContent"]["operation"], "filter-rows");
         assert_eq!(unchanged.model(), BIG_ORDERS_MODEL);
+    }
+
+    #[test]
+    fn the_tool_names_the_kind_of_step_it_rewrote() {
+        let protocol = Protocol::new();
+        with_a_check_and_a_measure(&protocol);
+        for (step, file, kind, sql) in [
+            (
+                "big_orders",
+                "models/02_big_orders.sql",
+                "sql",
+                "SELECT id FROM orders ORDER BY id",
+            ),
+            (
+                "no_free_orders",
+                "checks/no_free_orders.sql",
+                "check",
+                "SELECT * FROM orders WHERE amount < 10",
+            ),
+            (
+                "order_count",
+                "measures/order_count.sql",
+                "measure",
+                "SELECT count(*) AS orders FROM orders WHERE amount > 0",
+            ),
+        ] {
+            let result = call(&protocol, json!({ "sql": sql, "step": step }));
+            assert_ne!(result["isError"], true, "{result}");
+            let answer = &result["structuredContent"];
+            assert_eq!(answer["kind"], kind, "{result}");
+            assert_eq!(answer["model"], file);
+            assert_eq!(answer["changed"], true);
+            assert_eq!(answer["operation"], Value::Null);
+            assert_eq!(answer["on"], Value::Null);
+            if kind != "sql" {
+                assert_eq!(
+                    std::fs::read_to_string(protocol.dir.join(file)).unwrap(),
+                    sql
+                );
+            }
+        }
     }
 
     #[test]

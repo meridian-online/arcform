@@ -10528,8 +10528,8 @@ pub(crate) struct SqlRewritten {
 ///
 /// Refused, with the Protocol untouched: a Protocol arc cannot load; no step of
 /// that name; a `command:` or `op:` step, which has no SQL file; a check or
-/// measure that is not one query; a model path
-/// that leaves the Protocol's folder by name or through a link; a model that is
+/// measure that is not one query; a model path, or its folder, that leaves the
+/// Protocol's folder by name or through a link; a model that is `arcform.yaml`; a model that is
 /// not there; SQL DuckDB cannot parse, or that holds no statement; a statement
 /// read as an operation the record path refuses, a table no step makes among
 /// them; and a statement whose first line is the [`GENERATED_MARKER`] once the
@@ -10586,8 +10586,25 @@ fn rewrite_sql_with_catalogue(
         return Err(outside());
     }
     let sql_abs = dir.join(sql_rel);
-    if !resolves_inside(dir, &sql_abs)? {
+    // The file is replaced by renaming a new one into its folder, so that
+    // folder must lie inside the Protocol as well as whatever the name
+    // resolves to: a linked folder outside with a link back in is refused.
+    let parent_inside = match sql_abs.parent() {
+        Some(parent) => resolves_inside(dir, parent)?,
+        None => false,
+    };
+    if !parent_inside || !resolves_inside(dir, &sql_abs)? {
         return Err(outside());
+    }
+    if let (Ok(file), Ok(spec)) = (
+        std::fs::canonicalize(&sql_abs),
+        std::fs::canonicalize(dir.join(MANIFEST_FILENAME)),
+    ) && file == spec
+    {
+        return Err(refused(format!(
+            "step `{step_name}` cites {sql_rel}, which is the Protocol's {MANIFEST_FILENAME}; \
+             arc does not write SQL over the spec"
+        )));
     }
     let current = std::fs::read_to_string(&sql_abs).map_err(|_| Error::SqlFileNotFound {
         step: step_name.to_string(),
@@ -17024,6 +17041,63 @@ mod tests {
         #[cfg(unix)]
         assert!(refusal("linked").contains("outside the Protocol folder"));
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "SELECT 1;\n");
+    }
+
+    #[test]
+    fn a_step_whose_file_is_the_spec_is_refused_with_the_spec_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        let manifest = "name: p\nsteps:\n  - name: count\n    measure: arcform.yaml\n  \
+                        - name: model\n    sql: arcform.yaml\n";
+        std::fs::write(dir.join(MANIFEST_FILENAME), manifest).unwrap();
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        for step in ["count", "model"] {
+            let err = rewrite_sql(&dir, step, "SELECT 1", &history)
+                .expect_err("refused")
+                .to_string();
+            assert!(err.contains("does not write SQL over the spec"), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap(),
+            manifest
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_a_linked_folder_outside_is_refused_even_when_it_links_back_in() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("inside.sql"), "SELECT 1;\n").unwrap();
+        let away = root.path().join("away");
+        std::fs::create_dir_all(&away).unwrap();
+        std::os::unix::fs::symlink(dir.join("inside.sql"), away.join("q.sql")).unwrap();
+        std::os::unix::fs::symlink(&away, dir.join("checks")).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            "name: p\nsteps:\n  - name: c\n    check: checks/q.sql\n    risk: r\n  \
+             - name: m\n    sql: checks/q.sql\n",
+        )
+        .unwrap();
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        for step in ["c", "m"] {
+            let err = rewrite_sql(&dir, step, "SELECT 2", &history)
+                .expect_err("refused")
+                .to_string();
+            assert!(err.contains("outside the Protocol folder"), "{err}");
+        }
+        assert!(
+            std::fs::symlink_metadata(away.join("q.sql"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("inside.sql")).unwrap(),
+            "SELECT 1;\n"
+        );
     }
 
     #[test]
