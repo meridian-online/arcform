@@ -1355,7 +1355,9 @@ pub(crate) fn run_with_overrides_and_scrubber(
     manifest.select_target(dir, target)?;
     let publish = !overrides.no_publish && (publish || manifest.publish_required());
 
-    // Before anything else is checked, so a run refused below still names the file.
+    // Once the manifest has loaded and its target is chosen, and before the checks below,
+    // so a run one of them refuses still names the file. A manifest that fails to load or
+    // names a target it lacks is refused above without naming one.
     let git = contract::git_info(dir);
     let possible_copies = possible_copies(dir);
     for copy in &possible_copies {
