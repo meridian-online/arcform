@@ -387,10 +387,7 @@ fn handle_line(line: &str) -> Option<Value> {
     };
 
     // Notifications (a request without an `id`) are handled without a reply.
-    let id = match message.get("id") {
-        Some(id) => id.clone(),
-        None => return None,
-    };
+    let id = message.get("id")?.clone();
 
     let Some(method) = message.get("method").and_then(Value::as_str) else {
         return Some(error_response(id, INVALID_REQUEST, "missing method"));

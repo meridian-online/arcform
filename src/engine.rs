@@ -1983,10 +1983,8 @@ fn parse_repo_paths(answers: &[String]) -> Option<ExtensionRepoPaths> {
             .collect()
     } else if let Some(dir) = ext_dir_legacy {
         vec![expand_home_dir(&dir, home)]
-    } else if let Some(home) = home {
-        vec![PathBuf::from(home).join(".duckdb").join("extensions")]
     } else {
-        return None;
+        vec![PathBuf::from(home?).join(".duckdb").join("extensions")]
     };
     Some(ExtensionRepoPaths {
         version,
@@ -6518,6 +6516,26 @@ mod tests {
         assert_eq!(
             catalog.repo_paths.as_ref().map(|p| p.roots.clone()),
             Some(vec![PathBuf::from("/tmp/fake-home/.duckdb/extensions")])
+        );
+    }
+
+    #[test]
+    fn extension_roots_need_a_directory_or_a_home_to_derive_one() {
+        let answers = |extra: &[&str]| -> Vec<String> {
+            ["version\tv2.0.1", "platform\tlinux_amd64"]
+                .iter()
+                .chain(extra)
+                .map(|s| s.to_string())
+                .collect()
+        };
+        assert!(parse_repo_paths(&answers(&[])).is_none());
+        assert_eq!(
+            parse_repo_paths(&answers(&["env_home\t/tmp/env-home"])).map(|p| p.roots),
+            Some(vec![PathBuf::from("/tmp/env-home/.duckdb/extensions")])
+        );
+        assert_eq!(
+            parse_repo_paths(&answers(&["ext_dir_legacy\t/opt/ext"])).map(|p| p.roots),
+            Some(vec![PathBuf::from("/opt/ext")])
         );
     }
 }

@@ -417,7 +417,7 @@ impl StateBackend for DuckDbStateBackend {
     }
 
     fn start_run(&self) -> Result<String> {
-        let run_id = format!("{}-{}", timestamp_id(), &uuid_simple());
+        let run_id = format!("{}-{}", timestamp_id(), uuid_simple());
         let conn = self.open()?;
         conn.execute(
             "INSERT INTO _arcform_runs (run_id, started_at) VALUES (?1, current_timestamp)",

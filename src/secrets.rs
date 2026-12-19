@@ -691,12 +691,10 @@ pub(crate) fn validate_service_secret(name: &str, secret: &ServiceSecret) -> Res
                     )));
                 }
             }
-            "header_name" => {
-                if !is_http_header_name(value) {
-                    return Err(Error::ManifestValidation(format!(
-                        "{ctx}.options.header_name must be a valid HTTP header name"
-                    )));
-                }
+            "header_name" if !is_http_header_name(value) => {
+                return Err(Error::ManifestValidation(format!(
+                    "{ctx}.options.header_name must be a valid HTTP header name"
+                )));
             }
             _ => {}
         }
@@ -2972,6 +2970,33 @@ secrets:
       token: API_TOKEN
 "#;
         Manifest::from_yaml_str(clean).expect("plain URLs and proxies without userinfo must pass");
+    }
+
+    #[test]
+    fn an_http_secret_takes_a_header_name_only_when_it_is_a_valid_http_header_name() {
+        let manifest = |header_name: &str| {
+            format!(
+                r#"
+name: http_header_name
+secrets:
+  api:
+    type: http
+    scope: https://api.example.com/
+    options:
+      header_name: "{header_name}"
+    env:
+      header_value: EXAMPLE_API_KEY
+"#
+            )
+        };
+        Manifest::from_yaml_str(&manifest("X-API-Key")).expect("a valid header name must pass");
+        let err = Manifest::from_yaml_str(&manifest("X API Key"))
+            .expect_err("a header name with spaces must be refused")
+            .to_string();
+        assert!(
+            err.contains("options.header_name must be a valid HTTP header name"),
+            "{err}"
+        );
     }
 
     #[test]

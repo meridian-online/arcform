@@ -176,10 +176,8 @@ fn decode_hex(s: &str) -> std::result::Result<Vec<u8>, ()> {
         }
     };
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let hi = nibble(pair[0])?;
-        let lo = nibble(pair[1])?;
-        out.push((hi << 4) | lo);
+    for &[hi, lo] in bytes.as_chunks::<2>().0 {
+        out.push((nibble(hi)? << 4) | nibble(lo)?);
     }
     Ok(out)
 }
@@ -460,6 +458,16 @@ mod tests {
         assert!(err.contains("row 7") && err.contains("wrong key"), "{err}");
         assert!(!err.contains("alice@example.com"));
         assert!(!err.contains("different-encryption-key"));
+    }
+
+    #[test]
+    fn hex_decoding_inverts_encoding_and_refuses_odd_or_non_hex_input() {
+        let bytes = [0x00, 0x0f, 0xa5, 0xff];
+        assert_eq!(decode_hex(&encode_hex(&bytes)), Ok(bytes.to_vec()));
+        assert_eq!(decode_hex("A5fF"), Ok(vec![0xa5, 0xff]));
+        assert_eq!(decode_hex(""), Ok(vec![]));
+        assert_eq!(decode_hex("abc"), Err(()));
+        assert_eq!(decode_hex("zz"), Err(()));
     }
 
     #[test]
