@@ -1048,6 +1048,26 @@ def _() -> None:
         check("but it is named", unknown == ["mcp"], unknown)
 
 
+@case("candidates run newest change first, round-robin by function within an age")
+def _() -> None:
+    def m(path: str, fn: str, line: int) -> object:
+        return mc.Mutant(path, line, line, "GUARD_FALSE", "x\n", "y\n", None, fn)
+
+    old_a1, old_a2, old_b = m("src/a.rs", "a", 1), m("src/a.rs", "a", 2), m("src/a.rs", "b", 9)
+    fix = m("src/a.rs", "a", 3)  # low in a function the branch already changed
+    wip = m("src/c.rs", "c", 5)
+    unknown = m("src/d.rs", "d", 1)  # blame could not date it
+    ages = {"src/a.rs": {1: 2, 2: 2, 3: 1, 9: 2}, "src/c.rs": {5: 0}}
+    got = mc.prioritise([old_a1, old_a2, old_b, fix, wip, unknown], ages)
+    check(
+        "uncommitted, then the newest commit, then older, then undated",
+        got == [wip, fix, old_a1, old_b, old_a2, unknown],
+        [(x.path, x.start) for x in got],
+    )
+    flat = mc.prioritise([old_a1, old_a2, old_b])
+    check("without ages it is plain round-robin", flat == [old_a1, old_b, old_a2], flat)
+
+
 # --------------------------------------------------------------------------- #
 # Layer 2 — the verdict path, against a real crate
 # --------------------------------------------------------------------------- #
@@ -1124,13 +1144,27 @@ def build_fixture_crate(root: Path, lib: str = CRATE_LIB) -> None:
     (root / "src" / "lib.rs").write_text(lib)
 
 
-def run_gate(root: Path, *extra: str) -> tuple[int, str]:
+def commit(root: Path, message: str) -> None:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "selftest",
+        "GIT_AUTHOR_EMAIL": "selftest@example.invalid",
+        "GIT_COMMITTER_NAME": "selftest",
+        "GIT_COMMITTER_EMAIL": "selftest@example.invalid",
+    }
+    for args in (["add", "-A"], ["commit", "-qm", message]):
+        subprocess.run(["git", *args], cwd=root, check=True, env=env, capture_output=True)
+
+
+def run_gate(
+    root: Path, *extra: str, base: str = "HEAD", env: dict[str, str] | None = None
+) -> tuple[int, str]:
     proc = subprocess.run(
-        [sys.executable, str(GATE), "--base", "HEAD", *extra],
+        [sys.executable, str(GATE), "--base", base, *extra],
         cwd=root,
         capture_output=True,
         text=True,
-        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})},
     )
     return proc.returncode, proc.stdout + proc.stderr
 
@@ -1737,6 +1771,79 @@ def _() -> None:
             "NOT CHECKED" not in uncapped,
             uncapped[-2500:],
         )
+
+
+@case("END TO END: a fix low in an already-changed function is the first candidate run")
+def _() -> None:
+    # The budget reaches a handful of candidates in CI.  A review-round fix in a
+    # function the branch had already changed sat behind that function's earlier
+    # candidates under plain round-robin, and went unrun on a green result.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        build_fixture_crate(root)
+        base = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True
+        ).stdout.strip()
+        commit(root, "branch: three functions")
+        lib = (root / "src" / "lib.rs").read_text()
+        fixed = lib.replace(
+            "pub fn pinned(v: &[u8]) -> usize {\n    if v.is_empty() {\n        return 99;\n    }\n",
+            "pub fn pinned(v: &[u8]) -> usize {\n    if v.is_empty() {\n        return 99;\n    }\n"
+            "    if v.len() > 1000 {\n        return 0;\n    }\n",
+        )
+        check("the fixture took the fix", fixed != lib)
+        (root / "src" / "lib.rs").write_text(fixed)
+        commit(root, "review round: a fix low in pinned")
+        code, out = run_gate(root, "--list-only", base=base)
+        check("lists", code == 0, f"exit {code}\n{out[-2000:]}")
+        order = [l.split()[0] for l in out.splitlines() if l.startswith("  src/lib.rs:")]
+        check("the fix's line comes first", order[:1] == ["src/lib.rs:5"], order)
+        # An uncommitted edit is newer than any commit, and goes before it.
+        (root / "src" / "lib.rs").write_text(
+            fixed.replace(
+                "pub fn never_called(v: &[u8]) -> usize {\n    if v.is_empty() {",
+                "pub fn never_called(v: &[u8]) -> usize {\n    if v.len() == 0 {",
+            )
+        )
+        code, out = run_gate(root, "--list-only", base=base)
+        order = [l.split()[0] for l in out.splitlines() if l.startswith("  src/lib.rs:")]
+        uncommitted = f"src/lib.rs:{fixed.splitlines().index('pub fn never_called(v: &[u8]) -> usize {') + 2}"
+        check("the uncommitted line comes first", order[:1] == [uncommitted], order)
+        after = [x for x in order if x != uncommitted]
+        check("and the fix next", after[:1] == ["src/lib.rs:5"], order)
+
+
+@case("END TO END: a green that left candidates unrun says it is partial")
+def _() -> None:
+    lib = """pub fn pinned(v: &[u8]) -> usize {
+    if v.is_empty() {
+        return 99;
+    }
+    v.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_is_asserted_on() {
+        assert_eq!(pinned(b""), 99);
+        assert_eq!(pinned(b"abc"), 3);
+    }
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        build_fixture_crate(root, lib)
+        code, out = run_gate(root, "--quiet", "--max-mutants", "1", env={"GITHUB_ACTIONS": "true"})
+        check("still exits 0", code == 0, f"exit {code}\n{out[-2500:]}")
+        check("the verdict says partial", "PASS (PARTIAL)" in out, out[-1500:])
+        check("with the count", "were not run before the budget ran out" in out, out[-1500:])
+        check("and warns in CI", "::warning title=mutation coverage is partial::" in out, out[-1500:])
+        code, out = run_gate(root, "--quiet", env={"GITHUB_ACTIONS": "true"})
+        check("uncapped it passes", code == 0, f"exit {code}\n{out[-2500:]}")
+        check("without the partial label", "PASS (PARTIAL)" not in out and "::warning" not in out, out[-1500:])
 
 
 @case("END TO END: a red baseline is a setup error, not a report")

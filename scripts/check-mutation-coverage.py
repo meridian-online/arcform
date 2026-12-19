@@ -1683,13 +1683,95 @@ def features_for(root: Path, changed: dict[str, set[int]]) -> tuple[list[str], l
 # --------------------------------------------------------------------------- #
 
 
-def prioritise(mutants: list[Mutant]) -> list[Mutant]:
-    """Round-robin across (file, function) so every changed function is reached.
+UNCOMMITTED = "0" * 40
 
-    Straight source order spends the whole budget at the top of the first file.
-    A diff touching twenty functions should mutate all twenty once before it
-    mutates any of them twice.
+
+def line_ages(
+    root: Path, base: str, changed: dict[str, set[int]]
+) -> dict[str, dict[int, int]]:
+    """How new each changed line is: 0 uncommitted, 1 the newest branch commit, ...
+
+    Read from `git blame` of the working tree, ranked by the branch's commits in
+    `git rev-list` order.  A line blamed to no branch commit gets no age and sorts
+    with the oldest.  Where blame cannot answer (no history, a file git does not
+    track) the file gets no ages, which puts it back on plain round-robin order:
+    the ordering is a preference, and a failure to compute it is not a reason to
+    refuse the run.
     """
+    try:
+        commits = git(root, "rev-list", "--topo-order", f"{merge_base(root, base)}..HEAD").split()
+    except Harness:
+        return {}
+    rank = {sha: i + 1 for i, sha in enumerate(commits)}
+    rank[UNCOMMITTED] = 0
+    ages: dict[str, dict[int, int]] = {}
+    for path, lines in changed.items():
+        ranges: list[str] = []
+        for first, last in _runs(sorted(lines)):
+            ranges += ["-L", f"{first + 1},{last + 1}"]
+        try:
+            out = git(root, "blame", "--porcelain", *ranges, "--", path)
+        except Harness:
+            continue
+        found: dict[int, int] = {}
+        for raw in out.splitlines():
+            m = BLAME_HEADER.match(raw)
+            if m and m.group(1) in rank:
+                found[int(m.group(2)) - 1] = rank[m.group(1)]
+        ages[path] = found
+    return ages
+
+
+BLAME_HEADER = re.compile(r"^([0-9a-f]{40}) \d+ (\d+)(?: \d+)?$")
+
+
+def _runs(lines: list[int]) -> list[tuple[int, int]]:
+    """Sorted line numbers folded into inclusive (first, last) runs."""
+    runs: list[tuple[int, int]] = []
+    for n in lines:
+        if runs and n == runs[-1][1] + 1:
+            runs[-1] = (runs[-1][0], n)
+        else:
+            runs.append((n, n))
+    return runs
+
+
+def prioritise(
+    mutants: list[Mutant], ages: dict[str, dict[int, int]] | None = None
+) -> list[Mutant]:
+    """Newest change first, then round-robin across (file, function).
+
+    The budget reaches a handful of candidates in CI, so what runs first is what
+    gets checked.  A fix pushed in a review round is the line least likely to
+    have a test behind it, and it often lands low in a function the branch had
+    already changed; plain round-robin then puts it behind that function's
+    earlier candidates and the budget runs out first.  So candidates are grouped
+    by the age of the newest line in their span (uncommitted, then the branch's
+    newest commit, and so on; a whole-body replacement by its signature line)
+    and each group is run before the next.
+
+    Within a group, round-robin: straight source order spends the whole budget
+    at the top of the first file, and a diff touching twenty functions should
+    mutate all twenty once before it mutates any of them twice.
+    """
+    ages = ages or {}
+    oldest = 1 + max((a for f in ages.values() for a in f.values()), default=0)
+
+    def age(m: Mutant) -> int:
+        known = ages.get(m.path, {})
+        # The whole-body replacement spans every line of its function, so dating
+        # it by its newest line would put it ahead of the fix it contains.  It is
+        # dated by its signature.
+        last = m.start if m.operator == "FN_BODY_DEFAULT" else m.end
+        return min((known[n] for n in range(m.start, last + 1) if n in known), default=oldest)
+
+    by_age: dict[int, list[Mutant]] = {}
+    for m in mutants:
+        by_age.setdefault(age(m), []).append(m)
+    return [m for a in sorted(by_age) for m in _round_robin(by_age[a])]
+
+
+def _round_robin(mutants: list[Mutant]) -> list[Mutant]:
     buckets: dict[tuple[str, str], list[Mutant]] = {}
     for m in mutants:
         buckets.setdefault((m.path, m.function), []).append(m)
@@ -1993,6 +2075,7 @@ def report(
         print()
         print("-" * 78)
         print(f"NOT CHECKED ({len(skipped)}) — the budget ran out before these")
+        print("Candidates run newest change first, so these are the oldest changed lines.")
         print("-" * 78)
         for m in skipped[:20]:
             print(f"  {m.path}:{m.start + 1}  fn {m.function}  [{m.operator}]")
@@ -2020,6 +2103,18 @@ def report(
     if strict and unreached:
         print(f"FAIL (--strict): {len(unreached)} change(s) no test executes.")
         return 1
+    if skipped:
+        # Still exit 0: the budget reaches a handful of candidates per CI run, so
+        # failing on any left over would fail nearly every branch.  The verdict
+        # line and a CI warning say this green covers part of the diff.
+        message = (
+            f"{len(skipped)} of {len(mutants) + len(skipped)} candidate(s) on changed "
+            "lines were not run before the budget ran out"
+        )
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            print(f"::warning title=mutation coverage is partial::{message}.")
+        print(f"PASS (PARTIAL): every mutation the budget reached was either caught or ruled; {message}.")
+        return 0
     print("PASS: every mutation the budget reached was either caught or ruled.")
     return 0
 
@@ -2173,7 +2268,7 @@ def main(argv: list[str] | None = None) -> int:
         for path, lines in sorted(changed.items()):
             source = (root / path).read_text()
             mutants.extend(generate(path, source, lines))
-        mutants = prioritise(mutants)
+        mutants = prioritise(mutants, line_ages(root, args.base, changed))
 
         print(f"changed files     {len(changed)}")
         print(f"changed lines     {sum(len(v) for v in changed.values())}")
