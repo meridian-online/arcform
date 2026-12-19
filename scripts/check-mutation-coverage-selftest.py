@@ -23,8 +23,9 @@ repeats that shape with a token swap rather than a guard, because a token swap i
 tiered by `_statement_probe` and a guard is not: with only the first crate here,
 `op_token_swap` could be deleted and the probe could stop emitting its `panic!`,
 both with this file green.  The third puts the mutated line in a struct literal's
-field, where no probe compiles, which is the case that has to reach UNPROBED
-rather than the blocking tier.  The fourth repeats the first's shape for the arm
+field, where no probe for a token swap compiles, which is the case that has to
+reach UNPROBED rather than the blocking tier; the same field's FIELD_DEFAULT
+carries a probe that wraps the value, and lands UNPINNED beside it.  The fourth repeats the first's shape for the arm
 operators, with one match per function, and adds an arm whose deletion and
 widening the compiler refuses.  The fifth has guarded arms led by a string and a
 char literal, whose widenings have to compile and survive, where a widening that
@@ -109,6 +110,30 @@ def _() -> None:
     check("code kept", "let s =" in text, text)
 
 
+@case("a string continued onto the next line is masked there too, and `'\\''` is one char")
+def _() -> None:
+    source = (
+        'pub fn f(p: &str) -> String {\n'  # 0
+        '    let q = p.replace(\'\\\'\', "\'\'");\n'  # 1
+        '    format!("SELECT * FROM t WHERE a == b (and \\\n'  # 2
+        '         header = true) {q}")\n'  # 3
+        "}\n"  # 4
+    )
+    lines = source.splitlines(keepends=True)
+    masks = mc.masks_for(lines)
+    code = ["".join(ch for ch, ok in zip(line, mask) if ok) for line, mask in zip(lines, masks)]
+    check("an escaped quote char opens no string", "format!(" in code[2], code[2])
+    check("the string's first line is masked", "==" not in code[2], code[2])
+    check("its continuation is masked", "true" not in code[3] and ")" == code[3].strip(), code[3])
+    check("code after it is code again", code[4].strip() == "}", code[4])
+    got = mc.generate("src/x.rs", source, {2, 3})
+    check(
+        "nothing in the string is mutated",
+        not [m for m in got if m.operator in ("CMP_FLIP", "BOOL_LIT_FLIP")],
+        [(m.start, m.operator) for m in got],
+    )
+
+
 @case("a `#[cfg(test)]` fn and a mid-file `#[cfg(test)]` mod are both skipped")
 def _() -> None:
     source = (
@@ -190,6 +215,109 @@ def _() -> None:
     )
 
 
+@case("a `#[serde(..)]` line loses one argument per mutant, or the whole line for its only one")
+def _() -> None:
+    # The shape a pull request shipped with the gate reporting no mutable code:
+    # a serde attribute on a field, which several tests held.
+    source = (
+        "#[derive(Serialize)]\n"  # 0
+        '#[serde(rename_all = "snake_case")]\n'  # 1
+        "pub struct Record {\n"  # 2
+        '    #[serde(default, skip_serializing_if = "Option::is_none")]\n'  # 3
+        "    pub note: Option<String>,\n"  # 4
+        '    #[serde(rename = "a,b")]\n'  # 5
+        "    pub id: u32,\n"  # 6
+        '    #[cfg_attr(feature = "x", serde(default))]\n'  # 7
+        "    pub flag: bool,\n"  # 8
+        "    #[serde(\n"  # 9
+        "        default\n"  # 10
+        "    )]\n"  # 11
+        "    pub other: u8,\n"  # 12
+        "}\n"  # 13
+    )
+    got = [m for m in mc.generate("src/x.rs", source, set(range(14))) if m.operator == "SERDE_ARG_DROP"]
+    by_line: dict[int, list[str]] = {}
+    for m in got:
+        by_line.setdefault(m.start, []).append(m.after)
+    check("only one-line serde attributes are mutated", sorted(by_line) == [1, 3, 5], sorted(by_line))
+    check("a sole argument deletes the line", by_line[1] == [""], by_line[1])
+    check(
+        "each of two arguments is dropped in turn",
+        by_line[3]
+        == ['    #[serde(skip_serializing_if = "Option::is_none")]\n', "    #[serde(default)]\n"],
+        by_line[3],
+    )
+    check("a comma inside a string is not a separator", by_line[5] == [""], by_line[5])
+    check(
+        "the report names the type, not the function above it",
+        {m.function for m in got} == {"Record"},
+        {m.function for m in got},
+    )
+    check("it offers no probe", all(m.probe is None for m in got), [m.probe for m in got])
+    check("and says why", "SERDE_ARG_DROP" in mc.NO_PROBE_REASON, mc.NO_PROBE_REASON)
+
+
+@case("a struct literal's field value becomes `Default::default()`, and its probe wraps the value")
+def _() -> None:
+    source = (
+        "pub enum E {\n"  # 0
+        "    V {\n"  # 1
+        "        a: u8,\n"  # 2
+        "    },\n"  # 3
+        "}\n"  # 4
+        "pub struct Pair {\n"  # 5
+        "    total: u8,\n"  # 6
+        "}\n"  # 7
+        "pub fn make(n: u8, p: Pair) -> Pair {\n"  # 8
+        "    let Pair {\n"  # 9
+        "        total: t,\n"  # 10
+        "    } = p;\n"  # 11
+        "    match p {\n"  # 12
+        "        Pair {\n"  # 13
+        "            total: 3,\n"  # 14
+        "        } => {}\n"  # 15
+        "        _ => {}\n"  # 16
+        "    }\n"  # 17
+        "    Pair {\n"  # 18
+        '        note: Some(format!("{n}")),\n'  # 19
+        "        total: n + 1\n"  # 20
+        "        other: None,\n"  # 21
+        "        n,\n"  # 22
+        "        nested: Inner {\n"  # 23
+        "            ..Default::default()\n"  # 24
+        "        },\n"  # 25
+        "    }\n"  # 26
+        "}\n"  # 27
+    )
+    got = {m.start: m for m in mc.generate("src/x.rs", source, set(range(28))) if m.operator == "FIELD_DEFAULT"}
+    check(
+        "only the literal's own, non-trivial, one-line values",
+        sorted(got) == [19, 20],
+        sorted(got),
+    )
+    note = got[19]
+    check(
+        "the value is replaced and the comma kept",
+        note.after == "        note: Default::default(),\n",
+        note.after,
+    )
+    check(
+        "the probe wraps the value, so it fires only when the literal is built",
+        note.probe == f'        note: {{ panic!("{mc.PROBE_MESSAGE}"); Some(format!("{{n}}")) }},\n',
+        note.probe,
+    )
+    check(
+        "a last field with no comma keeps none",
+        got[20].after == "        total: Default::default()\n",
+        got[20].after,
+    )
+    # A field whose type has no `Default` is refused by the compiler, which says
+    # nothing about the tests.
+    refused = mc.SuiteRun(1, 0, 0, [], compile_error=True, timed_out=False, seconds=1.0)
+    verdict, _ = mc.classify(refused, "FIELD_DEFAULT")
+    check("a refusal is set aside, not killed", verdict == "SET ASIDE", verdict)
+
+
 @case("nothing inside a `#[cfg(test)]` block is offered as a candidate")
 def _() -> None:
     source = (
@@ -225,6 +353,12 @@ ALL_OPERATORS_SOURCE = (
     "        None => 0,\n"  # 15
     "    }\n"  # 16
     "}\n"  # 17
+    "#[serde(default)]\n"  # 18
+    "pub fn literal(a: u8) -> Pair {\n"  # 19
+    "    Pair {\n"  # 20
+    "        total: a + 1,\n"  # 21
+    "    }\n"  # 22
+    "}\n"  # 23
 )
 
 # The operator names `generate` is expected to emit for ALL_OPERATORS_SOURCE.
@@ -237,11 +371,13 @@ EXPECTED_OPERATORS = {
     "CALL_DEFAULT",
     "CMP_FLIP",
     "ENTRY_OVERWRITE",
+    "FIELD_DEFAULT",
     "FN_BODY_DEFAULT",
     "GUARD_FALSE",
     "GUARD_TRUE",
     "LOGIC_FLIP",
     "ORD_RELAX",
+    "SERDE_ARG_DROP",
     "TRY_DEFAULT",
 }
 
@@ -250,7 +386,7 @@ EXPECTED_OPERATORS = {
 def _() -> None:
     # The gate's own defect, one level in: four of its operators had no case here
     # at all, so `op_token_swap` could be deleted outright with this file green.
-    got = mc.generate("src/x.rs", ALL_OPERATORS_SOURCE, set(range(18)))
+    got = mc.generate("src/x.rs", ALL_OPERATORS_SOURCE, set(range(24)))
     emitted = {m.operator for m in got}
     check("no operator missing", EXPECTED_OPERATORS <= emitted, sorted(EXPECTED_OPERATORS - emitted))
     check("no operator unexpected", emitted <= EXPECTED_OPERATORS, sorted(emitted - EXPECTED_OPERATORS))
@@ -261,9 +397,14 @@ def _() -> None:
     # The claim in the module docstring, pinned.  A mutant with no probe is
     # reported unmeasured, and an unmeasured survivor used to print under a
     # header asserting the tests execute its line.
-    got = mc.generate("src/x.rs", ALL_OPERATORS_SOURCE, set(range(18)))
+    got = mc.generate("src/x.rs", ALL_OPERATORS_SOURCE, set(range(24)))
     check("some mutants to check", len(got) >= len(EXPECTED_OPERATORS), len(got))
     for m in got:
+        if m.operator in mc.NO_PROBE_REASON:
+            # The one exception, which has to say why rather than fall through
+            # to "this operator built no probe".
+            check(f"{m.operator} offers no probe", m.probe is None, m.probe)
+            continue
         check(f"{m.operator} has a probe", m.probe is not None, m.one_line_before())
         check(
             f"{m.operator}'s probe panics",
@@ -1243,7 +1384,9 @@ mod tests {
 # it and the survivor's reachability genuinely cannot be measured.  A method
 # chain used to be the example here and is no longer one: `_closure_body_probe`
 # reaches it, which is the point of that function.  `total` is asserted on, which
-# kills the whole-body swap; `same` is not, so the token swap survives.
+# kills the whole-body swap; `same` is not, so the token swap survives.  So does
+# FIELD_DEFAULT on `same`, which carries its own probe wrapping the value: that
+# one is measured, and lands UNPINNED beside the unmeasured token swap.
 CRATE_UNPROBEABLE = """pub struct Pair {
     pub same: bool,
     pub total: usize,
@@ -1506,6 +1649,11 @@ def _() -> None:
             out[-3000:],
         )
         check("the reason is printed", "not in statement position" in out, out[-2000:])
+        check(
+            "the field's own default is measured, and UNPINNED",
+            tier_of_operator(out, "describe", "FIELD_DEFAULT") == "UNPINNED",
+            out[-3000:],
+        )
         check("an unmeasured survivor fails the job", code == 1, f"exit {code}\n{out[-3000:]}")
         check(
             "and the failure line counts it",
@@ -1514,10 +1662,13 @@ def _() -> None:
         )
         # The way past it is the registry, the same door a measured equivalent uses.
         keys = [ln.split("key:")[1].strip() for ln in out.splitlines() if "key:" in ln]
-        check("a key is printed to paste", len(keys) == 1, keys)
+        check("a key is printed to paste for each survivor", len(keys) == 2, keys)
         (root / "scripts").mkdir(exist_ok=True)
         (root / "scripts" / "mutation-coverage-equivalents.txt").write_text(
-            f"{keys[0]}\tsrc/lib.rs\tdescribe\tCMP_FLIP\t2026-08-20\tfixture ruling\n"
+            "".join(
+                f"{key}\tsrc/lib.rs\tdescribe\tsurvivor\t2026-08-20\tfixture ruling\n"
+                for key in keys
+            )
         )
         code, out = run_gate(root, "--quiet")
         check("a dated ruling clears it", code == 0, f"exit {code}\n{out[-3000:]}")
