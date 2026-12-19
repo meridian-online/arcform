@@ -478,3 +478,116 @@ fn a_run_arc_cannot_place_in_the_data_folder_is_refused_before_any_step() {
     assert!(stderr.contains(&marker.display().to_string()), "{stderr}");
     assert!(!blocked.join("ran").exists(), "no step ran");
 }
+
+// `arc registry run` of an entry whose `arcform.yaml` names no `db:` keeps the run's state
+// and its steps' tables in one database, the one in the data folder keyed to the entry's
+// folder in the registry cache: no `.duckdb` or `.wal` lands anywhere in the cache, the
+// table and the state rows are in that database, and a second run with nothing changed
+// skips both SQL steps against the same database. The index and the entry are filled in
+// the cache by hand, with a fresh fetch stamp, so the run fetches nothing; `HOME` points
+// into the fixture, and the developer's own `~/.arcform` gets no database for the entry.
+#[test]
+fn arc_registry_run_keeps_its_state_and_its_steps_tables_in_one_database_in_the_data_folder() {
+    let fx = Fixture::new();
+    let home = fx.root.path().join("home");
+    let cache = fx.root.path().join("registry");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&cache).unwrap();
+
+    std::fs::write(
+        cache.join("index.yaml"),
+        "version: 1
+entries:
+  - name: tally
+    pillar: practical
+    summary: Three rows, counted
+    repo_url: https://example.invalid/registry
+    repo_path: practical/tally
+    current_version: v1.0
+    sources: []
+",
+    )
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(cache.join("index.yaml.fetched"), format!("{now}\n")).unwrap();
+    let entry = cache.join("tally").join("v1.0");
+    std::fs::create_dir_all(&entry).unwrap();
+    // Two table-building steps and no file output: `arc registry run` runs in the caller's
+    // working directory, not the entry's folder, so a relative file a step writes is a
+    // separate question from where the database is.
+    std::fs::write(
+        entry.join("arcform.yaml"),
+        "name: tally\nsteps:\n  - name: load\n    sql: models/load.sql\n  - name: count\n    sql: models/count.sql\n",
+    )
+    .unwrap();
+    for (path, body) in &TALLY_FILES[..2] {
+        let path = entry.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    let steps = ["load", "count"];
+
+    let data = home.join(".arcform").join("db");
+    let registry_run = || {
+        let mut cmd = fx.command(fx.root.path(), &["registry", "run", "tally"]);
+        cmd.env("HOME", &home)
+            .env("ARCFORM_REGISTRY_CACHE", &cache)
+            .env(
+                "ARCFORM_REGISTRY_INDEX",
+                "https://example.invalid/registry.yaml",
+            )
+            .env_remove("ARCFORM_DB_DIR");
+        let out = ok(cmd.output().expect("spawn arc"), "arc registry run tally");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let first = registry_run();
+    for step in steps {
+        assert_eq!(step_outcome(&first, step), "ran", "{step}:\n{first}");
+    }
+
+    assert_eq!(
+        databases_under(&cache),
+        Vec::<PathBuf>::new(),
+        "no database file anywhere in the registry cache"
+    );
+    let db = expected_db(&data, &entry, "tally");
+    assert!(db.is_file(), "the database at {}", db.display());
+    assert_eq!(
+        databases_under(&data),
+        vec![db.clone()],
+        "one database in the data folder"
+    );
+    assert_eq!(query(&db, "SELECT c FROM n"), "3", "the steps' table");
+    assert_eq!(
+        query(
+            &db,
+            "SELECT string_agg(step_name, ',' ORDER BY step_name) FROM _arcform_state"
+        ),
+        "count,load",
+        "the run's state, in the database that holds the steps' tables"
+    );
+
+    let second = registry_run();
+    for step in steps {
+        assert_eq!(
+            step_outcome(&second, step),
+            "skip: hash_clean",
+            "{step} on a second run with nothing changed:\n{second}"
+        );
+    }
+    assert_eq!(databases_under(&cache), Vec::<PathBuf>::new());
+    assert_eq!(databases_under(&data), vec![db]);
+
+    if let Some(real_home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let real = expected_db(&real_home.join(".arcform").join("db"), &entry, "tally");
+        assert!(
+            !real.parent().unwrap().exists(),
+            "nothing under the real ~/.arcform for the entry: {}",
+            real.display()
+        );
+    }
+}
