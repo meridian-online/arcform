@@ -119,10 +119,17 @@ SET ASIDE is not a tier of survivors.  A mutation from ARM_DELETE or ARM_WIDEN
 that the compiler refuses has tested nothing: deleting an arm can leave a match
 that is not exhaustive, and widening a pattern can drop a binding the arm uses.
 It is counted on a line of its own and listed, and it neither counts as killed
-nor fails the job.  The other operators still count a compiler refusal as a kill.
+nor fails the job.  The other operators still count a compiler refusal as a kill,
+but the report counts kills by a test, by the compiler and by a timeout apart, so
+a reader can tell a green earned by the tests from one earned by the type checker.
 Those two reasons are the refusals meant here.  An arm is found from its first
 token, a leading string, char or raw-string literal included, so a literal-led
 arm's widening is not refused over text the gate itself built.
+
+WHAT THE GREEN WAS EARNED UNDER.  The suite covers different code on different
+machines.  The report prints whether `uv` is on PATH and which DuckDB library the
+build links, and the baseline's ignored count beside passed and failed: a test
+that needs a missing tool is #[ignore]d, so it is counted there and not as a pass.
 
 Exit codes: 0 clean · 1 at least one UNPINNED or UNPROBED survivor, or under
 --strict an UNREACHED one · 2 usage · 3 the harness could not run (no baseline,
@@ -403,6 +410,7 @@ class Mutant:
     detail: str = ""
     reached: str = ""  # "yes" | "no" | "not probed" | "" (not a survivor)
     probe_note: str = ""  # why the probe could not answer, when it could not
+    killed_by: str = ""  # "test" | "compiler" | "timeout" | "" (not killed)
     key: str = field(default="", init=False)
 
     def __post_init__(self) -> None:
@@ -1394,7 +1402,9 @@ class Harness(Exception):
 # Running the suite
 # --------------------------------------------------------------------------- #
 
-TEST_RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed", re.M)
+TEST_RESULT = re.compile(
+    r"^test result: \w+\. (\d+) passed; (\d+) failed(?:; (\d+) ignored)?", re.M
+)
 FAILED_TEST = re.compile(r"^---- (\S+) stdout ----", re.M)
 FAILURE_LIST = re.compile(r"^failures:\n((?:    \S+\n)+)", re.M)
 # The end of one failing test's captured output: the next test's header, or the
@@ -1433,6 +1443,10 @@ class SuiteRun:
     # Each failing test's captured output, by name: the panic message a red
     # baseline repeats, so a failure seen once in CI can be read, not only named.
     failure_output: dict[str, str] = field(default_factory=dict)
+    # Tests libtest reported as ignored.  A test that needs a tool the machine
+    # lacks is #[ignore]d rather than returning early, so this is where a green
+    # earned by skipping shows: a skip that returned early would be in `passed`.
+    ignored: int = 0
 
 
 def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
@@ -1457,6 +1471,7 @@ def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
     seconds = time.monotonic() - started
     passed = sum(int(m.group(1)) for m in TEST_RESULT.finditer(out))
     failed = sum(int(m.group(2)) for m in TEST_RESULT.finditer(out))
+    ignored = sum(int(m.group(3) or 0) for m in TEST_RESULT.finditer(out))
     names = FAILED_TEST.findall(out)
     if not names:
         m = FAILURE_LIST.search(out)
@@ -1472,6 +1487,7 @@ def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
         seconds=seconds,
         probe_fired=PROBE_MESSAGE in out,
         failure_output=failure_output(out),
+        ignored=ignored,
     )
 
 
@@ -1697,6 +1713,18 @@ def prioritise(mutants: list[Mutant]) -> list[Mutant]:
 # --------------------------------------------------------------------------- #
 
 
+def kill_cause(run: SuiteRun) -> str:
+    """What ended a run classify reads as KILLED: a test, the compiler or the
+    timeout.  Only a test's kill says the suite holds the line; the report counts
+    the three apart so a green earned by the type checker is not read as one
+    earned by tests."""
+    if run.timed_out:
+        return "timeout"
+    if run.compile_error:
+        return "compiler"
+    return "test"
+
+
 def classify(run: SuiteRun, operator: str = "") -> tuple[str, str]:
     if run.timed_out:
         return "KILLED", "the suite timed out"
@@ -1733,6 +1761,8 @@ def evaluate(
         finally:
             tree.restore()
         mutant.verdict, mutant.detail = classify(run, mutant.operator)
+        if mutant.verdict == "KILLED":
+            mutant.killed_by = kill_cause(run)
         if verbose:
             print(
                 f"  [{index + 1}/{min(len(mutants), max_mutants)}] "
@@ -1798,6 +1828,40 @@ def probe_reachability(
 # --------------------------------------------------------------------------- #
 
 
+DUCKDB_LIBRARIES = ("libduckdb.so", "libduckdb.dylib", "duckdb.dll")
+
+
+def environment(command: list[str]) -> list[tuple[str, str]]:
+    """What the suite had to run against, as (label, state) lines.
+
+    The same suite covers different code on different machines: a test that
+    needs `uv` is #[ignore]d and counted in the baseline's ignored total, and the
+    DuckDB library decides which DuckDB every test ran.  A report that leaves these out cannot say
+    what its green was earned under."""
+    uv = shutil.which("uv")
+    if "bundled-duckdb" in " ".join(command):
+        duckdb = "compiled in (bundled-duckdb)"
+    else:
+        lib_dir = os.environ.get("DUCKDB_LIB_DIR", "")
+        if not lib_dir:
+            duckdb = "DUCKDB_LIB_DIR unset: the linker's default search path"
+        else:
+            found = [n for n in DUCKDB_LIBRARIES if (Path(lib_dir) / n).is_file()]
+            duckdb = (
+                f"{Path(lib_dir) / found[0]}"
+                if found
+                else f"DUCKDB_LIB_DIR={lib_dir} holds no DuckDB library"
+            )
+    return [
+        ("uv", uv or "not on PATH"),
+        ("duckdb library", duckdb),
+    ]
+
+
+def baseline_line(baseline: SuiteRun) -> str:
+    return f"{baseline.passed} passed, {baseline.failed} failed, {baseline.ignored} ignored"
+
+
 def report(
     mutants: list[Mutant],
     skipped: list[Mutant],
@@ -1813,12 +1877,12 @@ def report(
     unprobed: list[Mutant] = []
     equivalent: list[Mutant] = []
     set_aside: list[Mutant] = []
-    killed = 0
+    killed: dict[str, int] = {"test": 0, "compiler": 0, "timeout": 0}
     for m in mutants:
         if m.verdict == "SET ASIDE":
             set_aside.append(m)
         elif m.verdict != "SURVIVED":
-            killed += 1
+            killed[m.killed_by or "test"] += 1
         elif m.key in rulings:
             equivalent.append(m)
         elif m.reached == "no":
@@ -1838,9 +1902,16 @@ def report(
     print("MUTATION COVERAGE")
     print("=" * 78)
     print(f"test command      {' '.join(command)}")
-    print(f"baseline          {baseline.passed} passed, {baseline.failed} failed")
+    for label, state in environment(command):
+        print(f"{label:<18}{state}")
+    print(f"baseline          {baseline_line(baseline)}")
+    if baseline.ignored:
+        print("                  (an ignored test holds nothing below; `cargo test -- --list --ignored` names them)")
     print(f"mutations run     {len(mutants)} in {elapsed / 60:.1f} min")
-    print(f"  killed          {killed}")
+    print(f"  killed          {sum(killed.values())}")
+    print(f"    by a test         {killed['test']}")
+    print(f"    by the compiler   {killed['compiler']} (a refusal says nothing of the tests)")
+    print(f"    by a timeout      {killed['timeout']}")
     print(f"  unpinned        {len(unpinned)}")
     print(f"  unreached       {len(unreached)}")
     print(f"  unprobed        {len(unprobed)}")
@@ -2117,6 +2188,8 @@ def main(argv: list[str] | None = None) -> int:
         feature_args, unknown_features = features_for(root, changed)
         command = ["cargo", "test", "--workspace", *feature_args]
         print(f"test command      {' '.join(command)}")
+        for label, state in environment(command):
+            print(f"{label:<18}{state}")
         if unknown_features:
             print(
                 "note              a changed line is behind "
@@ -2140,7 +2213,7 @@ def main(argv: list[str] | None = None) -> int:
             print("       A runner with nothing to run prints the same green as one")
             print("       that ran everything, so this is a harness fault, not a pass.")
             return 3
-        print(f"baseline          {baseline.passed} passed in {baseline.seconds:.0f}s")
+        print(f"baseline          {baseline_line(baseline)} in {baseline.seconds:.0f}s")
 
         tree = Tree(root)
         started = time.monotonic()
