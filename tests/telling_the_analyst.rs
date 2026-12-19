@@ -230,11 +230,19 @@ fn a_warned_run_posts_one_signed_v1_payload_the_receiver_verifies() {
         &[("ARC_NOTIFY_URL", &url), ("ARC_NOTIFY_SECRET", SECRET)],
     );
     assert_eq!(code, Some(0), "{stdout}\n{stderr}");
-    // What arc recorded of the delivery, read first, so a failure below says how the
+    // What arc recorded of the delivery, checked before the receiver is joined: a post
+    // that never arrived would leave the receiver waiting, and a failure says how the
     // post went as arc saw it, beside arc's own stderr.
     let (record, text) = read_record(dir.path());
     let seen = format!("arc recorded {}\n{stderr}", record["run"]["notify"]);
-    let received = handle.join().unwrap();
+    assert_eq!(
+        record["run"]["notify"],
+        serde_json::json!({ "delivered": true, "attempts": 1, "status": 200 }),
+        "{seen}"
+    );
+    let received = handle
+        .join()
+        .unwrap_or_else(|e| panic!("the receiver failed ({e:?})\n{seen}"));
     assert_eq!(received.len(), 1, "{seen}");
     let request = &received[0];
 
@@ -275,11 +283,6 @@ fn a_warned_run_posts_one_signed_v1_payload_the_receiver_verifies() {
     assert!(
         !body.contains("11-1"),
         "the payload carries a data row: {body}"
-    );
-    assert_eq!(
-        record["run"]["notify"],
-        serde_json::json!({ "delivered": true, "attempts": 1, "status": 200 }),
-        "{seen}"
     );
     assert_never_names(&url, &[&stdout, &stderr, &text]);
 }
