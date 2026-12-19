@@ -10097,8 +10097,9 @@ fn ieee_crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// Decode a CP437 byte sequence (used by zip central directory entries when the UTF-8
-/// flag bit 11 is unset and no Unicode Path extra field applies).
+/// Decode a CP437 byte sequence (used for a zip central-directory name that is not
+/// valid UTF-8 and has no CRC-matching Unicode Path extra field, whatever the UTF-8
+/// flag says).
 fn decode_cp437(bytes: &[u8]) -> String {
     #[rustfmt::skip]
     const UPPER: [char; 128] = [
