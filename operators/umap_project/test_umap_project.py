@@ -4,9 +4,10 @@
 # ///
 """Cover the half of umap_project.py that decides, without running a projection.
 
-Everything this operator does at run time needs `uv`, umap-learn and DuckDB, and CI
-has none of them — so the end-to-end tests in `tests/umap_project.rs` skip there and
-the script's own lines are reached by nothing. That is why umap_project.py imports
+Everything this operator does at run time needs `uv`, umap-learn and DuckDB. The
+`operators` job has none of them, and the end-to-end tests in `tests/umap_project.rs`
+run only in ci.yml's build job, which installs `uv`; a machine without it reports
+them as ignored. That is why umap_project.py imports
 duckdb, numpy and umap INSIDE `main()` rather than at module scope: the decidable
 half above it — which column types can be placed on a map, how many features each
 contributes, and the SQL quoting that carries a column name into a query — imports
