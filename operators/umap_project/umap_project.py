@@ -210,8 +210,8 @@ def clamp_neighbors(requested: int, n_rows: int) -> int:
 
     Hoisted out of `main()` deliberately: `main()` imports umap, numpy and duckdb
     inside itself so this module stays importable on a machine with none of the three,
-    which is every routine CI runner. A clamp inline in `main()` is a clamp no runner
-    can test, and deleting it left the whole suite green.
+    as CI's `operators` job is. A clamp inline in `main()` would be reached only by the
+    slow end-to-end tests in the build job, and deleting it left the whole suite green.
     """
     return max(2, min(requested, n_rows - 1))
 
@@ -435,8 +435,9 @@ def describe_mismatch(stored: dict, current: dict) -> str | None:
     and both values so the caller can decide whether to fix the input or discard the fit.
 
     Hoisted out of `main()` alongside the classifier for the same reason: `main()` imports
-    umap, numpy and duckdb, so a check left inline is a check no routine CI runner can
-    execute. `test_umap_project.py` drives this one directly.
+    umap, numpy and duckdb, so a check left inline is reached only by the build job's
+    end-to-end tests. `test_umap_project.py` drives this one directly, with the standard
+    library alone.
     """
     if not isinstance(stored, dict) or "operator" not in stored:
         kind = type(stored).__name__
