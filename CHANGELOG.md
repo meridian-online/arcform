@@ -44,6 +44,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Removed
 
+- **Removed the GNU ld flag arc's build passed for `bundled-duckdb` on Linux.** The DuckDB crate (`libduckdb-sys` 1.20001.0, which arc pins) now keeps `duckdb_register_static_extensions` referenced itself, so GNU ld links the bundled DuckDB on aarch64 Linux without `-Wl,-u,duckdb_register_static_extensions`. A crate that links arcform's library with `bundled-duckdb` no longer needs that flag either.
 - **Removed the temporary compatible `manifest.json` writer from `ducklake_write@1`.** Now that every lake reader reads the DuckLake catalogue, run logs and readable copies directly, `ducklake_write@1` no longer accepts `manifest:` or `tables[].manifest_extra:` (both are refused as unknown fields at manifest load), writes no `manifest.json` on a live publish, and omits `manifest_written` from its step report.
 
 ## [0.3.0] - 2026-12-12
