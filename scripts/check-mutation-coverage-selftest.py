@@ -249,10 +249,22 @@ def _() -> None:
     )
     check("a comma inside a string is not a separator", by_line[5] == [""], by_line[5])
     check(
-        "the report names the type, not the function above it",
-        {m.function for m in got} == {"Record"},
-        {m.function for m in got},
+        "the report names the type and the field, not the function above it",
+        {m.start: m.function for m in got} == {1: "Record", 3: "Record.note", 5: "Record.id"},
+        {m.start: m.function for m in got},
     )
+    # The same attribute on two fields is the usual pattern, and the key holds
+    # no line number: without the field in the name the second was dropped.
+    twice = (
+        "pub struct Record {\n"
+        '    #[serde(skip_serializing_if = "Option::is_none")]\n'
+        "    pub a: Option<u8>,\n"
+        '    #[serde(skip_serializing_if = "Option::is_none")]\n'
+        "    pub b: Option<u8>,\n"
+        "}\n"
+    )
+    both = [m.start for m in mc.generate("src/x.rs", twice, set(range(6))) if m.operator == "SERDE_ARG_DROP"]
+    check("one mutant for each field's identical attribute", both == [1, 3], both)
     check("it offers no probe", all(m.probe is None for m in got), [m.probe for m in got])
     check("and says why", "SERDE_ARG_DROP" in mc.NO_PROBE_REASON, mc.NO_PROBE_REASON)
 
@@ -281,15 +293,17 @@ def _() -> None:
         "    Pair {\n"  # 18
         '        note: Some(format!("{n}")),\n'  # 19
         "        total: n + 1\n"  # 20
-        "        other: None,\n"  # 21
+        "    }; Pair {\n"  # 21
         "        n,\n"  # 22
         "        nested: Inner {\n"  # 23
-        "            ..Default::default()\n"  # 24
+        "            other: None,\n"  # 24
         "        },\n"  # 25
-        "    }\n"  # 26
-        "}\n"  # 27
+        "        chained: base\n"  # 26
+        "            .with(n),\n"  # 27
+        "    }\n"  # 28
+        "}\n"  # 29
     )
-    got = {m.start: m for m in mc.generate("src/x.rs", source, set(range(28))) if m.operator == "FIELD_DEFAULT"}
+    got = {m.start: m for m in mc.generate("src/x.rs", source, set(range(30))) if m.operator == "FIELD_DEFAULT"}
     check(
         "only the literal's own, non-trivial, one-line values",
         sorted(got) == [19, 20],
@@ -1661,15 +1675,40 @@ def _() -> None:
             out[-1000:],
         )
         # The way past it is the registry, the same door a measured equivalent uses.
-        keys = [ln.split("key:")[1].strip() for ln in out.splitlines() if "key:" in ln]
-        check("a key is printed to paste for each survivor", len(keys) == 2, keys)
-        (root / "scripts").mkdir(exist_ok=True)
-        (root / "scripts" / "mutation-coverage-equivalents.txt").write_text(
-            "".join(
-                f"{key}\tsrc/lib.rs\tdescribe\tsurvivor\t2026-08-20\tfixture ruling\n"
-                for key in keys
-            )
+        keys: dict[str, str] = {}
+        operator = ""
+        for ln in out.splitlines():
+            if "fn describe  [" in ln:
+                operator = ln.split("[")[1].split("]")[0]
+            elif "key:" in ln:
+                keys[operator] = ln.split("key:")[1].strip()
+        check(
+            "a key is printed to paste for each survivor",
+            sorted(keys) == ["CMP_FLIP", "FIELD_DEFAULT"],
+            keys,
         )
+        (root / "scripts").mkdir(exist_ok=True)
+        registry = root / "scripts" / "mutation-coverage-equivalents.txt"
+
+        def rule(*operators: str) -> None:
+            registry.write_text(
+                "".join(
+                    f"{keys[op]}\tsrc/lib.rs\tdescribe\t{op}\t2026-08-20\tfixture ruling\n"
+                    for op in operators
+                )
+            )
+
+        # The UNPINNED survivor ruled away, the UNPROBED one has to fail the
+        # job on its own: with both in the run, exit 1 above proves nothing
+        # about the unmeasured tier.
+        rule("FIELD_DEFAULT")
+        code, out = run_gate(root, "--quiet")
+        check(
+            "alone, an unmeasured survivor still fails the job",
+            code == 1 and tier_of_operator(out, "describe", "CMP_FLIP") == "UNPROBED",
+            f"exit {code}\n{out[-3000:]}",
+        )
+        rule("FIELD_DEFAULT", "CMP_FLIP")
         code, out = run_gate(root, "--quiet")
         check("a dated ruling clears it", code == 0, f"exit {code}\n{out[-3000:]}")
         check("and the ruling stays visible", "RULED EQUIVALENT" in out, out[-2000:])

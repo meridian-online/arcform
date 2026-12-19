@@ -1426,9 +1426,16 @@ def op_field_default(lines, masks, i, path, fn) -> list[Mutant]:
         return []
     last = columns[-1]
     value_end = last if line[last] == "," else last + 1
+    if line[last] != ",":
+        # With no comma the value ends the line only if the literal's `}` is
+        # next; otherwise it goes on, `.method()` on the line below, and only
+        # its head is on this one.
+        following = _first_code(lines, masks, i, last + 1)
+        if following is None or lines[following[0]][following[1]] != "}":
+            return []
     value_start = m.end()
     value = line[value_start:value_end].strip()
-    if not value or value in TRIVIAL_FIELD_VALUES or value.startswith(".."):
+    if not value or value in TRIVIAL_FIELD_VALUES:
         return []
     # A string value is masked, so the last code column can sit before it.
     if value_end <= value_start or not _balanced(line, mask, value_start, value_end):
@@ -1453,15 +1460,20 @@ def op_field_default(lines, masks, i, path, fn) -> list[Mutant]:
 
 _SERDE_ATTR = re.compile(r"^(\s*)#\[serde\(")
 _ITEM_NAME = re.compile(r"\b(?:struct|enum|union)\s+([A-Za-z_][A-Za-z0-9_]*)")
+_MEMBER_NAME = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:r#)?([A-Za-z_][A-Za-z0-9_]*)")
 
 
 def _attribute_item(lines: list[str], i: int) -> str:
-    """The type an attribute on line `i` belongs to, for the report.
+    """What an attribute on line `i` belongs to, for the report and the key.
 
     A container attribute is followed (past further attributes and doc comments)
-    by the `struct` or `enum` line itself; a field's or a variant's is not, and
-    belongs to the nearest one above.
+    by the `struct` or `enum` line itself, and is named for the type.  A field's
+    or a variant's is followed by the member, and is named `Type.member`: the
+    same attribute on two fields of one type is the usual pattern, and a name
+    that left the member out would give both one key, so `generate` would run
+    the first and drop the second as a duplicate.
     """
+    member = None
     for j in range(i + 1, min(i + 12, len(lines))):
         stripped = lines[j].lstrip()
         if not stripped.strip() or stripped.startswith(("#[", "//")):
@@ -1469,11 +1481,13 @@ def _attribute_item(lines: list[str], i: int) -> str:
         m = _ITEM_NAME.search(lines[j])
         if m:
             return m.group(1)
+        m = _MEMBER_NAME.match(lines[j])
+        member = m.group(1) if m else None
         break
     for j in range(i, -1, -1):
         m = _ITEM_NAME.search(lines[j])
         if m and not lines[j].lstrip().startswith("//"):
-            return m.group(1)
+            return f"{m.group(1)}.{member}" if member else m.group(1)
     return "<file scope>"
 
 
