@@ -633,8 +633,8 @@ jobs:
 
   # The release binary for aarch64 Linux, which the `bundled` job above does not build.
   # That target links with GNU ld, which resolves archives in order, where x86_64
-  # Linux links with rust-lld; build.rs carries the flag GNU ld needs to link the
-  # bundled DuckDB. Without this job a link failure there first shows on the tag.
+  # Linux links with rust-lld, so archive-order link failures in the bundled DuckDB
+  # show only here. Without this job such a failure first shows on the tag.
   bundled-aarch64-linux:
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 90
