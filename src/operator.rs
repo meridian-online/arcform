@@ -11980,9 +11980,8 @@ impl Operator for UmapProject {
 /// Split out of [`Operator::run`] rather than left inline, and the reason is that the
 /// projection needs a `uv` on PATH while the decision to attempt it does not. Inline,
 /// every one of these lines was reachable only through a test that runs Python — so on
-/// a machine without `uv`, which is every CI runner here, nothing checked that the
-/// script materialised at all, that `op@1` addressed the embedded bytes, or that an
-/// out-of-range knob stopped the step. As a function it is driven directly, argv and
+/// a machine without `uv`, nothing checked that the script materialised at all, that
+/// `op@1` addressed the embedded bytes, or that an out-of-range knob stopped the step. As a function it is driven directly, argv and
 /// all, by a test that spawns nothing.
 fn umap_project_invocation(cfg: &UmapProjectConfig, dir: &Path) -> Result<Vec<String>> {
     let input = dir.join(&cfg.input);
@@ -12236,8 +12235,8 @@ impl Operator for TextEmbed {
 
 /// Everything that has to be decided BEFORE `uv` is spawned: refuse a model that is
 /// not on disk, materialise the frozen script, and build the full argv. Split out for
-/// the same reason [`umap_project_invocation`] is — every CI runner here is a machine
-/// without `uv`, and this is the half of `run` such a machine can still drive.
+/// the same reason [`umap_project_invocation`] is — a machine without `uv` can still
+/// drive this half of `run`.
 fn text_embed_invocation(cfg: &TextEmbedConfig, dir: &Path) -> Result<Vec<String>> {
     let input = dir.join(&cfg.input);
     let extension = dir.join(&cfg.extension);
@@ -12635,8 +12634,8 @@ impl UvConfig {
 
 /// `uv run --with <dep>… --script <path> <arg>…` — every `--with` before `--script`,
 /// in the order the manifest wrote them, so the argv is a function of the config and
-/// nothing else. Factored out for the same reason [`text_embed_args`] is: every CI
-/// runner here is a machine without `uv`, and this is the half a runner can drive.
+/// nothing else. Factored out for the same reason [`text_embed_args`] is: a machine
+/// without `uv` can still drive this half.
 fn uv_op_args(script: &str, deps: &[String], args: &[String]) -> Vec<String> {
     let mut extra: Vec<String> = Vec::with_capacity(deps.len() * 2);
     for dep in deps {
@@ -15329,8 +15328,7 @@ out: build/records.jsonl
 
     /// What is handed to `uv`, decided without spawning it: the frozen script is
     /// materialised, it is named first, and the bytes on disk are the bytes `@1`
-    /// addresses. This is the half of `run` a machine with no `uv` can still check —
-    /// and every CI runner here is one.
+    /// addresses. This is the half of `run` a machine with no `uv` can still check.
     ///
     /// All three optional knobs are set here, to distinct non-default values, rather
     /// than left unset as an argv-builder test alone would: `umap_project_args_*`
