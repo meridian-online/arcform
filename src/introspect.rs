@@ -3024,6 +3024,53 @@ mod tests {
         );
     }
 
+    // A string outside `TryCastStringBool`'s set is a conversion error in DuckDB, so
+    // the statement writes nothing; the rule still answers on, the answer that forces
+    // staleness rather than certifying an artifact. Read as off, the step would be
+    // taken as writing one file.
+    #[test]
+    fn a_string_the_cast_refuses_leaves_per_thread_output_on() {
+        for s in ["maybe", "", "2", "on"] {
+            let value = duckdb_copy_option(&Some(ArgValue::String(s.to_string())));
+            assert_eq!(value, CopyOptionValue::String(s.to_string()));
+            assert_eq!(
+                copy_to_target_kind("out", &[("PER_THREAD_OUTPUT".to_string(), value)]),
+                AssetKind::Directory,
+                "PER_THREAD_OUTPUT '{s}' is read as on"
+            );
+        }
+    }
+
+    // A value that is not a literal is not something the rule can evaluate, so it
+    // leaves the option on: an expression, a bare word other than true or false, and
+    // an empty list each reach the arm that answers on.
+    #[test]
+    fn a_value_the_rule_cannot_evaluate_leaves_per_thread_output_on() {
+        let cases = [
+            (
+                ArgValue::Expression {
+                    text: "1 - 1".to_string(),
+                    quotes: false,
+                },
+                CopyOptionValue::Other,
+            ),
+            (
+                ArgValue::Identifier("off".to_string()),
+                CopyOptionValue::Other,
+            ),
+            (ArgValue::List(Vec::new()), CopyOptionValue::EmptyList),
+        ];
+        for (arg, expected) in cases {
+            let value = duckdb_copy_option(&Some(arg));
+            assert_eq!(value, expected);
+            assert_eq!(
+                copy_to_target_kind("out", &[("PER_THREAD_OUTPUT".to_string(), value.clone())]),
+                AssetKind::Directory,
+                "PER_THREAD_OUTPUT {value:?} is read as on"
+            );
+        }
+    }
+
     #[test]
     fn a_pivot_joined_to_another_table_is_not_read_as_its_first() {
         let read = read_by_duckdb(recorded_steps::PIVOT_JOIN);
