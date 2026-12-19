@@ -1934,6 +1934,14 @@ class SuiteRun:
     ignored: int = 0
 
 
+def caller_home() -> Path:
+    """The home the gate was started with, which the scratch homes stand in for."""
+    try:
+        return Path.home()
+    except RuntimeError as exc:
+        raise Harness(f"could not find the home directory: {exc}") from exc
+
+
 def scratch_environment(home: Path) -> dict[str, str]:
     """The caller's environment with HOME moved to `home`.
 
@@ -1945,7 +1953,7 @@ def scratch_environment(home: Path) -> dict[str, str]:
     where the real home puts them, or kept if the caller set them.
     """
     env = dict(os.environ)
-    real_home = Path.home()
+    real_home = caller_home()
     env.setdefault("CARGO_HOME", str(real_home / ".cargo"))
     env.setdefault("RUSTUP_HOME", str(real_home / ".rustup"))
     env["HOME"] = str(home)
@@ -1969,7 +1977,7 @@ def seed_scratch_home(home: Path) -> None:
     carried over, hard-linked where the file system allows: the rest of ~/.duckdb
     can hold stored secrets.
     """
-    source = Path.home() / ".duckdb" / "extensions"
+    source = caller_home() / ".duckdb" / "extensions"
     target = home / ".duckdb" / "extensions"
     try:
         if not source.is_dir():
@@ -2034,7 +2042,7 @@ def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
     try:
         home = Path(tempfile.mkdtemp(prefix="mutation-coverage-home-"))
     except OSError as exc:
-        raise Harness(f"could not make a scratch home under {tempfile.gettempdir()}: {exc}") from exc
+        raise Harness(f"could not make a scratch home: {exc}") from exc
     try:
         seed_scratch_home(home)
         try:

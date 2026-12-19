@@ -1263,6 +1263,36 @@ def _() -> None:
                 (run.passed, run.ignored),
             )
             check("the staged extension survives", installed.read_text() == "staged")
+            # No usable temporary folder, and no home to stand in for: both are
+            # setup errors (exit 3), never the survivor code a traceback gives.
+            shared, mc.tempfile.tempdir = mc.tempfile.tempdir, str(Path(tmp) / "absent")
+            try:
+                mc.run_suite(Path(tmp), [sys.executable, "-c", "pass"], 30)
+            except mc.Harness as exc:
+                check("a missing temporary folder says so", "scratch home" in str(exc), exc)
+            else:
+                check("a missing temporary folder is a setup error", False)
+            finally:
+                mc.tempfile.tempdir = shared
+            # Path.home's own descriptor, put back as it was found.
+            owner = next(c for c in Path.__mro__ if "home" in vars(c))
+            home_of = vars(owner)["home"]
+
+            def no_home() -> Path:
+                raise RuntimeError("Could not determine home directory.")
+
+            mc.Path.home = staticmethod(no_home)
+            try:
+                mc.run_suite(Path(tmp), [sys.executable, "-c", "pass"], 30)
+            except mc.Harness as exc:
+                check("an unknown home says so", "home directory" in str(exc), exc)
+            else:
+                check("an unknown home is a setup error", False)
+            finally:
+                if owner is Path:
+                    Path.home = home_of
+                else:
+                    del Path.home
             try:
                 mc.run_suite(Path(tmp), [str(Path(tmp) / "no-such-cargo")], 30)
             except mc.Harness as exc:
@@ -1287,7 +1317,11 @@ def _() -> None:
 
                 linked = mc._link_or_copy
                 mc._link_or_copy = unreadable
-                before = set(Path(tempfile.gettempdir()).glob("mutation-coverage-home-*"))
+                # Scratch homes go to a folder of this case's own, so another
+                # gate running beside it cannot look like a leak.
+                private = Path(tmp) / "scratch"
+                private.mkdir()
+                shared, mc.tempfile.tempdir = mc.tempfile.tempdir, str(private)
                 try:
                     mc.run_suite(Path(tmp), [sys.executable, "-c", "pass"], 30)
                 except mc.Harness as exc:
@@ -1296,8 +1330,9 @@ def _() -> None:
                     check("an unreadable extensions folder is a setup error", False)
                 finally:
                     mc._link_or_copy = linked
-                after = set(Path(tempfile.gettempdir()).glob("mutation-coverage-home-*"))
-                check("and leaves no scratch home behind", after <= before, after - before)
+                    mc.tempfile.tempdir = shared
+                left = list(private.iterdir())
+                check("and leaves no scratch home behind", not left, left)
             finally:
                 installed.parent.chmod(0o755)
             os.environ["CARGO_HOME"] = "/elsewhere/cargo"
