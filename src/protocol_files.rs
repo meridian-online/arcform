@@ -198,7 +198,7 @@ fn describe_unparsed_check(content: &str) -> String {
 /// Protocol's manifest (a non-runnable `engine:` or a connection's
 /// [`crate::connection::ConnectionType::passthrough_dialect`]) parses it as one
 /// query. Parses in memory without binding or running anything.
-fn not_a_check_in_dir(dir: &Path, content: &str) -> Option<String> {
+pub(crate) fn not_a_check_in_dir(dir: &Path, content: &str) -> Option<String> {
     let duckdb_reason = not_a_check(content)?;
     if content.contains('\0') {
         return Some(duckdb_reason);
