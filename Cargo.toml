@@ -112,7 +112,8 @@ regex = "1"
 # `deflate-flate2` (wires the flate2 inflate backend — already an arcform dep),
 # NOT plain `deflate` (a base meta-feature with no backend → runtime failure on
 # the compressed members). default-features OFF drops the bzip2/zstd/aes C backends.
-zip = { version = "6", default-features = false, features = ["deflate-flate2"] }
+# zip 9 or later: zip 6 carries advisories in ZipArchive::extract (arc never calls it).
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 # opendal_fetch (ingress): one operator, 40+ backends + built-in RetryLayer —
 # the s3://securelake / multi-store lever. HEAVY: +156 crates (tokio, hyper,
 # tower, reqwest, rustls) that the ureq http_fetch path needs none of. Feature-
