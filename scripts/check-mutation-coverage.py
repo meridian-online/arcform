@@ -1970,10 +1970,10 @@ def seed_scratch_home(home: Path) -> None:
     can hold stored secrets.
     """
     source = Path.home() / ".duckdb" / "extensions"
-    if not source.is_dir():
-        return
     target = home / ".duckdb" / "extensions"
     try:
+        if not source.is_dir():
+            return
         shutil.copytree(source, target, symlinks=True, copy_function=_link_or_copy)
     except OSError as exc:
         raise Harness(
@@ -2031,7 +2031,10 @@ def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
     it started, writing into the home after it was cleaned up.
     """
     started = time.monotonic()
-    home = Path(tempfile.mkdtemp(prefix="mutation-coverage-home-"))
+    try:
+        home = Path(tempfile.mkdtemp(prefix="mutation-coverage-home-"))
+    except OSError as exc:
+        raise Harness(f"could not make a scratch home under {tempfile.gettempdir()}: {exc}") from exc
     try:
         seed_scratch_home(home)
         proc = subprocess.Popen(

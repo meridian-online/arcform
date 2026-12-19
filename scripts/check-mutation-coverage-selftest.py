@@ -1275,7 +1275,12 @@ def _() -> None:
                 home = Path(json.loads(report.read_text())["HOME"])
                 check("a read-only extensions folder is still removed", not home.exists(), home)
                 check("and the caller's keeps its mode", installed.parent.stat().st_mode & 0o777 == 0o555)
-                installed.parent.chmod(0o000)
+                # A file that cannot be read, injected so the case holds as root.
+                def unreadable(src: str, dst: str) -> None:
+                    raise PermissionError(13, "Permission denied", src)
+
+                linked = mc._link_or_copy
+                mc._link_or_copy = unreadable
                 before = set(Path(tempfile.gettempdir()).glob("mutation-coverage-home-*"))
                 try:
                     mc.run_suite(Path(tmp), [sys.executable, "-c", "pass"], 30)
@@ -1283,6 +1288,8 @@ def _() -> None:
                     check("an unreadable one names its folder", "could not stage" in str(exc), exc)
                 else:
                     check("an unreadable extensions folder is a setup error", False)
+                finally:
+                    mc._link_or_copy = linked
                 after = set(Path(tempfile.gettempdir()).glob("mutation-coverage-home-*"))
                 check("and leaves no scratch home behind", after <= before, after - before)
             finally:
