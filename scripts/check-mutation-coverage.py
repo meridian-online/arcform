@@ -1694,9 +1694,9 @@ def line_ages(
     Read from `git blame` of the working tree, ranked by the branch's commits in
     `git rev-list` order.  A line blamed to no branch commit gets no age and sorts
     with the oldest.  Where blame cannot answer (no history, a file git does not
-    track) the file gets no ages, which puts it back on plain round-robin order:
-    the ordering is a preference, and a failure to compute it is not a reason to
-    refuse the run.
+    track) the file gets no ages, and its candidates run after every dated one;
+    when nothing can be dated the whole list is plain round-robin.  The ordering
+    is a preference, and a failure to compute it is not a reason to refuse the run.
     """
     try:
         commits = git(root, "rev-list", "--topo-order", f"{merge_base(root, base)}..HEAD").split()
@@ -2075,8 +2075,9 @@ def report(
         print()
         print("-" * 78)
         print(f"NOT CHECKED ({len(skipped)}) — the budget ran out before these")
-        print("Candidates run newest change first where git blame could date their lines, so\n"
-              "these are the oldest of those, then any it could not date.")
+        print("Listed in run order: newest change first where git blame dated the line,")
+        print("then older changes, then lines it could not date.  The budget can stop")
+        print("inside any of those, the newest included.")
         print("-" * 78)
         for m in skipped[:20]:
             print(f"  {m.path}:{m.start + 1}  fn {m.function}  [{m.operator}]")
