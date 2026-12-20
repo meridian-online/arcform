@@ -652,6 +652,26 @@ pub(crate) fn step_label_fault(value: &str) -> Option<&'static str> {
     }
 }
 
+/// Refuse a step or hook whose `stage:`, `group:` or one of whose `tags:` is not one
+/// line (see [`step_label_fault`]), naming it by `context` (`step 'load'`,
+/// `hooks.on_init`).
+fn check_step_labels(context: &str, step: &Step) -> Result<()> {
+    let labels = step
+        .stage
+        .iter()
+        .map(|stage| ("stage:", stage))
+        .chain(step.group.iter().map(|group| ("group:", group)))
+        .chain(step.tags.iter().map(|tag| ("a tag in tags:", tag)));
+    for (field, value) in labels {
+        if let Some(fault) = step_label_fault(value) {
+            return Err(Error::ManifestValidation(format!(
+                "{context}: {field} {value:?} {fault}; it must be one non-empty line"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Step {
     /// The step's stage as a reader groups it, and whether its author wrote it: the
     /// `stage:` it carries, one of the five stages lower-cased and any other trimmed,
@@ -1615,21 +1635,7 @@ impl Manifest {
                 )));
             }
 
-            // A stage, group or tag is one line, as a description is.
-            let labels = step
-                .stage
-                .iter()
-                .map(|stage| ("stage:", stage))
-                .chain(step.group.iter().map(|group| ("group:", group)))
-                .chain(step.tags.iter().map(|tag| ("a tag in tags:", tag)));
-            for (field, value) in labels {
-                if let Some(fault) = step_label_fault(value) {
-                    return Err(Error::ManifestValidation(format!(
-                        "step '{}': {field} {value:?} {fault}; it must be one non-empty line",
-                        step.name
-                    )));
-                }
-            }
+            check_step_labels(&format!("step '{}'", step.name), step)?;
 
             // Validate preconditions.
             for precondition in &step.preconditions {
@@ -1865,6 +1871,8 @@ impl Manifest {
 
         for (label, hook_opt) in &hook_entries {
             if let Some(hook) = hook_opt {
+                check_step_labels(label, hook)?;
+
                 // Hook must have sql xor command.
                 match (&hook.sql, &hook.command) {
                     (Some(_), Some(_)) => {
@@ -3529,13 +3537,18 @@ steps:
                 "a tag in tags:",
             ),
         ] {
-            let yaml = format!("name: p\nsteps:\n  - name: s\n    command: echo\n    {extra}\n");
-            match Manifest::from_yaml_str(&yaml) {
-                Err(Error::ManifestValidation(msg)) => {
-                    assert!(msg.contains(field), "{what}: {msg}");
-                    assert!(msg.contains("step 's'"), "{what}: {msg}");
+            let as_step = format!("name: p\nsteps:\n  - name: s\n    command: echo\n    {extra}\n");
+            let as_hook = format!(
+                "name: p\nsteps: []\nhooks:\n  on_init:\n    name: h\n    command: echo\n    {extra}\n"
+            );
+            for (yaml, named) in [(as_step, "step 's'"), (as_hook, "hooks.on_init")] {
+                match Manifest::from_yaml_str(&yaml) {
+                    Err(Error::ManifestValidation(msg)) => {
+                        assert!(msg.contains(field), "{what}: {msg}");
+                        assert!(msg.contains(named), "{what}: {msg}");
+                    }
+                    other => panic!("{what} on {named}: expected a refusal, got {other:?}"),
                 }
-                other => panic!("{what}: expected a refusal, got {other:?}"),
             }
         }
     }
