@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 153] = [
+const EXPORTED: [(&str, &str); 154] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -177,6 +177,7 @@ const EXPORTED: [(&str, &str); 153] = [
     ("CheckWithResult", "protocol_reading.rs"),
     ("check_operator_with", "protocol_reading.rs"),
     ("operator_catalog_names", "protocol_reading.rs"),
+    ("default_stage_for_operator", "protocol_reading.rs"),
     ("StatementReading", "protocol_reading.rs"),
     ("Declared", "protocol_reading.rs"),
     ("AssetReading", "protocol_reading.rs"),
@@ -2148,6 +2149,7 @@ fn exported_modules_declare_only_contracted_items() {
             "CheckWithResult",
             "check_operator_with",
             "operator_catalog_names",
+            "default_stage_for_operator",
             "StatementReading",
             "Declared",
             "AssetReading",

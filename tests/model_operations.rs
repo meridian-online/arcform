@@ -417,6 +417,9 @@ fn find_similar_runs_nearest_cross_table_and_pairwise_vector_modes() {
         name: "nearest_cross",
         arguments: &req_args,
         description: None,
+        stage: None,
+        group: None,
+        tags: &[],
     })
     .unwrap();
     assert_eq!(rendered.model, proto.model_of("nearest_cross"));

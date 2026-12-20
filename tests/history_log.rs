@@ -684,6 +684,9 @@ fn every_line_is_one_json_object_with_the_readme_keys_and_odd_names_read_back_as
         provenance: "a test".to_string(),
         description: None,
         extensions: Vec::new(),
+        stage: None,
+        group: None,
+        tags: Vec::new(),
     };
     record_step_with_history(&protocol.dir, &step, &history).unwrap();
 

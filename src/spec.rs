@@ -400,8 +400,8 @@ pub use crate::protocol_read::{
 pub use crate::protocol_reading::{
     AssetReading, CheckWithResult, Declared, OperatorRef, OperatorRole, OperatorRoles,
     OperatorStepAsset, OperatorStepAssets, ProtocolReading, ReadOptions, StatementReading,
-    StepKind, StepReading, WithFault, check_operator_with, operator_catalog_names, operator_roles,
-    read_protocol,
+    StepKind, StepReading, WithFault, check_operator_with, default_stage_for_operator,
+    operator_catalog_names, operator_roles, read_protocol,
 };
 pub use crate::record::{
     GENERATED_MARKER, OperationModel, OperationRequest, RecordedStep, amend_step_sql,

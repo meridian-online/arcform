@@ -1322,6 +1322,9 @@ mod tests {
             reads: &reads,
             arguments: &arguments,
             description: None,
+            stage: None,
+            group: None,
+            tags: &[],
         })?;
         // Strip the two header lines (`-- generated:` and `-- operation:`) so
         // assertions inspect the SQL body directly.
@@ -1445,6 +1448,9 @@ mod tests {
                 reads: &reads,
                 arguments: &arguments,
                 description: None,
+                stage: None,
+                group: None,
+                tags: &[],
             })
             .unwrap()
             .notes

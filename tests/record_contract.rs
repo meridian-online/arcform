@@ -71,6 +71,9 @@ fn tide_capture() -> RecordedStep {
         provenance: "grid filter on tide_table (port = 'dover')".to_string(),
         description: None,
         extensions: Vec::new(),
+        stage: None,
+        group: None,
+        tags: Vec::new(),
     }
 }
 
@@ -137,6 +140,9 @@ fn a_second_recording_takes_the_next_number() {
         provenance: "grid filter on dover_tides (tide_m > 5.5)".to_string(),
         description: None,
         extensions: Vec::new(),
+        stage: None,
+        group: None,
+        tags: Vec::new(),
     };
     let (sql_rel, validated) = record_step(dir.path(), &second).expect("second records");
     assert_eq!(sql_rel, Path::new("models").join("02_spring_tides.sql"));
@@ -175,6 +181,9 @@ fn a_refused_promotion_leaves_manifest_and_models_untouched() {
         provenance: "duplicate".to_string(),
         description: None,
         extensions: Vec::new(),
+        stage: None,
+        group: None,
+        tags: Vec::new(),
     };
     match record_step(dir.path(), &duplicate) {
         Err(Error::ManifestValidation(msg)) => {
@@ -670,6 +679,9 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
         connection: None,
         extensions: Vec::new(),
         secrets: Vec::new(),
+        stage: None,
+        group: None,
+        tags: Vec::new(),
     });
     create_spec(&proto, &manifest).expect("the seed spec is created");
 
@@ -682,6 +694,9 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
             provenance: "table load of tides.csv".into(),
             description: None,
             extensions: Vec::new(),
+            stage: None,
+            group: None,
+            tags: Vec::new(),
         },
     )
     .expect("first promotion records");
@@ -699,6 +714,9 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
             provenance: "grid filter on tides (port = 'dover')".into(),
             description: None,
             extensions: Vec::new(),
+            stage: None,
+            group: None,
+            tags: Vec::new(),
         },
     )
     .expect("second promotion records");
@@ -729,6 +747,9 @@ fn recording_with_extensions_splices_sequence_and_preserves_every_other_byte() {
         provenance: "extension-backed operation".to_string(),
         description: Some("Extract XML rows".to_string()),
         extensions: vec!["fts".to_string(), "webbed".to_string()],
+        stage: None,
+        group: None,
+        tags: Vec::new(),
     };
 
     let (sql_rel, validated) = record_step(dir.path(), &step).expect("records with extensions");

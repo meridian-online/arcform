@@ -107,6 +107,9 @@ impl Case {
             name: self.name,
             arguments: &arguments,
             description: self.description,
+            stage: None,
+            group: None,
+            tags: &[],
         })
     }
 

@@ -1043,6 +1043,23 @@ pub enum SqlCmd {
         #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         description: Option<String>,
 
+        /// The step's analytical stage: `acquire`, `shape`, `join`, `model` or
+        /// `publish`, or another one-line name. Written on the step as `stage:`;
+        /// without it the step carries none.
+        #[arg(long, value_name = "STAGE", allow_hyphen_values = true)]
+        stage: Option<String>,
+
+        /// A name bundling the step with related steps inside its stage, such as
+        /// `ingest/countries`. Written on the step as `group:`; without it the step
+        /// carries none.
+        #[arg(long, value_name = "GROUP", allow_hyphen_values = true)]
+        group: Option<String>,
+
+        /// A short label on the step, such as `plumbing` (repeatable). Written on
+        /// the step under `tags:`, each once; without it the step carries none.
+        #[arg(long = "tag", value_name = "TAG", allow_hyphen_values = true)]
+        tags: Vec<String>,
+
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
         dir: PathBuf,
@@ -1181,6 +1198,23 @@ pub enum OperationCmd {
         #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         description: Option<String>,
 
+        /// The step's analytical stage: `acquire`, `shape`, `join`, `model` or
+        /// `publish`, or another one-line name. Written on the step as `stage:`;
+        /// without it the step carries none.
+        #[arg(long, value_name = "STAGE", allow_hyphen_values = true)]
+        stage: Option<String>,
+
+        /// A name bundling the step with related steps inside its stage, such as
+        /// `ingest/countries`. Written on the step as `group:`; without it the step
+        /// carries none.
+        #[arg(long, value_name = "GROUP", allow_hyphen_values = true)]
+        group: Option<String>,
+
+        /// A short label on the step, such as `plumbing` (repeatable). Written on
+        /// the step under `tags:`, each once; without it the step carries none.
+        #[arg(long = "tag", value_name = "TAG", allow_hyphen_values = true)]
+        tags: Vec<String>,
+
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
         dir: PathBuf,
@@ -1283,6 +1317,23 @@ pub enum OperatorCmd {
         /// step carries none.
         #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         description: Option<String>,
+
+        /// The step's analytical stage: `acquire`, `shape`, `join`, `model` or
+        /// `publish`, or another one-line name. Written on the step as `stage:`;
+        /// without it the step carries none.
+        #[arg(long, value_name = "STAGE", allow_hyphen_values = true)]
+        stage: Option<String>,
+
+        /// A name bundling the step with related steps inside its stage, such as
+        /// `ingest/countries`. Written on the step as `group:`; without it the step
+        /// carries none.
+        #[arg(long, value_name = "GROUP", allow_hyphen_values = true)]
+        group: Option<String>,
+
+        /// A short label on the step, such as `plumbing` (repeatable). Written on
+        /// the step under `tags:`, each once; without it the step carries none.
+        #[arg(long = "tag", value_name = "TAG", allow_hyphen_values = true)]
+        tags: Vec<String>,
 
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
@@ -4263,6 +4314,9 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
             name,
             args,
             description,
+            stage,
+            group,
+            tags,
             dir,
             json,
         } => {
@@ -4281,6 +4335,9 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
                 name: &name,
                 arguments: &arguments,
                 description: description.as_deref(),
+                stage: stage.as_deref(),
+                group: group.as_deref(),
+                tags: &tags,
             };
             operation_record(&dir, &request, &history, json, out)
         }
@@ -4326,6 +4383,9 @@ fn dispatch_operator(cmd: OperatorCmd, out: &mut impl Write) -> Result<()> {
             name,
             with,
             description,
+            stage,
+            group,
+            tags,
             dir,
         } => {
             let with: serde_json::Value = serde_json::from_str(&with).map_err(|e| {
@@ -4337,6 +4397,9 @@ fn dispatch_operator(cmd: OperatorCmd, out: &mut impl Write) -> Result<()> {
                 name: &name,
                 with: &with,
                 description: description.as_deref(),
+                stage: stage.as_deref(),
+                group: group.as_deref(),
+                tags: &tags,
             };
             operator_record(&dir, &request, &history, out)
         }
@@ -4491,6 +4554,9 @@ fn dispatch_sql(cmd: SqlCmd, out: &mut impl Write) -> Result<()> {
             sql,
             name,
             description,
+            stage,
+            group,
+            tags,
             dir,
         } => {
             let history = open_history()?;
@@ -4498,6 +4564,9 @@ fn dispatch_sql(cmd: SqlCmd, out: &mut impl Write) -> Result<()> {
                 sql: &sql,
                 name: &name,
                 description: description.as_deref(),
+                stage: stage.as_deref(),
+                group: group.as_deref(),
+                tags: &tags,
             };
             sql_record(&dir, &request, &history, out)
         }
@@ -6175,6 +6244,9 @@ mod tests {
             name: "big",
             arguments: &arguments,
             description: None,
+            stage: None,
+            group: None,
+            tags: &[],
         };
         let err =
             operation_record(&dir, &request, &history, false, &mut FailingWriter).unwrap_err();
@@ -6205,6 +6277,9 @@ mod tests {
                 sql,
                 name: "big",
                 description: None,
+                stage: None,
+                group: None,
+                tags: &[],
             };
             let err = sql_record(&dir, &request, &history, &mut FailingWriter).unwrap_err();
             assert!(err.to_string().contains("stdout is closed"), "{sql}: {err}");
@@ -6287,6 +6362,10 @@ mod tests {
                 depends_on: Declared::Absent,
                 produces: Declared::Absent,
                 connection: Some("app_db".to_string()),
+                stage: None,
+                stage_authored: false,
+                group: None,
+                tags: Vec::new(),
             }],
             assets: Vec::new(),
             warnings: Vec::new(),
@@ -6348,6 +6427,10 @@ mod tests {
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
                     connection: None,
+                    stage: None,
+                    stage_authored: false,
+                    group: None,
+                    tags: Vec::new(),
                 },
                 StepReading {
                     name: "load".to_string(),
@@ -6361,6 +6444,10 @@ mod tests {
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
                     connection: None,
+                    stage: None,
+                    stage_authored: false,
+                    group: None,
+                    tags: Vec::new(),
                 },
                 StepReading {
                     name: "patch".to_string(),
@@ -6377,6 +6464,10 @@ mod tests {
                     ]),
                     produces: Declared::Empty,
                     connection: None,
+                    stage: None,
+                    stage_authored: false,
+                    group: None,
+                    tags: Vec::new(),
                 },
                 StepReading {
                     name: "export".to_string(),
@@ -6394,6 +6485,10 @@ mod tests {
                     depends_on: Declared::Absent,
                     produces: Declared::Names(vec!["orders.parquet".to_string()]),
                     connection: None,
+                    stage: None,
+                    stage_authored: false,
+                    group: None,
+                    tags: Vec::new(),
                 },
                 StepReading {
                     name: "note".to_string(),
@@ -6407,6 +6502,10 @@ mod tests {
                     depends_on: Declared::Empty,
                     produces: Declared::Absent,
                     connection: None,
+                    stage: None,
+                    stage_authored: false,
+                    group: None,
+                    tags: Vec::new(),
                 },
                 StepReading {
                     name: "verify".to_string(),
@@ -6420,6 +6519,10 @@ mod tests {
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
                     connection: None,
+                    stage: None,
+                    stage_authored: false,
+                    group: None,
+                    tags: Vec::new(),
                 },
                 StepReading {
                     name: "count".to_string(),
@@ -6433,6 +6536,10 @@ mod tests {
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
                     connection: None,
+                    stage: None,
+                    stage_authored: false,
+                    group: None,
+                    tags: Vec::new(),
                 },
             ],
             assets: vec![

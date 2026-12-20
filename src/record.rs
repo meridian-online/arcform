@@ -126,6 +126,20 @@ pub struct RecordedStep {
     /// non-empty, and omitted otherwise so steps without extensions splice
     /// byte-identically to before.
     pub extensions: Vec<String>,
+
+    /// The step's `stage:`, or `None` for a step with none. One line, refused
+    /// otherwise; written as given, so `Acquire` stays `Acquire` in the manifest
+    /// and reads as the stage `acquire`.
+    pub stage: Option<String>,
+
+    /// The step's `group:`, or `None` for a step with none. One line, refused
+    /// otherwise.
+    pub group: Option<String>,
+
+    /// The step's `tags:`, each one line, or empty for a step with none. A tag
+    /// given twice is written once, in the order first given. Spliced as a YAML
+    /// sequence when non-empty, and omitted otherwise.
+    pub tags: Vec<String>,
 }
 
 /// Promote an exploration into the protocol at `dir`: write its SQL as a new
@@ -168,6 +182,7 @@ pub fn record_step(dir: &Path, step: &RecordedStep) -> Result<(PathBuf, Validate
     if let Some(description) = &step.description {
         valid_description(description)?;
     }
+    valid_labels(step.stage.as_deref(), step.group.as_deref(), &step.tags)?;
     crate::manifest::validate_step_extensions(
         &format!("step '{}'", step.name),
         true,
@@ -267,6 +282,13 @@ fn spliced(original: &str, step: &RecordedStep, sql_cited: &str) -> Result<Valid
                 description_scalar(description)
             ));
         }
+        push_labels(
+            &mut item,
+            indent,
+            step.stage.as_deref(),
+            step.group.as_deref(),
+            &step.tags,
+        );
         if !step.extensions.is_empty() {
             item.push_str(&format!("{indent}  extensions:\n"));
             for ext in &step.extensions {
@@ -517,6 +539,25 @@ fn reads_back(
             ),
         });
     }
+    if !last.is_some_and(|last| {
+        labels_read_back(
+            last,
+            step.stage.as_deref(),
+            step.group.as_deref(),
+            &step.tags,
+        )
+    }) {
+        return Err(Error::EditTarget {
+            path: "(stage)".to_string(),
+            detail: format!(
+                "the stage {:?}, group {:?} or tags {:?} do not record faithfully — spliced \
+                 into the manifest they read back as something other than themselves",
+                step.stage.as_deref().unwrap_or_default(),
+                step.group.as_deref().unwrap_or_default(),
+                step.tags
+            ),
+        });
+    }
     if last.map(|last| last.extensions.as_slice()) != Some(step.extensions.as_slice()) {
         return Err(Error::EditTarget {
             path: "(extensions)".to_string(),
@@ -578,6 +619,75 @@ fn description_scalar(description: &str) -> String {
     } else {
         format!("'{}'", description.replace('\'', "''"))
     }
+}
+
+/// Refuse a `stage:`, `group:` or tag the manifest would refuse: one that is not
+/// one line of text (see [`step_label_fault`](crate::manifest::step_label_fault)).
+/// Each refusal names the field and why.
+fn valid_labels(stage: Option<&str>, group: Option<&str>, tags: &[String]) -> Result<()> {
+    let labels = stage
+        .map(|stage| ("(stage)", "stage", stage))
+        .into_iter()
+        .chain(group.map(|group| ("(group)", "group", group)))
+        .chain(tags.iter().map(|tag| ("(tags)", "tag", tag.as_str())));
+    for (path, field, value) in labels {
+        if let Some(fault) = crate::manifest::step_label_fault(value) {
+            return Err(Error::EditTarget {
+                path: path.to_string(),
+                detail: format!("the {field} {value:?} {fault} — a step's {field} is one line"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// `tags`, each once, in the order first given: as the manifest reads a step's
+/// `tags:`.
+fn distinct_tags(tags: &[String]) -> Vec<&str> {
+    let mut seen = std::collections::HashSet::new();
+    tags.iter()
+        .map(String::as_str)
+        .filter(|tag| seen.insert(*tag))
+        .collect()
+}
+
+/// Push a recorded step's `stage:`, `group:` and `tags:` lines onto `item`, under
+/// a step whose `- ` sits at `indent`: each scalar as [`description_scalar`]
+/// writes it, the tags once each as a block sequence, and nothing for a field the
+/// step does not carry, so a step with none splices as it did before the fields
+/// existed.
+fn push_labels(
+    item: &mut String,
+    indent: &str,
+    stage: Option<&str>,
+    group: Option<&str>,
+    tags: &[String],
+) {
+    if let Some(stage) = stage {
+        item.push_str(&format!("{indent}  stage: {}\n", description_scalar(stage)));
+    }
+    if let Some(group) = group {
+        item.push_str(&format!("{indent}  group: {}\n", description_scalar(group)));
+    }
+    if !tags.is_empty() {
+        item.push_str(&format!("{indent}  tags:\n"));
+        for tag in distinct_tags(tags) {
+            item.push_str(&format!("{indent}    - {}\n", description_scalar(tag)));
+        }
+    }
+}
+
+/// Whether `last`, the step a splice reloaded, carries the `stage:`, `group:` and
+/// `tags:` that were asked for.
+fn labels_read_back(
+    last: &crate::manifest::Step,
+    stage: Option<&str>,
+    group: Option<&str>,
+    tags: &[String],
+) -> bool {
+    last.stage.as_deref() == stage
+        && last.group.as_deref() == group
+        && last.tags.iter().map(String::as_str).eq(distinct_tags(tags))
 }
 
 /// The step name, made safe for a filename: anything outside `[A-Za-z0-9_-]`
@@ -9470,6 +9580,13 @@ pub struct OperationRequest<'a> {
     pub arguments: &'a serde_json::Map<String, serde_json::Value>,
     /// The step's `description:`, or `None` for a step with none.
     pub description: Option<&'a str>,
+    /// The step's `stage:`, or `None` for a step with none (see
+    /// [`RecordedStep::stage`]).
+    pub stage: Option<&'a str>,
+    /// The step's `group:`, or `None` for a step with none.
+    pub group: Option<&'a str>,
+    /// The step's `tags:`, or empty for a step with none.
+    pub tags: &'a [String],
 }
 
 /// What [`record_operation`] recorded.
@@ -9597,12 +9714,16 @@ fn operation_model_for(op: &Operation, request: &OperationRequest) -> Result<Ope
         name,
         arguments,
         description,
+        stage,
+        group,
+        tags,
     } = *request;
     let (_, model, extensions) = op.model(on, reads, name, arguments)?;
     valid_step_name(name)?;
     if let Some(description) = description {
         valid_description(description)?;
     }
+    valid_labels(stage, group, tags)?;
     crate::manifest::validate_step_extensions(&format!("step '{name}'"), true, &extensions)?;
     // The splice the record path makes, onto a Protocol of no steps, so a name,
     // description, or extension list that would not read back as itself is
@@ -9613,6 +9734,9 @@ fn operation_model_for(op: &Operation, request: &OperationRequest) -> Result<Ope
         provenance: String::new(),
         description: description.map(str::to_string),
         extensions: extensions.clone(),
+        stage: stage.map(str::to_string),
+        group: group.map(str::to_string),
+        tags: tags.to_vec(),
     };
     spliced(
         "name: model\nsteps: []\n",
@@ -9677,6 +9801,9 @@ impl Operation {
             name,
             arguments,
             description,
+            stage,
+            group,
+            tags,
         } = *request;
         let (reads, contents, extensions) = self.model(on, reads, name, arguments)?;
         for table in reads.tables() {
@@ -9694,6 +9821,9 @@ impl Operation {
         let step = SqlStep {
             name,
             description,
+            stage,
+            group,
+            tags,
             contents: &contents,
             extensions: &extensions,
         };
@@ -10000,6 +10130,13 @@ pub(crate) struct OperatorRequest<'a> {
     pub(crate) with: &'a serde_json::Value,
     /// The step's `description:`, or `None` for a step with none.
     pub(crate) description: Option<&'a str>,
+    /// The step's `stage:`, or `None` for a step with none (see
+    /// [`RecordedStep::stage`]).
+    pub(crate) stage: Option<&'a str>,
+    /// The step's `group:`, or `None` for a step with none.
+    pub(crate) group: Option<&'a str>,
+    /// The step's `tags:`, or empty for a step with none.
+    pub(crate) tags: &'a [String],
 }
 
 /// How [`update_operator`] treats an existing step's `description:` key.
@@ -10097,12 +10234,16 @@ pub(crate) fn record_operator(
         name,
         with,
         description,
+        stage,
+        group,
+        tags,
     } = *request;
     validate_operator_with_ref(operator, with)?;
     valid_step_name(name)?;
     if let Some(description) = description {
         valid_description(description)?;
     }
+    valid_labels(stage, group, tags)?;
 
     let manifest_path = dir.join(MANIFEST_FILENAME);
     if !manifest_path.exists() {
@@ -10138,6 +10279,7 @@ pub(crate) fn record_operator(
                 description_scalar(description)
             ));
         }
+        push_labels(&mut item, indent, stage, group, tags);
         item
     };
     let steps_path = vec![PathPart::Key("steps".to_string())];
@@ -10163,6 +10305,7 @@ pub(crate) fn record_operator(
                 && last.op.as_deref() == Some(operator)
                 && last.with == wanted
                 && last.description.as_deref() == description
+                && labels_read_back(last, stage, group, tags)
         });
     if !faithful {
         return Err(Error::EditTarget {
@@ -10310,6 +10453,13 @@ pub(crate) struct SqlRequest<'a> {
     pub(crate) name: &'a str,
     /// The step's `description:`, or `None` for a step with none.
     pub(crate) description: Option<&'a str>,
+    /// The step's `stage:`, or `None` for a step with none (see
+    /// [`RecordedStep::stage`]).
+    pub(crate) stage: Option<&'a str>,
+    /// The step's `group:`, or `None` for a step with none.
+    pub(crate) group: Option<&'a str>,
+    /// The step's `tags:`, or empty for a step with none.
+    pub(crate) tags: &'a [String],
 }
 
 /// What [`record_sql`] recorded a statement as.
@@ -10328,6 +10478,13 @@ pub(crate) struct SqlStep<'a> {
     pub(crate) name: &'a str,
     /// The step's `description:`, or `None` for a step with none.
     pub(crate) description: Option<&'a str>,
+    /// The step's `stage:`, or `None` for a step with none (see
+    /// [`RecordedStep::stage`]).
+    pub(crate) stage: Option<&'a str>,
+    /// The step's `group:`, or `None` for a step with none.
+    pub(crate) group: Option<&'a str>,
+    /// The step's `tags:`, or empty for a step with none.
+    pub(crate) tags: &'a [String],
     /// The bytes of the model, written as given.
     pub(crate) contents: &'a str,
     /// DuckDB extensions declared on the step, or empty when none are needed.
@@ -10362,6 +10519,9 @@ pub(crate) fn record_sql(
         sql,
         name,
         description,
+        stage,
+        group,
+        tags,
     } = *request;
     if let Some((long_name, (on, reads, arguments))) = read_as_operation(sql)? {
         let operation = OperationRequest {
@@ -10371,6 +10531,9 @@ pub(crate) fn record_sql(
             name,
             arguments: &arguments,
             description,
+            stage,
+            group,
+            tags,
         };
         let Recorded { model, .. } = record_operation(dir, &operation, history)?;
         return Ok(SqlRecorded {
@@ -10382,6 +10545,9 @@ pub(crate) fn record_sql(
     let step = SqlStep {
         name,
         description,
+        stage,
+        group,
+        tags,
         contents: &contents,
         extensions: &[],
     };
@@ -10399,6 +10565,7 @@ pub(crate) fn record_sql_step(dir: &Path, step: &SqlStep) -> Result<(PathBuf, Va
     if let Some(description) = step.description {
         valid_description(description)?;
     }
+    valid_labels(step.stage, step.group, step.tags)?;
     crate::manifest::validate_step_extensions(
         &format!("step '{}'", step.name),
         true,
@@ -10410,6 +10577,9 @@ pub(crate) fn record_sql_step(dir: &Path, step: &SqlStep) -> Result<(PathBuf, Va
         provenance: String::new(),
         description: step.description.map(str::to_string),
         extensions: step.extensions.to_vec(),
+        stage: step.stage.map(str::to_string),
+        group: step.group.map(str::to_string),
+        tags: step.tags.to_vec(),
     };
     write_recorded(dir, &recorded, step.contents)
 }
@@ -11872,6 +12042,9 @@ mod tests {
             provenance: "test".to_string(),
             description: None,
             extensions: Vec::new(),
+            stage: None,
+            group: None,
+            tags: Vec::new(),
         };
         let error = record_step(dir, &step).expect_err("refused");
         assert!(
@@ -11963,6 +12136,9 @@ mod tests {
             provenance: "test".to_string(),
             description: Some("Keep the big ones".to_string()),
             extensions: Vec::new(),
+            stage: None,
+            group: None,
+            tags: Vec::new(),
         };
         let sql = "models/02_big.sql";
         let recorded =
@@ -12083,6 +12259,9 @@ mod tests {
                 provenance: "test".to_string(),
                 description: description.map(str::to_string),
                 extensions: Vec::new(),
+                stage: None,
+                group: None,
+                tags: Vec::new(),
             };
             match record_gated(dir.path(), &step) {
                 Err(Error::EditTarget { path, .. }) => assert_eq!(path, expected, "{what}"),
@@ -16219,6 +16398,9 @@ mod tests {
             name: "both",
             arguments: &arguments,
             description: None,
+            stage: None,
+            group: None,
+            tags: &[],
         };
         let op = operation_reading();
 
@@ -16729,6 +16911,9 @@ mod tests {
             sql: "SELECT * FROM orders WHERE id > 0",
             name: "big",
             description: Some("Orders worth keeping."),
+            stage: None,
+            group: None,
+            tags: &[],
         };
         let recorded = record_sql(&dir, &request, &history).unwrap();
         assert_eq!(recorded.model, Path::new("models/03_big.sql"));
@@ -16835,6 +17020,9 @@ mod tests {
             name: "sorted",
             arguments: &arguments,
             description: None,
+            stage: None,
+            group: None,
+            tags: &[],
         };
         let recorded = record_operation(&dir, &request, &history).unwrap();
         let file = dir.join(&recorded.model);
@@ -17864,6 +18052,9 @@ steps:
             provenance: "test op".to_string(),
             description: None,
             extensions: vec!["webbed".to_string()],
+            stage: None,
+            group: None,
+            tags: Vec::new(),
         };
         let (_, validated) = record_step(dir, &step).expect("record_step with extensions");
         let expected = "\
@@ -17895,6 +18086,9 @@ steps:
             provenance: "test op".to_string(),
             description: None,
             extensions: Vec::new(),
+            stage: None,
+            group: None,
+            tags: Vec::new(),
         };
         record_step(plain_root.path(), &plain).expect("record_step without extensions");
         let plain_disk =
@@ -17915,6 +18109,9 @@ steps:
                 provenance: "test".to_string(),
                 description: None,
                 extensions: bad_exts,
+                stage: None,
+                group: None,
+                tags: Vec::new(),
             };
             assert!(record_step(bad_root.path(), &bad_step).is_err());
             assert_eq!(
@@ -18005,6 +18202,9 @@ steps:
                 name: "out",
                 arguments: &args,
                 description: None,
+                stage: None,
+                group: None,
+                tags: &[],
             };
             let built = operation_model_for(&op, &req).expect("operation_model_for");
             assert_eq!(built.extensions, expected_exts, "format {fmt}");
@@ -18065,6 +18265,9 @@ steps:
             name: "step_b",
             arguments: &args_b,
             description: Some("Parse XML"),
+            stage: None,
+            group: None,
+            tags: &[],
         };
         let rec_b = op.record(&dir, &req_b, &history).expect("record with ext");
         assert_eq!(rec_b.extensions, vec!["webbed"]);
@@ -18090,6 +18293,9 @@ steps:
             name: "step_a",
             arguments: &args_a,
             description: None,
+            stage: None,
+            group: None,
+            tags: &[],
         };
         let rec_a = op
             .record(&dir, &req_a, &history)
@@ -18410,6 +18616,9 @@ steps:
             provenance: "test op".to_string(),
             description: None,
             extensions: vec!["webbed".to_string()],
+            stage: None,
+            group: None,
+            tags: Vec::new(),
         };
         record_step(dir, &step).expect("record");
         let manifest_before = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
@@ -18441,6 +18650,9 @@ steps:
             name: "export_orders",
             with: &with,
             description: Some("Write orders Parquet"),
+            stage: None,
+            group: None,
+            tags: &[],
         };
         let validated = record_operator(&dir, &req, &history).expect("op@1 records");
         let step = validated.manifest().steps.last().unwrap();
@@ -18456,6 +18668,9 @@ steps:
             name: "export_bad_ver",
             with: &with,
             description: None,
+            stage: None,
+            group: None,
+            tags: &[],
         };
         let err = record_operator(&dir, &bad_ver, &history).unwrap_err();
         assert!(err.to_string().contains("not satisfied"), "{err}");
@@ -18474,6 +18689,9 @@ steps:
             name: "fetch_api",
             with: &bad_dlt_with,
             description: None,
+            stage: None,
+            group: None,
+            tags: &[],
         };
         let err = record_operator(&dir, &bad_dlt, &history).unwrap_err();
         assert!(err.to_string().contains("base_url"), "{err}");
@@ -18495,6 +18713,9 @@ steps:
             name: "link",
             with: &bad_splink_with,
             description: None,
+            stage: None,
+            group: None,
+            tags: &[],
         };
         let err = record_operator(&dir, &bad_splink, &history).unwrap_err();
         assert!(err.to_string().contains("threshold"), "{err}");
@@ -18900,5 +19121,246 @@ steps:
         let m = Manifest::load(&dir).unwrap();
         assert_eq!(m.steps[1].with, serde_yaml::to_value(&next_b).ok());
         assert_eq!(m.steps[1].description, None);
+    }
+
+    // -------------------------------------- a recorded step's stage, group and tags
+
+    #[test]
+    fn a_sql_step_records_its_stage_group_and_tags_after_its_description() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("shop");
+        shop_of_two_tables(&dir);
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        let tags = [
+            "plumbing".to_string(),
+            "pre-join".to_string(),
+            "plumbing".to_string(),
+        ];
+        let request = SqlRequest {
+            sql: "SELECT * FROM orders ORDER BY id",
+            name: "sorted",
+            description: Some("Orders in id order."),
+            stage: Some("Shape"),
+            group: Some("ingest/orders"),
+            tags: &tags,
+        };
+        record_sql(&dir, &request, &history).unwrap();
+
+        let text = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
+        assert!(
+            text.ends_with(
+                "    description: Orders in id order.\n    stage: Shape\n    group: ingest/orders\n    tags:\n      - plumbing\n      - pre-join\n"
+            ),
+            "{text}"
+        );
+        let manifest = Manifest::load(&dir).unwrap();
+        let step = manifest.steps.last().unwrap();
+        assert_eq!(step.stage.as_deref(), Some("Shape"), "written as given");
+        assert_eq!(step.resolved_stage(), (Some("shape".to_string()), true));
+        assert_eq!(step.group.as_deref(), Some("ingest/orders"));
+        assert_eq!(step.tags, ["plumbing", "pre-join"]);
+    }
+
+    #[test]
+    fn an_operation_records_its_stage_group_and_tags_and_a_step_without_them_splices_as_before() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("shop");
+        shop_of_two_tables(&dir);
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        let reads = serde_json::Map::new();
+        let arguments = serde_json::json!({ "where": "id > 0" });
+        let arguments = arguments.as_object().unwrap();
+        let tags = ["key".to_string()];
+        let request = OperationRequest {
+            long_name: FILTER_ROWS,
+            on: Some("orders"),
+            reads: &reads,
+            name: "big",
+            arguments,
+            description: None,
+            stage: Some("join"),
+            group: Some("cities_join"),
+            tags: &tags,
+        };
+        record_operation(&dir, &request, &history).unwrap();
+        let plain = OperationRequest {
+            name: "bigger",
+            stage: None,
+            group: None,
+            tags: &[],
+            ..request
+        };
+        record_operation(&dir, &plain, &history).unwrap();
+
+        let text = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
+        assert!(
+            text.contains(
+                "  - name: big\n    sql: models/03_big.sql\n    stage: join\n    group: cities_join\n    tags:\n      - key\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("  - name: bigger\n    sql: models/04_bigger.sql\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_operator_records_its_stage_group_and_tags_and_reads_its_default_stage_without_one() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("proto");
+        std::fs::create_dir_all(&dir).unwrap();
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        std::fs::write(dir.join(MANIFEST_FILENAME), "name: shop\nsteps: []\n").unwrap();
+        let with = serde_json::json!({ "input": "orders", "dest": "build/orders.parquet" });
+        let tags = ["handoff".to_string()];
+        let request = OperatorRequest {
+            operator: "parquet_export@1",
+            name: "export_orders",
+            with: &with,
+            description: Some("Write orders Parquet"),
+            stage: Some("shape"),
+            group: Some("sec_entities"),
+            tags: &tags,
+        };
+        record_operator(&dir, &request, &history).unwrap();
+        let again_with = serde_json::json!({ "input": "orders", "dest": "build/again.parquet" });
+        let plain = OperatorRequest {
+            name: "export_again",
+            with: &again_with,
+            stage: None,
+            group: None,
+            tags: &[],
+            ..request
+        };
+        record_operator(&dir, &plain, &history).unwrap();
+
+        let manifest = Manifest::load(&dir).unwrap();
+        let [authored, defaulted] = &manifest.steps[..] else {
+            panic!("two steps");
+        };
+        assert_eq!(authored.resolved_stage(), (Some("shape".to_string()), true));
+        assert_eq!(authored.group.as_deref(), Some("sec_entities"));
+        assert_eq!(authored.tags, ["handoff"]);
+        assert_eq!(
+            defaulted.resolved_stage(),
+            (Some("publish".to_string()), false)
+        );
+        assert_eq!(defaulted.group, None);
+        assert!(defaulted.tags.is_empty());
+        let text = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
+        assert!(
+            text.contains("    description: Write orders Parquet\n    stage: shape\n    group: sec_entities\n    tags:\n      - handoff\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_stage_group_or_tag_that_is_not_one_line_is_refused_with_the_protocol_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("shop");
+        shop_of_two_tables(&dir);
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        let before = std::fs::read(dir.join(MANIFEST_FILENAME)).unwrap();
+        let blank = ["  ".to_string()];
+        let spanning = ["a\nb".to_string()];
+        for (what, stage, group, tags, path) in [
+            ("an empty stage", Some(""), None, &[][..], "(stage)"),
+            (
+                "a stage of two lines",
+                Some("acquire\n- name: x"),
+                None,
+                &[][..],
+                "(stage)",
+            ),
+            (
+                "a group with a control character",
+                None,
+                Some("a\u{7}b"),
+                &[][..],
+                "(group)",
+            ),
+            ("a blank tag", None, None, &blank[..], "(tags)"),
+            ("a tag of two lines", None, None, &spanning[..], "(tags)"),
+        ] {
+            let request = SqlRequest {
+                sql: "SELECT * FROM orders",
+                name: "copy",
+                description: None,
+                stage,
+                group,
+                tags,
+            };
+            match record_sql(&dir, &request, &history) {
+                Err(Error::EditTarget { path: got, .. }) => assert_eq!(got, path, "{what}"),
+                Err(other) => panic!("{what}: expected the {path} refusal, got {other}"),
+                Ok(_) => panic!("{what}: recorded"),
+            }
+            assert_eq!(std::fs::read(dir.join(MANIFEST_FILENAME)).unwrap(), before);
+            assert!(!dir.join("models/03_copy.sql").exists(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_stage_that_yaml_would_read_as_another_type_is_quoted_and_reads_back() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("shop");
+        shop_of_two_tables(&dir);
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        let tags = ["true".to_string(), "#1".to_string()];
+        let request = SqlRequest {
+            sql: "SELECT * FROM orders",
+            name: "copy",
+            description: None,
+            stage: Some("12"),
+            group: Some("a: b"),
+            tags: &tags,
+        };
+        record_sql(&dir, &request, &history).unwrap();
+        let manifest = Manifest::load(&dir).unwrap();
+        let step = manifest.steps.last().unwrap();
+        assert_eq!(step.stage.as_deref(), Some("12"));
+        assert_eq!(step.group.as_deref(), Some("a: b"));
+        assert_eq!(step.tags, ["true", "#1"]);
+    }
+
+    #[test]
+    fn reads_back_refuses_a_step_whose_stage_group_or_tags_differ() {
+        let manifest = |extra: &str| {
+            Manifest::from_yaml_str(&format!(
+                "name: shop\nsteps:\n  - name: big\n    sql: models/01_big.sql\n{extra}"
+            ))
+            .unwrap()
+        };
+        let step = RecordedStep {
+            name: "big".to_string(),
+            sql: String::new(),
+            provenance: String::new(),
+            description: None,
+            extensions: Vec::new(),
+            stage: Some("acquire".to_string()),
+            group: Some("g".to_string()),
+            tags: vec!["t".to_string(), "t".to_string()],
+        };
+        let sql = "models/01_big.sql";
+        let exact = "    stage: acquire\n    group: g\n    tags: [t]\n";
+        assert!(reads_back(&manifest(exact), 0, &step, sql).is_ok());
+        for (what, extra) in [
+            ("no stage", "    group: g\n    tags: [t]\n"),
+            (
+                "another group",
+                "    stage: acquire\n    group: h\n    tags: [t]\n",
+            ),
+            (
+                "another tag",
+                "    stage: acquire\n    group: g\n    tags: [u]\n",
+            ),
+            ("no tags", "    stage: acquire\n    group: g\n"),
+        ] {
+            match reads_back(&manifest(extra), 0, &step, sql) {
+                Err(Error::EditTarget { path, .. }) => assert_eq!(path, "(stage)", "{what}"),
+                other => panic!("{what}: got {other:?}"),
+            }
+        }
     }
 }

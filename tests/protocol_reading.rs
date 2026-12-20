@@ -987,3 +987,69 @@ fn duckdbs_reading_keeps_the_same_table_name_apart_across_connections() {
     // In the order the manifest declares them.
     assert_eq!(names, ["app_db", "warehouse", "local_crm"]);
 }
+
+#[test]
+fn each_step_carries_its_stage_group_and_tags_or_its_operators_stage() {
+    let root = tempfile::tempdir().unwrap();
+    write_protocol(
+        root.path(),
+        "name: staged
+steps:
+  - name: fetch
+    op: http_fetch@1
+    with: { url: 'https://example.com/a.csv', out: data/a.csv }
+  - name: fetch_again
+    op: http_fetch@1
+    with: { url: 'https://example.com/b.csv', out: data/b.csv }
+    stage: Shape
+    group: sources
+    tags: [plumbing, plumbing, raw]
+  - name: load
+    sql: load.sql
+",
+        &[("load.sql", "CREATE TABLE a AS SELECT 1 AS x;\n")],
+    );
+    let reading = read_protocol(root.path(), &default_options()).unwrap();
+
+    let fetch = step(&reading, "fetch");
+    assert_eq!(fetch.stage.as_deref(), Some("acquire"));
+    assert!(!fetch.stage_authored);
+    assert_eq!(fetch.group, None);
+    assert!(fetch.tags.is_empty());
+
+    let again = step(&reading, "fetch_again");
+    assert_eq!(again.stage.as_deref(), Some("shape"));
+    assert!(again.stage_authored);
+    assert_eq!(again.group.as_deref(), Some("sources"));
+    assert_eq!(again.tags, ["plumbing", "raw"]);
+
+    let load = step(&reading, "load");
+    assert_eq!(load.stage, None, "arc guesses no SQL step's stage");
+
+    // In JSON, a step says only what it has.
+    let json = serde_json::to_value(&reading).unwrap();
+    let steps = json["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["stage"], "acquire");
+    assert!(steps[0].get("stage_authored").is_none());
+    assert!(steps[0].get("group").is_none());
+    assert!(steps[0].get("tags").is_none());
+    assert_eq!(steps[1]["stage_authored"], true);
+    assert_eq!(steps[1]["tags"], serde_json::json!(["plumbing", "raw"]));
+    assert!(steps[2].get("stage").is_none());
+}
+
+#[test]
+fn the_default_stage_is_exported_for_every_catalogue_operator_a_step_can_be_grouped_by() {
+    use arcform::spec::{default_stage_for_operator, operator_catalog_names};
+    assert_eq!(default_stage_for_operator("http_fetch@1"), Some("acquire"));
+    assert_eq!(
+        default_stage_for_operator("finetype_validate"),
+        Some("publish")
+    );
+    assert_eq!(default_stage_for_operator("run_protocol"), None);
+    let staged = operator_catalog_names()
+        .into_iter()
+        .filter(|name| default_stage_for_operator(name).is_some())
+        .count();
+    assert!(staged >= 16, "{staged} operators have a default stage");
+}

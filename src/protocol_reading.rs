@@ -73,6 +73,20 @@ pub struct StepReading {
     /// step under a non-DuckDB `engine:`, the connection that engine stands for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
+    /// The step's analytical stage: its `stage:` (one of the five stages lower-cased,
+    /// any other as written), else for an `op:` step its operator's
+    /// [`default_stage_for_operator`], else none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// Whether `stage` is the step's own `stage:` rather than its operator's default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stage_authored: bool,
+    /// The step's `group:`, as written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// The step's `tags:`, each once, in the order first given.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// The kind of step as arc classifies it.
@@ -222,6 +236,16 @@ pub fn check_operator_with(op_ref: &str, with: &serde_json::Value) -> Result<Che
 /// Every operator name in the built-in operator catalogue, in catalogue order.
 pub fn operator_catalog_names() -> Vec<&'static str> {
     crate::operator::catalog_names()
+}
+
+/// The analytical stage an `op:` step of the operator `op_ref` (`name` or
+/// `name@<semver-req>`) takes when it carries no `stage:` of its own: `acquire`,
+/// `shape`, `model` or `publish`, or `None` for an operator whose step could be any
+/// stage (`run_protocol`) and for a name not in the catalogue. No operator defaults
+/// to `join`, and a `sql:`, `command:`, `check:` or `measure:` step has no default:
+/// arc does not guess what a step of the author's own SQL or commands is for.
+pub fn default_stage_for_operator(op_ref: &str) -> Option<&'static str> {
+    crate::operator::default_stage(op_ref)
 }
 
 /// Arc's reading of a single SQL statement within a step.
@@ -480,6 +504,7 @@ fn connection_descriptors(manifest: &Manifest, dir: &Path) -> Result<Vec<Connect
 }
 
 fn hook_reading(hook: &Step) -> StepReading {
+    let (stage, stage_authored) = hook.resolved_stage();
     StepReading {
         name: hook.name.clone(),
         kind: StepKind::Hook,
@@ -492,6 +517,10 @@ fn hook_reading(hook: &Step) -> StepReading {
         depends_on: Declared::Absent,
         produces: Declared::Absent,
         connection: None,
+        stage,
+        stage_authored,
+        group: hook.group.clone(),
+        tags: hook.tags.clone(),
     }
 }
 
@@ -514,6 +543,7 @@ fn build_step_reading(
     };
 
     let operator = step.op.as_deref().map(operator_ref);
+    let (stage, stage_authored) = step.resolved_stage();
     let statements = step_sql
         .map(|sql| build_statement_readings(step, sql))
         .unwrap_or_default();
@@ -545,6 +575,10 @@ fn build_step_reading(
         depends_on: declared_field(raw_step, "depends_on"),
         produces: declared_field(raw_step, "produces"),
         connection: None,
+        stage,
+        stage_authored,
+        group: step.group.clone(),
+        tags: step.tags.clone(),
     }
 }
 
