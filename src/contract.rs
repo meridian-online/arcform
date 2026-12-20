@@ -556,12 +556,42 @@ pub struct IoInfo {
     pub stderr_path: Option<String>,
 }
 
-/// Human-facing framing for a step — deferred (all `null`) in this phase.
+/// Human-facing framing for a step. `label` and `doc` are not yet written (always
+/// `null`); `stage`, `stage_authored`, `group` and `tags` come from the step.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Narrative {
     pub label: Option<String>,
+    /// The step's analytical stage: the `stage:` it carries (one of the five stages
+    /// lower-cased, any other as written), else its operator's default stage, else
+    /// `null`.
     pub stage: Option<String>,
     pub doc: Option<String>,
+    /// Whether `stage` is the step's own `stage:` rather than its operator's default.
+    /// Added under `b5/1`; absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stage_authored: bool,
+    /// The step's `group:`. Added under `b5/1`; absent when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// The step's `tags:`, each once, in the order first given. Added under `b5/1`;
+    /// absent when it has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+impl Narrative {
+    /// The framing a step's `stage:`, `group:` and `tags:` give it.
+    pub(crate) fn of_step(step: &Step) -> Self {
+        let (stage, stage_authored) = step.resolved_stage();
+        Narrative {
+            label: None,
+            stage,
+            doc: None,
+            stage_authored,
+            group: step.group.clone(),
+            tags: step.tags.clone(),
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1569,7 +1599,7 @@ fn build_step(
         io: IoInfo::default(),
         ingress_meta,
         report: outcome.report,
-        narrative: Narrative::default(),
+        narrative: Narrative::of_step(step),
         check: outcome.check,
         measure: outcome.measure,
         packs: outcome.packs,
@@ -3195,6 +3225,9 @@ steps:
                         label: Some(format!("label {secret}")),
                         stage: Some(format!("stage {secret}")),
                         doc: Some(format!("doc {secret}")),
+                        stage_authored: true,
+                        group: Some(format!("group {secret}")),
+                        tags: vec![format!("tag {secret}")],
                     },
                     check: None,
                     measure: None,
@@ -3316,6 +3349,77 @@ steps:
             loaded.steps[2].narrative.doc.as_deref(),
             Some("doc ***REDACTED***")
         );
+        assert_eq!(
+            loaded.steps[2].narrative.group.as_deref(),
+            Some("group ***REDACTED***")
+        );
+        assert_eq!(loaded.steps[2].narrative.tags, ["tag ***REDACTED***"]);
+        assert!(loaded.steps[2].narrative.stage_authored);
+    }
+
+    #[test]
+    fn a_steps_narrative_carries_its_stage_group_and_tags_and_an_old_record_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: test
+steps:
+  - name: fetch
+    op: http_fetch@1
+    with: { url: 'https://example.com/a.csv', out: data/a.csv }
+  - name: tidy
+    command: echo ok
+    stage: Join
+    group: cities_join
+    tags: [plumbing, pre-join]
+  - name: plain
+    command: echo ok
+",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let entry = |i: usize| {
+            build_step(
+                &manifest.steps[i],
+                dir.path(),
+                &graph,
+                &manifest,
+                &HashMap::new(),
+            )
+        };
+
+        let fetch = serde_json::to_value(entry(0)).unwrap();
+        assert_eq!(
+            fetch["narrative"],
+            serde_json::json!({ "label": null, "stage": "acquire", "doc": null }),
+            "an operator's default stage, with no `stage_authored`, `group` or `tags` key"
+        );
+        let tidy = serde_json::to_value(entry(1)).unwrap();
+        assert_eq!(
+            tidy["narrative"],
+            serde_json::json!({
+                "label": null,
+                "stage": "join",
+                "doc": null,
+                "stage_authored": true,
+                "group": "cities_join",
+                "tags": ["plumbing", "pre-join"],
+            })
+        );
+        let plain = serde_json::to_value(entry(2)).unwrap();
+        assert_eq!(
+            plain["narrative"],
+            serde_json::json!({ "label": null, "stage": null, "doc": null }),
+            "a step with none says what a record said before the fields existed"
+        );
+
+        // A narrative written before the fields existed reads with none of them.
+        let old: Narrative = serde_json::from_value(
+            serde_json::json!({ "label": null, "stage": null, "doc": null }),
+        )
+        .unwrap();
+        assert!(!old.stage_authored);
+        assert_eq!(old.group, None);
+        assert!(old.tags.is_empty());
     }
 
     #[test]

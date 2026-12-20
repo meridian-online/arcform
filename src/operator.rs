@@ -492,6 +492,35 @@ pub(crate) fn catalog_names() -> Vec<&'static str> {
     catalog().into_iter().map(|o| o.name()).collect()
 }
 
+/// The analytical stage an `op:` step of the operator `op_ref` (`name` or
+/// `name@<semver-req>`) takes when its author writes no `stage:`: one of
+/// [`CANONICAL_STAGES`](crate::manifest::CANONICAL_STAGES), or `None` for an
+/// operator whose step could be any stage and for a name not in the catalog.
+///
+/// No operator defaults to `join`: joining is what a `sql:` step does, and arc does
+/// not guess a SQL step's stage. `run_protocol` has none either, since the child
+/// Protocol it runs can do any stage's work. `every_catalog_operator_has_a_default_stage_or_a_reason`
+/// fails when an operator is added without a decision here.
+pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
+    let name = op_ref
+        .split_once('@')
+        .map_or(op_ref, |(name, _)| name)
+        .trim();
+    match name {
+        "http_fetch" | "opendal_fetch" | "html_link_discover" | "dlt" => Some("acquire"),
+        "archive_extract" | "uv" | "convert_charset" | "encrypt_column" => Some("shape"),
+        "splink" | "ydf" | "umap_project" | "text_embed" => Some("model"),
+        "parquet_export"
+        | "datapackage_describe"
+        | "finetype_validate"
+        | "frictionless_validate"
+        | "ducklake_write"
+        | "ducklake_publish"
+        | "lake_descriptor" => Some("publish"),
+        _ => None,
+    }
+}
+
 /// The JSON Schema (Draft 2020-12) for an operator's `with:` block, or `None` for a
 /// name not in the catalog.
 ///
@@ -2844,6 +2873,39 @@ mod with_schema_tests {
         assert!(internal.get("title").is_none());
         assert!(internal.get("sentence").is_none());
         assert!(internal.get("aliases").is_none());
+    }
+
+    #[test]
+    fn every_catalog_operator_has_a_default_stage_or_a_reason() {
+        // An operator whose step could be any stage, so arc gives it none, and the
+        // test-only probe a debug build lists when a test asks for it.
+        const NO_STAGE: [&str; 2] = ["run_protocol", "pack_probe"];
+        for name in catalog_names() {
+            if NO_STAGE.contains(&name) {
+                assert_eq!(default_stage(name), None, "`{name}` takes no stage");
+                continue;
+            }
+            let stage = default_stage(name).unwrap_or_else(|| {
+                panic!(
+                    "operator `{name}` is in the catalog with no default stage — add it to \
+                     `default_stage`, or to NO_STAGE with the reason its step could be any stage"
+                )
+            });
+            assert!(
+                crate::manifest::CANONICAL_STAGES.contains(&stage),
+                "`{name}` defaults to `{stage}`, which is not one of the five stages"
+            );
+            assert_ne!(stage, "join", "no operator joins: a `sql:` step does");
+        }
+    }
+
+    #[test]
+    fn a_default_stage_reads_a_versioned_reference_and_knows_no_unknown_operator() {
+        assert_eq!(default_stage("http_fetch@1"), Some("acquire"));
+        assert_eq!(default_stage("parquet_export@^1.0"), Some("publish"));
+        assert_eq!(default_stage("splink"), Some("model"));
+        assert_eq!(default_stage("archive_extract"), Some("shape"));
+        assert_eq!(default_stage("no_such_operator"), None);
     }
 
     #[test]

@@ -781,6 +781,9 @@ fn create_spec_serialises_directly_and_the_result_runs() {
         name: "hello".into(),
         sql: None,
         description: None,
+        stage: None,
+        group: None,
+        tags: Vec::new(),
         command: Some("printf 'hello\\n' > out.txt".into()),
         op: None,
         with: None,
@@ -812,4 +815,91 @@ fn create_spec_serialises_directly_and_the_result_runs() {
         Err(Error::SpecExists(path)) => assert!(path.ends_with(MANIFEST_FILENAME)),
         other => panic!("expected SpecExists, got {other:?}"),
     }
+}
+
+// ------------------------------------------------- a step's stage, group and tags
+
+/// A stage, group and tags added to a step of a commented spec land as the
+/// edits ask, every other byte is kept, and the step reads them back; removing
+/// them again gives back the spec as it was.
+#[test]
+fn a_stage_group_and_tags_round_trip_through_the_edit_path_keeping_every_other_byte() {
+    let original = "\
+# Fetch, then tidy.
+name: p
+steps:
+  # The source.
+  - name: fetch   # kept
+    command: echo fetch
+  - name: tidy
+    command: echo tidy
+";
+    let step = |i: usize| vec!["steps".into(), i.into()];
+    let added = apply_edits(
+        original,
+        &[
+            SpecEdit::Add {
+                path: step(0),
+                key: "stage".into(),
+                value: "acquire".into(),
+            },
+            SpecEdit::Add {
+                path: step(0),
+                key: "group".into(),
+                value: "sources".into(),
+            },
+            SpecEdit::Add {
+                path: step(0),
+                key: "tags".into(),
+                value: "[plumbing, raw]".into(),
+            },
+        ],
+    )
+    .expect("the edits apply and load");
+    let text = added.text();
+    assert!(
+        text.starts_with(
+            "# Fetch, then tidy.\nname: p\nsteps:\n  # The source.\n  - name: fetch   # kept\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("  - name: tidy\n    command: echo tidy\n"),
+        "{text}"
+    );
+    let fetch = &added.manifest().steps[0];
+    assert_eq!(fetch.stage.as_deref(), Some("acquire"));
+    assert_eq!(fetch.group.as_deref(), Some("sources"));
+    assert_eq!(fetch.tags, ["plumbing", "raw"]);
+
+    let removed = apply_edits(
+        text,
+        &[
+            SpecEdit::Delete {
+                path: [step(0), vec!["tags".into()]].concat(),
+            },
+            SpecEdit::Delete {
+                path: [step(0), vec!["group".into()]].concat(),
+            },
+            SpecEdit::Delete {
+                path: [step(0), vec!["stage".into()]].concat(),
+            },
+        ],
+    )
+    .expect("the deletions apply and load");
+    assert_eq!(removed.text(), original);
+
+    // The loader refuses a stage that is not one line, so the edit does too.
+    let refused = apply_edits(
+        original,
+        &[SpecEdit::Add {
+            path: step(1),
+            key: "stage".into(),
+            value: "''".into(),
+        }],
+    );
+    assert!(
+        matches!(&refused, Err(Error::ManifestValidation(msg)) if msg.contains("stage:")),
+        "{refused:?}"
+    );
 }

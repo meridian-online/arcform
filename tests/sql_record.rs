@@ -931,6 +931,119 @@ fn a_statement_recorded_with_dir_from_another_directory_leaves_the_bytes_it_leav
 
 // --------------------------------------------------------------------- mcp
 
+#[test]
+fn a_stage_group_and_tags_are_written_on_the_step_and_one_of_two_lines_is_refused() {
+    let protocol = Protocol::new();
+    ok(
+        &protocol.arc(&[
+            "sql",
+            "record",
+            BY_AMOUNT,
+            "--name",
+            "by_amount",
+            "--description",
+            "Orders over 100, largest first.",
+            "--stage",
+            "Shape",
+            "--group",
+            "orders",
+            "--tag",
+            "plumbing",
+            "--tag",
+            "plumbing",
+            "--tag",
+            "sorted",
+        ]),
+        "arc sql record --stage --group --tag",
+    );
+    assert!(
+        protocol.read("arcform.yaml").ends_with(
+            "  - name: by_amount\n    sql: models/02_by_amount.sql\n    \
+             description: Orders over 100, largest first.\n    stage: Shape\n    \
+             group: orders\n    tags:\n      - plumbing\n      - sorted\n"
+        ),
+        "{}",
+        protocol.read("arcform.yaml")
+    );
+
+    let refusing = Protocol::new();
+    let before = refusing.files();
+    refused(
+        &refusing.arc(&[
+            "sql",
+            "record",
+            BY_AMOUNT,
+            "--name",
+            "by_amount",
+            "--group",
+            "a\nb",
+        ]),
+        &["group", "spans lines"],
+    );
+    assert_eq!(
+        refusing.files(),
+        before,
+        "a refusal leaves the directory untouched"
+    );
+}
+
+/// The flags reach the step through `arc operation record` and `arc operator
+/// record` too, each of the three written as given.
+#[test]
+fn an_operation_and_an_operator_recorded_from_the_command_line_carry_their_stage_group_and_tags() {
+    let protocol = Protocol::new();
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "filter-rows",
+            "--on",
+            "orders",
+            "--name",
+            "big_orders",
+            "--arg",
+            "where=amount > 100",
+            "--stage",
+            "join",
+            "--group",
+            "orders",
+            "--tag",
+            "pre-join",
+        ]),
+        "arc operation record --stage --group --tag",
+    );
+    ok(
+        &protocol.arc(&[
+            "operator",
+            "record",
+            "parquet_export@1",
+            "--name",
+            "export_big",
+            "--with",
+            r#"{"input":"big_orders","dest":"build/big.parquet"}"#,
+            "--stage",
+            "shape",
+            "--group",
+            "handoff",
+            "--tag",
+            "mid-pipeline",
+        ]),
+        "arc operator record --stage --group --tag",
+    );
+    let manifest = protocol.read("arcform.yaml");
+    assert!(
+        manifest.contains(
+            "  - name: big_orders\n    sql: models/02_big_orders.sql\n    stage: join\n    group: orders\n    tags:\n      - pre-join\n"
+        ),
+        "{manifest}"
+    );
+    assert!(
+        manifest
+            .ends_with("    stage: shape\n    group: handoff\n    tags:\n      - mid-pipeline\n"),
+        "{manifest}"
+    );
+}
+
 #[cfg(feature = "mcp")]
 mod mcp {
     use std::io::Write;
@@ -1014,9 +1127,64 @@ mod mcp {
             .collect();
         required.sort_unstable();
         assert_eq!(required, ["name", "sql"]);
-        for key in ["sql", "name", "description", "dir"] {
+        for key in ["sql", "name", "description", "stage", "group", "dir"] {
             assert_eq!(schema["properties"][key]["type"], "string", "{key}");
         }
+        assert_eq!(schema["properties"]["tags"]["type"], "array");
+        assert_eq!(schema["properties"]["tags"]["items"]["type"], "string");
+    }
+
+    #[test]
+    fn the_tool_writes_the_stage_group_and_tags_the_command_writes_and_refuses_tags_not_a_list() {
+        let by_tool = Protocol::new();
+        let result = call(
+            &by_tool,
+            json!({
+                "sql": BY_AMOUNT,
+                "name": "by_amount",
+                "stage": "shape",
+                "group": "orders",
+                "tags": ["plumbing", "sorted"],
+            }),
+        );
+        assert_ne!(result["isError"], true, "{}", text(&result));
+        let by_command = Protocol::new();
+        ok(
+            &by_command.arc(&[
+                "sql",
+                "record",
+                BY_AMOUNT,
+                "--name",
+                "by_amount",
+                "--stage",
+                "shape",
+                "--group",
+                "orders",
+                "--tag",
+                "plumbing",
+                "--tag",
+                "sorted",
+            ]),
+            "arc sql record",
+        );
+        assert_eq!(
+            by_tool.read("arcform.yaml"),
+            by_command.read("arcform.yaml")
+        );
+
+        let refused = Protocol::new();
+        let before = refused.files();
+        let result = call(
+            &refused,
+            json!({ "sql": BY_AMOUNT, "name": "by_amount", "tags": "plumbing" }),
+        );
+        assert_eq!(result["isError"], true);
+        assert!(
+            text(&result).contains("`tags` must be an array of strings"),
+            "{}",
+            text(&result)
+        );
+        assert_eq!(refused.files(), before);
     }
 
     #[test]

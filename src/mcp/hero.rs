@@ -562,6 +562,7 @@ fn operation_record(args: &Value) -> ToolResult {
         Some(Value::String(description)) => Some(description.as_str()),
         Some(other) => return Err(format!("`description` must be a string, not {other}")),
     };
+    let Labels { stage, group, tags } = label_args(args)?;
     let history = open_history()?;
     let request = crate::record::OperationRequest {
         long_name: operation,
@@ -570,6 +571,9 @@ fn operation_record(args: &Value) -> ToolResult {
         name,
         arguments: &arguments,
         description,
+        stage,
+        group,
+        tags: &tags,
     };
     let recorded =
         crate::record::record_operation(&dir, &request, &history).map_err(|e| e.to_string())?;
@@ -635,6 +639,61 @@ fn optional_string<'a>(args: &'a Value, key: &str) -> std::result::Result<Option
     }
 }
 
+/// A step's `stage`, `group` and `tags`, as a record tool's arguments give them.
+struct Labels<'a> {
+    stage: Option<&'a str>,
+    group: Option<&'a str>,
+    tags: Vec<String>,
+}
+
+/// A step's [`Labels`] from a record tool's arguments: each absent or null for
+/// none, `stage` and `group` strings and `tags` an array of strings, refused by
+/// name otherwise.
+fn label_args(args: &Value) -> std::result::Result<Labels<'_>, String> {
+    let stage = optional_string(args, "stage")?;
+    let group = optional_string(args, "group")?;
+    let tags = match args.get("tags") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(tag) => Ok(tag.clone()),
+                other => Err(format!("each of `tags` must be a string, not {other}")),
+            })
+            .collect::<std::result::Result<_, _>>()?,
+        Some(other) => return Err(format!("`tags` must be an array of strings, not {other}")),
+    };
+    Ok(Labels { stage, group, tags })
+}
+
+/// The `stage`, `group` and `tags` properties every record tool's schema carries.
+fn label_properties() -> [(&'static str, Value); 3] {
+    [
+        (
+            "stage",
+            json!({ "type": "string", "description": "The step's analytical stage: acquire, shape, join, model or publish, or another one-line name. Left out, an operator step takes its operator's stage and any other step has none." }),
+        ),
+        (
+            "group",
+            json!({ "type": "string", "description": "A one-line name bundling the step with related steps inside its stage, such as `ingest/countries`." }),
+        ),
+        (
+            "tags",
+            json!({ "type": "array", "items": { "type": "string" }, "description": "Short one-line labels on the step, such as `plumbing`; each is written once." }),
+        ),
+    ]
+}
+
+/// `schema` with [`label_properties`] added to its `properties`.
+fn with_label_properties(mut schema: Value) -> Value {
+    if let Some(properties) = schema["properties"].as_object_mut() {
+        for (key, property) in label_properties() {
+            properties.insert(key.to_string(), property);
+        }
+    }
+    schema
+}
+
 /// The `dir` argument of a tool, defaulting to `.` (the server's working
 /// directory) when absent or null, and refused when it is not a string.
 fn dir_arg(args: &Value) -> std::result::Result<PathBuf, String> {
@@ -642,7 +701,7 @@ fn dir_arg(args: &Value) -> std::result::Result<PathBuf, String> {
 }
 
 fn operation_record_schema() -> Value {
-    json!({
+    with_label_properties(json!({
         "type": "object",
         "properties": {
             "operation": { "type": "string", "description": "The SQL operation's long name (e.g. filter-rows), an entry with `kind: \"operation\"` in operation_describe's listing; record operators (`kind: \"operator\"`) with operator_record." },
@@ -654,7 +713,7 @@ fn operation_record_schema() -> Value {
             "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
         },
         "required": ["operation", "name"]
-    })
+    }))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -686,12 +745,16 @@ fn operator_record(args: &Value) -> ToolResult {
         Some(Value::String(description)) => Some(description.as_str()),
         Some(other) => return Err(format!("`description` must be a string, not {other}")),
     };
+    let Labels { stage, group, tags } = label_args(args)?;
     let history = open_history()?;
     let request = crate::record::OperatorRequest {
         operator,
         name,
         with,
         description,
+        stage,
+        group,
+        tags: &tags,
     };
     crate::record::record_operator(&dir, &request, &history).map_err(|e| e.to_string())?;
     Ok(ToolOutput::json(json!({
@@ -701,7 +764,7 @@ fn operator_record(args: &Value) -> ToolResult {
 }
 
 fn operator_record_schema() -> Value {
-    json!({
+    with_label_properties(json!({
         "type": "object",
         "properties": {
             "operator": { "type": "string", "description": "The operator's name or versioned reference (e.g. `http_fetch` or `parquet_export@1`), as operator_describe lists them." },
@@ -711,7 +774,7 @@ fn operator_record_schema() -> Value {
             "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
         },
         "required": ["operator", "name", "with"]
-    })
+    }))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1074,11 +1137,15 @@ fn sql_record(args: &Value) -> ToolResult {
         Some(Value::String(description)) => Some(description.as_str()),
         Some(other) => return Err(format!("`description` must be a string, not {other}")),
     };
+    let Labels { stage, group, tags } = label_args(args)?;
     let history = open_history()?;
     let request = crate::record::SqlRequest {
         sql,
         name,
         description,
+        stage,
+        group,
+        tags: &tags,
     };
     let recorded =
         crate::record::record_sql(&dir, &request, &history).map_err(|e| e.to_string())?;
@@ -1095,7 +1162,7 @@ fn sql_record(args: &Value) -> ToolResult {
 }
 
 fn sql_record_schema() -> Value {
-    json!({
+    with_label_properties(json!({
         "type": "object",
         "properties": {
             "sql": { "type": "string", "description": "One SQL statement, as typed." },
@@ -1104,7 +1171,7 @@ fn sql_record_schema() -> Value {
             "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
         },
         "required": ["sql", "name"]
-    })
+    }))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

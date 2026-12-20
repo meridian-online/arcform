@@ -616,6 +616,86 @@ where
     Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
 }
 
+/// Deserialises a step's `tags:` as [`null_as_empty`] does, keeping each tag once, in
+/// the order first given.
+fn distinct_tags<'de, D>(d: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut seen = std::collections::HashSet::new();
+    Ok(null_as_empty(d)?
+        .into_iter()
+        .filter(|tag| seen.insert(tag.clone()))
+        .collect())
+}
+
+/// The five analytical stages a step's `stage:` names by default, in their order.
+pub(crate) const CANONICAL_STAGES: [&str; 5] = ["acquire", "shape", "join", "model", "publish"];
+
+/// Why `value` cannot be a step's `stage:`, `group:` or one of its `tags:`, or `None`
+/// when it can: it is one line of text, not blank, holding no line break (which YAML
+/// also reads in `\u{85}`, `\u{2028}` and `\u{2029}`) and no other control character.
+/// The manifest's validation and the record path both ask here, so the two refuse
+/// the same values.
+pub(crate) fn step_label_fault(value: &str) -> Option<&'static str> {
+    if value.trim().is_empty() {
+        Some("is empty")
+    } else if value
+        .chars()
+        .any(|c| matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'))
+    {
+        Some("spans lines")
+    } else if value.chars().any(char::is_control) {
+        Some("contains a control character")
+    } else {
+        None
+    }
+}
+
+/// Refuse a step or hook whose `stage:`, `group:` or one of whose `tags:` is not one
+/// line (see [`step_label_fault`]), naming it by `context` (`step 'load'`,
+/// `hooks.on_init`).
+fn check_step_labels(context: &str, step: &Step) -> Result<()> {
+    let labels = step
+        .stage
+        .iter()
+        .map(|stage| ("stage:", stage))
+        .chain(step.group.iter().map(|group| ("group:", group)))
+        .chain(step.tags.iter().map(|tag| ("a tag in tags:", tag)));
+    for (field, value) in labels {
+        if let Some(fault) = step_label_fault(value) {
+            return Err(Error::ManifestValidation(format!(
+                "{context}: {field} {value:?} {fault}; it must be one non-empty line"
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl Step {
+    /// The step's stage as a reader groups it, and whether its author wrote it: the
+    /// `stage:` it carries, one of the five stages lower-cased and any other trimmed,
+    /// else for an `op:` step its operator's default stage, else none.
+    pub(crate) fn resolved_stage(&self) -> (Option<String>, bool) {
+        if let Some(stage) = &self.stage {
+            let stage = stage.trim();
+            let canonical = CANONICAL_STAGES
+                .iter()
+                .find(|canonical| canonical.eq_ignore_ascii_case(stage));
+            return (
+                Some(canonical.map_or_else(|| stage.to_string(), |c| (*c).to_string())),
+                true,
+            );
+        }
+        let default = self
+            .op
+            .as_deref()
+            .and_then(crate::operator::default_stage)
+            .map(str::to_string);
+        (default, false)
+    }
+}
+
 /// A single step in the pipeline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Step {
@@ -634,6 +714,31 @@ pub struct Step {
     /// serialised from this struct when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+
+    /// The analytical stage the step belongs to, for a reader that groups steps
+    /// by stage. The five stages are `acquire`, `shape`, `join`, `model` and
+    /// `publish`, read case-insensitively; any other one-line name is kept as
+    /// written, so a Protocol of an unusual shape names its own. Unset, an `op:`
+    /// step takes its operator's stage (see
+    /// [`default_stage_for_operator`](crate::spec::default_stage_for_operator))
+    /// and any other step has none. Read and written, never run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+
+    /// A name bundling related steps inside a stage, such as `sec_entities` or
+    /// `ingest/countries`, for a reader that folds them together. One line.
+    /// Read and written, never run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+
+    /// Short labels on the step, such as `plumbing`, each one line. A tag given
+    /// twice is read once, in the order first given. Read and written, never run.
+    #[serde(
+        default,
+        deserialize_with = "distinct_tags",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub tags: Vec<String>,
 
     /// Raw shell command string. Mutually exclusive with `sql`/`op`.
     #[serde(default)]
@@ -809,6 +914,9 @@ impl Step {
             name: name.to_string(),
             sql: None,
             description: None,
+            stage: None,
+            group: None,
+            tags: Vec::new(),
             command: None,
             op: None,
             with: None,
@@ -1527,6 +1635,8 @@ impl Manifest {
                 )));
             }
 
+            check_step_labels(&format!("step '{}'", step.name), step)?;
+
             // Validate preconditions.
             for precondition in &step.preconditions {
                 precondition.validate().map_err(|e| {
@@ -1761,6 +1871,8 @@ impl Manifest {
 
         for (label, hook_opt) in &hook_entries {
             if let Some(hook) = hook_opt {
+                check_step_labels(label, hook)?;
+
                 // Hook must have sql xor command.
                 match (&hook.sql, &hook.command) {
                     (Some(_), Some(_)) => {
@@ -2073,6 +2185,9 @@ mod tests {
             name: name.to_string(),
             sql: Some(sql.to_string()),
             description: None,
+            stage: None,
+            group: None,
+            tags: Vec::new(),
             command: None,
             produces: vec![],
             depends_on: vec![],
@@ -2098,6 +2213,9 @@ mod tests {
             name: name.to_string(),
             sql: None,
             description: None,
+            stage: None,
+            group: None,
+            tags: Vec::new(),
             command: Some(command.to_string()),
             produces: vec![],
             depends_on: vec![],
@@ -2211,6 +2329,9 @@ mod tests {
                 name: "bad".to_string(),
                 sql: Some("a.sql".to_string()),
                 description: None,
+                stage: None,
+                group: None,
+                tags: Vec::new(),
                 command: Some("echo hi".to_string()),
                 produces: vec![],
                 depends_on: vec![],
@@ -2242,6 +2363,9 @@ mod tests {
                 name: "bad".to_string(),
                 sql: None,
                 description: None,
+                stage: None,
+                group: None,
+                tags: Vec::new(),
                 command: None,
                 produces: vec![],
                 depends_on: vec![],
@@ -3327,6 +3451,106 @@ steps:
 ";
         Manifest::from_yaml_str(read_inside_input_dir)
             .expect("reading a file under a directory input must remain valid");
+    }
+
+    // ------------------------------------------------- stage, group and tags
+
+    #[test]
+    fn a_step_reads_its_stage_group_and_tags_and_a_step_without_them_loads_as_before() {
+        let yaml = "\
+name: p
+steps:
+  - name: fetch
+    op: http_fetch@1
+    with: { url: 'https://example.com/a.csv', out: data/a.csv }
+  - name: tidy
+    command: echo ok
+    stage: Shape
+    group: ingest/a
+    tags: [plumbing, pre-join, plumbing]
+  - name: plain
+    command: echo ok
+    tags:
+";
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        let [fetch, tidy, plain] = &manifest.steps[..] else {
+            panic!("three steps");
+        };
+        assert_eq!((&fetch.stage, &fetch.group), (&None, &None));
+        assert!(fetch.tags.is_empty());
+        assert_eq!(tidy.stage.as_deref(), Some("Shape"));
+        assert_eq!(tidy.group.as_deref(), Some("ingest/a"));
+        assert_eq!(
+            tidy.tags,
+            ["plumbing", "pre-join"],
+            "a repeated tag is read once"
+        );
+        assert!(plain.tags.is_empty(), "`tags:` with no value is no tags");
+
+        // Serialised, a step with none of them carries none of their keys.
+        let written = serde_yaml::to_string(fetch).unwrap();
+        for key in ["stage", "group", "tags"] {
+            assert!(!written.contains(&format!("{key}:")), "{written}");
+        }
+    }
+
+    #[test]
+    fn a_stage_reads_as_one_of_the_five_lower_cased_else_as_written_else_the_operators() {
+        let step = |extra: &str| {
+            let yaml = format!("name: p\nsteps:\n  - name: s\n{extra}");
+            Manifest::from_yaml_str(&yaml).unwrap().steps.remove(0)
+        };
+        let fetch = "    op: http_fetch@1\n    with: { url: 'https://example.com/a', out: a }\n";
+        assert_eq!(
+            step(fetch).resolved_stage(),
+            (Some("acquire".to_string()), false)
+        );
+        assert_eq!(
+            step(&format!("{fetch}    stage: PUBLISH\n")).resolved_stage(),
+            (Some("publish".to_string()), true),
+            "an authored stage wins over the operator's, lower-cased when it is one of the five"
+        );
+        assert_eq!(
+            step("    command: echo\n    stage: ' Validate '\n").resolved_stage(),
+            (Some("Validate".to_string()), true),
+            "another stage is kept as written, trimmed"
+        );
+        assert_eq!(
+            step("    sql: a.sql\n").resolved_stage(),
+            (None, false),
+            "arc guesses no SQL step's stage"
+        );
+        assert_eq!(step("    command: echo\n").resolved_stage(), (None, false));
+    }
+
+    #[test]
+    fn a_stage_group_or_tag_that_is_not_one_non_empty_line_is_refused() {
+        for (what, extra, field) in [
+            ("an empty stage", "stage: ''", "stage:"),
+            ("a blank group", "group: '  '", "group:"),
+            ("a stage of two lines", "stage: \"a\\nb\"", "stage:"),
+            ("a group of two lines", "group: \"a\\u2028b\"", "group:"),
+            ("an empty tag", "tags: [a, '']", "a tag in tags:"),
+            (
+                "a tag with a control character",
+                "tags: [\"a\\tb\"]",
+                "a tag in tags:",
+            ),
+        ] {
+            let as_step = format!("name: p\nsteps:\n  - name: s\n    command: echo\n    {extra}\n");
+            let as_hook = format!(
+                "name: p\nsteps: []\nhooks:\n  on_init:\n    name: h\n    command: echo\n    {extra}\n"
+            );
+            for (yaml, named) in [(as_step, "step 's'"), (as_hook, "hooks.on_init")] {
+                match Manifest::from_yaml_str(&yaml) {
+                    Err(Error::ManifestValidation(msg)) => {
+                        assert!(msg.contains(field), "{what}: {msg}");
+                        assert!(msg.contains(named), "{what}: {msg}");
+                    }
+                    other => panic!("{what} on {named}: expected a refusal, got {other:?}"),
+                }
+            }
+        }
     }
 }
 

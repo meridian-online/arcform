@@ -1811,6 +1811,12 @@ impl SecretScrubber {
             if let Some(ref mut doc) = step.narrative.doc {
                 *doc = self.scrub(doc);
             }
+            if let Some(ref mut group) = step.narrative.group {
+                *group = self.scrub(group);
+            }
+            for tag in &mut step.narrative.tags {
+                *tag = self.scrub(tag);
+            }
             if let Some(ref mut check) = step.check {
                 self.scrub_check_section(check);
             }
