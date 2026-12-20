@@ -987,6 +987,63 @@ fn a_stage_group_and_tags_are_written_on_the_step_and_one_of_two_lines_is_refuse
     );
 }
 
+/// The flags reach the step through `arc operation record` and `arc operator
+/// record` too, each of the three written as given.
+#[test]
+fn an_operation_and_an_operator_recorded_from_the_command_line_carry_their_stage_group_and_tags() {
+    let protocol = Protocol::new();
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "filter-rows",
+            "--on",
+            "orders",
+            "--name",
+            "big_orders",
+            "--arg",
+            "where=amount > 100",
+            "--stage",
+            "join",
+            "--group",
+            "orders",
+            "--tag",
+            "pre-join",
+        ]),
+        "arc operation record --stage --group --tag",
+    );
+    ok(
+        &protocol.arc(&[
+            "operator",
+            "record",
+            "parquet_export@1",
+            "--name",
+            "export_big",
+            "--with",
+            r#"{"input":"big_orders","dest":"build/big.parquet"}"#,
+            "--stage",
+            "shape",
+            "--group",
+            "handoff",
+            "--tag",
+            "mid-pipeline",
+        ]),
+        "arc operator record --stage --group --tag",
+    );
+    let manifest = protocol.read("arcform.yaml");
+    assert!(
+        manifest.contains(
+            "  - name: big_orders\n    sql: models/02_big_orders.sql\n    stage: join\n    group: orders\n    tags:\n      - pre-join\n"
+        ),
+        "{manifest}"
+    );
+    assert!(
+        manifest
+            .ends_with("    stage: shape\n    group: handoff\n    tags:\n      - mid-pipeline\n"),
+        "{manifest}"
+    );
+}
+
 #[cfg(feature = "mcp")]
 mod mcp {
     use std::io::Write;
