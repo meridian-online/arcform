@@ -20547,4 +20547,14 @@ steps:
             assert!(got[0].ends_with('.') && !got[0].contains('\n'), "{remote}");
         }
     }
+
+    #[test]
+    fn leaves_the_folder_rejects_home_relative_paths() {
+        for outside in ["~", "~/out.csv", "~\\out.csv", "/abs/out.csv", "../out.csv"] {
+            assert!(leaves_the_folder(outside), "{outside}");
+        }
+        for inside in ["exports/out.csv", "./exports/out.csv", "~draft.csv"] {
+            assert!(!leaves_the_folder(inside), "{inside}");
+        }
+    }
 }

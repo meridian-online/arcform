@@ -5112,8 +5112,9 @@ pub(crate) fn process_home_dir() -> Option<String> {
 /// `~\`) expand against `home` via [`crate::engine::expand_home_dir`] instead of being
 /// joined under `dir`. Bare `~`, or `~/` when `home` is unset or empty, returns `None`
 /// so parent creation skips it and hashing/missing-output checks treat it as unreadable
-/// (stale). When `expand_tilde` is false (operators), paths always resolve via
-/// `dir.join(raw)`.
+/// (withholding the hash for SQL steps, or leaving the name out with a warning for
+/// `command:` steps under `Unreadable::LeavesTheNameOut`). When `expand_tilde` is false
+/// (operators), paths always resolve via `dir.join(raw)`.
 pub(crate) fn resolve_local_asset_path(
     dir: &Path,
     raw: &str,
@@ -5383,9 +5384,9 @@ fn hash_pattern_matches_with_home(
     expand_tilde: bool,
 ) -> Option<String> {
     // When `expand_tilde` is true (SQL and `command:` steps), a leading `~/` (or `~\`)
-    // roots the walk at `home`; bare `~` or an unset/empty home returns `None` so the
-    // step stays stale rather than settling over an empty match set. An absolute pattern
-    // is rooted at `/`; a relative one at the protocol directory.
+    // roots the walk at `home`; bare `~` or an unset/empty home returns `None` so it is
+    // treated as unreadable rather than settling over an empty match set. An absolute
+    // pattern is rooted at `/`; a relative one at the protocol directory.
     let (root, pattern_rest) = if expand_tilde && pattern == "~" {
         return None;
     } else if expand_tilde
@@ -19032,12 +19033,26 @@ steps:
             .expect("should re-hash after edit");
         assert_ne!(h1, h2);
 
-        // Non-SQL step (expand_tilde = false) resolves literally under dir, ignoring HOME.
+        // Operator step (expand_tilde = false) resolves literally under dir, ignoring HOME.
         let lit_dir = dir.path().join("~/data");
         std::fs::create_dir_all(&lit_dir).unwrap();
         std::fs::write(lit_dir.join("a.csv"), "id\n99\n").unwrap();
         let lit = hash_pattern_matches_with_home(dir.path(), "~/data/*.csv", Some(home_str), false)
-            .expect("non-SQL pattern resolves under dir");
+            .expect("operator pattern resolves under dir");
         assert_ne!(lit, h2);
+
+        // `resolve_local_asset_path` mirrors the same expand_tilde / backslash / bare-tilde rules.
+        assert_eq!(
+            resolve_local_asset_path(dir.path(), "~\\data\\a.csv", Some(home_str), true),
+            Some(fake_home.path().join("data\\a.csv"))
+        );
+        assert_eq!(
+            resolve_local_asset_path(dir.path(), "~/data/a.csv", Some(home_str), false),
+            Some(dir.path().join("~/data/a.csv"))
+        );
+        assert_eq!(
+            resolve_local_asset_path(dir.path(), "~", Some(home_str), true),
+            None
+        );
     }
 }

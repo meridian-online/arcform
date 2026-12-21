@@ -1133,4 +1133,19 @@ LINE 1: SELECT error('x')\n         ^\n";
              read_xlsx('.arc-test/fixtures/t.xlsx');\n"
         );
     }
+
+    #[test]
+    fn normalise_rejects_home_relative_paths() {
+        for outside in ["~", "~/out.csv", "~\\out.csv"] {
+            assert_eq!(normalise(Path::new(outside)), None, "{outside}");
+        }
+        assert_eq!(
+            normalise(Path::new("exports/out.csv")),
+            Some(PathBuf::from("exports/out.csv"))
+        );
+        assert_eq!(
+            normalise(Path::new("~draft.csv")),
+            Some(PathBuf::from("~draft.csv"))
+        );
+    }
 }
