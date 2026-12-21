@@ -3080,12 +3080,11 @@ fn dispatch_storage(
                         let _ = out.flush();
                         *silent_out = true;
                     }
-                    Err(Error::StepExecution {
-                        step: "storage ls".to_string(),
-                        source: std::io::Error::other(escape_terminal_control(
-                            &storage_err.message,
-                        )),
-                    })
+                    Err(Error::Io(std::io::Error::other(format!(
+                        "storage ls ({}): {}",
+                        storage_err.error.as_str(),
+                        escape_terminal_control(&storage_err.message),
+                    ))))
                 }
             }
         }

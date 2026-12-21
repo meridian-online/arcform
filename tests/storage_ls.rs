@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 mod common;
 use common::strip_ansi;
 
-fn run_arc_storage(
+fn run_arc_storage_raw(
     args: &[&str],
     env: &[(&str, &str)],
     remove_env: &[&str],
@@ -44,9 +44,19 @@ fn run_arc_storage(
     let out = child.wait_with_output().expect("wait arc");
     (
         out.status.code(),
-        strip_ansi(&String::from_utf8_lossy(&out.stdout)),
-        strip_ansi(&String::from_utf8_lossy(&out.stderr)),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+fn run_arc_storage(
+    args: &[&str],
+    env: &[(&str, &str)],
+    remove_env: &[&str],
+    stdin_payload: Option<&str>,
+) -> (Option<i32>, String, String) {
+    let (code, stdout, stderr) = run_arc_storage_raw(args, env, remove_env, stdin_payload);
+    (code, strip_ansi(&stdout), strip_ansi(&stderr))
 }
 
 #[cfg(not(feature = "opendal"))]
@@ -879,7 +889,7 @@ mod opendal_tests {
         let stdin_secrets =
             r#"{"ESC_K":"AKIA_ESC_KEY_12345","ESC_S":"esc-secret-value-123456789"}"#;
 
-        let (code, stdout, stderr) = run_arc_storage(
+        let (code, raw_stdout, raw_stderr) = run_arc_storage_raw(
             &[
                 "storage",
                 "ls",
@@ -888,21 +898,26 @@ mod opendal_tests {
                 &cred_json,
                 "--secrets-stdin",
             ],
-            &[],
+            &[("NO_COLOR", "1")],
             &["ESC_K", "ESC_S"],
             Some(stdin_secrets),
         );
-        assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
-        assert!(
-            !stdout.contains('\x1b'),
-            "raw ESC byte must not reach terminal output: {stdout:?}"
+        assert_eq!(
+            code,
+            Some(0),
+            "stdout:\n{raw_stdout}\nstderr:\n{raw_stderr}"
         );
         assert!(
-            stdout.contains(r"\u{1b}[31mred.csv"),
-            "control byte should be escaped in text mode: {stdout:?}"
+            !raw_stdout.contains('\x1b'),
+            "raw ESC byte must not reach terminal output: {raw_stdout:?}"
+        );
+        assert!(
+            raw_stdout.contains(r"\u{1b}[31mred.csv"),
+            "control byte should be escaped in text mode: {raw_stdout:?}"
         );
 
-        // Text-mode server errors must also escape control characters on stderr.
+        // Text-mode server errors must also escape control characters on stderr
+        // and carry the structured error code rather than a step failure wrapper.
         let err_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
 <Error>\
   <Code>InternalError</Code>\
@@ -917,7 +932,7 @@ mod opendal_tests {
             "env": { "key_id": "ESC_K", "secret": "ESC_S" }
         })
         .to_string();
-        let (code, stdout, stderr) = run_arc_storage(
+        let (code, raw_stdout, raw_stderr) = run_arc_storage_raw(
             &[
                 "storage",
                 "ls",
@@ -926,18 +941,26 @@ mod opendal_tests {
                 &err_cred_json,
                 "--secrets-stdin",
             ],
-            &[],
+            &[("NO_COLOR", "1")],
             &["ESC_K", "ESC_S"],
             Some(stdin_secrets),
         );
-        assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
-        assert!(
-            !stderr.contains('\x1b'),
-            "raw ESC byte must not reach stderr in text mode: {stderr:?}"
+        assert_eq!(
+            code,
+            Some(1),
+            "stdout:\n{raw_stdout}\nstderr:\n{raw_stderr}"
         );
         assert!(
-            stderr.contains(r"\u{1b}[31mstderr-inject"),
-            "control byte in server error should be escaped on stderr: {stderr:?}"
+            !raw_stderr.contains('\x1b'),
+            "raw ESC byte must not reach stderr in text mode: {raw_stderr:?}"
+        );
+        assert!(
+            raw_stderr.contains("storage ls (storage_error):"),
+            "stderr should report command name and error code: {raw_stderr:?}"
+        );
+        assert!(
+            raw_stderr.contains(r"\u{1b}[31mstderr-inject"),
+            "control byte in server error should be escaped on stderr: {raw_stderr:?}"
         );
     }
 }

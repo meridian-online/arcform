@@ -712,6 +712,21 @@ pub(crate) enum StorageErrorCode {
     StorageError,
 }
 
+impl StorageErrorCode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            StorageErrorCode::MissingFeature => "missing_feature",
+            StorageErrorCode::InvalidUri => "invalid_uri",
+            StorageErrorCode::MissingSecret => "missing_secret",
+            StorageErrorCode::AuthFailed => "auth_failed",
+            StorageErrorCode::NotFound => "not_found",
+            StorageErrorCode::PermissionDenied => "permission_denied",
+            StorageErrorCode::NetworkError => "network_error",
+            StorageErrorCode::StorageError => "storage_error",
+        }
+    }
+}
+
 /// JSON error payload for `arc storage ls --json` failures (exit 1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct StorageError {
@@ -1741,5 +1756,23 @@ mod tests {
             "s3",
             "GCS HMAC credential must dispatch through OpenDAL S3-interop backend"
         );
+    }
+
+    #[test]
+    fn storage_error_code_as_str_matches_serde_names() {
+        let codes = [
+            (StorageErrorCode::MissingFeature, "missing_feature"),
+            (StorageErrorCode::InvalidUri, "invalid_uri"),
+            (StorageErrorCode::MissingSecret, "missing_secret"),
+            (StorageErrorCode::AuthFailed, "auth_failed"),
+            (StorageErrorCode::NotFound, "not_found"),
+            (StorageErrorCode::PermissionDenied, "permission_denied"),
+            (StorageErrorCode::NetworkError, "network_error"),
+            (StorageErrorCode::StorageError, "storage_error"),
+        ];
+        for (code, want) in codes {
+            assert_eq!(code.as_str(), want);
+            assert_eq!(serde_json::to_value(code).unwrap(), want);
+        }
     }
 }
