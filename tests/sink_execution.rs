@@ -543,3 +543,241 @@ steps:
     );
     assert_eq!(std::fs::read_to_string(&written).unwrap(), csv);
 }
+
+#[test]
+fn sql_read_csv_home_relative_glob_detects_drift_under_home() {
+    let manifest = "\
+name: sink_tilde_glob
+engine: duckdb
+db: sink_tilde_glob.duckdb
+steps:
+  - name: load_glob
+    sql: models/01_load_glob.sql
+";
+    let dir = write_project(
+        manifest,
+        &[(
+            "models/01_load_glob.sql",
+            "CREATE OR REPLACE TABLE loaded AS SELECT * FROM read_csv('~/data/*.csv', header = true);\n",
+        )],
+    );
+    let fake_home = tempfile::tempdir().unwrap();
+    let data_dir = fake_home.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let sample = data_dir.join("part1.csv");
+    std::fs::write(&sample, "id,val\n1,alpha\n").unwrap();
+
+    let run_with_home = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(dir.path())
+            .env("HOME", fake_home.path())
+            .env("USERPROFILE", fake_home.path())
+            .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+            .arg("run")
+            .output()
+            .expect("spawn arc run");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "arc run with ~/ glob must exit 0:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        stdout
+    };
+
+    let first = run_with_home();
+    assert_eq!(step_outcome(&first, "load_glob"), "ran");
+
+    let second = run_with_home();
+    assert_eq!(step_outcome(&second, "load_glob"), "skip: hash_clean");
+
+    // Mutating a CSV under HOME must invalidate the glob hash and force re-run.
+    std::fs::write(&sample, "id,val\n1,beta\n2,gamma\n").unwrap();
+    let third = run_with_home();
+    assert_eq!(
+        step_outcome(&third, "load_glob"),
+        "ran",
+        "editing a file under ~/data/*.csv must re-run load_glob:\n{}",
+        strip_ansi(&third)
+    );
+}
+
+#[test]
+fn arc_test_and_run_protocol_refuse_home_relative_sql_copy_outputs() {
+    let fake_home = tempfile::tempdir().unwrap();
+
+    // 1. `arc test` refuses a Protocol writing to ~/... and creates nothing under HOME.
+    let tested = write_project(
+        "\
+name: sink_tilde_test
+engine: duckdb
+db: sink_tilde_test.duckdb
+steps:
+  - name: seed
+    sql: models/01_seed.sql
+  - name: export_home
+    sql: models/02_export_home.sql
+",
+        &[
+            ("models/01_seed.sql", SEED_ORDERS),
+            (
+                "models/02_export_home.sql",
+                "COPY orders TO '~/new/nested/orders.csv' (HEADER);\n",
+            ),
+            (
+                "tests.yaml",
+                "- name: smoke\n  risk: writes outside folder\n",
+            ),
+        ],
+    );
+    let test_out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(tested.path())
+        .env("HOME", fake_home.path())
+        .env("USERPROFILE", fake_home.path())
+        .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+        .arg("test")
+        .output()
+        .expect("spawn arc test");
+    let test_stdout = String::from_utf8_lossy(&test_out.stdout);
+    let test_stderr = String::from_utf8_lossy(&test_out.stderr);
+    assert_ne!(
+        test_out.status.code(),
+        Some(0),
+        "arc test must refuse ~/ COPY output:\nstdout:\n{test_stdout}\nstderr:\n{test_stderr}"
+    );
+    assert!(
+        test_stderr.contains("outside the Protocol's folder")
+            || test_stdout.contains("outside the Protocol's folder"),
+        "refusal should explain path is outside the Protocol's folder:\nstdout:\n{test_stdout}\nstderr:\n{test_stderr}"
+    );
+    assert!(
+        !fake_home.path().join("new").exists(),
+        "refused arc test must create nothing under HOME"
+    );
+
+    // 2. `run_protocol@1` refuses a child Protocol writing to ~/... and creates nothing under HOME.
+    let workspace = tempfile::tempdir().unwrap();
+    let child_dir = workspace.path().join("child");
+    std::fs::create_dir_all(child_dir.join("models")).unwrap();
+    std::fs::write(
+        child_dir.join("arcform.yaml"),
+        "\
+name: child_tilde
+engine: duckdb
+db: child_tilde.duckdb
+steps:
+  - name: seed
+    sql: models/01_seed.sql
+  - name: export_home
+    sql: models/02_export_home.sql
+",
+    )
+    .unwrap();
+    std::fs::write(child_dir.join("models/01_seed.sql"), SEED_ORDERS).unwrap();
+    std::fs::write(
+        child_dir.join("models/02_export_home.sql"),
+        "COPY orders TO '~/new/nested/orders.csv' (HEADER);\n",
+    )
+    .unwrap();
+
+    let parent_dir = workspace.path().join("parent");
+    std::fs::create_dir_all(&parent_dir).unwrap();
+    std::fs::write(
+        parent_dir.join("arcform.yaml"),
+        "\
+name: parent_tilde
+engine: duckdb
+db: parent_tilde.duckdb
+steps:
+  - name: run_child
+    op: run_protocol@1
+    with:
+      protocol: ../child
+",
+    )
+    .unwrap();
+    let parent_out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(&parent_dir)
+        .env("HOME", fake_home.path())
+        .env("USERPROFILE", fake_home.path())
+        .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+        .arg("run")
+        .output()
+        .expect("spawn parent arc run");
+    let parent_stdout = String::from_utf8_lossy(&parent_out.stdout);
+    let parent_stderr = String::from_utf8_lossy(&parent_out.stderr);
+    assert_ne!(
+        parent_out.status.code(),
+        Some(0),
+        "run_protocol must refuse child ~/ COPY output:\nstdout:\n{parent_stdout}\nstderr:\n{parent_stderr}"
+    );
+    assert!(
+        parent_stderr.contains("leaves the child protocol's folder"),
+        "refusal should cite child containment:\n{parent_stderr}"
+    );
+    assert!(
+        !fake_home.path().join("new").exists(),
+        "refused child run must create nothing under HOME"
+    );
+}
+
+#[test]
+fn operator_step_with_tilde_output_writes_and_skips_consistently_without_home_expansion() {
+    let manifest = "\
+name: op_tilde_path
+engine: duckdb
+db: op_tilde_path.duckdb
+steps:
+  - name: seed
+    sql: models/01_seed.sql
+  - name: export_op
+    op: parquet_export@1
+    with:
+      input: orders
+      dest: ~/op_out/orders.parquet
+";
+    let dir = write_project(manifest, &[("models/01_seed.sql", SEED_ORDERS)]);
+    let fake_home = tempfile::tempdir().unwrap();
+
+    let run_with_home = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(dir.path())
+            .env("HOME", fake_home.path())
+            .env("USERPROFILE", fake_home.path())
+            .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+            .arg("run")
+            .output()
+            .expect("spawn arc run");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "operator run must exit 0:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        (stdout, stderr)
+    };
+
+    let (first_out, first_err) = run_with_home();
+    assert_eq!(step_outcome(&first_out, "export_op"), "ran");
+    assert!(
+        !first_err.contains("does not appear to have produced"),
+        "operator output must hash at the path the operator wrote:\n{first_err}"
+    );
+    assert!(
+        dir.path().join("~/op_out/orders.parquet").is_file(),
+        "parquet_export writes relative to ctx.dir"
+    );
+    assert!(
+        !fake_home.path().join("op_out").exists(),
+        "parquet_export must not expand ~/"
+    );
+
+    let (second_out, second_err) = run_with_home();
+    assert_eq!(step_outcome(&second_out, "export_op"), "skip: hash_clean");
+    assert!(
+        !second_err.contains("does not appear to have produced"),
+        "{second_err}"
+    );
+}

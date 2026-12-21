@@ -9055,10 +9055,14 @@ pub(crate) fn sink_path_notes(
 }
 
 /// Whether the relative or absolute `path` reaches outside the folder it is
-/// read from: it has a root, or a `..` climbs above where its components
-/// started once each `.` is dropped and each `..` takes back the name before
-/// it.
+/// read from: it has a root, opens with `~` (`~`, `~/`, or `~\`, which DuckDB
+/// expands against the home directory), or a `..` climbs above where its
+/// components started once each `.` is dropped and each `..` takes back the
+/// name before it.
 pub(crate) fn leaves_the_folder(path: &str) -> bool {
+    if path == "~" || path.starts_with("~/") || path.starts_with("~\\") {
+        return true;
+    }
     use std::path::Component;
     let mut depth = 0usize;
     for component in Path::new(path).components() {

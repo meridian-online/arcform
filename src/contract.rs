@@ -1266,11 +1266,29 @@ fn build_assets(
         }
     }
 
+    let step_is_sql: BTreeMap<&str, bool> = manifest
+        .steps
+        .iter()
+        .map(|s| (s.name.as_str(), s.sql_file().is_some()))
+        .collect();
+    let home = crate::runner::process_home_dir();
+
     universe
         .iter()
         .map(|name| {
             let produced_by = producer.get(name).cloned();
             let consumed_by = consumers.get(name).cloned().unwrap_or_default();
+            let expand_tilde = producer
+                .get(name)
+                .and_then(|step_name| step_is_sql.get(step_name.as_str()).copied())
+                .unwrap_or_else(|| {
+                    consumed_by.iter().any(|step_name| {
+                        step_is_sql
+                            .get(step_name.as_str())
+                            .copied()
+                            .unwrap_or(false)
+                    })
+                });
             // The kind carried from wherever this asset was declared — the producing
             // step's own `declared_kind` when there is a producer (the step that
             // wrote it knows best what it wrote), else any step that reads it (an
@@ -1311,20 +1329,27 @@ fn build_assets(
             };
             // Measure the asset net-new. Files and directories are measured on disk;
             // relational assets (table/source) are measured through the engine.
-            let home = crate::runner::process_home_dir();
             let (path, bytes, row_count, content_hash) = match kind {
                 // A URL is not read from disk or the engine: no path, bytes or hash.
                 "remote" => (None, None, None, None),
                 "file" => {
-                    let (bytes, content_hash) =
-                        crate::runner::resolve_local_asset_path(dir, name, home.as_deref())
-                            .map_or((None, None), |full| measure_file(&full));
+                    let (bytes, content_hash) = crate::runner::resolve_local_asset_path(
+                        dir,
+                        name,
+                        home.as_deref(),
+                        expand_tilde,
+                    )
+                    .map_or((None, None), |full| measure_file(&full));
                     (Some(name.clone()), bytes, None, content_hash)
                 }
                 "directory" => {
-                    let (bytes, content_hash) =
-                        crate::runner::resolve_local_asset_path(dir, name, home.as_deref())
-                            .map_or((None, None), |full| measure_directory(&full));
+                    let (bytes, content_hash) = crate::runner::resolve_local_asset_path(
+                        dir,
+                        name,
+                        home.as_deref(),
+                        expand_tilde,
+                    )
+                    .map_or((None, None), |full| measure_directory(&full));
                     (Some(name.clone()), bytes, None, content_hash)
                 }
                 _ => {
