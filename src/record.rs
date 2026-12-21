@@ -10270,30 +10270,6 @@ fn sorted(value: &serde_json::Value) -> serde_json::Value {
 /// the one a program reads, through [`read_step`].
 pub(crate) const OPERATION_RECORD: &str = "-- operation:";
 
-/// What the step `step_name` of the protocol at `dir` was recorded as: the
-/// object `arc operation read` prints and `arc mcp`'s `operation_read` answers.
-///
-/// For a step whose model carries the [`OPERATION_RECORD`] line under the
-/// [`GENERATED_MARKER`], the answer is `step`, `model` (its path as the
-/// manifest cites it), then the record's `operation`, `on`, `reads` and
-/// `arguments` as [`Operation::record_of`] writes them, and no other key of
-/// the line, so it is what
-/// `operation_record` takes to record the step again; and `as_recorded`, true
-/// when the model holds, byte for byte, what this arc writes for that record
-/// under the step's name. It is false when the model was edited by hand under
-/// the header, when it was written by an arc whose SQL for the operation
-/// differs, or when this arc holds no operation of the record's name or does
-/// not admit its arguments; the record is answered either way, and whether to
-/// show its values for a model that is not as recorded is the caller's call.
-///
-/// Any other step answers `step` and `operation` null: an `op:` or `command:`
-/// step, a SQL step recorded from a statement arc read as no operation, a
-/// hand-written model, a model an older arc recorded before it wrote the
-/// record, and one [`amend_step_sql`] rewrote, which writes no record.
-///
-/// Opens no database and runs nothing. Refused: a protocol arc cannot load, no
-/// step of that name, a model the manifest cites that is not there, and a
-/// record line that is not a JSON object naming its operation.
 /// Parsed `-- operation:` metadata from a generated SQL model, shared by
 /// [`read_step`] and [`update_operation`].
 struct ParsedOperationRecord {
@@ -10370,6 +10346,30 @@ fn parse_operation_record(
     }))
 }
 
+/// What the step `step_name` of the protocol at `dir` was recorded as: the
+/// object `arc operation read` prints and `arc mcp`'s `operation_read` answers.
+///
+/// For a step whose model carries the [`OPERATION_RECORD`] line under the
+/// [`GENERATED_MARKER`], the answer is `step`, `model` (its path as the
+/// manifest cites it), then the record's `operation`, `on`, `reads` and
+/// `arguments` as [`Operation::record_of`] writes them, and no other key of
+/// the line, so it is what
+/// `operation_record` takes to record the step again; and `as_recorded`, true
+/// when the model holds, byte for byte, what this arc writes for that record
+/// under the step's name. It is false when the model was edited by hand under
+/// the header, when it was written by an arc whose SQL for the operation
+/// differs, or when this arc holds no operation of the record's name or does
+/// not admit its arguments; the record is answered either way, and whether to
+/// show its values for a model that is not as recorded is the caller's call.
+///
+/// Any other step answers `step` and `operation` null: an `op:` or `command:`
+/// step, a SQL step recorded from a statement arc read as no operation, a
+/// hand-written model, a model an older arc recorded before it wrote the
+/// record, and one [`amend_step_sql`] rewrote, which writes no record.
+///
+/// Opens no database and runs nothing. Refused: a protocol arc cannot load, no
+/// step of that name, a model the manifest cites that is not there, and a
+/// record line that is not a JSON object naming its operation.
 pub(crate) fn read_step(dir: &Path, step_name: &str) -> Result<serde_json::Value> {
     let manifest = Manifest::load(dir)?;
     let Some(step) = manifest.steps.iter().find(|s| s.name == step_name) else {
@@ -10547,8 +10547,10 @@ pub(crate) fn recorded_operation_for_update(dir: &Path, step_name: &str) -> Resu
     };
     if !parsed.as_recorded {
         return Err(refused(format!(
-            "step `{step_name}` has been hand-edited away from its recorded operation \
-             (`as_recorded` is false); `arc operation update` refuses to overwrite hand-edited SQL"
+            "step `{step_name}` does not match the SQL this arc writes for its recorded \
+             operation (`as_recorded` is false: edited by hand, or written by a different arc \
+             version); `arc operation update` refuses to overwrite it — edit the SQL directly \
+             with `arc sql rewrite` or re-record the step"
         )));
     }
     Ok(parsed.long_name)
@@ -10636,8 +10638,10 @@ fn update_operation_with_catalogue(
     };
     if !parsed.as_recorded {
         return Err(refused(format!(
-            "step `{step_name}` has been hand-edited away from its recorded operation \
-             (`as_recorded` is false); `arc operation update` refuses to overwrite hand-edited SQL"
+            "step `{step_name}` does not match the SQL this arc writes for its recorded \
+             operation (`as_recorded` is false: edited by hand, or written by a different arc \
+             version); `arc operation update` refuses to overwrite it — edit the SQL directly \
+             with `arc sql rewrite` or re-record the step"
         )));
     }
 
