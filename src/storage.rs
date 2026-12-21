@@ -802,13 +802,13 @@ pub(crate) fn parse_storage_uri(raw: &str) -> std::result::Result<ParsedStorageU
     if bucket.is_empty()
         || bucket == "."
         || bucket == ".."
-        || bucket.contains('@')
-        || bucket.contains(':')
-        || bucket.chars().any(char::is_whitespace)
+        || !bucket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
         return Err(StorageError::new(
             StorageErrorCode::InvalidUri,
-            "storage URI must name a valid bucket or container without credentials or whitespace",
+            "storage URI must name a valid bucket or container (ASCII letters, digits, '.', '-', or '_')",
         ));
     }
     if raw_prefix.starts_with('/') {
@@ -823,10 +823,10 @@ pub(crate) fn parse_storage_uri(raw: &str) -> std::result::Result<ParsedStorageU
         String::new()
     } else {
         for seg in trimmed.split('/') {
-            if seg.is_empty() || seg == "." || seg == ".." {
+            if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
                 return Err(StorageError::new(
                     StorageErrorCode::InvalidUri,
-                    "storage URI key prefix must not contain empty, '.', or '..' segments",
+                    "storage URI key prefix must not contain empty, '.', '..', or '\\' segments",
                 ));
             }
         }
@@ -1356,12 +1356,15 @@ mod tests {
             "s3://user:pass@bucket/path",
             "s3://bucket:9000/path",
             "s3://bad bucket/path",
+            r"s3://..\x/",
+            "s3://%2e%2e/",
             "s3://bucket/path?query=1",
             "s3://bucket/path#frag",
             "s3://bucket//path",
             "s3://bucket/a//b",
             "s3://bucket/a/./b",
             "s3://bucket/a/../b",
+            r"s3://bucket/a\b",
             "s3://bucket/..",
             "s3://bucket/a\nb",
             "s3://bucket/a\0b",
