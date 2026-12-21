@@ -250,7 +250,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 100] = [
+const MODULE_FILES: [&str; 101] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -413,6 +413,9 @@ const MODULE_FILES: [&str; 100] = [
     // What a step an operator makes is given: `arc step describe`. Private to the
     // crate, and compiled only with the CLI.
     "step_describe.rs",
+    // Shared OpenDAL credential/operator builder and `arc storage ls` bridge. Private to
+    // the crate.
+    "storage.rs",
     // Subflow protocol resolution, workspace mirroring, transitive hashing, and zero-copy file exchange.
     // Private to the crate.
     "subflow.rs",

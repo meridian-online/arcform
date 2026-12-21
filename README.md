@@ -13,16 +13,16 @@ curl -fsSL https://install.meridian.online/arc | bash
 This installs a release build for macOS (Apple silicon and Intel) or Linux (x86_64 and aarch64, glibc 2.35 or later) and links `arc` into `~/.local/bin`. When no `duckdb` is on `PATH`, or the one there cannot read SQL into tokens, it then installs DuckDB's v2.0.1 release build with DuckDB's own installer, into `~/.duckdb/cli/2.0.1`, and says what to put on `PATH` if another `duckdb` comes first. Set `ARC_SKIP_DUCKDB=1` (`curl -fsSL https://install.meridian.online/arc | ARC_SKIP_DUCKDB=1 bash`) to leave DuckDB alone. To build from source instead:
 
 ```sh
-cargo install arcform --locked --features mcp,bundled-duckdb
+cargo install arcform --locked --features mcp,bundled-duckdb,opendal
 ```
 
 From a checkout of this repository, build the same binary into `target/release/arc`:
 
 ```sh
-cargo build --release --locked --features mcp,bundled-duckdb
+cargo build --release --locked --features mcp,bundled-duckdb,opendal
 ```
 
-The `mcp` feature, which adds `arc mcp`, is off by default, and `bundled-duckdb` compiles DuckDB into `arc` so the build needs no DuckDB library.
+The `mcp` and `opendal` features (which add `arc mcp`, `opendal_fetch`, and `arc storage ls`) are off by default, and `bundled-duckdb` compiles DuckDB into `arc` so the build needs no DuckDB library.
 
 What arc needs beside it:
 
