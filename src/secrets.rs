@@ -1696,6 +1696,11 @@ impl SecretScrubber {
         for item in &declared {
             if item.sensitive {
                 if let Some(val) = resolver.resolve_value(&item.env_var) {
+                    if item.consumers.iter().any(|c| c.slot == "connection_string") {
+                        collected.extend(crate::storage::extract_azure_connection_string_secrets(
+                            &val,
+                        ));
+                    }
                     collected.push(val);
                 }
             } else {
@@ -3999,6 +4004,32 @@ steps:
                 "non-secret value {excluded} must not enter SecretScrubber"
             );
         }
+    }
+
+    #[test]
+    fn secret_scrubber_from_run_extracts_azure_connection_string_account_key() {
+        let yaml = r#"
+name: azure_conn_scrub
+steps:
+  - name: fetch_az
+    op: opendal_fetch@1
+    with:
+      from: azblob://mycontainer/data.csv
+      to: build/data.csv
+      credential:
+        type: azure
+        env:
+          connection_string: AZ_CONN
+"#;
+        let manifest: Manifest = serde_yaml::from_str(yaml).unwrap();
+        let conn = "DefaultEndpointsProtocol=https;AccountName=demoacct;AccountKey=azure-embedded-secret-key-98765;EndpointSuffix=core.windows.net";
+        let dotenv = HashMap::from([("AZ_CONN".to_string(), conn.to_string())]);
+        let resolver = SecretResolver::with_process_env(BTreeMap::new(), None, dotenv.clone());
+        let scrubber = SecretScrubber::from_run(&manifest, &dotenv, &resolver).unwrap();
+        let scrubbed = scrubber.scrub("error echoing azure-embedded-secret-key-98765 for demoacct");
+        assert!(!scrubbed.contains("azure-embedded-secret-key-98765"));
+        assert!(scrubbed.contains("***REDACTED***"));
+        assert!(scrubbed.contains("demoacct"));
     }
 
     #[test]

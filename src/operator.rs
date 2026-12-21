@@ -8015,6 +8015,7 @@ impl Operator for OpendalFetch {
             None,
             |var| ctx.secret(var).map(str::to_string),
             |var| ctx.optional_secret(var).map(str::to_string),
+            fetch_failed,
         )?;
         let op = op.layer(RetryLayer::new());
 

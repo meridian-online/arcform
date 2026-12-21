@@ -389,7 +389,7 @@ pub(crate) struct HttpOperatorOptions {
 /// (or an explicit `endpoint` override) in path-style mode with `region = "auto"`.
 #[cfg(feature = "opendal")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_operator<FReq, FOpt>(
+pub(crate) fn build_operator<FReq, FOpt, FErr>(
     context: &str,
     scheme: &str,
     authority: &str,
@@ -398,17 +398,16 @@ pub(crate) fn build_operator<FReq, FOpt>(
     timeout: Option<Duration>,
     req_secret: FReq,
     opt_secret: FOpt,
+    make_err: FErr,
 ) -> Result<opendal::Operator>
 where
     FReq: Fn(&str) -> Result<String>,
     FOpt: Fn(&str) -> Option<String>,
+    FErr: Fn(String) -> Error,
 {
     use opendal::{Operator as DalOperator, services};
 
-    let build_err = |msg: String| Error::StepExecution {
-        step: context.to_string(),
-        source: std::io::Error::other(msg),
-    };
+    let build_err = |msg: String| make_err(msg);
 
     match scheme {
         "http" | "https" => {
@@ -446,6 +445,7 @@ where
                     http_opts.map(|o| o.headers).unwrap_or_default(),
                     credentialed,
                     timeout,
+                    &build_err,
                 )?;
             }
             Ok(dal)
@@ -502,8 +502,14 @@ where
             let mut dal = DalOperator::new(builder)
                 .map_err(|e| build_err(format!("{context}: s3 backend: {e}")))?;
             if credential.is_some() || timeout.is_some() {
-                dal =
-                    attach_http_transport(dal, context, Vec::new(), credential.is_some(), timeout)?;
+                dal = attach_http_transport(
+                    dal,
+                    context,
+                    Vec::new(),
+                    credential.is_some(),
+                    timeout,
+                    &build_err,
+                )?;
             }
             Ok(dal)
         }
@@ -529,7 +535,7 @@ where
                     .endpoint(&endpoint);
                 let dal = DalOperator::new(builder)
                     .map_err(|e| build_err(format!("{context}: gcs s3-interop backend: {e}")))?;
-                return attach_http_transport(dal, context, Vec::new(), true, timeout);
+                return attach_http_transport(dal, context, Vec::new(), true, timeout, &build_err);
             }
 
             let mut builder = services::Gcs::default().bucket(authority);
@@ -558,8 +564,14 @@ where
             let mut dal = DalOperator::new(builder)
                 .map_err(|e| build_err(format!("{context}: gcs backend: {e}")))?;
             if credential.is_some() || timeout.is_some() {
-                dal =
-                    attach_http_transport(dal, context, Vec::new(), credential.is_some(), timeout)?;
+                dal = attach_http_transport(
+                    dal,
+                    context,
+                    Vec::new(),
+                    credential.is_some(),
+                    timeout,
+                    &build_err,
+                )?;
             }
             Ok(dal)
         }
@@ -616,8 +628,14 @@ where
             let mut dal = DalOperator::new(builder)
                 .map_err(|e| build_err(format!("{context}: azure backend: {e}")))?;
             if credential.is_some() || timeout.is_some() {
-                dal =
-                    attach_http_transport(dal, context, Vec::new(), credential.is_some(), timeout)?;
+                dal = attach_http_transport(
+                    dal,
+                    context,
+                    Vec::new(),
+                    credential.is_some(),
+                    timeout,
+                    &build_err,
+                )?;
             }
             Ok(dal)
         }
@@ -628,13 +646,17 @@ where
 }
 
 #[cfg(feature = "opendal")]
-fn attach_http_transport(
+fn attach_http_transport<FErr>(
     dal: opendal::Operator,
     context: &str,
     headers: Vec<(String, String)>,
     credentialed: bool,
     timeout: Option<Duration>,
-) -> Result<opendal::Operator> {
+    make_err: &FErr,
+) -> Result<opendal::Operator>
+where
+    FErr: Fn(String) -> Error,
+{
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
     let mut client_builder = reqwest::Client::builder();
@@ -658,10 +680,9 @@ fn attach_http_transport(
     if let Some(t) = timeout {
         client_builder = client_builder.connect_timeout(t).timeout(t);
     }
-    let client = client_builder.build().map_err(|e| Error::StepExecution {
-        step: context.to_string(),
-        source: std::io::Error::other(format!("{context}: build http client: {e}")),
-    })?;
+    let client = client_builder
+        .build()
+        .map_err(|e| make_err(format!("{context}: build http client: {e}")))?;
     let transport = opendal_http_transport_reqwest::ReqwestTransport::new(client);
     Ok(dal.with_context(
         opendal::OperationContext::new()
@@ -879,8 +900,7 @@ pub(crate) fn parse_cursor(raw: &str) -> std::result::Result<usize, StorageError
 /// Extract sensitive values embedded inside an Azure Storage connection string
 /// (`AccountKey=...` and `SharedAccessSignature=...`) so error scrubbing catches
 /// partial echoes as well as the whole string.
-#[cfg(any(feature = "opendal", test))]
-fn extract_azure_connection_string_secrets(conn: &str) -> Vec<String> {
+pub(crate) fn extract_azure_connection_string_secrets(conn: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in conn.split(';') {
         if let Some((key, val)) = part.split_once('=') {
@@ -999,13 +1019,14 @@ fn classify_opendal_error(err: &opendal::Error) -> StorageErrorCode {
 
 /// Execute one-level directory listing against an already-constructed OpenDAL
 /// [`opendal::Operator`]. Separated from credential/URI setup so unit tests can
-/// drive it directly with `opendal::services::Memory`.
+/// drive it directly with `opendal::services::Memory` and small scan caps.
 #[cfg(feature = "opendal")]
 fn list_with_operator(
     op: &opendal::Operator,
     uri: &ParsedStorageUri,
     limit: usize,
     offset: usize,
+    scan_cap: usize,
 ) -> std::result::Result<StorageListResult, StorageError> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -1048,7 +1069,7 @@ fn list_with_operator(
         if rel.is_empty() || rel == "/" {
             continue;
         }
-        if all_entries.len() >= MAX_SCAN_ENTRIES {
+        if all_entries.len() >= scan_cap {
             hit_scan_cap = true;
             break;
         }
@@ -1285,6 +1306,10 @@ pub(crate) fn list_storage(
                     })
             },
             |var| resolver.resolve_value(var),
+            |msg| Error::StepExecution {
+                step: "storage ls".to_string(),
+                source: std::io::Error::other(msg),
+            },
         ) {
             Ok(op) => op,
             Err(Error::MissingSecrets { missing }) => {
@@ -1300,7 +1325,7 @@ pub(crate) fn list_storage(
             Err(e) => return fail(scrubber, StorageErrorCode::StorageError, e.to_string()),
         };
 
-        list_with_operator(&op, &parsed_uri, req.limit, offset)
+        list_with_operator(&op, &parsed_uri, req.limit, offset, MAX_SCAN_ENTRIES)
             .map_err(|e| (e.scrubbed(&scrubber), scrubber))
     }
 }
@@ -1609,7 +1634,7 @@ mod tests {
         drop(rt);
 
         let uri = parse_storage_uri("s3://mem-bucket/exports/").unwrap();
-        let all = list_with_operator(&op, &uri, 200, 0).unwrap();
+        let all = list_with_operator(&op, &uri, 200, 0, MAX_SCAN_ENTRIES).unwrap();
         assert_eq!(all.uri, "s3://mem-bucket/exports/");
         assert_eq!(all.scheme, "s3");
         assert!(!all.truncated);
@@ -1624,7 +1649,7 @@ mod tests {
         assert_eq!(all.entries[2].size, Some(10));
 
         // Paginate with limit = 2: 2 pages, zero duplicates.
-        let p1 = list_with_operator(&op, &uri, 2, 0).unwrap();
+        let p1 = list_with_operator(&op, &uri, 2, 0, MAX_SCAN_ENTRIES).unwrap();
         assert!(p1.truncated);
         assert_eq!(p1.next_cursor.as_deref(), Some("v1:2"));
         assert_eq!(
@@ -1635,7 +1660,14 @@ mod tests {
             vec!["2025/", "2026/"]
         );
 
-        let p2 = list_with_operator(&op, &uri, 2, parse_cursor("v1:2").unwrap()).unwrap();
+        let p2 = list_with_operator(
+            &op,
+            &uri,
+            2,
+            parse_cursor("v1:2").unwrap(),
+            MAX_SCAN_ENTRIES,
+        )
+        .unwrap();
         assert!(!p2.truncated);
         assert!(p2.next_cursor.is_none());
         assert_eq!(
@@ -1647,10 +1679,22 @@ mod tests {
         );
 
         // Offset beyond end returns empty cleanly.
-        let past = list_with_operator(&op, &uri, 2, 99).unwrap();
+        let past = list_with_operator(&op, &uri, 2, 99, MAX_SCAN_ENTRIES).unwrap();
         assert!(past.entries.is_empty());
         assert!(!past.truncated);
         assert!(past.next_cursor.is_none());
+
+        // Scan cap smaller than total entries: earlier page carries next_cursor,
+        // final capped page reports truncated = true with next_cursor = None.
+        let cap_p1 = list_with_operator(&op, &uri, 2, 0, 3).unwrap();
+        assert_eq!(cap_p1.entries.len(), 2);
+        assert!(cap_p1.truncated);
+        assert_eq!(cap_p1.next_cursor.as_deref(), Some("v1:2"));
+
+        let cap_p2 = list_with_operator(&op, &uri, 2, parse_cursor("v1:2").unwrap(), 3).unwrap();
+        assert_eq!(cap_p2.entries.len(), 1);
+        assert!(cap_p2.truncated);
+        assert!(cap_p2.next_cursor.is_none());
     }
 
     #[cfg(feature = "opendal")]
@@ -1711,6 +1755,10 @@ mod tests {
             None,
             |var| Ok(format!("val-{var}")),
             |_| None,
+            |msg| Error::StepExecution {
+                step: "storage ls".to_string(),
+                source: std::io::Error::other(msg),
+            },
         )
         .unwrap();
         assert_eq!(
