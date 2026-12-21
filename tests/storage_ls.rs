@@ -744,4 +744,162 @@ mod opendal_tests {
         assert_eq!(ok["uri"], "s3://bucket/");
         assert_eq!(ok["entries"][0]["name"], "from-dotenv.csv");
     }
+
+    #[test]
+    fn storage_ls_refuses_http_redirects_without_forwarding_credentials() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        // Sink listener representing a foreign redirect target that must never be contacted.
+        let sink_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect target");
+        let sink_addr = sink_listener.local_addr().unwrap();
+        sink_listener.set_nonblocking(true).unwrap();
+        let sink_hits = Arc::new(AtomicUsize::new(0));
+        let sink_hits_bg = Arc::clone(&sink_hits);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let sink_thread = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match sink_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        sink_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Origin server returning 307 Temporary Redirect to the sink listener.
+        let origin_listener = TcpListener::bind("127.0.0.1:0").expect("bind origin");
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let redirect_location = format!("http://{sink_addr}/stolen");
+        let origin_thread = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = origin_listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {redirect_location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let origin_endpoint = format!("http://{origin_addr}");
+        let cases = [
+            (
+                "s3://bucket/exports/",
+                serde_json::json!({
+                    "type": "s3",
+                    "region": "us-east-1",
+                    "endpoint": origin_endpoint,
+                    "env": { "key_id": "REDIR_K", "secret": "REDIR_S" }
+                }),
+            ),
+            (
+                "gs://bucket/exports/",
+                serde_json::json!({
+                    "type": "gcs",
+                    "endpoint": origin_endpoint,
+                    "env": { "key_id": "REDIR_K", "secret": "REDIR_S" }
+                }),
+            ),
+        ];
+        let stdin_secrets =
+            r#"{"REDIR_K":"AKIA_REDIRECT_KEY_1234","REDIR_S":"redirect-secret-value-987654321"}"#;
+
+        for (uri, cred) in cases {
+            let cred_json = cred.to_string();
+            let (code, stdout, stderr) = run_arc_storage(
+                &[
+                    "storage",
+                    "ls",
+                    uri,
+                    "--credential-json",
+                    &cred_json,
+                    "--secrets-stdin",
+                    "--json",
+                ],
+                &[],
+                &["REDIR_K", "REDIR_S"],
+                Some(stdin_secrets),
+            );
+            assert_eq!(code, Some(1), "{uri}: stdout:\n{stdout}\nstderr:\n{stderr}");
+            assert!(!stdout.contains("AKIA_REDIRECT_KEY_1234"));
+            assert!(!stdout.contains("redirect-secret-value-987654321"));
+        }
+
+        origin_thread.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        sink_thread.join().unwrap();
+        assert_eq!(
+            sink_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never receive a credentialed request"
+        );
+    }
+
+    #[test]
+    fn storage_ls_text_mode_escapes_terminal_control_characters() {
+        let list_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+  <Name>bucket</Name>\
+  <Prefix></Prefix>\
+  <IsTruncated>false</IsTruncated>\
+  <Contents>\
+    <Key>safe&#x1B;[31mred.csv</Key>\
+    <LastModified>2026-12-20T00:00:00.000Z</LastModified>\
+    <ETag>\"e1\"</ETag>\
+    <Size>42</Size>\
+  </Contents>\
+</ListBucketResult>"
+            .to_string();
+        let server = StubS3Server::start(1, move |_m, _t, _h| (200, list_xml.clone()));
+        let cred_json = serde_json::json!({
+            "type": "s3",
+            "region": "us-east-1",
+            "endpoint": server.endpoint,
+            "env": { "key_id": "ESC_K", "secret": "ESC_S" }
+        })
+        .to_string();
+        let stdin_secrets =
+            r#"{"ESC_K":"AKIA_ESC_KEY_12345","ESC_S":"esc-secret-value-123456789"}"#;
+
+        let (code, stdout, stderr) = run_arc_storage(
+            &[
+                "storage",
+                "ls",
+                "s3://bucket/",
+                "--credential-json",
+                &cred_json,
+                "--secrets-stdin",
+            ],
+            &[],
+            &["ESC_K", "ESC_S"],
+            Some(stdin_secrets),
+        );
+        assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(
+            !stdout.contains('\x1b'),
+            "raw ESC byte must not reach terminal output: {stdout:?}"
+        );
+        assert!(
+            stdout.contains(r"\u{1b}[31mred.csv"),
+            "control byte should be escaped in text mode: {stdout:?}"
+        );
+    }
 }

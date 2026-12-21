@@ -3046,9 +3046,10 @@ fn dispatch_storage(
                         writeln!(out, "(empty)")?;
                     } else {
                         for entry in &result.entries {
+                            let safe_name = escape_terminal_control(&entry.name);
                             match entry.kind {
                                 crate::storage::StorageEntryKind::Dir => {
-                                    writeln!(out, "dir   {}", entry.name)?;
+                                    writeln!(out, "dir   {safe_name}")?;
                                 }
                                 crate::storage::StorageEntryKind::File => {
                                     let size = entry
@@ -3056,7 +3057,7 @@ fn dispatch_storage(
                                         .map(|s| s.to_string())
                                         .unwrap_or_else(|| "-".to_string());
                                     let lm = entry.last_modified.as_deref().unwrap_or("-");
-                                    writeln!(out, "file  {}  {}  {}", entry.name, size, lm)?;
+                                    writeln!(out, "file  {safe_name}  {size}  {lm}")?;
                                 }
                             }
                         }
@@ -3087,6 +3088,22 @@ fn dispatch_storage(
             }
         }
     }
+}
+
+/// Escape ASCII and Unicode control characters when printing untrusted remote
+/// object names to a terminal so remote keys cannot inject ANSI escape sequences.
+fn escape_terminal_control(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_control() {
+            for escaped in ch.escape_default() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Execute an `arc extensions` verb.
@@ -7107,5 +7124,14 @@ warning: step 'load': unread statement
         assert!(!scrubbed.contains("tok_secret_value_12345"), "{scrubbed}");
         assert!(!scrubbed.contains("forwarded_handle_98765"), "{scrubbed}");
         assert!(scrubbed.contains("plain_unforwarded_99999"), "{scrubbed}");
+    }
+
+    #[test]
+    fn escape_terminal_control_neutralises_escape_sequences_and_keeps_plain_names() {
+        assert_eq!(escape_terminal_control("orders.parquet"), "orders.parquet");
+        assert_eq!(
+            escape_terminal_control("safe\x1b[31mred\nline\x7f.csv"),
+            r"safe\u{1b}[31mred\nline\u{7f}.csv"
+        );
     }
 }

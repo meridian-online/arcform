@@ -499,19 +499,11 @@ where
                     builder = builder.endpoint(ep);
                 }
             }
-            let mut dal = DalOperator::new(builder)
+            let dal = DalOperator::new(builder)
                 .map_err(|e| build_err(format!("{context}: s3 backend: {e}")))?;
-            if credential.is_some() || timeout.is_some() {
-                dal = attach_http_transport(
-                    dal,
-                    context,
-                    Vec::new(),
-                    credential.is_some(),
-                    timeout,
-                    &build_err,
-                )?;
-            }
-            Ok(dal)
+            // Object-store calls may carry explicit or ambient credentials (including
+            // `x-amz-security-token`), so always refuse HTTP redirects.
+            attach_http_transport(dal, context, Vec::new(), true, timeout, &build_err)
         }
         "gcs" | "gs" => {
             if let Some(cred) = credential
@@ -561,19 +553,9 @@ where
                     builder = builder.endpoint(ep);
                 }
             }
-            let mut dal = DalOperator::new(builder)
+            let dal = DalOperator::new(builder)
                 .map_err(|e| build_err(format!("{context}: gcs backend: {e}")))?;
-            if credential.is_some() || timeout.is_some() {
-                dal = attach_http_transport(
-                    dal,
-                    context,
-                    Vec::new(),
-                    credential.is_some(),
-                    timeout,
-                    &build_err,
-                )?;
-            }
-            Ok(dal)
+            attach_http_transport(dal, context, Vec::new(), true, timeout, &build_err)
         }
         "azblob" | "az" | "azure" => {
             let mut builder = if let Some(cred) = credential
@@ -625,19 +607,9 @@ where
                     builder = builder.sas_token(&val);
                 }
             }
-            let mut dal = DalOperator::new(builder)
+            let dal = DalOperator::new(builder)
                 .map_err(|e| build_err(format!("{context}: azure backend: {e}")))?;
-            if credential.is_some() || timeout.is_some() {
-                dal = attach_http_transport(
-                    dal,
-                    context,
-                    Vec::new(),
-                    credential.is_some(),
-                    timeout,
-                    &build_err,
-                )?;
-            }
-            Ok(dal)
+            attach_http_transport(dal, context, Vec::new(), true, timeout, &build_err)
         }
         other => Err(Error::ManifestValidation(format!(
             "{context}: unsupported scheme '{other}' (http, https, s3, r2, gcs, azblob)"
