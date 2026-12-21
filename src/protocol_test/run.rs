@@ -304,12 +304,10 @@ pub(super) fn inside_copy(copy: &Path, path: &Path) -> bool {
 
 /// The relative `path` read without the file system: each `.` dropped and each `..`
 /// taking back the name before it, so `./models/../data.duckdb` is `data.duckdb`. `None`
-/// when it is absolute, opens with `~` (`~`, `~/`, or `~\`), or a `..` has nothing to
-/// take back, since it then leaves the folder.
+/// when it is absolute, opens with `~`, or a `..` has nothing to take back, since it
+/// then leaves the folder.
 pub(super) fn normalise(path: &Path) -> Option<PathBuf> {
-    if let Some(s) = path.to_str()
-        && (s == "~" || s.starts_with("~/") || s.starts_with("~\\"))
-    {
+    if path.to_str().is_some_and(|s| s.starts_with('~')) {
         return None;
     }
     let mut out = PathBuf::new();
@@ -1136,7 +1134,7 @@ LINE 1: SELECT error('x')\n         ^\n";
 
     #[test]
     fn normalise_rejects_home_relative_paths() {
-        for outside in ["~", "~/out.csv", "~\\out.csv"] {
+        for outside in ["~", "~/out.csv", "~\\out.csv", "~draft.csv"] {
             assert_eq!(normalise(Path::new(outside)), None, "{outside}");
         }
         assert_eq!(
@@ -1144,8 +1142,8 @@ LINE 1: SELECT error('x')\n         ^\n";
             Some(PathBuf::from("exports/out.csv"))
         );
         assert_eq!(
-            normalise(Path::new("~draft.csv")),
-            Some(PathBuf::from("~draft.csv"))
+            normalise(Path::new("exports/~draft.csv")),
+            Some(PathBuf::from("exports/~draft.csv"))
         );
     }
 }

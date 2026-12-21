@@ -5117,25 +5117,24 @@ pub(crate) fn process_home_dir() -> Option<String> {
 ///
 /// When `expand_tilde` is true (SQL and `command:` steps), paths opening with `~/` (or
 /// `~\`) expand against `home` via [`crate::engine::expand_home_dir`] instead of being
-/// joined under `dir`. Bare `~`, or `~/` when `home` is unset or empty, returns `None`
-/// so parent creation skips it and hashing/missing-output checks treat it as unreadable
-/// (withholding the hash for SQL steps, or leaving the name out with a warning for
-/// `command:` steps under `Unreadable::LeavesTheNameOut`). When `expand_tilde` is false
-/// (operators), paths always resolve via `dir.join(raw)`.
+/// joined under `dir`. Bare `~`, `~name` (which DuckDB's `FileSystem::ExpandPath`
+/// concatenates onto `HOME` rather than keeping under `dir`), or `~/` when `home` is
+/// unset or empty returns `None` so parent creation skips it and hashing/missing-output
+/// checks treat it as unreadable (withholding the hash for SQL steps, or leaving the
+/// name out with a warning for `command:` steps under `Unreadable::LeavesTheNameOut`).
+/// When `expand_tilde` is false (operators), paths always resolve via `dir.join(raw)`.
 pub(crate) fn resolve_local_asset_path(
     dir: &Path,
     raw: &str,
     home: Option<&str>,
     expand_tilde: bool,
 ) -> Option<PathBuf> {
-    if expand_tilde {
-        if raw == "~" {
-            return None;
-        }
+    if expand_tilde && raw.starts_with('~') {
         if raw.starts_with("~/") || raw.starts_with("~\\") {
             let home = home.filter(|h| !h.is_empty())?;
             return Some(crate::engine::expand_home_dir(raw, Some(home)));
         }
+        return None;
     }
     Some(dir.join(raw))
 }
@@ -5393,16 +5392,13 @@ fn hash_pattern_matches_with_home(
     expand_tilde: bool,
 ) -> Option<String> {
     // When `expand_tilde` is true (SQL and `command:` steps), a leading `~/` (or `~\`)
-    // roots the walk at `home`; bare `~` or an unset/empty home returns `None` so it is
-    // treated as unreadable rather than settling over an empty match set. An absolute
-    // pattern is rooted at `/`; a relative one at the protocol directory.
-    let (root, pattern_rest) = if expand_tilde && pattern == "~" {
-        return None;
-    } else if expand_tilde
-        && let Some(rest) = pattern
+    // roots the walk at `home`; bare `~`, `~name`, or an unset/empty home returns `None`
+    // so it is treated as unreadable rather than settling over an empty match set. An
+    // absolute pattern is rooted at `/`; a relative one at the protocol directory.
+    let (root, pattern_rest) = if expand_tilde && pattern.starts_with('~') {
+        let rest = pattern
             .strip_prefix("~/")
-            .or_else(|| pattern.strip_prefix("~\\"))
-    {
+            .or_else(|| pattern.strip_prefix("~\\"))?;
         let home = home.filter(|h| !h.is_empty())?;
         (PathBuf::from(home), rest)
     } else if pattern.starts_with('/') {
@@ -19012,6 +19008,10 @@ steps:
             hash_pattern_matches_with_home(dir.path(), "~", Some(home_str), true),
             None
         );
+        assert_eq!(
+            hash_pattern_matches_with_home(dir.path(), "~data/*.csv", Some(home_str), true),
+            None
+        );
 
         // SQL step with home set hashes files under HOME and detects edits.
         let h1 = hash_pattern_matches_with_home(dir.path(), "~/data/*.csv", Some(home_str), true)
@@ -19040,6 +19040,10 @@ steps:
         );
         assert_eq!(
             resolve_local_asset_path(dir.path(), "~", Some(home_str), true),
+            None
+        );
+        assert_eq!(
+            resolve_local_asset_path(dir.path(), "~draft.csv", Some(home_str), true),
             None
         );
 

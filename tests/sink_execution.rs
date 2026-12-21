@@ -611,9 +611,10 @@ steps:
 fn arc_test_and_run_protocol_refuse_home_relative_sql_copy_outputs() {
     let fake_home = tempfile::tempdir().unwrap();
 
-    // 1. `arc test` refuses a Protocol writing to ~/... and creates nothing under HOME.
-    let tested = write_project(
-        "\
+    // 1. `arc test` refuses a Protocol writing to ~/... or ~name and creates nothing under HOME.
+    for target in ["~/new/nested/orders.csv", "~draft.csv"] {
+        let tested = write_project(
+            "\
 name: sink_tilde_test
 engine: duckdb
 db: sink_tilde_test.duckdb
@@ -623,42 +624,43 @@ steps:
   - name: export_home
     sql: models/02_export_home.sql
 ",
-        &[
-            ("models/01_seed.sql", SEED_ORDERS),
-            (
-                "models/02_export_home.sql",
-                "COPY orders TO '~/new/nested/orders.csv' (HEADER);\n",
-            ),
-            (
-                "tests.yaml",
-                "- name: smoke\n  risk: writes outside folder\n",
-            ),
-        ],
-    );
-    let test_out = Command::new(env!("CARGO_BIN_EXE_arc"))
-        .current_dir(tested.path())
-        .env("HOME", fake_home.path())
-        .env("USERPROFILE", fake_home.path())
-        .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
-        .arg("test")
-        .output()
-        .expect("spawn arc test");
-    let test_stdout = String::from_utf8_lossy(&test_out.stdout);
-    let test_stderr = String::from_utf8_lossy(&test_out.stderr);
-    assert_ne!(
-        test_out.status.code(),
-        Some(0),
-        "arc test must refuse ~/ COPY output:\nstdout:\n{test_stdout}\nstderr:\n{test_stderr}"
-    );
-    assert!(
-        test_stderr.contains("outside the Protocol's folder")
-            || test_stdout.contains("outside the Protocol's folder"),
-        "refusal should explain path is outside the Protocol's folder:\nstdout:\n{test_stdout}\nstderr:\n{test_stderr}"
-    );
-    assert!(
-        !fake_home.path().join("new").exists(),
-        "refused arc test must create nothing under HOME"
-    );
+            &[
+                ("models/01_seed.sql", SEED_ORDERS),
+                (
+                    "models/02_export_home.sql",
+                    &format!("COPY orders TO '{target}' (HEADER);\n"),
+                ),
+                (
+                    "tests.yaml",
+                    "- name: smoke\n  risk: writes outside folder\n",
+                ),
+            ],
+        );
+        let test_out = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(tested.path())
+            .env("HOME", fake_home.path())
+            .env("USERPROFILE", fake_home.path())
+            .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+            .arg("test")
+            .output()
+            .expect("spawn arc test");
+        let test_stdout = String::from_utf8_lossy(&test_out.stdout);
+        let test_stderr = String::from_utf8_lossy(&test_out.stderr);
+        assert_ne!(
+            test_out.status.code(),
+            Some(0),
+            "[{target}] arc test must refuse tilde COPY output:\nstdout:\n{test_stdout}\nstderr:\n{test_stderr}"
+        );
+        assert!(
+            test_stderr.contains("outside the Protocol's folder")
+                || test_stdout.contains("outside the Protocol's folder"),
+            "[{target}] refusal should explain path is outside the Protocol's folder:\nstdout:\n{test_stdout}\nstderr:\n{test_stderr}"
+        );
+        assert!(
+            !fake_home.path().join("new").exists(),
+            "[{target}] refused arc test must create nothing under HOME"
+        );
+    }
 
     // 2. `run_protocol@1` refuses a child Protocol writing to ~/... and creates nothing under HOME.
     let workspace = tempfile::tempdir().unwrap();
