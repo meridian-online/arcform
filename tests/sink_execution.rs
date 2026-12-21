@@ -478,22 +478,36 @@ steps:
     );
     let fake_home = tempfile::tempdir().unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
-        .current_dir(dir.path())
-        .env("HOME", fake_home.path())
-        .env("USERPROFILE", fake_home.path())
-        .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
-        .arg("run")
-        .output()
-        .expect("spawn arc run");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "arc run with ~/ destination must exit 0:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    let run_with_home = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(dir.path())
+            .env("HOME", fake_home.path())
+            .env("USERPROFILE", fake_home.path())
+            .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+            .arg("run")
+            .output()
+            .expect("spawn arc run");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "arc run with ~/ destination must exit 0:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        (stdout, stderr)
+    };
+
+    let (first_out, first_err) = run_with_home();
+    assert_eq!(step_outcome(&first_out, "export_home"), "ran");
+    assert!(
+        !first_err.contains("does not appear to have produced"),
+        "a ~/ output written under HOME must hash cleanly with no missing-output warning:\n{first_err}"
     );
-    assert_eq!(step_outcome(&stdout, "export_home"), "ran");
+    assert!(
+        strip_ansi(&first_out).contains("~/new/nested/orders.csv"),
+        "step output summary should report the written ~/ file:\n{}",
+        strip_ansi(&first_out)
+    );
 
     let written = fake_home.path().join("new/nested/orders.csv");
     assert!(
@@ -508,4 +522,24 @@ steps:
         !dir.path().join("~").exists(),
         "Protocol directory must never gain a literal `~` folder"
     );
+
+    // Unchanged second run must skip as hash_clean.
+    let (second_out, second_err) = run_with_home();
+    assert_eq!(step_outcome(&second_out, "seed"), "skip: hash_clean");
+    assert_eq!(step_outcome(&second_out, "export_home"), "skip: hash_clean");
+    assert!(
+        !second_err.contains("does not appear to have produced"),
+        "{second_err}"
+    );
+
+    // Deleting the output under HOME must force export_home to re-run and recreate it.
+    std::fs::remove_file(&written).unwrap();
+    let (third_out, third_err) = run_with_home();
+    assert_eq!(step_outcome(&third_out, "seed"), "skip: hash_clean");
+    assert_eq!(step_outcome(&third_out, "export_home"), "ran");
+    assert!(
+        !third_err.contains("does not appear to have produced"),
+        "{third_err}"
+    );
+    assert_eq!(std::fs::read_to_string(&written).unwrap(), csv);
 }

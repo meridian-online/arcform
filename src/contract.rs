@@ -1311,17 +1311,20 @@ fn build_assets(
             };
             // Measure the asset net-new. Files and directories are measured on disk;
             // relational assets (table/source) are measured through the engine.
+            let home = crate::runner::process_home_dir();
             let (path, bytes, row_count, content_hash) = match kind {
                 // A URL is not read from disk or the engine: no path, bytes or hash.
                 "remote" => (None, None, None, None),
                 "file" => {
-                    let full = dir.join(name);
-                    let (bytes, content_hash) = measure_file(&full);
+                    let (bytes, content_hash) =
+                        crate::runner::resolve_local_asset_path(dir, name, home.as_deref())
+                            .map_or((None, None), |full| measure_file(&full));
                     (Some(name.clone()), bytes, None, content_hash)
                 }
                 "directory" => {
-                    let full = dir.join(name);
-                    let (bytes, content_hash) = measure_directory(&full);
+                    let (bytes, content_hash) =
+                        crate::runner::resolve_local_asset_path(dir, name, home.as_deref())
+                            .map_or((None, None), |full| measure_directory(&full));
                     (Some(name.clone()), bytes, None, content_hash)
                 }
                 _ => {

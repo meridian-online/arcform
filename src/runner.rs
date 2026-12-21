@@ -693,6 +693,7 @@ fn collect_written_outputs(
     let Some(assets) = graph.steps.get(&step.name) else {
         return Vec::new();
     };
+    let home = process_home_dir();
     let mut outputs = Vec::new();
     for lowered in &assets.produces {
         let display_name = match assets.declared_case.get(lowered) {
@@ -726,7 +727,8 @@ fn collect_written_outputs(
                 });
             }
             Some(AssetKind::File) => {
-                if let Ok(meta) = std::fs::metadata(dir.join(&display_name))
+                if let Some(path) = resolve_local_asset_path(dir, &display_name, home.as_deref())
+                    && let Ok(meta) = std::fs::metadata(&path)
                     && meta.is_file()
                 {
                     outputs.push(WrittenOutput {
@@ -737,8 +739,9 @@ fn collect_written_outputs(
                 }
             }
             Some(AssetKind::Directory) => {
-                let path = dir.join(&display_name);
-                if std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+                if let Some(path) = resolve_local_asset_path(dir, &display_name, home.as_deref())
+                    && std::fs::metadata(&path).is_ok_and(|m| m.is_dir())
+                {
                     let detail = std::fs::read_dir(&path)
                         .ok()
                         .map(|rd| rd.count() as u64)
@@ -758,8 +761,8 @@ fn collect_written_outputs(
                 }
             }
             Some(AssetKind::Pattern | AssetKind::Remote) | None => {
-                let path = dir.join(&display_name);
-                if let Ok(meta) = std::fs::metadata(&path)
+                if let Some(path) = resolve_local_asset_path(dir, &display_name, home.as_deref())
+                    && let Ok(meta) = std::fs::metadata(&path)
                     && meta.is_file()
                 {
                     outputs.push(WrittenOutput {
@@ -5083,7 +5086,7 @@ fn step_publishes(step: &crate::manifest::Step) -> bool {
 
 /// Home directory from the process environment, matching DuckDB's
 /// `LocalFileSystem::GetHomeDirectory` (`HOME` on Unix, `USERPROFILE` on Windows).
-fn process_home_dir() -> Option<String> {
+pub(crate) fn process_home_dir() -> Option<String> {
     #[cfg(windows)]
     let key = "USERPROFILE";
     #[cfg(not(windows))]
@@ -5091,13 +5094,18 @@ fn process_home_dir() -> Option<String> {
     std::env::var(key).ok().filter(|h| !h.is_empty())
 }
 
-/// Resolve a SQL `COPY ... TO` local output path before taking its parent directory.
+/// Resolve a local asset path (`File` or `Directory`) on disk against `dir` and `home`.
 ///
 /// Paths opening with `~/` (or `~\`) expand against `home` via
 /// [`crate::engine::expand_home_dir`], matching DuckDB, instead of being joined under
-/// `dir` (which would create a stray literal `~/` directory inside the Protocol). Bare
-/// `~`, or `~/` when `home` is unset or empty, returns `None` so nothing is created.
-fn resolve_sql_output_path(dir: &Path, raw: &str, home: Option<&str>) -> Option<PathBuf> {
+/// `dir` (which would look for or create a stray literal `~/` directory inside the
+/// Protocol). Bare `~`, or `~/` when `home` is unset or empty, returns `None` so parent
+/// creation skips it and hashing/missing-output checks treat it as unreadable (stale).
+pub(crate) fn resolve_local_asset_path(
+    dir: &Path,
+    raw: &str,
+    home: Option<&str>,
+) -> Option<PathBuf> {
     if raw == "~" {
         return None;
     }
@@ -5146,7 +5154,7 @@ fn ensure_sql_output_parents_with_home(
             Some(raws) if raws.len() > 1 => continue,
             _ => lowered.as_str(),
         };
-        let Some(full) = resolve_sql_output_path(dir, raw, home) else {
+        let Some(full) = resolve_local_asset_path(dir, raw, home) else {
             continue;
         };
         if let Some(parent) = full.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -5182,6 +5190,7 @@ fn missing_declared_produces(
     let Some(assets) = asset_graph.steps.get(&step.name) else {
         return Vec::new();
     };
+    let home = process_home_dir();
     assets
         .produces
         .iter()
@@ -5191,7 +5200,6 @@ fn missing_declared_produces(
                 Some(raws) if raws.len() == 1 => raws.iter().next().unwrap().as_str(),
                 _ => lowered.as_str(),
             };
-            let full = dir.join(raw);
             // Dispatch on the declared kind, not on what happens to be on disk: a
             // Directory-kind entry is "missing" when `hash_directory_contents`
             // returns `None`, which covers the directory itself being absent or
@@ -5202,13 +5210,16 @@ fn missing_declared_produces(
             // that were created and later went bad. A File-kind entry is missing
             // when `fs::read` fails, exactly as before.
             let is_missing = match declared_kind_of(assets, lowered) {
-                AssetKind::Directory => state::hash_directory_contents(&full).is_none(),
+                AssetKind::Directory => resolve_local_asset_path(dir, raw, home.as_deref())
+                    .and_then(|full| state::hash_directory_contents(&full))
+                    .is_none(),
                 // A pattern is "missing" when the tree it would be matched against
                 // cannot be listed at all, NOT when it matches nothing: an empty
                 // match set is a determined answer about a readable directory, the
                 // same way an empty directory hashes rather than failing.
                 AssetKind::Pattern => hash_pattern_matches(dir, raw).is_none(),
-                _ => std::fs::read(&full).is_err(),
+                _ => resolve_local_asset_path(dir, raw, home.as_deref())
+                    .is_none_or(|full| std::fs::read(&full).is_err()),
             };
             is_missing.then(|| raw.to_string())
         })
@@ -5612,6 +5623,7 @@ fn produced_artifact_hash(
     names.dedup();
 
     let declared_case = step_assets.map(|a| &a.declared_case);
+    let home = process_home_dir();
 
     let mut buf = String::new();
     for name in names {
@@ -5625,7 +5637,6 @@ fn produced_artifact_hash(
             Some(raws) if raws.len() > 1 => return None,
             _ => name,
         };
-        let full = dir.join(raw);
         // Dispatch on the kind carried from declaration — see the doc comment above
         // for why this replaced an `is_dir()` presence check. `step_assets` is
         // `Some` whenever `names` is non-empty (the only source of `names`), so the
@@ -5635,9 +5646,12 @@ fn produced_artifact_hash(
             .map(|a| declared_kind_of(a, name))
             .unwrap_or(AssetKind::File);
         let digest = match kind {
-            AssetKind::Directory => state::hash_directory_contents(&full),
+            AssetKind::Directory => resolve_local_asset_path(dir, raw, home.as_deref())
+                .and_then(|full| state::hash_directory_contents(&full)),
             AssetKind::Pattern => hash_pattern_matches(dir, raw),
-            _ => std::fs::read(&full).ok().map(|b| state::content_hash(&b)),
+            _ => resolve_local_asset_path(dir, raw, home.as_deref())
+                .and_then(|full| std::fs::read(&full).ok())
+                .map(|b| state::content_hash(&b)),
         };
         let Some(digest) = digest else {
             match unreadable {
@@ -5690,6 +5704,7 @@ fn upstream_input_hash(
             .get_step_state(producer)?
             .map_or_else(|| "never".to_string(), |s| s.last_run_at))
     };
+    let home = process_home_dir();
     let mut entries: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for read in &assets.reads {
         if !all_produced.contains(read.as_str()) {
@@ -5711,11 +5726,13 @@ fn upstream_input_hash(
                     Some(raws) if raws.len() > 1 => return Ok(None),
                     _ => read,
                 };
-                let full = dir.join(raw);
                 let digest = match declared_kind_of(producer, read) {
-                    AssetKind::Directory => state::hash_directory_contents(&full),
+                    AssetKind::Directory => resolve_local_asset_path(dir, raw, home.as_deref())
+                        .and_then(|full| state::hash_directory_contents(&full)),
                     AssetKind::Pattern => hash_pattern_matches(dir, raw),
-                    _ => std::fs::read(&full).ok().map(|b| state::content_hash(&b)),
+                    _ => resolve_local_asset_path(dir, raw, home.as_deref())
+                        .and_then(|full| std::fs::read(&full).ok())
+                        .map(|b| state::content_hash(&b)),
                 };
                 let Some(digest) = digest else {
                     return Ok(None);
