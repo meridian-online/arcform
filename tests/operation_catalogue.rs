@@ -1282,18 +1282,38 @@ fn a_long_name_is_matched_exactly_not_searched_for() {
     }
 }
 
+/// The subcommand entry line in clap's `--help` output for `word`: clap indents
+/// subcommands by two spaces (`  <name> ...`), whereas wrapped description
+/// continuation lines sit much further right and must not be mistaken for a
+/// second subcommand.
+fn subcommand_line<'a>(help: &'a str, word: &str) -> &'a str {
+    let prefix = format!("  {word}");
+    let mut matching = help.lines().filter(|line| {
+        line.strip_prefix(&prefix)
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    });
+    let line = matching
+        .next()
+        .unwrap_or_else(|| panic!("no subcommand line for `{word}`:\n{help}"));
+    assert!(
+        matching.next().is_none(),
+        "more than one subcommand line for `{word}`:\n{help}"
+    );
+    line
+}
+
 #[test]
 fn help_lists_operation_and_operation_help_lists_its_two_verbs() {
     let top = arc_ok(&["--help"]);
     assert!(
-        !description_after(line_opening_with(&top, "operation"), "operation").is_empty(),
+        !description_after(subcommand_line(&top, "operation"), "operation").is_empty(),
         "`arc --help` lists `operation` with no line saying what it is:\n{top}"
     );
 
     let operation = arc_ok(&["operation", "--help"]);
-    for verb in ["list", "describe"] {
+    for verb in ["list", "describe", "update"] {
         assert!(
-            !description_after(line_opening_with(&operation, verb), verb).is_empty(),
+            !description_after(subcommand_line(&operation, verb), verb).is_empty(),
             "`arc operation --help` lists `{verb}` with no line saying what it does:\n{operation}"
         );
     }

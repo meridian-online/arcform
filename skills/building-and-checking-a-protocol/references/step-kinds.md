@@ -22,6 +22,7 @@ Ask arc what it reads your statement as. When the reply names an operation (`fil
 | The SQL operations and explorer-facing operators arc holds | `arc operation list --json` | `operation_describe` (no arguments) |
 | What one operation takes | `arc operation describe <long-name>` | `operation_describe` with `operation` |
 | Record it | `arc operation record <long-name> --on <table> --name <step> --arg <key>=<value> --description "<why>" --dir <dir>` | `operation_record` with `operation`, `on`, `name`, `arguments`, `description`, `dir` |
+| Update an existing generated operation step in place (refuses hand-edited models) | `arc operation update --step <step> --operation <long-name> --on <table> --arg <key>=<value> --description "<why>" --dir <dir>` (use `--secret` / `--clear-secrets` and `--clear-description` as needed) | `operation_update` with `step`, `operation`, `on`, `arguments`, `secrets`, `description`, `dir` |
 
 `SELECT *` from one table with a `WHERE` and no other clause is `filter-rows` on that table.
 

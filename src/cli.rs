@@ -375,6 +375,7 @@ pub enum Commands {
     /// `operation_describe` (the SQL operations and explorer-facing operators arc holds, and what one takes),
     /// `operation_search` (the SQL operations and explorer-facing operators a word finds, with each hit's `kind` and how it matched),
     /// `operation_record` (record an operation as a step of a Protocol),
+    /// `operation_update` (update an existing generated SQL operation step in place, refusing hand-edited models),
     /// `operation_read` (what a recorded step's operation and arguments were),
     /// `operator_record` (record an operator step, supporting `op@ver`, its
     /// `with:` checked against schema and typed config), `operator_update`
@@ -1215,12 +1216,93 @@ pub enum OperationCmd {
         #[arg(long = "tag", value_name = "TAG", allow_hyphen_values = true)]
         tags: Vec<String>,
 
+        /// A top-level secret declared under `secrets:` in arcform.yaml that the
+        /// step needs at run time (repeatable). Written on the step under
+        /// `secrets:`; refused if not declared under top-level `secrets:`.
+        #[arg(long = "secret", value_name = "NAME")]
+        secrets: Vec<String>,
+
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
         dir: PathBuf,
 
-        /// Print the recorded step (`step`, `model`, `notes`, and `extensions`
-        /// when non-empty) as JSON instead of text.
+        /// Print the recorded step (`step`, `model`, `notes`, and `extensions` /
+        /// `secrets` when non-empty) as JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update an existing generated SQL operation step in place: rewrites its
+    /// model file and updates `extensions:`, `secrets:`, and `description:` in
+    /// arcform.yaml without moving the step or disturbing surrounding comments.
+    /// Refuses hand-edited models (`as_recorded == false`). Runs nothing;
+    /// `arc run` runs the step.
+    Update {
+        /// The existing SQL operation step's name.
+        #[arg(long)]
+        step: String,
+
+        /// The SQL operation's long name. Pass `--operation` to replace the
+        /// full operation specification (`--on`/`--read` and `--arg`); omit it
+        /// to keep the recorded operation and update only the supplied fields.
+        #[arg(long)]
+        operation: Option<String>,
+
+        /// The table the operation is applied to, one a step ahead of `--step`
+        /// makes: shorthand for `--read table=TABLE`. Required when
+        /// `--operation` is given and reads a `table` role; when `--operation`
+        /// is omitted, omitting both `--on` and `--read` keeps the recorded
+        /// reads.
+        #[arg(long)]
+        on: Option<String>,
+
+        /// A table the operation reads, by the role it plays (repeatable).
+        /// Format: ROLE=TABLE. When `--operation` is omitted, omitting both
+        /// `--on` and `--read` keeps the recorded reads.
+        #[arg(long = "read", value_name = "ROLE=TABLE")]
+        reads: Vec<String>,
+
+        /// An argument of the operation (repeatable). Format: KEY=VALUE. When
+        /// `--operation` is given, replaces the recorded arguments in full;
+        /// when `--operation` is omitted, overlays these keys onto the
+        /// recorded arguments.
+        #[arg(long = "arg", value_name = "KEY=VALUE")]
+        args: Vec<String>,
+
+        /// Replace the step's `secrets:` with these top-level secrets declared
+        /// in arcform.yaml (repeatable). Omit both `--secret` and
+        /// `--clear-secrets` to preserve any existing secrets.
+        #[arg(long = "secret", value_name = "NAME", conflicts_with = "clear_secrets")]
+        secrets: Vec<String>,
+
+        /// Clear the step's `secrets:`: deletes the key in a block-mapping step
+        /// (or sets `[]` in flow or dash-line layouts).
+        #[arg(long, conflicts_with = "secrets")]
+        clear_secrets: bool,
+
+        /// Replace or add the step's one-line `description:`. Omit both
+        /// `--description` and `--clear-description` to preserve any existing
+        /// description.
+        #[arg(
+            long,
+            value_name = "TEXT",
+            allow_hyphen_values = true,
+            conflicts_with = "clear_description"
+        )]
+        description: Option<String>,
+
+        /// Clear the step's description: deletes the `description:` key when it
+        /// occupies its own line in a block-mapping step, and otherwise sets it
+        /// to `null` (which loads as no description).
+        #[arg(long, conflicts_with = "description")]
+        clear_description: bool,
+
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        /// Print the updated step (`step`, `operation`, `model`, `notes`,
+        /// `changed`, and `extensions` / `secrets` when non-empty) as JSON
+        /// instead of text.
         #[arg(long)]
         json: bool,
     },
@@ -4317,6 +4399,7 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
             stage,
             group,
             tags,
+            secrets,
             dir,
             json,
         } => {
@@ -4338,8 +4421,68 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
                 stage: stage.as_deref(),
                 group: group.as_deref(),
                 tags: &tags,
+                secrets: &secrets,
             };
             operation_record(&dir, &request, &history, json, out)
+        }
+        OperationCmd::Update {
+            step,
+            operation,
+            on,
+            reads,
+            args,
+            secrets,
+            clear_secrets,
+            description,
+            clear_description,
+            dir,
+            json,
+        } => {
+            if description.is_some() && clear_description {
+                return Err(Error::Io(std::io::Error::other(
+                    "`--description` and `--clear-description` cannot be used together",
+                )));
+            }
+            if !secrets.is_empty() && clear_secrets {
+                return Err(Error::Io(std::io::Error::other(
+                    "`--secret` and `--clear-secrets` cannot be used together",
+                )));
+            }
+            let (arguments, typed_reads) = if args.is_empty() && reads.is_empty() {
+                (serde_json::Map::new(), serde_json::Map::new())
+            } else {
+                let target_op = match operation.as_deref() {
+                    Some(op) => op.to_string(),
+                    None => crate::record::recorded_operation_for_update(&dir, &step)?,
+                };
+                let arguments =
+                    crate::record::typed_arguments(&target_op, operation_arguments(&args)?)?;
+                let typed_reads = crate::record::typed_reads(&target_op, &operation_reads(&reads)?);
+                (arguments, typed_reads)
+            };
+            let secrets_update = match (secrets.is_empty(), clear_secrets) {
+                (false, false) => crate::record::SecretsUpdate::Set(&secrets),
+                (true, true) => crate::record::SecretsUpdate::Clear,
+                (true, false) => crate::record::SecretsUpdate::Keep,
+                (false, true) => unreachable!("checked above"),
+            };
+            let description_update = match (description.as_deref(), clear_description) {
+                (Some(d), false) => crate::record::DescriptionUpdate::Set(d),
+                (None, true) => crate::record::DescriptionUpdate::Clear,
+                (None, false) => crate::record::DescriptionUpdate::Keep,
+                (Some(_), true) => unreachable!("checked above"),
+            };
+            let history = open_history()?;
+            let request = crate::record::OperationUpdateRequest {
+                step: &step,
+                long_name: operation.as_deref(),
+                on: on.as_deref(),
+                reads: &typed_reads,
+                arguments: &arguments,
+                secrets: secrets_update,
+                description: description_update,
+            };
+            operation_update(&dir, &request, &history, json, out)
         }
         OperationCmd::Read { step, dir } => {
             let answer = crate::record::read_step(&dir, &step)?;
@@ -4734,6 +4877,42 @@ fn operation_record(
         dir.join(crate::spec::MANIFEST_FILENAME).display()
     )?;
     for note in &recorded.notes {
+        eprintln!("note: {note}");
+    }
+    Ok(())
+}
+
+/// Execute `arc operation update`: update an existing generated SQL operation
+/// step in place, rewriting its model file and updating `extensions:`,
+/// `secrets:`, and `description:` in `arcform.yaml` while preserving comments.
+fn operation_update(
+    dir: &Path,
+    request: &crate::record::OperationUpdateRequest,
+    history: &LocalHistory,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    let updated = crate::record::update_operation(dir, request, history)?;
+    if json {
+        writeln!(out, "{:#}", updated.to_json(request.step))?;
+        return Ok(());
+    }
+    if updated.changed {
+        writeln!(
+            out,
+            "updated step {} ({}) in {} — `arc run` runs it",
+            request.step,
+            updated.operation,
+            dir.join(&updated.model).display()
+        )?;
+    } else {
+        writeln!(
+            out,
+            "step {} ({}) already matches; nothing written",
+            request.step, updated.operation
+        )?;
+    }
+    for note in &updated.notes {
         eprintln!("note: {note}");
     }
     Ok(())
@@ -6247,6 +6426,7 @@ mod tests {
             stage: None,
             group: None,
             tags: &[],
+            secrets: &[],
         };
         let err =
             operation_record(&dir, &request, &history, false, &mut FailingWriter).unwrap_err();
