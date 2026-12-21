@@ -1918,6 +1918,7 @@ FAILURE_OUTPUT_LINES = 60
 RUNNING_BANNER = re.compile(r"^\s*Running (?:(unittests) )?(\S+) \(")
 DOCTEST_BANNER = re.compile(r"^\s*Doc-tests \S+")
 RUNNING_COUNT = re.compile(r"^running (\d+) test")
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 TARGETED_BATCH_SIZE = 6
 TEST_BATCH_SIZE = 12
 MAX_NAME_MATCHED_TESTS = 12
@@ -1959,7 +1960,7 @@ def parse_target_summary(out: str) -> tuple[tuple[str, str] | None, int, int]:
     failed_in: tuple[str, str] | None = None
     doctests = 0
     bin_tests = 0
-    for line in out.splitlines():
+    for line in ANSI_ESCAPE.sub("", out).splitlines():
         m = RUNNING_BANNER.match(line)
         if m:
             is_unit = bool(m.group(1))
@@ -2172,7 +2173,7 @@ def run_suite(root: Path, command: list[str], timeout: int | float) -> SuiteRun:
         finally:
             # A test may leave a process behind even on a pass or a failure.
             _kill_group(proc)
-        out = stdout or ""
+        out = ANSI_ESCAPE.sub("", stdout or "")
     finally:
         remove_scratch_home(home)
     seconds = time.monotonic() - started

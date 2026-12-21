@@ -1773,17 +1773,17 @@ def _() -> None:
         mc.matching_integration_tests("src/alpha.rs", pkg, {"beta_changed", "alpha_cli"}),
     )
     cargo_out = (
-        "     Running unittests src/lib.rs (target/debug/deps/demo-123)\n"
+        "\x1b[1m\x1b[92m     Running\x1b[0m unittests src/lib.rs (target/debug/deps/demo-123)\n"
         "running 10 tests\n"
         "test result: ok. 10 passed; 0 failed; 0 ignored\n"
-        "     Running unittests src/main.rs (target/debug/deps/demo-456)\n"
+        "\x1b[1m\x1b[92m     Running\x1b[0m unittests src/main.rs (target/debug/deps/demo-456)\n"
         "running 2 tests\n"
         "test result: ok. 2 passed; 0 failed; 0 ignored\n"
-        "     Running tests/unrelated_z.rs (target/debug/deps/unrelated_z-789)\n"
+        "\x1b[1m\x1b[92m     Running\x1b[0m tests/unrelated_z.rs (target/debug/deps/unrelated_z-789)\n"
         "running 1 test\n"
         "test z_fails ... FAILED\n"
         "test result: FAILED. 0 passed; 1 failed; 0 ignored\n"
-        "   Doc-tests demo\n\n"
+        "\x1b[1m\x1b[92m   Doc-tests\x1b[0m demo\n\n"
         "running 3 tests\n"
         "test result: ok. 3 passed; 0 failed; 0 ignored\n"
     )
@@ -2954,7 +2954,7 @@ mod tests {
             subprocess.run(["git", *args], cwd=root, check=True, env=env, capture_output=True)
         (root / "src" / "alpha.rs").write_text(alpha_changed)
 
-        code, out = run_gate(root)
+        code, out = run_gate(root, env={"CARGO_TERM_COLOR": "always"})
         check("exit 1 for the unpinned function", code == 1, f"exit {code}\n{out[-3000:]}")
         check("unit_pinned is KILLED", tier_of(out, "unit_pinned") == "KILLED", out[-3000:])
         check("bin_pinned is KILLED via fresh binary", tier_of(out, "bin_pinned") == "KILLED", out[-3000:])
