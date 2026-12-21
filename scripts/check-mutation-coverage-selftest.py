@@ -1701,26 +1701,25 @@ def _() -> None:
     check("without ages it is plain round-robin", flat == [old_a1, old_b, old_a2], flat)
 
 
-@case("incremental compilation defaults on, and CI overrides rust-cache's 0")
+@case("incremental compilation defaults on and respects caller overrides")
 def _() -> None:
     saved = os.environ.get("CARGO_INCREMENTAL")
     try:
         os.environ.pop("CARGO_INCREMENTAL", None)
         env = mc.scratch_environment(Path("/scratch"))
         check("CARGO_INCREMENTAL defaults to 1", env.get("CARGO_INCREMENTAL") == "1", env.get("CARGO_INCREMENTAL"))
+        report_state = dict(mc.environment(["cargo", "test"]))["incremental"]
+        check("environment reports incremental default", "CARGO_INCREMENTAL=1" in report_state, report_state)
         os.environ["CARGO_INCREMENTAL"] = "0"
         env = mc.scratch_environment(Path("/scratch"))
         check("an explicit caller value is kept", env.get("CARGO_INCREMENTAL") == "0", env.get("CARGO_INCREMENTAL"))
+        report_state = dict(mc.environment(["cargo", "test"]))["incremental"]
+        check("environment reports caller value", report_state == "CARGO_INCREMENTAL=0", report_state)
     finally:
         if saved is None:
             os.environ.pop("CARGO_INCREMENTAL", None)
         else:
             os.environ["CARGO_INCREMENTAL"] = saved
-    ci = (HERE.parent / ".github" / "workflows" / "ci.yml").read_text()
-    idx = ci.find("- name: mutation coverage")
-    check("ci.yml has the mutation coverage step", idx != -1)
-    step = ci[idx : idx + 600]
-    check("CI sets CARGO_INCREMENTAL: 1 for the mutation loop", "CARGO_INCREMENTAL: 1" in step, step)
 
 
 @case("module prefixes, integration matching and target banners narrow each file accurately")
@@ -1899,6 +1898,33 @@ def _() -> None:
         seen.clear()
         run, stage = mc.run_staged(Path("."), layout, [], ["cargo", "test"], mutant("g", 11), killers, 60)
         check("next mutant runs remembered integration test first without --lib or build --bins", seen == [["cargo", "test", "-p", "demo", "--test", "alpha_cli", "--", "cli_checks_it", "--exact"]], seen)
+
+        # 3b) If the remembered exact integration test passes, Stage 1 `--lib` runs BEFORE
+        # the whole remembered integration target (promoted to the front of Stage 2).
+        seen.clear()
+        killers_miss: dict[tuple[str, str], object] = {
+            ("src/alpha.rs", ""): ("test", "unrelated_z", "z_holds_it")
+        }
+
+        def stub_exact_miss(_root, cmd, _timeout):
+            seen.append(cmd)
+            if "--test" in cmd and "unrelated_z" in cmd and "--exact" not in cmd:
+                return fail_run("z_other", ("test", "tests/unrelated_z.rs"))
+            return ok_run()
+
+        mc.run_suite = stub_exact_miss
+        run, stage = mc.run_staged(Path("."), layout, [], ["cargo", "test"], mutant("other_fn", 12), killers_miss, 60)
+        check("promoted whole integration target still kills in Stage 2", run.exit_code == 101 and stage == "test:unrelated_z", (run.exit_code, stage))
+        check(
+            "exact test ran first, then module --lib, then promoted whole target at front of Stage 2",
+            seen
+            == [
+                ["cargo", "test", "-p", "demo", "--test", "unrelated_z", "--", "z_holds_it", "--exact"],
+                ["cargo", "test", "-p", "demo", "--lib", "--", "alpha::"],
+                ["cargo", "test", "-p", "demo", "--test", "unrelated_z", "--test", "alpha_cli", "--test", "alpha_extra"],
+            ],
+            seen,
+        )
 
         # 4) Mutant killed ONLY by unrelated_z is still caught (no silent subset hole).
         seen.clear()

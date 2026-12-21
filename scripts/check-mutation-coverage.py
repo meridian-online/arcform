@@ -2873,23 +2873,47 @@ def run_staged(
         bins_fresh = True
         return None
 
+    def run_test_batches(names: list[str], batch_size: int) -> tuple[SuiteRun, str] | None:
+        nonlocal bins_fresh, total_passed, total_ignored
+        for batch in _chunks(names, batch_size):
+            cmd = [*pkg_base]
+            for t in batch:
+                cmd.extend(["--test", t])
+            run = exec_stage(cmd)
+            bins_fresh = True
+            if run.timed_out or run.compile_error or run.exit_code != 0:
+                single = batch[0] if len(batch) == 1 else ""
+                failed_name = single or (
+                    (pkg.test_name_for_src(run.failing_target[1]) or "")
+                    if run.failing_target and run.failing_target[0] == "test"
+                    else ""
+                )
+                label = (
+                    f"test:{failed_name}"
+                    if failed_name
+                    else f"test:{batch[0]}+{len(batch) - 1}"
+                )
+                return finish_failure(run, label, "test", single)
+            ran_tests.update(batch)
+            total_passed += run.passed
+            total_ignored += run.ignored
+        return None
+
     # Stage 0: remember what killed an earlier mutant in the same function or file.
+    # For a remembered integration test target, run only its exact killing test here
+    # so a slow multi-test integration binary does not run ahead of cheap module unit
+    # tests; the whole target is promoted to the front of Stage 2 if exact misses.
     remembered = killers.get((mutant.path, mutant.function)) or killers.get((mutant.path, ""))
+    remembered_test_target: str | None = None
     if remembered is not None:
         r_kind, r_target, r_test = remembered
         if r_kind == "test" and r_target in pkg.test_names():
+            remembered_test_target = r_target
             if r_test:
                 run = exec_stage([*pkg_base, "--test", r_target, "--", r_test, "--exact"])
                 bins_fresh = True
                 if run.timed_out or run.compile_error or run.exit_code != 0:
                     return finish_failure(run, f"test:{r_target}", "test", r_target)
-            run = exec_stage([*pkg_base, "--test", r_target])
-            bins_fresh = True
-            if run.timed_out or run.compile_error or run.exit_code != 0:
-                return finish_failure(run, f"test:{r_target}", "test", r_target)
-            ran_tests.add(r_target)
-            total_passed += run.passed
-            total_ignored += run.ignored
         elif r_kind == "lib" and pkg.has_lib and r_test and r_test in pkg.lib_tests:
             failed = ensure_bins_fresh()
             if failed is not None:
@@ -2917,28 +2941,16 @@ def run_staged(
                 prev_prefix = prefix
             outer_lib_prefix = prev_prefix
 
-    # Stage 2: integration tests changed on this branch or matching the mutated file.
+    # Stage 2: integration tests changed on this branch or matching the mutated file
+    # (with any remembered integration target promoted to the front).
     targeted = [
         t for t in matching_integration_tests(mutant.path, pkg, layout.changed_tests) if t not in ran_tests
     ]
-    for batch in _chunks(targeted, TARGETED_BATCH_SIZE):
-        cmd = [*pkg_base]
-        for t in batch:
-            cmd.extend(["--test", t])
-        run = exec_stage(cmd)
-        bins_fresh = True
-        if run.timed_out or run.compile_error or run.exit_code != 0:
-            single = batch[0] if len(batch) == 1 else ""
-            failed_name = single or (
-                (pkg.test_name_for_src(run.failing_target[1]) or "")
-                if run.failing_target and run.failing_target[0] == "test"
-                else ""
-            )
-            label = f"test:{failed_name}" if failed_name else f"test:{batch[0]}+{len(batch) - 1}"
-            return finish_failure(run, label, "test", single)
-        ran_tests.update(batch)
-        total_passed += run.passed
-        total_ignored += run.ignored
+    if remembered_test_target is not None and remembered_test_target not in ran_tests:
+        targeted = [remembered_test_target, *[t for t in targeted if t != remembered_test_target]]
+    failed = run_test_batches(targeted, TARGETED_BATCH_SIZE)
+    if failed is not None:
+        return failed
 
     # Stage 3: remaining `--lib` unit tests (and bin unit tests, if baseline had any).
     need_rest_lib = pkg.has_lib and (
@@ -2971,24 +2983,9 @@ def run_staged(
 
     # Stage 4: all remaining integration tests in batches.
     remaining = [name for name, _ in pkg.integration_tests if name not in ran_tests]
-    for batch in _chunks(remaining, TEST_BATCH_SIZE):
-        cmd = [*pkg_base]
-        for t in batch:
-            cmd.extend(["--test", t])
-        run = exec_stage(cmd)
-        bins_fresh = True
-        if run.timed_out or run.compile_error or run.exit_code != 0:
-            single = batch[0] if len(batch) == 1 else ""
-            failed_name = single or (
-                (pkg.test_name_for_src(run.failing_target[1]) or "")
-                if run.failing_target and run.failing_target[0] == "test"
-                else ""
-            )
-            label = f"test:{failed_name}" if failed_name else f"test:{batch[0]}+{len(batch) - 1}"
-            return finish_failure(run, label, "test", single)
-        ran_tests.update(batch)
-        total_passed += run.passed
-        total_ignored += run.ignored
+    failed = run_test_batches(remaining, TEST_BATCH_SIZE)
+    if failed is not None:
+        return failed
 
     # Stage 5: doctests, tested examples, and any other workspace packages.
     if layout.has_doctests and pkg.has_lib:
