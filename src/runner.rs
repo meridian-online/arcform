@@ -5088,11 +5088,12 @@ fn step_publishes(step: &crate::manifest::Step) -> bool {
         .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.publishes()))
 }
 
-/// Whether `step` runs through DuckDB (which expands leading `~/` against the home
-/// directory). Operators and command steps resolve paths relative to the Protocol
-/// directory without tilde expansion, so their asset checks stay on `dir.join(raw)`.
-fn step_expands_tilde(step: &crate::manifest::Step) -> bool {
-    step.sql_file().is_some()
+/// Whether `step` expands a leading `~/` against the home directory at runtime: DuckDB
+/// expands `~/` for SQL steps, and brush expands `~/` for `command:` steps. Operators
+/// resolve paths relative to `ctx.dir` without tilde expansion, so their asset checks
+/// stay on `dir.join(raw)`.
+pub(crate) fn step_expands_tilde(step: &crate::manifest::Step) -> bool {
+    step.sql_file().is_some() || step.command.is_some()
 }
 
 /// Home directory from the process environment, matching DuckDB's
@@ -5107,12 +5108,12 @@ pub(crate) fn process_home_dir() -> Option<String> {
 
 /// Resolve a local asset path (`File` or `Directory`) on disk against `dir` and `home`.
 ///
-/// When `expand_tilde` is true (SQL steps run by DuckDB), paths opening with `~/` (or
-/// `~\`) expand against `home` via [`crate::engine::expand_home_dir`], matching DuckDB,
-/// instead of being joined under `dir`. Bare `~`, or `~/` when `home` is unset or empty,
-/// returns `None` so parent creation skips it and hashing/missing-output checks treat it
-/// as unreadable (stale). When `expand_tilde` is false (operators and command steps),
-/// paths always resolve via `dir.join(raw)`.
+/// When `expand_tilde` is true (SQL and `command:` steps), paths opening with `~/` (or
+/// `~\`) expand against `home` via [`crate::engine::expand_home_dir`] instead of being
+/// joined under `dir`. Bare `~`, or `~/` when `home` is unset or empty, returns `None`
+/// so parent creation skips it and hashing/missing-output checks treat it as unreadable
+/// (stale). When `expand_tilde` is false (operators), paths always resolve via
+/// `dir.join(raw)`.
 pub(crate) fn resolve_local_asset_path(
     dir: &Path,
     raw: &str,
@@ -5381,10 +5382,10 @@ fn hash_pattern_matches_with_home(
     home: Option<&str>,
     expand_tilde: bool,
 ) -> Option<String> {
-    // When `expand_tilde` is true (SQL steps), a leading `~/` (or `~\`) roots the walk at
-    // `home` just as DuckDB expands it; bare `~` or an unset/empty home returns `None` so
-    // the step stays stale rather than settling over an empty match set. An absolute
-    // pattern is rooted at `/`; a relative one at the protocol directory.
+    // When `expand_tilde` is true (SQL and `command:` steps), a leading `~/` (or `~\`)
+    // roots the walk at `home`; bare `~` or an unset/empty home returns `None` so the
+    // step stays stale rather than settling over an empty match set. An absolute pattern
+    // is rooted at `/`; a relative one at the protocol directory.
     let (root, pattern_rest) = if expand_tilde && pattern == "~" {
         return None;
     } else if expand_tilde

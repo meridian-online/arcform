@@ -1266,10 +1266,10 @@ fn build_assets(
         }
     }
 
-    let step_is_sql: BTreeMap<&str, bool> = manifest
+    let step_expands_tilde: BTreeMap<&str, bool> = manifest
         .steps
         .iter()
-        .map(|s| (s.name.as_str(), s.sql_file().is_some()))
+        .map(|s| (s.name.as_str(), crate::runner::step_expands_tilde(s)))
         .collect();
     let home = crate::runner::process_home_dir();
 
@@ -1280,10 +1280,10 @@ fn build_assets(
             let consumed_by = consumers.get(name).cloned().unwrap_or_default();
             let expand_tilde = producer
                 .get(name)
-                .and_then(|step_name| step_is_sql.get(step_name.as_str()).copied())
+                .and_then(|step_name| step_expands_tilde.get(step_name.as_str()).copied())
                 .unwrap_or_else(|| {
                     consumed_by.iter().any(|step_name| {
-                        step_is_sql
+                        step_expands_tilde
                             .get(step_name.as_str())
                             .copied()
                             .unwrap_or(false)

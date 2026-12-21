@@ -781,3 +781,82 @@ steps:
         "{second_err}"
     );
 }
+
+#[test]
+fn command_step_with_tilde_output_and_sql_reader_tracks_home_file_staleness() {
+    let manifest = "\
+name: cmd_tilde_path
+engine: duckdb
+db: cmd_tilde_path.duckdb
+steps:
+  - name: make_csv
+    command: mkdir -p ~/cmd_data && printf 'id,val\\n1,alpha\\n' > ~/cmd_data/x.csv
+    produces: [~/cmd_data/x.csv]
+    preconditions:
+      - command: 'test -f ~/cmd_data/x.csv'
+  - name: read_csv
+    sql: models/02_read_csv.sql
+";
+    let dir = write_project(
+        manifest,
+        &[(
+            "models/02_read_csv.sql",
+            "CREATE OR REPLACE TABLE loaded AS SELECT * FROM read_csv('~/cmd_data/x.csv', header = true);\n",
+        )],
+    );
+    let fake_home = tempfile::tempdir().unwrap();
+
+    let run_with_home = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(dir.path())
+            .env("HOME", fake_home.path())
+            .env("USERPROFILE", fake_home.path())
+            .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+            .arg("run")
+            .output()
+            .expect("spawn arc run");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "command+sql ~/ run must exit 0:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        (stdout, stderr)
+    };
+
+    let (first_out, first_err) = run_with_home();
+    assert_eq!(step_outcome(&first_out, "make_csv"), "ran");
+    assert_eq!(step_outcome(&first_out, "read_csv"), "ran");
+    assert!(
+        !first_err.contains("does not appear to have produced"),
+        "command ~/ output must hash under HOME with no missing-output warning:\n{first_err}"
+    );
+    let target = fake_home.path().join("cmd_data/x.csv");
+    assert!(target.is_file());
+
+    // Unchanged re-run skips both the command step and the SQL reader.
+    let (second_out, second_err) = run_with_home();
+    assert_eq!(
+        step_outcome(&second_out, "make_csv"),
+        "skip: precondition_fresh"
+    );
+    assert_eq!(step_outcome(&second_out, "read_csv"), "skip: hash_clean");
+    assert!(
+        !second_err.contains("does not appear to have produced"),
+        "{second_err}"
+    );
+
+    // Editing the file under HOME forces make_csv to re-run rather than skipping stale data.
+    std::fs::write(&target, "id,val\n1,tampered\n").unwrap();
+    let (third_out, third_err) = run_with_home();
+    assert_eq!(step_outcome(&third_out, "make_csv"), "ran");
+    assert!(
+        !third_err.contains("does not appear to have produced"),
+        "{third_err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "id,val\n1,alpha\n"
+    );
+}
