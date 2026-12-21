@@ -168,8 +168,10 @@ cli = ["dep:clap", "http-fetch", "dep:brush-core", "dep:brush-builtins", "dep:to
 # argv parser. A build without it still holds these operators in its catalogue, so it
 # validates and describes a manifest naming them; only running one needs the feature.
 http-fetch = ["dep:ureq", "dep:rusty-s3"]
-# Running the OpenDAL-backed opendal_fetch operator (multi-backend ingress; securelake
-# s3://). Without it the operator is still validated and described, as above.
+# Running the OpenDAL-backed opendal_fetch operator and `arc storage ls` bridge
+# (multi-backend ingress and listing across s3://, r2://, gcs://, azblob://).
+# Without it the operator is still validated and described, as above, and
+# `arc storage ls` reports `missing_feature`.
 opendal = ["dep:opendal", "dep:opendal-http-transport-reqwest", "dep:reqwest", "dep:tokio"]
 # The `arc mcp` entry point: a Model Context Protocol server over stdio that
 # federates the `finetype` CLI as tools and adds arc's own (the set is in src/mcp).
@@ -182,7 +184,7 @@ mcp = ["cli"]
 # parquet, json and ICU extensions the official library carries: arc reads parquet
 # in-process, and the plain `bundled` build leaves all three out. ICU gives time-zone
 # functions such as `AT TIME ZONE` without an `INSTALL icu`.
-# Release binaries are built with `--features mcp,bundled-duckdb`. Off by default: a
+# Release binaries are built with `--features mcp,bundled-duckdb,opendal`. Off by default: a
 # cold build compiles DuckDB's C++ and takes tens of minutes, so everyday development
 # links the system library through `DUCKDB_LIB_DIR`.
 bundled-duckdb = ["duckdb/bundled", "duckdb/parquet", "duckdb/json", "duckdb/bundled-icu"]

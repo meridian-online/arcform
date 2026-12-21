@@ -515,15 +515,17 @@ jobs:
       - name: test (mcp feature)
         run: cargo test --workspace --features mcp
 
-      # `opendal` is off by default, so run the OpenDAL S3 remote freshness tests and
-      # the opendal_fetch operator tests here (the opendal dependency graph is already
-      # built by the clippy step above).
-      - name: test (opendal remote freshness)
+      # `opendal` is off by default, so run the OpenDAL S3 remote freshness tests,
+      # `arc storage ls` tests, and the opendal_fetch operator tests here (the opendal
+      # dependency graph is already built by the clippy step above).
+      - name: test (opendal)
         run: |
           cargo test --workspace --features opendal --lib remote_freshness
+          cargo test --workspace --features opendal --lib storage::
           cargo test --workspace --features opendal --lib operator::tests::opendal_fetch
           cargo test --workspace --features opendal --test remote_reads
           cargo test --workspace --features opendal --test operator_secrets
+          cargo test --workspace --features opendal --test storage_ls
 
       # A library user links arc with `default-features = false` and no transport, and
       # still reads Protocols naming the fetch and lake operators: they are in the
@@ -597,7 +599,7 @@ jobs:
           tar -xzf target/package/arcform-*.crate -C "$work"
           crate=$(ls -d "$work"/arcform-[0-9]*)
           cp Cargo.lock "$crate/"
-          cargo check --manifest-path "$crate/Cargo.toml" --features mcp --target-dir target/packaged
+          cargo check --manifest-path "$crate/Cargo.toml" --features mcp,opendal --target-dir target/packaged
           cargo check --manifest-path "$crate/Cargo.toml" --no-default-features --target-dir target/packaged
 
   # The binary a release ships: DuckDB compiled in (`bundled-duckdb`, with the
@@ -618,7 +620,7 @@ jobs:
       # entry with the dynamic build's target directory.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: mcp-bundled-duckdb
+          key: mcp-opendal-bundled-duckdb
 
       # The `duckdb` command line only, no C library: arc's engine shells out to it to
       # run a protocol's SQL steps, which the bundled build does not change.
@@ -658,18 +660,18 @@ jobs:
 
       # --locked, as release.yml builds: a version bump whose Cargo.lock was not
       # updated fails here, on the pull request, rather than on every leg of the tag.
-      - name: test (release, mcp + bundled-duckdb)
+      - name: test (release, mcp + opendal + bundled-duckdb)
         run: |
           set -euo pipefail
           test -z "${DUCKDB_LIB_DIR:-}"
-          cargo test --release --locked --features mcp,bundled-duckdb
+          cargo test --release --locked --features mcp,bundled-duckdb,opendal
 
       # The binary itself, not just the test harness: it starts, and it names no
       # libduckdb among the shared libraries it needs.
       - name: the release binary carries DuckDB
         run: |
           set -euo pipefail
-          cargo build --release --locked --features mcp,bundled-duckdb
+          cargo build --release --locked --features mcp,bundled-duckdb,opendal
           ./target/release/arc --version
           if ldd target/release/arc | grep -i duckdb; then
             echo "target/release/arc links a shared libduckdb" >&2
@@ -690,7 +692,7 @@ jobs:
           toolchain: "1.94"
       - uses: Swatinem/rust-cache@v2
         with:
-          key: mcp-bundled-duckdb-aarch64-linux
+          key: mcp-opendal-bundled-duckdb-aarch64-linux
 
       - name: Install the DuckDB CLI
         run: |
@@ -707,7 +709,7 @@ jobs:
       - name: the release binary links and runs a SQL step
         run: |
           set -euo pipefail
-          cargo build --release --locked --features mcp,bundled-duckdb
+          cargo build --release --locked --features mcp,bundled-duckdb,opendal
           bin="$PWD/target/release/arc"
           "$bin" --version
           if ldd "$bin" | grep -i duckdb; then

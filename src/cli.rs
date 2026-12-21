@@ -455,6 +455,49 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: ExtensionsCmd,
     },
+
+    /// Inspect remote object storage through Apache OpenDAL.
+    Storage {
+        #[command(subcommand)]
+        cmd: StorageCmd,
+    },
+}
+
+/// The `arc storage` verbs.
+#[derive(Subcommand)]
+pub enum StorageCmd {
+    /// List one directory level of a remote object-store URI (`s3://`, `r2://`,
+    /// `gcs://` / `gs://`, `azblob://` / `az://` / `azure://`).
+    Ls {
+        /// Object-store URI (for example `s3://my-bucket/exports/`).
+        uri: String,
+
+        /// Optional Protocol directory whose `arcform.yaml` `dotenv:` files participate
+        /// in secret resolution (Process env > `--secrets-stdin` > `dotenv:`).
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+
+        /// JSON object matching `OpendalCredential` (service type, non-secret metadata,
+        /// and logical environment-variable names — never literal secret values).
+        #[arg(long = "credential-json", value_name = "JSON")]
+        credential_json: Option<String>,
+
+        /// Read a JSON object of secret environment variables (UTF-8, max 1 MiB) from stdin.
+        #[arg(long)]
+        secrets_stdin: bool,
+
+        /// Maximum entries to return (default 200, max 1000).
+        #[arg(long, default_value_t = crate::storage::DEFAULT_LIST_LIMIT, value_name = "N")]
+        limit: usize,
+
+        /// Opaque pagination cursor returned as `next_cursor` by an earlier truncated listing.
+        #[arg(long, value_name = "TOKEN")]
+        cursor: Option<String>,
+
+        /// Emit structured JSON on stdout for both listings (exit 0) and errors (exit 1).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// The `arc extensions` verbs.
@@ -2779,17 +2822,23 @@ pub(crate) struct CliError {
     pub(crate) error: Error,
     pub(crate) scrubber: Option<crate::secrets::SecretScrubber>,
     pub(crate) exit_code_override: Option<i32>,
+    /// True when the command already printed its structured error payload (for example
+    /// `arc storage ls --json`) and `cli_main` should exit without printing a second
+    /// diagnostic line on stderr.
+    pub(crate) silent: bool,
 }
 
 /// Dispatch CLI commands.
 pub(crate) fn dispatch(cli: Cli) -> std::result::Result<(), Box<CliError>> {
     let mut scrubber: Option<crate::secrets::SecretScrubber> = None;
     let mut exit_code_override: Option<i32> = None;
-    dispatch_inner(cli, &mut scrubber, &mut exit_code_override).map_err(|error| {
+    let mut silent = false;
+    dispatch_inner(cli, &mut scrubber, &mut exit_code_override, &mut silent).map_err(|error| {
         Box::new(CliError {
             error,
             scrubber,
             exit_code_override,
+            silent,
         })
     })
 }
@@ -2798,6 +2847,7 @@ fn dispatch_inner(
     cli: Cli,
     scrubber_out: &mut Option<crate::secrets::SecretScrubber>,
     exit_code_override: &mut Option<i32>,
+    silent_out: &mut bool,
 ) -> Result<()> {
     let verbose = cli.verbose || std::env::var_os(VERBOSE_ENV).is_some();
     let _ = DECLARED_AUTHOR.set(cli.author.clone());
@@ -2926,6 +2976,115 @@ fn dispatch_inner(
         Commands::Secrets { cmd } => dispatch_secrets(cmd, &mut std::io::stdout()),
         Commands::Extensions { cmd } => {
             dispatch_extensions(cmd, &mut std::io::stdout(), exit_code_override)
+        }
+        Commands::Storage { cmd } => dispatch_storage(
+            cmd,
+            &mut std::io::stdout(),
+            scrubber_out,
+            exit_code_override,
+            silent_out,
+        ),
+    }
+}
+
+/// Execute an `arc storage` verb.
+fn dispatch_storage(
+    cmd: StorageCmd,
+    out: &mut impl Write,
+    scrubber_out: &mut Option<crate::secrets::SecretScrubber>,
+    exit_code_override: &mut Option<i32>,
+    silent_out: &mut bool,
+) -> Result<()> {
+    match cmd {
+        StorageCmd::Ls {
+            uri,
+            dir,
+            credential_json,
+            secrets_stdin,
+            limit,
+            cursor,
+            json,
+        } => {
+            let secrets_input = if secrets_stdin {
+                match crate::secrets::SecretInput::from_stdin() {
+                    Ok(input) => Some(input),
+                    Err(err) => {
+                        *exit_code_override = Some(1);
+                        if json {
+                            let payload = crate::storage::StorageError::new(
+                                crate::storage::StorageErrorCode::StorageError,
+                                err.to_string(),
+                            );
+                            let encoded =
+                                serde_json::to_string(&payload).map_err(std::io::Error::other)?;
+                            writeln!(out, "{encoded}")?;
+                            let _ = out.flush();
+                            *silent_out = true;
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            };
+
+            let req = crate::storage::StorageLsRequest {
+                uri,
+                dir,
+                credential_json,
+                secrets_input,
+                limit,
+                cursor,
+            };
+            match crate::storage::list_storage(req) {
+                Ok(result) => {
+                    if json {
+                        let encoded =
+                            serde_json::to_string_pretty(&result).map_err(std::io::Error::other)?;
+                        writeln!(out, "{encoded}")?;
+                    } else if result.entries.is_empty() {
+                        writeln!(out, "(empty)")?;
+                    } else {
+                        for entry in &result.entries {
+                            match entry.kind {
+                                crate::storage::StorageEntryKind::Dir => {
+                                    writeln!(out, "dir   {}", entry.name)?;
+                                }
+                                crate::storage::StorageEntryKind::File => {
+                                    let size = entry
+                                        .size
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| "-".to_string());
+                                    let lm = entry.last_modified.as_deref().unwrap_or("-");
+                                    writeln!(out, "file  {}  {}  {}", entry.name, size, lm)?;
+                                }
+                            }
+                        }
+                        if let Some(ref next) = result.next_cursor {
+                            writeln!(out, "(truncated; pass --cursor {next} for more)")?;
+                        } else if result.truncated {
+                            writeln!(out, "(truncated at listing cap)")?;
+                        }
+                    }
+                    let _ = out.flush();
+                    Ok(())
+                }
+                Err((storage_err, scrubber)) => {
+                    *scrubber_out = Some(scrubber);
+                    *exit_code_override = Some(1);
+                    if json {
+                        let encoded =
+                            serde_json::to_string(&storage_err).map_err(std::io::Error::other)?;
+                        writeln!(out, "{encoded}")?;
+                        let _ = out.flush();
+                        *silent_out = true;
+                    }
+                    Err(Error::StepExecution {
+                        step: "storage ls".to_string(),
+                        source: std::io::Error::other(storage_err.message),
+                    })
+                }
+            }
         }
     }
 }

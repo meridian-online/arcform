@@ -671,6 +671,8 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                                     "type": "object",
                                     "additionalProperties": false,
                                     "properties": {
+                                        "key_id": { "type": "string" },
+                                        "secret": { "type": "string" },
                                         "credential": { "type": "string" },
                                         "credential_path": { "type": "string" },
                                         "token": { "type": "string" },
@@ -7856,287 +7858,9 @@ impl Operator for HttpFetch {
 
 struct OpendalFetch;
 
-// Without `opendal` only `to` is read, for the asset it declares; the rest is still
-// deserialized, so a manifest is validated alike in every build.
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(test, derive(Debug))]
-#[serde(rename_all = "lowercase")]
-enum OpendalCredentialKind {
-    S3,
-    R2,
-    Gcs,
-    Azure,
-    Http,
-}
-
-impl OpendalCredentialKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            OpendalCredentialKind::S3 => "s3",
-            OpendalCredentialKind::R2 => "r2",
-            OpendalCredentialKind::Gcs => "gcs",
-            OpendalCredentialKind::Azure => "azure",
-            OpendalCredentialKind::Http => "http",
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(Debug))]
-#[cfg_attr(not(feature = "opendal"), allow(dead_code))]
-#[serde(deny_unknown_fields)]
-struct OpendalCredential {
-    #[serde(rename = "type")]
-    kind: OpendalCredentialKind,
-    /// Optional non-secret region (`s3`, `r2`).
-    #[serde(default)]
-    region: Option<String>,
-    /// Optional non-secret endpoint URL.
-    #[serde(default)]
-    endpoint: Option<String>,
-    /// Optional non-secret Cloudflare R2 account identifier (`r2`).
-    #[serde(default)]
-    account_id: Option<String>,
-    /// Optional non-secret Azure Storage account name (`azure`).
-    #[serde(default)]
-    account_name: Option<String>,
-    /// Logical credential slot -> environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`).
-    #[serde(default)]
-    env: BTreeMap<String, String>,
-}
-
-impl OpendalCredential {
-    fn check_non_secret(field: &str, value: &str) -> Result<()> {
-        if value.trim().is_empty() {
-            return Err(Error::ManifestValidation(format!(
-                "opendal_fetch: `credential.{field}` cannot be empty"
-            )));
-        }
-        if value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
-            return Err(Error::ManifestValidation(format!(
-                "opendal_fetch: `credential.{field}` cannot contain control characters"
-            )));
-        }
-        if crate::connection::holds_inline_secret(value) {
-            return Err(Error::ManifestValidation(format!(
-                "opendal_fetch: `credential.{field}` appears to carry inline credentials; \
-                 declare environment variables under `credential.env:` instead"
-            )));
-        }
-        Ok(())
-    }
-
-    fn validate(&self) -> Result<()> {
-        if let Some(ref region) = self.region {
-            if !matches!(
-                self.kind,
-                OpendalCredentialKind::S3 | OpendalCredentialKind::R2
-            ) {
-                return Err(Error::ManifestValidation(format!(
-                    "opendal_fetch: `credential.region` is not supported for type `{}`",
-                    self.kind.as_str()
-                )));
-            }
-            Self::check_non_secret("region", region)?;
-        }
-        if let Some(ref endpoint) = self.endpoint {
-            Self::check_non_secret("endpoint", endpoint)?;
-        }
-        if let Some(ref account_id) = self.account_id {
-            if self.kind != OpendalCredentialKind::R2 {
-                return Err(Error::ManifestValidation(format!(
-                    "opendal_fetch: `credential.account_id` is only supported for type `r2`, not `{}`",
-                    self.kind.as_str()
-                )));
-            }
-            Self::check_non_secret("account_id", account_id)?;
-        }
-        if let Some(ref account_name) = self.account_name {
-            if self.kind != OpendalCredentialKind::Azure {
-                return Err(Error::ManifestValidation(format!(
-                    "opendal_fetch: `credential.account_name` is only supported for type `azure`, not `{}`",
-                    self.kind.as_str()
-                )));
-            }
-            Self::check_non_secret("account_name", account_name)?;
-        }
-
-        let allowed: &[&str] = match self.kind {
-            OpendalCredentialKind::S3 => {
-                &["key_id", "secret", "session_token", "region", "endpoint"]
-            }
-            OpendalCredentialKind::R2 => &["key_id", "secret", "account_id", "endpoint", "region"],
-            OpendalCredentialKind::Gcs => &["credential", "credential_path", "token", "endpoint"],
-            OpendalCredentialKind::Azure => &[
-                "connection_string",
-                "account_name",
-                "account_key",
-                "sas_token",
-                "endpoint",
-            ],
-            OpendalCredentialKind::Http => &["token", "username", "password"],
-        };
-        for (slot, env_var) in &self.env {
-            if !allowed.contains(&slot.as_str()) {
-                return Err(Error::ManifestValidation(format!(
-                    "opendal_fetch: unknown `credential.env.{slot}` slot for type `{}` (allowed: {})",
-                    self.kind.as_str(),
-                    allowed.join(", ")
-                )));
-            }
-            if !crate::secrets::is_env_var_name(env_var) {
-                return Err(Error::ManifestValidation(format!(
-                    "opendal_fetch: `credential.env.{slot}` must reference an environment-variable \
-                     name matching [A-Za-z_][A-Za-z0-9_]*"
-                )));
-            }
-        }
-
-        match self.kind {
-            OpendalCredentialKind::S3 => {
-                if !self.env.contains_key("key_id") || !self.env.contains_key("secret") {
-                    return Err(Error::ManifestValidation(
-                        "opendal_fetch: `credential` of type `s3` requires `env.key_id` and `env.secret`"
-                            .to_string(),
-                    ));
-                }
-            }
-            OpendalCredentialKind::R2 => {
-                if !self.env.contains_key("key_id") || !self.env.contains_key("secret") {
-                    return Err(Error::ManifestValidation(
-                        "opendal_fetch: `credential` of type `r2` requires `env.key_id` and `env.secret`"
-                            .to_string(),
-                    ));
-                }
-                if self.account_id.is_none()
-                    && !self.env.contains_key("account_id")
-                    && self.endpoint.is_none()
-                    && !self.env.contains_key("endpoint")
-                {
-                    return Err(Error::ManifestValidation(
-                        "opendal_fetch: `credential` of type `r2` requires `account_id` or `endpoint` \
-                         (literal or under `env:`)"
-                            .to_string(),
-                    ));
-                }
-            }
-            OpendalCredentialKind::Gcs => {
-                if !self.env.contains_key("credential")
-                    && !self.env.contains_key("credential_path")
-                    && !self.env.contains_key("token")
-                {
-                    return Err(Error::ManifestValidation(
-                        "opendal_fetch: `credential` of type `gcs` requires `env.credential`, \
-                         `env.credential_path`, or `env.token`"
-                            .to_string(),
-                    ));
-                }
-            }
-            OpendalCredentialKind::Azure => {
-                let has_conn = self.env.contains_key("connection_string");
-                let has_acct = self.account_name.is_some() || self.env.contains_key("account_name");
-                let has_auth =
-                    self.env.contains_key("account_key") || self.env.contains_key("sas_token");
-                if !(has_conn || (has_acct && has_auth)) {
-                    return Err(Error::ManifestValidation(
-                        "opendal_fetch: `credential` of type `azure` requires `env.connection_string`, \
-                         or `account_name` with `env.account_key` or `env.sas_token`"
-                            .to_string(),
-                    ));
-                }
-            }
-            OpendalCredentialKind::Http => {
-                let has_tok = self.env.contains_key("token");
-                let has_basic =
-                    self.env.contains_key("username") && self.env.contains_key("password");
-                let partial_basic =
-                    self.env.contains_key("username") ^ self.env.contains_key("password");
-                if partial_basic || (!has_tok && !has_basic) {
-                    return Err(Error::ManifestValidation(
-                        "opendal_fetch: `credential` of type `http` requires `env.token` or both \
-                         `env.username` and `env.password`"
-                            .to_string(),
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn group_kind(&self) -> &'static str {
-        match self.kind {
-            OpendalCredentialKind::S3 | OpendalCredentialKind::R2 => "s3_r2",
-            OpendalCredentialKind::Gcs => "gcs",
-            OpendalCredentialKind::Azure => "azure",
-            OpendalCredentialKind::Http => {
-                if self.env.contains_key("username") || self.env.contains_key("password") {
-                    "http_basic"
-                } else {
-                    "single"
-                }
-            }
-        }
-    }
-
-    fn requirements(&self) -> Vec<crate::secrets::SecretRequirement> {
-        let group = Some(self.group_kind().to_string());
-        self.env
-            .iter()
-            .map(|(slot, env_var)| {
-                let sensitive = matches!(
-                    slot.as_str(),
-                    "key_id"
-                        | "secret"
-                        | "session_token"
-                        | "credential"
-                        | "token"
-                        | "connection_string"
-                        | "account_key"
-                        | "sas_token"
-                        | "password"
-                );
-                let required = match self.kind {
-                    OpendalCredentialKind::S3 => match slot.as_str() {
-                        "key_id" | "secret" => true,
-                        "region" => self.region.is_none(),
-                        _ => false,
-                    },
-                    OpendalCredentialKind::R2 => match slot.as_str() {
-                        "key_id" | "secret" => true,
-                        "account_id" => self.account_id.is_none() && self.endpoint.is_none(),
-                        "endpoint" => {
-                            self.account_id.is_none()
-                                && self.endpoint.is_none()
-                                && !self.env.contains_key("account_id")
-                        }
-                        _ => false,
-                    },
-                    OpendalCredentialKind::Gcs => {
-                        matches!(slot.as_str(), "credential" | "credential_path" | "token")
-                    }
-                    OpendalCredentialKind::Azure => match slot.as_str() {
-                        "connection_string" | "account_key" | "sas_token" => true,
-                        "account_name" => {
-                            self.account_name.is_none()
-                                && !self.env.contains_key("connection_string")
-                        }
-                        _ => false,
-                    },
-                    OpendalCredentialKind::Http => {
-                        matches!(slot.as_str(), "token" | "username" | "password")
-                    }
-                };
-                crate::secrets::SecretRequirement {
-                    env_var: env_var.clone(),
-                    slot: slot.clone(),
-                    group_kind: group.clone(),
-                    required,
-                    sensitive,
-                }
-            })
-            .collect()
-    }
-}
+use crate::storage::OpendalCredential;
+#[cfg(test)]
+use crate::storage::OpendalCredentialKind;
 
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Debug))]
@@ -8165,7 +7889,7 @@ impl OpendalFetchConfig {
         })?;
         validate_headers_and_env("opendal_fetch", &cfg.headers, &cfg.headers_env)?;
         if let Some(ref cred) = cfg.credential {
-            cred.validate()?;
+            cred.validate("opendal_fetch")?;
         }
         if let Some((scheme, _)) = cfg.from.split_once("://") {
             if !cfg.headers_env.is_empty() && !matches!(scheme, "http" | "https") {
@@ -8174,14 +7898,7 @@ impl OpendalFetchConfig {
                 )));
             }
             if let Some(ref cred) = cfg.credential {
-                let scheme_ok = match cred.kind {
-                    OpendalCredentialKind::S3 => scheme == "s3",
-                    OpendalCredentialKind::R2 => matches!(scheme, "s3" | "r2"),
-                    OpendalCredentialKind::Gcs => matches!(scheme, "gcs" | "gs"),
-                    OpendalCredentialKind::Azure => matches!(scheme, "azblob" | "az" | "azure"),
-                    OpendalCredentialKind::Http => matches!(scheme, "http" | "https"),
-                };
-                if !scheme_ok {
+                if !cred.scheme_matches(scheme) {
                     return Err(Error::ManifestValidation(format!(
                         "opendal_fetch: `credential.type: {}` does not match URL scheme '{scheme}://'",
                         cred.kind.as_str()
@@ -8257,7 +7974,6 @@ impl Operator for OpendalFetch {
     #[cfg(feature = "opendal")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         use opendal::layers::RetryLayer;
-        use opendal::{Operator as DalOperator, services};
 
         let cfg = OpendalFetchConfig::parse(with)?;
         let out = ctx.dir.join(&cfg.to);
@@ -8274,211 +7990,32 @@ impl Operator for OpendalFetch {
         // authority = host or bucket/container; path = the object key relative to backend root.
         let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
 
-        let op = match scheme {
-            "http" | "https" => {
-                let endpoint = cfg
-                    .credential
-                    .as_ref()
-                    .and_then(|c| c.endpoint.as_deref())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("{}://{}", scheme, authority));
-                let mut builder = services::Http::default().endpoint(&endpoint);
-                if let Some(ref cred) = cfg.credential {
-                    if let Some(var) = cred.env.get("token") {
-                        builder = builder.token(ctx.secret(var)?);
-                    }
-                    if let Some(var) = cred.env.get("username") {
-                        builder = builder.username(ctx.secret(var)?);
-                    }
-                    if let Some(var) = cred.env.get("password") {
-                        builder = builder.password(ctx.secret(var)?);
-                    }
-                }
-                let mut dal = DalOperator::new(builder)
-                    .map_err(|e| fetch_failed(format!("opendal_fetch: http backend: {}", e)))?;
-                let secret_headers = resolve_headers_env(&cfg.headers_env, ctx)?;
-                let credentialed = !secret_headers.is_empty() || cfg.credential.is_some();
-                if !cfg.headers.is_empty() || credentialed {
-                    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-                    let mut hm = HeaderMap::new();
-                    for (k, v) in cfg.request_headers().into_iter().chain(secret_headers) {
-                        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
-                            Error::ManifestValidation(format!(
-                                "opendal_fetch: bad header name '{}': {}",
-                                k, e
-                            ))
-                        })?;
-                        let val = HeaderValue::from_str(&v).map_err(|_| {
-                            Error::ManifestValidation(format!(
-                                "opendal_fetch: invalid header value for '{}'",
-                                k
-                            ))
-                        })?;
-                        hm.insert(name, val);
-                    }
-                    let mut client_builder = reqwest::Client::builder().default_headers(hm);
-                    if credentialed {
-                        // Never follow redirects while carrying credentials or secret headers.
-                        client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
-                    }
-                    let client = client_builder.build().map_err(|e| {
-                        fetch_failed(format!("opendal_fetch: build http client: {}", e))
-                    })?;
-                    let transport = opendal_http_transport_reqwest::ReqwestTransport::new(client);
-                    dal = dal.with_context(
-                        opendal::OperationContext::new()
-                            .with_http_transport(opendal::HttpTransporter::new(transport)),
-                    );
-                }
-                dal
-            }
-            "s3" | "r2" => {
-                let mut builder = services::S3::default().bucket(authority);
-                if let Some(ref cred) = cfg.credential {
-                    builder = builder.disable_config_load();
-                    let key_id = ctx.secret(&cred.env["key_id"])?;
-                    let secret = ctx.secret(&cred.env["secret"])?;
-                    builder = builder.access_key_id(key_id).secret_access_key(secret);
-                    if let Some(var) = cred.env.get("session_token")
-                        && let Some(tok) = ctx.optional_secret(var)
-                    {
-                        builder = builder.session_token(tok);
-                    }
-                    let region = cred
-                        .region
-                        .as_deref()
-                        .or_else(|| cred.env.get("region").and_then(|v| ctx.optional_secret(v)))
-                        .or(if cred.kind == OpendalCredentialKind::R2 {
-                            Some("auto")
-                        } else {
-                            None
-                        });
-                    if let Some(region) = region {
-                        builder = builder.region(region);
-                    }
-                    let endpoint = cred
-                        .endpoint
-                        .clone()
-                        .or_else(|| {
-                            cred.env
-                                .get("endpoint")
-                                .and_then(|v| ctx.optional_secret(v))
-                                .map(str::to_string)
-                        })
-                        .or_else(|| {
-                            if cred.kind == OpendalCredentialKind::R2 {
-                                cred.account_id
-                                    .as_deref()
-                                    .or_else(|| {
-                                        cred.env
-                                            .get("account_id")
-                                            .and_then(|v| ctx.optional_secret(v))
-                                    })
-                                    .map(|acct| format!("https://{acct}.r2.cloudflarestorage.com"))
-                            } else {
-                                None
-                            }
-                        });
-                    if cred.kind == OpendalCredentialKind::R2 && endpoint.is_none() {
-                        return Err(Error::StepExecution {
-                            step: "opendal_fetch".to_string(),
-                            source: std::io::Error::other(
-                                "opendal_fetch: r2 credential missing endpoint or account_id",
-                            ),
-                        });
-                    }
-                    if let Some(ref ep) = endpoint {
-                        builder = builder.endpoint(ep);
-                    }
-                }
-                DalOperator::new(builder)
-                    .map_err(|e| fetch_failed(format!("opendal_fetch: s3 backend: {}", e)))?
-            }
-            "gcs" | "gs" => {
-                let mut builder = services::Gcs::default().bucket(authority);
-                if let Some(ref cred) = cfg.credential {
-                    builder = builder.disable_config_load().disable_vm_metadata();
-                    if let Some(var) = cred.env.get("credential") {
-                        builder = builder.credential(ctx.secret(var)?);
-                    }
-                    if let Some(var) = cred.env.get("credential_path") {
-                        builder = builder.credential_path(ctx.secret(var)?);
-                    }
-                    if let Some(var) = cred.env.get("token") {
-                        builder = builder.token(ctx.secret(var)?.to_string());
-                    }
-                    let endpoint = cred.endpoint.as_deref().or_else(|| {
-                        cred.env
-                            .get("endpoint")
-                            .and_then(|v| ctx.optional_secret(v))
-                    });
-                    if let Some(ep) = endpoint {
-                        builder = builder.endpoint(ep);
-                    }
-                }
-                DalOperator::new(builder)
-                    .map_err(|e| fetch_failed(format!("opendal_fetch: gcs backend: {}", e)))?
-            }
-            "azblob" | "az" | "azure" => {
-                let mut builder = if let Some(ref cred) = cfg.credential
-                    && let Some(var) = cred.env.get("connection_string")
-                {
-                    services::Azblob::from_connection_string(ctx.secret(var)?)
-                        .map_err(|_| {
-                            fetch_failed(
-                                "opendal_fetch: invalid azure connection string in `credential.env.connection_string` (expected semicolon-separated `Key=Value` pairs)".to_string(),
-                            )
-                        })?
-                        .container(authority)
-                } else {
-                    services::Azblob::default().container(authority)
-                };
-                if let Some(ref cred) = cfg.credential
-                    && !cred.env.contains_key("connection_string")
-                {
-                    let account_name = if let Some(ref acct) = cred.account_name {
-                        Some(acct.as_str())
-                    } else if let Some(var) = cred.env.get("account_name") {
-                        Some(ctx.secret(var)?)
-                    } else {
-                        None
-                    };
-                    if let Some(acct) = account_name {
-                        builder = builder.account_name(acct);
-                    }
-                    let endpoint = cred
-                        .endpoint
-                        .as_deref()
-                        .map(str::to_string)
-                        .or_else(|| {
-                            cred.env
-                                .get("endpoint")
-                                .and_then(|v| ctx.optional_secret(v))
-                                .map(str::to_string)
-                        })
-                        .or_else(|| {
-                            account_name.map(|acct| format!("https://{acct}.blob.core.windows.net"))
-                        });
-                    if let Some(ref ep) = endpoint {
-                        builder = builder.endpoint(ep);
-                    }
-                    if let Some(var) = cred.env.get("account_key") {
-                        builder = builder.account_key(ctx.secret(var)?);
-                    }
-                    if let Some(var) = cred.env.get("sas_token") {
-                        builder = builder.sas_token(ctx.secret(var)?);
-                    }
-                }
-                DalOperator::new(builder)
-                    .map_err(|e| fetch_failed(format!("opendal_fetch: azure backend: {}", e)))?
-            }
-            other => {
-                return Err(Error::ManifestValidation(format!(
-                    "opendal_fetch: unsupported scheme '{}' (http, https, s3, r2, gcs, azblob)",
-                    other
-                )));
-            }
+        let http_opts = if matches!(scheme, "http" | "https") {
+            let secret_headers = resolve_headers_env(&cfg.headers_env, ctx)?;
+            let credentialed = !secret_headers.is_empty() || cfg.credential.is_some();
+            let headers = cfg
+                .request_headers()
+                .into_iter()
+                .chain(secret_headers)
+                .collect();
+            Some(crate::storage::HttpOperatorOptions {
+                headers,
+                credentialed,
+            })
+        } else {
+            None
         };
+
+        let op = crate::storage::build_operator(
+            "opendal_fetch",
+            scheme,
+            authority,
+            cfg.credential.as_ref(),
+            http_opts,
+            None,
+            |var| ctx.secret(var).map(str::to_string),
+            |var| ctx.optional_secret(var).map(str::to_string),
+        )?;
         let op = op.layer(RetryLayer::new());
 
         // OpenDAL's blocking bridge requires an entered tokio runtime.
@@ -20606,7 +20143,7 @@ credential:
         // `check_non_secret` rejects empty, control characters, and inline secrets.
         for bad in ["   ", "ap-south\neast-2", "https://user:pass@example.com"] {
             assert!(
-                OpendalCredential::check_non_secret("endpoint", bad).is_err(),
+                OpendalCredential::check_non_secret("opendal_fetch", "endpoint", bad).is_err(),
                 "must refuse {bad:?}"
             );
         }
