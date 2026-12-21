@@ -5396,11 +5396,15 @@ fn hash_pattern_matches_with_home(
     // so it is treated as unreadable rather than settling over an empty match set. An
     // absolute pattern is rooted at `/`; a relative one at the protocol directory.
     let (root, pattern_rest) = if expand_tilde && pattern.starts_with('~') {
-        let rest = pattern
-            .strip_prefix("~/")
-            .or_else(|| pattern.strip_prefix("~\\"))?;
-        let home = home.filter(|h| !h.is_empty())?;
-        (PathBuf::from(home), rest)
+        match (
+            pattern
+                .strip_prefix("~/")
+                .or_else(|| pattern.strip_prefix("~\\")),
+            home.filter(|h| !h.is_empty()),
+        ) {
+            (Some(rest), Some(home)) => (PathBuf::from(home), rest),
+            _ => return None,
+        }
     } else if pattern.starts_with('/') {
         (PathBuf::from("/"), pattern)
     } else {
@@ -19029,6 +19033,16 @@ steps:
             .expect("operator pattern resolves under dir");
         assert_ne!(lit, h2);
 
+        // Absolute patterns root at `/` rather than `base` (so they match under `fake_home`,
+        // not empty under `dir`).
+        let abs_pattern = format!("{}/data/*.csv", fake_home.path().display());
+        let abs_missing = format!("{}/data/*.none", fake_home.path().display());
+        let abs_h = hash_pattern_matches_with_home(dir.path(), &abs_pattern, None, false)
+            .expect("absolute pattern hashes matching files");
+        let abs_empty = hash_pattern_matches_with_home(dir.path(), &abs_missing, None, false)
+            .expect("absolute pattern with no matches hashes empty set");
+        assert_ne!(abs_h, abs_empty);
+
         // `resolve_local_asset_path` mirrors the same expand_tilde / backslash / bare-tilde rules.
         assert_eq!(
             resolve_local_asset_path(dir.path(), "~\\data\\a.csv", Some(home_str), true),
@@ -19037,6 +19051,14 @@ steps:
         assert_eq!(
             resolve_local_asset_path(dir.path(), "~/data/a.csv", Some(home_str), false),
             Some(dir.path().join("~/data/a.csv"))
+        );
+        assert_eq!(
+            resolve_local_asset_path(dir.path(), "~/data/a.csv", Some(""), true),
+            None
+        );
+        assert_eq!(
+            resolve_local_asset_path(dir.path(), "~/data/a.csv", None, true),
+            None
         );
         assert_eq!(
             resolve_local_asset_path(dir.path(), "~", Some(home_str), true),
@@ -19137,5 +19159,69 @@ steps:
         // With home unset, neither ~/ output is resolved.
         let empty = collect_written_outputs_with_home(step, dir.path(), &graph, None, None);
         assert!(empty.is_empty(), "{empty:?}");
+    }
+
+    #[test]
+    fn upstream_input_hash_uses_producer_step_tilde_policy_not_sibling_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(
+            r#"name: upstream_tilde
+steps:
+  - name: op_writer
+    op: parquet_export@1
+    with:
+      input: seed
+      dest: ~/op_only/data.parquet
+  - name: sql_reader
+    sql: models/read.sql
+"#,
+        )
+        .unwrap();
+        // Write only the literal operator output under dir/~/op_only/data.parquet.
+        let op_file = dir.path().join("~/op_only/data.parquet");
+        std::fs::create_dir_all(op_file.parent().unwrap()).unwrap();
+        std::fs::write(&op_file, b"parquet-bytes").unwrap();
+
+        let mut writer_sa = StepAssets::default();
+        writer_sa.produces.insert("~/op_only/data.parquet".into());
+        writer_sa
+            .declared_case
+            .entry("~/op_only/data.parquet".into())
+            .or_default()
+            .insert("~/op_only/data.parquet".into());
+        writer_sa
+            .declared_kind
+            .insert("~/op_only/data.parquet".into(), AssetKind::File);
+
+        let mut reader_sa = StepAssets::default();
+        reader_sa.reads.insert("~/op_only/data.parquet".into());
+        reader_sa
+            .declared_case
+            .entry("~/op_only/data.parquet".into())
+            .or_default()
+            .insert("~/op_only/data.parquet".into());
+        reader_sa
+            .declared_kind
+            .insert("~/op_only/data.parquet".into(), AssetKind::File);
+
+        let mut graph = AssetGraph::build(&manifest, dir.path());
+        graph.steps.insert("op_writer".into(), writer_sa);
+        graph.steps.insert("sql_reader".into(), reader_sa);
+
+        let all_produced = all_produced_assets(&graph);
+        let state = crate::state::mock::MockStateBackend::new();
+        let hash = upstream_input_hash(
+            &manifest.steps[1],
+            &manifest.steps,
+            dir.path(),
+            &state,
+            &graph,
+            &all_produced,
+        )
+        .unwrap();
+        assert!(
+            hash.is_some(),
+            "upstream_input_hash must use op_writer's literal policy, not sql_reader's tilde policy"
+        );
     }
 }
