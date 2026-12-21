@@ -88,6 +88,8 @@ pub(super) const READ_COLUMNAR_OP: Operation = Operation {
         "nanoarrow",
         "orc",
     ])),
+    preview_sql: None,
+    outputs: None,
 };
 
 pub(super) const PARSE_XML_OP: Operation = Operation {
@@ -123,6 +125,8 @@ pub(super) const PARSE_XML_OP: Operation = Operation {
     notes: None,
     extensions: Some(parse_xml_extensions),
     extension_hint: Some(ExtensionHint::Fixed(&["webbed"])),
+    preview_sql: None,
+    outputs: None,
 };
 
 pub(super) const TOKENISE_TEXT_OP: Operation = Operation {
@@ -158,6 +162,8 @@ pub(super) const TOKENISE_TEXT_OP: Operation = Operation {
     notes: None,
     extensions: Some(tokenise_text_extensions),
     extension_hint: Some(ExtensionHint::ByArgument(&["fts"])),
+    preview_sql: None,
+    outputs: None,
 };
 
 fn check_non_empty_text(long_name: &str, key: &str, value: &str) -> Result<()> {

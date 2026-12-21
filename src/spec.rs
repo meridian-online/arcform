@@ -118,10 +118,12 @@
 //! - [`record_step`] — new numbered model under `models/` + step splice, refusal-first
 //! - [`amend_step_sql`] — rewrite a *generated* model; hand-authored files are refused
 //! - [`GENERATED_MARKER`], [`sql_is_generated`] — the ownership line, readable by anyone
-//! - [`OperationRequest`], [`operation_model`], [`OperationModel`] — the model `arc
-//!   operation record` would write for one of arc's SQL operations, and its notes,
-//!   with the record path's refusals, writing nothing and reading no Protocol: a
-//!   preview runs what will be recorded
+//! - [`OperationRequest`], [`operation_model`], [`OperationModel`],
+//!   [`DeclaredOutput`], [`OutputKind`]: the model `arc operation record` would
+//!   write for one of arc's SQL operations, its notes, and any read-only preview
+//!   SQL and typed non-table outputs a sink operation declares, with the record
+//!   path's refusals, writing nothing and reading no Protocol: a preview runs
+//!   what will be recorded
 //!
 //! Local history (the `history` module's docs carry the full
 //! discussion — the middle tier between editor undo and version control, its
@@ -404,8 +406,8 @@ pub use crate::protocol_reading::{
     operator_catalog_names, operator_roles, read_protocol,
 };
 pub use crate::record::{
-    GENERATED_MARKER, OperationModel, OperationRequest, RecordedStep, amend_step_sql,
-    operation_model, record_step, sql_is_generated,
+    DeclaredOutput, GENERATED_MARKER, OperationModel, OperationRequest, OutputKind, RecordedStep,
+    amend_step_sql, operation_model, record_step, sql_is_generated,
 };
 pub use crate::report_parse::{
     ChartEmbed, DEFAULT_REPORT_FILENAME, LookupLiteral, ParsedReport, ReportDependencies,

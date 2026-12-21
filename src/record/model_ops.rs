@@ -114,6 +114,8 @@ pub(super) const FIND_SIMILAR_OP: Operation = Operation {
     notes: None,
     extensions: None,
     extension_hint: None,
+    preview_sql: None,
+    outputs: None,
 };
 
 pub(super) const FIND_OUTLIERS_OP: Operation = Operation {
@@ -149,6 +151,8 @@ pub(super) const FIND_OUTLIERS_OP: Operation = Operation {
     notes: None,
     extensions: None,
     extension_hint: None,
+    preview_sql: None,
+    outputs: None,
 };
 
 pub(super) const FIND_ITEMSETS_OP: Operation = Operation {
@@ -184,6 +188,8 @@ pub(super) const FIND_ITEMSETS_OP: Operation = Operation {
     notes: None,
     extensions: None,
     extension_hint: None,
+    preview_sql: None,
+    outputs: None,
 };
 
 pub(super) const EVALUATE_MODEL_OP: Operation = Operation {
@@ -219,6 +225,8 @@ pub(super) const EVALUATE_MODEL_OP: Operation = Operation {
     notes: None,
     extensions: None,
     extension_hint: None,
+    preview_sql: None,
+    outputs: None,
 };
 
 pub(super) const BUILD_FEATURES_OP: Operation = Operation {
@@ -254,6 +262,8 @@ pub(super) const BUILD_FEATURES_OP: Operation = Operation {
     notes: None,
     extensions: None,
     extension_hint: None,
+    preview_sql: None,
+    outputs: None,
 };
 
 pub(super) const WALK_GRAPH_OP: Operation = Operation {
@@ -289,6 +299,8 @@ pub(super) const WALK_GRAPH_OP: Operation = Operation {
     notes: None,
     extensions: None,
     extension_hint: None,
+    preview_sql: None,
+    outputs: None,
 };
 
 pub(super) const FIT_REGRESSION_OP: Operation = Operation {
@@ -324,6 +336,8 @@ pub(super) const FIT_REGRESSION_OP: Operation = Operation {
     notes: None,
     extensions: None,
     extension_hint: None,
+    preview_sql: None,
+    outputs: None,
 };
 
 pub(super) const CLASSIFY_NEIGHBOURS_OP: Operation = Operation {
@@ -368,6 +382,8 @@ pub(super) const CLASSIFY_NEIGHBOURS_OP: Operation = Operation {
     notes: None,
     extensions: None,
     extension_hint: None,
+    preview_sql: None,
+    outputs: None,
 };
 
 pub(super) const RESAMPLE_SERIES_OP: Operation = Operation {
@@ -403,6 +419,8 @@ pub(super) const RESAMPLE_SERIES_OP: Operation = Operation {
     notes: None,
     extensions: None,
     extension_hint: None,
+    preview_sql: None,
+    outputs: None,
 };
 
 // ------------------------------------------------------------------ helpers
