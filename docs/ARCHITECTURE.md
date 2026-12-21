@@ -1127,7 +1127,7 @@ CLI errors rendered by `cli_main` call `Error::diagnostic()` (`src/error.rs`) an
    - Evaluate preconditions (if any) + SQL/op config hash staleness + produced/read artifact hash staleness + `pack_hash` staleness for steps requiring local asset packs + `param_hash` staleness for steps referencing manifest parameters
    - Before executing stale steps that require packs, verify installed packs (fast check, or full SHA-256 with `--verify-assets`) and download missing packs per threshold and policy flags
    - Skip if fresh; execute if stale (check and measure steps are never skipped)
-   - SQL steps: create missing `full.parent()` directories for created local `File` and `Directory` outputs (never leaf directories for `Directory` outputs, and never for `Table`, `Remote`, `Pattern` or ambiguous spellings), then delegate to engine CLI (`duckdb <db> -f <file.sql>`)
+   - SQL steps: create missing `full.parent()` directories for created local `File` and `Directory` outputs, expanding leading `~/` against `HOME`/`USERPROFILE` to match DuckDB (never leaf directories for `Directory` outputs, never for `Table`, `Remote`, `Pattern` or ambiguous spellings, and not for SQL lifecycle hooks), then delegate to engine CLI (`duckdb <db> -f <file.sql>`)
    - Check and measure steps: the one query inside arc's wrapper on the same CLI, with `measures` and `measure_history` stood up; a failed `error` check stops the run, a failed `warn` check prints a warning
    - Command steps: shell execution with real-time stdout streaming
    - A step that exits non-zero or times out is retried under its `retry:` (or `defaults.retry`), when `retry.on` is empty or names the failure (`RetryPolicy::retries`); anything else fails the step at once

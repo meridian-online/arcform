@@ -453,3 +453,59 @@ steps:
         "refusal should name the publish step, check, and table:\n{stderr}"
     );
 }
+
+#[test]
+fn sql_copy_to_home_relative_path_expands_tilde_and_leaves_no_tilde_dir() {
+    let manifest = "\
+name: sink_tilde_path
+engine: duckdb
+db: sink_tilde_path.duckdb
+steps:
+  - name: seed
+    sql: models/01_seed.sql
+  - name: export_home
+    sql: models/02_export_home.sql
+";
+    let dir = write_project(
+        manifest,
+        &[
+            ("models/01_seed.sql", SEED_ORDERS),
+            (
+                "models/02_export_home.sql",
+                "COPY orders TO '~/new/nested/orders.csv' (HEADER);\n",
+            ),
+        ],
+    );
+    let fake_home = tempfile::tempdir().unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(dir.path())
+        .env("HOME", fake_home.path())
+        .env("USERPROFILE", fake_home.path())
+        .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+        .arg("run")
+        .output()
+        .expect("spawn arc run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "arc run with ~/ destination must exit 0:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(step_outcome(&stdout, "export_home"), "ran");
+
+    let written = fake_home.path().join("new/nested/orders.csv");
+    assert!(
+        written.is_file(),
+        "expected output under temporary HOME at {}",
+        written.display()
+    );
+    let csv = std::fs::read_to_string(&written).unwrap();
+    assert!(csv.contains("id,region,amount"), "{csv}");
+    assert!(csv.contains("north"), "{csv}");
+    assert!(
+        !dir.path().join("~").exists(),
+        "Protocol directory must never gain a literal `~` folder"
+    );
+}

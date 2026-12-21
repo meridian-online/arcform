@@ -5081,6 +5081,33 @@ fn step_publishes(step: &crate::manifest::Step) -> bool {
         .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.publishes()))
 }
 
+/// Home directory from the process environment, matching DuckDB's
+/// `LocalFileSystem::GetHomeDirectory` (`HOME` on Unix, `USERPROFILE` on Windows).
+fn process_home_dir() -> Option<String> {
+    #[cfg(windows)]
+    let key = "USERPROFILE";
+    #[cfg(not(windows))]
+    let key = "HOME";
+    std::env::var(key).ok().filter(|h| !h.is_empty())
+}
+
+/// Resolve a SQL `COPY ... TO` local output path before taking its parent directory.
+///
+/// Paths opening with `~/` (or `~\`) expand against `home` via
+/// [`crate::engine::expand_home_dir`], matching DuckDB, instead of being joined under
+/// `dir` (which would create a stray literal `~/` directory inside the Protocol). Bare
+/// `~`, or `~/` when `home` is unset or empty, returns `None` so nothing is created.
+fn resolve_sql_output_path(dir: &Path, raw: &str, home: Option<&str>) -> Option<PathBuf> {
+    if raw == "~" {
+        return None;
+    }
+    if raw.starts_with("~/") || raw.starts_with("~\\") {
+        let home = home.filter(|h| !h.is_empty())?;
+        return Some(crate::engine::expand_home_dir(raw, Some(home)));
+    }
+    Some(dir.join(raw))
+}
+
 /// Create any missing parent directories for local `File` and `Directory` assets
 /// created by a SQL step (such as `COPY ... TO 'exports/nested/out.csv'` or
 /// `COPY ... TO 'exports/by_region' (PARTITION_BY (region))`).
@@ -5093,6 +5120,16 @@ fn ensure_sql_output_parents(
     step: &crate::manifest::Step,
     dir: &Path,
     asset_graph: &AssetGraph,
+) -> Result<()> {
+    let home = process_home_dir();
+    ensure_sql_output_parents_with_home(step, dir, asset_graph, home.as_deref())
+}
+
+fn ensure_sql_output_parents_with_home(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    asset_graph: &AssetGraph,
+    home: Option<&str>,
 ) -> Result<()> {
     let Some(assets) = asset_graph.steps.get(&step.name) else {
         return Ok(());
@@ -5109,7 +5146,9 @@ fn ensure_sql_output_parents(
             Some(raws) if raws.len() > 1 => continue,
             _ => lowered.as_str(),
         };
-        let full = dir.join(raw);
+        let Some(full) = resolve_sql_output_path(dir, raw, home) else {
+            continue;
+        };
         if let Some(parent) = full.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|source| Error::StepExecution {
                 step: step.name.clone(),
@@ -18835,5 +18874,50 @@ steps:
             msg.contains("export_fail") && msg.contains("blocked"),
             "error should name both step and parent directory: {msg}"
         );
+    }
+
+    #[test]
+    fn ensure_sql_output_parents_expands_home_relative_paths_and_skips_when_home_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_home = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: parents\nsteps:\n  - name: export\n    sql: models/export.sql\n",
+        )
+        .unwrap();
+        let step = &manifest.steps[0];
+
+        let mut sa = StepAssets::default();
+        for (raw, kind) in [
+            ("~/Exports/Nested/orders.csv", AssetKind::File),
+            ("~/Parts/ByRegion", AssetKind::Directory),
+            ("~", AssetKind::Directory),
+        ] {
+            let lowered = raw.to_lowercase();
+            sa.creates.insert(lowered.clone());
+            sa.produces.insert(lowered.clone());
+            sa.declared_case
+                .entry(lowered.clone())
+                .or_default()
+                .insert(raw.to_string());
+            sa.declared_kind.insert(lowered, kind);
+        }
+        let mut graph = AssetGraph::build(&manifest, dir.path());
+        graph.steps.insert(step.name.clone(), sa);
+
+        // With home unset or empty, nothing is created anywhere (especially no literal `~/` in dir).
+        ensure_sql_output_parents_with_home(step, dir.path(), &graph, None).unwrap();
+        ensure_sql_output_parents_with_home(step, dir.path(), &graph, Some("")).unwrap();
+        assert!(!dir.path().join("~").exists());
+        assert!(!fake_home.path().join("Exports").exists());
+        assert!(!fake_home.path().join("Parts").exists());
+
+        // With home set, ~/ expands into fake_home and leaves no `~` under dir.
+        let home_str = fake_home.path().to_str().unwrap();
+        ensure_sql_output_parents_with_home(step, dir.path(), &graph, Some(home_str)).unwrap();
+        assert!(fake_home.path().join("Exports/Nested").is_dir());
+        assert!(!fake_home.path().join("Exports/Nested/orders.csv").exists());
+        assert!(fake_home.path().join("Parts").is_dir());
+        assert!(!fake_home.path().join("Parts/ByRegion").exists());
+        assert!(!dir.path().join("~").exists());
     }
 }
