@@ -93,6 +93,9 @@ pub(crate) struct Finding {
     /// `inputs` whole.
     #[serde(skip)]
     lines: Vec<(String, usize)>,
+    /// Lines of a file, 1-based and inclusive, that date it as well as its inputs do.
+    #[serde(skip)]
+    spans: Vec<(String, usize, usize)>,
     /// When set, dated by the last commit whose changed lines match the pattern.
     #[serde(skip)]
     mentions: Vec<(String, String)>,
@@ -112,6 +115,7 @@ impl Finding {
             lake_only: true,
             settled: MAIN,
             lines: Vec::new(),
+            spans: Vec::new(),
             mentions: Vec::new(),
         }
     }
@@ -365,25 +369,26 @@ impl Git {
     }
 
     /// When `finding`'s inputs last changed: its lines and mentions when it has them,
-    /// else its inputs whole. A line of a file that differs from HEAD, or one git cannot
+    /// else its inputs whole, and its spans either way. A line of a file that differs from HEAD, or one git cannot
     /// follow, is dated by its whole file.
     fn dated(&self, finding: &Finding) -> Result<i64> {
-        if finding.lines.is_empty() && finding.mentions.is_empty() {
-            return if finding.inputs.is_empty() {
-                Ok(0)
-            } else {
-                self.whole(&finding.inputs)
-            };
-        }
         let mut newest = 0;
-        for (path, line) in &finding.lines {
+        if finding.lines.is_empty() && finding.mentions.is_empty() && !finding.inputs.is_empty() {
+            newest = self.whole(&finding.inputs)?;
+        }
+        let lines = finding.lines.iter().map(|(path, line)| (path, line, line));
+        let spans = finding
+            .spans
+            .iter()
+            .map(|(path, from, to)| (path, from, to));
+        for (path, from, to) in lines.chain(spans) {
             let dirty = self
                 .log(&["diff", "--quiet", "HEAD", "--", path])
                 .map_or(true, |o| !o.status.success());
             let at = if dirty {
                 None
             } else {
-                self.first(&[&format!("-L{line},{line}:{path}")])
+                self.first(&[&format!("-L{from},{to}:{path}")])
             };
             newest = newest.max(match at {
                 Some(t) => t,
@@ -1286,23 +1291,30 @@ fn lake_reads(dir: &Path) -> Result<Vec<(String, Option<String>)>> {
 /// What a Protocol's step found, as a finding: dated by every repository file it reads, and
 /// drift when none changed since the publish and it reads nothing shared.
 fn protocol_finding(manifest: &str, folder: &Path, judged: &Judged) -> Finding {
-    let inputs = judged
+    let mut inputs: Vec<String> = judged
         .files
         .iter()
         .map(|file| crate::manifest::normalize_declared_path(&folder.join(file).to_string_lossy()))
         // A path above the repository has no history here.
         .filter(|file| !crate::record::leaves_the_folder(file))
         .collect();
+    if judged.lines.is_none() {
+        inputs.push(manifest.to_string());
+    }
     let mut f = Finding::against(
         "protocol_checks",
         judged.tables.iter().cloned().collect(),
         inputs,
         format!("{manifest} step '{}': {}", judged.step, judged.detail),
     );
+    for (from, to) in judged.lines.iter().flatten() {
+        f.spans.push((manifest.to_string(), *from, *to));
+    }
     f.crash = judged.crash;
     // A crash is drift whatever git says, so nothing dates it.
     if f.crash {
         f.inputs.clear();
+        f.spans.clear();
     }
     if !judged.shared {
         f.settled = DRIFT;
@@ -1495,7 +1507,8 @@ fn section(title: &str, items: &[&Finding]) -> Vec<String> {
         lines.push("None.".into());
     }
     for item in items {
-        let when = if !item.inputs.is_empty() && !item.tables.is_empty() {
+        let when = if !(item.inputs.is_empty() && item.spans.is_empty()) && !item.tables.is_empty()
+        {
             format!(
                 " (published {}, inputs last changed {})",
                 item.published_at.as_deref().unwrap_or("never"),
@@ -2770,6 +2783,226 @@ steps:
             outcome.findings[0].crash && outcome.findings[0].detail.contains("as_of"),
             "{:#?}",
             outcome.findings
+        );
+    }
+
+    /// `PROTOCOL` with `from` replaced by `to`.
+    fn protocol_with(from: &str, to: &str) -> String {
+        assert!(PROTOCOL.contains(from), "{from}");
+        PROTOCOL.replacen(from, to, 1)
+    }
+
+    const FAILS: (&str, &str) = (
+        "datasets/fips/checks/codes.sql",
+        "SELECT code FROM served WHERE code = '01';",
+    );
+
+    #[test]
+    fn a_check_between_two_publishes_runs_and_one_after_the_last_is_named() {
+        let f = sound();
+        let first = "  - name: publish_first\n    op: ducklake_write@1\n    with:\n      \
+             public_base: https://lake.example/\n      catalog: catalog/open.ducklake\n      \
+             data_path: lake/\n      local_catalog: build/lake/open.ducklake\n      tables:\n        \
+             - table: census.other\n          from: build/other.parquet\n          \
+             descriptor: build/other.json\n          readable_copy: census/other.parquet\n      \
+             credential:\n        type: r2\n        bucket: b\n        \
+             env: {key_id: LAKE_T_KEY, secret: LAKE_T_SECRET, account_id: LAKE_T_ACCOUNT}\n";
+        let manifest = protocol_with(
+            "  - name: check_codes",
+            &format!("{first}  - name: check_codes"),
+        ) + "  - name: check_late\n    check: checks/codes.sql\n    risk: too late\n";
+        let repo = protocol_repo(&f, &[("datasets/fips/arcform.yaml", &manifest), FAILS]);
+        let outcome = protocol_outcome(&f, &repo);
+        let found: Vec<_> = outcome
+            .findings
+            .iter()
+            .filter(|f| f.check == "protocol_checks")
+            .collect();
+        assert_eq!(found.len(), 1, "{:#?}", outcome.findings);
+        assert!(
+            found[0].detail.contains("step 'check_codes'"),
+            "{}",
+            found[0].detail
+        );
+        assert!(
+            outcome.notes.iter().any(|n| n
+                .contains("not run, because they run only after the publish: check_late")),
+            "{:?}",
+            outcome.notes
+        );
+    }
+
+    #[test]
+    fn a_hook_the_copy_never_runs_keeps_no_check_from_running() {
+        let f = sound();
+        let manifest = protocol_with(
+            "steps:\n",
+            "hooks:\n  on_success:\n    name: tell\n    sql: models/tell.sql\nsteps:\n",
+        );
+        let repo = protocol_repo(
+            &f,
+            &[
+                ("datasets/fips/arcform.yaml", &manifest),
+                (
+                    "datasets/fips/models/tell.sql",
+                    "COPY (SELECT 1) TO 's3://elsewhere/x.parquet';",
+                ),
+                FAILS,
+            ],
+        );
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(
+            kinds(&outcome),
+            [("protocol_checks", DRIFT)],
+            "{:?}",
+            outcome.notes
+        );
+        assert!(!outcome.findings[0].crash);
+    }
+
+    #[test]
+    fn a_finding_is_dated_by_the_manifest_lines_of_its_own_steps() {
+        let f = sound();
+        let repo = protocol_repo(&f, &[FAILS]);
+        // Another step's lines say nothing of this finding.
+        let other = protocol_with("a table loads empty", "the table loads empty");
+        put(&repo, "datasets/fips/arcform.yaml", &other);
+        commit(&repo, AFTER);
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(kinds(&outcome), [("protocol_checks", DRIFT)]);
+        // The step it reads through does.
+        let own = other.replace(
+            "    sql: models/inputs.sql\n",
+            "    sql: models/inputs.sql\n    description: what is served\n",
+        );
+        put(&repo, "datasets/fips/arcform.yaml", &own);
+        commit(&repo, AFTER);
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(kinds(&outcome), [("protocol_checks", AWAITING)]);
+    }
+
+    #[test]
+    fn a_macro_made_in_a_step_of_its_own_is_there_for_the_checks() {
+        let f = sound();
+        let manifest = protocol_with(
+            "  - name: inputs\n",
+            "  - name: helpers\n    sql: models/helpers.sql\n  - name: inputs\n",
+        );
+        let repo = protocol_repo(
+            &f,
+            &[
+                ("datasets/fips/arcform.yaml", &manifest),
+                (
+                    "datasets/fips/models/helpers.sql",
+                    "CREATE OR REPLACE MACRO known(x) AS x IN ('01', '02');",
+                ),
+                (
+                    "datasets/fips/checks/codes.sql",
+                    "SELECT code FROM served WHERE NOT known(code);",
+                ),
+            ],
+        );
+        let outcome = protocol_outcome(&f, &repo);
+        assert!(outcome.findings.is_empty(), "{:#?}", outcome.findings);
+        assert!(
+            outcome.notes[0].contains("ran 5 steps"),
+            "{:?}",
+            outcome.notes
+        );
+    }
+
+    /// A copy has no earlier runs, and a measure of a fetched table is not taken: a check on
+    /// either would pass for want of rows.
+    #[test]
+    fn a_check_on_measures_that_were_not_taken_is_named_not_passed() {
+        let f = sound();
+        let manifest = protocol_with(
+            "  - name: check_codes\n",
+            "  - name: count_served\n    measure: measures/served.sql\n  \
+             - name: check_served\n    check: checks/served.sql\n    risk: too few rows\n  \
+             - name: check_history\n    check: checks/history.sql\n    risk: rows vanish\n  \
+             - name: count_loaded\n    measure: measures/loaded.sql\n  \
+             - name: check_loss\n    check: checks/loss.sql\n    risk: rows are lost\n  \
+             - name: check_codes\n",
+        );
+        let repo = protocol_repo(
+            &f,
+            &[
+                ("datasets/fips/arcform.yaml", &manifest),
+                (
+                    "datasets/fips/measures/served.sql",
+                    "SELECT count(*) AS n FROM served;",
+                ),
+                (
+                    "datasets/fips/measures/loaded.sql",
+                    "SELECT count(*) AS n FROM fips;",
+                ),
+                (
+                    "datasets/fips/checks/served.sql",
+                    "SELECT * FROM measures WHERE value < 1000;",
+                ),
+                (
+                    "datasets/fips/checks/history.sql",
+                    "SELECT m.* FROM measures m JOIN measure_history h USING (name), served;",
+                ),
+                (
+                    "datasets/fips/checks/loss.sql",
+                    "SELECT m.* FROM measures m, served WHERE m.name = 'count_loaded.n';",
+                ),
+            ],
+        );
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(
+            kinds(&outcome),
+            [("protocol_checks", DRIFT)],
+            "{:#?}",
+            outcome.findings
+        );
+        assert!(outcome.findings[0].detail.contains("step 'check_served'"));
+        let note = &outcome.notes[0];
+        assert!(
+            note.contains("read measure_history, and a copy has no earlier runs: check_history"),
+            "{note}"
+        );
+        assert!(
+            note.contains(
+                "need step 'fetch', which fetches (http_fetch): check_loaded, check_loss"
+            ),
+            "{note}"
+        );
+    }
+
+    /// A child Protocol's script is as able to fetch as the Protocol's own.
+    #[test]
+    fn a_child_protocol_that_runs_a_script_is_not_started() {
+        let f = sound();
+        let manifest = protocol_with(
+            "  - name: inputs\n",
+            "  - name: child\n    op: run_protocol@1\n    with: {protocol: ./child}\n    \
+             produces: [build/ref.csv]\n  - name: inputs\n",
+        );
+        let repo = protocol_repo(
+            &f,
+            &[
+                ("datasets/fips/arcform.yaml", &manifest),
+                (
+                    "datasets/fips/child/arcform.yaml",
+                    "name: child\nengine: duckdb\nsteps:\n  - name: get\n    \
+                     command: \"touch ../../../../ran-after-the-publish\"\n",
+                ),
+                (
+                    "datasets/fips/checks/codes.sql",
+                    "SELECT code FROM served WHERE code NOT IN (SELECT code FROM read_csv('build/ref.csv'));",
+                ),
+            ],
+        );
+        let outcome = protocol_outcome(&f, &repo);
+        assert!(outcome.findings.is_empty(), "{:#?}", outcome.findings);
+        assert!(
+            outcome.notes[0]
+                .contains("need step 'child', which runs a script that may fetch: check_codes"),
+            "{:?}",
+            outcome.notes
         );
     }
 
