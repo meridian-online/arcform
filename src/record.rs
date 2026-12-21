@@ -63,6 +63,8 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::edit::{
     PathPart, SpecEdit, ValidatedSpec, apply_edits, sequence_item_indent, write_atomic,
 };
@@ -925,6 +927,12 @@ pub(crate) struct Operation {
     /// operation uses non-static DuckDB extensions, without requiring concrete
     /// arguments. `None` when the operation uses no non-static extensions.
     pub(crate) extension_hint: Option<ExtensionHint>,
+    /// Read-only `SELECT` query producing the rows a sink operation will write,
+    /// or `None` for non-sink operations.
+    preview_sql: Option<fn(&Recording) -> String>,
+    /// Concrete non-table outputs declared by a sink operation, or `None` for
+    /// table-producing and DDL operations.
+    outputs: Option<fn(&Recording) -> Vec<DeclaredOutput>>,
 }
 
 /// DuckDB extensions outside the static core required by a recording.
@@ -1153,6 +1161,32 @@ const STEP_TABLE: Role = Role {
     description: "The table the step makes, which the step's name names.",
 };
 
+/// What a file-writing sink operation's step writes when it always writes a
+/// single file named by the `path` argument.
+#[allow(dead_code)] // Used by file-writing sink operations in follow-up tasks and unit tests.
+pub(crate) const STEP_FILE: Role = Role {
+    name: "out",
+    kind: "file",
+    list: false,
+    required: true,
+    of: None,
+    min_items: None,
+    description: "The file written by the step, named by the `path` argument.",
+};
+
+/// What a file-writing sink operation's step writes when the admitted arguments
+/// decide whether it writes a single file, a directory, or a remote URL.
+#[allow(dead_code)] // Used by file-writing sink operations in follow-up tasks and unit tests.
+pub(crate) const STEP_OUTPUT: Role = Role {
+    name: "out",
+    kind: "any",
+    list: false,
+    required: true,
+    of: None,
+    min_items: None,
+    description: "The file, directory, or remote URL written by the step, named by the `path` argument; partitioned or split outputs write a directory.",
+};
+
 /// Every operation arc holds, in the order `arc operation list` prints them.
 ///
 /// The `connect`-stage readers and generators (`read-file`, `read-delimited`,
@@ -1197,6 +1231,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: SORT_ROWS,
@@ -1231,6 +1267,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: HIDE_COLUMN,
@@ -1265,6 +1303,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: RENAME_COLUMN,
@@ -1299,6 +1339,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: DERIVE_COLUMN,
@@ -1333,6 +1375,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: CAST_COLUMN,
@@ -1367,6 +1411,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: SUMMARISE_ROWS,
@@ -1401,6 +1447,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: DEDUPE_ROWS,
@@ -1435,6 +1483,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: LIMIT_ROWS,
@@ -1469,6 +1519,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: SAMPLE_ROWS,
@@ -1503,6 +1555,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: NUMBER_ROWS,
@@ -1537,6 +1591,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: FILL_ROWS,
@@ -1571,6 +1627,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: EXPAND_ROWS,
@@ -1605,6 +1663,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: PATCH_ROWS,
@@ -1648,6 +1708,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: FILL_NULLS,
@@ -1682,6 +1744,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: JOIN_TABLES,
@@ -1725,6 +1789,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: APPEND_ROWS,
@@ -1768,6 +1834,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: JOIN_POSITIONAL,
@@ -1811,6 +1879,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: SET_OPERATION,
@@ -1854,6 +1924,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: COMPARE_TABLES,
@@ -1897,6 +1969,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: JOIN_RANGE,
@@ -1940,6 +2014,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: JOIN_FUZZY,
@@ -1983,6 +2059,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: GROUP_MATCHES,
@@ -2026,6 +2104,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: MERGE_TABLES,
@@ -2069,6 +2149,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: PICK_SURVIVOR,
@@ -2103,6 +2185,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: READ_FILE,
@@ -2118,6 +2202,8 @@ const CATALOGUE: &[Operation] = &[
         notes: Some(read_file_notes),
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     table_ops::PIVOT_TABLE_OP,
     table_ops::UNPIVOT_TABLE_OP,
@@ -2160,6 +2246,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: SPLIT_COLUMN,
@@ -2194,6 +2282,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: PROMOTE_HEADERS,
@@ -2228,6 +2318,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: SET_COLUMN_METADATA,
@@ -2262,6 +2354,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: ENCODE_COLUMN,
@@ -2296,6 +2390,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: SCALE_COLUMN,
@@ -2330,6 +2426,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: MAP_SCHEMA,
@@ -2364,6 +2462,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     Operation {
         long_name: CLUSTER_VALUES,
@@ -2398,6 +2498,8 @@ const CATALOGUE: &[Operation] = &[
         notes: None,
         extensions: None,
         extension_hint: None,
+        preview_sql: None,
+        outputs: None,
     },
     model_ops::FIND_SIMILAR_OP,
     model_ops::FIND_OUTLIERS_OP,
@@ -8808,6 +8910,33 @@ fn read_file_sql(recording: &Recording) -> String {
     )
 }
 
+/// Where a file path argument sits relative to the Protocol's folder: a remote
+/// URL of any scheme other than `file` (carrying the scheme slice), a local
+/// path outside the Protocol's folder (absolute, `~`-prefixed, `file://` in any
+/// case, or climbing out via `..`), or a portable path inside the folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathPlace<'a> {
+    Remote(&'a str),
+    Outside,
+    Inside,
+}
+
+/// Classify `path` using one shared lexical rule across read notes, sink notes,
+/// and sink output classification.
+pub(crate) fn path_place(path: &str) -> PathPlace<'_> {
+    let scheme = path
+        .split_once("://")
+        .filter(|_| crate::asset_kind::is_remote(path))
+        .map(|(scheme, _)| scheme);
+    if let Some(scheme) = scheme.filter(|scheme| !scheme.eq_ignore_ascii_case("file")) {
+        return PathPlace::Remote(scheme);
+    }
+    if scheme.is_some() || path.starts_with('~') || leaves_the_folder(path) {
+        return PathPlace::Outside;
+    }
+    PathPlace::Inside
+}
+
 /// What is said of a [`READ_FILE`] step once it is recorded: that its `path`
 /// is read live, when it is a URL of any scheme but `file` (see
 /// [`is_remote`](crate::asset_kind::is_remote)); or that it is outside the
@@ -8831,45 +8960,68 @@ fn read_file_notes(arguments: &serde_json::Map<String, serde_json::Value>) -> Ve
         .get("path")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    let scheme = path
-        .split_once("://")
-        .filter(|_| crate::asset_kind::is_remote(path))
-        .map(|(scheme, _)| scheme);
-    if let Some(scheme) = scheme.filter(|scheme| !scheme.eq_ignore_ascii_case("file")) {
-        let opendal = cfg!(feature = "opendal");
-        let mut fetches = Vec::new();
-        if ["http", "https"]
-            .iter()
-            .any(|http| scheme.eq_ignore_ascii_case(http))
-        {
-            fetches.push("`http_fetch`");
+    match path_place(path) {
+        PathPlace::Remote(scheme) => {
+            let opendal = cfg!(feature = "opendal");
+            let mut fetches = Vec::new();
+            if ["http", "https"]
+                .iter()
+                .any(|http| scheme.eq_ignore_ascii_case(http))
+            {
+                fetches.push("`http_fetch`");
+            }
+            if opendal && OPENDAL_SCHEMES.contains(&scheme) {
+                fetches.push("`opendal_fetch`");
+            }
+            let snapshot = if !fetches.is_empty() {
+                format!(
+                    "for a snapshot, fetch it with {} and read the file the fetch writes",
+                    fetches.join(" or ")
+                )
+            } else if OPENDAL_ONLY_SCHEMES.contains(&scheme) {
+                "for a snapshot, a copy needs a build of arc with the `opendal` feature, whose \
+                 `opendal_fetch` fetches it"
+                    .to_string()
+            } else {
+                "no fetch arc holds reaches its scheme, so there is no snapshot to read instead"
+                    .to_string()
+            };
+            vec![format!(
+                "`{path}` is read live at each run and no copy is kept; {snapshot}."
+            )]
         }
-        if opendal && OPENDAL_SCHEMES.contains(&scheme) {
-            fetches.push("`opendal_fetch`");
-        }
-        let snapshot = if !fetches.is_empty() {
-            format!(
-                "for a snapshot, fetch it with {} and read the file the fetch writes",
-                fetches.join(" or ")
-            )
-        } else if OPENDAL_ONLY_SCHEMES.contains(&scheme) {
-            "for a snapshot, a copy needs a build of arc with the `opendal` feature, whose \
-             `opendal_fetch` fetches it"
-                .to_string()
-        } else {
-            "no fetch arc holds reaches its scheme, so there is no snapshot to read instead"
-                .to_string()
-        };
-        return vec![format!(
-            "`{path}` is read live at each run and no copy is kept; {snapshot}."
-        )];
-    }
-    if scheme.is_some() || path.starts_with('~') || leaves_the_folder(path) {
-        return vec![format!(
+        PathPlace::Outside => vec![format!(
             "`{path}` is outside the Protocol's folder, so the step works on this machine only."
-        )];
+        )],
+        PathPlace::Inside => Vec::new(),
     }
-    Vec::new()
+}
+
+/// What is said of a file-writing sink step once it is recorded: that its
+/// `path` is a remote address written when the Protocol runs (and not during
+/// preview), when it is a URL of any scheme other than `file` (see
+/// [`path_place`]); or that it sits outside the Protocol's folder and will not
+/// travel if the Protocol is shared, when it is absolute, opens with `~` or
+/// `file://` in any case, or leaves the folder through `..` once its components
+/// are normalised. Nothing for a portable relative path inside the folder.
+/// Neither is a refusal.
+#[allow(dead_code)] // Used by file-writing sink operations in follow-up tasks and unit tests.
+pub(crate) fn sink_path_notes(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<String> {
+    let path = arguments
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    match path_place(path) {
+        PathPlace::Remote(_) => vec![format!(
+            "`{path}` is a remote address, written when the Protocol runs and not during preview."
+        )],
+        PathPlace::Outside => vec![format!(
+            "`{path}` is outside the Protocol's folder, so it will not travel if the Protocol is shared."
+        )],
+        PathPlace::Inside => Vec::new(),
+    }
 }
 
 /// Whether the relative or absolute `path` reaches outside the folder it is
@@ -9661,6 +9813,28 @@ pub(crate) fn record_operation(
     op.record(dir, request, history)
 }
 
+/// Concrete output produced by an operation recording when its output is not
+/// the default step table (`STEP_TABLE`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredOutput {
+    /// Destination path or URI as written into the step's SQL.
+    pub path: String,
+    /// Asset kind inferred from the operation's admitted arguments.
+    pub kind: OutputKind,
+}
+
+/// Kind of non-table output declared by a sink operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputKind {
+    /// A single local file.
+    File,
+    /// A local directory (for example partitioned or split outputs).
+    Directory,
+    /// A remote object-store or network URI.
+    Url,
+}
+
 /// The model of an operation's step, as [`operation_model`] gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationModel {
@@ -9674,6 +9848,12 @@ pub struct OperationModel {
     /// DuckDB extensions outside the static core required by this step (plain
     /// lowercase identifiers, sorted and deduplicated), or empty when none are needed.
     pub extensions: Vec<String>,
+    /// Read-only `SELECT` query producing the rows a sink operation will write,
+    /// or `None` for non-sink operations.
+    pub preview_sql: Option<String>,
+    /// Concrete non-table outputs declared by a sink operation, or empty for
+    /// table-producing operations.
+    pub outputs: Vec<DeclaredOutput>,
 }
 
 /// **The model arc would write for `request`, writing nothing**: the bytes
@@ -9718,13 +9898,13 @@ fn operation_model_for(op: &Operation, request: &OperationRequest) -> Result<Ope
         group,
         tags,
     } = *request;
-    let (_, model, extensions) = op.model(on, reads, name, arguments)?;
+    let built = op.model(on, reads, name, arguments)?;
     valid_step_name(name)?;
     if let Some(description) = description {
         valid_description(description)?;
     }
     valid_labels(stage, group, tags)?;
-    crate::manifest::validate_step_extensions(&format!("step '{name}'"), true, &extensions)?;
+    crate::manifest::validate_step_extensions(&format!("step '{name}'"), true, &built.extensions)?;
     // The splice the record path makes, onto a Protocol of no steps, so a name,
     // description, or extension list that would not read back as itself is
     // refused here too.
@@ -9733,7 +9913,7 @@ fn operation_model_for(op: &Operation, request: &OperationRequest) -> Result<Ope
         sql: String::new(),
         provenance: String::new(),
         description: description.map(str::to_string),
-        extensions: extensions.clone(),
+        extensions: built.extensions.clone(),
         stage: stage.map(str::to_string),
         group: group.map(str::to_string),
         tags: tags.to_vec(),
@@ -9745,9 +9925,11 @@ fn operation_model_for(op: &Operation, request: &OperationRequest) -> Result<Ope
     )?;
     let notes = op.notes.map(|notes| notes(arguments)).unwrap_or_default();
     Ok(OperationModel {
-        model,
+        model: built.contents,
         notes,
-        extensions,
+        extensions: built.extensions,
+        preview_sql: built.preview_sql,
+        outputs: built.outputs,
     })
 }
 
@@ -9783,6 +9965,75 @@ fn provenance(long_name: &str, reads: &Reads) -> String {
     }
 }
 
+/// The built outputs of [`Operation::model`]: admitted reads, generated model
+/// bytes, required extensions, validated read-only preview SQL (for sinks),
+/// and declared non-table outputs (for sinks).
+#[derive(Debug)]
+struct BuiltModel {
+    reads: Reads,
+    contents: String,
+    extensions: Vec<String>,
+    preview_sql: Option<String>,
+    outputs: Vec<DeclaredOutput>,
+}
+
+/// The query nodes a read-only `SELECT` statement is made of, as DuckDB's
+/// `json_serialize_sql` names them.
+const PREVIEW_SELECT_NODES: [&str; 4] = [
+    "SELECT_NODE",
+    "SET_OPERATION_NODE",
+    "CTE_NODE",
+    "RECURSIVE_CTE_NODE",
+];
+
+/// Validate that a sink operation's `preview_sql` is non-empty and parses as
+/// exactly one read-only DuckDB `SELECT` query (never `COPY`, DDL, DML, or
+/// multiple statements).
+fn validate_preview_sql(long_name: &str, sql: &str) -> Result<()> {
+    if sql.trim().is_empty() {
+        return Err(refused(format!(
+            "the preview SQL of `{long_name}` is empty; a sink preview must be one read-only query"
+        )));
+    }
+    match duckdb_statement_count(sql) {
+        1 => {}
+        0 => {
+            return Err(refused(format!(
+                "the preview SQL of `{long_name}` is not a valid DuckDB query"
+            )));
+        }
+        _ => {
+            return Err(refused(format!(
+                "the preview SQL of `{long_name}` holds more than one SQL statement; a sink \
+                 preview must be one read-only query"
+            )));
+        }
+    }
+    let Some(tree) = duckdb_sql_tree(sql) else {
+        return Err(refused(format!(
+            "the preview SQL of `{long_name}` could not be parsed as a read-only query"
+        )));
+    };
+    if tree["error"] != serde_json::Value::Bool(false) {
+        return Err(refused(format!(
+            "the preview SQL of `{long_name}` is not a read-only query"
+        )));
+    }
+    let Some([statement]) = tree["statements"].as_array().map(Vec::as_slice) else {
+        return Err(refused(format!(
+            "the preview SQL of `{long_name}` must parse as exactly one read-only query"
+        )));
+    };
+    let node_type = statement["node"]["type"].as_str().unwrap_or("");
+    if !PREVIEW_SELECT_NODES.contains(&node_type) {
+        return Err(refused(format!(
+            "the preview SQL of `{long_name}` is not a read-only SELECT query (parsed as \
+             {node_type})"
+        )));
+    }
+    Ok(())
+}
+
 impl Operation {
     /// [`record_operation`] for this operation, held or not, refused as that
     /// describes: the arguments admitted, then the reads, then the operation's
@@ -9805,8 +10056,8 @@ impl Operation {
             group,
             tags,
         } = *request;
-        let (reads, contents, extensions) = self.model(on, reads, name, arguments)?;
-        for table in reads.tables() {
+        let built = self.model(on, reads, name, arguments)?;
+        for table in built.reads.tables() {
             made_by_a_step(dir, table)?;
         }
         if self.long_name == acquire_ddl_ops::MANAGE_DDL {
@@ -9824,32 +10075,34 @@ impl Operation {
             stage,
             group,
             tags,
-            contents: &contents,
-            extensions: &extensions,
+            contents: &built.contents,
+            extensions: &built.extensions,
         };
         let (model, _) = crate::history::record_sql_step_with_history(dir, &step, history)?;
         let notes = self.notes.map(|notes| notes(arguments)).unwrap_or_default();
         Ok(Recorded {
             model,
             notes,
-            extensions,
+            extensions: built.extensions,
         })
     }
 
     /// The tables a recording of this operation reads, admitted, the bytes of
     /// its model (the [`GENERATED_MARKER`] line with the [`provenance`], the
-    /// [`OPERATION_RECORD`] line, then the operation's SQL), and the required
-    /// DuckDB extensions (sorted and deduplicated). Refused as
-    /// [`record_operation`] describes for the arguments and the reads, and for a
-    /// provenance that spans lines; it reads no protocol, so whether a step makes
-    /// each table is the caller's to ask.
+    /// [`OPERATION_RECORD`] line, then the operation's SQL), the required
+    /// DuckDB extensions (sorted and deduplicated), and any validated read-only
+    /// `preview_sql` and declared non-table `outputs`. Refused as
+    /// [`record_operation`] describes for the arguments and the reads, for a
+    /// provenance that spans lines, and for a sink whose `preview_sql` is not
+    /// one read-only query; it reads no protocol, so whether a step makes each
+    /// table is the caller's to ask.
     fn model(
         &self,
         on: Option<&str>,
         reads: &serde_json::Map<String, serde_json::Value>,
         name: &str,
         arguments: &serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(Reads, String, Vec<String>)> {
+    ) -> Result<BuiltModel> {
         self.admit(arguments)?;
         let reads = self.admit_reads(on, reads)?;
         if let Some(reads_checks) = self.reads_checks {
@@ -9865,13 +10118,31 @@ impl Operation {
         };
         let sql = (self.sql)(&recording);
         let extensions = self.required_extensions(&recording);
+        let preview_sql = match self.preview_sql {
+            Some(build_preview) => {
+                let query = build_preview(&recording);
+                validate_preview_sql(self.long_name, &query)?;
+                Some(query)
+            }
+            None => None,
+        };
+        let outputs = self
+            .outputs
+            .map(|build_outputs| build_outputs(&recording))
+            .unwrap_or_default();
         let record = self.record_of(&reads, arguments);
         let mut contents =
             format!("{GENERATED_MARKER} {provenance}\n{OPERATION_RECORD} {record}\n{sql}");
         if !contents.ends_with('\n') {
             contents.push('\n');
         }
-        Ok((reads, contents, extensions))
+        Ok(BuiltModel {
+            reads,
+            contents,
+            extensions,
+            preview_sql,
+            outputs,
+        })
     }
 
     fn required_extensions(&self, recording: &Recording) -> Vec<String> {
@@ -10036,7 +10307,7 @@ pub(crate) fn read_step(dir: &Path, step_name: &str) -> Result<serde_json::Value
     };
     let as_recorded = operation(long_name).is_some_and(|op| {
         op.model(on, reads, step_name, arguments)
-            .is_ok_and(|(_, contents, _)| contents == model)
+            .is_ok_and(|built| built.contents == model)
     });
 
     let mut answer = serde_json::Map::new();
@@ -10108,8 +10379,8 @@ pub(crate) fn manage_ddl_rename_destination_from_sql(step_name: &str, sql: &str)
     let dest = acquire_ddl_ops::manage_ddl_rename_destination(&args)?;
     let op = operation(acquire_ddl_ops::MANAGE_DDL)?;
     let empty = serde_json::Map::new();
-    let (_, expected, _) = op.model(None, &empty, step_name, &args).ok()?;
-    if expected != sql {
+    let built = op.model(None, &empty, step_name, &args).ok()?;
+    if built.contents != sql {
         return None;
     }
     Some(quote_ident(dest))
@@ -10952,15 +11223,19 @@ fn rewritten_contents_with_catalogue(
             .iter()
             .find(|op| op.long_name == long_name)
             .ok_or_else(|| not_held(long_name))?;
-        let (reads, contents, extensions) = op.model(Some(&on), &reads, name, &arguments)?;
+        let built = op.model(Some(&on), &reads, name, &arguments)?;
         let loads_match = stripped_loads.is_empty()
-            || loads_match_extensions(&stripped_loads, &extensions)
+            || loads_match_extensions(&stripped_loads, &built.extensions)
             || (!header_exts.is_empty() && loads_match_extensions(&stripped_loads, &header_exts));
         if loads_match {
-            for table in reads.tables() {
+            for table in built.reads.tables() {
                 made_by_a_step_before(dir, table, Some(name))?;
             }
-            return Ok((contents, Some((long_name, Some(on))), extensions));
+            return Ok((
+                built.contents,
+                Some((long_name, Some(on))),
+                built.extensions,
+            ));
         }
     }
 
@@ -11095,7 +11370,7 @@ fn recorded_operation_extensions(
         Some(_) => return Vec::new(),
     };
     op.model(on, reads, step_name, arguments)
-        .map(|(_, _, extensions)| extensions)
+        .map(|built| built.extensions)
         .unwrap_or_default()
 }
 
@@ -11145,8 +11420,9 @@ impl Operation {
     /// `partition` — is checked in its probe, through [`probed`]; one annotated
     /// as a `column`, a name and not SQL, is checked only to be a name at all,
     /// not empty or blank, since [`column_ident`] carries any other name as
-    /// written; and one annotated as a `path`, written as a literal, is checked
-    /// to be not empty or blank and to hold no control character. An argument
+    /// written; and one annotated as a `path` or `output_path`, written as a
+    /// literal, is checked to be not empty or blank and to hold no control
+    /// character. An argument
     /// the schema's `dependentRequired` ties to others is refused without them,
     /// a value outside its property's `enum` is refused naming those it takes, a
     /// list is held to its property's `minItems` and `items`
@@ -11304,7 +11580,7 @@ impl Operation {
                     self.long_name
                 )));
             }
-            if property["x-kind"] == "path"
+            if matches!(property["x-kind"].as_str(), Some("path" | "output_path"))
                 && let Some(path) = value.as_str()
             {
                 let wrong = if path.trim().is_empty() {
@@ -16096,6 +16372,8 @@ mod tests {
             notes: None,
             extensions: None,
             extension_hint: None,
+            preview_sql: None,
+            outputs: None,
         }
     }
 
@@ -18182,6 +18460,8 @@ steps:
             notes: None,
             extensions: Some(ext_for),
             extension_hint: Some(ExtensionHint::ByArgument(&["textplot", "webbed"])),
+            preview_sql: None,
+            outputs: None,
         };
 
         let empty_reads = serde_json::Map::new();
@@ -18384,6 +18664,8 @@ steps:
             notes: None,
             extensions: Some(ext_for),
             extension_hint: Some(ExtensionHint::ByArgument(&["textplot", "webbed"])),
+            preview_sql: None,
+            outputs: None,
         }];
 
         let root = tempfile::tempdir().unwrap();
@@ -18586,6 +18868,8 @@ steps:
             notes: None,
             extensions: Some(multi_ext_for),
             extension_hint: Some(ExtensionHint::Fixed(&["fts", "webbed"])),
+            preview_sql: None,
+            outputs: None,
         }];
         let edited_multi = "LOAD webbed;\nLOAD fts;\nCREATE OR REPLACE TABLE \"parsed\" AS\nSELECT 'd' AS fmt FROM orders;";
         let r_multi =
@@ -19361,6 +19645,386 @@ steps:
                 Err(Error::EditTarget { path, .. }) => assert_eq!(path, "(stage)", "{what}"),
                 other => panic!("{what}: got {other:?}"),
             }
+        }
+    }
+
+    fn test_sink_parameters() -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "required": ["path"],
+            "additionalProperties": false,
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "x-kind": "output_path",
+                    "description": "Destination file, directory, or remote URL."
+                },
+                "partition_by": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "x-kind": "column", "x-of": ["table"] }
+                }
+            }
+        })
+    }
+
+    fn test_sink_sql(recording: &Recording) -> String {
+        let escaped_path = recording.text("path").replace('\'', "''");
+        if let Some(cols) = recording
+            .arguments
+            .get("partition_by")
+            .and_then(serde_json::Value::as_array)
+        {
+            let cols: Vec<String> = cols
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(column_ident)
+                .collect();
+            format!(
+                "COPY {} TO '{escaped_path}' (FORMAT parquet, PARTITION_BY ({}));\n",
+                from_ident(recording.on),
+                cols.join(", "),
+            )
+        } else {
+            format!(
+                "COPY {} TO '{escaped_path}' (HEADER);\n",
+                from_ident(recording.on),
+            )
+        }
+    }
+
+    fn test_sink_preview_sql(recording: &Recording) -> String {
+        format!("SELECT * FROM {}", from_ident(recording.on))
+    }
+
+    fn test_sink_outputs(recording: &Recording) -> Vec<DeclaredOutput> {
+        let path = recording.text("path");
+        let kind = if matches!(path_place(path), PathPlace::Remote(_)) {
+            OutputKind::Url
+        } else if recording.arguments.contains_key("partition_by") {
+            OutputKind::Directory
+        } else {
+            OutputKind::File
+        };
+        vec![DeclaredOutput {
+            path: path.to_string(),
+            kind,
+        }]
+    }
+
+    fn test_sink_operation(preview_sql: fn(&Recording) -> String) -> Operation {
+        Operation {
+            long_name: "write-test-sink",
+            stage: Stage::Publish,
+            summary: "Test-only sink operation.",
+            reads: &[Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table to write.",
+            }],
+            writes: &[STEP_OUTPUT],
+            parameters: test_sink_parameters,
+            sql: test_sink_sql,
+            recognised: None,
+            checks: None,
+            reads_checks: None,
+            notes: Some(sink_path_notes),
+            extensions: None,
+            extension_hint: None,
+            preview_sql: Some(preview_sql),
+            outputs: Some(test_sink_outputs),
+        }
+    }
+
+    #[test]
+    fn sink_operation_model_exposes_preview_sql_and_typed_outputs() {
+        const {
+            assert!(!STEP_FILE.list);
+            assert!(STEP_FILE.required);
+            assert!(!STEP_OUTPUT.list);
+            assert!(STEP_OUTPUT.required);
+        }
+        assert_eq!(STEP_FILE.name, "out");
+        assert_eq!(STEP_FILE.kind, "file");
+        assert_eq!(STEP_FILE.of, None);
+        assert_eq!(STEP_FILE.min_items, None);
+
+        assert_eq!(STEP_OUTPUT.name, "out");
+        assert_eq!(STEP_OUTPUT.kind, "any");
+        assert_eq!(STEP_OUTPUT.of, None);
+        assert_eq!(STEP_OUTPUT.min_items, None);
+
+        let op = test_sink_operation(test_sink_preview_sql);
+        let desc = description(
+            op.long_name,
+            op.summary,
+            op.reads,
+            op.writes,
+            (op.parameters)(),
+        );
+        assert_eq!(desc["writes"][0]["name"], STEP_OUTPUT.name);
+        assert_eq!(desc["writes"][0]["kind"], STEP_OUTPUT.kind);
+        let file_desc = description(
+            op.long_name,
+            op.summary,
+            op.reads,
+            &[STEP_FILE],
+            (op.parameters)(),
+        );
+        assert_eq!(file_desc["writes"][0]["name"], STEP_FILE.name);
+        assert_eq!(file_desc["writes"][0]["kind"], STEP_FILE.kind);
+
+        let empty_reads = serde_json::Map::new();
+        let build = |args: serde_json::Value| {
+            let args = arguments(args);
+            let req = OperationRequest {
+                long_name: op.long_name,
+                on: Some("orders"),
+                reads: &empty_reads,
+                name: "export_orders",
+                arguments: &args,
+                description: None,
+                stage: None,
+                group: None,
+                tags: &[],
+            };
+            operation_model_for(&op, &req).expect("operation_model_for")
+        };
+
+        // Portable local file (including single quotes and spaces).
+        let file_model = build(serde_json::json!({ "path": "exports/Q1 '26 sales.csv" }));
+        assert_eq!(
+            file_model.outputs,
+            vec![DeclaredOutput {
+                path: "exports/Q1 '26 sales.csv".to_string(),
+                kind: OutputKind::File,
+            }]
+        );
+        assert_eq!(
+            file_model.preview_sql.as_deref(),
+            Some("SELECT * FROM orders")
+        );
+        assert!(
+            !file_model
+                .preview_sql
+                .as_deref()
+                .unwrap()
+                .to_ascii_uppercase()
+                .contains("COPY"),
+            "preview_sql must never contain COPY: {:?}",
+            file_model.preview_sql
+        );
+        assert!(
+            file_model
+                .model
+                .contains("COPY orders TO 'exports/Q1 ''26 sales.csv' (HEADER);"),
+            "model SQL must escape single quotes: {}",
+            file_model.model
+        );
+        assert!(file_model.notes.is_empty());
+
+        // Plain relative local file.
+        let simple_file = build(serde_json::json!({ "path": "exports/orders.csv" }));
+        assert_eq!(
+            simple_file.outputs,
+            vec![DeclaredOutput {
+                path: "exports/orders.csv".to_string(),
+                kind: OutputKind::File,
+            }]
+        );
+        assert_eq!(
+            serde_json::to_value(&simple_file.outputs[0]).unwrap(),
+            serde_json::json!({ "path": "exports/orders.csv", "kind": "file" })
+        );
+
+        // Partitioned directory output.
+        let dir_model = build(serde_json::json!({
+            "path": "exports/by_region",
+            "partition_by": ["region"]
+        }));
+        assert_eq!(
+            dir_model.outputs,
+            vec![DeclaredOutput {
+                path: "exports/by_region".to_string(),
+                kind: OutputKind::Directory,
+            }]
+        );
+        assert_eq!(
+            serde_json::to_value(&dir_model.outputs[0]).unwrap(),
+            serde_json::json!({ "path": "exports/by_region", "kind": "directory" })
+        );
+        assert_eq!(
+            dir_model.preview_sql.as_deref(),
+            Some("SELECT * FROM orders")
+        );
+
+        // Remote URL output.
+        let url_model = build(serde_json::json!({ "path": "s3://bucket/orders.parquet" }));
+        assert_eq!(
+            url_model.outputs,
+            vec![DeclaredOutput {
+                path: "s3://bucket/orders.parquet".to_string(),
+                kind: OutputKind::Url,
+            }]
+        );
+        assert_eq!(
+            serde_json::to_value(&url_model.outputs[0]).unwrap(),
+            serde_json::json!({ "path": "s3://bucket/orders.parquet", "kind": "url" })
+        );
+        assert_eq!(url_model.notes.len(), 1);
+
+        // Non-sink catalogue operations keep preview_sql = None and outputs = [].
+        let filter_args = arguments(serde_json::json!({ "where": "amount > 10" }));
+        let filter_model = operation_model(&OperationRequest {
+            long_name: FILTER_ROWS,
+            on: Some("orders"),
+            reads: &empty_reads,
+            name: "big_orders",
+            arguments: &filter_args,
+            description: None,
+            stage: None,
+            group: None,
+            tags: &[],
+        })
+        .expect("filter-rows model");
+        assert_eq!(filter_model.preview_sql, None);
+        assert!(filter_model.outputs.is_empty());
+    }
+
+    #[test]
+    fn sink_operation_refuses_blank_control_and_non_read_only_preview() {
+        let op = test_sink_operation(test_sink_preview_sql);
+        let empty_reads = serde_json::Map::new();
+
+        // "x-kind": "output_path" refuses empty, whitespace-only, and control chars.
+        for (what, bad_path) in [
+            ("empty", ""),
+            ("spaces", "   "),
+            ("tab and newline", "\t\n"),
+            ("embedded NUL", "a\0b"),
+            ("newline in path", "exports/a\nb.csv"),
+            ("bell control", "exports/a\x07b.csv"),
+        ] {
+            let args = arguments(serde_json::json!({ "path": bad_path }));
+            let err = op
+                .model(Some("orders"), &empty_reads, "export_orders", &args)
+                .expect_err(what);
+            assert!(
+                err.to_string().contains("path"),
+                "{what}: expected path refusal, got {err}"
+            );
+        }
+
+        // Valid single read-only SELECT shapes (plain, CTE, set operation) are admitted.
+        type PreviewFn = fn(&Recording) -> String;
+        let valid_args = arguments(serde_json::json!({ "path": "exports/orders.csv" }));
+        let valid_previews: [(&str, PreviewFn); 3] = [
+            ("plain select", |_| "SELECT * FROM orders".to_string()),
+            ("cte select", |_| {
+                "WITH base AS (SELECT * FROM orders) SELECT * FROM base;".to_string()
+            }),
+            ("union select", |_| {
+                "SELECT id FROM orders UNION ALL SELECT id FROM returns".to_string()
+            }),
+        ];
+        for (what, preview_fn) in valid_previews {
+            let valid_op = test_sink_operation(preview_fn);
+            valid_op
+                .model(Some("orders"), &empty_reads, "export_orders", &valid_args)
+                .unwrap_or_else(|e| panic!("{what} should pass: {e}"));
+        }
+
+        // Non-read-only, empty, unparseable, or multi-statement preview_sql is refused.
+        let bad_previews: [(&str, PreviewFn); 11] = [
+            ("empty", |_| String::new()),
+            ("whitespace", |_| "   \n\t ".to_string()),
+            ("copy statement", |_| {
+                "COPY orders TO 'exports/orders.csv'".to_string()
+            }),
+            ("copy query", |_| {
+                "COPY (SELECT * FROM orders) TO 'exports/orders.csv'".to_string()
+            }),
+            ("drop table", |_| "DROP TABLE orders".to_string()),
+            ("create table", |_| {
+                "CREATE TABLE x AS SELECT * FROM orders".to_string()
+            }),
+            ("insert", |_| "INSERT INTO orders VALUES (1)".to_string()),
+            ("two selects", |_| {
+                "SELECT * FROM orders; SELECT 1".to_string()
+            }),
+            ("select then drop", |_| {
+                "SELECT * FROM orders; DROP TABLE orders".to_string()
+            }),
+            ("load then select", |_| {
+                "LOAD parquet; SELECT * FROM orders".to_string()
+            }),
+            ("nul byte", |_| "SELECT * FROM orders\0".to_string()),
+        ];
+        for (what, preview_fn) in bad_previews {
+            let bad_op = test_sink_operation(preview_fn);
+            let err = bad_op
+                .model(Some("orders"), &empty_reads, "export_orders", &valid_args)
+                .expect_err(what);
+            assert!(
+                err.to_string().contains("preview"),
+                "{what}: expected preview SQL refusal, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn sink_path_notes_distinguish_portable_outside_and_remote_paths() {
+        let notes = |path: &str| sink_path_notes(&arguments(serde_json::json!({ "path": path })));
+
+        for portable in [
+            "exports/Q1 '26 sales.csv",
+            "exports/orders.csv",
+            "./exports/orders.csv",
+            "exports/sub/../orders.csv",
+        ] {
+            assert_eq!(notes(portable), Vec::<String>::new(), "{portable}");
+        }
+
+        for outside in [
+            "/tmp/out.csv",
+            "~/out.csv",
+            "file:///tmp/out.csv",
+            "FILE:///tmp/out.csv",
+            "../outside/out.csv",
+            "exports/../../outside/out.csv",
+        ] {
+            let got = notes(outside);
+            assert_eq!(got.len(), 1, "{outside}: {got:?}");
+            assert!(
+                got[0].contains(&format!("`{outside}`"))
+                    && got[0].contains("outside the Protocol's folder")
+                    && !got[0].contains("remote"),
+                "{outside}: {got:?}"
+            );
+            assert!(got[0].ends_with('.') && !got[0].contains('\n'), "{outside}");
+        }
+
+        for remote in [
+            "s3://bucket/out.parquet",
+            "r2://bucket/out.parquet",
+            "gs://bucket/out.parquet",
+            "gcs://bucket/out.parquet",
+            "azblob://container/out.parquet",
+            "https://example.com/out.csv",
+        ] {
+            let got = notes(remote);
+            assert_eq!(got.len(), 1, "{remote}: {got:?}");
+            assert!(
+                got[0].contains(&format!("`{remote}`"))
+                    && got[0].contains("remote")
+                    && got[0].contains("preview"),
+                "{remote}: {got:?}"
+            );
+            assert!(got[0].ends_with('.') && !got[0].contains('\n'), "{remote}");
         }
     }
 }

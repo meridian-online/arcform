@@ -65,6 +65,8 @@ pub(super) const READ_DELIMITED_OP: Operation = Operation {
     notes: Some(read_file_notes),
     extensions: None,
     extension_hint: None,
+    preview_sql: None,
+    outputs: None,
 };
 
 pub(super) const LIST_FILES_OP: Operation = Operation {
@@ -81,6 +83,8 @@ pub(super) const LIST_FILES_OP: Operation = Operation {
     notes: Some(read_file_notes),
     extensions: None,
     extension_hint: None,
+    preview_sql: None,
+    outputs: None,
 };
 
 pub(super) const GENERATE_ROWS_OP: Operation = Operation {
@@ -97,6 +101,8 @@ pub(super) const GENERATE_ROWS_OP: Operation = Operation {
     notes: None,
     extensions: None,
     extension_hint: None,
+    preview_sql: None,
+    outputs: None,
 };
 
 pub(super) const MANAGE_DDL_OP: Operation = Operation {
@@ -113,6 +119,8 @@ pub(super) const MANAGE_DDL_OP: Operation = Operation {
     notes: None,
     extensions: None,
     extension_hint: None,
+    preview_sql: None,
+    outputs: None,
 };
 
 /// Existing tables referenced by a [`MANAGE_DDL`] request that must be made
