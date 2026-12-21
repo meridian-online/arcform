@@ -1331,6 +1331,7 @@ mod tests {
             stage: None,
             group: None,
             tags: &[],
+            secrets: &[],
         })?;
         // Strip the two header lines (`-- generated:` and `-- operation:`) so
         // assertions inspect the SQL body directly.
@@ -1457,6 +1458,7 @@ mod tests {
                 stage: None,
                 group: None,
                 tags: &[],
+                secrets: &[],
             })
             .unwrap()
             .notes

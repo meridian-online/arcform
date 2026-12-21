@@ -198,7 +198,7 @@ pub fn record_step(dir: &Path, step: &RecordedStep) -> Result<(PathBuf, Validate
 /// refuse every value they can name, so a test reaches the read-back check
 /// only by calling this with a value they would have refused.
 fn record_gated(dir: &Path, step: &RecordedStep) -> Result<(PathBuf, ValidatedSpec)> {
-    write_recorded(dir, step, &model_contents(&step.provenance, &step.sql))
+    write_recorded(dir, step, &model_contents(&step.provenance, &step.sql), &[])
 }
 
 /// [`record_gated`]'s order — the splice applied and checked in memory, the
@@ -211,6 +211,7 @@ fn write_recorded(
     dir: &Path,
     step: &RecordedStep,
     contents: &str,
+    secrets: &[String],
 ) -> Result<(PathBuf, ValidatedSpec)> {
     let manifest_path = dir.join(MANIFEST_FILENAME);
     if !manifest_path.exists() {
@@ -222,7 +223,14 @@ fn write_recorded(
     })?;
     // A manifest that does not load is refused for that first, before the
     // model's path is looked at; `spliced` loads it again to count its steps.
-    Manifest::from_yaml_str(&original)?;
+    let manifest_before = Manifest::from_yaml_str(&original)?;
+    if !secrets.is_empty() {
+        crate::secrets::validate_sql_step_secrets(
+            &format!("step '{}'", step.name),
+            secrets,
+            &manifest_before.secrets,
+        )?;
+    }
 
     // Where the model will land. Create mode: an occupied path is refused,
     // never overwritten — an existing file may carry authorship.
@@ -241,7 +249,7 @@ fn write_recorded(
 
     // The manifest splice, applied and gated in memory FIRST: a refusal here
     // means nothing has touched the disk.
-    let validated = spliced(&original, step, &sql_cited)?;
+    let validated = spliced(&original, step, &sql_cited, secrets)?;
 
     // Both writes are now committed to. The checkpoint seam fires before the
     // first byte changes on disk.
@@ -264,13 +272,18 @@ fn write_recorded(
 
 /// `original`, a manifest's text, with a step named `step.name` citing
 /// `sql_cited` spliced onto the end of its `steps`, `step.description` as its
-/// `description:` when it has one, and `step.extensions` as its `extensions:`
-/// sequence when non-empty, gated and read back in memory: what
-/// [`write_recorded`] writes, before it writes anything. The new item copies the
-/// indentation of the last existing step, so the appended lines match the
-/// document's own convention. Of `step` it reads the name, description, and
-/// extensions.
-fn spliced(original: &str, step: &RecordedStep, sql_cited: &str) -> Result<ValidatedSpec> {
+/// `description:` when it has one, `step.extensions` as its `extensions:`
+/// sequence when non-empty, and `secrets` as its `secrets:` sequence when
+/// non-empty, gated and read back in memory: what [`write_recorded`] writes,
+/// before it writes anything. The new item copies the indentation of the last
+/// existing step, so the appended lines match the document's own convention.
+/// Of `step` it reads the name, description, labels, and extensions.
+fn spliced(
+    original: &str,
+    step: &RecordedStep,
+    sql_cited: &str,
+    secrets: &[String],
+) -> Result<ValidatedSpec> {
     let steps_before = Manifest::from_yaml_str(original)?.steps.len();
     let steps_path = vec![PathPart::Key("steps".to_string())];
     let item = |indent: &str| {
@@ -297,6 +310,12 @@ fn spliced(original: &str, step: &RecordedStep, sql_cited: &str) -> Result<Valid
                 item.push_str(&format!("{indent}    - {ext}\n"));
             }
         }
+        if !secrets.is_empty() {
+            item.push_str(&format!("{indent}  secrets:\n"));
+            for secret in secrets {
+                item.push_str(&format!("{indent}    - {secret}\n"));
+            }
+        }
         item
     };
     // A Protocol with no steps yet, as `arc create-protocol` writes it
@@ -317,7 +336,7 @@ fn spliced(original: &str, step: &RecordedStep, sql_cited: &str) -> Result<Valid
     let validated = apply_edits(original, &[edit])?;
 
     // The reloaded document is the arbiter: see [`reads_back`].
-    reads_back(validated.manifest(), steps_before, step, sql_cited)?;
+    reads_back(validated.manifest(), steps_before, step, sql_cited, secrets)?;
     Ok(validated)
 }
 
@@ -516,6 +535,7 @@ fn reads_back(
     steps_before: usize,
     step: &RecordedStep,
     sql_cited: &str,
+    secrets: &[String],
 ) -> Result<()> {
     let last = manifest.steps.last();
     let faithful = manifest.steps.len() == steps_before + 1
@@ -567,6 +587,16 @@ fn reads_back(
                 "the extensions {:?} do not record faithfully — spliced into the manifest \
                  they read back as something other than themselves",
                 step.extensions
+            ),
+        });
+    }
+    if last.map(|last| last.secrets.as_slice()) != Some(secrets) {
+        return Err(Error::EditTarget {
+            path: "(secrets)".to_string(),
+            detail: format!(
+                "the secrets {:?} do not record faithfully — spliced into the manifest \
+                 they read back as something other than themselves",
+                secrets
             ),
         });
     }
@@ -9739,6 +9769,8 @@ pub struct OperationRequest<'a> {
     pub group: Option<&'a str>,
     /// The step's `tags:`, or empty for a step with none.
     pub tags: &'a [String],
+    /// Top-level `secrets:` names declared on the step, or empty when none are needed.
+    pub secrets: &'a [String],
 }
 
 /// What [`record_operation`] recorded.
@@ -9751,11 +9783,13 @@ pub(crate) struct Recorded {
     pub(crate) notes: Vec<String>,
     /// DuckDB extensions declared on the recorded step, or empty when none are needed.
     pub(crate) extensions: Vec<String>,
+    /// Top-level secrets declared on the recorded step, or empty when none are needed.
+    pub(crate) secrets: Vec<String>,
 }
 
 impl Recorded {
     /// Structured JSON representation shared by `arc operation record --json`
-    /// and `arc mcp`'s `operation_record`. Omits `extensions` when empty.
+    /// and `arc mcp`'s `operation_record`. Omits `extensions` and `secrets` when empty.
     pub(crate) fn to_json(&self, step: &str) -> serde_json::Value {
         let mut out = serde_json::json!({
             "step": step,
@@ -9764,6 +9798,9 @@ impl Recorded {
         });
         if !self.extensions.is_empty() {
             out["extensions"] = serde_json::json!(self.extensions);
+        }
+        if !self.secrets.is_empty() {
+            out["secrets"] = serde_json::json!(self.secrets);
         }
         out
     }
@@ -9897,6 +9934,7 @@ fn operation_model_for(op: &Operation, request: &OperationRequest) -> Result<Ope
         stage,
         group,
         tags,
+        secrets,
     } = *request;
     let built = op.model(on, reads, name, arguments)?;
     valid_step_name(name)?;
@@ -9905,9 +9943,12 @@ fn operation_model_for(op: &Operation, request: &OperationRequest) -> Result<Ope
     }
     valid_labels(stage, group, tags)?;
     crate::manifest::validate_step_extensions(&format!("step '{name}'"), true, &built.extensions)?;
+    crate::secrets::validate_sql_step_secret_names(&format!("step '{name}'"), secrets)?;
     // The splice the record path makes, onto a Protocol of no steps, so a name,
     // description, or extension list that would not read back as itself is
-    // refused here too.
+    // refused here too. Top-level `secrets:` declarations belong to a Protocol
+    // manifest, so `secrets` syntax/uniqueness is validated above and omitted
+    // from this synthetic empty-manifest splice.
     let recorded = RecordedStep {
         name: name.to_string(),
         sql: String::new(),
@@ -9922,6 +9963,7 @@ fn operation_model_for(op: &Operation, request: &OperationRequest) -> Result<Ope
         "name: model\nsteps: []\n",
         &recorded,
         &format!("models/01_{}.sql", filename_slug(name)),
+        &[],
     )?;
     let notes = op.notes.map(|notes| notes(arguments)).unwrap_or_default();
     Ok(OperationModel {
@@ -10055,6 +10097,7 @@ impl Operation {
             stage,
             group,
             tags,
+            secrets,
         } = *request;
         let built = self.model(on, reads, name, arguments)?;
         for table in built.reads.tables() {
@@ -10077,6 +10120,7 @@ impl Operation {
             tags,
             contents: &built.contents,
             extensions: &built.extensions,
+            secrets,
         };
         let (model, _) = crate::history::record_sql_step_with_history(dir, &step, history)?;
         let notes = self.notes.map(|notes| notes(arguments)).unwrap_or_default();
@@ -10084,6 +10128,7 @@ impl Operation {
             model,
             notes,
             extensions: built.extensions,
+            secrets: secrets.to_vec(),
         })
     }
 
@@ -10249,6 +10294,82 @@ pub(crate) const OPERATION_RECORD: &str = "-- operation:";
 /// Opens no database and runs nothing. Refused: a protocol arc cannot load, no
 /// step of that name, a model the manifest cites that is not there, and a
 /// record line that is not a JSON object naming its operation.
+/// Parsed `-- operation:` metadata from a generated SQL model, shared by
+/// [`read_step`] and [`update_operation`].
+struct ParsedOperationRecord {
+    long_name: String,
+    on: Option<String>,
+    reads: serde_json::Map<String, serde_json::Value>,
+    arguments: serde_json::Map<String, serde_json::Value>,
+    as_recorded: bool,
+    raw_record: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Parse the `-- generated:` / `-- operation:` header of `model` and verify
+/// `as_recorded` against `catalogue`. Returns `Ok(None)` when `model` does not
+/// carry both marker lines (for example a hand-authored file, a non-operation
+/// SQL step, or an amended model).
+fn parse_operation_record(
+    sql_abs: &Path,
+    step_name: &str,
+    model: &str,
+    catalogue: &[Operation],
+) -> Result<Option<ParsedOperationRecord>> {
+    if !sql_is_generated(model) {
+        return Ok(None);
+    }
+    let Some(line) = model
+        .lines()
+        .nth(1)
+        .and_then(|line| line.strip_prefix(OPERATION_RECORD))
+    else {
+        return Ok(None);
+    };
+    let unreadable = || {
+        refused(format!(
+            "the `{OPERATION_RECORD}` line of {} is not a JSON object naming its operation, \
+             as arc writes it",
+            sql_abs.display()
+        ))
+    };
+    let Ok(serde_json::Value::Object(record)) = serde_json::from_str(line.trim()) else {
+        return Err(unreadable());
+    };
+    let Some(long_name) = record.get("operation").and_then(|v| v.as_str()) else {
+        return Err(unreadable());
+    };
+    let reads = match record.get("reads") {
+        Some(serde_json::Value::Object(object)) => object.clone(),
+        None => serde_json::Map::new(),
+        Some(_) => return Err(unreadable()),
+    };
+    let arguments = match record.get("arguments") {
+        Some(serde_json::Value::Object(object)) => object.clone(),
+        None => serde_json::Map::new(),
+        Some(_) => return Err(unreadable()),
+    };
+    let on = match record.get("on") {
+        None => None,
+        Some(serde_json::Value::String(on)) => Some(on.clone()),
+        Some(_) => return Err(unreadable()),
+    };
+    let as_recorded = catalogue
+        .iter()
+        .find(|op| op.long_name == long_name)
+        .is_some_and(|op| {
+            op.model(on.as_deref(), &reads, step_name, &arguments)
+                .is_ok_and(|built| built.contents == model)
+        });
+    Ok(Some(ParsedOperationRecord {
+        long_name: long_name.to_string(),
+        on,
+        reads,
+        arguments,
+        as_recorded,
+        raw_record: record,
+    }))
+}
+
 pub(crate) fn read_step(dir: &Path, step_name: &str) -> Result<serde_json::Value> {
     let manifest = Manifest::load(dir)?;
     let Some(step) = manifest.steps.iter().find(|s| s.name == step_name) else {
@@ -10267,59 +10388,413 @@ pub(crate) fn read_step(dir: &Path, step_name: &str) -> Result<serde_json::Value
         step: step_name.to_string(),
         path: sql_abs.clone(),
     })?;
-    if !sql_is_generated(&model) {
-        return Ok(none);
-    }
-    let Some(line) = model
-        .lines()
-        .nth(1)
-        .and_then(|line| line.strip_prefix(OPERATION_RECORD))
-    else {
+    let Some(parsed) = parse_operation_record(&sql_abs, step_name, &model, CATALOGUE)? else {
         return Ok(none);
     };
-    let unreadable = || {
-        refused(format!(
-            "the `{OPERATION_RECORD}` line of {} is not a JSON object naming its operation, \
-             as arc writes it",
-            sql_abs.display()
-        ))
-    };
-    let Ok(serde_json::Value::Object(record)) = serde_json::from_str(line.trim()) else {
-        return Err(unreadable());
-    };
-    let Some(long_name) = record.get("operation").and_then(|v| v.as_str()) else {
-        return Err(unreadable());
-    };
-    let empty = serde_json::Map::new();
-    let object = |key: &str| match record.get(key) {
-        Some(serde_json::Value::Object(object)) => Some(object),
-        None => Some(&empty),
-        Some(_) => None,
-    };
-    let on = match record.get("on") {
-        None => Some(None),
-        Some(serde_json::Value::String(on)) => Some(Some(on.as_str())),
-        Some(_) => None,
-    };
-    let (Some(on), Some(reads), Some(arguments)) = (on, object("reads"), object("arguments"))
-    else {
-        return Err(unreadable());
-    };
-    let as_recorded = operation(long_name).is_some_and(|op| {
-        op.model(on, reads, step_name, arguments)
-            .is_ok_and(|built| built.contents == model)
-    });
 
     let mut answer = serde_json::Map::new();
     answer.insert("step".to_string(), step_name.into());
     answer.insert("model".to_string(), sql_rel.into());
     for key in ["operation", "on", "reads", "arguments"] {
-        if let Some(value) = record.get(key) {
+        if let Some(value) = parsed.raw_record.get(key) {
             answer.insert(key.to_string(), value.clone());
         }
     }
-    answer.insert("as_recorded".to_string(), as_recorded.into());
+    answer.insert("as_recorded".to_string(), parsed.as_recorded.into());
     Ok(answer.into())
+}
+
+/// How [`update_operation`] updates an existing SQL step's `secrets:` key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SecretsUpdate<'a> {
+    /// Leave any existing `secrets:` untouched.
+    Keep,
+    /// Replace `secrets:` with this slice of declared top-level secret names.
+    Set(&'a [String]),
+    /// Clear `secrets:` (deleting the key in a block mapping, or setting `[]` in
+    /// flow or dash-line layouts).
+    Clear,
+}
+
+/// What a caller asks [`update_operation`] to change on an existing generated
+/// SQL operation step.
+#[derive(Clone, Copy)]
+pub(crate) struct OperationUpdateRequest<'a> {
+    /// The existing step's name.
+    pub(crate) step: &'a str,
+    /// Replacement operation long name, or `None` to keep the recorded operation.
+    pub(crate) long_name: Option<&'a str>,
+    /// Replacement `--on` table (shorthand for `reads.table`), if any.
+    pub(crate) on: Option<&'a str>,
+    /// Replacement role->table reads map.
+    pub(crate) reads: &'a serde_json::Map<String, serde_json::Value>,
+    /// Replacement operation arguments map.
+    pub(crate) arguments: &'a serde_json::Map<String, serde_json::Value>,
+    /// Whether to keep, replace, or clear the step's `secrets:`.
+    pub(crate) secrets: SecretsUpdate<'a>,
+    /// Whether to keep, replace/add, or clear the step's `description:`.
+    pub(crate) description: DescriptionUpdate<'a>,
+}
+
+/// What [`update_operation`] wrote (or found already matching).
+#[derive(Debug)]
+pub(crate) struct OperationUpdated {
+    /// The operation's long name now recorded on the step.
+    pub(crate) operation: String,
+    /// The model's path, relative to the protocol's directory.
+    pub(crate) model: PathBuf,
+    /// Notes emitted by the operation for the updated arguments.
+    pub(crate) notes: Vec<String>,
+    /// Resulting DuckDB extensions declared on the step.
+    pub(crate) extensions: Vec<String>,
+    /// Resulting top-level secrets declared on the step.
+    pub(crate) secrets: Vec<String>,
+    /// True if the SQL file or `arcform.yaml` changed on disk.
+    pub(crate) changed: bool,
+}
+
+impl OperationUpdated {
+    /// Structured JSON representation shared by `arc operation update --json`
+    /// and `arc mcp`'s `operation_update`. Omits `extensions` and `secrets` when empty.
+    pub(crate) fn to_json(&self, step: &str) -> serde_json::Value {
+        let mut out = serde_json::json!({
+            "step": step,
+            "operation": self.operation,
+            "model": self.model.display().to_string(),
+            "notes": self.notes,
+            "changed": self.changed,
+        });
+        if !self.extensions.is_empty() {
+            out["extensions"] = serde_json::json!(self.extensions);
+        }
+        if !self.secrets.is_empty() {
+            out["secrets"] = serde_json::json!(self.secrets);
+        }
+        out
+    }
+}
+
+/// Validate that `sql_rel` stays inside `dir` (lexically and after
+/// canonicalisation), targets no protected Protocol file, and is a regular
+/// file, then read its contents. Shared by [`recorded_operation_for_update`]
+/// and [`update_operation_with_catalogue`].
+fn read_step_sql_for_update(
+    dir: &Path,
+    step_name: &str,
+    sql_rel: &str,
+) -> Result<(PathBuf, String)> {
+    use crate::protocol_files::{resolves_inside_for_replace, stays_inside_by_name};
+
+    let outside = || {
+        refused(format!(
+            "step `{step_name}` cites {sql_rel}, which is outside the Protocol folder {}; arc \
+             updates only a model inside it",
+            dir.display()
+        ))
+    };
+    if !stays_inside_by_name(Path::new(sql_rel)) {
+        return Err(outside());
+    }
+    let sql_abs = dir.join(sql_rel);
+    if !resolves_inside_for_replace(dir, &sql_abs)? {
+        return Err(outside());
+    }
+    if let Some(own) = protected_destination(dir, &sql_abs) {
+        return Err(refused(format!(
+            "step `{step_name}` cites {sql_rel}, which is a Protocol's {own}; arc does not \
+             write SQL over a spec or a version log"
+        )));
+    }
+    if std::fs::metadata(&sql_abs).is_ok_and(|m| !m.is_file()) {
+        return Err(refused(format!(
+            "step `{step_name}` cites {sql_rel}, which is not a regular file; arc updates only a \
+             file"
+        )));
+    }
+    let current = std::fs::read_to_string(&sql_abs).map_err(|_| Error::SqlFileNotFound {
+        step: step_name.to_string(),
+        path: sql_abs.clone(),
+    })?;
+    Ok((sql_abs, current))
+}
+
+/// Resolve the recorded operation's long name for `step_name` when a CLI caller
+/// invokes `arc operation update` without `--operation`, so `--arg` and `--read`
+/// can be typed against that operation before [`update_operation`] runs.
+pub(crate) fn recorded_operation_for_update(dir: &Path, step_name: &str) -> Result<String> {
+    let manifest = Manifest::load(dir)?;
+    let Some(step) = manifest.steps.iter().find(|s| s.name == step_name) else {
+        let names: Vec<&str> = manifest.steps.iter().map(|s| s.name.as_str()).collect();
+        let suffix = if names.is_empty() {
+            "the protocol has no steps".to_string()
+        } else {
+            format!("the protocol's steps are {}", names.join(", "))
+        };
+        return Err(refused(format!("no step named `{step_name}`; {suffix}")));
+    };
+    let Some(sql_rel) = step.sql.as_deref() else {
+        return Err(refused(format!(
+            "step `{step_name}` is not a `sql:` step; only a recorded SQL operation step can be \
+             updated here"
+        )));
+    };
+    let (sql_abs, current) = read_step_sql_for_update(dir, step_name, sql_rel)?;
+    let Some(parsed) = parse_operation_record(&sql_abs, step_name, &current, CATALOGUE)? else {
+        return Err(refused(format!(
+            "step `{step_name}` was not recorded as an operation; only a generated operation \
+             step can be updated in place"
+        )));
+    };
+    if !parsed.as_recorded {
+        return Err(refused(format!(
+            "step `{step_name}` has been hand-edited away from its recorded operation \
+             (`as_recorded` is false); `arc operation update` refuses to overwrite hand-edited SQL"
+        )));
+    }
+    Ok(parsed.long_name)
+}
+
+/// Update an existing generated SQL operation step in place: rewrites its
+/// existing `models/` file and updates `step.extensions`, `step.secrets`, and
+/// `step.description` in `arcform.yaml` without moving the step or disturbing
+/// surrounding YAML comments, recording snapshots in local history.
+///
+/// Refuses (leaving both files untouched): a missing manifest or step; a
+/// non-`sql:` step; a model path leaving the Protocol folder or targeting a
+/// protected file; a step not recorded as an operation or whose model was
+/// hand-edited away from its `-- operation:` record (`as_recorded == false`);
+/// an invalid operation, argument, read table (checked only against steps
+/// preceding `step`), secret, or description.
+pub(crate) fn update_operation(
+    dir: &Path,
+    request: &OperationUpdateRequest,
+    history: &crate::history::LocalHistory,
+) -> Result<OperationUpdated> {
+    update_operation_with_catalogue(dir, request, history, CATALOGUE)
+}
+
+fn update_operation_with_catalogue(
+    dir: &Path,
+    request: &OperationUpdateRequest,
+    history: &crate::history::LocalHistory,
+    catalogue: &[Operation],
+) -> Result<OperationUpdated> {
+    use crate::protocol_files::replace_file_with_history;
+
+    let step_name = request.step;
+    let desc_scalars = match request.description {
+        DescriptionUpdate::Keep => None,
+        DescriptionUpdate::Set(desc) => {
+            valid_description(desc)?;
+            let flow = serde_json::to_string(desc)
+                .map_err(|e| refused(format!("description cannot be quoted as YAML: {e}")))?;
+            Some((description_scalar(desc), flow))
+        }
+        DescriptionUpdate::Clear => None,
+    };
+
+    let manifest_path = dir.join(MANIFEST_FILENAME);
+    if !manifest_path.exists() {
+        return Err(Error::ManifestNotFound);
+    }
+    let original = std::fs::read_to_string(&manifest_path).map_err(|e| Error::FileRead {
+        path: manifest_path.clone(),
+        source: e,
+    })?;
+    let manifest_before = Manifest::from_yaml_str(&original)?;
+    let steps_before = manifest_before.steps.len();
+    let Some((step_index, existing)) = manifest_before
+        .steps
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.name == step_name)
+    else {
+        let names: Vec<&str> = manifest_before
+            .steps
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        let suffix = if names.is_empty() {
+            "the protocol has no steps".to_string()
+        } else {
+            format!("the protocol's steps are {}", names.join(", "))
+        };
+        return Err(refused(format!("no step named `{step_name}`; {suffix}")));
+    };
+    let Some(sql_rel) = existing.sql.as_deref() else {
+        return Err(refused(format!(
+            "step `{step_name}` is not a `sql:` step; only a recorded SQL operation step can be \
+             updated here"
+        )));
+    };
+    let (sql_abs, current) = read_step_sql_for_update(dir, step_name, sql_rel)?;
+    let Some(parsed) = parse_operation_record(&sql_abs, step_name, &current, catalogue)? else {
+        return Err(refused(format!(
+            "step `{step_name}` was not recorded as an operation; only a generated operation \
+             step can be updated in place"
+        )));
+    };
+    if !parsed.as_recorded {
+        return Err(refused(format!(
+            "step `{step_name}` has been hand-edited away from its recorded operation \
+             (`as_recorded` is false); `arc operation update` refuses to overwrite hand-edited SQL"
+        )));
+    }
+
+    // When none of operation/on/reads/arguments were provided, keep the recorded
+    // operation spec so callers can update only secrets or description cleanly.
+    let use_recorded_spec = request.long_name.is_none()
+        && request.on.is_none()
+        && request.reads.is_empty()
+        && request.arguments.is_empty();
+    let (target_long_name, target_on, target_reads, target_arguments) = if use_recorded_spec {
+        (
+            parsed.long_name.as_str(),
+            parsed.on.as_deref(),
+            &parsed.reads,
+            &parsed.arguments,
+        )
+    } else {
+        (
+            request.long_name.unwrap_or(parsed.long_name.as_str()),
+            request.on,
+            request.reads,
+            request.arguments,
+        )
+    };
+    let Some(op) = catalogue.iter().find(|op| op.long_name == target_long_name) else {
+        return Err(not_held(target_long_name));
+    };
+    let built = op.model(target_on, target_reads, step_name, target_arguments)?;
+    for table in built.reads.tables() {
+        made_by_a_step_before(dir, table, Some(step_name))?;
+    }
+    if op.long_name == acquire_ddl_ops::MANAGE_DDL {
+        for table in acquire_ddl_ops::manage_ddl_referenced_tables(target_arguments) {
+            made_by_a_step_before(dir, table, Some(step_name))?;
+        }
+        if let Some(dest) = acquire_ddl_ops::manage_ddl_rename_destination(target_arguments) {
+            not_made_by_any_step_other_than(dir, dest, step_name)?;
+        }
+    }
+
+    // Sync `step.extensions`: remove only extensions contributed by the previous
+    // generated operation and add the new operation's required extensions,
+    // preserving any user-declared extensions outside the operation's set.
+    let prev_op_exts = recorded_operation_extensions(&current, step_name, catalogue);
+    let mut synced_extensions: Vec<String> = existing
+        .extensions
+        .iter()
+        .filter(|ext| !prev_op_exts.contains(ext))
+        .cloned()
+        .collect();
+    for ext in built.extensions {
+        if !synced_extensions.contains(&ext) {
+            synced_extensions.push(ext);
+        }
+    }
+    crate::manifest::validate_step_extensions(
+        &format!("step '{step_name}'"),
+        true,
+        &synced_extensions,
+    )?;
+
+    let synced_secrets = match request.secrets {
+        SecretsUpdate::Keep => existing.secrets.clone(),
+        SecretsUpdate::Set(new_secrets) => {
+            crate::secrets::validate_sql_step_secrets(
+                &format!("step '{step_name}'"),
+                new_secrets,
+                &manifest_before.secrets,
+            )?;
+            new_secrets.to_vec()
+        }
+        SecretsUpdate::Clear => Vec::new(),
+    };
+
+    let expected_description = match request.description {
+        DescriptionUpdate::Keep => existing.description.as_deref(),
+        DescriptionUpdate::Set(d) => Some(d),
+        DescriptionUpdate::Clear => None,
+    };
+    let ext_edit =
+        (synced_extensions != existing.extensions).then_some(synced_extensions.as_slice());
+    let secrets_edit = (synced_secrets != existing.secrets).then_some(synced_secrets.as_slice());
+    let desc_edit = match request.description {
+        DescriptionUpdate::Keep => crate::edit::StepDescriptionEdit::Keep,
+        DescriptionUpdate::Set(d) if existing.description.as_deref() == Some(d) => {
+            crate::edit::StepDescriptionEdit::Keep
+        }
+        DescriptionUpdate::Set(_) => {
+            let (block, flow) = desc_scalars
+                .as_ref()
+                .expect("validated description scalars present");
+            crate::edit::StepDescriptionEdit::Set {
+                block: block.as_str(),
+                flow: flow.as_str(),
+            }
+        }
+        DescriptionUpdate::Clear if existing.description.is_none() => {
+            crate::edit::StepDescriptionEdit::Keep
+        }
+        DescriptionUpdate::Clear => crate::edit::StepDescriptionEdit::Clear,
+    };
+
+    let manifest_edits = crate::edit::step_operation_update_edits(
+        &original,
+        step_name,
+        ext_edit,
+        secrets_edit,
+        desc_edit,
+    )?;
+    if !manifest_edits.is_empty() {
+        let preview = apply_edits(&original, &manifest_edits)?;
+        let reloaded = preview.manifest();
+        let faithful = reloaded.steps.len() == steps_before
+            && reloaded.steps.get(step_index).is_some_and(|updated| {
+                updated.name == step_name
+                    && updated.sql.as_deref() == Some(sql_rel)
+                    && updated.extensions == synced_extensions
+                    && updated.secrets == synced_secrets
+                    && updated.description.as_deref() == expected_description
+            });
+        if !faithful {
+            return Err(Error::EditTarget {
+                path: format!("steps[name={step_name}]"),
+                detail: format!(
+                    "the step {step_name:?} does not update faithfully — spliced into the \
+                     manifest it reads back as something other than itself"
+                ),
+            });
+        }
+    }
+
+    let sql_changed = built.contents != current;
+    let manifest_changed = !manifest_edits.is_empty();
+    if sql_changed {
+        replace_file_with_history(&sql_abs, &built.contents, history)?;
+    }
+    if manifest_changed
+        && let Err(e) = crate::history::edit_spec_with_history(dir, &manifest_edits, history)
+    {
+        if sql_changed {
+            let _ = write_atomic(&sql_abs, current.as_bytes());
+        }
+        return Err(e);
+    }
+
+    let notes = op
+        .notes
+        .map(|notes| notes(target_arguments))
+        .unwrap_or_default();
+    Ok(OperationUpdated {
+        operation: op.long_name.to_string(),
+        model: PathBuf::from(sql_rel),
+        notes,
+        extensions: synced_extensions,
+        secrets: synced_secrets,
+        changed: sql_changed || manifest_changed,
+    })
 }
 
 /// Parse the recorded `manage-ddl` arguments from a generated SQL file when
@@ -10760,6 +11235,8 @@ pub(crate) struct SqlStep<'a> {
     pub(crate) contents: &'a str,
     /// DuckDB extensions declared on the step, or empty when none are needed.
     pub(crate) extensions: &'a [String],
+    /// Top-level `secrets:` names declared on the step, or empty when none are needed.
+    pub(crate) secrets: &'a [String],
 }
 
 /// Record the SQL statement `request.sql` as a new step named `request.name` at
@@ -10805,6 +11282,7 @@ pub(crate) fn record_sql(
             stage,
             group,
             tags,
+            secrets: &[],
         };
         let Recorded { model, .. } = record_operation(dir, &operation, history)?;
         return Ok(SqlRecorded {
@@ -10821,6 +11299,7 @@ pub(crate) fn record_sql(
         tags,
         contents: &contents,
         extensions: &[],
+        secrets: &[],
     };
     let (model, _) = crate::history::record_sql_step_with_history(dir, &step, history)?;
     Ok(SqlRecorded {
@@ -10830,7 +11309,7 @@ pub(crate) fn record_sql(
 }
 
 /// [`record_step`] for a model whose bytes are given: the same gates on the name,
-/// description, and extensions, the same order of writes, and no marker line.
+/// description, extensions, and secrets, the same order of writes, and no marker line.
 pub(crate) fn record_sql_step(dir: &Path, step: &SqlStep) -> Result<(PathBuf, ValidatedSpec)> {
     valid_step_name(step.name)?;
     if let Some(description) = step.description {
@@ -10842,6 +11321,7 @@ pub(crate) fn record_sql_step(dir: &Path, step: &SqlStep) -> Result<(PathBuf, Va
         true,
         step.extensions,
     )?;
+    crate::secrets::validate_sql_step_secret_names(&format!("step '{}'", step.name), step.secrets)?;
     let recorded = RecordedStep {
         name: step.name.to_string(),
         sql: String::new(),
@@ -10852,7 +11332,7 @@ pub(crate) fn record_sql_step(dir: &Path, step: &SqlStep) -> Result<(PathBuf, Va
         group: step.group.map(str::to_string),
         tags: step.tags.to_vec(),
     };
-    write_recorded(dir, &recorded, step.contents)
+    write_recorded(dir, &recorded, step.contents, step.secrets)
 }
 
 /// The bytes of the model of a SQL step recorded from `sql`, one statement as
@@ -12237,11 +12717,20 @@ fn made_by_a_step(dir: &Path, on: &str) -> Result<()> {
 /// `table`, so a re-runnable `rename_table` cannot overwrite another step's
 /// table via `DROP TABLE IF EXISTS`.
 fn not_made_by_any_step(dir: &Path, table: &str) -> Result<()> {
+    not_made_by_any_step_except(dir, table, None)
+}
+
+fn not_made_by_any_step_other_than(dir: &Path, table: &str, except: &str) -> Result<()> {
+    not_made_by_any_step_except(dir, table, Some(except))
+}
+
+fn not_made_by_any_step_except(dir: &Path, table: &str, except: Option<&str>) -> Result<()> {
     let manifest = Manifest::load(dir)?;
     let graph = crate::asset::AssetGraph::build(&manifest, dir);
     let wanted = table.to_lowercase();
-    if let Some((step, _)) = graph.steps.iter().find(|(_, assets)| {
-        assets.produces.contains(&wanted)
+    if let Some((step, _)) = graph.steps.iter().find(|(name, assets)| {
+        Some(name.as_str()) != except
+            && assets.produces.contains(&wanted)
             && assets.declared_kind.get(&wanted) == Some(&crate::asset_kind::AssetKind::Table)
     }) {
         return Err(refused(format!(
@@ -12420,7 +12909,7 @@ mod tests {
         let recorded =
             "  - name: big\n    sql: models/02_big.sql\n    description: Keep the big ones\n";
         assert!(
-            reads_back(&manifest(&format!("{first}{recorded}")), 1, &step, sql).is_ok(),
+            reads_back(&manifest(&format!("{first}{recorded}")), 1, &step, sql, &[]).is_ok(),
             "the manifest that carries exactly the request is refused"
         );
 
@@ -12458,7 +12947,7 @@ mod tests {
                 "(description)",
             ),
         ] {
-            match reads_back(&manifest(&steps), 1, &step, sql) {
+            match reads_back(&manifest(&steps), 1, &step, sql, &[]) {
                 Err(Error::EditTarget { path, .. }) => assert_eq!(path, expected, "{what}"),
                 other => panic!("{what}: expected the {expected} refusal, got {other:?}"),
             }
@@ -12475,7 +12964,8 @@ mod tests {
                 )),
                 1,
                 &undescribed,
-                sql
+                sql,
+                &[]
             )
             .is_ok(),
             "a step asked for with no description is refused when it reads back with none"
@@ -12485,6 +12975,7 @@ mod tests {
             1,
             &undescribed,
             sql,
+            &[],
         ) {
             Err(Error::EditTarget { path, .. }) => assert_eq!(path, "(description)"),
             other => panic!("a description nobody asked for: got {other:?}"),
@@ -12501,6 +12992,7 @@ mod tests {
             1,
             &with_ext,
             sql,
+            &[],
         ) {
             Err(Error::EditTarget { path, .. }) => assert_eq!(path, "(extensions)"),
             other => panic!("missing extensions: got {other:?}"),
@@ -16679,6 +17171,7 @@ mod tests {
             stage: None,
             group: None,
             tags: &[],
+            secrets: &[],
         };
         let op = operation_reading();
 
@@ -17301,6 +17794,7 @@ mod tests {
             stage: None,
             group: None,
             tags: &[],
+            secrets: &[],
         };
         let recorded = record_operation(&dir, &request, &history).unwrap();
         let file = dir.join(&recorded.model);
@@ -18485,6 +18979,7 @@ steps:
                 stage: None,
                 group: None,
                 tags: &[],
+                secrets: &[],
             };
             let built = operation_model_for(&op, &req).expect("operation_model_for");
             assert_eq!(built.extensions, expected_exts, "format {fmt}");
@@ -18548,6 +19043,7 @@ steps:
             stage: None,
             group: None,
             tags: &[],
+            secrets: &[],
         };
         let rec_b = op.record(&dir, &req_b, &history).expect("record with ext");
         assert_eq!(rec_b.extensions, vec!["webbed"]);
@@ -18576,6 +19072,7 @@ steps:
             stage: None,
             group: None,
             tags: &[],
+            secrets: &[],
         };
         let rec_a = op
             .record(&dir, &req_a, &history)
@@ -19465,6 +19962,7 @@ steps:
             stage: Some("join"),
             group: Some("cities_join"),
             tags: &tags,
+            secrets: &[],
         };
         record_operation(&dir, &request, &history).unwrap();
         let plain = OperationRequest {
@@ -19628,7 +20126,7 @@ steps:
         };
         let sql = "models/01_big.sql";
         let exact = "    stage: acquire\n    group: g\n    tags: [t]\n";
-        assert!(reads_back(&manifest(exact), 0, &step, sql).is_ok());
+        assert!(reads_back(&manifest(exact), 0, &step, sql, &[]).is_ok());
         for (what, extra) in [
             ("no stage", "    group: g\n    tags: [t]\n"),
             (
@@ -19641,7 +20139,7 @@ steps:
             ),
             ("no tags", "    stage: acquire\n    group: g\n"),
         ] {
-            match reads_back(&manifest(extra), 0, &step, sql) {
+            match reads_back(&manifest(extra), 0, &step, sql, &[]) {
                 Err(Error::EditTarget { path, .. }) => assert_eq!(path, "(stage)", "{what}"),
                 other => panic!("{what}: got {other:?}"),
             }
@@ -19791,6 +20289,7 @@ steps:
                 stage: None,
                 group: None,
                 tags: &[],
+                secrets: &[],
             };
             operation_model_for(&op, &req).expect("operation_model_for")
         };
@@ -19889,6 +20388,7 @@ steps:
             stage: None,
             group: None,
             tags: &[],
+            secrets: &[],
         })
         .expect("filter-rows model");
         assert_eq!(filter_model.preview_sql, None);

@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 156] = [
+const EXPORTED: [(&str, &str); 157] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -103,6 +103,7 @@ const EXPORTED: [(&str, &str); 156] = [
     ("apply_yaml_edits", "edit.rs"),
     ("create_spec", "edit.rs"),
     ("edit_spec", "edit.rs"),
+    ("ensure_manifest_secret", "edit.rs"),
     // The record path: an exploration promoted into a step, and the ownership
     // marker that licenses regeneration of what the machine wrote.
     ("RecordedStep", "record.rs"),
@@ -2022,6 +2023,7 @@ fn exported_modules_declare_only_contracted_items() {
             "apply_yaml_edits",
             "create_spec",
             "edit_spec",
+            "ensure_manifest_secret",
             // `ValidatedSpec`'s accessors and its atomic write. The splicing
             // internals — span resolution, extent derivation, the temp-file
             // dance — are private: the contract is the ops, not the mechanism.

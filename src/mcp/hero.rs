@@ -562,6 +562,21 @@ fn operation_record(args: &Value) -> ToolResult {
         Some(Value::String(description)) => Some(description.as_str()),
         Some(other) => return Err(format!("`description` must be a string, not {other}")),
     };
+    let secrets = match args.get("secrets") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(secret) => Ok(secret.clone()),
+                other => Err(format!("each of `secrets` must be a string, not {other}")),
+            })
+            .collect::<std::result::Result<_, _>>()?,
+        Some(other) => {
+            return Err(format!(
+                "`secrets` must be an array of strings, not {other}"
+            ));
+        }
+    };
     let Labels { stage, group, tags } = label_args(args)?;
     let history = open_history()?;
     let request = crate::record::OperationRequest {
@@ -574,10 +589,133 @@ fn operation_record(args: &Value) -> ToolResult {
         stage,
         group,
         tags: &tags,
+        secrets: &secrets,
     };
     let recorded =
         crate::record::record_operation(&dir, &request, &history).map_err(|e| e.to_string())?;
     Ok(ToolOutput::json(recorded.to_json(name)))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// operation_update
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Update an existing generated SQL operation step in place.
+///
+/// Mirrors `arc operation update`: refuses steps not recorded as an operation or
+/// hand-edited away from their `-- operation:` record (`as_recorded == false`),
+/// validates read tables against preceding steps and secrets against top-level
+/// `secrets:`, rewrites the model file in place, and updates `extensions:`,
+/// `secrets:`, and `description:` in `arcform.yaml` preserving surrounding
+/// comments and recording local history.
+fn operation_update(args: &Value) -> ToolResult {
+    let dir = dir_arg(args)?;
+    let step = required_string(args, "step")?;
+    let operation = optional_string(args, "operation")?;
+    let on = optional_string(args, "on")?;
+    let reads = match args.get("reads") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(reads)) => reads.clone(),
+        Some(other) => {
+            return Err(format!(
+                "`reads` must be an object of each role the operation reads, not {other}"
+            ));
+        }
+    };
+    let arguments = match args.get("arguments") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(arguments)) => arguments.clone(),
+        Some(other) => {
+            return Err(format!(
+                "`arguments` must be an object of the operation's arguments, not {other}"
+            ));
+        }
+    };
+    let clear_secrets_flag = match args.get("clear_secrets") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => {
+            return Err(format!("`clear_secrets` must be a boolean, not {other}"));
+        }
+    };
+    let secrets_vec: Vec<String>;
+    let secrets = match args.get("secrets") {
+        None => {
+            if clear_secrets_flag {
+                crate::record::SecretsUpdate::Clear
+            } else {
+                crate::record::SecretsUpdate::Keep
+            }
+        }
+        Some(Value::Null) => crate::record::SecretsUpdate::Clear,
+        Some(Value::Array(items)) => {
+            secrets_vec = items
+                .iter()
+                .map(|item| match item {
+                    Value::String(secret) => Ok(secret.clone()),
+                    other => Err(format!("each of `secrets` must be a string, not {other}")),
+                })
+                .collect::<std::result::Result<_, _>>()?;
+            if clear_secrets_flag && !secrets_vec.is_empty() {
+                return Err("`secrets` and `clear_secrets` cannot be used together".to_string());
+            }
+            if secrets_vec.is_empty() {
+                crate::record::SecretsUpdate::Clear
+            } else {
+                crate::record::SecretsUpdate::Set(&secrets_vec)
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "`secrets` must be an array of strings or null, not {other}"
+            ));
+        }
+    };
+    let clear_description_flag = match args.get("clear_description") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => {
+            return Err(format!(
+                "`clear_description` must be a boolean, not {other}"
+            ));
+        }
+    };
+    let description = match args.get("description") {
+        None => {
+            if clear_description_flag {
+                crate::record::DescriptionUpdate::Clear
+            } else {
+                crate::record::DescriptionUpdate::Keep
+            }
+        }
+        Some(Value::Null) => crate::record::DescriptionUpdate::Clear,
+        Some(Value::String(description)) => {
+            if clear_description_flag {
+                return Err(
+                    "`description` and `clear_description` cannot be used together".to_string(),
+                );
+            }
+            crate::record::DescriptionUpdate::Set(description.as_str())
+        }
+        Some(other) => {
+            return Err(format!(
+                "`description` must be a string or null, not {other}"
+            ));
+        }
+    };
+    let history = open_history()?;
+    let request = crate::record::OperationUpdateRequest {
+        step,
+        long_name: operation,
+        on,
+        reads: &reads,
+        arguments: &arguments,
+        secrets,
+        description,
+    };
+    let updated =
+        crate::record::update_operation(&dir, &request, &history).map_err(|e| e.to_string())?;
+    Ok(ToolOutput::json(updated.to_json(step)))
 }
 
 /// The local-history store as a tool of `arc mcp` opens it: the conventional
@@ -709,11 +847,38 @@ fn operation_record_schema() -> Value {
             "reads": { "type": "object", "description": "Each role the operation reads, as operation_describe lists them, to a table name or a list of names; `table` may be given as `on` instead.", "additionalProperties": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] } },
             "name": { "type": "string", "description": "The new step's name, which is also the name of the table it makes." },
             "arguments": { "type": "object", "description": "The operation's arguments, as the `parameters` JSON Schema operation_describe returns for it describes them." },
+            "secrets": { "type": "array", "items": { "type": "string" }, "description": "Top-level `secrets:` names declared in arcform.yaml that the step needs at run time; refused if any name is undeclared." },
             "description": { "type": "string", "description": "Always pass one line saying what the step does and why, written on the step for the person who reads the Protocol next." },
             "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
         },
         "required": ["operation", "name"]
     }))
+}
+
+fn operation_update_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "step": { "type": "string", "description": "The existing generated SQL operation step's name." },
+            "operation": { "type": "string", "description": "The SQL operation's long name. Omit to keep the step's currently recorded operation." },
+            "on": { "type": "string", "description": "The table the operation is applied to, one a step ahead of `step` makes: shorthand for `reads.table`." },
+            "reads": { "type": "object", "description": "Each role the operation reads to a table name or a list of names; `table` may be given as `on` instead.", "additionalProperties": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] } },
+            "arguments": { "type": "object", "description": "The operation's updated arguments." },
+            "secrets": {
+                "type": ["array", "null"],
+                "items": { "type": "string" },
+                "description": "Top-level `secrets:` names declared in arcform.yaml for the step. Omit to preserve existing `secrets:`; pass an array of names to replace; pass `null` or `[]` to clear."
+            },
+            "clear_secrets": { "type": "boolean", "description": "When true, clears the step's `secrets:` (cannot be combined with non-empty `secrets`)." },
+            "description": {
+                "type": ["string", "null"],
+                "description": "One line saying what the step does and why. Omit to preserve any existing `description:`; pass a string to set or replace it; pass `null` to clear it."
+            },
+            "clear_description": { "type": "boolean", "description": "When true, clears the step's `description:` (cannot be combined with a string `description`)." },
+            "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
+        },
+        "required": ["step"]
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1728,10 +1893,17 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "operation_record",
-            description: "Record an SQL operation as a new step at the end of a Protocol, from its long name, the table it is applied to, the step's name and its arguments. Writes a generated model and the step naming it; runs nothing.",
+            description: "Record an SQL operation as a new step at the end of a Protocol, from its long name, the table it is applied to, the step's name and its arguments (and optional `secrets` declared under top-level `secrets:`). Writes a generated model and the step naming it; runs nothing.",
             input_schema: operation_record_schema,
             handler: operation_record,
             annotations: Annotations::WRITES,
+        },
+        ToolDef {
+            name: "operation_update",
+            description: "Update an existing generated SQL operation step in place, rewriting its model file and updating `extensions:`, `secrets:`, and `description:` in `arcform.yaml` without moving the step or disturbing surrounding comments. Refuses steps not recorded as an operation or hand-edited away from their `-- operation:` record (`as_recorded == false`), and records snapshots in local history. Runs nothing.",
+            input_schema: operation_update_schema,
+            handler: operation_update,
+            annotations: Annotations::EDITS,
         },
         ToolDef {
             name: "operation_read",

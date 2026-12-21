@@ -851,6 +851,54 @@ pub(crate) fn validate_service_secret(name: &str, secret: &ServiceSecret) -> Res
     Ok(())
 }
 
+/// Validate the syntax and uniqueness of SQL step `secrets:` names when no
+/// manifest is loaded (for example [`crate::spec::operation_model`]). Never
+/// echoes rejected entries in case a caller passed a literal secret value.
+pub(crate) fn validate_sql_step_secret_names(context: &str, secrets: &[String]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for (idx, entry) in secrets.iter().enumerate() {
+        if !is_secret_name(entry) {
+            return Err(Error::ManifestValidation(format!(
+                "{context}: secrets[{idx}] must name a declared top-level secret matching [a-z][a-z0-9_]*"
+            )));
+        }
+        if !seen.insert(entry.as_str()) {
+            return Err(Error::ManifestValidation(format!(
+                "{context}: duplicate secret '{entry}' in secrets:"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate SQL step `secrets:` entries against `manifest_secrets`: syntax,
+/// presence under top-level `secrets:`, and uniqueness.
+pub(crate) fn validate_sql_step_secrets(
+    context: &str,
+    secrets: &[String],
+    manifest_secrets: &IndexMap<String, ServiceSecret>,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for (idx, entry) in secrets.iter().enumerate() {
+        if !is_secret_name(entry) {
+            return Err(Error::ManifestValidation(format!(
+                "{context}: secrets[{idx}] must name a declared top-level secret matching [a-z][a-z0-9_]*"
+            )));
+        }
+        if !manifest_secrets.contains_key(entry) {
+            return Err(Error::ManifestValidation(format!(
+                "{context}: secrets references unknown top-level secret '{entry}'; declare it under top-level secrets: first"
+            )));
+        }
+        if !seen.insert(entry.as_str()) {
+            return Err(Error::ManifestValidation(format!(
+                "{context}: duplicate secret '{entry}' in secrets:"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validate `step.secrets` on a pipeline step or lifecycle hook.
 ///
 /// - On `sql:`, `check:`, and `measure:` steps (and SQL hooks): every entry must match a
@@ -869,25 +917,7 @@ pub(crate) fn validate_step_secrets(
     }
 
     if step.sql_file().is_some() {
-        let mut seen = BTreeSet::new();
-        for (idx, entry) in step.secrets.iter().enumerate() {
-            if !is_secret_name(entry) {
-                return Err(Error::ManifestValidation(format!(
-                    "{context}: secrets[{idx}] must name a declared top-level secret matching [a-z][a-z0-9_]*"
-                )));
-            }
-            if !manifest_secrets.contains_key(entry) {
-                return Err(Error::ManifestValidation(format!(
-                    "{context}: secrets references unknown top-level secret '{entry}'; declare it under top-level secrets: first"
-                )));
-            }
-            if !seen.insert(entry.as_str()) {
-                return Err(Error::ManifestValidation(format!(
-                    "{context}: duplicate secret '{entry}' in secrets:"
-                )));
-            }
-        }
-        return Ok(());
+        return validate_sql_step_secrets(context, &step.secrets, manifest_secrets);
     }
 
     let is_uv_op = step

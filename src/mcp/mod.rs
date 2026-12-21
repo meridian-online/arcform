@@ -86,7 +86,9 @@ const INSTRUCTIONS: &str = "Use arc whenever the user asks a question about tabu
     steps, statements and asset graph without running anything, and protocol_spec reads \
     `arcform.yaml` (and optionally its SQL models) without running anything or opening a database. Record: protocol_create makes a \
     Protocol, then sql_record, operation_record and operator_record add a step each, an \
-    operator's `with:` checked against its schema and typed config; operator_update updates an \
+    operator's `with:` checked against its schema and typed config; operation_update updates an \
+    existing generated SQL operation step in place (refusing hand-edited models where \
+    `as_recorded` is false) and operator_update updates an \
     existing operator step's `with:` (and optional `description:`) in place preserving comments; \
     sql_rewrite rewrites a SQL, check or measure step's file in \
     place; protocol_edit changes one thing in the spec, \
@@ -552,6 +554,7 @@ mod tests {
         for name in [
             "protocol_run",
             "protocol_edit",
+            "operation_update",
             "operator_update",
             "sql_rewrite",
             "history_restore",
@@ -669,6 +672,7 @@ mod tests {
             "operation_describe",
             "operation_search",
             "operation_record",
+            "operation_update",
             "operation_read",
             "operator_record",
             "operator_update",
@@ -809,6 +813,28 @@ mod tests {
     }
 
     #[test]
+    fn operation_update_reachable_through_tools_call() {
+        let empty = tempfile::tempdir().unwrap();
+        let result = tools_call(&json!({
+            "name": "operation_update",
+            "arguments": {
+                "dir": empty.path().to_str().unwrap(),
+                "step": "big_orders",
+                "operation": "filter-rows",
+                "on": "orders",
+                "arguments": { "where": "amount > 10" }
+            }
+        }))
+        .expect("operation_update is registered");
+        assert_eq!(result["isError"], true, "{result}");
+        let msg = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(
+            !msg.contains("unknown tool"),
+            "operation_update should be dispatched, got: {msg}"
+        );
+    }
+
+    #[test]
     fn operator_update_reachable_through_tools_call() {
         // Call against an empty directory so no history snapshot is written to
         // the user's default history root; full write + history parity is
@@ -875,6 +901,7 @@ mod tests {
             "step_describe",
             "operation_describe",
             "operation_record",
+            "operation_update",
             "operator_record",
             "operator_update",
             "protocol_edit",

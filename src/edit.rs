@@ -375,6 +375,185 @@ pub fn create_spec(dir: &Path, manifest: &Manifest) -> Result<ValidatedSpec> {
     Ok(ValidatedSpec { text, manifest })
 }
 
+/// Ensure `<dir>/arcform.yaml` declares top-level `secrets.<name>` matching
+/// `decl`, preserving every surrounding comment, blank line, and formatting byte
+/// verbatim.
+///
+/// - Returns `Ok(false)` without touching disk if `secrets.<name>` is already
+///   present with identical fields.
+/// - Returns `Ok(true)` after splicing `secrets.<name>:` through [`apply_edits`]
+///   and atomically writing the validated spec if `secrets.<name>` was absent.
+/// - Refuses with an error (leaving `arcform.yaml` untouched) if `name` or
+///   `decl` fails secret validation, if `secrets.<name>` already exists with
+///   conflicting fields, or if inserting `name` fails manifest validation (such
+///   as colliding with a `connections:` name).
+pub fn ensure_manifest_secret(
+    dir: &Path,
+    name: &str,
+    decl: &crate::secrets::ServiceSecret,
+) -> Result<bool> {
+    crate::secrets::validate_service_secret(name, decl)?;
+
+    let path = dir.join(MANIFEST_FILENAME);
+    if !path.exists() {
+        return Err(Error::ManifestNotFound);
+    }
+    let original = std::fs::read_to_string(&path).map_err(|e| Error::FileRead {
+        path: path.clone(),
+        source: e,
+    })?;
+    let manifest = Manifest::from_yaml_str(&original)?;
+
+    if let Some(existing) = manifest.secrets.get(name) {
+        if existing == decl {
+            return Ok(false);
+        }
+        return Err(Error::EditTarget {
+            path: format!("secrets.{name}"),
+            detail: format!("secrets.{name} already exists with conflicting fields"),
+        });
+    }
+
+    let edits = manifest_secret_insert_edits(&original, name, decl)?;
+    let validated = apply_edits(&original, &edits)?;
+    if validated.manifest().secrets.get(name) != Some(decl) {
+        return Err(Error::EditTarget {
+            path: format!("secrets.{name}"),
+            detail: format!(
+                "secrets.{name} does not record faithfully — spliced into the manifest it \
+                 reads back as something other than itself"
+            ),
+        });
+    }
+    validated.write_to(dir)?;
+    Ok(true)
+}
+
+/// Format `decl` as an indented YAML block mapping (each line prefixed by
+/// `\n` and `indent` spaces), for splicing under `secrets.<name>:`.
+fn format_secret_block(decl: &crate::secrets::ServiceSecret, indent: usize) -> Result<String> {
+    let yaml = serde_yaml::to_string(decl).map_err(|e| Error::EditTarget {
+        path: "secrets".to_string(),
+        detail: format!("secret declaration cannot be written as YAML: {e}"),
+    })?;
+    let pad = " ".repeat(indent);
+    let mut out = String::new();
+    for line in yaml.lines() {
+        out.push('\n');
+        if !line.is_empty() {
+            out.push_str(&pad);
+            out.push_str(line);
+        }
+    }
+    Ok(out)
+}
+
+/// Build the [`SpecEdit`]s inserting `secrets.<name>` into `original` without
+/// disturbing unrelated bytes or comments.
+fn manifest_secret_insert_edits(
+    original: &str,
+    name: &str,
+    decl: &crate::secrets::ServiceSecret,
+) -> Result<Vec<SpecEdit>> {
+    let secrets_path = vec![PathPart::Key("secrets".to_string())];
+    let entry_path = vec![
+        PathPart::Key("secrets".to_string()),
+        PathPart::Key(name.to_string()),
+    ];
+    let doc = parse(original)?;
+
+    if !doc.query_exists(&route_of(&secrets_path)) {
+        let block = format_secret_block(decl, 4)?;
+        return Ok(vec![
+            SpecEdit::Add {
+                path: Vec::new(),
+                key: "secrets".to_string(),
+                value: String::new(),
+            },
+            SpecEdit::Add {
+                path: secrets_path,
+                key: name.to_string(),
+                value: String::new(),
+            },
+            SpecEdit::Replace {
+                path: entry_path,
+                value: block,
+            },
+        ]);
+    }
+
+    match doc
+        .query_exact(&route_of(&secrets_path))
+        .map_err(|e| target_err(&secrets_path, e))?
+    {
+        None => {
+            // Bare `secrets:` with no value yet.
+            let pair = doc
+                .query_pretty(&route_of(&secrets_path))
+                .map_err(|e| target_err(&secrets_path, e))?;
+            let base_indent = indent_of(original, line_start(original, pair.location.byte_span.0));
+            let block = format_secret_block(decl, base_indent + 4)?;
+            Ok(vec![
+                SpecEdit::Add {
+                    path: secrets_path,
+                    key: name.to_string(),
+                    value: String::new(),
+                },
+                SpecEdit::Replace {
+                    path: entry_path,
+                    value: block,
+                },
+            ])
+        }
+        Some(feature) => match feature.kind() {
+            yamlpath::FeatureKind::FlowMapping => {
+                let flow = serde_json::to_string(decl).map_err(|e| {
+                    target_err(
+                        &entry_path,
+                        format!("secret declaration cannot be formatted as YAML: {e}"),
+                    )
+                })?;
+                Ok(vec![SpecEdit::Add {
+                    path: secrets_path,
+                    key: name.to_string(),
+                    value: flow,
+                }])
+            }
+            yamlpath::FeatureKind::BlockMapping => {
+                let (start, end) = element_span_at(original, &doc, &secrets_path)?;
+                let child_indent =
+                    block_child_indent(original, start, end, feature.location.byte_span.0);
+                let block = format_secret_block(decl, child_indent + 2)?;
+                Ok(vec![
+                    SpecEdit::Add {
+                        path: secrets_path,
+                        key: name.to_string(),
+                        value: String::new(),
+                    },
+                    SpecEdit::Replace {
+                        path: entry_path,
+                        value: block,
+                    },
+                ])
+            }
+            _ => {
+                // `secrets: null` or `secrets: ~`: replace the null scalar with a block mapping.
+                let pair = doc
+                    .query_pretty(&route_of(&secrets_path))
+                    .map_err(|e| target_err(&secrets_path, e))?;
+                let base_indent =
+                    indent_of(original, line_start(original, pair.location.byte_span.0));
+                let entry_indent = " ".repeat(base_indent + 2);
+                let block = format_secret_block(decl, base_indent + 4)?;
+                Ok(vec![SpecEdit::Replace {
+                    path: secrets_path,
+                    value: format!("\n{entry_indent}{name}:{block}"),
+                }])
+            }
+        },
+    }
+}
+
 // ------------------------------------------------------------- the ignore list
 
 /// The ignore list's file name, written beside `arcform.yaml`.
@@ -1919,6 +2098,225 @@ pub(crate) fn sequence_item_indent(text: &str, path: &[PathPart]) -> Result<Stri
     Ok(" ".repeat(indent_of(text, ls)))
 }
 
+/// Whether `resolved_key`'s key token sits on the sequence `- ` dash line in
+/// `text`, where deleting the whole line would drop the sequence marker itself.
+fn key_is_on_dash_line(text: &str, doc: &yamlpath::Document, resolved_key: &[PathPart]) -> bool {
+    doc.query_key_only(&route_of(resolved_key))
+        .ok()
+        .is_some_and(|key| {
+            let anchor = key.location.byte_span.0;
+            let prefix = &text[line_start(text, anchor)..anchor];
+            let stripped = prefix.trim_start_matches(' ');
+            stripped == "- " || stripped == "-"
+        })
+}
+
+/// Push [`SpecEdit`]s bringing a plain-identifier list key (`extensions:` or
+/// `secrets:`) on `step_name` into line with `items`.
+#[allow(clippy::too_many_arguments)]
+fn push_step_list_edits(
+    edits: &mut Vec<SpecEdit>,
+    text: &str,
+    doc: &yamlpath::Document,
+    step_path: &[PathPart],
+    resolved_step: &[PathPart],
+    step_kind: yamlpath::FeatureKind,
+    block_child_indent_val: Option<usize>,
+    key_name: &str,
+    items: &[String],
+) -> Result<()> {
+    let mut resolved_key = resolved_step.to_vec();
+    resolved_key.push(PathPart::Key(key_name.to_string()));
+    let mut named_key = step_path.to_vec();
+    named_key.push(PathPart::Key(key_name.to_string()));
+
+    let has_key = doc.query_exists(&route_of(&resolved_key));
+    let is_bare = has_key && matches!(doc.query_exact(&route_of(&resolved_key)), Ok(None));
+
+    if items.is_empty() {
+        if !has_key {
+            return Ok(());
+        }
+        match step_kind {
+            yamlpath::FeatureKind::FlowMapping => {
+                edits.push(SpecEdit::Replace {
+                    path: named_key,
+                    value: if is_bare {
+                        " []".to_string()
+                    } else {
+                        "[]".to_string()
+                    },
+                });
+            }
+            yamlpath::FeatureKind::BlockMapping => {
+                if key_is_on_dash_line(text, doc, &resolved_key) {
+                    edits.push(SpecEdit::Replace {
+                        path: named_key,
+                        value: if is_bare {
+                            " []".to_string()
+                        } else {
+                            "[]".to_string()
+                        },
+                    });
+                } else {
+                    edits.push(SpecEdit::Delete { path: named_key });
+                }
+            }
+            other => {
+                return Err(target_err(
+                    step_path,
+                    format!("cannot set {key_name} on a {other:?}; the step must be a mapping"),
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    match step_kind {
+        yamlpath::FeatureKind::FlowMapping => {
+            let flow = format!("[{}]", items.join(", "));
+            if has_key {
+                edits.push(SpecEdit::Replace {
+                    path: named_key,
+                    value: if is_bare { format!(" {flow}") } else { flow },
+                });
+            } else {
+                edits.push(SpecEdit::Add {
+                    path: step_path.to_vec(),
+                    key: key_name.to_string(),
+                    value: flow,
+                });
+            }
+        }
+        yamlpath::FeatureKind::BlockMapping => {
+            let child_indent = block_child_indent_val.unwrap_or(4);
+            let item_indent = " ".repeat(child_indent + 2);
+            let mut value = String::new();
+            for item in items {
+                value.push('\n');
+                value.push_str(&item_indent);
+                value.push_str("- ");
+                value.push_str(item);
+            }
+            if has_key {
+                edits.push(SpecEdit::Replace {
+                    path: named_key,
+                    value,
+                });
+            } else {
+                edits.push(SpecEdit::Add {
+                    path: step_path.to_vec(),
+                    key: key_name.to_string(),
+                    value: String::new(),
+                });
+                edits.push(SpecEdit::Replace {
+                    path: named_key,
+                    value,
+                });
+            }
+        }
+        other => {
+            return Err(target_err(
+                step_path,
+                format!("cannot set {key_name} on a {other:?}; the step must be a mapping"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Push [`SpecEdit`]s updating or clearing `description:` on `step_name`.
+fn push_step_description_edits(
+    edits: &mut Vec<SpecEdit>,
+    text: &str,
+    doc: &yamlpath::Document,
+    step_path: &[PathPart],
+    resolved_step: &[PathPart],
+    step_kind: yamlpath::FeatureKind,
+    description: StepDescriptionEdit<'_>,
+) {
+    let mut resolved_desc = resolved_step.to_vec();
+    resolved_desc.push(PathPart::Key("description".to_string()));
+    let mut named_desc = step_path.to_vec();
+    named_desc.push(PathPart::Key("description".to_string()));
+
+    let has_desc = doc.query_exists(&route_of(&resolved_desc));
+    let desc_is_bare = has_desc && matches!(doc.query_exact(&route_of(&resolved_desc)), Ok(None));
+
+    match step_kind {
+        yamlpath::FeatureKind::FlowMapping => match description {
+            StepDescriptionEdit::Keep => {}
+            StepDescriptionEdit::Set { flow: scalar, .. } => {
+                if has_desc {
+                    edits.push(SpecEdit::Replace {
+                        path: named_desc,
+                        value: if desc_is_bare {
+                            format!(" {scalar}")
+                        } else {
+                            scalar.to_string()
+                        },
+                    });
+                } else {
+                    edits.push(SpecEdit::Add {
+                        path: step_path.to_vec(),
+                        key: "description".to_string(),
+                        value: scalar.to_string(),
+                    });
+                }
+            }
+            StepDescriptionEdit::Clear => {
+                if has_desc {
+                    edits.push(SpecEdit::Replace {
+                        path: named_desc,
+                        value: if desc_is_bare {
+                            " null".to_string()
+                        } else {
+                            "null".to_string()
+                        },
+                    });
+                }
+            }
+        },
+        _ => match description {
+            StepDescriptionEdit::Keep => {}
+            StepDescriptionEdit::Set { block: scalar, .. } => {
+                if has_desc {
+                    edits.push(SpecEdit::Replace {
+                        path: named_desc,
+                        value: if desc_is_bare {
+                            format!(" {scalar}")
+                        } else {
+                            scalar.to_string()
+                        },
+                    });
+                } else {
+                    edits.push(SpecEdit::Add {
+                        path: step_path.to_vec(),
+                        key: "description".to_string(),
+                        value: scalar.to_string(),
+                    });
+                }
+            }
+            StepDescriptionEdit::Clear => {
+                if has_desc {
+                    if key_is_on_dash_line(text, doc, &resolved_desc) {
+                        edits.push(SpecEdit::Replace {
+                            path: named_desc,
+                            value: if desc_is_bare {
+                                " null".to_string()
+                            } else {
+                                "null".to_string()
+                            },
+                        });
+                    } else {
+                        edits.push(SpecEdit::Delete { path: named_desc });
+                    }
+                }
+            }
+        },
+    }
+}
+
 /// The [`SpecEdit`]s that bring `step_name`'s `extensions:` key in `text` into
 /// line with `extensions`: removing the key when `extensions` is empty, or
 /// adding/replacing it as a YAML sequence matching the step's own indentation
@@ -1928,88 +2326,93 @@ pub(crate) fn step_extensions_edits(
     step_name: &str,
     extensions: &[String],
 ) -> Result<Vec<SpecEdit>> {
+    step_operation_update_edits(
+        text,
+        step_name,
+        Some(extensions),
+        None,
+        StepDescriptionEdit::Keep,
+    )
+}
+
+/// The [`SpecEdit`]s that update `step_name`'s `extensions:`, `secrets:`, and
+/// `description:` keys in place while leaving every surrounding byte of `text`
+/// verbatim. Any `None` (or [`StepDescriptionEdit::Keep`]) leaves that key
+/// untouched.
+pub(crate) fn step_operation_update_edits(
+    text: &str,
+    step_name: &str,
+    extensions: Option<&[String]>,
+    secrets: Option<&[String]>,
+    description: StepDescriptionEdit<'_>,
+) -> Result<Vec<SpecEdit>> {
     let step_path = vec![
         PathPart::Key("steps".to_string()),
         PathPart::Named(step_name.to_string()),
     ];
     let resolved_step = names_resolved(text, &step_path)?;
-    let mut resolved_ext = resolved_step.clone();
-    resolved_ext.push(PathPart::Key("extensions".to_string()));
-    let mut named_ext = step_path.clone();
-    named_ext.push(PathPart::Key("extensions".to_string()));
-
     let doc = parse(text)?;
-    let has_key = doc.query_exists(&route_of(&resolved_ext));
     let step_feature = doc
         .query_exact(&route_of(&resolved_step))
         .map_err(|e| target_err(&step_path, e))?
         .ok_or_else(|| target_err(&step_path, "step mapping has no value"))?;
-
-    if extensions.is_empty() {
-        if !has_key {
-            return Ok(Vec::new());
-        }
-        return match step_feature.kind() {
-            yamlpath::FeatureKind::FlowMapping => Ok(vec![SpecEdit::Replace {
-                path: named_ext,
-                value: "[]".to_string(),
-            }]),
-            _ => Ok(vec![SpecEdit::Delete { path: named_ext }]),
-        };
-    }
-
-    match step_feature.kind() {
-        yamlpath::FeatureKind::FlowMapping => {
-            let flow = format!("[{}]", extensions.join(", "));
-            if has_key {
-                Ok(vec![SpecEdit::Replace {
-                    path: named_ext,
-                    value: flow,
-                }])
-            } else {
-                Ok(vec![SpecEdit::Add {
-                    path: step_path,
-                    key: "extensions".to_string(),
-                    value: flow,
-                }])
-            }
-        }
+    let step_kind = step_feature.kind();
+    let block_indent = match step_kind {
         yamlpath::FeatureKind::BlockMapping => {
             let (start, end) = element_span_at(text, &doc, &resolved_step)?;
-            let child_indent =
-                block_child_indent(text, start, end, step_feature.location.byte_span.0);
-            let item_indent = " ".repeat(child_indent + 2);
-            let mut value = String::new();
-            for ext in extensions {
-                value.push('\n');
-                value.push_str(&item_indent);
-                value.push_str("- ");
-                value.push_str(ext);
-            }
-            if has_key {
-                Ok(vec![SpecEdit::Replace {
-                    path: named_ext,
-                    value,
-                }])
-            } else {
-                Ok(vec![
-                    SpecEdit::Add {
-                        path: step_path,
-                        key: "extensions".to_string(),
-                        value: String::new(),
-                    },
-                    SpecEdit::Replace {
-                        path: named_ext,
-                        value,
-                    },
-                ])
-            }
+            Some(block_child_indent(
+                text,
+                start,
+                end,
+                step_feature.location.byte_span.0,
+            ))
         }
-        other => Err(target_err(
+        yamlpath::FeatureKind::FlowMapping => None,
+        other => {
+            return Err(target_err(
+                &step_path,
+                format!("cannot update operation step on a {other:?}; the step must be a mapping"),
+            ));
+        }
+    };
+
+    let mut edits = Vec::new();
+    if let Some(extensions) = extensions {
+        push_step_list_edits(
+            &mut edits,
+            text,
+            &doc,
             &step_path,
-            format!("cannot set extensions on a {other:?}; the step must be a mapping"),
-        )),
+            &resolved_step,
+            step_kind,
+            block_indent,
+            "extensions",
+            extensions,
+        )?;
     }
+    if let Some(secrets) = secrets {
+        push_step_list_edits(
+            &mut edits,
+            text,
+            &doc,
+            &step_path,
+            &resolved_step,
+            step_kind,
+            block_indent,
+            "secrets",
+            secrets,
+        )?;
+    }
+    push_step_description_edits(
+        &mut edits,
+        text,
+        &doc,
+        &step_path,
+        &resolved_step,
+        step_kind,
+        description,
+    );
+    Ok(edits)
 }
 
 /// How [`step_operator_update_edits`] updates a step's `description:` key.

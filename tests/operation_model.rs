@@ -110,6 +110,7 @@ impl Case {
             stage: None,
             group: None,
             tags: &[],
+            secrets: &[],
         })
     }
 

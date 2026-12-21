@@ -648,6 +648,7 @@ fn operation_model_matches_cli_record_byte_for_byte_for_all_eight_operations() {
             stage: None,
             group: None,
             tags: &[],
+            secrets: &[],
         })
         .unwrap_or_else(|e| panic!("operation_model failed for {op}: {e}"));
         assert_eq!(rendered.model, on_disk, "model bytes differed for `{op}`");

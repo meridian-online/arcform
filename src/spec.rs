@@ -110,6 +110,8 @@
 //! - [`ValidatedSpec`] — gated candidate bytes; [`ValidatedSpec::write_to`] is atomic
 //! - [`edit_spec`] — the one-shot apply → validate → atomic-write against a directory
 //! - [`create_spec`] — direct serialisation for a brand-new spec, same gate
+//! - [`ensure_manifest_secret`] — idempotent, comment-preserving splice of a top-level
+//!   `secrets.<name>:` declaration (`ServiceSecret`) into `arcform.yaml`, refusing conflicts
 //!
 //! The record path (the `record` module's docs carry the full
 //! discussion — recording never runs; the marker is the license to regenerate):
@@ -377,7 +379,7 @@ pub use crate::connection::{
 };
 pub use crate::edit::{
     Landing, PathPart, SpecEdit, ValidatedSpec, apply_edits, apply_yaml_edits, create_spec,
-    edit_spec,
+    edit_spec, ensure_manifest_secret,
 };
 pub use crate::error::{Error, Result};
 pub use crate::extension_meta::{
