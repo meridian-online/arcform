@@ -88,6 +88,7 @@ mod skills;
 mod state;
 #[cfg(feature = "cli")]
 mod step_describe;
+mod storage;
 mod subflow;
 mod table_validate;
 mod terminal;
@@ -127,9 +128,11 @@ pub fn cli_main() {
         if let Some(path) = std::env::var_os(check::ERROR_FILE_ENV) {
             let _ = std::fs::write(path, rendered);
         }
-        match &err.scrubber {
-            Some(scrubber) => terminal::eprintln_error_scrubbed(&err.error, scrubber),
-            None => terminal::eprintln_error(&err.error),
+        if !err.silent {
+            match &err.scrubber {
+                Some(scrubber) => terminal::eprintln_error_scrubbed(&err.error, scrubber),
+                None => terminal::eprintln_error(&err.error),
+            }
         }
         std::process::exit(
             err.exit_code_override

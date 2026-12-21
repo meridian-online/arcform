@@ -151,6 +151,24 @@ RUSTUP_HOME kept on the real toolchain.  A mutant that drops arc's
 data-folder variable would otherwise leave keyed databases in the developer's own
 ~/.arcform.
 
+STAGED AND INCREMENTAL PER MUTANT.  Running `cargo test --workspace` once per
+mutant recompiles and relinks every integration test binary and runs the whole
+suite even when a single unit test in the mutated module kills the mutant.  Each
+mutant instead runs with `CARGO_INCREMENTAL=1` (unless the caller overrides it)
+and in stages from cheapest to widest:
+  1. the test that killed an earlier mutant in the same function or file,
+  2. the mutated module's own `--lib` unit tests,
+  3. integration tests changed on this branch or matching the mutated file,
+  4. the remaining `--lib` unit tests (`--skip`ping what stage 2 already ran),
+  5. the remaining integration tests in batches, plus doc tests and any other
+     workspace packages.
+A compile error, test failure or timeout stops immediately; a mutant is declared
+SURVIVED only after every stage has passed, so coverage is identical to the full
+workspace suite.  When a package ships a binary, `cargo build --bins` refreshes
+it before `--lib` runs so unit tests that spawn the binary never read a stale
+executable.  Reachability probes use the same stages and stop as soon as the
+panic fires.
+
 Exit codes: 0 clean · 1 at least one UNPINNED or UNPROBED survivor, or under
 --strict an UNREACHED one · 2 usage · 3 the harness could not run (no baseline,
 dirty tree, cargo missing).
@@ -1897,6 +1915,26 @@ FAILURE_LIST = re.compile(r"^failures:\n((?:    \S+\n)+)", re.M)
 FAILURE_SECTION_END = re.compile(r"^(?:---- \S+ stdout ----|failures:)$", re.M)
 # The most lines of one failing test's output the baseline report repeats.
 FAILURE_OUTPUT_LINES = 60
+RUNNING_BANNER = re.compile(r"^\s*Running (?:(unittests) )?(\S+) \(")
+DOCTEST_BANNER = re.compile(r"^\s*Doc-tests \S+")
+RUNNING_COUNT = re.compile(r"^running (\d+) test")
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+TARGETED_BATCH_SIZE = 6
+TEST_BATCH_SIZE = 12
+MAX_NAME_MATCHED_TESTS = 12
+GENERIC_PATH_TOKENS = {
+    "mod",
+    "lib",
+    "main",
+    "test",
+    "tests",
+    "common",
+    "util",
+    "utils",
+    "types",
+    "error",
+    "meta",
+}
 
 
 def failure_output(out: str) -> dict[str, str]:
@@ -1909,6 +1947,44 @@ def failure_output(out: str) -> dict[str, str]:
         end = FAILURE_SECTION_END.search(rest)
         sections[header.group(1)] = (rest[: end.start()] if end else rest).strip("\n")
     return sections
+
+
+def parse_target_summary(out: str) -> tuple[tuple[str, str] | None, int, int]:
+    """Parse Cargo's test target banners from `out`.
+
+    Returns `(failing_target, doctest_count, bin_test_count)`.  `failing_target`
+    is `(kind, src_path)` for the first target whose `test result:` failed,
+    where `kind` is `"lib"`, `"bin"`, `"test"` or `"doc"`.
+    """
+    current: tuple[str, str] | None = None
+    failed_in: tuple[str, str] | None = None
+    doctests = 0
+    bin_tests = 0
+    for line in ANSI_ESCAPE.sub("", out).splitlines():
+        m = RUNNING_BANNER.match(line)
+        if m:
+            is_unit = bool(m.group(1))
+            src = m.group(2).replace("\\", "/")
+            if is_unit:
+                kind = "lib" if src.endswith("/lib.rs") or src == "lib.rs" else "bin"
+                current = (kind, src)
+            else:
+                current = ("test", src)
+            continue
+        if DOCTEST_BANNER.match(line):
+            current = ("doc", "")
+            continue
+        cm = RUNNING_COUNT.match(line)
+        if cm and current is not None:
+            count = int(cm.group(1))
+            if current[0] == "doc":
+                doctests += count
+            elif current[0] == "bin":
+                bin_tests += count
+            continue
+        if line.startswith("test result: FAILED.") and failed_in is None:
+            failed_in = current
+    return failed_in, doctests, bin_tests
 
 
 @dataclass
@@ -1932,6 +2008,11 @@ class SuiteRun:
     # lacks is #[ignore]d rather than returning early, so this is where a green
     # earned by skipping shows: a skip that returned early would be in `passed`.
     ignored: int = 0
+    # First target that failed in this run, `(kind, src_path)`, when any did.
+    failing_target: tuple[str, str] | None = None
+    # Number of doctests and bin unit tests Cargo reported running.
+    doctests: int = 0
+    bin_tests: int = 0
 
 
 def caller_home() -> Path:
@@ -1950,12 +2031,14 @@ def scratch_environment(home: Path) -> dict[str, str]:
     variable sends every arc the tests spawn to the developer's own ~/.arcform,
     which then holds databases naming test folders long gone.  Cargo and rustup
     find the toolchain from HOME too, so CARGO_HOME and RUSTUP_HOME are pinned to
-    where the real home puts them, or kept if the caller set them.
+    where the real home puts them, or kept if the caller set them.  Incremental
+    compilation defaults on so repeated one-line mutations reuse unchanged CGUs.
     """
     env = dict(os.environ)
     real_home = caller_home()
     env.setdefault("CARGO_HOME", str(real_home / ".cargo"))
     env.setdefault("RUSTUP_HOME", str(real_home / ".rustup"))
+    env.setdefault("CARGO_INCREMENTAL", "1")
     env["HOME"] = str(home)
     return env
 
@@ -2038,7 +2121,7 @@ def _kill_group(proc: subprocess.Popen) -> None:
         pass
 
 
-def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
+def run_suite(root: Path, command: list[str], timeout: int | float) -> SuiteRun:
     """Run `command` in `root` with HOME at a scratch folder, removed afterwards.
 
     The folder is new for each run, so nothing one mutant's tests leave in it can
@@ -2059,7 +2142,10 @@ def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
                 command,
                 cwd=root,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                # Merge stderr into stdout so Cargo's `Running ...` / `Doc-tests`
+                # banners stay interleaved with each test binary's `running` and
+                # `test result:` lines in chronological order.
+                stderr=subprocess.STDOUT,
                 text=True,
                 errors="replace",
                 env=scratch_environment(home),
@@ -2068,27 +2154,26 @@ def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
         except OSError as exc:
             raise Harness(f"could not start {command[0]}: {exc}") from exc
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
+            stdout, _ = proc.communicate(timeout=timeout)
             code = proc.returncode
             timed_out = False
         except subprocess.TimeoutExpired:
             _kill_group(proc)
             try:
-                stdout, stderr = proc.communicate(timeout=AFTER_KILL_SECONDS)
+                stdout, _ = proc.communicate(timeout=AFTER_KILL_SECONDS)
             except subprocess.TimeoutExpired as late:
                 # A descendant that made its own process group outlives the
-                # kill and can hold the pipes open; keep what arrived and stop.
-                stdout, stderr = _as_text(late.stdout), _as_text(late.stderr)
-                for pipe in (proc.stdout, proc.stderr):
-                    if pipe is not None:
-                        pipe.close()
+                # kill and can hold the pipe open; keep what arrived and stop.
+                stdout = _as_text(late.stdout)
+                if proc.stdout is not None:
+                    proc.stdout.close()
                 proc.wait()
             code = 124
             timed_out = True
         finally:
             # A test may leave a process behind even on a pass or a failure.
             _kill_group(proc)
-        out = (stdout or "") + (stderr or "")
+        out = ANSI_ESCAPE.sub("", stdout or "")
     finally:
         remove_scratch_home(home)
     seconds = time.monotonic() - started
@@ -2100,6 +2185,7 @@ def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
         m = FAILURE_LIST.search(out)
         if m:
             names = [n.strip() for n in m.group(1).splitlines()]
+    failed_target, doctests, bin_tests = parse_target_summary(out)
     return SuiteRun(
         exit_code=code,
         passed=passed,
@@ -2111,6 +2197,9 @@ def run_suite(root: Path, command: list[str], timeout: int) -> SuiteRun:
         probe_fired=PROBE_MESSAGE in out,
         failure_output=failure_output(out),
         ignored=ignored,
+        failing_target=failed_target,
+        doctests=doctests,
+        bin_tests=bin_tests,
     )
 
 
@@ -2414,6 +2503,531 @@ def _round_robin(mutants: list[Mutant]) -> list[Mutant]:
 
 
 # --------------------------------------------------------------------------- #
+# Staged target discovery and execution
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class PackageLayout:
+    name: str
+    rel_root: str  # POSIX path relative to repo root, "" for the root package
+    has_lib: bool
+    has_enabled_bin: bool
+    has_test_examples: bool
+    integration_tests: list[tuple[str, str]]  # sorted (target_name, rel_src_path)
+    lib_tests: set[str] = field(default_factory=set)
+
+    def test_names(self) -> set[str]:
+        return {name for name, _ in self.integration_tests}
+
+    def test_name_for_src(self, src_path: str) -> str | None:
+        norm = src_path.replace("\\", "/")
+        for name, rel in self.integration_tests:
+            if rel == norm or rel.endswith("/" + norm):
+                return name
+        return None
+
+
+@dataclass
+class WorkspaceLayout:
+    packages: list[PackageLayout]
+    changed_tests: set[str]
+    has_doctests: bool
+    has_bin_tests: bool
+
+    def package_for(self, path: str) -> PackageLayout | None:
+        norm = path.replace("\\", "/")
+        matches = [
+            pkg
+            for pkg in self.packages
+            if not pkg.rel_root or norm.startswith(pkg.rel_root + "/")
+        ]
+        if not matches:
+            return None
+        return max(matches, key=lambda pkg: len(pkg.rel_root))
+
+
+def _enabled_features_for(pkg_features: dict[str, list[str]], feature_args: list[str]) -> set[str]:
+    requested: set[str] = set()
+    for i, arg in enumerate(feature_args):
+        if arg == "--features" and i + 1 < len(feature_args):
+            requested.update(f.strip() for f in feature_args[i + 1].split(",") if f.strip())
+    enabled: set[str] = set()
+    queue = list(pkg_features.get("default", [])) + [f for f in requested if f in pkg_features]
+    while queue:
+        feat = queue.pop()
+        if feat in enabled or feat.startswith("dep:") or "/" in feat:
+            continue
+        enabled.add(feat)
+        if feat in pkg_features:
+            queue.extend(pkg_features[feat])
+    return enabled
+
+
+def _changed_files(root: Path, base: str) -> set[str]:
+    """Files modified since `merge_base(root, base)` plus untracked files."""
+    files: set[str] = set()
+    try:
+        mb = merge_base(root, base)
+        out = git(root, "diff", "--name-only", mb)
+        files.update(line.strip().replace("\\", "/") for line in out.splitlines() if line.strip())
+    except Harness:
+        pass
+    try:
+        untracked = git(root, "ls-files", "--others", "--exclude-standard")
+        files.update(
+            line.strip().replace("\\", "/") for line in untracked.splitlines() if line.strip()
+        )
+    except Harness:
+        pass
+    return files
+
+
+def _list_lib_tests(root: Path, pkg_name: str, feature_args: list[str]) -> set[str]:
+    """Unit test names in `pkg_name`'s `--lib` target, read after baseline built it."""
+    cmd = ["cargo", "test", "-p", pkg_name, "--lib", *feature_args, "--", "--list"]
+    env = dict(os.environ)
+    env.setdefault("CARGO_INCREMENTAL", "1")
+    proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return set()
+    tests: set[str] = set()
+    for line in proc.stdout.splitlines():
+        if line.endswith(": test"):
+            tests.add(line[: -len(": test")].strip())
+    return tests
+
+
+def discover_workspace_layout(
+    root: Path,
+    base: str,
+    feature_args: list[str],
+    baseline: SuiteRun,
+    mutated_paths: set[str],
+) -> WorkspaceLayout | None:
+    """Inspect Cargo targets and unit-test names so mutants can run in stages.
+
+    Returns None if `cargo metadata` cannot be read, in which case the loop falls
+    back to running the full workspace command for every mutant.
+    """
+    proc = subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        meta = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+
+    root_resolved = root.resolve()
+    members = set(meta.get("workspace_members", []))
+    packages: list[PackageLayout] = []
+    for pkg in meta.get("packages", []):
+        if members and pkg.get("id") not in members:
+            continue
+        manifest_dir = Path(pkg["manifest_path"]).resolve().parent
+        try:
+            rel_dir = manifest_dir.relative_to(root_resolved).as_posix()
+        except ValueError:
+            continue
+        if rel_dir == ".":
+            rel_dir = ""
+        enabled = _enabled_features_for(pkg.get("features", {}), feature_args)
+        has_lib = False
+        has_enabled_bin = False
+        has_test_examples = False
+        integration: list[tuple[str, str]] = []
+        for target in pkg.get("targets", []):
+            kinds = set(target.get("kind", []))
+            req = set(target.get("required-features", []))
+            target_enabled = req <= enabled
+            if "lib" in kinds:
+                has_lib = True
+            if "bin" in kinds and target_enabled:
+                has_enabled_bin = True
+            if "example" in kinds and target.get("test") and target_enabled:
+                has_test_examples = True
+            if "test" in kinds and target_enabled:
+                try:
+                    rel_src = Path(target["src_path"]).resolve().relative_to(root_resolved).as_posix()
+                except ValueError:
+                    rel_src = target["src_path"]
+                integration.append((target["name"], rel_src))
+        integration.sort(key=lambda pair: pair[0])
+        packages.append(
+            PackageLayout(
+                name=pkg["name"],
+                rel_root=rel_dir,
+                has_lib=has_lib,
+                has_enabled_bin=has_enabled_bin,
+                has_test_examples=has_test_examples,
+                integration_tests=integration,
+            )
+        )
+    if not packages:
+        return None
+
+    changed = _changed_files(root, base)
+    changed_tests: set[str] = set()
+    for pkg in packages:
+        for name, rel_src in pkg.integration_tests:
+            if rel_src in changed:
+                changed_tests.add(name)
+
+    layout = WorkspaceLayout(
+        packages=packages,
+        changed_tests=changed_tests,
+        has_doctests=baseline.doctests > 0,
+        has_bin_tests=baseline.bin_tests > 0,
+    )
+    touched_pkgs = {
+        pkg.name
+        for path in mutated_paths
+        for pkg in (layout.package_for(path),)
+        if pkg is not None and pkg.has_lib
+    }
+    for pkg in packages:
+        if pkg.name in touched_pkgs:
+            pkg.lib_tests = _list_lib_tests(root, pkg.name, feature_args)
+    return layout
+
+
+def module_prefixes_for(path: str, pkg_rel_root: str = "") -> list[str]:
+    """Candidate Rust module prefixes for a file under `src/`, narrowest first.
+
+    `src/lake/store.rs` -> `["lake::store::", "lake::"]`; `src/record.rs` ->
+    `["record::"]`; `src/lib.rs` and `src/main.rs` -> `[]`.
+    """
+    norm = path.replace("\\", "/")
+    if pkg_rel_root and norm.startswith(pkg_rel_root + "/"):
+        norm = norm[len(pkg_rel_root) + 1 :]
+    if not norm.startswith("src/") or not norm.endswith(".rs"):
+        return []
+    inner = norm[4:-3]
+    if inner in ("lib", "main", "build"):
+        return []
+    parts = inner.split("/")
+    if parts and parts[-1] == "mod":
+        parts.pop()
+    if not parts:
+        return []
+    return ["::".join(parts[:k]) + "::" for k in range(len(parts), 0, -1)]
+
+
+def matching_module_prefixes(path: str, pkg: PackageLayout) -> list[str]:
+    """Module prefixes for `path` that match unit tests in `pkg`, strictly widening."""
+    if not pkg.lib_tests:
+        return []
+    out: list[str] = []
+    prev_count = 0
+    for prefix in module_prefixes_for(path, pkg.rel_root):
+        count = sum(1 for name in pkg.lib_tests if prefix in name)
+        if count > prev_count:
+            out.append(prefix)
+            prev_count = count
+    return out
+
+
+def _path_match_tokens(path: str, pkg_rel_root: str) -> tuple[set[str], set[str]]:
+    """Return `(whole_word_tokens, substring_tokens)` for matching `tests/*.rs` names."""
+    norm = path.replace("\\", "/")
+    if pkg_rel_root and norm.startswith(pkg_rel_root + "/"):
+        norm = norm[len(pkg_rel_root) + 1 :]
+    if norm.startswith("src/"):
+        norm = norm[4:]
+    if norm.endswith(".rs"):
+        norm = norm[:-3]
+    parts = [p for p in norm.split("/") if p and p not in GENERIC_PATH_TOKENS]
+    words: set[str] = set()
+    substrings: set[str] = set()
+    for part in parts:
+        words.add(part)
+        if len(part) >= 4:
+            substrings.add(part)
+        for tok in part.split("_"):
+            if not tok or tok in GENERIC_PATH_TOKENS:
+                continue
+            if len(tok) >= 3:
+                words.add(tok)
+            if len(tok) >= 4:
+                substrings.add(tok)
+    return words, substrings
+
+
+def _test_matches_path(target_name: str, words: set[str], substrings: set[str]) -> bool:
+    name_words = set(target_name.split("_"))
+    if target_name in words or (name_words & words):
+        return True
+    return any(sub in target_name for sub in substrings)
+
+
+def matching_integration_tests(
+    path: str, pkg: PackageLayout, changed_tests: set[str]
+) -> list[str]:
+    """Integration test targets likely to exercise `path`, highest-signal first.
+
+    Order: branch-changed tests matching `path`'s name, other branch-changed
+    tests in `pkg`, then unchanged tests matching `path`'s name (capped).
+    """
+    words, substrings = _path_match_tokens(path, pkg.rel_root)
+    all_names = [name for name, _ in pkg.integration_tests]
+    changed_matching = [
+        n for n in all_names if n in changed_tests and _test_matches_path(n, words, substrings)
+    ]
+    changed_other = [n for n in all_names if n in changed_tests and n not in changed_matching]
+    matched_other = [
+        n
+        for n in all_names
+        if n not in changed_tests and _test_matches_path(n, words, substrings)
+    ][:MAX_NAME_MATCHED_TESTS]
+    return changed_matching + changed_other + matched_other
+
+
+def _chunks(items: list[str], size: int) -> list[list[str]]:
+    return [items[i : i + size] for i in range(0, len(items), size)]
+
+
+# (kind, target_name, test_name): kind is "lib" or "test".
+Killer = tuple[str, str, str]
+
+
+def _killer_from_run(
+    run: SuiteRun, stage_kind: str, stage_target: str, pkg: PackageLayout
+) -> Killer | None:
+    if run.timed_out or run.compile_error or run.exit_code == 0:
+        return None
+    test_name = run.failing_tests[0] if run.failing_tests else ""
+    if stage_kind == "lib":
+        return ("lib", "", test_name) if test_name in pkg.lib_tests else None
+    if stage_kind == "test":
+        target = stage_target
+        if not target and run.failing_target and run.failing_target[0] == "test":
+            target = pkg.test_name_for_src(run.failing_target[1]) or ""
+        return ("test", target, test_name) if target else None
+    return None
+
+
+def run_staged(
+    root: Path,
+    layout: WorkspaceLayout,
+    feature_args: list[str],
+    full_command: list[str],
+    mutant: Mutant,
+    killers: dict[tuple[str, str], Killer],
+    timeout: int,
+) -> tuple[SuiteRun, str]:
+    """Run the test suite in stages from cheapest to widest, stopping on any failure.
+
+    Returns `(SuiteRun, stage_label)`.  A mutant is declared green (`exit_code == 0`)
+    only after every test target covered by `cargo test --workspace` has passed.
+    """
+    pkg = layout.package_for(mutant.path)
+    if pkg is None:
+        return run_suite(root, full_command, timeout), "workspace"
+
+    started = time.monotonic()
+    pkg_base = ["cargo", "test", "-p", pkg.name, *feature_args]
+    bins_fresh = not pkg.has_enabled_bin
+    ran_tests: set[str] = set()
+    total_passed = 0
+    total_ignored = 0
+
+    def remaining_timeout() -> float:
+        return timeout - (time.monotonic() - started)
+
+    def timed_out_run() -> SuiteRun:
+        return SuiteRun(
+            exit_code=124,
+            passed=total_passed,
+            failed=0,
+            failing_tests=[],
+            compile_error=False,
+            timed_out=True,
+            seconds=time.monotonic() - started,
+            ignored=total_ignored,
+        )
+
+    def exec_stage(cmd: list[str]) -> SuiteRun:
+        rem = remaining_timeout()
+        if rem <= 0:
+            return timed_out_run()
+        return run_suite(root, cmd, rem)
+
+    def finish_failure(run: SuiteRun, label: str, stage_kind: str = "", stage_target: str = "") -> tuple[SuiteRun, str]:
+        killer = _killer_from_run(run, stage_kind, stage_target, pkg)
+        if killer is not None:
+            killers[(mutant.path, mutant.function)] = killer
+            killers[(mutant.path, "")] = killer
+        run.seconds = time.monotonic() - started
+        return run, label
+
+    def ensure_bins_fresh() -> tuple[SuiteRun, str] | None:
+        nonlocal bins_fresh
+        if bins_fresh:
+            return None
+        run = exec_stage(["cargo", "build", "-p", pkg.name, "--bins", *feature_args])
+        if run.timed_out or run.compile_error or run.exit_code != 0:
+            return finish_failure(run, "build:bins")
+        bins_fresh = True
+        return None
+
+    def run_test_batches(names: list[str], batch_size: int) -> tuple[SuiteRun, str] | None:
+        nonlocal bins_fresh, total_passed, total_ignored
+        for batch in _chunks(names, batch_size):
+            cmd = [*pkg_base]
+            for t in batch:
+                cmd.extend(["--test", t])
+            run = exec_stage(cmd)
+            bins_fresh = True
+            if run.timed_out or run.compile_error or run.exit_code != 0:
+                single = batch[0] if len(batch) == 1 else ""
+                failed_name = single or (
+                    (pkg.test_name_for_src(run.failing_target[1]) or "")
+                    if run.failing_target and run.failing_target[0] == "test"
+                    else ""
+                )
+                label = (
+                    f"test:{failed_name}"
+                    if failed_name
+                    else f"test:{batch[0]}+{len(batch) - 1}"
+                )
+                return finish_failure(run, label, "test", single)
+            ran_tests.update(batch)
+            total_passed += run.passed
+            total_ignored += run.ignored
+        return None
+
+    # Stage 0: remember what killed an earlier mutant in the same function or file.
+    # For a remembered integration test target, run only its exact killing test here
+    # so a slow multi-test integration binary does not run ahead of cheap module unit
+    # tests; the whole target is promoted to the front of Stage 2 if exact misses.
+    remembered = killers.get((mutant.path, mutant.function)) or killers.get((mutant.path, ""))
+    remembered_test_target: str | None = None
+    if remembered is not None:
+        r_kind, r_target, r_test = remembered
+        if r_kind == "test" and r_target in pkg.test_names():
+            remembered_test_target = r_target
+            if r_test:
+                run = exec_stage([*pkg_base, "--test", r_target, "--", r_test, "--exact"])
+                bins_fresh = True
+                if run.timed_out or run.compile_error or run.exit_code != 0:
+                    return finish_failure(run, f"test:{r_target}", "test", r_target)
+        elif r_kind == "lib" and pkg.has_lib and r_test and r_test in pkg.lib_tests:
+            failed = ensure_bins_fresh()
+            if failed is not None:
+                return failed
+            run = exec_stage([*pkg_base, "--lib", "--", r_test, "--exact"])
+            if run.timed_out or run.compile_error or run.exit_code != 0:
+                return finish_failure(run, f"lib:{r_test}", "lib", "")
+
+    # Stage 1: unit tests in the mutated module (narrowest prefix first).
+    outer_lib_prefix: str | None = None
+    if pkg.has_lib:
+        prefixes = matching_module_prefixes(mutant.path, pkg)
+        if prefixes:
+            failed = ensure_bins_fresh()
+            if failed is not None:
+                return failed
+            prev_prefix: str | None = None
+            for prefix in prefixes:
+                lib_args = [prefix, "--skip", prev_prefix] if prev_prefix else [prefix]
+                run = exec_stage([*pkg_base, "--lib", "--", *lib_args])
+                if run.timed_out or run.compile_error or run.exit_code != 0:
+                    return finish_failure(run, f"lib:{prefix}", "lib", "")
+                total_passed += run.passed
+                total_ignored += run.ignored
+                prev_prefix = prefix
+            outer_lib_prefix = prev_prefix
+
+    # Stage 2: integration tests changed on this branch or matching the mutated file
+    # (with any remembered integration target promoted to the front).
+    targeted = [
+        t for t in matching_integration_tests(mutant.path, pkg, layout.changed_tests) if t not in ran_tests
+    ]
+    if remembered_test_target is not None and remembered_test_target not in ran_tests:
+        targeted = [remembered_test_target, *[t for t in targeted if t != remembered_test_target]]
+    failed = run_test_batches(targeted, TARGETED_BATCH_SIZE)
+    if failed is not None:
+        return failed
+
+    # Stage 3: remaining `--lib` unit tests (and bin unit tests, if baseline had any).
+    need_rest_lib = pkg.has_lib and (
+        outer_lib_prefix is None
+        or not pkg.lib_tests
+        or any(outer_lib_prefix not in name for name in pkg.lib_tests)
+    )
+    if need_rest_lib:
+        failed = ensure_bins_fresh()
+        if failed is not None:
+            return failed
+        lib_cmd = [*pkg_base, "--lib"]
+        if outer_lib_prefix is not None:
+            lib_cmd.extend(["--", "--skip", outer_lib_prefix])
+        run = exec_stage(lib_cmd)
+        if run.timed_out or run.compile_error or run.exit_code != 0:
+            return finish_failure(run, "lib:rest" if outer_lib_prefix else "lib", "lib", "")
+        total_passed += run.passed
+        total_ignored += run.ignored
+
+    if pkg.has_enabled_bin and layout.has_bin_tests:
+        failed = ensure_bins_fresh()
+        if failed is not None:
+            return failed
+        run = exec_stage([*pkg_base, "--bins"])
+        if run.timed_out or run.compile_error or run.exit_code != 0:
+            return finish_failure(run, "bins")
+        total_passed += run.passed
+        total_ignored += run.ignored
+
+    # Stage 4: all remaining integration tests in batches.
+    remaining = [name for name, _ in pkg.integration_tests if name not in ran_tests]
+    failed = run_test_batches(remaining, TEST_BATCH_SIZE)
+    if failed is not None:
+        return failed
+
+    # Stage 5: doctests, tested examples, and any other workspace packages.
+    if layout.has_doctests and pkg.has_lib:
+        run = exec_stage([*pkg_base, "--doc"])
+        if run.timed_out or run.compile_error or run.exit_code != 0:
+            return finish_failure(run, "doc")
+        total_passed += run.passed
+        total_ignored += run.ignored
+
+    if pkg.has_test_examples:
+        run = exec_stage([*pkg_base, "--examples"])
+        if run.timed_out or run.compile_error or run.exit_code != 0:
+            return finish_failure(run, "examples")
+        total_passed += run.passed
+        total_ignored += run.ignored
+
+    if len(layout.packages) > 1:
+        run = exec_stage(["cargo", "test", "--workspace", "--exclude", pkg.name, *feature_args])
+        if run.timed_out or run.compile_error or run.exit_code != 0:
+            return finish_failure(run, "workspace:other")
+        total_passed += run.passed
+        total_ignored += run.ignored
+
+    return (
+        SuiteRun(
+            exit_code=0,
+            passed=total_passed,
+            failed=0,
+            failing_tests=[],
+            compile_error=False,
+            timed_out=False,
+            seconds=time.monotonic() - started,
+            ignored=total_ignored,
+        ),
+        "full",
+    )
+
+
+# --------------------------------------------------------------------------- #
 # The run
 # --------------------------------------------------------------------------- #
 
@@ -2452,39 +3066,63 @@ def evaluate(
     budget: float,
     max_mutants: int,
     verbose: bool,
+    layout: WorkspaceLayout | None = None,
+    feature_args: list[str] | None = None,
 ) -> tuple[list[Mutant], list[Mutant]]:
     """Run each mutant until the budget runs out.  Returns (run, not-run)."""
     started = time.monotonic()
     done: list[Mutant] = []
+    killers: dict[tuple[str, str], Killer] = {}
+    features = feature_args or []
     for index, mutant in enumerate(mutants):
         elapsed = time.monotonic() - started
         if index >= max_mutants or elapsed >= budget:
             return done, mutants[index:]
         tree.apply(mutant, mutant.after)
         try:
-            run = run_suite(tree.root, command, timeout)
+            if layout is not None:
+                run, stage = run_staged(
+                    tree.root, layout, features, command, mutant, killers, timeout
+                )
+            else:
+                run, stage = run_suite(tree.root, command, timeout), ""
         finally:
             tree.restore()
         mutant.verdict, mutant.detail = classify(run, mutant.operator)
         if mutant.verdict == "KILLED":
             mutant.killed_by = kill_cause(run)
         if verbose:
+            via = f", {stage}" if stage else ""
             print(
                 f"  [{index + 1}/{min(len(mutants), max_mutants)}] "
                 f"{mutant.path}:{mutant.start + 1} {mutant.operator} "
-                f"-> {mutant.verdict} ({run.seconds:.0f}s)",
+                f"-> {mutant.verdict} ({run.seconds:.0f}s{via})",
                 flush=True,
             )
         if mutant.verdict == "SURVIVED":
             mutant.reached, mutant.probe_note = probe_reachability(
-                tree, mutant, command, timeout, verbose
+                tree,
+                mutant,
+                command,
+                timeout,
+                verbose,
+                layout=layout,
+                feature_args=features,
+                killers=killers,
             )
         done.append(mutant)
     return done, []
 
 
 def probe_reachability(
-    tree: Tree, mutant: Mutant, command: list[str], timeout: int, verbose: bool
+    tree: Tree,
+    mutant: Mutant,
+    command: list[str],
+    timeout: int,
+    verbose: bool,
+    layout: WorkspaceLayout | None = None,
+    feature_args: list[str] | None = None,
+    killers: dict[tuple[str, str], Killer] | None = None,
 ) -> tuple[str, str]:
     """Does any test execute this line at all?  Returns (answer, why not).
 
@@ -2503,7 +3141,19 @@ def probe_reachability(
         return "not probed", NO_PROBE_REASON.get(mutant.operator, "this operator built no probe")
     tree.apply(mutant, mutant.probe)
     try:
-        run = run_suite(tree.root, command, timeout)
+        if layout is not None:
+            # Copy killers so a probe's panic does not overwrite what kills real mutations.
+            run, _ = run_staged(
+                tree.root,
+                layout,
+                feature_args or [],
+                command,
+                mutant,
+                dict(killers or {}),
+                timeout,
+            )
+        else:
+            run = run_suite(tree.root, command, timeout)
     finally:
         tree.restore()
     if run.compile_error:
@@ -2558,9 +3208,16 @@ def environment(command: list[str]) -> list[tuple[str, str]]:
                 if found
                 else f"DUCKDB_LIB_DIR={lib_dir} holds no DuckDB library"
             )
+    inc = os.environ.get("CARGO_INCREMENTAL")
+    incremental = (
+        f"CARGO_INCREMENTAL={inc}"
+        if inc is not None
+        else "on (CARGO_INCREMENTAL=1 by default)"
+    )
     return [
         ("uv", f"{uv or 'not on PATH'} (tests that need it are ignored either way)"),
         ("duckdb library", duckdb),
+        ("incremental", incremental),
         ("home", "a scratch folder for each run, removed after it"),
     ]
 
@@ -2957,6 +3614,10 @@ def main(argv: list[str] | None = None) -> int:
             return 3
         print(f"baseline          {baseline_line(baseline)} in {baseline.seconds:.0f}s")
 
+        layout = discover_workspace_layout(
+            root, args.base, feature_args, baseline, {m.path for m in mutants}
+        )
+
         tree = Tree(root)
         started = time.monotonic()
         try:
@@ -2968,6 +3629,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.budget_seconds,
                 args.max_mutants,
                 verbose,
+                layout=layout,
+                feature_args=feature_args,
             )
         finally:
             tree.cleanup()
