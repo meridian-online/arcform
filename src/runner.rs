@@ -1052,6 +1052,7 @@ pub(crate) fn possible_copies(dir: &Path) -> Vec<contract::PossibleCopy> {
 }
 
 /// Run a pipeline with CLI parameter overrides.
+#[cfg(test)]
 pub fn run_with_params(
     dir: &Path,
     engine: &dyn Engine,
@@ -1218,6 +1219,7 @@ pub(crate) const RUN_ID_ENV: &str = "ARC_RUN_ID";
 pub(crate) const PUBLISH_ENV: &str = "ARC_PUBLISH";
 
 /// Run a pipeline with CLI parameter overrides; `publish` is `arc run --publish`.
+#[cfg(test)]
 pub fn run_with_publish(
     dir: &Path,
     engine: &dyn Engine,
@@ -1248,6 +1250,9 @@ pub struct RunOverrides {
     pub source_dir: Option<PathBuf>,
     pub db_override: Option<PathBuf>,
     pub forwarded_secret_names: Vec<String>,
+    /// The registry address and version being run, for the run log's
+    /// `run.protocol.reference`.
+    pub reference: Option<String>,
 }
 
 /// Run a pipeline as `arc run` does: `publish` is `--publish`, and `fail_on_warn` is
@@ -1256,6 +1261,7 @@ pub struct RunOverrides {
 /// `assets` says whether the run may download the local asset packs its steps need.
 /// `target` is `--target`: the run reads that target's dotenv files, parameter values and
 /// database, and publishes as `--publish` does when the target requires it.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_options(
     dir: &Path,
@@ -1286,7 +1292,6 @@ pub fn run_with_options(
 
 /// Run a pipeline with explicit [`RunOverrides`] (declared inputs, `--no-publish`,
 /// `--no-notify`, `--source-dir`, and `--db`).
-#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_overrides(
     dir: &Path,
@@ -3032,6 +3037,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
             connections: descriptors.clone(),
             possible_copies: possible_copies.clone(),
             git: git.clone(),
+            reference: overrides.reference.clone(),
             outputs,
         })
     };

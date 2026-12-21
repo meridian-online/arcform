@@ -609,6 +609,38 @@ fn arc_registry_run_keeps_its_state_and_its_steps_tables_in_one_database_in_the_
     }
 }
 
+// The run log of `arc registry run` names the entry and version that ran, and the run is not a
+// publishing one: the step passes only when it is not told to publish.
+#[test]
+fn arc_registry_run_records_the_entry_it_ran_and_does_not_publish() {
+    let fx = Fixture::new();
+    let (cache, entry) = registry_entry(
+        &fx,
+        "name: tally\nsteps:\n  - name: check\n    command: test -z \"$ARC_PUBLISH\"\n",
+        &[],
+    );
+    ok(
+        fx.command(fx.root.path(), &["registry", "run", "tally"])
+            .env("ARCFORM_REGISTRY_CACHE", &cache)
+            .env(
+                "ARCFORM_REGISTRY_INDEX",
+                "https://example.invalid/registry.yaml",
+            )
+            .output()
+            .expect("spawn arc"),
+        "arc registry run tally",
+    );
+
+    let record = std::fs::read_dir(entry.join("build/.arcform/runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .expect("a run log");
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+    assert_eq!(record["run"]["protocol"]["reference"], "tally@v1.0");
+}
+
 // A registry run that fails part-way has already written files, so it names their folder too.
 // The cache root is given relative to the caller's directory, and still means that directory
 // to an `arc` a step starts after the run has entered the entry's folder.

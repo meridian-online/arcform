@@ -270,10 +270,12 @@ pub fn render_fetch_failure<W: Write>(
 
 // -- prepare_run ---------------------------------------------------
 
-/// What `arc registry run` runs: the cached entry's folder and the parsed `--param` values.
+/// What `arc registry run` runs: the cached entry's folder, the parsed `--param` values, and
+/// the entry and version it resolved to, for the run log.
 pub struct PreparedRun {
     pub dir: PathBuf,
     pub params: Vec<(String, String)>,
+    pub reference: String,
 }
 
 /// The first half of `arc registry run <name>`: resolve the entry and make sure it is cached.
@@ -296,7 +298,11 @@ pub fn prepare_run(
     let spec = version_spec_from_flags(version, latest);
     let resolved = resolve(&index, query, spec)?;
     let dir = ensure_cached(opts.transport, &opts.cache_root, &resolved)?;
-    Ok(PreparedRun { dir, params })
+    Ok(PreparedRun {
+        dir,
+        params,
+        reference: resolved.reference(),
+    })
 }
 
 #[cfg(test)]
@@ -711,5 +717,36 @@ entries:
             vec![("region".to_string(), "nsw".to_string())]
         );
         assert_eq!(cwd_before, std::env::current_dir().unwrap());
+    }
+
+    // The reference names the entry and the version, whichever way it was chosen.
+    // `tests/working_database.rs` covers the run log it ends up in.
+    #[test]
+    fn test_prepare_run_names_the_entry_and_the_version_it_resolved() {
+        let fixture_root = TempDir::new().unwrap();
+        let cache_root = TempDir::new().unwrap();
+        for version in ["practical/brewtrend/v1.0", "v0.3", "v0.2"] {
+            let src = fixture_root.path().join(version);
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("arcform.yaml"), "name: p\n").unwrap();
+        }
+        let transport =
+            FixtureTransport::with_tree(fixture_root.path().to_path_buf(), fixture_index_yaml());
+        let opts = RunOptions {
+            transport: &transport,
+            cache_root: cache_root.path().to_path_buf(),
+            index_url: "u".to_string(),
+            refresh: false,
+            verbose: false,
+        };
+        for (query, version, want) in [
+            ("brewtrend", None, "brewtrend@v1.0"),
+            ("someone/myproject", None, "someone/myproject@v0.3"),
+            ("someone/myproject", Some("v0.2"), "someone/myproject@v0.2"),
+        ] {
+            let version = version.map(str::to_string);
+            let prepared = prepare_run(&opts, query, version, false, &[]).unwrap();
+            assert_eq!(prepared.reference, want);
+        }
     }
 }
