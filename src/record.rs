@@ -8910,20 +8910,6 @@ fn read_file_sql(recording: &Recording) -> String {
     )
 }
 
-/// What is said of a [`READ_FILE`] step once it is recorded: that its `path`
-/// is read live, when it is a URL of any scheme but `file` (see
-/// [`is_remote`](crate::asset_kind::is_remote)); or that it is outside the
-/// Protocol's folder, when it is absolute, opens with `~` or `file://` in any
-/// case, or leaves the folder through `..` once its components are
-/// normalised. Nothing for a path inside the folder. Neither is a refusal.
-///
-/// The live note names the fetch operators this build holds that reach the
-/// scheme: `http_fetch` for `http` and `https` in any case, and, in a build
-/// with the `opendal` feature, `opendal_fetch` for `http`, `https`, `s3`, `r2`,
-/// `gcs`, `gs`, `azblob`, `az` and `azure`, lower case, as it compares them.
-/// An opendal-only URL (`s3`, `r2`, `gcs`, `gs`, `azblob`, `az`, `azure`) in a
-/// build without the feature is told that a copy needs one with it; any other
-/// scheme, that no fetch arc holds reaches it.
 /// Where a file path argument sits relative to the Protocol's folder: a remote
 /// URL of any scheme other than `file` (carrying the scheme slice), a local
 /// path outside the Protocol's folder (absolute, `~`-prefixed, `file://` in any
@@ -8951,6 +8937,20 @@ pub(crate) fn path_place(path: &str) -> PathPlace<'_> {
     PathPlace::Inside
 }
 
+/// What is said of a [`READ_FILE`] step once it is recorded: that its `path`
+/// is read live, when it is a URL of any scheme but `file` (see
+/// [`is_remote`](crate::asset_kind::is_remote)); or that it is outside the
+/// Protocol's folder, when it is absolute, opens with `~` or `file://` in any
+/// case, or leaves the folder through `..` once its components are
+/// normalised. Nothing for a path inside the folder. Neither is a refusal.
+///
+/// The live note names the fetch operators this build holds that reach the
+/// scheme: `http_fetch` for `http` and `https` in any case, and, in a build
+/// with the `opendal` feature, `opendal_fetch` for `http`, `https`, `s3`, `r2`,
+/// `gcs`, `gs`, `azblob`, `az` and `azure`, lower case, as it compares them.
+/// An opendal-only URL (`s3`, `r2`, `gcs`, `gs`, `azblob`, `az`, `azure`) in a
+/// build without the feature is told that a copy needs one with it; any other
+/// scheme, that no fetch arc holds reaches it.
 fn read_file_notes(arguments: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
     const OPENDAL_ONLY_SCHEMES: &[&str] = &["s3", "r2", "gcs", "gs", "azblob", "az", "azure"];
     const OPENDAL_SCHEMES: &[&str] = &[
