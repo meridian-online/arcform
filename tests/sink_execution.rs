@@ -503,10 +503,14 @@ steps:
         !first_err.contains("does not appear to have produced"),
         "a ~/ output written under HOME must hash cleanly with no missing-output warning:\n{first_err}"
     );
+    let export_line = strip_ansi(&first_out)
+        .lines()
+        .find(|l| l.contains("Ran export_home"))
+        .expect("Ran export_home line")
+        .to_string();
     assert!(
-        strip_ansi(&first_out).contains("~/new/nested/orders.csv"),
-        "step output summary should report the written ~/ file:\n{}",
-        strip_ansi(&first_out)
+        export_line.contains("-> ~/new/nested/orders.csv ("),
+        "step output summary line should report the written ~/ file and byte size:\n{export_line}"
     );
 
     let written = fake_home.path().join("new/nested/orders.csv");
