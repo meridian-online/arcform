@@ -1701,6 +1701,263 @@ def _() -> None:
     check("without ages it is plain round-robin", flat == [old_a1, old_b, old_a2], flat)
 
 
+@case("incremental compilation defaults on, and CI overrides rust-cache's 0")
+def _() -> None:
+    saved = os.environ.get("CARGO_INCREMENTAL")
+    try:
+        os.environ.pop("CARGO_INCREMENTAL", None)
+        env = mc.scratch_environment(Path("/scratch"))
+        check("CARGO_INCREMENTAL defaults to 1", env.get("CARGO_INCREMENTAL") == "1", env.get("CARGO_INCREMENTAL"))
+        os.environ["CARGO_INCREMENTAL"] = "0"
+        env = mc.scratch_environment(Path("/scratch"))
+        check("an explicit caller value is kept", env.get("CARGO_INCREMENTAL") == "0", env.get("CARGO_INCREMENTAL"))
+    finally:
+        if saved is None:
+            os.environ.pop("CARGO_INCREMENTAL", None)
+        else:
+            os.environ["CARGO_INCREMENTAL"] = saved
+    ci = (HERE.parent / ".github" / "workflows" / "ci.yml").read_text()
+    idx = ci.find("- name: mutation coverage")
+    check("ci.yml has the mutation coverage step", idx != -1)
+    step = ci[idx : idx + 600]
+    check("CI sets CARGO_INCREMENTAL: 1 for the mutation loop", "CARGO_INCREMENTAL: 1" in step, step)
+
+
+@case("module prefixes, integration matching and target banners narrow each file accurately")
+def _() -> None:
+    check(
+        "nested module yields narrowest-first prefixes",
+        mc.module_prefixes_for("src/lake/store.rs") == ["lake::store::", "lake::"],
+        mc.module_prefixes_for("src/lake/store.rs"),
+    )
+    check(
+        "mod.rs collapses to its directory",
+        mc.module_prefixes_for("src/lake/mod.rs") == ["lake::"],
+        mc.module_prefixes_for("src/lake/mod.rs"),
+    )
+    check(
+        "crate roots produce no narrow prefix",
+        mc.module_prefixes_for("src/lib.rs") == [] and mc.module_prefixes_for("src/main.rs") == [],
+    )
+    pkg = mc.PackageLayout(
+        name="demo",
+        rel_root="",
+        has_lib=True,
+        has_enabled_bin=True,
+        has_test_examples=False,
+        integration_tests=[
+            ("alpha_cli", "tests/alpha_cli.rs"),
+            ("alpha_extra", "tests/alpha_extra.rs"),
+            ("beta_changed", "tests/beta_changed.rs"),
+            ("unrelated_z", "tests/unrelated_z.rs"),
+        ],
+        lib_tests={
+            "lake::store::tests::a",
+            "lake::check::tests::b",
+            "alpha::tests::only_one",
+        },
+    )
+    check(
+        "prefixes keep only strictly widening matches",
+        mc.matching_module_prefixes("src/lake/store.rs", pkg) == ["lake::store::", "lake::"],
+        mc.matching_module_prefixes("src/lake/store.rs", pkg),
+    )
+    check(
+        "a leaf with no own tests falls back to its parent module",
+        mc.matching_module_prefixes("src/lake/missing.rs", pkg) == ["lake::"],
+        mc.matching_module_prefixes("src/lake/missing.rs", pkg),
+    )
+    check(
+        "changed matching tests come first, then other changed, then name-matched, never unrelated",
+        mc.matching_integration_tests("src/alpha.rs", pkg, {"beta_changed", "alpha_cli"})
+        == ["alpha_cli", "beta_changed", "alpha_extra"],
+        mc.matching_integration_tests("src/alpha.rs", pkg, {"beta_changed", "alpha_cli"}),
+    )
+    cargo_out = (
+        "     Running unittests src/lib.rs (target/debug/deps/demo-123)\n"
+        "running 10 tests\n"
+        "test result: ok. 10 passed; 0 failed; 0 ignored\n"
+        "     Running unittests src/main.rs (target/debug/deps/demo-456)\n"
+        "running 2 tests\n"
+        "test result: ok. 2 passed; 0 failed; 0 ignored\n"
+        "     Running tests/unrelated_z.rs (target/debug/deps/unrelated_z-789)\n"
+        "running 1 test\n"
+        "test z_fails ... FAILED\n"
+        "test result: FAILED. 0 passed; 1 failed; 0 ignored\n"
+        "   Doc-tests demo\n\n"
+        "running 3 tests\n"
+        "test result: ok. 3 passed; 0 failed; 0 ignored\n"
+    )
+    failed_target, doctests, bin_tests = mc.parse_target_summary(cargo_out)
+    check("failing target parsed", failed_target == ("test", "tests/unrelated_z.rs"), failed_target)
+    check("doctest count parsed", doctests == 3, doctests)
+    check("bin test count parsed", bin_tests == 2, bin_tests)
+
+
+@case("staged execution stops on first kill, remembers killers, and checks everything before SURVIVED")
+def _() -> None:
+    pkg = mc.PackageLayout(
+        name="demo",
+        rel_root="",
+        has_lib=True,
+        has_enabled_bin=True,
+        has_test_examples=False,
+        integration_tests=[
+            ("alpha_cli", "tests/alpha_cli.rs"),
+            ("alpha_extra", "tests/alpha_extra.rs"),
+            ("unrelated_z", "tests/unrelated_z.rs"),
+        ],
+        lib_tests={"alpha::tests::k1", "beta::tests::other"},
+    )
+    layout = mc.WorkspaceLayout(
+        packages=[pkg],
+        changed_tests={"alpha_cli"},
+        has_doctests=True,
+        has_bin_tests=False,
+    )
+
+    def mutant(fn: str, line: int) -> object:
+        return mc.Mutant(
+            path="src/alpha.rs",
+            start=line,
+            end=line,
+            operator="GUARD_FALSE",
+            before="if a {\n",
+            after="if false {\n",
+            probe=f'if panic!("{mc.PROBE_MESSAGE}") {{\n',
+            function=fn,
+        )
+
+    def ok_run(passed: int = 1) -> object:
+        return mc.SuiteRun(0, passed, 0, [], False, False, 0.1)
+
+    def fail_run(test_name: str, target: tuple[str, str] | None = None, probe_fired: bool = False) -> object:
+        return mc.SuiteRun(101, 0, 1, [test_name], False, False, 0.1, probe_fired=probe_fired, failing_target=target)
+
+    real = mc.run_suite
+    try:
+        # 1) Killed in Stage 1 (`lib:alpha::`): refreshes bins first, runs alpha::, stops early.
+        seen: list[list[str]] = []
+
+        def stub_stage1(_root, cmd, _timeout):
+            seen.append(cmd)
+            if "--lib" in cmd and "alpha::" in cmd:
+                return fail_run("alpha::tests::k1", ("lib", "src/lib.rs"))
+            return ok_run()
+
+        mc.run_suite = stub_stage1
+        killers: dict[tuple[str, str], object] = {}
+        run, stage = mc.run_staged(Path("."), layout, [], ["cargo", "test"], mutant("f", 1), killers, 60)
+        check("stage 1 kill exits non-zero", run.exit_code == 101 and stage == "lib:alpha::", (run.exit_code, stage))
+        check(
+            "only build --bins and --lib alpha:: ran",
+            seen
+            == [
+                ["cargo", "build", "-p", "demo", "--bins"],
+                ["cargo", "test", "-p", "demo", "--lib", "--", "alpha::"],
+            ],
+            seen,
+        )
+        check("killer remembered for (path, fn)", killers[("src/alpha.rs", "f")] == ("lib", "", "alpha::tests::k1"), killers)
+
+        # 2) Next mutant in same fn tries remembered --lib killer with --exact first.
+        seen.clear()
+
+        def stub_stage0_lib(_root, cmd, _timeout):
+            seen.append(cmd)
+            if "--exact" in cmd and "alpha::tests::k1" in cmd:
+                return fail_run("alpha::tests::k1", ("lib", "src/lib.rs"))
+            return ok_run()
+
+        mc.run_suite = stub_stage0_lib
+        run, stage = mc.run_staged(Path("."), layout, [], ["cargo", "test"], mutant("f", 2), killers, 60)
+        check("remembered lib killer hit immediately", run.exit_code == 101 and stage == "lib:alpha::tests::k1", stage)
+        check(
+            "ran build --bins then exact unit test only",
+            seen
+            == [
+                ["cargo", "build", "-p", "demo", "--bins"],
+                ["cargo", "test", "-p", "demo", "--lib", "--", "alpha::tests::k1", "--exact"],
+            ],
+            seen,
+        )
+
+        # 3) Mutant killed by targeted integration test remembers it, and next mutant skips --lib!
+        seen.clear()
+        killers.clear()
+
+        def stub_stage2(_root, cmd, _timeout):
+            seen.append(cmd)
+            if "--test" in cmd and "alpha_cli" in cmd:
+                return fail_run("cli_checks_it", ("test", "tests/alpha_cli.rs"))
+            return ok_run()
+
+        mc.run_suite = stub_stage2
+        run, _ = mc.run_staged(Path("."), layout, [], ["cargo", "test"], mutant("g", 10), killers, 60)
+        check("killed by targeted integration test", run.exit_code == 101)
+        check("integration killer remembered", killers[("src/alpha.rs", "g")] == ("test", "alpha_cli", "cli_checks_it"), killers)
+        seen.clear()
+        run, stage = mc.run_staged(Path("."), layout, [], ["cargo", "test"], mutant("g", 11), killers, 60)
+        check("next mutant runs remembered integration test first without --lib or build --bins", seen == [["cargo", "test", "-p", "demo", "--test", "alpha_cli", "--", "cli_checks_it", "--exact"]], seen)
+
+        # 4) Mutant killed ONLY by unrelated_z is still caught (no silent subset hole).
+        seen.clear()
+        killers.clear()
+
+        def stub_unrelated(_root, cmd, _timeout):
+            seen.append(cmd)
+            if "--test" in cmd and "unrelated_z" in cmd:
+                return fail_run("z_holds_it", ("test", "tests/unrelated_z.rs"))
+            return ok_run()
+
+        mc.run_suite = stub_unrelated
+        run, stage = mc.run_staged(Path("."), layout, [], ["cargo", "test"], mutant("h", 20), killers, 60)
+        check("unrelated integration test still kills", run.exit_code == 101 and stage == "test:unrelated_z", (run.exit_code, stage))
+        check(
+            "unrelated test was reached after alpha::, targeted tests, and --skip alpha::",
+            [c[4:] for c in seen]
+            == [
+                ["--bins"],
+                ["--lib", "--", "alpha::"],
+                ["--test", "alpha_cli", "--test", "alpha_extra"],
+                ["--lib", "--", "--skip", "alpha::"],
+                ["--test", "unrelated_z"],
+            ],
+            seen,
+        )
+
+        # 5) True survivor runs every stage including --doc, summing non-overlapping passes.
+        seen.clear()
+        killers.clear()
+        mc.run_suite = lambda _root, cmd, _timeout: (seen.append(cmd), ok_run(0 if "build" in cmd else 2))[1]
+        run, stage = mc.run_staged(Path("."), layout, [], ["cargo", "test"], mutant("s", 30), killers, 60)
+        check("survivor exits 0 after full pass", run.exit_code == 0 and stage == "full", (run.exit_code, stage))
+        check("all 5 test stages + build ran", len(seen) == 6 and seen[-1] == ["cargo", "test", "-p", "demo", "--doc"], seen)
+        check("passed summed across the 5 test stages", run.passed == 10, run.passed)
+
+        # 6) Probe stops on early panic without running unrelated targets.
+        seen.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "alpha.rs").write_text("if a {\n}\n")
+            tree = mc.Tree(root)
+            mc.run_suite = lambda _root, cmd, _timeout: (
+                seen.append(cmd),
+                fail_run("alpha::tests::k1", ("lib", "src/lib.rs"), probe_fired=True)
+                if "--lib" in cmd and "alpha::" in cmd
+                else ok_run(),
+            )[1]
+            answer, note = mc.probe_reachability(
+                tree, mutant("s", 0), ["cargo", "test"], 60, False, layout=layout, feature_args=[], killers={}
+            )
+            tree.cleanup()
+        check("probe answered yes early", answer == "yes" and note == "", (answer, note))
+        check("probe did not run integration tests once panic fired", len(seen) == 2, seen)
+    finally:
+        mc.run_suite = real
+
+
 # --------------------------------------------------------------------------- #
 # Layer 2 — the verdict path, against a real crate
 # --------------------------------------------------------------------------- #
@@ -2512,6 +2769,143 @@ mod tests {
         code, out = run_gate(root, "--quiet", env={"GITHUB_ACTIONS": "true"})
         check("uncapped it passes", code == 0, f"exit {code}\n{out[-2500:]}")
         check("without the partial label", "PASS (PARTIAL)" not in out and "::warning" not in out, out[-1500:])
+
+
+@case("END TO END: staged execution kills via unit, rebuilt binary, and unrelated integration tests")
+def _() -> None:
+    # A multi-module crate with a binary and an unchanged, unrelated integration
+    # test.  Proves staged execution:
+    #   - kills unit-tested code inside its module's `--lib` stage,
+    #   - rebuilds the binary before `--lib` so a unit test spawning the binary
+    #     sees the mutation (never a stale baseline or prior-mutant executable),
+    #   - still falls through to unrelated integration tests before SURVIVED,
+    #   - still detects and probes an UNPINNED survivor.
+    manifest = """[package]
+name = "stagedfixture"
+version = "0.0.0"
+edition = "2021"
+
+[workspace]
+"""
+    lib_rs = "pub mod alpha;\npub mod beta;\n"
+    beta_rs = """pub fn other(x: usize) -> usize { x + 1 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn beta_passes() {
+        assert_eq!(super::other(1), 2);
+    }
+}
+"""
+    main_rs = """fn main() {
+    println!("{},{}", stagedfixture::alpha::bin_pinned(0), stagedfixture::alpha::bin_pinned(5));
+}
+"""
+    unrelated_test = """#[test]
+fn z_holds_integration_pinned() {
+    assert_eq!(stagedfixture::alpha::integration_pinned(0), 77);
+    assert_eq!(stagedfixture::alpha::integration_pinned(3), 3);
+}
+"""
+    alpha_base = """pub fn unit_pinned(n: usize) -> usize { n }
+pub fn bin_pinned(n: usize) -> usize { n }
+pub fn integration_pinned(n: usize) -> usize { n }
+pub fn unpinned_alpha(n: usize) -> usize { n }
+"""
+    alpha_changed = """pub fn unit_pinned(n: usize) -> usize {
+    if n == 0 {
+        return 11;
+    }
+    n
+}
+
+pub fn bin_pinned(n: usize) -> usize {
+    if n == 0 {
+        return 42;
+    }
+    n
+}
+
+pub fn integration_pinned(n: usize) -> usize {
+    if n == 0 {
+        return 77;
+    }
+    n
+}
+
+pub fn unpinned_alpha(n: usize) -> usize {
+    if n == 0 {
+        return 99;
+    }
+    n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_pinned_checked() {
+        assert_eq!(unit_pinned(0), 11);
+        assert_eq!(unit_pinned(4), 4);
+    }
+
+    #[test]
+    fn bin_pinned_checked_by_spawning_binary() {
+        let exe = std::env::current_exe().unwrap();
+        let bin = exe.parent().unwrap().parent().unwrap().join(
+            format!("stagedfixture{}", std::env::consts::EXE_SUFFIX)
+        );
+        let out = std::process::Command::new(bin).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42,5");
+    }
+
+    #[test]
+    fn unpinned_alpha_called_without_assert() {
+        let _ = unpinned_alpha(0);
+        let _ = unpinned_alpha(2);
+    }
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "src").mkdir()
+        (root / "tests").mkdir()
+        (root / "Cargo.toml").write_text(manifest)
+        (root / "src" / "lib.rs").write_text(lib_rs)
+        (root / "src" / "beta.rs").write_text(beta_rs)
+        (root / "src" / "main.rs").write_text(main_rs)
+        (root / "src" / "alpha.rs").write_text(alpha_base)
+        (root / "tests" / "unrelated_z.rs").write_text(unrelated_test)
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "selftest",
+            "GIT_AUTHOR_EMAIL": "selftest@example.invalid",
+            "GIT_COMMITTER_NAME": "selftest",
+            "GIT_COMMITTER_EMAIL": "selftest@example.invalid",
+        }
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
+            subprocess.run(["git", *args], cwd=root, check=True, env=env, capture_output=True)
+        (root / "src" / "alpha.rs").write_text(alpha_changed)
+
+        code, out = run_gate(root)
+        check("exit 1 for the unpinned function", code == 1, f"exit {code}\n{out[-3000:]}")
+        check("unit_pinned is KILLED", tier_of(out, "unit_pinned") == "KILLED", out[-3000:])
+        check("bin_pinned is KILLED via fresh binary", tier_of(out, "bin_pinned") == "KILLED", out[-3000:])
+        check(
+            "integration_pinned is KILLED by unrelated_z",
+            tier_of(out, "integration_pinned") == "KILLED",
+            out[-3000:],
+        )
+        check(
+            "unpinned_alpha is still UNPINNED",
+            tier_of(out, "unpinned_alpha") == "UNPINNED",
+            out[-3000:],
+        )
+        check("verbose log shows module-scoped lib stage", "lib:alpha::" in out, out[:2000])
+        check("verbose log shows integration fallback stage", "test:unrelated_z" in out, out[:2000])
 
 
 @case("END TO END: a red baseline is a setup error, not a report")

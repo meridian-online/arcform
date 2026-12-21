@@ -837,9 +837,13 @@ jobs:
       # The base is chosen inside the step rather than by a job-level `if:`. A
       # conditional job reports as SKIPPED, and a skipped check is
       # indistinguishable from a passing one to anything reading the run.
+      # Swatinem/rust-cache sets CARGO_INCREMENTAL=0 to keep the saved cache
+      # small; this step recompiles the same crate dozens of times with one-line
+      # edits, so incremental reuse between mutants dominates per-mutant cost.
       - name: mutation coverage
         env:
           MUTATION_BUDGET_SECONDS: 600
+          CARGO_INCREMENTAL: 1
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "pull_request" ]; then
