@@ -901,5 +901,43 @@ mod opendal_tests {
             stdout.contains(r"\u{1b}[31mred.csv"),
             "control byte should be escaped in text mode: {stdout:?}"
         );
+
+        // Text-mode server errors must also escape control characters on stderr.
+        let err_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<Error>\
+  <Code>InternalError</Code>\
+  <Message>hostile&#x1B;[31mstderr-inject</Message>\
+</Error>"
+            .to_string();
+        let err_server = StubS3Server::start(1, move |_m, _t, _h| (500, err_xml.clone()));
+        let err_cred_json = serde_json::json!({
+            "type": "s3",
+            "region": "us-east-1",
+            "endpoint": err_server.endpoint,
+            "env": { "key_id": "ESC_K", "secret": "ESC_S" }
+        })
+        .to_string();
+        let (code, stdout, stderr) = run_arc_storage(
+            &[
+                "storage",
+                "ls",
+                "s3://bucket/",
+                "--credential-json",
+                &err_cred_json,
+                "--secrets-stdin",
+            ],
+            &[],
+            &["ESC_K", "ESC_S"],
+            Some(stdin_secrets),
+        );
+        assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(
+            !stderr.contains('\x1b'),
+            "raw ESC byte must not reach stderr in text mode: {stderr:?}"
+        );
+        assert!(
+            stderr.contains(r"\u{1b}[31mstderr-inject"),
+            "control byte in server error should be escaped on stderr: {stderr:?}"
+        );
     }
 }

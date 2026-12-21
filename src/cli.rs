@@ -3082,7 +3082,9 @@ fn dispatch_storage(
                     }
                     Err(Error::StepExecution {
                         step: "storage ls".to_string(),
-                        source: std::io::Error::other(storage_err.message),
+                        source: std::io::Error::other(escape_terminal_control(
+                            &storage_err.message,
+                        )),
                     })
                 }
             }
