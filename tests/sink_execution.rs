@@ -1,0 +1,455 @@
+//! End-to-end sink execution tests through the real `arc` binary:
+//! - Missing parent directories are created automatically before SQL `COPY ... TO`
+//!   for local file and directory outputs (never creating the leaf directory).
+//! - Single-file and partitioned directory outputs are hashed for staleness and
+//!   re-run cleanly when modified or removed.
+//! - Paths containing spaces and escaped single quotes work end to end.
+//! - `COPY ... TO` targeting a declared `inputs:` path (including through `..`) is
+//!   refused before any step runs and without creating parent directories.
+//! - `LOAD <ext>; COPY ... TO` classifies file, directory, and remote URL outputs.
+//! - Pre-publish error checks allow local file/directory SQL sinks and block remote
+//!   URL SQL sinks.
+//!
+//! Needs a DuckDB 2.x CLI on PATH, the same requirement as any `arc run`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+mod common;
+use common::{arc_run, arc_run_raw, step_outcome, strip_ansi};
+
+const SEED_ORDERS: &str = "CREATE OR REPLACE TABLE orders AS\n\
+    SELECT * FROM (VALUES (1, 'north', 100), (2, 'south', 250), (3, 'north', 175)) \
+    AS t(id, region, amount);\n";
+
+fn write_project(manifest: &str, files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("arcform.yaml"), manifest).unwrap();
+    for (rel, contents) in files {
+        let full = dir.path().join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(full, contents).unwrap();
+    }
+    dir
+}
+
+fn protocol_read_json(project: &Path) -> serde_json::Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(project)
+        .args(["protocol", "read", "--json"])
+        .output()
+        .expect("spawn arc protocol read --json");
+    assert!(
+        out.status.success(),
+        "arc protocol read --json failed (code {:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("protocol read --json outputs valid JSON")
+}
+
+fn collect_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn sql_copy_to_creates_missing_parent_dirs_hashes_output_and_detects_drift() {
+    let manifest = "\
+name: sink_nested_file
+engine: duckdb
+db: sink_nested_file.duckdb
+steps:
+  - name: seed
+    sql: models/01_seed.sql
+  - name: export_nested
+    sql: models/02_export_nested.sql
+  - name: export_quoted
+    sql: models/03_export_quoted.sql
+";
+    let dir = write_project(
+        manifest,
+        &[
+            ("models/01_seed.sql", SEED_ORDERS),
+            (
+                "models/02_export_nested.sql",
+                "COPY orders TO 'exports/nested/orders.csv' (HEADER);\n",
+            ),
+            (
+                "models/03_export_quoted.sql",
+                "COPY orders TO 'exports/Q1 ''26 sales.csv' (HEADER);\n",
+            ),
+        ],
+    );
+    assert!(
+        !dir.path().join("exports").exists(),
+        "exports/ must not exist before the first run"
+    );
+
+    // First run creates missing parent folders and writes both files.
+    let first = arc_run(dir.path());
+    assert_eq!(step_outcome(&first, "seed"), "ran");
+    assert_eq!(step_outcome(&first, "export_nested"), "ran");
+    assert_eq!(step_outcome(&first, "export_quoted"), "ran");
+
+    let nested = dir.path().join("exports/nested/orders.csv");
+    let quoted = dir.path().join("exports/Q1 '26 sales.csv");
+    assert!(nested.is_file(), "nested CSV should be written");
+    assert!(quoted.is_file(), "single-quoted path CSV should be written");
+    let canonical_csv = std::fs::read_to_string(&nested).unwrap();
+    assert!(
+        canonical_csv.contains("id,region,amount"),
+        "{canonical_csv}"
+    );
+    assert!(canonical_csv.contains("north"), "{canonical_csv}");
+    assert_eq!(std::fs::read_to_string(&quoted).unwrap(), canonical_csv);
+
+    // Second run with nothing changed skips every step as hash_clean.
+    let second = arc_run(dir.path());
+    assert_eq!(step_outcome(&second, "seed"), "skip: hash_clean");
+    assert_eq!(step_outcome(&second, "export_nested"), "skip: hash_clean");
+    assert_eq!(step_outcome(&second, "export_quoted"), "skip: hash_clean");
+
+    // External modification to the nested CSV forces export_nested to re-run and
+    // restores the canonical output while leaving export_quoted skipped.
+    std::fs::write(&nested, "tampered\n").unwrap();
+    let third = arc_run(dir.path());
+    assert_eq!(step_outcome(&third, "seed"), "skip: hash_clean");
+    assert_eq!(step_outcome(&third, "export_nested"), "ran");
+    assert_eq!(step_outcome(&third, "export_quoted"), "skip: hash_clean");
+    assert_eq!(std::fs::read_to_string(&nested).unwrap(), canonical_csv);
+
+    // Deleting the whole exports/ tree forces both sinks to re-run and recreate parents.
+    std::fs::remove_dir_all(dir.path().join("exports")).unwrap();
+    let fourth = arc_run(dir.path());
+    assert_eq!(step_outcome(&fourth, "seed"), "skip: hash_clean");
+    assert_eq!(step_outcome(&fourth, "export_nested"), "ran");
+    assert_eq!(step_outcome(&fourth, "export_quoted"), "ran");
+    assert_eq!(std::fs::read_to_string(&nested).unwrap(), canonical_csv);
+    assert_eq!(std::fs::read_to_string(&quoted).unwrap(), canonical_csv);
+}
+
+#[test]
+fn sql_copy_partitioned_creates_only_parent_dir_and_hashes_directory() {
+    // Note: OVERWRITE_OR_IGNORE is intentionally omitted on the initial run check so we
+    // prove arc creates only `exports/` (never pre-creating `exports/by_region/`, which
+    // DuckDB refuses when non-empty or already present without OVERWRITE_OR_IGNORE).
+    // For the drift-recovery re-run we include OVERWRITE_OR_IGNORE after verifying the
+    // initial directory creation succeeds cleanly without it.
+    let manifest = "\
+name: sink_partitioned
+engine: duckdb
+db: sink_partitioned.duckdb
+steps:
+  - name: seed
+    sql: models/01_seed.sql
+  - name: export_parts
+    sql: models/02_export_parts.sql
+";
+    let dir = write_project(
+        manifest,
+        &[
+            ("models/01_seed.sql", SEED_ORDERS),
+            (
+                "models/02_export_parts.sql",
+                "COPY orders TO 'exports/by_region' (FORMAT parquet, PARTITION_BY (region));\n",
+            ),
+        ],
+    );
+    assert!(!dir.path().join("exports").exists());
+
+    // First run succeeds without pre-creating exports/ or exports/by_region/.
+    let first = arc_run(dir.path());
+    assert_eq!(step_outcome(&first, "export_parts"), "ran");
+    let parts_dir = dir.path().join("exports/by_region");
+    assert!(
+        parts_dir.is_dir(),
+        "DuckDB should create exports/by_region/"
+    );
+    let initial_files = collect_files(&parts_dir);
+    assert!(
+        initial_files.len() >= 2,
+        "expected at least 2 region partition files, got {initial_files:?}"
+    );
+
+    // Second run skips as hash_clean.
+    let second = arc_run(dir.path());
+    assert_eq!(step_outcome(&second, "export_parts"), "skip: hash_clean");
+
+    // Switch to OVERWRITE_OR_IGNORE so DuckDB can repopulate a partially damaged
+    // partition directory on re-run, settle it, then remove one partition file to prove
+    // directory content drift triggers re-run.
+    std::fs::write(
+        dir.path().join("models/02_export_parts.sql"),
+        "COPY orders TO 'exports/by_region' (FORMAT parquet, PARTITION_BY (region), OVERWRITE_OR_IGNORE);\n",
+    )
+    .unwrap();
+    let settled_run = arc_run(dir.path());
+    assert_eq!(step_outcome(&settled_run, "export_parts"), "ran");
+    let skip_check = arc_run(dir.path());
+    assert_eq!(
+        step_outcome(&skip_check, "export_parts"),
+        "skip: hash_clean"
+    );
+
+    let files_before = collect_files(&parts_dir);
+    assert!(files_before.len() >= 2, "{files_before:?}");
+    std::fs::remove_file(&files_before[0]).unwrap();
+
+    let after_delete = arc_run(dir.path());
+    assert_eq!(
+        step_outcome(&after_delete, "export_parts"),
+        "ran",
+        "removing a partition file must force export_parts to re-run:\n{}",
+        strip_ansi(&after_delete)
+    );
+    assert_eq!(collect_files(&parts_dir).len(), files_before.len());
+}
+
+#[test]
+fn sql_copy_into_declared_input_is_refused() {
+    let cases = [
+        (
+            "direct path",
+            "COPY orders TO 'data/orders.csv' (HEADER);\n",
+        ),
+        (
+            "parent traversal",
+            "COPY orders TO 'exports/../data/orders.csv' (HEADER);\n",
+        ),
+    ];
+
+    for (label, export_sql) in cases {
+        let manifest = "\
+name: sink_input_guard
+engine: duckdb
+db: sink_input_guard.duckdb
+inputs:
+  raw_orders:
+    path: data/orders.csv
+steps:
+  - name: seed
+    sql: models/01_seed.sql
+  - name: export_bad
+    sql: models/02_export_bad.sql
+";
+        let sentinel = "id,region,amount\n99,original,999\n";
+        let dir = write_project(
+            manifest,
+            &[
+                ("data/orders.csv", sentinel),
+                ("models/01_seed.sql", SEED_ORDERS),
+                ("models/02_export_bad.sql", export_sql),
+            ],
+        );
+
+        let (code, stdout, stderr) = arc_run_raw(dir.path());
+        assert_ne!(
+            code,
+            Some(0),
+            "[{label}] writing into a declared input must fail:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("inputs.raw_orders") && stderr.contains("export_bad"),
+            "[{label}] refusal must name the step and input slot:\n{stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("data/orders.csv")).unwrap(),
+            sentinel,
+            "[{label}] declared input file must remain untouched"
+        );
+        assert!(
+            !dir.path().join("exports").exists(),
+            "[{label}] refused run must not create any output parent directories"
+        );
+    }
+}
+
+#[test]
+fn load_prefixed_copy_to_classifies_file_directory_and_url() {
+    let manifest = "\
+name: sink_load_lineage
+engine: duckdb
+db: sink_load_lineage.duckdb
+steps:
+  - name: seed
+    sql: models/01_seed.sql
+  - name: export_file
+    sql: models/02_export_file.sql
+  - name: export_dir
+    sql: models/03_export_dir.sql
+  - name: export_url
+    sql: models/04_export_url.sql
+  - name: export_query_url
+    sql: models/05_export_query_url.sql
+";
+    let dir = write_project(
+        manifest,
+        &[
+            ("models/01_seed.sql", SEED_ORDERS),
+            (
+                "models/02_export_file.sql",
+                "LOAD parquet;\nCOPY orders TO 'exports/a.parquet' (FORMAT parquet);\n",
+            ),
+            (
+                "models/03_export_dir.sql",
+                "LOAD parquet;\nCOPY orders TO 'exports/parts' (FORMAT parquet, PARTITION_BY (region));\n",
+            ),
+            (
+                "models/04_export_url.sql",
+                "LOAD httpfs;\nCOPY orders TO 's3://b/a.parquet' (FORMAT parquet);\n",
+            ),
+            (
+                "models/05_export_query_url.sql",
+                "LOAD httpfs;\nCOPY (SELECT * FROM orders WHERE amount > 100) TO 's3://b/filtered.parquet' (FORMAT parquet);\n",
+            ),
+        ],
+    );
+
+    let reading = protocol_read_json(dir.path());
+    let assets = reading["assets"].as_array().expect("assets array");
+    let find_asset = |name: &str| {
+        assets
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("missing asset {name:?} in {assets:?}"))
+    };
+
+    let file = find_asset("exports/a.parquet");
+    assert_eq!(file["kind"], "file");
+    assert_eq!(file["created_by"], serde_json::json!(["export_file"]));
+
+    let directory = find_asset("exports/parts");
+    assert_eq!(directory["kind"], "directory");
+    assert_eq!(directory["created_by"], serde_json::json!(["export_dir"]));
+
+    let url = find_asset("s3://b/a.parquet");
+    assert_eq!(url["kind"], "remote");
+    assert_eq!(url["created_by"], serde_json::json!(["export_url"]));
+
+    let query_url = find_asset("s3://b/filtered.parquet");
+    assert_eq!(query_url["kind"], "remote");
+    assert_eq!(
+        query_url["created_by"],
+        serde_json::json!(["export_query_url"])
+    );
+
+    // Also prove a LOAD-prefixed local parquet sink executes end to end with automatic
+    // parent-directory creation.
+    let runnable = write_project(
+        "\
+name: sink_load_run
+engine: duckdb
+db: sink_load_run.duckdb
+steps:
+  - name: seed
+    sql: models/01_seed.sql
+  - name: export_file
+    sql: models/02_export_file.sql
+",
+        &[
+            ("models/01_seed.sql", SEED_ORDERS),
+            (
+                "models/02_export_file.sql",
+                "LOAD parquet;\nCOPY orders TO 'exports/loaded/a.parquet' (FORMAT parquet);\n",
+            ),
+        ],
+    );
+    let stdout = arc_run(runnable.path());
+    assert_eq!(step_outcome(&stdout, "export_file"), "ran");
+    assert!(runnable.path().join("exports/loaded/a.parquet").is_file());
+}
+
+#[test]
+fn error_check_guard_allows_local_sql_sink_and_blocks_remote_url_sink() {
+    let check_sql = "SELECT * FROM orders WHERE amount < 0;\n";
+
+    // Local file and partitioned directory sinks before a severity: error check are allowed.
+    let local = write_project(
+        "\
+name: sink_local_before_check
+engine: duckdb
+db: sink_local_before_check.duckdb
+steps:
+  - name: seed
+    sql: models/01_seed.sql
+  - name: export_csv
+    sql: models/02_export_csv.sql
+  - name: export_parts
+    sql: models/03_export_parts.sql
+  - name: positive_amounts
+    check: checks/positive_amounts.sql
+    risk: negative order amounts
+",
+        &[
+            ("models/01_seed.sql", SEED_ORDERS),
+            (
+                "models/02_export_csv.sql",
+                "COPY orders TO 'exports/out.csv' (HEADER);\n",
+            ),
+            (
+                "models/03_export_parts.sql",
+                "COPY orders TO 'exports/by_region' (FORMAT parquet, PARTITION_BY (region));\n",
+            ),
+            ("checks/positive_amounts.sql", check_sql),
+        ],
+    );
+    let stdout = arc_run(local.path());
+    assert_eq!(step_outcome(&stdout, "export_csv"), "ran");
+    assert_eq!(step_outcome(&stdout, "export_parts"), "ran");
+    assert_eq!(step_outcome(&stdout, "positive_amounts"), "ran");
+    assert!(local.path().join("exports/out.csv").is_file());
+    assert!(local.path().join("exports/by_region").is_dir());
+
+    // Remote URL sink before a severity: error check on orders is refused before any step runs.
+    let remote = write_project(
+        "\
+name: sink_remote_before_check
+engine: duckdb
+db: sink_remote_before_check.duckdb
+steps:
+  - name: seed
+    sql: models/01_seed.sql
+  - name: publish_s3
+    sql: models/02_publish_s3.sql
+  - name: positive_amounts
+    check: checks/positive_amounts.sql
+    risk: negative order amounts
+",
+        &[
+            ("models/01_seed.sql", SEED_ORDERS),
+            (
+                "models/02_publish_s3.sql",
+                "LOAD httpfs;\nCOPY orders TO 's3://bucket/out.parquet' (FORMAT parquet);\n",
+            ),
+            ("checks/positive_amounts.sql", check_sql),
+        ],
+    );
+    let (code, stdout, stderr) = arc_run_raw(remote.path());
+    assert_ne!(
+        code,
+        Some(0),
+        "remote URL SQL sink before an error check must be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("step 'publish_s3'")
+            && stderr.contains("error check 'positive_amounts'")
+            && stderr.contains("reads orders"),
+        "refusal should name the publish step, check, and table:\n{stderr}"
+    );
+}

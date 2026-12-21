@@ -1120,13 +1120,13 @@ CLI errors rendered by `cli_main` call `Error::diagnostic()` (`src/error.rs`) an
 
 1. Load `arcform.yaml` manifest, and apply the target `--target` or `ARC_TARGET` names (`Manifest::select_target`): its dotenv files, parameter values and database, after refusing a manifest whose targets would share a database. `docs/PRODUCTION.md` describes targets and retries for the people who use them
 2. Build asset dependency graph (SQL introspection + manual overrides); refuse the manifest if two produces:/depends_on: declarations collapse onto one asset by case alone
-   - Refuse a check or measure file that is not one query, a step producing a reserved table in a Protocol with checks, and a publishing step placed before an `error` check on what it publishes
+   - Refuse a check or measure file that is not one query, a step producing a reserved table in a Protocol with checks, and a publishing step (an operator with `publishes() == true` or a `sql:` step creating a remote URL output such as `s3://`, `r2://`, `gs://` or `azblob://`; local file/directory and `file://` SQL sinks stay unguarded) placed before an `error` check on what it publishes
    - Read `measure_history` from earlier successful runs' records with the same parameters (apart from `ignore_params`) on the same target
 3. For each step in order:
    - Evaluate preconditions (if any) + SQL/op config hash staleness + produced/read artifact hash staleness + `pack_hash` staleness for steps requiring local asset packs + `param_hash` staleness for steps referencing manifest parameters
    - Before executing stale steps that require packs, verify installed packs (fast check, or full SHA-256 with `--verify-assets`) and download missing packs per threshold and policy flags
    - Skip if fresh; execute if stale (check and measure steps are never skipped)
-   - SQL steps: delegate to engine CLI (`duckdb <db> -f <file.sql>`)
+   - SQL steps: create missing `full.parent()` directories for created local `File` and `Directory` outputs (never leaf directories for `Directory` outputs, and never for `Table`, `Remote`, `Pattern` or ambiguous spellings), then delegate to engine CLI (`duckdb <db> -f <file.sql>`)
    - Check and measure steps: the one query inside arc's wrapper on the same CLI, with `measures` and `measure_history` stood up; a failed `error` check stops the run, a failed `warn` check prints a warning
    - Command steps: shell execution with real-time stdout streaming
    - A step that exits non-zero or times out is retried under its `retry:` (or `defaults.retry`), when `retry.on` is empty or names the failure (`RetryPolicy::retries`); anything else fails the step at once

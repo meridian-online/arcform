@@ -2280,6 +2280,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                         } else {
                             prepared
                         };
+                        ensure_sql_output_parents(step, dir, &asset_graph)?;
                         execute_prepared_sql(
                             engine,
                             &db_path,
@@ -5078,6 +5079,51 @@ fn step_publishes(step: &crate::manifest::Step) -> bool {
     step.op
         .as_deref()
         .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.publishes()))
+}
+
+/// Create any missing parent directories for local `File` and `Directory` assets
+/// created by a SQL step (such as `COPY ... TO 'exports/nested/out.csv'` or
+/// `COPY ... TO 'exports/by_region' (PARTITION_BY (region))`).
+///
+/// Creates only `full.parent()` - never the leaf directory for `AssetKind::Directory`
+/// (DuckDB creates or populates that directory itself), never `Table`, `Remote`, or
+/// `Pattern` assets, and never ambiguous `declared_case` entries. Called right before
+/// running a non-skipped SQL step so skipped or refused runs never touch disk.
+fn ensure_sql_output_parents(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    asset_graph: &AssetGraph,
+) -> Result<()> {
+    let Some(assets) = asset_graph.steps.get(&step.name) else {
+        return Ok(());
+    };
+    for lowered in &assets.creates {
+        if !matches!(
+            assets.declared_kind.get(lowered).copied(),
+            Some(AssetKind::File | AssetKind::Directory)
+        ) {
+            continue;
+        }
+        let raw = match assets.declared_case.get(lowered) {
+            Some(raws) if raws.len() == 1 => raws.iter().next().unwrap().as_str(),
+            Some(raws) if raws.len() > 1 => continue,
+            _ => lowered.as_str(),
+        };
+        let full = dir.join(raw);
+        if let Some(parent) = full.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|source| Error::StepExecution {
+                step: step.name.clone(),
+                source: std::io::Error::new(
+                    source.kind(),
+                    format!(
+                        "could not create output parent directory '{}': {source}",
+                        parent.display()
+                    ),
+                ),
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Every `produces:` name (raw, case-preserved) this step declares that cannot
@@ -18697,6 +18743,97 @@ steps:
                 None,
                 &[]
             )
+        );
+    }
+
+    #[test]
+    fn ensure_sql_output_parents_creates_only_local_file_and_dir_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: parents\nsteps:\n  - name: export\n    sql: models/export.sql\n",
+        )
+        .unwrap();
+        let step = &manifest.steps[0];
+
+        let mut sa = StepAssets::default();
+        let mut insert_created = |raw: &str, kind: AssetKind| {
+            let lowered = raw.to_lowercase();
+            sa.creates.insert(lowered.clone());
+            sa.produces.insert(lowered.clone());
+            sa.declared_case
+                .entry(lowered.clone())
+                .or_default()
+                .insert(raw.to_string());
+            sa.declared_kind.insert(lowered, kind);
+        };
+        // Local File: creates nested parent, never the leaf file.
+        insert_created("exports/Nested/Orders.csv", AssetKind::File);
+        // Local Directory (with and without trailing slash): creates only parent, never leaf dir.
+        insert_created("parts/ByRegion", AssetKind::Directory);
+        insert_created("trailing/ByYear/", AssetKind::Directory);
+        // Non-local / non-literal kinds: must never touch disk.
+        insert_created("remote_dir/sub", AssetKind::Table);
+        insert_created("s3://bucket/sub/out.parquet", AssetKind::Remote);
+        insert_created("glob_dir/sub/*.parquet", AssetKind::Pattern);
+        // Ambiguous declared_case: must be skipped without creating anything.
+        insert_created("ambig/Sub/a.csv", AssetKind::File);
+        sa.declared_case
+            .entry("ambig/sub/a.csv".to_string())
+            .or_default()
+            .insert("ambig/sub/a.csv".to_string());
+
+        let mut graph = AssetGraph::build(&manifest, dir.path());
+        graph.steps.insert(step.name.clone(), sa);
+
+        ensure_sql_output_parents(step, dir.path(), &graph).unwrap();
+
+        assert!(dir.path().join("exports/Nested").is_dir());
+        assert!(!dir.path().join("exports/Nested/Orders.csv").exists());
+        assert!(dir.path().join("parts").is_dir());
+        assert!(!dir.path().join("parts/ByRegion").exists());
+        assert!(dir.path().join("trailing").is_dir());
+        assert!(!dir.path().join("trailing/ByYear").exists());
+        assert!(!dir.path().join("remote_dir").exists());
+        assert!(!dir.path().join("s3:").exists());
+        assert!(!dir.path().join("glob_dir").exists());
+        assert!(!dir.path().join("ambig").exists());
+    }
+
+    #[test]
+    fn ensure_sql_output_parents_surfaces_step_execution_error_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        // Block the parent path with a regular file so create_dir_all fails.
+        let blocker = dir.path().join("blocked");
+        std::fs::write(&blocker, b"not a dir").unwrap();
+
+        let manifest = Manifest::from_yaml_str(
+            "name: parents\nsteps:\n  - name: export_fail\n    sql: models/export.sql\n",
+        )
+        .unwrap();
+        let step = &manifest.steps[0];
+
+        let mut sa = StepAssets::default();
+        let lowered = "blocked/nested/out.csv".to_string();
+        sa.creates.insert(lowered.clone());
+        sa.produces.insert(lowered.clone());
+        sa.declared_case
+            .entry(lowered.clone())
+            .or_default()
+            .insert(lowered.clone());
+        sa.declared_kind.insert(lowered, AssetKind::File);
+
+        let mut graph = AssetGraph::build(&manifest, dir.path());
+        graph.steps.insert(step.name.clone(), sa);
+
+        let err = ensure_sql_output_parents(step, dir.path(), &graph).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, Error::StepExecution { ref step, .. } if step == "export_fail"),
+            "expected StepExecution for export_fail, got {err:?}"
+        );
+        assert!(
+            msg.contains("export_fail") && msg.contains("blocked"),
+            "error should name both step and parent directory: {msg}"
         );
     }
 }
