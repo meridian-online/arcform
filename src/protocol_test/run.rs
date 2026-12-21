@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use indexmap::IndexMap;
 use serde_yaml::Value;
 
 use crate::asset::AssetGraph;
@@ -168,6 +169,32 @@ fn run_in_copy(
     engine: &dyn Engine,
     control: bool,
 ) -> std::result::Result<ChildOutcome, String> {
+    in_copy(
+        dir,
+        test,
+        plan,
+        engine,
+        control,
+        &|_| Ok(()),
+        |copy, failure| ChildOutcome {
+            failure,
+            failed_check: failed_test_check(copy),
+        },
+    )
+}
+
+/// [`run_in_copy`]'s work, for a caller that reads something else from the copy: `prepare`
+/// changes the copy once its manifest is rewritten and its files are placed, and `read`
+/// takes what it wants from the copy and the run's error before the copy is removed.
+fn in_copy<T>(
+    dir: &Path,
+    test: &ProtocolTest,
+    plan: &TestPlan,
+    engine: &dyn Engine,
+    control: bool,
+    prepare: &dyn Fn(&Path) -> std::result::Result<(), String>,
+    read: impl FnOnce(&Path, Option<String>) -> T,
+) -> std::result::Result<T, String> {
     let dir = std::fs::canonicalize(dir)
         .map_err(|e| format!("the Protocol folder {} cannot be read: {e}", dir.display()))?;
     let copy = ProtocolCopy::make(&dir)?;
@@ -191,12 +218,94 @@ fn run_in_copy(
         };
         place(copy.path(), placement, &dir, engine, round_trip)?;
     }
+    prepare(copy.path())?;
     let history = test.measure_history.as_ref().map(|h| dir.join(h));
     let failure = run_child(copy.path(), &dir, test, history.as_deref())?;
-    Ok(ChildOutcome {
-        failure,
-        failed_check: failed_test_check(copy.path()),
-    })
+    Ok(read(copy.path(), failure))
+}
+
+/// What a run of some of a Protocol's steps over files put in their place left.
+pub(super) struct KeptRun {
+    /// arc's error, when the run failed.
+    pub failure: Option<String>,
+    /// The run's log; `None` when the run was refused before any step.
+    pub log: Option<Contract>,
+}
+
+/// Run the steps `plan` leaves in a copy of the Protocol in `dir`, with its placements in
+/// place. Every `check:` step warns in the copy, so one that returns rows does not stop
+/// those after it; the hooks that follow a run, and the declared `outputs:` a run of some
+/// steps does not make, are taken out. `params` are given to the run as `--param`. A path in the copy is given relative to the
+/// Protocol's folder in what comes back.
+pub(super) fn run_kept(
+    dir: &Path,
+    plan: &TestPlan,
+    params: &IndexMap<String, String>,
+    engine: &dyn Engine,
+) -> std::result::Result<KeptRun, String> {
+    let plain = ProtocolTest {
+        name: String::new(),
+        risk: String::new(),
+        fixtures: Default::default(),
+        breaks: Default::default(),
+        expect: None,
+        checks: Vec::new(),
+        params: params.clone(),
+        measure_history: None,
+    };
+    in_copy(
+        dir,
+        &plain,
+        plan,
+        engine,
+        false,
+        &only_checks,
+        |copy, failure| {
+            let inside = |text: String| text.replace(&format!("{}/", copy.display()), "");
+            let log = crate::contract::newest_contract(&crate::contract::runs_dir(copy))
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .and_then(|text| serde_json::from_str::<Contract>(&text).ok())
+                .map(|mut log| {
+                    for step in &mut log.steps {
+                        step.status.error = step.status.error.take().map(inside);
+                    }
+                    log
+                });
+            KeptRun {
+                failure: failure.map(inside),
+                log,
+            }
+        },
+    )
+}
+
+/// Rewrite the manifest in `copy` as [`run_kept`] runs it.
+fn only_checks(copy: &Path) -> std::result::Result<(), String> {
+    let cannot = |e: String| format!("the copy's {MANIFEST_FILENAME} could not be rewritten: {e}");
+    let path = copy.join(MANIFEST_FILENAME);
+    let text = std::fs::read_to_string(&path).map_err(|e| cannot(e.to_string()))?;
+    let mut doc: Value = serde_yaml::from_str(&text).map_err(|e| cannot(e.to_string()))?;
+    let map = doc
+        .as_mapping_mut()
+        .ok_or_else(|| cannot("it is not a mapping".into()))?;
+    map.remove("outputs");
+    if let Some(hooks) = map.get_mut("hooks").and_then(Value::as_mapping_mut) {
+        for after in ["on_success", "on_failure", "on_exit"] {
+            hooks.remove(after);
+        }
+    }
+    let steps = map.get_mut("steps").and_then(Value::as_sequence_mut);
+    for step in steps
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_mapping_mut)
+    {
+        if step.contains_key("check") {
+            step.insert("severity".into(), "warn".into());
+        }
+    }
+    let text = serde_yaml::to_string(&doc).map_err(|e| cannot(e.to_string()))?;
+    std::fs::write(&path, text).map_err(|e| cannot(e.to_string()))
 }
 
 /// A copy of a Protocol folder, removed when dropped, on every return path.
@@ -561,7 +670,7 @@ fn run_child(
         std::fs::create_dir_all(parent).map_err(cannot)?;
     }
     let _ = std::fs::remove_file(&error_file);
-    let executable = std::env::current_exe().map_err(cannot)?;
+    let executable = crate::shell::arc_executable();
     let mut command =
         build_child_command(&executable, copy, protocol_dir, test, history, &error_file);
     let mut child = command.spawn().map_err(cannot)?;

@@ -4,6 +4,7 @@ mod fixture;
 mod plan;
 mod report;
 mod run;
+mod served;
 mod spec;
 
 use std::path::Path;
@@ -15,6 +16,7 @@ use crate::manifest::Manifest;
 
 pub(crate) use report::{junit, print_result_styled};
 pub(crate) use run::{Outcome, TestResult};
+pub(crate) use served::{Judged, Placed, run_over_served};
 pub(crate) use spec::{ProtocolTest, TESTS_FILENAME, load_tests};
 
 /// Run the tests in the Protocol in `dir`, one after another in `tests.yaml` order, handing

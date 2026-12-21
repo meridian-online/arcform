@@ -16,29 +16,42 @@
 //! - **engine**: the DuckDB that wrote its footer against the DuckDB the run that
 //!   published it wrote with, as that run's published log states it;
 //! - **row counts**, with a README: each catalogue row's stated count against the rows
-//!   of the copy it links, and each published table against having a row.
+//!   of the copy it links, and each published table against having a row;
+//! - **protocol checks**, with Protocols: the checks each Protocol runs before it
+//!   publishes, run again over the tables the lake serves, with nothing fetched or
+//!   published (see `crate::protocol_test::run_over_served`).
 //!
 //! Every finding is sorted into one of three kinds. **Drift** is the lake contradicting
 //! itself, or a check that could not be made, and fails the check. A finding that
 //! compares the lake with a file in the repository (a README row, a Protocol's
 //! `engine_version`) is **awaiting publish** when that file changed in git after the
 //! table was published, or the table is not published yet, and **main disagrees**
-//! otherwise: the repository is behind the lake, or wrong on its own.
+//! otherwise: the repository is behind the lake, or wrong on its own. A Protocol's check
+//! that reads nothing but its tables and its own folder is drift otherwise.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
 use crate::lake::descriptor::{Lake, Publication, Served, read_lake};
 use crate::lake::row_counts;
+use crate::protocol_test::{Judged, Placed, run_over_served};
 
 /// The checks, in the order they run and are reported.
-pub(crate) const CHECKS: &[&str] = &["verify", "footer", "data", "engine", "row_counts"];
+pub(crate) const CHECKS: &[&str] = &[
+    "verify",
+    "footer",
+    "data",
+    "engine",
+    "row_counts",
+    "protocol_checks",
+];
 
 const DRIFT: &str = "drift";
 const MAIN: &str = "main_disagrees";
@@ -73,6 +86,9 @@ pub(crate) struct Finding {
     /// The lake against itself: drift, whatever git says.
     #[serde(skip)]
     lake_only: bool,
+    /// What it is when no input changed after the publish.
+    #[serde(skip)]
+    settled: &'static str,
     /// When set, the finding is dated by these README lines (1-based) instead of by
     /// `inputs` whole.
     #[serde(skip)]
@@ -94,6 +110,7 @@ impl Finding {
             published_at: None,
             last_change_at: None,
             lake_only: true,
+            settled: MAIN,
             lines: Vec::new(),
             mentions: Vec::new(),
         }
@@ -163,6 +180,10 @@ struct Published {
     engine_version: Option<String>,
     /// The readable copy's address, when its step names one.
     url: Option<String>,
+    /// The data file its step publishes, relative to the Protocol's folder.
+    from: Option<String>,
+    /// The descriptor its step publishes beside it.
+    descriptor: Option<String>,
 }
 
 /// Each table a Protocol under `dirs` publishes, by `schema.table`, read from its
@@ -223,9 +244,16 @@ fn protocols(dirs: &[PathBuf], root: &Path) -> Result<BTreeMap<String, Published
                     )),
                     _ => None,
                 };
+                let path = |key: &str| {
+                    t.get(key)
+                        .and_then(serde_yaml::Value::as_str)
+                        .map(str::to_string)
+                };
                 out.insert(
                     name,
                     Published {
+                        from: path("from"),
+                        descriptor: path("descriptor"),
                         manifest: rel.clone(),
                         engine_version: engine_version.clone(),
                         url,
@@ -401,7 +429,8 @@ fn seconds(text: &str) -> Option<i64> {
 /// Sort `finding`, recording the times it was sorted on. The lake against itself and a
 /// check that could not be made are drift; a finding about no table is about the
 /// repository alone, which no publish closes; any other is awaiting publish when one of
-/// its tables is not published or its inputs changed after the publish.
+/// its tables is not published or its inputs changed after the publish, and otherwise what
+/// the finding settles as: main disagrees, or drift for a check of the lake's own tables.
 fn sort(
     finding: &mut Finding,
     created: &BTreeMap<String, String>,
@@ -420,12 +449,13 @@ fn sort(
         None => 0,
     };
     finding.last_change_at = (changed > 0).then(|| iso(changed));
-    finding.kind = MAIN;
+    finding.kind = finding.settled;
     for table in &finding.tables {
         let published = created.get(table);
         finding.published_at = published.cloned();
         let awaiting = match published.and_then(|p| seconds(p)) {
-            None => true,
+            // A served copy no publish accounts for is not waiting for one.
+            None => finding.settled != DRIFT,
             Some(at) => changed > at,
         };
         if awaiting {
@@ -1052,6 +1082,234 @@ fn check_row_counts(
     Ok(found)
 }
 
+/// Each Protocol's own checks, run over the tables the lake serves: the readable copies
+/// and the lake's full descriptors placed at the files its publishing step reads.
+fn check_protocols(
+    lake: &Lake,
+    copies: &[Copy],
+    published: &BTreeMap<String, Published>,
+    root: &Path,
+    scratch: &Path,
+    notes: &mut Vec<String>,
+) -> Result<Vec<Finding>> {
+    let mut full: BTreeMap<&str, std::result::Result<Value, String>> = BTreeMap::new();
+    for table in lake.stored().keys() {
+        let publication = copies
+            .iter()
+            .find(|c| &c.table == table)
+            .and_then(|c| c.publication.as_ref());
+        let descriptor = match publication {
+            Some(p) => lake.completed(table, Some(p)).map_err(|e| e.to_string()),
+            None => Err(format!(
+                "need {table}'s publish, which the lake cannot name"
+            )),
+        };
+        full.insert(table, descriptor);
+    }
+    let write = |name: &str, value: &Value| -> Result<PathBuf> {
+        let path = scratch.join(name);
+        std::fs::write(&path, crate::lake::descriptor::encode(value))
+            .map_err(|e| fault(format!("{} could not be written: {e}", path.display())))?;
+        Ok(path)
+    };
+    let mut files: BTreeMap<&str, std::result::Result<PathBuf, String>> = BTreeMap::new();
+    for (n, (table, descriptor)) in full.iter().enumerate() {
+        let file = match descriptor {
+            Ok(value) => Ok(write(&format!("descriptor-{n:04}.json"), value)?),
+            Err(why) => Err(why.clone()),
+        };
+        files.insert(table, file);
+    }
+    // Every table's, as `lake_descriptor`'s `all` writes them: whole, or not at all.
+    let every: std::result::Result<serde_json::Map<String, Value>, String> = full
+        .iter()
+        .map(|(table, d)| d.clone().map(|d| ((*table).to_string(), d)))
+        .collect();
+    let every = match every {
+        Ok(map) => Ok(write("descriptors.json", &Value::Object(map))?),
+        Err(why) => Err(why),
+    };
+    let missing = |table: &str| Err(format!("need {table}, which the lake does not hold"));
+    let descriptor_of = |table: &str| files.get(table).cloned().unwrap_or_else(|| missing(table));
+
+    let mut protocols: BTreeMap<&str, Vec<(&String, &Published)>> = BTreeMap::new();
+    for (table, p) in published {
+        protocols.entry(&p.manifest).or_default().push((table, p));
+    }
+    let mut found = Vec::new();
+    for (manifest, tables) in protocols {
+        let own: BTreeSet<&str> = tables.iter().map(|(t, _)| t.as_str()).collect();
+        if !own.iter().any(|t| copies.iter().any(|c| c.table == *t)) {
+            notes.push(format!(
+                "protocol_checks: {manifest} was not run, because none of the tables it \
+                 publishes has a copy that could be read"
+            ));
+            continue;
+        }
+        let folder = Path::new(manifest).parent().unwrap_or(Path::new(""));
+        let dir = root.join(folder);
+        let mut placed = Vec::new();
+        for (table, p) in &tables {
+            if let Some(path) = &p.from {
+                let copy = copies.iter().find(|c| &c.table == *table);
+                placed.push(Placed {
+                    path: path.clone(),
+                    file: copy.map_or_else(
+                        || Err(format!("need {table}, whose copy could not be read")),
+                        |c| Ok(c.file.clone()),
+                    ),
+                    table: Some((*table).clone()),
+                    others: false,
+                });
+            }
+            if let Some(path) = &p.descriptor {
+                placed.push(Placed {
+                    path: path.clone(),
+                    file: descriptor_of(table),
+                    table: Some((*table).clone()),
+                    others: false,
+                });
+            }
+        }
+        // What a step would read from the lake is this lake's, already read.
+        for (path, table) in lake_reads(&dir)? {
+            placed.push(match table {
+                Some(table) => Placed {
+                    path,
+                    file: descriptor_of(&table),
+                    others: !own.contains(table.as_str()),
+                    table: None,
+                },
+                None => Placed {
+                    path,
+                    file: every.clone(),
+                    others: true,
+                    table: None,
+                },
+            });
+        }
+        let served = match run_over_served(&dir, &placed, &params_of(lake, copies, &own)) {
+            Ok(served) => served,
+            Err(why) => {
+                let mut f = Finding::crash(
+                    "protocol_checks",
+                    "",
+                    format!("{manifest}: its checks could not be run on the tables served: {why}"),
+                );
+                f.tables = own.iter().map(|t| (*t).to_string()).collect();
+                found.push(f);
+                continue;
+            }
+        };
+        found.extend(
+            served
+                .found
+                .iter()
+                .map(|judged| protocol_finding(manifest, folder, judged)),
+        );
+        let mut note = format!(
+            "protocol_checks: {manifest} ran {} on the tables served",
+            counted(served.ran.len(), "step")
+        );
+        for (why, steps) in &served.left_out {
+            note.push_str(&format!(
+                "; not run, because they {why}: {}",
+                steps.join(", ")
+            ));
+        }
+        notes.push(note);
+        for warned in &served.warned {
+            notes.push(format!("protocol_checks: {manifest} warns: {warned}"));
+        }
+    }
+    Ok(found)
+}
+
+/// The parameters of the run that last published one of `tables`, as its run log states them:
+/// its checks held the tables to what it was given. A redacted value is not one, and with no
+/// log to read there are none, which fails the run of a Protocol that requires one.
+fn params_of(lake: &Lake, copies: &[Copy], tables: &BTreeSet<&str>) -> IndexMap<String, String> {
+    let newest = copies
+        .iter()
+        .filter(|c| tables.contains(c.table.as_str()))
+        .filter_map(|c| c.publication.as_ref())
+        .max_by_key(|p| p.snapshot);
+    let Some(record) = newest.and_then(|p| lake.record(&p.record).ok().flatten()) else {
+        return IndexMap::new();
+    };
+    let text = |param: &Value, key: &str| Some(param.get(key)?.as_str()?.to_string());
+    record
+        .pointer("/run/params")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| Some((text(p, "key")?, text(p, "value")?)))
+        .filter(|(_, value)| !crate::contract::is_redaction_marker(value))
+        .collect()
+}
+
+fn counted(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Each file a `lake_descriptor` step of the Protocol in `dir` writes, with the table it
+/// describes, or `None` for the file holding every table's.
+fn lake_reads(dir: &Path) -> Result<Vec<(String, Option<String>)>> {
+    let path = dir.join(crate::manifest::MANIFEST_FILENAME);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| fault(format!("{} could not be read: {e}", path.display())))?;
+    let doc: serde_yaml::Value = serde_yaml::from_str(&text)
+        .map_err(|e| fault(format!("{} is not YAML: {e}", path.display())))?;
+    let mut out = Vec::new();
+    let steps = doc.get("steps").and_then(serde_yaml::Value::as_sequence);
+    for step in steps.into_iter().flatten() {
+        let op = step.get("op").and_then(serde_yaml::Value::as_str);
+        if op.and_then(|op| op.split('@').next()) != Some("lake_descriptor") {
+            continue;
+        }
+        let value = |key: &str| {
+            step.get("with")
+                .and_then(|w| w.get(key))
+                .and_then(serde_yaml::Value::as_str)
+                .map(str::to_string)
+        };
+        if let (Some(file), Some(table)) = (value("out"), value("table")) {
+            out.push((file, Some(table)));
+        }
+        if let Some(file) = value("all") {
+            out.push((file, None));
+        }
+    }
+    Ok(out)
+}
+
+/// What a Protocol's step found, as a finding: dated by every repository file it reads, and
+/// drift when none changed since the publish and it reads nothing shared.
+fn protocol_finding(manifest: &str, folder: &Path, judged: &Judged) -> Finding {
+    let inputs = judged
+        .files
+        .iter()
+        .map(|file| crate::manifest::normalize_declared_path(&folder.join(file).to_string_lossy()))
+        // A path above the repository has no history here.
+        .filter(|file| !crate::record::leaves_the_folder(file))
+        .collect();
+    let mut f = Finding::against(
+        "protocol_checks",
+        judged.tables.iter().cloned().collect(),
+        inputs,
+        format!("{manifest} step '{}': {}", judged.step, judged.detail),
+    );
+    f.crash = judged.crash;
+    // A crash is drift whatever git says, so nothing dates it.
+    if f.crash {
+        f.inputs.clear();
+    }
+    if !judged.shared {
+        f.settled = DRIFT;
+    }
+    f
+}
+
 /// A scratch folder of its own under the system's temporary folder, removed when dropped,
 /// on every return path.
 struct Scratch(PathBuf);
@@ -1177,6 +1435,17 @@ pub(crate) fn check(opts: &Options) -> Result<Outcome> {
         findings.extend(check_row_counts(text, rel, &counted, &unread, &published)?);
     }
 
+    if let Some(root) = root.as_deref().filter(|_| !published.is_empty()) {
+        findings.extend(check_protocols(
+            &lake,
+            &copies,
+            &published,
+            root,
+            dir.path(),
+            &mut notes,
+        )?);
+    }
+
     let created: BTreeMap<String, String> = copies
         .iter()
         .filter_map(|c| Some((c.table.clone(), c.publication.as_ref()?.created.clone())))
@@ -1186,7 +1455,11 @@ pub(crate) fn check(opts: &Options) -> Result<Outcome> {
     }
     let checks = CHECKS
         .iter()
-        .filter(|c| **c != "row_counts" || readme.is_some())
+        .filter(|c| match **c {
+            "row_counts" => readme.is_some(),
+            "protocol_checks" => !published.is_empty(),
+            _ => true,
+        })
         .map(|c| {
             let of: Vec<&Finding> = findings.iter().filter(|f| f.check == *c).collect();
             let status = if of.iter().any(|f| f.crash) {
@@ -1290,8 +1563,8 @@ pub(crate) fn alert_text(outcome: &Outcome) -> String {
     let mut lines = vec![
         "The lake check found the lake contradicting itself. A reader of the lake can see each finding \
          below: a served file that is not the one its publish declares, a footer that disagrees with the \
-         descriptor the lake stores, rows that break their descriptor, a footer from another engine than \
-         its run's, or a check that could not be made. Fix the lake, usually by republishing the table, \
+         descriptor the lake stores, rows that break their descriptor or their Protocol's own checks, a \
+         footer from another engine than its run's, or a check that could not be made. Fix the lake, usually by republishing the table, \
          and run the check again."
             .to_string(),
     ];
@@ -2146,5 +2419,394 @@ mod tests {
             row_counts_command(&f.lake.catalog_url(), &readme, true, &mut Vec::new()).unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err}");
         assert!(err.to_string().contains("census.fips"), "{err}");
+    }
+
+    // ------------------------------------------------- a Protocol's own checks
+
+    const BEFORE: &str = "2026-11-01T00:00:00Z";
+    const AFTER: &str = "2026-12-01T00:00:00Z";
+
+    const PROTOCOL: &str = r#"name: fips
+engine: duckdb
+db: build/fips.db
+steps:
+  - name: fetch
+    op: http_fetch@1
+    with: {url: "http://127.0.0.1:9/never.csv", out: build/raw.csv}
+  - name: load
+    sql: models/load.sql
+  - name: check_loaded
+    check: checks/loaded.sql
+    risk: a table loads empty
+  - name: emit
+    op: lake_descriptor@1
+    with: {catalog: "http://127.0.0.1:9/never.ducklake", all: build/lake.json}
+  - name: stamp
+    op: parquet_export@1
+    with: {input: fips, dest: build/fips.parquet}
+  - name: inputs
+    sql: models/inputs.sql
+  - name: check_codes
+    check: checks/codes.sql
+    risk: a code is published that no state has
+  - name: check_notice
+    check: checks/notice.sql
+    risk: a licence publishes without its notice
+  - name: check_lake
+    check: checks/lake.sql
+    risk: a table disagrees with the rest of the lake
+  - name: publish
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/open.ducklake
+      data_path: lake/
+      local_catalog: build/lake/open.ducklake
+      tables:
+        - table: census.fips
+          from: build/fips.parquet
+          descriptor: build/datapackage.json
+          readable_copy: census/fips.parquet
+      credential:
+        type: r2
+        bucket: b
+        env: {key_id: LAKE_T_KEY, secret: LAKE_T_SECRET, account_id: LAKE_T_ACCOUNT}
+  - name: after
+    command: "touch ../../ran-after-the-publish"
+    depends_on: [build/fips.parquet]
+"#;
+
+    /// A repository whose `datasets/fips` publishes `census.fips`, every check of which
+    /// passes on the fixture lake, with `changes` made to its files, committed `BEFORE`.
+    fn protocol_repo(f: &Fixture, changes: &[(&str, &str)]) -> PathBuf {
+        let repo = f.work.join("repo");
+        let mut files = BTreeMap::from([
+            ("datasets/fips/arcform.yaml", PROTOCOL),
+            (
+                "datasets/fips/models/load.sql",
+                "CREATE OR REPLACE TABLE fips AS SELECT * FROM read_csv('build/raw.csv');",
+            ),
+            (
+                "datasets/fips/checks/loaded.sql",
+                "SELECT code FROM fips WHERE code IS NULL;",
+            ),
+            (
+                "datasets/fips/models/inputs.sql",
+                "CREATE OR REPLACE VIEW served AS SELECT * FROM read_parquet('build/fips.parquet');\n\
+                 CREATE OR REPLACE VIEW described AS SELECT content FROM read_text('build/datapackage.json');",
+            ),
+            (
+                "datasets/fips/checks/codes.sql",
+                "SELECT code FROM served WHERE code NOT IN ('01', '02');",
+            ),
+            (
+                "datasets/fips/checks/notice.sql",
+                "SELECT d.content FROM described d, read_text('../../notices.json') n \
+                 WHERE NOT contains(n.content, json_extract_string(d.content, '$.licenses[0].name'));",
+            ),
+            (
+                "datasets/fips/checks/lake.sql",
+                "SELECT s.code FROM served s, read_text('build/lake.json') l \
+                 WHERE NOT contains(l.content, 'census.fips');",
+            ),
+            ("notices.json", "[\"CC0-1.0\"]"),
+        ]);
+        files.extend(changes.iter().copied());
+        for (path, text) in files {
+            put(&repo, path, text);
+        }
+        git(&repo, &["init", "-q"], BEFORE);
+        commit(&repo, BEFORE);
+        repo
+    }
+
+    fn put(repo: &Path, path: &str, text: &str) {
+        let path = repo.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn commit(repo: &Path, date: &str) {
+        git(repo, &["add", "."], date);
+        git(repo, &["commit", "-q", "-m", "change"], date);
+    }
+
+    /// The lake check's outcome with that repository's Protocols, holding the repository
+    /// to being left as it was.
+    fn protocol_outcome(f: &Fixture, repo: &Path) -> Outcome {
+        let outcome = check(&Options {
+            protocols: vec![repo.join("datasets")],
+            ..options(f)
+        })
+        .unwrap();
+        let left: Vec<_> = std::fs::read_dir(repo.join("datasets"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["fips"], "a copy was left behind");
+        assert!(!repo.join("datasets/fips/build").exists());
+        assert!(!repo.join("ran-after-the-publish").exists());
+        outcome
+    }
+
+    #[test]
+    fn a_protocols_checks_run_on_the_served_table_without_its_fetch() {
+        let f = sound();
+        let repo = protocol_repo(&f, &[]);
+        let outcome = protocol_outcome(&f, &repo);
+        assert!(outcome.findings.is_empty(), "{:#?}", outcome.findings);
+        assert_eq!(outcome.checks.last(), Some(&("protocol_checks", 0)));
+        assert_eq!(
+            outcome.notes,
+            [
+                "protocol_checks: datasets/fips/arcform.yaml ran 4 steps on the tables served; not \
+              run, because they need step 'fetch', which fetches (http_fetch): check_loaded"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_check_of_the_table_alone_is_drift() {
+        let f = sound();
+        let repo = protocol_repo(
+            &f,
+            &[(
+                "datasets/fips/checks/codes.sql",
+                "SELECT code, name FROM served WHERE code = '02';",
+            )],
+        );
+        // A change to a file the check does not read dates nothing.
+        put(&repo, "notices.json", "[\"CC0-1.0\", \"MIT\"]");
+        commit(&repo, AFTER);
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(
+            kinds(&outcome),
+            [("protocol_checks", DRIFT)],
+            "{:#?}",
+            outcome.findings
+        );
+        let found = &outcome.findings[0];
+        assert_eq!(
+            found.detail,
+            "datasets/fips/arcform.yaml step 'check_codes': a code is published that no state \
+             has\n1 row: code | name\n  02 | Alaska"
+        );
+        assert_eq!(found.tables, ["census.fips"]);
+        assert_eq!(
+            found.inputs,
+            [
+                "datasets/fips/checks/codes.sql",
+                "datasets/fips/models/inputs.sql"
+            ]
+        );
+        assert!(!found.crash);
+    }
+
+    #[test]
+    fn a_check_whose_own_file_changed_after_the_publish_is_awaiting_publish() {
+        let f = sound();
+        let repo = protocol_repo(&f, &[]);
+        put(
+            &repo,
+            "datasets/fips/checks/codes.sql",
+            "SELECT code FROM served;",
+        );
+        commit(&repo, AFTER);
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(kinds(&outcome), [("protocol_checks", AWAITING)]);
+    }
+
+    #[test]
+    fn a_check_against_a_shared_file_is_main_disagrees_until_that_file_changes() {
+        let f = sound();
+        let repo = protocol_repo(&f, &[("notices.json", "[]")]);
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(
+            kinds(&outcome),
+            [("protocol_checks", MAIN)],
+            "{:#?}",
+            outcome.findings
+        );
+        assert!(
+            outcome.findings[0]
+                .inputs
+                .contains(&"notices.json".to_string()),
+            "{:?}",
+            outcome.findings[0].inputs
+        );
+        put(&repo, "notices.json", "[\"MIT\"]");
+        commit(&repo, AFTER);
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(kinds(&outcome), [("protocol_checks", AWAITING)]);
+    }
+
+    #[test]
+    fn a_check_against_the_other_tables_is_main_disagrees() {
+        let f = sound();
+        let repo = protocol_repo(
+            &f,
+            &[(
+                "datasets/fips/checks/lake.sql",
+                "SELECT s.code FROM served s, read_text('build/lake.json') l;",
+            )],
+        );
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(kinds(&outcome), [("protocol_checks", MAIN)]);
+    }
+
+    #[test]
+    fn a_step_that_cannot_run_is_a_crash_and_the_checks_beside_it_still_run() {
+        let f = sound();
+        let repo = protocol_repo(
+            &f,
+            &[
+                (
+                    "datasets/fips/checks/codes.sql",
+                    "SELECT no_such_column FROM served;",
+                ),
+                ("notices.json", "[]"),
+            ],
+        );
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(
+            kinds(&outcome),
+            [("protocol_checks", DRIFT), ("protocol_checks", MAIN)],
+            "{:#?}",
+            outcome.findings
+        );
+        let crash = &outcome.findings[0];
+        assert!(crash.crash && crash.detail.contains("no_such_column"));
+        assert!(!crash.detail.contains(".arc-test-"), "{}", crash.detail);
+        assert_eq!(outcome.checks.last(), Some(&("protocol_checks", 2)));
+    }
+
+    #[test]
+    fn a_failed_setup_step_names_the_checks_it_kept_from_running() {
+        let f = sound();
+        let repo = protocol_repo(
+            &f,
+            &[(
+                "datasets/fips/models/inputs.sql",
+                "CREATE OR REPLACE VIEW served AS SELECT * FROM read_parquet('build/fips.parquet');\n\
+                 CREATE OR REPLACE TABLE described AS SELECT error('no descriptor') AS content \
+                 FROM read_text('build/datapackage.json');",
+            )],
+        );
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(kinds(&outcome), [("protocol_checks", DRIFT)]);
+        assert!(outcome.findings[0].crash);
+        assert!(
+            outcome.notes[0].contains(
+                "need step 'inputs', which failed: check_codes, check_notice, check_lake"
+            ),
+            "{:?}",
+            outcome.notes
+        );
+    }
+
+    /// The graph does not see a table read inside a macro, so the step reading it looks
+    /// runnable until it runs.
+    #[test]
+    fn a_step_reading_a_fetched_table_out_of_sight_is_left_out_not_drift() {
+        let f = sound();
+        let repo = protocol_repo(
+            &f,
+            &[(
+                "datasets/fips/models/inputs.sql",
+                "CREATE OR REPLACE VIEW served AS SELECT * FROM read_parquet('build/fips.parquet');\n\
+                 CREATE OR REPLACE MACRO loaded() AS TABLE SELECT * FROM fips;\n\
+                 CREATE OR REPLACE TABLE described AS SELECT code AS content FROM loaded();",
+            )],
+        );
+        let outcome = protocol_outcome(&f, &repo);
+        assert!(outcome.findings.is_empty(), "{:#?}", outcome.findings);
+        assert!(
+            outcome.notes[0].contains(
+                "need step 'fetch', which fetches (http_fetch): check_loaded, check_codes, \
+                 check_notice, check_lake"
+            ),
+            "{:?}",
+            outcome.notes
+        );
+    }
+
+    #[test]
+    fn a_protocol_runs_with_the_parameters_its_publishing_run_had() {
+        let f = sound();
+        let path = f.lake.root.join("runs/run-1.json");
+        let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        record["run"]["params"] = json!([
+            {"key": "as_of", "value": "2026-11-14", "source": "cli"},
+            {"key": "gone", "value": "x", "source": "cli"},
+        ]);
+        std::fs::write(&path, record.to_string()).unwrap();
+        let manifest = PROTOCOL.replace(
+            "steps:\n  - name: fetch",
+            "params:\n  as_of: {}\nsteps:\n  - name: fetch",
+        );
+        let repo = protocol_repo(
+            &f,
+            &[
+                ("datasets/fips/arcform.yaml", &manifest),
+                (
+                    "datasets/fips/checks/codes.sql",
+                    "SELECT code, getenv('ARC_PARAM_AS_OF') AS as_of FROM served WHERE code = '01';",
+                ),
+            ],
+        );
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(kinds(&outcome), [("protocol_checks", DRIFT)]);
+        assert!(
+            outcome.findings[0].detail.ends_with("01 | 2026-11-14"),
+            "{}",
+            outcome.findings[0].detail
+        );
+
+        // With no value on record the run is refused, and says so.
+        record["run"]["params"][0]["value"] = json!("[redacted]");
+        std::fs::write(&path, record.to_string()).unwrap();
+        let outcome = protocol_outcome(&f, &repo);
+        assert!(
+            outcome.findings[0].crash && outcome.findings[0].detail.contains("as_of"),
+            "{:#?}",
+            outcome.findings
+        );
+    }
+
+    #[test]
+    fn a_warning_check_is_a_note_not_a_finding() {
+        let f = sound();
+        let manifest = PROTOCOL.replace(
+            "risk: a code is published that no state has",
+            "risk: an odd code\n    severity: warn",
+        );
+        let repo = protocol_repo(
+            &f,
+            &[
+                ("datasets/fips/arcform.yaml", &manifest),
+                ("datasets/fips/checks/codes.sql", "SELECT code FROM served;"),
+            ],
+        );
+        let outcome = protocol_outcome(&f, &repo);
+        assert!(outcome.findings.is_empty(), "{:#?}", outcome.findings);
+        assert!(
+            outcome.notes[1].contains("warns: check_codes: an odd code\n2 rows: code"),
+            "{:?}",
+            outcome.notes
+        );
+    }
+
+    #[test]
+    fn a_protocol_whose_table_is_not_in_the_lake_is_a_note() {
+        let f = sound();
+        let manifest = PROTOCOL.replace("table: census.fips", "table: census.new");
+        let repo = protocol_repo(&f, &[("datasets/fips/arcform.yaml", &manifest)]);
+        let outcome = protocol_outcome(&f, &repo);
+        assert!(outcome.findings.is_empty(), "{:#?}", outcome.findings);
+        assert!(
+            outcome.notes[0].contains("was not run"),
+            "{:?}",
+            outcome.notes
+        );
     }
 }

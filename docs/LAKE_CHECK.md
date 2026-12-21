@@ -24,14 +24,31 @@ The catalogue's `meta.descriptors` names every table and its readable copy, and 
 | `data` | the stored descriptor against the rows: fields, types, constraints, primary key and foreign keys, by the rules `datapackage_describe` holds a descriptor to its data, a foreign key into another table read from that table's copy | drift |
 | `engine` | the DuckDB version in the footer's `created_by` against the DuckDB the publishing run wrote with: a `stamp_descriptor` script's `duckdb==` pin, or, for a `parquet_export` that stamped a descriptor, the DuckDB the run log says arc links | drift; with no pin on record, held to the Protocol's `engine_version` at HEAD, named in the notes, and sorted by when its `arcform.yaml` changed |
 | `row_counts` | each README row's stated count against the rows of the copy it links, read at the precision it is written to (`10,415` exactly, `3.38M` half-up to two places); a row linking no served copy; a published table no row links | sorted by git |
+| `protocol_checks` | with `--protocols`, the checks each Protocol runs before it publishes, run again on the tables served (see below) | sorted by git; drift when it reads only its tables and its own folder |
 
 A check that could not be made for a table (an address unreachable or redirected, a download cut short, a footer DuckDB cannot read) is a finding with `crash: true`, sorted as drift, so nothing reads as a pass.
+
+## A Protocol's own checks
+
+A Protocol checks what it publishes before it publishes it: `check:` steps, `frictionless_validate` and the rest. With `--protocols`, the lake check runs those steps again on what the lake serves. arc carries none of their rules.
+
+Each Protocol that publishes a table the lake serves runs once, as `arc run` in a hidden copy beside its folder that is removed afterwards, as `arc test` runs one. In the copy:
+
+- **Placed**: each served copy at the `from:` its `ducklake_write` step reads, and the lake's full descriptor at the `descriptor:`. A file a `lake_descriptor` step would write is placed too, from the lake being checked.
+- **Left out**: the steps that wrote those files, the publishing step, and every step after it. Nothing is fetched or published, and no `notify:`, `on_success`, `on_failure` or `on_exit` runs. `on_init` does.
+- **Run**: every step downstream of a placed file, with the steps those need. A step whose needs lead back to a fetch does not run. Neither does one needing a remote connection, a `command:` or `uv` step that reads no served file (it may be the fetch), or a file under `build/` that no step before the publish makes.
+
+A check runs only if it reads the published file. One that reads a staged export, such as `build/stage/<table>.parquet`, leads back to the fetch: point it at the file the publishing step reads and the lake check runs it. A Protocol's parameters take the values its publishing run's log records. The notes name, for each Protocol, how many steps ran and every check that did not, with why, so a check that did not run is not taken for a pass.
+
+Every check runs whatever the others find. A check returning rows is a finding quoting its `risk:` and its first rows; a `severity: warn` check's rows are a note. `frictionless_validate` and `finetype_validate` refusing a table are findings. Any other step that fails, or a check whose query does not run, is a crash: the steps depending on it are left out, and the rest run again without it. A constraint curated in an overrides file is held by the describe step, which reads the staged export, so the lake check does not hold it.
 
 ## How findings are sorted
 
 - **Drift**: the lake contradicts itself, whatever the repository did since, or a check could not be made. A reader of the lake can see each one. Any drift fails the check (exit 1).
 - **Main disagrees**: a finding against a repository file that has not changed in git since the table was published, such as a row count a republish moved past its rounding, or a finding about the repository alone (a README row naming an address nobody publishes). Fixed in the repository in a batch.
 - **Awaiting publish**: the same comparison when the file changed in git after the table's publish, or the table is not published yet: the gap between a merge and its publish.
+
+A Protocol's check that finds something is awaiting publish when a repository file it reads, itself or through the steps before it, changed in git after the publish; the SQL of the check and of those steps counts. Otherwise it is drift when it reads only its Protocol's tables and files in its Protocol's folder, and main disagrees when it reads a shared input: a file outside that folder, such as a list of reasons, rejections or notices, or the descriptors of other tables. A contract's SQL outside the folder dates a finding and is not a shared input.
 
 A finding is dated by its own lines where it has them: a README row by the last commit that touched that line (`git log -L`), and a published table with no row by the last commit whose changed lines name its object (`git log -G`), which is its row's removal. A README that differs from HEAD, or a line git cannot follow, is dated by the whole file. Dating needs a full git checkout; a shallow one is refused (exit 2).
 
@@ -44,7 +61,3 @@ A finding is dated by its own lines where it has them: a README row by the last 
 Exit codes: 0 no drift, 1 drift, 2 the check could not run (a catalogue that cannot be read or stores nothing, no git history, a README with no `rows` table or a malformed row).
 
 `arc lake row-counts` counts each README row as agreeing, stale, unreadable or linking no served copy (a table not published yet), and says each count. A stale or unreadable figure exits 1 without `--write`; with it, a stale figure is rewritten in the form it was written, every other byte kept, and an unreadable one still exits 1. A row linking no served copy is reported and does not fail. A table whose copy cannot be read exits 2, so no count is written from a lake it could not read whole.
-
-## Not here yet
-
-The checks a Protocol runs before it publishes (Frictionless, licence rules, label agreement, the code-list contract, declared joins, the constraint ratchet against committed overrides) are `check:` steps and operators in each Protocol. Running them against the served tables needs a rule for which of a Protocol's steps such a run keeps and how their findings sort; that is open work.
