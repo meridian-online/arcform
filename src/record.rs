@@ -8924,6 +8924,33 @@ fn read_file_sql(recording: &Recording) -> String {
 /// An opendal-only URL (`s3`, `r2`, `gcs`, `gs`, `azblob`, `az`, `azure`) in a
 /// build without the feature is told that a copy needs one with it; any other
 /// scheme, that no fetch arc holds reaches it.
+/// Where a file path argument sits relative to the Protocol's folder: a remote
+/// URL of any scheme other than `file` (carrying the scheme slice), a local
+/// path outside the Protocol's folder (absolute, `~`-prefixed, `file://` in any
+/// case, or climbing out via `..`), or a portable path inside the folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathPlace<'a> {
+    Remote(&'a str),
+    Outside,
+    Inside,
+}
+
+/// Classify `path` using one shared lexical rule across read notes, sink notes,
+/// and sink output classification.
+pub(crate) fn path_place(path: &str) -> PathPlace<'_> {
+    let scheme = path
+        .split_once("://")
+        .filter(|_| crate::asset_kind::is_remote(path))
+        .map(|(scheme, _)| scheme);
+    if let Some(scheme) = scheme.filter(|scheme| !scheme.eq_ignore_ascii_case("file")) {
+        return PathPlace::Remote(scheme);
+    }
+    if scheme.is_some() || path.starts_with('~') || leaves_the_folder(path) {
+        return PathPlace::Outside;
+    }
+    PathPlace::Inside
+}
+
 fn read_file_notes(arguments: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
     const OPENDAL_ONLY_SCHEMES: &[&str] = &["s3", "r2", "gcs", "gs", "azblob", "az", "azure"];
     const OPENDAL_SCHEMES: &[&str] = &[
@@ -8933,55 +8960,51 @@ fn read_file_notes(arguments: &serde_json::Map<String, serde_json::Value>) -> Ve
         .get("path")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    let scheme = path
-        .split_once("://")
-        .filter(|_| crate::asset_kind::is_remote(path))
-        .map(|(scheme, _)| scheme);
-    if let Some(scheme) = scheme.filter(|scheme| !scheme.eq_ignore_ascii_case("file")) {
-        let opendal = cfg!(feature = "opendal");
-        let mut fetches = Vec::new();
-        if ["http", "https"]
-            .iter()
-            .any(|http| scheme.eq_ignore_ascii_case(http))
-        {
-            fetches.push("`http_fetch`");
+    match path_place(path) {
+        PathPlace::Remote(scheme) => {
+            let opendal = cfg!(feature = "opendal");
+            let mut fetches = Vec::new();
+            if ["http", "https"]
+                .iter()
+                .any(|http| scheme.eq_ignore_ascii_case(http))
+            {
+                fetches.push("`http_fetch`");
+            }
+            if opendal && OPENDAL_SCHEMES.contains(&scheme) {
+                fetches.push("`opendal_fetch`");
+            }
+            let snapshot = if !fetches.is_empty() {
+                format!(
+                    "for a snapshot, fetch it with {} and read the file the fetch writes",
+                    fetches.join(" or ")
+                )
+            } else if OPENDAL_ONLY_SCHEMES.contains(&scheme) {
+                "for a snapshot, a copy needs a build of arc with the `opendal` feature, whose \
+                 `opendal_fetch` fetches it"
+                    .to_string()
+            } else {
+                "no fetch arc holds reaches its scheme, so there is no snapshot to read instead"
+                    .to_string()
+            };
+            vec![format!(
+                "`{path}` is read live at each run and no copy is kept; {snapshot}."
+            )]
         }
-        if opendal && OPENDAL_SCHEMES.contains(&scheme) {
-            fetches.push("`opendal_fetch`");
-        }
-        let snapshot = if !fetches.is_empty() {
-            format!(
-                "for a snapshot, fetch it with {} and read the file the fetch writes",
-                fetches.join(" or ")
-            )
-        } else if OPENDAL_ONLY_SCHEMES.contains(&scheme) {
-            "for a snapshot, a copy needs a build of arc with the `opendal` feature, whose \
-             `opendal_fetch` fetches it"
-                .to_string()
-        } else {
-            "no fetch arc holds reaches its scheme, so there is no snapshot to read instead"
-                .to_string()
-        };
-        return vec![format!(
-            "`{path}` is read live at each run and no copy is kept; {snapshot}."
-        )];
-    }
-    if scheme.is_some() || path.starts_with('~') || leaves_the_folder(path) {
-        return vec![format!(
+        PathPlace::Outside => vec![format!(
             "`{path}` is outside the Protocol's folder, so the step works on this machine only."
-        )];
+        )],
+        PathPlace::Inside => Vec::new(),
     }
-    Vec::new()
 }
 
 /// What is said of a file-writing sink step once it is recorded: that its
 /// `path` is a remote address written when the Protocol runs (and not during
 /// preview), when it is a URL of any scheme other than `file` (see
-/// [`is_remote`](crate::asset_kind::is_remote)); or that it sits outside the
-/// Protocol's folder and will not travel if the Protocol is shared, when it is
-/// absolute, opens with `~` or `file://` in any case, or leaves the folder
-/// through `..` once its components are normalised. Nothing for a portable
-/// relative path inside the folder. Neither is a refusal.
+/// [`path_place`]); or that it sits outside the Protocol's folder and will not
+/// travel if the Protocol is shared, when it is absolute, opens with `~` or
+/// `file://` in any case, or leaves the folder through `..` once its components
+/// are normalised. Nothing for a portable relative path inside the folder.
+/// Neither is a refusal.
 #[allow(dead_code)] // Used by file-writing sink operations in follow-up tasks and unit tests.
 pub(crate) fn sink_path_notes(
     arguments: &serde_json::Map<String, serde_json::Value>,
@@ -8990,21 +9013,15 @@ pub(crate) fn sink_path_notes(
         .get("path")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    let scheme = path
-        .split_once("://")
-        .filter(|_| crate::asset_kind::is_remote(path))
-        .map(|(scheme, _)| scheme);
-    if scheme.is_some_and(|scheme| !scheme.eq_ignore_ascii_case("file")) {
-        return vec![format!(
+    match path_place(path) {
+        PathPlace::Remote(_) => vec![format!(
             "`{path}` is a remote address, written when the Protocol runs and not during preview."
-        )];
-    }
-    if scheme.is_some() || path.starts_with('~') || leaves_the_folder(path) {
-        return vec![format!(
+        )],
+        PathPlace::Outside => vec![format!(
             "`{path}` is outside the Protocol's folder, so it will not travel if the Protocol is shared."
-        )];
+        )],
+        PathPlace::Inside => Vec::new(),
     }
-    Vec::new()
 }
 
 /// Whether the relative or absolute `path` reaches outside the folder it is
@@ -19682,10 +19699,7 @@ steps:
 
     fn test_sink_outputs(recording: &Recording) -> Vec<DeclaredOutput> {
         let path = recording.text("path");
-        let is_file_scheme = path
-            .split_once("://")
-            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"));
-        let kind = if crate::asset_kind::is_remote(path) && !is_file_scheme {
+        let kind = if matches!(path_place(path), PathPlace::Remote(_)) {
             OutputKind::Url
         } else if recording.arguments.contains_key("partition_by") {
             OutputKind::Directory
