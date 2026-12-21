@@ -851,12 +851,26 @@ fn operation_update_handles_flow_mapping_dash_line_metadata_only_and_user_extens
     ]);
     assert!(rec.status.success());
 
-    // Add a user-declared extension (`httpfs`) alongside the operation's `delta`.
+    // Add a user-declared extension (`httpfs`) AFTER the operation's `delta`
+    // (`[delta, httpfs]`) so we also verify no-op / metadata updates preserve order.
     let with_user_ext = proto.manifest_text().replace(
         "    extensions:\n      - delta\n",
-        "    extensions:\n      - httpfs\n      - delta\n",
+        "    extensions:\n      - delta\n      - httpfs\n",
     );
     std::fs::write(proto.dir.join("arcform.yaml"), with_user_ext).unwrap();
+    let yaml_before_noop = proto.manifest_text();
+
+    // A no-op update must preserve `[delta, httpfs]` order and report `changed: false`.
+    let noop_ext = proto.arc(&["operation", "update", "--step", "ingest_data", "--json"]);
+    assert!(
+        noop_ext.status.success(),
+        "no-op update failed:\n{}",
+        String::from_utf8_lossy(&noop_ext.stderr)
+    );
+    let noop_json: Value = serde_json::from_slice(&noop_ext.stdout).unwrap();
+    assert_eq!(noop_json["changed"], false);
+    assert_eq!(noop_json["extensions"], json!(["delta", "httpfs"]));
+    assert_eq!(proto.manifest_text(), yaml_before_noop);
 
     // Update to `format=parquet`: removes operation-owned `delta` but preserves `httpfs`.
     let upd = proto.arc(&[
@@ -884,6 +898,62 @@ fn operation_update_handles_flow_mapping_dash_line_metadata_only_and_user_extens
         .unwrap();
     assert_eq!(step.extensions, vec!["httpfs"]);
     assert_eq!(step.secrets, vec!["prod_s3"]);
+
+    // 1b. Partial update omitting `--operation` merges per-field over the recorded
+    // spec: passing only `--arg where=...` keeps `on: orders`, and passing only
+    // `--on` keeps recorded arguments.
+    let rec_filter = proto.arc(&[
+        "operation",
+        "record",
+        "filter-rows",
+        "--on",
+        "orders",
+        "--name",
+        "big_orders",
+        "--arg",
+        "where=amount > 100",
+    ]);
+    assert!(rec_filter.status.success());
+
+    let arg_only = proto.arc(&[
+        "operation",
+        "update",
+        "--step",
+        "big_orders",
+        "--arg",
+        "where=amount > 200",
+        "--json",
+    ]);
+    assert!(
+        arg_only.status.success(),
+        "arg-only partial update failed:\n{}",
+        String::from_utf8_lossy(&arg_only.stderr)
+    );
+    assert!(
+        proto
+            .model_text("big_orders")
+            .contains("FROM orders\nWHERE amount > 200;")
+    );
+
+    let on_only = proto.arc(&[
+        "operation",
+        "update",
+        "--step",
+        "big_orders",
+        "--on",
+        "ingest_data",
+        "--json",
+    ]);
+    assert!(
+        on_only.status.success(),
+        "on-only partial update failed:\n{}",
+        String::from_utf8_lossy(&on_only.stderr)
+    );
+    assert!(
+        proto
+            .model_text("big_orders")
+            .contains("FROM ingest_data\nWHERE amount > 200;")
+    );
 
     // 2. Metadata-only update (omitting --operation/--on/--arg) clears secrets in place
     // without touching the generated SQL.

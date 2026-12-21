@@ -1241,22 +1241,30 @@ pub enum OperationCmd {
         #[arg(long)]
         step: String,
 
-        /// The SQL operation's long name. Omit to keep the step's currently
-        /// recorded operation.
+        /// The SQL operation's long name. Pass `--operation` to replace the
+        /// full operation specification (`--on`/`--read` and `--arg`); omit it
+        /// to keep the recorded operation and update only the supplied fields.
         #[arg(long)]
         operation: Option<String>,
 
         /// The table the operation is applied to, one a step ahead of `--step`
-        /// makes: shorthand for `--read table=TABLE`.
+        /// makes: shorthand for `--read table=TABLE`. Required when
+        /// `--operation` is given and reads a `table` role; when `--operation`
+        /// is omitted, omitting both `--on` and `--read` keeps the recorded
+        /// reads.
         #[arg(long)]
         on: Option<String>,
 
         /// A table the operation reads, by the role it plays (repeatable).
-        /// Format: ROLE=TABLE.
+        /// Format: ROLE=TABLE. When `--operation` is omitted, omitting both
+        /// `--on` and `--read` keeps the recorded reads.
         #[arg(long = "read", value_name = "ROLE=TABLE")]
         reads: Vec<String>,
 
-        /// An argument of the operation (repeatable). Format: KEY=VALUE.
+        /// An argument of the operation (repeatable). Format: KEY=VALUE. When
+        /// `--operation` is given, replaces the recorded arguments in full;
+        /// when `--operation` is omitted, overlays these keys onto the
+        /// recorded arguments.
         #[arg(long = "arg", value_name = "KEY=VALUE")]
         args: Vec<String>,
 

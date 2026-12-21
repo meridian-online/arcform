@@ -10641,27 +10641,34 @@ fn update_operation_with_catalogue(
         )));
     }
 
-    // When none of operation/on/reads/arguments were provided, keep the recorded
-    // operation spec so callers can update only secrets or description cleanly.
-    let use_recorded_spec = request.long_name.is_none()
-        && request.on.is_none()
-        && request.reads.is_empty()
-        && request.arguments.is_empty();
-    let (target_long_name, target_on, target_reads, target_arguments) = if use_recorded_spec {
-        (
-            parsed.long_name.as_str(),
-            parsed.on.as_deref(),
-            &parsed.reads,
-            &parsed.arguments,
-        )
-    } else {
-        (
-            request.long_name.unwrap_or(parsed.long_name.as_str()),
-            request.on,
-            request.reads,
-            request.arguments,
-        )
-    };
+    // When `request.long_name` is supplied, treat the request as a full
+    // replacement of the operation specification (`operation`, `on`, `reads`,
+    // `arguments`) so callers can switch operations or clear optional
+    // arguments deterministically. When `request.long_name` is omitted, keep
+    // the recorded operation and merge only the supplied fields (`on`/`reads`
+    // replaced if either is supplied, otherwise kept; `arguments` keys
+    // overlaid onto the recorded arguments).
+    let merged_arguments: serde_json::Map<String, serde_json::Value>;
+    let (target_long_name, target_on, target_reads, target_arguments) =
+        if let Some(long_name) = request.long_name {
+            (long_name, request.on, request.reads, request.arguments)
+        } else {
+            let (on, reads) = if request.on.is_none() && request.reads.is_empty() {
+                (parsed.on.as_deref(), &parsed.reads)
+            } else {
+                (request.on, request.reads)
+            };
+            merged_arguments = if request.arguments.is_empty() {
+                parsed.arguments.clone()
+            } else {
+                let mut merged = parsed.arguments.clone();
+                for (k, v) in request.arguments {
+                    merged.insert(k.clone(), v.clone());
+                }
+                merged
+            };
+            (parsed.long_name.as_str(), on, reads, &merged_arguments)
+        };
     let Some(op) = catalogue.iter().find(|op| op.long_name == target_long_name) else {
         return Err(not_held(target_long_name));
     };
@@ -10678,19 +10685,19 @@ fn update_operation_with_catalogue(
         }
     }
 
-    // Sync `step.extensions`: remove only extensions contributed by the previous
-    // generated operation and add the new operation's required extensions,
-    // preserving any user-declared extensions outside the operation's set.
+    // Sync `step.extensions` while preserving existing order: keep every
+    // existing entry that is either user-declared or still required by the
+    // updated model, then append any newly required extensions not yet listed.
     let prev_op_exts = recorded_operation_extensions(&current, step_name, catalogue);
     let mut synced_extensions: Vec<String> = existing
         .extensions
         .iter()
-        .filter(|ext| !prev_op_exts.contains(ext))
+        .filter(|ext| !prev_op_exts.contains(ext) || built.extensions.contains(ext))
         .cloned()
         .collect();
-    for ext in built.extensions {
-        if !synced_extensions.contains(&ext) {
-            synced_extensions.push(ext);
+    for ext in &built.extensions {
+        if !synced_extensions.contains(ext) {
+            synced_extensions.push(ext.clone());
         }
     }
     crate::manifest::validate_step_extensions(
@@ -10777,8 +10784,13 @@ fn update_operation_with_catalogue(
     if manifest_changed
         && let Err(e) = crate::history::edit_spec_with_history(dir, &manifest_edits, history)
     {
-        if sql_changed {
-            let _ = write_atomic(&sql_abs, current.as_bytes());
+        if sql_changed
+            && let Err(restore_err) = replace_file_with_history(&sql_abs, &current, history)
+        {
+            return Err(Error::Io(std::io::Error::other(format!(
+                "{e}; rollback of {} also failed: {restore_err}",
+                sql_abs.display()
+            ))));
         }
         return Err(e);
     }

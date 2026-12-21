@@ -2455,24 +2455,18 @@ pub(crate) fn step_operator_update_edits(
     let mut named_with = step_path.clone();
     named_with.push(PathPart::Key("with".to_string()));
 
-    let mut resolved_desc = resolved_step.clone();
-    resolved_desc.push(PathPart::Key("description".to_string()));
-    let mut named_desc = step_path.clone();
-    named_desc.push(PathPart::Key("description".to_string()));
-
     let doc = parse(text)?;
     let step_feature = doc
         .query_exact(&route_of(&resolved_step))
         .map_err(|e| target_err(&step_path, e))?
         .ok_or_else(|| target_err(&step_path, "step mapping has no value"))?;
+    let step_kind = step_feature.kind();
 
     let has_with = doc.query_exists(&route_of(&resolved_with));
     let with_is_bare = has_with && matches!(doc.query_exact(&route_of(&resolved_with)), Ok(None));
-    let has_desc = doc.query_exists(&route_of(&resolved_desc));
-    let desc_is_bare = has_desc && matches!(doc.query_exact(&route_of(&resolved_desc)), Ok(None));
 
     let mut edits = Vec::new();
-    match step_feature.kind() {
+    match step_kind {
         yamlpath::FeatureKind::FlowMapping => {
             let flow = serde_json::to_string(with).map_err(|e| {
                 target_err(
@@ -2495,39 +2489,6 @@ pub(crate) fn step_operator_update_edits(
                     key: "with".to_string(),
                     value: flow,
                 });
-            }
-            match description {
-                StepDescriptionEdit::Keep => {}
-                StepDescriptionEdit::Set { flow: scalar, .. } => {
-                    if has_desc {
-                        edits.push(SpecEdit::Replace {
-                            path: named_desc,
-                            value: if desc_is_bare {
-                                format!(" {scalar}")
-                            } else {
-                                scalar.to_string()
-                            },
-                        });
-                    } else {
-                        edits.push(SpecEdit::Add {
-                            path: step_path,
-                            key: "description".to_string(),
-                            value: scalar.to_string(),
-                        });
-                    }
-                }
-                StepDescriptionEdit::Clear => {
-                    if has_desc {
-                        edits.push(SpecEdit::Replace {
-                            path: named_desc,
-                            value: if desc_is_bare {
-                                " null".to_string()
-                            } else {
-                                "null".to_string()
-                            },
-                        });
-                    }
-                }
             }
         }
         yamlpath::FeatureKind::BlockMapping => {
@@ -2585,52 +2546,6 @@ pub(crate) fn step_operator_update_edits(
                     });
                 }
             }
-            match description {
-                StepDescriptionEdit::Keep => {}
-                StepDescriptionEdit::Set { block: scalar, .. } => {
-                    if has_desc {
-                        edits.push(SpecEdit::Replace {
-                            path: named_desc,
-                            value: if desc_is_bare {
-                                format!(" {scalar}")
-                            } else {
-                                scalar.to_string()
-                            },
-                        });
-                    } else {
-                        edits.push(SpecEdit::Add {
-                            path: step_path,
-                            key: "description".to_string(),
-                            value: scalar.to_string(),
-                        });
-                    }
-                }
-                StepDescriptionEdit::Clear => {
-                    if has_desc {
-                        let on_dash_line = doc
-                            .query_key_only(&route_of(&resolved_desc))
-                            .ok()
-                            .is_some_and(|key| {
-                                let anchor = key.location.byte_span.0;
-                                let prefix = &text[line_start(text, anchor)..anchor];
-                                let stripped = prefix.trim_start_matches(' ');
-                                stripped == "- " || stripped == "-"
-                            });
-                        if on_dash_line {
-                            edits.push(SpecEdit::Replace {
-                                path: named_desc,
-                                value: if desc_is_bare {
-                                    " null".to_string()
-                                } else {
-                                    "null".to_string()
-                                },
-                            });
-                        } else {
-                            edits.push(SpecEdit::Delete { path: named_desc });
-                        }
-                    }
-                }
-            }
         }
         other => {
             return Err(target_err(
@@ -2639,6 +2554,15 @@ pub(crate) fn step_operator_update_edits(
             ));
         }
     }
+    push_step_description_edits(
+        &mut edits,
+        text,
+        &doc,
+        &step_path,
+        &resolved_step,
+        step_kind,
+        description,
+    );
     Ok(edits)
 }
 

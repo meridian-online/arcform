@@ -860,10 +860,10 @@ fn operation_update_schema() -> Value {
         "type": "object",
         "properties": {
             "step": { "type": "string", "description": "The existing generated SQL operation step's name." },
-            "operation": { "type": "string", "description": "The SQL operation's long name. Omit to keep the step's currently recorded operation." },
-            "on": { "type": "string", "description": "The table the operation is applied to, one a step ahead of `step` makes: shorthand for `reads.table`." },
-            "reads": { "type": "object", "description": "Each role the operation reads to a table name or a list of names; `table` may be given as `on` instead.", "additionalProperties": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] } },
-            "arguments": { "type": "object", "description": "The operation's updated arguments." },
+            "operation": { "type": "string", "description": "The SQL operation's long name. Pass `operation` to replace the full operation specification (`on`, `reads`, `arguments`); omit it to keep the recorded operation and update only the supplied fields." },
+            "on": { "type": "string", "description": "The table the operation is applied to, one a step ahead of `step` makes: shorthand for `reads.table`. When `operation` is omitted, omitting both `on` and `reads` preserves the recorded reads." },
+            "reads": { "type": "object", "description": "Each role the operation reads to a table name or a list of names; `table` may be given as `on` instead. When `operation` is omitted, omitting both `on` and `reads` preserves the recorded reads.", "additionalProperties": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] } },
+            "arguments": { "type": "object", "description": "Updated operation arguments. Replaces recorded arguments in full when `operation` is supplied; overlays onto recorded arguments when `operation` is omitted." },
             "secrets": {
                 "type": ["array", "null"],
                 "items": { "type": "string" },
