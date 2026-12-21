@@ -2797,14 +2797,17 @@ mod tests {
         check("without the partial label", "PASS (PARTIAL)" not in out and "::warning" not in out, out[-1500:])
 
 
-@case("END TO END: staged execution kills via unit, rebuilt binary, and unrelated integration tests")
+@case("END TO END: staged execution kills via unit, rebuilt binary, batched integration, bin and doc tests")
 def _() -> None:
-    # A multi-module crate with a binary and an unchanged, unrelated integration
-    # test.  Proves staged execution:
+    # A multi-module crate with a binary (carrying its own unit test), a
+    # runnable doctest, and two unchanged, unrelated integration tests that run
+    # together in a Stage 4 batch.  Proves staged execution:
     #   - kills unit-tested code inside its module's `--lib` stage,
     #   - rebuilds the binary before `--lib` so a unit test spawning the binary
     #     sees the mutation (never a stale baseline or prior-mutant executable),
-    #   - still falls through to unrelated integration tests before SURVIVED,
+    #   - identifies the exact killing integration target inside a multi-test
+    #     batch (requiring Cargo's stderr banners to stay interleaved with stdout),
+    #   - still runs bin unit tests and doctests before declaring SURVIVED,
     #   - still detects and probes an UNPINNED survivor.
     manifest = """[package]
 name = "stagedfixture"
@@ -2827,8 +2830,22 @@ mod tests {
     main_rs = """fn main() {
     println!("{},{}", stagedfixture::alpha::bin_pinned(0), stagedfixture::alpha::bin_pinned(5));
 }
+
+#[cfg(test)]
+mod bin_tests {
+    #[test]
+    fn bin_unit_holds_bin_unit_pinned() {
+        assert_eq!(stagedfixture::alpha::bin_unit_pinned(0), 55);
+        assert_eq!(stagedfixture::alpha::bin_unit_pinned(3), 3);
+    }
+}
 """
-    unrelated_test = """#[test]
+    unrelated_y = """#[test]
+fn y_passes_always() {
+    assert_eq!(stagedfixture::beta::other(2), 3);
+}
+"""
+    unrelated_z = """#[test]
 fn z_holds_integration_pinned() {
     assert_eq!(stagedfixture::alpha::integration_pinned(0), 77);
     assert_eq!(stagedfixture::alpha::integration_pinned(3), 3);
@@ -2836,7 +2853,9 @@ fn z_holds_integration_pinned() {
 """
     alpha_base = """pub fn unit_pinned(n: usize) -> usize { n }
 pub fn bin_pinned(n: usize) -> usize { n }
+pub fn bin_unit_pinned(n: usize) -> usize { n }
 pub fn integration_pinned(n: usize) -> usize { n }
+pub fn doc_pinned(n: usize) -> usize { n }
 pub fn unpinned_alpha(n: usize) -> usize { n }
 """
     alpha_changed = """pub fn unit_pinned(n: usize) -> usize {
@@ -2853,9 +2872,27 @@ pub fn bin_pinned(n: usize) -> usize {
     n
 }
 
+pub fn bin_unit_pinned(n: usize) -> usize {
+    if n == 0 {
+        return 55;
+    }
+    n
+}
+
 pub fn integration_pinned(n: usize) -> usize {
     if n == 0 {
         return 77;
+    }
+    n
+}
+
+/// ```
+/// assert_eq!(stagedfixture::alpha::doc_pinned(0), 88);
+/// assert_eq!(stagedfixture::alpha::doc_pinned(2), 2);
+/// ```
+pub fn doc_pinned(n: usize) -> usize {
+    if n == 0 {
+        return 88;
     }
     n
 }
@@ -2904,7 +2941,8 @@ mod tests {
         (root / "src" / "beta.rs").write_text(beta_rs)
         (root / "src" / "main.rs").write_text(main_rs)
         (root / "src" / "alpha.rs").write_text(alpha_base)
-        (root / "tests" / "unrelated_z.rs").write_text(unrelated_test)
+        (root / "tests" / "unrelated_y.rs").write_text(unrelated_y)
+        (root / "tests" / "unrelated_z.rs").write_text(unrelated_z)
         env = {
             **os.environ,
             "GIT_AUTHOR_NAME": "selftest",
@@ -2920,18 +2958,22 @@ mod tests {
         check("exit 1 for the unpinned function", code == 1, f"exit {code}\n{out[-3000:]}")
         check("unit_pinned is KILLED", tier_of(out, "unit_pinned") == "KILLED", out[-3000:])
         check("bin_pinned is KILLED via fresh binary", tier_of(out, "bin_pinned") == "KILLED", out[-3000:])
+        check("bin_unit_pinned is KILLED via --bins", tier_of(out, "bin_unit_pinned") == "KILLED", out[-3000:])
         check(
             "integration_pinned is KILLED by unrelated_z",
             tier_of(out, "integration_pinned") == "KILLED",
             out[-3000:],
         )
+        check("doc_pinned is KILLED via --doc", tier_of(out, "doc_pinned") == "KILLED", out[-3000:])
         check(
             "unpinned_alpha is still UNPINNED",
             tier_of(out, "unpinned_alpha") == "UNPINNED",
             out[-3000:],
         )
-        check("verbose log shows module-scoped lib stage", "lib:alpha::" in out, out[:2000])
-        check("verbose log shows integration fallback stage", "test:unrelated_z" in out, out[:2000])
+        check("verbose log shows module-scoped lib stage", "lib:alpha::" in out, out[:2500])
+        check("verbose log shows exact batched integration target", "test:unrelated_z" in out, out[:2500])
+        check("verbose log shows bin unit-test stage", ", bins)" in out, out[:2500])
+        check("verbose log shows doctest stage", ", doc)" in out, out[:2500])
 
 
 @case("END TO END: a red baseline is a setup error, not a report")

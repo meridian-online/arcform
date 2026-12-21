@@ -2141,7 +2141,10 @@ def run_suite(root: Path, command: list[str], timeout: int | float) -> SuiteRun:
                 command,
                 cwd=root,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                # Merge stderr into stdout so Cargo's `Running ...` / `Doc-tests`
+                # banners stay interleaved with each test binary's `running` and
+                # `test result:` lines in chronological order.
+                stderr=subprocess.STDOUT,
                 text=True,
                 errors="replace",
                 env=scratch_environment(home),
@@ -2150,27 +2153,26 @@ def run_suite(root: Path, command: list[str], timeout: int | float) -> SuiteRun:
         except OSError as exc:
             raise Harness(f"could not start {command[0]}: {exc}") from exc
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
+            stdout, _ = proc.communicate(timeout=timeout)
             code = proc.returncode
             timed_out = False
         except subprocess.TimeoutExpired:
             _kill_group(proc)
             try:
-                stdout, stderr = proc.communicate(timeout=AFTER_KILL_SECONDS)
+                stdout, _ = proc.communicate(timeout=AFTER_KILL_SECONDS)
             except subprocess.TimeoutExpired as late:
                 # A descendant that made its own process group outlives the
-                # kill and can hold the pipes open; keep what arrived and stop.
-                stdout, stderr = _as_text(late.stdout), _as_text(late.stderr)
-                for pipe in (proc.stdout, proc.stderr):
-                    if pipe is not None:
-                        pipe.close()
+                # kill and can hold the pipe open; keep what arrived and stop.
+                stdout = _as_text(late.stdout)
+                if proc.stdout is not None:
+                    proc.stdout.close()
                 proc.wait()
             code = 124
             timed_out = True
         finally:
             # A test may leave a process behind even on a pass or a failure.
             _kill_group(proc)
-        out = (stdout or "") + (stderr or "")
+        out = stdout or ""
     finally:
         remove_scratch_home(home)
     seconds = time.monotonic() - started
