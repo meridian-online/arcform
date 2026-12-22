@@ -271,7 +271,7 @@ pub struct ProtocolInfo {
     /// `<namespace>/<name>@<version>`: what `arc run --protocol-ref` was given, or the entry
     /// and version `arc registry run` resolved. Absent for a run given no address, and in a
     /// record written before this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
 }
 
@@ -2497,7 +2497,13 @@ steps:
     #[test]
     fn a_protocol_ref_names_a_namespace_a_name_and_a_full_commit() {
         let commit = "0123456789abcdef0123456789abcdef01234567";
-        for good in ["gleif/lei", "test/open-dataset-tools", "m_a_p/x.y"] {
+        let longest = format!("gleif/{}", "a".repeat(100));
+        for good in [
+            "gleif/lei",
+            "test/open-dataset-tools",
+            "m_a_p/x.y",
+            &longest,
+        ] {
             let text = format!("{good}@{commit}");
             assert_eq!(published_protocol_ref(&text), Ok(text.clone()));
         }
@@ -2512,6 +2518,11 @@ steps:
             format!("../lei@{commit}"),
             format!("gleif/a..b@{commit}"),
             format!("gleif/@{commit}"),
+            format!("gleif/.lei@{commit}"),
+            format!("gleif/l ei@{commit}"),
+            format!("gleif/{}@{commit}", "a".repeat(101)),
+            format!("gleif/lei@{commit}0"),
+            format!("gleif/lei@{}", "g".repeat(40)),
             format!("gleif/lei@{commit}\n"),
             format!("https://user:pw@forge/gleif/lei@{commit}"),
         ] {
