@@ -202,12 +202,21 @@ fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
 /// asked twice: before a missing folder is made, so a refusal creates nothing, and of
 /// the place that was opened, which may have changed since.
 fn bind(dir: &Path, path: &Path) -> Result<(BoundDir, OsString)> {
+    bind_unless(dir, path, |path| replace_fault(dir, path))
+}
+
+/// [`bind`], asking `fault_with` why a file may not be replaced.
+fn bind_unless(
+    dir: &Path,
+    path: &Path,
+    fault_with: impl Fn(&Path) -> Result<Option<ReplaceFault>>,
+) -> Result<(BoundDir, OsString)> {
     let refuse = |why: &str| crate::record::refused(format!("{} {why}", path.display()));
     let outside = || refuse("is outside the Protocol folder; arc does not write it");
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(outside());
     };
-    let check = |path: &Path| match replace_fault(dir, path)? {
+    let check = |path: &Path| match fault_with(path)? {
         None => Ok(()),
         Some(ReplaceFault::Outside) => Err(outside()),
         Some(ReplaceFault::Protected(own)) => Err(refuse(&format!(
@@ -563,6 +572,39 @@ pub(crate) fn move_panels(dir: &Path, history: &LocalHistory) -> Result<Vec<(Pat
     Ok(moves)
 }
 
+/// Roll the file at `path` back to the state entry `id` of its history recorded, and
+/// return that text and whether a file was there to replace. The text being replaced is
+/// kept first, and no save is added, as [`LocalHistory::restore_for_file`] does it.
+///
+/// Refused as [`replace_fault`] describes, except that a spec may be restored under its
+/// own name: its history holds specs. A file a spec links to is refused still, since its
+/// history holds what it was under the name given.
+pub(crate) fn restore_file_with_history(
+    dir: &Path,
+    path: &Path,
+    id: &str,
+    history: &LocalHistory,
+) -> Result<(String, bool)> {
+    let text = history.read_for_file(path, id)?;
+    let (folder, name) = bind_unless(dir, path, |path| {
+        Ok(replace_fault(dir, path)?.filter(|fault| {
+            *fault == ReplaceFault::Outside
+                || path.file_name() != Some(OsStr::new(MANIFEST_FILENAME))
+        }))
+    })?;
+    let path = folder.path().join(&name);
+    let current = current_text(dir, &folder, &name)?;
+    let held = match &current {
+        Some(current) => history.checkpoint_held_for_file(&path, current)?,
+        None => None,
+    };
+    folder.replace(&name, text.as_bytes())?;
+    if let Some(held) = held {
+        held.land();
+    }
+    Ok((text, current.is_some()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,6 +727,77 @@ mod tests {
             Some(ReplaceFault::Outside)
         );
         assert_eq!(fs::read_to_string(dir.join("inside.yaml")).unwrap(), "kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_does_not_write_over_a_spec_behind_a_link_or_outside_the_folder() {
+        let restore = |dir: &Path, file: &str, id: &str, history: &LocalHistory| {
+            crate::cli::history_restore_files(dir, Some(Path::new(file)), id, history)
+        };
+        // The file had a history of its own before the spec became a link to it.
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = spec_behind(root.path(), "checks/q.sql");
+        let path = dir.join("checks/q.sql");
+        let id = history
+            .record_save_for_file(&path, "SELECT 1")
+            .unwrap()
+            .unwrap()
+            .id;
+        let err = restore(&dir, "checks/q.sql", &id, &history)
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(err.contains("a Protocol's arcform.yaml"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), SPEC);
+        assert_eq!(history.entries_for_file(&path).unwrap().len(), 1);
+
+        // A linked folder outside whose file links back in.
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        let away = root.path().join("away");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&away).unwrap();
+        fs::write(dir.join(MANIFEST_FILENAME), SPEC).unwrap();
+        fs::write(dir.join("inside.sql"), "kept").unwrap();
+        std::os::unix::fs::symlink(dir.join("inside.sql"), away.join("q.sql")).unwrap();
+        std::os::unix::fs::symlink(&away, dir.join("checks")).unwrap();
+        let history = LocalHistory::at_root(root.path().join("history"));
+        let id = history
+            .record_save_for_file(&dir.join("checks/q.sql"), "SELECT 1")
+            .unwrap()
+            .unwrap()
+            .id;
+        assert!(restore(&dir, "checks/q.sql", &id, &history).is_err());
+        assert!(away.join("q.sql").is_symlink());
+        assert_eq!(fs::read_to_string(dir.join("inside.sql")).unwrap(), "kept");
+    }
+
+    #[test]
+    fn a_restore_by_name_writes_a_nested_spec_and_a_file_that_is_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        fs::create_dir_all(dir.join("child")).unwrap();
+        fs::write(dir.join(MANIFEST_FILENAME), "name: p\nsteps: []\n").unwrap();
+        fs::write(dir.join("child/arcform.yaml"), "name: now\nsteps: []\n").unwrap();
+        let history = LocalHistory::at_root(root.path().join("history"));
+        for (file, text, there) in [
+            ("child/arcform.yaml", "name: then\nsteps: []\n", true),
+            ("gone.sql", "SELECT 1", false),
+        ] {
+            let path = dir.join(file);
+            let id = history
+                .record_save_for_file(&path, text)
+                .unwrap()
+                .unwrap()
+                .id;
+            let (_, replaced) = restore_file_with_history(&dir, &path, &id, &history).unwrap();
+            assert_eq!(replaced, there, "{file}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text, "{file}");
+            // The text replaced was kept, and the restore added no save.
+            let kept = if there { 2 } else { 1 };
+            assert_eq!(history.entries_for_file(&path).unwrap().len(), kept);
+        }
     }
 
     #[cfg(unix)]

@@ -2357,8 +2357,8 @@ pub(crate) fn history_restore_files(
         }
         Some(file) => {
             let path = history_file(dir, file)?;
-            let replaced = path.exists();
-            let text = history.restore_for_file(&path, id)?;
+            let (text, replaced) =
+                crate::protocol_files::restore_file_with_history(dir, &path, id, history)?;
             (path, replaced, text)
         }
     };
