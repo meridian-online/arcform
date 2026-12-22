@@ -309,6 +309,37 @@ pub(crate) fn deepest_existing_canonical(path: &Path) -> Option<(PathBuf, PathBu
     None
 }
 
+/// The canonical place `path` leads to, whether or not a file is there: links are
+/// followed to the end, a dangling one to where its file would be. `None` when the links
+/// loop or no part of `path` exists.
+pub(crate) fn place_led_to(path: &Path) -> Option<PathBuf> {
+    /// As many links as Linux follows before it calls them a loop.
+    const MAX_LINKS: usize = 40;
+
+    if let Ok(place) = std::fs::canonicalize(path) {
+        return Some(place);
+    }
+    let mut at = path.to_path_buf();
+    for _ in 0..=MAX_LINKS {
+        let name = at.file_name()?.to_os_string();
+        let (mut place, missing) = deepest_existing_canonical(at.parent()?)?;
+        for component in missing.components() {
+            match component {
+                Component::ParentDir => {
+                    place.pop();
+                }
+                Component::CurDir => {}
+                other => place.push(other),
+            }
+        }
+        match std::fs::read_link(place.join(&name)) {
+            Ok(target) => at = place.join(target),
+            Err(_) => return Some(place.join(name)),
+        }
+    }
+    None
+}
+
 /// Canonicalise `path` (up to its deepest existing ancestor) and verify it remains inside `root`.
 pub(crate) fn canonicalize_inside(root: &Path, path: &Path) -> Result<PathBuf> {
     if path.as_os_str().is_empty() {

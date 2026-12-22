@@ -173,6 +173,12 @@ impl BoundDir {
         if create {
             std::fs::create_dir_all(&path)?;
         }
+        if !std::fs::metadata(&path)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("{}: not a directory", path.display()),
+            ));
+        }
         Ok(Self { path })
     }
 

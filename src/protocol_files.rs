@@ -155,7 +155,8 @@ const PROTECTED: [&str; 3] = [
 
 /// The name of the spec or version log `path` would write over, if any: by its own
 /// name, by the name it resolves to, or by being what the spec or a version log of
-/// `dir`, of the Protocol nearest `path` or of any Protocol under `dir` links to.
+/// `dir`, of the Protocol nearest `path` or of any Protocol under `dir` links to. A file
+/// not yet there counts, since writing it would give a dangling link its file.
 fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
     let named = |p: &Path| {
         let name = p.file_name()?.to_str()?;
@@ -164,7 +165,7 @@ fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
     if let Some(own) = named(path) {
         return Some(own);
     }
-    let file = fs::canonicalize(path).ok()?;
+    let file = crate::subflow::place_led_to(path)?;
     if let Some(own) = named(&file) {
         return Some(own);
     }
@@ -706,6 +707,43 @@ mod tests {
             // A file beside it that nothing links to is still written.
             replace_file(&dir, &dir.join("checks/other.sql"), b"x").unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_a_dangling_spec_link_leads_to_is_not_created() {
+        // A nested spec links to a file, or a folder, that is not there yet.
+        for missing in ["checks/q.sql", "fresh/q.sql"] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("p");
+            fs::create_dir_all(dir.join("child")).unwrap();
+            fs::create_dir_all(dir.join("checks")).unwrap();
+            fs::write(dir.join(MANIFEST_FILENAME), SPEC).unwrap();
+            let link = dir.join("child").join(MANIFEST_FILENAME);
+            std::os::unix::fs::symlink(Path::new("..").join(missing), &link).unwrap();
+            let path = dir.join(missing);
+            assert_eq!(
+                replace_fault(&dir, &path).unwrap(),
+                Some(ReplaceFault::Protected(MANIFEST_FILENAME)),
+                "{missing}"
+            );
+            assert!(replace_file(&dir, &path, b"x").is_err());
+            assert!(!path.exists());
+            assert!(!dir.join("fresh").exists());
+        }
+
+        // The Protocol's own spec links to a file that was deleted, then restored.
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = spec_behind(root.path(), "checks/q.sql");
+        let path = dir.join("checks/q.sql");
+        let id = history
+            .record_save_for_file(&path, "SELECT 1")
+            .unwrap()
+            .unwrap()
+            .id;
+        fs::remove_file(&path).unwrap();
+        assert!(restore_file_with_history(&dir, &path, &id, &history).is_err());
+        assert!(!path.exists());
     }
 
     #[cfg(unix)]

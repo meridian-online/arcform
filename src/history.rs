@@ -294,12 +294,11 @@ fn is_plain_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
 }
 
-/// Whether both paths resolve to one place. False when either resolves to none.
+/// Whether both paths lead to one place, whether or not a file is there yet: a link
+/// to a file not yet written is that file once something writes it.
 pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+    let place = crate::subflow::place_led_to;
+    place(a).is_some_and(|a| place(b) == Some(a))
 }
 
 /// The lines of the version history of `folder`: those of the file under its name,
@@ -380,7 +379,8 @@ pub(crate) fn read_versions_text(
 fn rename_old_versions_file(folder: &Path) -> std::io::Result<()> {
     let current = folder.join(VERSIONS_FILENAME);
     let old = folder.join(OLD_VERSIONS_FILENAME);
-    if !is_plain_file(&old) || same_file(&folder.join(MANIFEST_FILENAME), &old) {
+    let spec = folder.join(MANIFEST_FILENAME);
+    if !is_plain_file(&old) || same_file(&spec, &old) || same_file(&spec, &current) {
         return Ok(());
     }
     #[cfg(unix)]
@@ -1962,6 +1962,30 @@ mod tests {
                 "{name}"
             );
             assert!(manifest.is_symlink(), "{name}");
+        }
+    }
+
+    /// The spec is a link to a log not yet written: making the log would make it the
+    /// spec.
+    #[cfg(unix)]
+    #[test]
+    fn no_log_is_made_where_a_dangling_spec_link_leads() {
+        for with_old in [false, true] {
+            let (tmp, history) = store();
+            let dir = tmp.path().join("p");
+            std::fs::create_dir_all(&dir).unwrap();
+            let manifest = dir.join(MANIFEST_FILENAME);
+            std::os::unix::fs::symlink(VERSIONS_FILENAME, &manifest).unwrap();
+            let old = dir.join(OLD_VERSIONS_FILENAME);
+            if with_old {
+                std::fs::write(&old, "{\"old\":true}\n").unwrap();
+            }
+            history
+                .record_save_for_file(&manifest, "name: p\n")
+                .unwrap();
+            assert!(!dir.join(VERSIONS_FILENAME).exists());
+            assert!(manifest.is_symlink());
+            assert_eq!(old.exists(), with_old);
         }
     }
 
