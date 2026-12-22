@@ -154,7 +154,10 @@ fn a_failed_render_says_why_and_leaves_no_earlier_picture() {
     let out = render(dir.path(), &bin, &["charts/trips.yaml"]);
     assert!(!out.status.success(), "{out:?}");
     assert!(stderr(&out).contains("no GPU here"), "{out:?}");
-    assert!(!picture(dir.path(), "charts/trips-light.png").exists());
+    for theme in ["light", "dark"] {
+        let stale = picture(dir.path(), &format!("charts/trips-{theme}.png"));
+        assert!(!stale.exists(), "{}", stale.display());
+    }
 
     // Exiting 0 with nothing written is not a picture either.
     let bin = stand_in(tools.path(), THEMED, "exit 0");

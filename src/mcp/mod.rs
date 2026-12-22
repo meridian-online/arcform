@@ -193,8 +193,9 @@ impl Annotations {
         open_world: true,
         destructive: false,
     };
-    /// A tool that adds to the Protocol's folder, never replaces what is there, and
-    /// reaches nothing else.
+    /// A tool that adds to the Protocol's folder, never replaces what its author wrote
+    /// there, and reaches nothing else. It may replace its own derived output under
+    /// `build/.arcform/`, which the same call makes again.
     pub(crate) const WRITES: Annotations = Annotations {
         read_only: false,
         open_world: false,

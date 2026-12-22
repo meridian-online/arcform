@@ -105,13 +105,17 @@ fn render_with(bin: &str, dir: &Path, rel: &Path, themes: &[Theme]) -> Result<Re
         pictures: Vec::new(),
         warnings: Vec::new(),
     };
+    let place = |theme: Theme| renders.join(format!("{stem}-{}.png", theme.word()));
+    // Every theme asked for, before any is drawn: a render that fails partway
+    // must not leave an earlier picture to be taken for its own.
     for &theme in themes {
-        let out = renders.join(format!("{stem}-{}.png", theme.word()));
-        // A failed render must not leave the last one to be taken for it.
-        match fs::remove_file(&out) {
+        match fs::remove_file(place(theme)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
+    }
+    for &theme in themes {
+        let out = place(theme);
         let output = run(
             Command::new(bin)
                 .arg("export-png")
