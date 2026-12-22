@@ -765,7 +765,10 @@ jobs:
   # evidence of safety.
   mutation-coverage:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # The most the gate can take is 110 minutes: the baseline's limit (25), the mutation
+    # budget (10), and a mutant and its probe still running when the budget ends, each
+    # given 1.5 times the baseline (37.5). The rest is for the steps before it.
+    timeout-minutes: 120
     steps:
       # Full history: the gate diffs against the merge base with the target
       # branch, and a shallow clone has no merge base to find.
