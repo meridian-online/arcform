@@ -23,7 +23,7 @@ How a responder reads the selection depends on its kind:
 
 You decide which views drive and which respond. Usually the focal view drives; when the claim is about a category ("vans are the slow ones"), the bars of that category may lead and the distribution respond.
 
-**Colour.** For a magnitude, Brightfield's default is `viridis`; a single-hue ramp is also fine; never a rainbow such as `turbo`. Prefer `viridis`: a single-hue ramp whose dark end is near a dark background loses its top values. You cannot render the dashboard, so when you use a single-hue ramp, ask the user to check the largest values in Brightfield's dark mode. Colour a dimension of eight values or fewer by identity (see the limits below).
+**Colour.** For a magnitude, Brightfield's default is `viridis`; a single-hue ramp is also fine; never a rainbow such as `turbo`. Prefer `viridis`: a single-hue ramp whose dark end is near a dark background loses its top values. When you use a single-hue ramp, look for the largest values in the dark picture `chart_render` (`arc chart render`) returns; if this machine cannot draw it, ask the user to check them in Brightfield's dark mode. Colour a dimension of eight values or fewer by identity (see the limits below).
 
 ## The data's quality, beside the views
 
