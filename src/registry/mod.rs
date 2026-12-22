@@ -77,7 +77,7 @@ pub use index::{IndexEntry, Pillar, RegistryIndex};
 pub use resolve::{ResolvedEntry, VersionSpec, resolve};
 pub(crate) use run::handle_fetch;
 #[allow(unused_imports)]
-pub use run::{RunOptions, handle_list, handle_run, handle_show};
+pub use run::{PreparedRun, RunOptions, handle_list, handle_show, prepare_run};
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use transport::FixtureTransport;
