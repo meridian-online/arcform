@@ -1266,11 +1266,27 @@ fn build_assets(
         }
     }
 
+    let tilde_steps: BTreeSet<&str> = manifest
+        .steps
+        .iter()
+        .filter(|s| crate::runner::step_expands_tilde(s))
+        .map(|s| s.name.as_str())
+        .collect();
+    let home = crate::runner::process_home_dir();
+
     universe
         .iter()
         .map(|name| {
             let produced_by = producer.get(name).cloned();
             let consumed_by = consumers.get(name).cloned().unwrap_or_default();
+            let expand_tilde = producer
+                .get(name)
+                .map(|step_name| tilde_steps.contains(step_name.as_str()))
+                .unwrap_or_else(|| {
+                    consumed_by
+                        .iter()
+                        .any(|step_name| tilde_steps.contains(step_name.as_str()))
+                });
             // The kind carried from wherever this asset was declared — the producing
             // step's own `declared_kind` when there is a producer (the step that
             // wrote it knows best what it wrote), else any step that reads it (an
@@ -1315,13 +1331,23 @@ fn build_assets(
                 // A URL is not read from disk or the engine: no path, bytes or hash.
                 "remote" => (None, None, None, None),
                 "file" => {
-                    let full = dir.join(name);
-                    let (bytes, content_hash) = measure_file(&full);
+                    let (bytes, content_hash) = crate::runner::resolve_local_asset_path(
+                        dir,
+                        name,
+                        home.as_deref(),
+                        expand_tilde,
+                    )
+                    .map_or((None, None), |full| measure_file(&full));
                     (Some(name.clone()), bytes, None, content_hash)
                 }
                 "directory" => {
-                    let full = dir.join(name);
-                    let (bytes, content_hash) = measure_directory(&full);
+                    let (bytes, content_hash) = crate::runner::resolve_local_asset_path(
+                        dir,
+                        name,
+                        home.as_deref(),
+                        expand_tilde,
+                    )
+                    .map_or((None, None), |full| measure_directory(&full));
                     (Some(name.clone()), bytes, None, content_hash)
                 }
                 _ => {
@@ -3781,5 +3807,58 @@ steps:
         assert!(lines[0].contains("late_secret_67890"), "{}", lines[0]);
         assert!(!lines[1].contains("late_secret_67890"), "{}", lines[1]);
         assert!(lines[1].contains("***REDACTED***"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn build_assets_expands_tilde_for_sql_and_command_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(
+            r#"name: tilde_contract
+steps:
+  - name: op_step
+    op: parquet_export@1
+    with:
+      input: orders
+      dest: ~/op_out/orders.parquet
+  - name: sql_step
+    sql: models/export.sql
+"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("models")).unwrap();
+        std::fs::write(
+            dir.path().join("models/export.sql"),
+            "COPY orders TO '~/sql_out/orders.csv' (HEADER);\n",
+        )
+        .unwrap();
+        // Operator file lives literally under dir/~/op_out/orders.parquet.
+        let op_file = dir.path().join("~/op_out/orders.parquet");
+        std::fs::create_dir_all(op_file.parent().unwrap()).unwrap();
+        std::fs::write(&op_file, b"op-bytes").unwrap();
+
+        let graph = crate::asset::AssetGraph::build(&manifest, dir.path());
+        let assets = build_assets(&manifest, dir.path(), &graph, None);
+
+        let op_asset = assets
+            .iter()
+            .find(|a| a.name == "~/op_out/orders.parquet")
+            .expect("operator asset");
+        assert_eq!(op_asset.bytes, Some(8));
+        assert!(op_asset.content_hash.is_some());
+
+        // SQL output under ~/sql_out/orders.csv does not exist under dir or real HOME,
+        // and must NOT fall back to a literal file under dir/~/.
+        let literal_sql_file = dir.path().join("~/sql_out/orders.csv");
+        std::fs::create_dir_all(literal_sql_file.parent().unwrap()).unwrap();
+        std::fs::write(&literal_sql_file, b"stray-literal").unwrap();
+        let assets_after = build_assets(&manifest, dir.path(), &graph, None);
+        let sql_asset = assets_after
+            .iter()
+            .find(|a| a.name == "~/sql_out/orders.csv")
+            .expect("sql asset");
+        assert_eq!(
+            sql_asset.bytes, None,
+            "SQL ~/ asset must not measure literal dir/~/sql_out/orders.csv"
+        );
     }
 }

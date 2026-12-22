@@ -785,20 +785,38 @@ fn query_at(text: &str, start: usize, end: usize) -> StepQuery {
     }
 }
 
+/// True when a SQL step creates at least one remote URL output (such as `s3://`,
+/// `r2://`, `gs://`, or `azblob://`), excluding local `file://` URLs and remote
+/// connection tables.
+fn creates_remote_url(assets: &crate::asset::StepAssets) -> bool {
+    assets.creates.iter().any(|name| {
+        assets.declared_kind.get(name) == Some(&AssetKind::Remote)
+            && crate::asset_kind::is_remote(name)
+            && !name.starts_with("file://")
+    })
+}
+
 /// Refuse a Protocol in which an `error` check comes after a step that publishes data the
 /// check reads, directly or through the tables and files it was built from: a failing
 /// check would come too late to stop the publish.
+///
+/// A step counts as publishing when it runs an operator whose `publishes()` is true, or
+/// when it is a SQL step creating a remote URL output (`s3://`, `r2://`, `gs://`,
+/// `azblob://`, etc.). Local file and directory SQL sinks stay unguarded.
 pub(crate) fn refuse_publish_before_error_check(
     manifest: &Manifest,
     graph: &AssetGraph,
 ) -> Result<()> {
     for (at, publish) in manifest.steps.iter().enumerate() {
-        let publishes = publish
+        let step_assets = graph.steps.get(&publish.name);
+        let publishes_op = publish
             .op
             .as_deref()
             .and_then(|op| crate::operator::resolve(op).ok())
             .is_some_and(|op| op.publishes());
-        let Some(published) = graph.steps.get(&publish.name).filter(|_| publishes) else {
+        let publishes_remote_sql =
+            publish.sql.is_some() && step_assets.is_some_and(creates_remote_url);
+        let Some(published) = step_assets.filter(|_| publishes_op || publishes_remote_sql) else {
             continue;
         };
         let guarded: BTreeSet<String> = graph.upstream_assets(&published.reads);
@@ -1790,5 +1808,113 @@ mod tests {
     #[test]
     fn an_error_check_on_an_unrelated_table_after_the_publish_is_allowed() {
         refusal("", "other", false).unwrap();
+    }
+
+    /// `load` -> `derived`, `other`, then a SQL `export` step and `check` in the order given.
+    fn sql_sink_refusal(
+        export_sql: &str,
+        check_extra: &str,
+        check_reads: &str,
+        check_first: bool,
+    ) -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, sql: &str| {
+            let full = dir.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, sql).unwrap();
+        };
+        write(
+            "load.sql",
+            "CREATE TABLE raw AS SELECT 1 AS n, 'a' AS region;",
+        );
+        write("derived.sql", "CREATE TABLE soc AS SELECT * FROM raw;");
+        write("other.sql", "CREATE TABLE other AS SELECT 1 AS n;");
+        write("export.sql", export_sql);
+        write(
+            "check.sql",
+            &format!("SELECT * FROM {check_reads} WHERE n < 0;"),
+        );
+        let export = "  - name: export\n    sql: export.sql\n";
+        let check = format!(
+            "  - name: check\n    check: check.sql\n    risk: a wrong table\n{check_extra}"
+        );
+        let tail = if check_first {
+            format!("{check}{export}")
+        } else {
+            format!("{export}{check}")
+        };
+        let yaml = format!(
+            "name: t\nsteps:\n  - name: load\n    sql: load.sql\n  - name: derived\n    sql: derived.sql\n  - name: other\n    sql: other.sql\n{tail}"
+        );
+        let manifest = Manifest::from_yaml_str(&yaml).unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        refuse_publish_before_error_check(&manifest, &graph)
+    }
+
+    #[test]
+    fn local_sql_sinks_before_an_error_check_are_allowed() {
+        for export_sql in [
+            "COPY soc TO 'exports/out.csv' (HEADER);",
+            "COPY (SELECT * FROM soc) TO 'exports/out.parquet' (FORMAT parquet);",
+            "COPY soc TO 'exports/by_region' (FORMAT parquet, PARTITION_BY (region));",
+            "COPY soc TO 'file:///tmp/out.csv' (HEADER);",
+        ] {
+            sql_sink_refusal(export_sql, "", "soc", false)
+                .unwrap_or_else(|e| panic!("expected local sink to pass for {export_sql}: {e}"));
+        }
+    }
+
+    #[test]
+    fn remote_url_sql_sinks_before_an_error_check_are_refused() {
+        for export_sql in [
+            "COPY soc TO 's3://bucket/out.parquet' (FORMAT parquet);",
+            "LOAD httpfs;\nCOPY soc TO 'r2://bucket/out.parquet' (FORMAT parquet);",
+            "COPY (SELECT * FROM soc) TO 'gs://bucket/out.csv' (HEADER);",
+            "COPY soc TO 'azblob://container/out.parquet' (FORMAT parquet);",
+        ] {
+            let err = sql_sink_refusal(export_sql, "", "soc", false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("step 'export'")
+                    && err.contains("error check 'check'")
+                    && err.contains("reads soc"),
+                "{export_sql}: {err}"
+            );
+        }
+
+        // Upstream table of the published table is guarded too.
+        let upstream = sql_sink_refusal(
+            "COPY soc TO 's3://bucket/out.parquet' (FORMAT parquet);",
+            "",
+            "raw",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(upstream.contains("reads raw"), "{upstream}");
+
+        // Check before the remote sink, warn-severity check after, and unrelated table after all pass.
+        sql_sink_refusal(
+            "COPY soc TO 's3://bucket/out.parquet' (FORMAT parquet);",
+            "",
+            "soc",
+            true,
+        )
+        .unwrap();
+        sql_sink_refusal(
+            "COPY soc TO 's3://bucket/out.parquet' (FORMAT parquet);",
+            "    severity: warn\n",
+            "soc",
+            false,
+        )
+        .unwrap();
+        sql_sink_refusal(
+            "COPY soc TO 's3://bucket/out.parquet' (FORMAT parquet);",
+            "",
+            "other",
+            false,
+        )
+        .unwrap();
     }
 }
