@@ -175,10 +175,8 @@ fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
         return Some(own);
     }
     // The entry a write replaces: `path` itself, which may be a link.
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return None;
-    };
-    let Some(folder) = follow(parent).end else {
+    let folder = path.parent().and_then(|parent| follow(parent).end);
+    let (Some(folder), Some(name)) = (folder, path.file_name()) else {
         return None;
     };
     let entry = folder.join(name);
