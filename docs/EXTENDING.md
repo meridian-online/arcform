@@ -37,6 +37,8 @@ steps:
 
 A step with a `tool:` precondition is skipped on a later run when nothing arc tracks for it has changed: the command line, the program's version, and the files under `depends_on:` and `produces:`. arc cannot see which files a command touches, so list each one there. A changed file you leave out does not make the step run again.
 
+If the step reads something that is not a file, such as a web address, add `- command: "false"` to its `preconditions:` so that it runs every time.
+
 Neither is sandboxed. Both run on your machine, as you.
 
 ## Use a DuckDB extension
