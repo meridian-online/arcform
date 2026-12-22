@@ -202,13 +202,15 @@ fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
 /// asked twice: before a missing folder is made, so a refusal creates nothing, and of
 /// the place that was opened, which may have changed since.
 fn bind(dir: &Path, path: &Path) -> Result<(BoundDir, OsString)> {
-    bind_unless(dir, path, |path| replace_fault(dir, path))
+    bind_unless(dir, path, true, |path| replace_fault(dir, path))
 }
 
-/// [`bind`], asking `fault_with` why a file may not be replaced.
+/// [`bind`], asking `fault_with` why a file may not be replaced, and making missing
+/// folders only with `create`.
 fn bind_unless(
     dir: &Path,
     path: &Path,
+    create: bool,
     fault_with: impl Fn(&Path) -> Result<Option<ReplaceFault>>,
 ) -> Result<(BoundDir, OsString)> {
     let refuse = |why: &str| crate::record::refused(format!("{} {why}", path.display()));
@@ -224,7 +226,7 @@ fn bind_unless(
         ))),
     };
     check(path)?;
-    let folder = BoundDir::open(dir, parent, true)?.ok_or_else(outside)?;
+    let folder = BoundDir::open(dir, parent, create)?.ok_or_else(outside)?;
     check(&folder.path().join(name))?;
     Ok((folder, name.to_os_string()))
 }
@@ -576,23 +578,24 @@ pub(crate) fn move_panels(dir: &Path, history: &LocalHistory) -> Result<Vec<(Pat
 /// return that text and whether a file was there to replace. The text being replaced is
 /// kept first, and no save is added, as [`LocalHistory::restore_for_file`] does it.
 ///
-/// Refused as [`replace_fault`] describes, except that a spec may be restored under its
-/// own name: its history holds specs. A file a spec links to is refused still, since its
-/// history holds what it was under the name given.
+/// Refused as [`replace_fault`] describes, before any history is read, except that a
+/// file named `arcform.yaml` may be restored under that name, a nested Protocol's and
+/// one another spec links to included: its history holds specs. A file of any other name
+/// that a spec or version log links to is refused, since its history may hold anything.
 pub(crate) fn restore_file_with_history(
     dir: &Path,
     path: &Path,
     id: &str,
     history: &LocalHistory,
 ) -> Result<(String, bool)> {
-    let text = history.read_for_file(path, id)?;
-    let (folder, name) = bind_unless(dir, path, |path| {
+    let (folder, name) = bind_unless(dir, path, false, |path| {
         Ok(replace_fault(dir, path)?.filter(|fault| {
             *fault == ReplaceFault::Outside
                 || path.file_name() != Some(OsStr::new(MANIFEST_FILENAME))
         }))
     })?;
     let path = folder.path().join(&name);
+    let text = history.read_for_file(&path, id)?;
     let current = current_text(dir, &folder, &name)?;
     let held = match &current {
         Some(current) => history.checkpoint_held_for_file(&path, current)?,
@@ -768,7 +771,14 @@ mod tests {
             .unwrap()
             .unwrap()
             .id;
-        assert!(restore(&dir, "checks/q.sql", &id, &history).is_err());
+        // Refused for its place, whether or not the id names an entry.
+        for id in [id.as_str(), "1-0-save"] {
+            let err = restore(&dir, "checks/q.sql", id, &history)
+                .err()
+                .expect("refused")
+                .to_string();
+            assert!(err.contains("outside the Protocol folder"), "{err}");
+        }
         assert!(away.join("q.sql").is_symlink());
         assert_eq!(fs::read_to_string(dir.join("inside.sql")).unwrap(), "kept");
     }
