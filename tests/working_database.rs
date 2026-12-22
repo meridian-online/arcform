@@ -640,3 +640,50 @@ fn a_failed_arc_registry_run_names_the_folder_its_files_are_in() {
     assert_eq!(seen.canonicalize().unwrap(), cache.canonicalize().unwrap());
     assert!(!fx.root.path().join("cache.txt").exists());
 }
+
+// An entry whose folder can be listed but not entered is refused. The caller's directory holds
+// a Protocol of its own, which a run that carried on without entering would run instead.
+#[cfg(unix)]
+#[test]
+fn arc_registry_run_refuses_an_entry_folder_it_cannot_enter() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::new();
+    let (cache, entry) = registry_entry(&fx, TALLY, TALLY_FILES);
+    let caller = fx.protocol(
+        "caller",
+        "name: caller\nsteps:\n  - name: write\n    command: echo ran > ran.txt\n",
+        &[],
+    );
+
+    let set_mode = |mode| {
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o600);
+    if std::fs::metadata(entry.join("arcform.yaml")).is_ok() {
+        set_mode(0o755);
+        eprintln!("skipping: this process enters a 0o600 directory");
+        return;
+    }
+    let out = fx
+        .command(&caller, &["registry", "run", "tally"])
+        .env("ARCFORM_REGISTRY_CACHE", &cache)
+        .env(
+            "ARCFORM_REGISTRY_INDEX",
+            "https://example.invalid/registry.yaml",
+        )
+        .output();
+    set_mode(0o755);
+    let out = out.expect("spawn arc");
+
+    let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("cannot enter {}", entry.display())),
+        "{stderr}"
+    );
+    assert!(
+        !caller.join("ran.txt").exists(),
+        "the caller's own Protocol does not run"
+    );
+}

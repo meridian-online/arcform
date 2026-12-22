@@ -657,6 +657,29 @@ entries:
         assert!(matches!(err, Error::ManifestValidation(_)));
     }
 
+    // A fetch that fails is the run's failure: there is no folder to run.
+    #[test]
+    fn test_prepare_run_reports_a_failed_fetch() {
+        let fixture_root = TempDir::new().unwrap();
+        let cache_root = TempDir::new().unwrap();
+        let src = fixture_root.path().join("practical/brewtrend/v1.0");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("arcform.yaml"), "name: brewtrend\n").unwrap();
+
+        let transport =
+            FixtureTransport::with_tree(fixture_root.path().to_path_buf(), fixture_index_yaml())
+                .with_fail_mid_fetch();
+        let opts = RunOptions {
+            transport: &transport,
+            cache_root: cache_root.path().to_path_buf(),
+            index_url: "u".to_string(),
+            refresh: false,
+            verbose: false,
+        };
+
+        assert!(prepare_run(&opts, "brewtrend", None, false, &[]).is_err());
+    }
+
     // Preparing a run fetches the entry and names its folder, and does not enter it: the CLI
     // does that once, just before the run. `tests/working_database.rs` covers where a run's
     // relative files land.
