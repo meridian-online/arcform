@@ -67,7 +67,7 @@ You need Rust (CI uses 1.94), Python 3, and both DuckDB's shared library and its
 
 5. If you changed `arc mcp` or a skill, also run `cargo test --workspace --features mcp`.
 
-Some tests need `finetype` or its DuckDB extension, `uv`, or DuckDB's `excel` or `sqlite` extension. Those are skipped or marked as ignored by default, and [CI](.github/workflows/ci.yml) runs them on your pull request.
+Some tests need `finetype` or its DuckDB extension, `uv`, or DuckDB's `excel` or `sqlite` extension. Most of those are skipped or marked as ignored on a machine without them, and [CI](.github/workflows/ci.yml) runs most of them on your pull request. Two groups run elsewhere, so a passing pull request does not cover them: the `text_embed` tests that need the `subtoken` extension run in [their own workflow](.github/workflows/text-embed-parity.yml), and the tests of the community build of FineType's extension run [at release](.github/workflows/release.yml). Say so in the pull request if you change either.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes how arc is put together. Read the section for the part you are changing.
 

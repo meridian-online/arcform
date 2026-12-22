@@ -27,13 +27,15 @@ For another language or a command line tool, use a `command:` step. arc runs its
 steps:
   - name: tidy
     command: jq -c . in.json > out.json
+    depends_on: [in.json]
+    produces: [out.json]
     preconditions:
       - tool:
           name: jq
           version: '"$ARC_TOOL" --version'
 ```
 
-A step with a `tool:` precondition is skipped on a later run when nothing it tracks has changed. The same section says how to make it run every time.
+A step with a `tool:` precondition is skipped on a later run when nothing arc tracks for it has changed: the command line, the program's version, and the files under `depends_on:` and `produces:`. arc cannot see which files a command touches, so list each one there. A changed file you leave out does not make the step run again.
 
 Neither is sandboxed. Both run on your machine, as you.
 
