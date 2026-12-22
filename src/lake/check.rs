@@ -482,6 +482,8 @@ struct Copy {
     stored: Value,
     publication: Option<Publication>,
     file: PathBuf,
+    /// The SHA-256 of `file`, as lowercase hex.
+    sha256: String,
 }
 
 /// The one resource of `descriptor`: its name and its `path`, an http(s) address.
@@ -586,6 +588,7 @@ fn download_all(lake: &Lake, dir: &Path, findings: &mut Vec<Finding>) -> Vec<Cop
             stored: stored.clone(),
             publication,
             file,
+            sha256: measured.sha256,
         });
     }
     copies
@@ -1193,6 +1196,22 @@ fn check_protocols(
                 },
             });
         }
+        // A fetch of another table's readable copy would read this lake's, already read. A
+        // file the publishing step reads is the Protocol's own table, whatever else wrote it.
+        let at = |path: &str| crate::manifest::normalize_declared_path(path).to_lowercase();
+        let taken: BTreeSet<String> = placed.iter().map(|p| at(&p.path)).collect();
+        for fetch in fetches(&dir)? {
+            if !taken.contains(&at(&fetch.out))
+                && let Some(file) = served_copy(lake, copies, &own, &fetch)
+            {
+                placed.push(Placed {
+                    path: fetch.out,
+                    file,
+                    others: true,
+                    table: None,
+                });
+            }
+        }
         let served = match run_over_served(&dir, &placed, &params_of(lake, copies, &own)) {
             Ok(served) => served,
             Err(why) => {
@@ -1257,35 +1276,98 @@ fn counted(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
-/// Each file a `lake_descriptor` step of the Protocol in `dir` writes, with the table it
-/// describes, or `None` for the file holding every table's.
-fn lake_reads(dir: &Path) -> Result<Vec<(String, Option<String>)>> {
+/// The `with:` of each step of the Protocol in `dir` that runs the operator `name`.
+fn steps_running(dir: &Path, name: &str) -> Result<Vec<serde_yaml::Value>> {
     let path = dir.join(crate::manifest::MANIFEST_FILENAME);
     let text = std::fs::read_to_string(&path)
         .map_err(|e| fault(format!("{} could not be read: {e}", path.display())))?;
     let doc: serde_yaml::Value = serde_yaml::from_str(&text)
         .map_err(|e| fault(format!("{} is not YAML: {e}", path.display())))?;
-    let mut out = Vec::new();
     let steps = doc.get("steps").and_then(serde_yaml::Value::as_sequence);
-    for step in steps.into_iter().flatten() {
-        let op = step.get("op").and_then(serde_yaml::Value::as_str);
-        if op.and_then(|op| op.split('@').next()) != Some("lake_descriptor") {
-            continue;
-        }
-        let value = |key: &str| {
-            step.get("with")
-                .and_then(|w| w.get(key))
-                .and_then(serde_yaml::Value::as_str)
-                .map(str::to_string)
-        };
-        if let (Some(file), Some(table)) = (value("out"), value("table")) {
+    Ok(steps
+        .into_iter()
+        .flatten()
+        .filter(|step| {
+            let op = step.get("op").and_then(serde_yaml::Value::as_str);
+            op.and_then(|op| op.split('@').next()) == Some(name)
+        })
+        .filter_map(|step| step.get("with").cloned())
+        .collect())
+}
+
+/// The text `with` gives `key`.
+fn text_of(with: &serde_yaml::Value, key: &str) -> Option<String> {
+    with.get(key)
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::to_string)
+}
+
+/// Each file a `lake_descriptor` step of the Protocol in `dir` writes, with the table it
+/// describes, or `None` for the file holding every table's.
+fn lake_reads(dir: &Path) -> Result<Vec<(String, Option<String>)>> {
+    let mut out = Vec::new();
+    for with in steps_running(dir, "lake_descriptor")? {
+        if let (Some(file), Some(table)) = (text_of(&with, "out"), text_of(&with, "table")) {
             out.push((file, Some(table)));
         }
-        if let Some(file) = value("all") {
+        if let Some(file) = text_of(&with, "all") {
             out.push((file, None));
         }
     }
     Ok(out)
+}
+
+/// What an `http_fetch` step fetches, and where it writes it.
+struct Fetch {
+    url: String,
+    out: String,
+    /// The digest the step pins its bytes to, as written.
+    sha256: Option<String>,
+}
+
+/// What each `http_fetch` step of the Protocol in `dir` fetches into its folder.
+fn fetches(dir: &Path) -> Result<Vec<Fetch>> {
+    Ok(steps_running(dir, "http_fetch")?
+        .iter()
+        .filter_map(|with| {
+            Some(Fetch {
+                url: text_of(with, "url")?,
+                out: text_of(with, "out")?,
+                sha256: text_of(with, "sha256"),
+            })
+        })
+        .filter(|fetch| !crate::record::leaves_the_folder(&fetch.out))
+        .collect())
+}
+
+/// The file `fetch` would write, when it names the readable copy of a table the lake serves
+/// and the Protocol does not publish (`own`), or why that copy is not there. `None` when it
+/// fetches anything else: a table of the Protocol's own, whose copy before the publish is
+/// gone, or bytes pinned to a digest the copy does not have.
+fn served_copy(
+    lake: &Lake,
+    copies: &[Copy],
+    own: &BTreeSet<&str>,
+    fetch: &Fetch,
+) -> Option<std::result::Result<PathBuf, String>> {
+    // A query string the lake does not store, such as `?v=<hash>`, names the same copy.
+    let names = |url: &str| fetch.url == url || row_counts::plain(&fetch.url) == url;
+    let (table, _) = lake
+        .stored()
+        .iter()
+        .find(|(_, stored)| resource_of(stored).is_ok_and(|(_, url)| names(&url)))?;
+    if own.contains(table.as_str()) {
+        return None;
+    }
+    let Some(copy) = copies.iter().find(|c| &c.table == table) else {
+        return Some(Err(format!("need {table}, whose copy could not be read")));
+    };
+    if let Some(pin) = &fetch.sha256
+        && crate::fetch_cache::parse_digest(pin).as_deref() != Some(copy.sha256.as_str())
+    {
+        return None;
+    }
+    Some(Ok(copy.file.clone()))
 }
 
 /// What a Protocol's step found, as a finding: dated by every repository file it reads, and
@@ -2796,6 +2878,180 @@ steps:
         "datasets/fips/checks/codes.sql",
         "SELECT code FROM served WHERE code = '01';",
     );
+
+    /// `PROTOCOL` fetching the readable copy at `url` as well, and a check joining it to the
+    /// published table.
+    fn joining(url: &str) -> String {
+        protocol_with(
+            "  - name: load\n",
+            &format!(
+                "  - name: fetch_states\n    op: http_fetch@1\n    \
+                 with: {{url: \"{url}\", out: ./build/states.parquet}}\n  - name: load\n"
+            ),
+        )
+        .replacen(
+            "  - name: check_notice\n",
+            "  - name: check_join\n    check: checks/join.sql\n    \
+             risk: a code is in no state of the other table\n  - name: check_notice\n",
+            1,
+        )
+    }
+
+    const JOIN: (&str, &str) = (
+        "datasets/fips/checks/join.sql",
+        "SELECT s.code FROM served s ANTI JOIN read_parquet('build/states.parquet') o \
+         USING (code);",
+    );
+
+    /// `sound`, with a second table, `census.states`, holding `rows`.
+    fn beside(rows: &str) -> (Fixture, String) {
+        let f = sound();
+        let url = f.lake.server.url("census/states.parquet");
+        f.lake.store("census.states", &descriptor(&url));
+        let path = f.work.join("states.parquet");
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "COPY (SELECT * FROM (VALUES {rows}) t(code, name)) TO '{}' (FORMAT parquet);",
+            path.display()
+        ))
+        .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        f.lake.run(
+            "run-2",
+            PUBLISHED,
+            &["census.states"],
+            &[("census/states.parquet", &bytes)],
+            &[],
+        );
+        (f, url)
+    }
+
+    /// What `protocol_checks` found and noted of a repository whose Protocol is `manifest`.
+    fn joined(f: &Fixture, manifest: &str) -> (Vec<Finding>, String) {
+        let repo = protocol_repo(f, &[("datasets/fips/arcform.yaml", manifest), JOIN]);
+        let outcome = protocol_outcome(f, &repo);
+        std::fs::remove_dir_all(&repo).unwrap();
+        let mut found = outcome.findings;
+        found.retain(|x| x.check == "protocol_checks");
+        (found, outcome.notes.join("\n"))
+    }
+
+    #[test]
+    fn a_check_joining_a_fetched_copy_of_another_table_runs_on_the_one_served() {
+        let (f, url) = beside("('01', 'Alabama'), ('02', 'Alaska')");
+        // A read past a cache names the same copy.
+        for url in [url.clone(), format!("{url}?v=2")] {
+            let (found, notes) = joined(&f, &joining(&url));
+            assert!(found.is_empty(), "{found:#?}");
+            assert!(
+                notes.contains(
+                    "ran 5 steps on the tables served; not run, because they need step 'fetch', \
+                     which fetches (http_fetch): check_loaded"
+                ),
+                "{notes}"
+            );
+            assert!(!notes.contains("check_join"), "{notes}");
+        }
+    }
+
+    #[test]
+    fn a_check_that_fails_against_another_tables_copy_is_main_disagrees() {
+        let (f, url) = beside("('01', 'Alabama')");
+        let (found, _) = joined(&f, &joining(&url));
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].kind, MAIN);
+        assert_eq!(found[0].tables, ["census.fips"]);
+        assert!(found[0].detail.ends_with("1 row: code\n  02"), "{found:#?}");
+    }
+
+    #[test]
+    fn a_fetched_copy_makes_no_step_downstream_of_the_published_table() {
+        let (f, url) = beside("('01', 'Alabama')");
+        let repo = protocol_repo(
+            &f,
+            &[
+                ("datasets/fips/arcform.yaml", &joining(&url)),
+                (
+                    JOIN.0,
+                    "SELECT code FROM read_parquet('build/states.parquet');",
+                ),
+            ],
+        );
+        let outcome = protocol_outcome(&f, &repo);
+        let notes = outcome.notes.join("\n");
+        assert!(
+            notes.contains("read none of the published files: check_join"),
+            "{notes}"
+        );
+    }
+
+    #[test]
+    fn a_fetch_that_is_not_another_tables_served_copy_still_keeps_its_checks_from_running() {
+        let (f, url) = beside("('01', 'Alabama'), ('02', 'Alaska')");
+        let pinned = joining(&url).replacen(
+            "out: ./build/states.parquet",
+            &format!("out: ./build/states.parquet, sha256: {}", "a".repeat(64)),
+            1,
+        );
+        let elsewhere = f.lake.server.url("census/other.parquet");
+        // The copy this Protocol publishes is no longer the one it fetched before publishing.
+        for manifest in [joining(&elsewhere), joining(&f.url), pinned] {
+            let (found, notes) = joined(&f, &manifest);
+            assert!(found.is_empty(), "{found:#?}");
+            assert!(
+                notes.contains("need step 'fetch_states', which fetches (http_fetch): check_join"),
+                "{notes}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fetched_copy_that_could_not_be_read_keeps_its_checks_from_running() {
+        let (f, url) = beside("('01', 'Alabama'), ('02', 'Alaska')");
+        std::fs::remove_file(f.lake.root.join("census/states.parquet")).unwrap();
+        let (found, notes) = joined(&f, &joining(&url));
+        assert!(found.is_empty(), "{found:#?}");
+        assert!(
+            notes.contains("need census.states, whose copy could not be read: check_join"),
+            "{notes}"
+        );
+    }
+
+    #[test]
+    fn a_fetched_copy_never_stands_in_for_the_file_the_protocol_publishes() {
+        let (f, url) = beside("('99', 'Nowhere')");
+        // It publishes the file it fetched as it came, so no other step writes it.
+        let stamp = "  - name: stamp\n    op: parquet_export@1\n    \
+                     with: {input: fips, dest: build/fips.parquet}\n";
+        let manifest = joining(&url);
+        assert!(manifest.contains(stamp));
+        let manifest = manifest.replacen(stamp, "", 1).replacen(
+            "./build/states.parquet",
+            "./build/fips.parquet",
+            1,
+        );
+        let repo = protocol_repo(
+            &f,
+            &[
+                ("datasets/fips/arcform.yaml", &manifest),
+                (JOIN.0, "SELECT code FROM served WHERE code = '99';"),
+            ],
+        );
+        let outcome = protocol_outcome(&f, &repo);
+        assert!(
+            !outcome
+                .findings
+                .iter()
+                .any(|x| x.check == "protocol_checks"),
+            "{:#?}",
+            outcome.findings
+        );
+        assert!(
+            !outcome.notes.join("\n").contains("check_join"),
+            "{:?}",
+            outcome.notes
+        );
+    }
 
     #[test]
     fn a_check_between_two_publishes_runs_and_one_after_the_last_is_named() {
