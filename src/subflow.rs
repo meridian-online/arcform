@@ -712,6 +712,13 @@ fn collect_authored_files(
     let top_excluded_dbs = excluded_db_paths(manifest);
     let mut top_extra_excluded = extra_excluded.clone();
     top_extra_excluded.extend(recorded_staged_input_paths(canon_source, manifest)?);
+    // Folders the Protocol's own recorded steps wrote when it was run by itself are
+    // outputs, not authored files.
+    top_extra_excluded.extend(
+        crate::owned_folder::unchanged_folders(canon_source, manifest)
+            .iter()
+            .map(|folder| normalize_declared_path(&folder.to_string_lossy())),
+    );
     let mut scopes = vec![ExclusionScope {
         prefix: String::new(),
         excluded_dbs: top_excluded_dbs.clone(),

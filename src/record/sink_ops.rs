@@ -503,9 +503,10 @@ fn write_delimited_checks(arguments: &Arguments) -> Result<()> {
         )));
     }
     for key in ["quote", "escape"] {
-        let Some(value) = arg_str(arguments, key) else {
-            continue;
-        };
+        // DuckDB quotes and escapes with `"` unless told otherwise.
+        let value = arg_str(arguments, key)
+            .or_else(|| arg_str(arguments, "quote"))
+            .unwrap_or("\"");
         if value.len() != 1 || line_break(value) {
             return Err(refused(format!(
                 "the `{key}` of `{WRITE_DELIMITED}` must be one single-byte character that is not \
@@ -514,7 +515,8 @@ fn write_delimited_checks(arguments: &Arguments) -> Result<()> {
         }
         if delimiter.contains(value) {
             return Err(refused(format!(
-                "the `{key}` of `{WRITE_DELIMITED}` cannot be part of the `delimiter`"
+                "the `{key}` of `{WRITE_DELIMITED}`, `{value}`, cannot be part of the \
+                 `delimiter`"
             )));
         }
     }

@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::manifest::Manifest;
 use crate::state::hash_directory_contents;
 use crate::terminal::eprintln_warning;
 
@@ -90,21 +91,31 @@ fn exists(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
 }
 
-/// The folders inside `dir`, relative to it, that hold exactly what a recorded step of
-/// that Protocol last wrote there. A copy of the Protocol leaves these out: it does not
-/// carry `build/`, so a copied folder would be one its step has no record of writing.
-pub(crate) fn unchanged_folders(dir: &Path) -> Vec<PathBuf> {
-    read_store(dir)
-        .into_iter()
-        .map(|(folder, recorded)| (PathBuf::from(folder), recorded))
-        .filter(|(folder, recorded)| {
-            let full = dir.join(folder);
-            folder.is_relative()
+/// The folders inside `dir`, relative to it, that a recorded step of `manifest` writes
+/// and that still hold exactly what it last wrote. A copy of the Protocol leaves these
+/// out: it does not carry `build/`, so a copied folder would be one its step has no
+/// record of writing. A folder whose step has gone is not among them, since nothing in
+/// the copy would write it again.
+pub(crate) fn unchanged_folders(dir: &Path, manifest: &Manifest) -> Vec<PathBuf> {
+    let store = read_store(dir);
+    if store.is_empty() {
+        return Vec::new();
+    }
+    manifest
+        .steps
+        .iter()
+        .filter_map(|step| {
+            let model = std::fs::read_to_string(dir.join(step.sql.as_ref()?)).ok()?;
+            let raw = crate::record::recorded_output_folder(&step.name, &model)?;
+            let name = key(dir, &dir.join(raw));
+            let recorded = store.get(&name).filter(|r| r.step == step.name)?;
+            let full = dir.join(&name);
+            let unchanged = Path::new(&name).is_relative()
                 && full.symlink_metadata().is_ok_and(|m| m.is_dir())
                 && holds_link(&full).is_ok_and(|links| !links)
-                && hash_directory_contents(&full).as_ref() == Some(&recorded.contents)
+                && hash_directory_contents(&full).as_ref() == Some(&recorded.contents);
+            unchanged.then(|| PathBuf::from(name))
         })
-        .map(|(folder, _)| folder)
         .collect()
 }
 
@@ -368,17 +379,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_folder_still_as_written_is_left_out_of_a_copy() {
-        let place = Place::written();
-        assert_eq!(
-            unchanged_folders(place.dir()),
-            [PathBuf::from("exports/parts")]
-        );
-        place.write("mine.txt", "keep");
-        assert!(unchanged_folders(place.dir()).is_empty());
-    }
-
-    #[test]
     fn forgetting_the_record_refuses_to_replace() {
         let place = Place::written();
         fs::remove_dir_all(place.dir().join("build")).unwrap();
@@ -395,6 +395,15 @@ mod tests {
         fs::write(place.folder(), "a file").unwrap();
         assert!(place.refusal("export").contains("is a file, not a folder"));
         assert_eq!(fs::read_to_string(place.folder()).unwrap(), "a file");
+    }
+
+    #[test]
+    fn a_failed_write_to_a_path_ending_in_a_slash_is_put_back() {
+        let place = Place::written();
+        let ready = make_ready(place.dir(), "export", &place.dir().join("exports/parts/")).unwrap();
+        ready.finish(false);
+        assert_eq!(place.read("a=1/data.csv"), "one");
+        assert!(!place.aside().exists());
     }
 
     #[cfg(unix)]

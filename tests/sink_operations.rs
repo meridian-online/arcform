@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
+use arcform::spec::{OperationRequest, OutputKind, operation_model};
 use serde_json::{Value, json};
 
 mod common;
@@ -285,6 +286,13 @@ fn write_delimited_pads_a_fixed_width_file_and_fails_on_a_value_too_long() {
     );
     let printed = protocol.failing_run();
     assert!(printed.contains("longer than its width of 5"), "{printed}");
+
+    protocol.write(
+        "models/01_orders.sql",
+        &ORDERS.replace("'café''s'", "E'a\\nb'"),
+    );
+    let printed = protocol.failing_run();
+    assert!(printed.contains("holds a line break"), "{printed}");
 }
 
 #[test]
@@ -330,6 +338,11 @@ fn what_cannot_be_written_as_asked_is_refused() {
         (
             "write-delimited",
             json!({ "path": "a.csv", "delimiter": "|", "quote": "|" }),
+            "part of the `delimiter`",
+        ),
+        (
+            "write-delimited",
+            json!({ "path": "a.csv", "delimiter": "\"" }),
             "part of the `delimiter`",
         ),
         (
@@ -514,9 +527,153 @@ fn a_protocol_whose_export_has_been_written_still_runs_in_a_copy() {
     .unwrap();
     assert_eq!(step_outcome(&arc_run(parent), "child"), "ran");
     assert!(parent.join("build/child.csv").is_file());
+
+    // Writing the export again when the child is run by itself changes no authored file.
+    std::fs::remove_dir_all(protocol.dir().join("out/parts")).unwrap();
+    assert_eq!(step_outcome(&arc_run(parent), "child"), "skip: hash_clean");
+    protocol.run();
+    assert_eq!(step_outcome(&arc_run(parent), "child"), "skip: hash_clean");
     assert_eq!(
         partition_names(&protocol, "out/parts"),
         ["id=1", "id=2", "id=3"]
+    );
+}
+
+/// With its step gone, nothing in a copy would write the folder again, so the copy
+/// carries it for the step that still reads it.
+#[test]
+fn an_export_whose_step_was_removed_is_still_copied() {
+    let protocol = Protocol::new();
+    protocol.record(
+        "write-delimited",
+        "parts",
+        json!({ "path": "out/parts", "partition_by": ["id"] }),
+    );
+    protocol.run();
+    protocol.write(
+        "arcform.yaml",
+        "name: sinks\nengine: duckdb\ndb: sinks.duckdb\nsteps:\n  - name: reread\n    sql: models/reread.sql\n",
+    );
+    protocol.write(
+        "models/reread.sql",
+        "CREATE OR REPLACE TABLE reread AS SELECT * FROM read_csv('out/parts/**/*.csv');\n",
+    );
+    protocol.write(
+        "tests.yaml",
+        "- name: rereads\n  risk: an order is lost\n  checks:\n    - SELECT 1 FROM reread HAVING count(*) <> 3\n",
+    );
+    let tested = protocol.arc(&["test"]);
+    let printed = strip_ansi(&String::from_utf8_lossy(
+        &[tested.stdout, tested.stderr].concat(),
+    ));
+    assert!(printed.contains("Passed rereads"), "{printed}");
+}
+
+/// What each operation declares it writes, and that its preview gives the rows it
+/// writes and touches no disk.
+#[test]
+fn each_operation_declares_its_output_and_previews_its_rows() {
+    let protocol = Protocol::new();
+    let model = |operation: &str, arguments: Value| {
+        operation_model(&OperationRequest {
+            long_name: operation,
+            on: Some("orders"),
+            reads: &serde_json::Map::new(),
+            name: "out",
+            arguments: arguments.as_object().unwrap(),
+            description: None,
+            stage: None,
+            group: None,
+            tags: &[],
+            secrets: &[],
+        })
+        .unwrap_or_else(|e| panic!("{operation} {arguments}: {e}"))
+    };
+    for (operation, arguments, kind) in [
+        ("write-file", json!({ "path": "p.csv" }), OutputKind::File),
+        (
+            "write-file",
+            json!({ "path": "s3://b/p.parquet" }),
+            OutputKind::Url,
+        ),
+        (
+            "write-delimited",
+            json!({ "path": "p.txt" }),
+            OutputKind::File,
+        ),
+        (
+            "write-delimited",
+            json!({ "path": "https://x/p.csv" }),
+            OutputKind::Url,
+        ),
+        (
+            "write-delimited",
+            json!({ "path": "p", "partition_by": ["id"] }),
+            OutputKind::Directory,
+        ),
+        ("write-json", json!({ "path": "p.json" }), OutputKind::File),
+        (
+            "write-json",
+            json!({ "path": "p", "partition_by": ["id"] }),
+            OutputKind::Directory,
+        ),
+        (
+            "write-columnar",
+            json!({ "path": "p.avro", "format": "avro" }),
+            OutputKind::File,
+        ),
+        (
+            "write-columnar",
+            json!({ "path": "s3://b/p.avro", "format": "avro" }),
+            OutputKind::Url,
+        ),
+        (
+            "write-columnar",
+            json!({ "path": "p.orc", "format": "orc" }),
+            OutputKind::File,
+        ),
+        (
+            "write-columnar",
+            json!({ "path": "p", "format": "iceberg" }),
+            OutputKind::Directory,
+        ),
+        (
+            "write-columnar",
+            json!({ "path": "p", "format": "delta" }),
+            OutputKind::Directory,
+        ),
+    ] {
+        let model = model(operation, arguments.clone());
+        assert_eq!(model.outputs.len(), 1, "{operation} {arguments}");
+        assert_eq!(model.outputs[0].path, arguments["path"].as_str().unwrap());
+        assert_eq!(model.outputs[0].kind, kind, "{operation} {arguments}");
+        let preview = model.preview_sql.expect("a preview query");
+        let rows = protocol.query(&format!(
+            "{ORDERS} SELECT count(*), any_value(COLUMNS('id')) IS NOT NULL FROM ({preview})"
+        ));
+        assert_eq!(rows, "3,true", "{operation} {arguments}: {preview}");
+    }
+    let fixed = model(
+        "write-delimited",
+        json!({
+            "path": "p.txt", "mode": "fixed_width",
+            "fields": [{ "column": "id", "width": 3, "align": "right" }, { "column": "paid", "width": 5 }],
+        }),
+    );
+    let lines = protocol.query(&format!(
+        "{ORDERS} SELECT replace(line, ' ', '.') FROM ({})",
+        fixed.preview_sql.expect("a preview query")
+    ));
+    assert_eq!(lines, "..1true.\n..2.....\n..3false");
+    let mut left: Vec<_> = std::fs::read_dir(protocol.dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        ["arcform.yaml", "models"],
+        "a preview wrote something"
     );
 }
 
