@@ -387,10 +387,11 @@ fn rename_old_versions_file(folder: &Path) -> std::io::Result<()> {
     if std::os::unix::fs::MetadataExt::nlink(&std::fs::symlink_metadata(&old)?) > 1 {
         return Ok(());
     }
-    match std::fs::symlink_metadata(&current) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::rename(old, current)?,
-        Err(e) => return Err(e),
-        Ok(_) => {}
+    let absent = std::fs::symlink_metadata(&current)
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if absent {
+        // A rename that fails costs the rename alone: a reader reads both names.
+        let _ = std::fs::rename(old, current);
     }
     let attributes = folder.join(crate::edit::ATTRIBUTES_FILENAME);
     if std::fs::symlink_metadata(attributes).is_ok_and(|m| m.is_file()) {
@@ -2033,7 +2034,11 @@ mod tests {
             assert_eq!(versions_file(&dir), old, "{}", target.display());
         }
         std::fs::remove_file(&old).unwrap();
-        assert!(log_place_line(&dir.join("README.md")).contains("no line written yet"));
+        let line = || log_place_line(&dir.join("README.md"));
+        assert!(line().contains("no line written yet"));
+        std::fs::remove_file(&current).unwrap();
+        std::fs::write(&current, "").unwrap();
+        assert!(!line().contains("no line written yet"));
     }
 
     fn store() -> (tempfile::TempDir, LocalHistory) {

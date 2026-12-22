@@ -163,8 +163,9 @@ fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
     use crate::subflow::follow;
 
     let named = |p: &Path| {
-        let name = p.file_name()?.to_str()?;
-        PROTECTED.into_iter().find(|own| *own == name)
+        PROTECTED
+            .into_iter()
+            .find(|own| p.file_name() == Some(OsStr::new(own)))
     };
     if let Some(own) = named(path) {
         return Some(own);
@@ -174,7 +175,13 @@ fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
         return Some(own);
     }
     // The entry a write replaces: `path` itself, which may be a link.
-    let entry = follow(path.parent()?).end?.join(path.file_name()?);
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return None;
+    };
+    let Some(folder) = follow(parent).end else {
+        return None;
+    };
+    let entry = folder.join(name);
     let leads_here = |link: &Path| {
         let trail = follow(link);
         trail.links.contains(&entry) || (trail.end.is_some() && trail.end == end)
@@ -902,9 +909,52 @@ mod tests {
         assert!(restore_file_with_history(&dir, &linked, &id, &history).is_err());
         assert_eq!(fs::read_to_string(&spec).unwrap(), "name: away\n");
 
+        // A missing folder is named as missing, not as outside.
         let missing = dir.join("missing/a.sql");
-        assert!(restore_file_with_history(&dir, &missing, &id, &history).is_err());
+        let err = restore_file_with_history(&dir, &missing, &id, &history)
+            .expect_err("refused")
+            .to_string();
+        assert!(!err.contains("outside"), "{err}");
         assert!(!dir.join("missing").exists());
+
+        // An id the file's history does not hold writes nothing.
+        let path = dir.join("a.sql");
+        fs::write(&path, "kept").unwrap();
+        assert!(restore_file_with_history(&dir, &path, &id, &history).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_the_folder_does_not_allow_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        let folder = dir.join("checks");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(dir.join(MANIFEST_FILENAME), SPEC).unwrap();
+        let path = folder.join("q.sql");
+        fs::write(&path, "kept").unwrap();
+        let history = LocalHistory::at_root(root.path().join("history"));
+        let id = history
+            .record_save_for_file(&path, "SELECT 1")
+            .unwrap()
+            .unwrap()
+            .id;
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        // Running as a user the mode does not bind, there is nothing to test.
+        let bound = fs::write(folder.join("probe"), "").is_err();
+        let results = [
+            replace_file(&dir, &path, b"x").is_err(),
+            replace_file_with_history(&dir, &path, "x", &history).is_err(),
+            restore_file_with_history(&dir, &path, &id, &history).is_err(),
+        ];
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        if bound {
+            assert_eq!(results, [true; 3]);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "kept");
+        }
     }
 
     #[cfg(unix)]

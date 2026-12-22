@@ -75,8 +75,10 @@ mod unix {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
 
-    fn c_name(name: &OsStr) -> io::Result<CString> {
-        CString::new(name.as_bytes()).map_err(io::Error::from)
+    /// `name` as the calls below take it. One holding a NUL byte names no file, and is
+    /// passed as the empty name, which each call refuses.
+    fn c_name(name: &OsStr) -> CString {
+        CString::new(name.as_bytes()).unwrap_or_default()
     }
 
     fn done(status: libc::c_int) -> io::Result<()> {
@@ -88,7 +90,7 @@ mod unix {
     }
 
     fn open_at(at: RawFd, name: &OsStr, flags: libc::c_int) -> io::Result<OwnedFd> {
-        let name = c_name(name)?;
+        let name = c_name(name);
         let mode: libc::c_uint = 0o666;
         // SAFETY: `name` is a NUL-terminated string that outlives the call, and `at` is
         // a descriptor its caller holds open.
@@ -120,7 +122,7 @@ mod unix {
                         .as_ref()
                         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
                 {
-                    let name = c_name(part)?;
+                    let name = c_name(part);
                     // SAFETY: `name` is NUL-terminated and `handle` is open.
                     let made =
                         done(unsafe { libc::mkdirat(handle.as_raw_fd(), name.as_ptr(), 0o777) });
@@ -152,7 +154,7 @@ mod unix {
         }
 
         pub(super) fn rename(&self, from: &str, to: &OsStr) -> io::Result<()> {
-            let (from, to) = (c_name(OsStr::new(from))?, c_name(to)?);
+            let (from, to) = (c_name(OsStr::new(from)), c_name(to));
             let at = self.handle.as_raw_fd();
             // SAFETY: both names are NUL-terminated and `at` is open.
             done(unsafe { libc::renameat(at, from.as_ptr(), at, to.as_ptr()) })
@@ -160,7 +162,7 @@ mod unix {
 
         /// Remove the file or link at `name`; a link's target is left alone.
         pub(crate) fn remove(&self, name: &OsStr) -> io::Result<()> {
-            let name = c_name(name)?;
+            let name = c_name(name);
             // SAFETY: `name` is NUL-terminated and the handle is open.
             done(unsafe { libc::unlinkat(self.handle.as_raw_fd(), name.as_ptr(), 0) })
         }
