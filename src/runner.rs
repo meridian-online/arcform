@@ -690,9 +690,21 @@ fn collect_written_outputs(
     graph: &AssetGraph,
     measure: Option<&contract::MeasureSection>,
 ) -> Vec<WrittenOutput> {
+    let home = process_home_dir();
+    collect_written_outputs_with_home(step, dir, graph, measure, home.as_deref())
+}
+
+fn collect_written_outputs_with_home(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    graph: &AssetGraph,
+    measure: Option<&contract::MeasureSection>,
+    home: Option<&str>,
+) -> Vec<WrittenOutput> {
     let Some(assets) = graph.steps.get(&step.name) else {
         return Vec::new();
     };
+    let expand_tilde = step_expands_tilde(step);
     let mut outputs = Vec::new();
     for lowered in &assets.produces {
         let display_name = match assets.declared_case.get(lowered) {
@@ -726,7 +738,8 @@ fn collect_written_outputs(
                 });
             }
             Some(AssetKind::File) => {
-                if let Ok(meta) = std::fs::metadata(dir.join(&display_name))
+                if let Some(path) = resolve_local_asset_path(dir, &display_name, home, expand_tilde)
+                    && let Ok(meta) = std::fs::metadata(&path)
                     && meta.is_file()
                 {
                     outputs.push(WrittenOutput {
@@ -737,8 +750,9 @@ fn collect_written_outputs(
                 }
             }
             Some(AssetKind::Directory) => {
-                let path = dir.join(&display_name);
-                if std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+                if let Some(path) = resolve_local_asset_path(dir, &display_name, home, expand_tilde)
+                    && std::fs::metadata(&path).is_ok_and(|m| m.is_dir())
+                {
                     let detail = std::fs::read_dir(&path)
                         .ok()
                         .map(|rd| rd.count() as u64)
@@ -758,8 +772,8 @@ fn collect_written_outputs(
                 }
             }
             Some(AssetKind::Pattern | AssetKind::Remote) | None => {
-                let path = dir.join(&display_name);
-                if let Ok(meta) = std::fs::metadata(&path)
+                if let Some(path) = resolve_local_asset_path(dir, &display_name, home, expand_tilde)
+                    && let Ok(meta) = std::fs::metadata(&path)
                     && meta.is_file()
                 {
                     outputs.push(WrittenOutput {
@@ -2280,6 +2294,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                         } else {
                             prepared
                         };
+                        ensure_sql_output_parents(step, dir, &asset_graph)?;
                         execute_prepared_sql(
                             engine,
                             &db_path,
@@ -5080,6 +5095,128 @@ fn step_publishes(step: &crate::manifest::Step) -> bool {
         .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.publishes()))
 }
 
+/// Whether `step` expands a leading `~/` against the home directory at runtime: DuckDB
+/// expands `~/` for SQL steps, and brush expands `~/` for `command:` steps. Operators
+/// resolve paths relative to `ctx.dir` without tilde expansion, so their asset checks
+/// stay on `dir.join(raw)`.
+pub(crate) fn step_expands_tilde(step: &crate::manifest::Step) -> bool {
+    step.sql_file().is_some() || step.command.is_some()
+}
+
+/// Home directory from the process environment, matching DuckDB's
+/// `LocalFileSystem::GetHomeDirectory` (`HOME` on Unix, `USERPROFILE` on Windows).
+pub(crate) fn process_home_dir() -> Option<String> {
+    #[cfg(windows)]
+    let key = "USERPROFILE";
+    #[cfg(not(windows))]
+    let key = "HOME";
+    std::env::var(key).ok().filter(|h| !h.is_empty())
+}
+
+/// Resolve a local asset path (`File` or `Directory`) on disk against `dir` and `home`.
+///
+/// When `expand_tilde` is true (SQL and `command:` steps), paths opening with `~/` (or
+/// `~\`) expand against `home` via [`crate::engine::expand_home_dir`] instead of being
+/// joined under `dir`. Bare `~`, `~name` (which DuckDB's `FileSystem::ExpandPath`
+/// concatenates onto `HOME` rather than keeping under `dir`), or `~/` when `home` is
+/// unset or empty returns `None` so parent creation skips it and hashing/missing-output
+/// checks treat it as unreadable (withholding the hash for SQL steps, or leaving the
+/// name out with a warning for `command:` steps under `Unreadable::LeavesTheNameOut`).
+/// When `expand_tilde` is false (operators), paths always resolve via `dir.join(raw)`.
+pub(crate) fn resolve_local_asset_path(
+    dir: &Path,
+    raw: &str,
+    home: Option<&str>,
+    expand_tilde: bool,
+) -> Option<PathBuf> {
+    if expand_tilde && raw.starts_with('~') {
+        if raw.starts_with("~/") || raw.starts_with("~\\") {
+            let home = home.filter(|h| !h.is_empty())?;
+            return Some(crate::engine::expand_home_dir(raw, Some(home)));
+        }
+        return None;
+    }
+    Some(dir.join(raw))
+}
+
+/// Create any missing parent directories for local `File` and `Directory` assets
+/// created by a SQL step (such as `COPY ... TO 'exports/nested/out.csv'` or
+/// `COPY ... TO 'exports/by_region' (PARTITION_BY (region))`).
+///
+/// Creates only `full.parent()` - never the leaf directory for `AssetKind::Directory`
+/// (DuckDB creates or populates that directory itself), never `Table`, `Remote`, or
+/// `Pattern` assets, and never ambiguous `declared_case` entries. Called right before
+/// running a non-skipped SQL step so skipped or refused runs never touch disk.
+fn ensure_sql_output_parents(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    asset_graph: &AssetGraph,
+) -> Result<()> {
+    let home = process_home_dir();
+    ensure_sql_output_parents_with_home(step, dir, asset_graph, home.as_deref())
+}
+
+fn ensure_sql_output_parents_with_home(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    asset_graph: &AssetGraph,
+    home: Option<&str>,
+) -> Result<()> {
+    let Some(assets) = asset_graph.steps.get(&step.name) else {
+        return Ok(());
+    };
+    let expand_tilde = step_expands_tilde(step);
+    for lowered in &assets.creates {
+        if !matches!(
+            assets.declared_kind.get(lowered).copied(),
+            Some(AssetKind::File | AssetKind::Directory)
+        ) {
+            continue;
+        }
+        let raw = match assets.declared_case.get(lowered) {
+            Some(raws) if raws.len() == 1 => raws.iter().next().unwrap().as_str(),
+            Some(raws) if raws.len() > 1 => continue,
+            _ => lowered.as_str(),
+        };
+        let Some(full) = resolve_local_asset_path(dir, raw, home, expand_tilde) else {
+            continue;
+        };
+        if let Some(parent) = full.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|source| Error::StepExecution {
+                step: step.name.clone(),
+                source: std::io::Error::new(
+                    source.kind(),
+                    format!(
+                        "could not create output parent directory '{}': {source}",
+                        parent.display()
+                    ),
+                ),
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Hash a single disk-backed asset (`File`, `Directory`, or `Pattern`) using the shared
+/// local path / glob resolution rules. Returns `None` when the asset cannot be resolved
+/// or read.
+fn hash_asset_on_disk(
+    dir: &Path,
+    raw: &str,
+    kind: AssetKind,
+    home: Option<&str>,
+    expand_tilde: bool,
+) -> Option<String> {
+    match kind {
+        AssetKind::Directory => resolve_local_asset_path(dir, raw, home, expand_tilde)
+            .and_then(|full| state::hash_directory_contents(&full)),
+        AssetKind::Pattern => hash_pattern_matches_with_home(dir, raw, home, expand_tilde),
+        _ => resolve_local_asset_path(dir, raw, home, expand_tilde)
+            .and_then(|full| std::fs::read(&full).ok())
+            .map(|b| state::content_hash(&b)),
+    }
+}
+
 /// Every `produces:` name (raw, case-preserved) this step declares that cannot
 /// currently be read as a file. Checked right after the step "succeeds," so this
 /// names a real gap between the manifest's claim and what the step's own work
@@ -5097,6 +5234,8 @@ fn missing_declared_produces(
     let Some(assets) = asset_graph.steps.get(&step.name) else {
         return Vec::new();
     };
+    let home = process_home_dir();
+    let expand_tilde = step_expands_tilde(step);
     assets
         .produces
         .iter()
@@ -5106,25 +5245,14 @@ fn missing_declared_produces(
                 Some(raws) if raws.len() == 1 => raws.iter().next().unwrap().as_str(),
                 _ => lowered.as_str(),
             };
-            let full = dir.join(raw);
-            // Dispatch on the declared kind, not on what happens to be on disk: a
-            // Directory-kind entry is "missing" when `hash_directory_contents`
-            // returns `None`, which covers the directory itself being absent or
-            // unlistable AND a child anywhere in the tree that cannot be read. An
-            // EMPTY-but-present directory is not reported here (that gap is
-            // `is_hash_stale`'s job, via the content hash changing), because this
-            // function names things the step's own work never created, not things
-            // that were created and later went bad. A File-kind entry is missing
-            // when `fs::read` fails, exactly as before.
-            let is_missing = match declared_kind_of(assets, lowered) {
-                AssetKind::Directory => state::hash_directory_contents(&full).is_none(),
-                // A pattern is "missing" when the tree it would be matched against
-                // cannot be listed at all, NOT when it matches nothing: an empty
-                // match set is a determined answer about a readable directory, the
-                // same way an empty directory hashes rather than failing.
-                AssetKind::Pattern => hash_pattern_matches(dir, raw).is_none(),
-                _ => std::fs::read(&full).is_err(),
-            };
+            let is_missing = hash_asset_on_disk(
+                dir,
+                raw,
+                declared_kind_of(assets, lowered),
+                home.as_deref(),
+                expand_tilde,
+            )
+            .is_none();
             is_missing.then(|| raw.to_string())
         })
         .collect()
@@ -5252,21 +5380,43 @@ impl Unreadable {
 ///
 /// Returns `None` — undetermined, so the caller forces staleness — only when a
 /// directory that exists and has to be enumerated cannot be read.
+#[cfg(test)]
 fn hash_pattern_matches(base: &Path, pattern: &str) -> Option<String> {
-    let components: Vec<&str> = pattern
+    hash_pattern_matches_with_home(base, pattern, None, false)
+}
+
+fn hash_pattern_matches_with_home(
+    base: &Path,
+    pattern: &str,
+    home: Option<&str>,
+    expand_tilde: bool,
+) -> Option<String> {
+    // When `expand_tilde` is true (SQL and `command:` steps), a leading `~/` (or `~\`)
+    // roots the walk at `home`; bare `~`, `~name`, or an unset/empty home returns `None`
+    // so it is treated as unreadable rather than settling over an empty match set. An
+    // absolute pattern is rooted at `/`; a relative one at the protocol directory.
+    let (root, pattern_rest) = if expand_tilde && pattern.starts_with('~') {
+        match (
+            pattern
+                .strip_prefix("~/")
+                .or_else(|| pattern.strip_prefix("~\\")),
+            home.filter(|h| !h.is_empty()),
+        ) {
+            (Some(rest), Some(home)) => (PathBuf::from(home), rest),
+            _ => return None,
+        }
+    } else if pattern.starts_with('/') {
+        (PathBuf::from("/"), pattern)
+    } else {
+        (base.to_path_buf(), pattern)
+    };
+    let components: Vec<&str> = pattern_rest
         .split(['/', '\\'])
         .filter(|c| !c.is_empty() && *c != ".")
         .collect();
     if components.is_empty() {
         return None;
     }
-    // An absolute pattern is rooted at the filesystem root; a relative one at the
-    // protocol directory, the same base every other declared name is joined onto.
-    let root: PathBuf = if pattern.starts_with('/') {
-        PathBuf::from("/")
-    } else {
-        base.to_path_buf()
-    };
 
     let mut matches: Vec<PathBuf> = Vec::new();
     expand_pattern(&root, &components, &mut matches)?;
@@ -5527,6 +5677,8 @@ fn produced_artifact_hash(
     names.dedup();
 
     let declared_case = step_assets.map(|a| &a.declared_case);
+    let home = process_home_dir();
+    let expand_tilde = step_expands_tilde(step);
 
     let mut buf = String::new();
     for name in names {
@@ -5540,7 +5692,6 @@ fn produced_artifact_hash(
             Some(raws) if raws.len() > 1 => return None,
             _ => name,
         };
-        let full = dir.join(raw);
         // Dispatch on the kind carried from declaration — see the doc comment above
         // for why this replaced an `is_dir()` presence check. `step_assets` is
         // `Some` whenever `names` is non-empty (the only source of `names`), so the
@@ -5549,11 +5700,7 @@ fn produced_artifact_hash(
         let kind = step_assets
             .map(|a| declared_kind_of(a, name))
             .unwrap_or(AssetKind::File);
-        let digest = match kind {
-            AssetKind::Directory => state::hash_directory_contents(&full),
-            AssetKind::Pattern => hash_pattern_matches(dir, raw),
-            _ => std::fs::read(&full).ok().map(|b| state::content_hash(&b)),
-        };
+        let digest = hash_asset_on_disk(dir, raw, kind, home.as_deref(), expand_tilde);
         let Some(digest) = digest else {
             match unreadable {
                 Unreadable::WithholdsTheHash => return None,
@@ -5605,6 +5752,7 @@ fn upstream_input_hash(
             .get_step_state(producer)?
             .map_or_else(|| "never".to_string(), |s| s.last_run_at))
     };
+    let home = process_home_dir();
     let mut entries: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for read in &assets.reads {
         if !all_produced.contains(read.as_str()) {
@@ -5618,7 +5766,7 @@ fn upstream_input_hash(
         match producers.as_slice() {
             // Only this step produces it: its own artifact hash covers it.
             [] => {}
-            [(_, producer)]
+            [(producer_name, producer)]
                 if is_hashable_kind(producer, read) && !assets.produces.contains(read) =>
             {
                 let raw = match producer.declared_case.get(read) {
@@ -5626,12 +5774,17 @@ fn upstream_input_hash(
                     Some(raws) if raws.len() > 1 => return Ok(None),
                     _ => read,
                 };
-                let full = dir.join(raw);
-                let digest = match declared_kind_of(producer, read) {
-                    AssetKind::Directory => state::hash_directory_contents(&full),
-                    AssetKind::Pattern => hash_pattern_matches(dir, raw),
-                    _ => std::fs::read(&full).ok().map(|b| state::content_hash(&b)),
-                };
+                let producer_expands_tilde = steps
+                    .iter()
+                    .find(|s| &s.name == *producer_name)
+                    .is_some_and(step_expands_tilde);
+                let digest = hash_asset_on_disk(
+                    dir,
+                    raw,
+                    declared_kind_of(producer, read),
+                    home.as_deref(),
+                    producer_expands_tilde,
+                );
                 let Some(digest) = digest else {
                     return Ok(None);
                 };
@@ -18697,6 +18850,378 @@ steps:
                 None,
                 &[]
             )
+        );
+    }
+
+    #[test]
+    fn ensure_sql_output_parents_creates_only_local_file_and_dir_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: parents\nsteps:\n  - name: export\n    sql: models/export.sql\n",
+        )
+        .unwrap();
+        let step = &manifest.steps[0];
+
+        let mut sa = StepAssets::default();
+        let mut insert_created = |raw: &str, kind: AssetKind| {
+            let lowered = raw.to_lowercase();
+            sa.creates.insert(lowered.clone());
+            sa.produces.insert(lowered.clone());
+            sa.declared_case
+                .entry(lowered.clone())
+                .or_default()
+                .insert(raw.to_string());
+            sa.declared_kind.insert(lowered, kind);
+        };
+        // Local File: creates nested parent, never the leaf file.
+        insert_created("exports/Nested/Orders.csv", AssetKind::File);
+        // Local Directory (with and without trailing slash): creates only parent, never leaf dir.
+        insert_created("parts/ByRegion", AssetKind::Directory);
+        insert_created("trailing/ByYear/", AssetKind::Directory);
+        // Non-local / non-literal kinds: must never touch disk.
+        insert_created("remote_dir/sub", AssetKind::Table);
+        insert_created("s3://bucket/sub/out.parquet", AssetKind::Remote);
+        insert_created("glob_dir/sub/*.parquet", AssetKind::Pattern);
+        // Ambiguous declared_case: must be skipped without creating anything.
+        insert_created("ambig/Sub/a.csv", AssetKind::File);
+        sa.declared_case
+            .entry("ambig/sub/a.csv".to_string())
+            .or_default()
+            .insert("ambig/sub/a.csv".to_string());
+
+        let mut graph = AssetGraph::build(&manifest, dir.path());
+        graph.steps.insert(step.name.clone(), sa);
+
+        ensure_sql_output_parents(step, dir.path(), &graph).unwrap();
+
+        assert!(dir.path().join("exports/Nested").is_dir());
+        assert!(!dir.path().join("exports/Nested/Orders.csv").exists());
+        assert!(dir.path().join("parts").is_dir());
+        assert!(!dir.path().join("parts/ByRegion").exists());
+        assert!(dir.path().join("trailing").is_dir());
+        assert!(!dir.path().join("trailing/ByYear").exists());
+        assert!(!dir.path().join("remote_dir").exists());
+        assert!(!dir.path().join("s3:").exists());
+        assert!(!dir.path().join("glob_dir").exists());
+        assert!(!dir.path().join("ambig").exists());
+    }
+
+    #[test]
+    fn ensure_sql_output_parents_surfaces_step_execution_error_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        // Block the parent path with a regular file so create_dir_all fails.
+        let blocker = dir.path().join("blocked");
+        std::fs::write(&blocker, b"not a dir").unwrap();
+
+        let manifest = Manifest::from_yaml_str(
+            "name: parents\nsteps:\n  - name: export_fail\n    sql: models/export.sql\n",
+        )
+        .unwrap();
+        let step = &manifest.steps[0];
+
+        let mut sa = StepAssets::default();
+        let lowered = "blocked/nested/out.csv".to_string();
+        sa.creates.insert(lowered.clone());
+        sa.produces.insert(lowered.clone());
+        sa.declared_case
+            .entry(lowered.clone())
+            .or_default()
+            .insert(lowered.clone());
+        sa.declared_kind.insert(lowered, AssetKind::File);
+
+        let mut graph = AssetGraph::build(&manifest, dir.path());
+        graph.steps.insert(step.name.clone(), sa);
+
+        let err = ensure_sql_output_parents(step, dir.path(), &graph).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, Error::StepExecution { ref step, .. } if step == "export_fail"),
+            "expected StepExecution for export_fail, got {err:?}"
+        );
+        assert!(
+            msg.contains("export_fail") && msg.contains("blocked"),
+            "error should name both step and parent directory: {msg}"
+        );
+    }
+
+    #[test]
+    fn ensure_sql_output_parents_expands_home_relative_paths_and_skips_when_home_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_home = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: parents\nsteps:\n  - name: export\n    sql: models/export.sql\n",
+        )
+        .unwrap();
+        let step = &manifest.steps[0];
+
+        let mut sa = StepAssets::default();
+        for (raw, kind) in [
+            ("~/Exports/Nested/orders.csv", AssetKind::File),
+            ("~/Parts/ByRegion", AssetKind::Directory),
+            ("~", AssetKind::Directory),
+        ] {
+            let lowered = raw.to_lowercase();
+            sa.creates.insert(lowered.clone());
+            sa.produces.insert(lowered.clone());
+            sa.declared_case
+                .entry(lowered.clone())
+                .or_default()
+                .insert(raw.to_string());
+            sa.declared_kind.insert(lowered, kind);
+        }
+        let mut graph = AssetGraph::build(&manifest, dir.path());
+        graph.steps.insert(step.name.clone(), sa);
+
+        // With home unset or empty, nothing is created anywhere (especially no literal `~/` in dir).
+        ensure_sql_output_parents_with_home(step, dir.path(), &graph, None).unwrap();
+        ensure_sql_output_parents_with_home(step, dir.path(), &graph, Some("")).unwrap();
+        assert!(!dir.path().join("~").exists());
+        assert!(!fake_home.path().join("Exports").exists());
+        assert!(!fake_home.path().join("Parts").exists());
+
+        // With home set, ~/ expands into fake_home and leaves no `~` under dir.
+        let home_str = fake_home.path().to_str().unwrap();
+        ensure_sql_output_parents_with_home(step, dir.path(), &graph, Some(home_str)).unwrap();
+        assert!(fake_home.path().join("Exports/Nested").is_dir());
+        assert!(!fake_home.path().join("Exports/Nested/orders.csv").exists());
+        assert!(fake_home.path().join("Parts").is_dir());
+        assert!(!fake_home.path().join("Parts/ByRegion").exists());
+        assert!(!dir.path().join("~").exists());
+    }
+
+    #[test]
+    fn hash_pattern_matches_with_home_expands_tilde_for_sql_and_fails_stale_without_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_home = tempfile::tempdir().unwrap();
+        let home_data = fake_home.path().join("data");
+        std::fs::create_dir_all(&home_data).unwrap();
+        let csv = home_data.join("a.csv");
+        std::fs::write(&csv, "id\n1\n").unwrap();
+        let home_str = fake_home.path().to_str().unwrap();
+
+        // SQL step (expand_tilde = true) with unset/empty home fails stale (None).
+        assert_eq!(
+            hash_pattern_matches_with_home(dir.path(), "~/data/*.csv", None, true),
+            None
+        );
+        assert_eq!(
+            hash_pattern_matches_with_home(dir.path(), "~/data/*.csv", Some(""), true),
+            None
+        );
+        assert_eq!(
+            hash_pattern_matches_with_home(dir.path(), "~", Some(home_str), true),
+            None
+        );
+        assert_eq!(
+            hash_pattern_matches_with_home(dir.path(), "~data/*.csv", Some(home_str), true),
+            None
+        );
+
+        // SQL step with home set hashes files under HOME and detects edits.
+        let h1 = hash_pattern_matches_with_home(dir.path(), "~/data/*.csv", Some(home_str), true)
+            .expect("should hash matching files under HOME");
+        std::fs::write(&csv, "id\n2\n").unwrap();
+        let h2 = hash_pattern_matches_with_home(dir.path(), "~/data/*.csv", Some(home_str), true)
+            .expect("should re-hash after edit");
+        assert_ne!(h1, h2);
+
+        // Operator step (expand_tilde = false) resolves literally under dir, ignoring HOME.
+        let lit_dir = dir.path().join("~/data");
+        std::fs::create_dir_all(&lit_dir).unwrap();
+        std::fs::write(lit_dir.join("a.csv"), "id\n99\n").unwrap();
+        let lit = hash_pattern_matches_with_home(dir.path(), "~/data/*.csv", Some(home_str), false)
+            .expect("operator pattern resolves under dir");
+        assert_ne!(lit, h2);
+
+        // Absolute patterns root at `/` rather than `base` (so they match under `fake_home`,
+        // not empty under `dir`).
+        let abs_pattern = format!("{}/data/*.csv", fake_home.path().display());
+        let abs_missing = format!("{}/data/*.none", fake_home.path().display());
+        let abs_h = hash_pattern_matches_with_home(dir.path(), &abs_pattern, None, false)
+            .expect("absolute pattern hashes matching files");
+        let abs_empty = hash_pattern_matches_with_home(dir.path(), &abs_missing, None, false)
+            .expect("absolute pattern with no matches hashes empty set");
+        assert_ne!(abs_h, abs_empty);
+
+        // `resolve_local_asset_path` mirrors the same expand_tilde / backslash / bare-tilde rules.
+        assert_eq!(
+            resolve_local_asset_path(dir.path(), "~\\data\\a.csv", Some(home_str), true),
+            Some(fake_home.path().join("data\\a.csv"))
+        );
+        assert_eq!(
+            resolve_local_asset_path(dir.path(), "~/data/a.csv", Some(home_str), false),
+            Some(dir.path().join("~/data/a.csv"))
+        );
+        assert_eq!(
+            resolve_local_asset_path(dir.path(), "~/data/a.csv", Some(""), true),
+            None
+        );
+        assert_eq!(
+            resolve_local_asset_path(dir.path(), "~/data/a.csv", None, true),
+            None
+        );
+        assert_eq!(
+            resolve_local_asset_path(dir.path(), "~", Some(home_str), true),
+            None
+        );
+        assert_eq!(
+            resolve_local_asset_path(dir.path(), "~draft.csv", Some(home_str), true),
+            None
+        );
+
+        // `hash_asset_on_disk` exercises File, Directory, and Pattern arms with HOME.
+        assert!(
+            hash_asset_on_disk(
+                dir.path(),
+                "~/data/a.csv",
+                AssetKind::File,
+                Some(home_str),
+                true
+            )
+            .is_some()
+        );
+        assert_eq!(
+            hash_asset_on_disk(dir.path(), "~/data/a.csv", AssetKind::File, None, true),
+            None
+        );
+        assert!(
+            hash_asset_on_disk(
+                dir.path(),
+                "~/data",
+                AssetKind::Directory,
+                Some(home_str),
+                true
+            )
+            .is_some()
+        );
+        assert_eq!(
+            hash_asset_on_disk(dir.path(), "~/data", AssetKind::Directory, None, true),
+            None
+        );
+        assert_eq!(
+            hash_asset_on_disk(
+                dir.path(),
+                "~/data/*.csv",
+                AssetKind::Pattern,
+                Some(home_str),
+                true
+            ),
+            Some(h2)
+        );
+    }
+
+    #[test]
+    fn collect_written_outputs_with_home_reports_tilde_file_and_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_home = tempfile::tempdir().unwrap();
+        let home_str = fake_home.path().to_str().unwrap();
+
+        let home_file = fake_home.path().join("exports/out.csv");
+        std::fs::create_dir_all(home_file.parent().unwrap()).unwrap();
+        std::fs::write(&home_file, b"id\n1\n").unwrap();
+
+        let home_dir = fake_home.path().join("parts/region=north");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::write(home_dir.join("data.parquet"), b"pq").unwrap();
+
+        let manifest = Manifest::from_yaml_str(
+            "name: written\nsteps:\n  - name: export\n    sql: models/export.sql\n",
+        )
+        .unwrap();
+        let step = &manifest.steps[0];
+        let mut sa = StepAssets::default();
+        for (raw, kind) in [
+            ("~/exports/out.csv", AssetKind::File),
+            ("~/parts", AssetKind::Directory),
+        ] {
+            let lowered = raw.to_lowercase();
+            sa.produces.insert(lowered.clone());
+            sa.declared_case
+                .entry(lowered.clone())
+                .or_default()
+                .insert(raw.to_string());
+            sa.declared_kind.insert(lowered, kind);
+        }
+        let mut graph = AssetGraph::build(&manifest, dir.path());
+        graph.steps.insert(step.name.clone(), sa);
+
+        // With home set, both File and Directory outputs under HOME are reported with details.
+        let found =
+            collect_written_outputs_with_home(step, dir.path(), &graph, None, Some(home_str));
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].kind, "file");
+        assert_eq!(found[0].name, "~/exports/out.csv");
+        assert!(found[0].detail.is_some());
+        assert_eq!(found[1].kind, "dir");
+        assert_eq!(found[1].name, "~/parts");
+        assert_eq!(found[1].detail.as_deref(), Some("1 entry"));
+
+        // With home unset, neither ~/ output is resolved.
+        let empty = collect_written_outputs_with_home(step, dir.path(), &graph, None, None);
+        assert!(empty.is_empty(), "{empty:?}");
+    }
+
+    #[test]
+    fn upstream_input_hash_uses_producer_step_tilde_policy_not_sibling_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(
+            r#"name: upstream_tilde
+steps:
+  - name: op_writer
+    op: parquet_export@1
+    with:
+      input: seed
+      dest: ~/op_only/data.parquet
+  - name: sql_reader
+    sql: models/read.sql
+"#,
+        )
+        .unwrap();
+        // Write only the literal operator output under dir/~/op_only/data.parquet.
+        let op_file = dir.path().join("~/op_only/data.parquet");
+        std::fs::create_dir_all(op_file.parent().unwrap()).unwrap();
+        std::fs::write(&op_file, b"parquet-bytes").unwrap();
+
+        let mut writer_sa = StepAssets::default();
+        writer_sa.produces.insert("~/op_only/data.parquet".into());
+        writer_sa
+            .declared_case
+            .entry("~/op_only/data.parquet".into())
+            .or_default()
+            .insert("~/op_only/data.parquet".into());
+        writer_sa
+            .declared_kind
+            .insert("~/op_only/data.parquet".into(), AssetKind::File);
+
+        let mut reader_sa = StepAssets::default();
+        reader_sa.reads.insert("~/op_only/data.parquet".into());
+        reader_sa
+            .declared_case
+            .entry("~/op_only/data.parquet".into())
+            .or_default()
+            .insert("~/op_only/data.parquet".into());
+        reader_sa
+            .declared_kind
+            .insert("~/op_only/data.parquet".into(), AssetKind::File);
+
+        let mut graph = AssetGraph::build(&manifest, dir.path());
+        graph.steps.insert("op_writer".into(), writer_sa);
+        graph.steps.insert("sql_reader".into(), reader_sa);
+
+        let all_produced = all_produced_assets(&graph);
+        let state = crate::state::mock::MockStateBackend::new();
+        let hash = upstream_input_hash(
+            &manifest.steps[1],
+            &manifest.steps,
+            dir.path(),
+            &state,
+            &graph,
+            &all_produced,
+        )
+        .unwrap();
+        assert!(
+            hash.is_some(),
+            "upstream_input_hash must use op_writer's literal policy, not sql_reader's tilde policy"
         );
     }
 }
