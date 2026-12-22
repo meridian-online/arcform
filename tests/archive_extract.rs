@@ -261,3 +261,225 @@ fn protocol_fails_when_named_member_is_present_twice_and_writes_nothing() {
     assert!(!dir.path().join("build/member_dates.json").exists());
     assert!(!dir.path().join("build/out.csv").exists());
 }
+
+/// A Protocol of one `archive_extract@1` step taking every CSV, with `remove_stale` on and
+/// `extra` appended to its `with:`.
+fn make_clearing_protocol(dest: &str, extra: &str, members: &[&str]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("raw")).unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        format!(
+            "name: daily\nengine: duckdb\nsteps:\n  - name: extract\n    op: archive_extract@1\n    \
+             with:\n      archive: raw/daily.zip\n      pattern: '(?i)\\.csv$'\n      \
+             dest: {dest}\n      remove_stale: true\n{extra}"
+        ),
+    )
+    .unwrap();
+    publish(dir.path(), members);
+    dir
+}
+
+/// Replace the Protocol's archive with one holding `members`, each file's text its name.
+fn publish(project: &Path, members: &[&str]) {
+    let entries: Vec<_> = members
+        .iter()
+        .map(|name| DatedZipEntry {
+            name,
+            bytes: name.as_bytes(),
+            dos_time: (2026, 12, 4, 0, 0, 0),
+            utc_mtime: None,
+        })
+        .collect();
+    std::fs::write(project.join("raw/daily.zip"), build_dated_zip(&entries)).unwrap();
+}
+
+/// Every file and directory under `dir`, relative to it and sorted.
+fn tree(dir: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            out.push(path.strip_prefix(root).unwrap().display().to_string());
+            if entry.file_type().unwrap().is_dir() {
+                walk(root, &path, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+fn run_ok(project: &Path) -> String {
+    let out = run_arc(project);
+    let text = said(&out);
+    assert!(out.status.success(), "arc run failed:\n{text}");
+    text
+}
+
+fn run_refused(project: &Path) -> String {
+    let out = run_arc(project);
+    let text = said(&out);
+    assert!(!out.status.success(), "arc run should fail:\n{text}");
+    text
+}
+
+fn said(out: &Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[test]
+fn remove_stale_leaves_only_the_current_archives_files() {
+    let dir = make_clearing_protocol(
+        "build/daily",
+        "      dates: build/daily/dates.json\n",
+        &["20261203-daily.csv", "20261203/part.csv"],
+    );
+    let dest = dir.path().join("build/daily");
+    run_ok(dir.path());
+    assert_eq!(
+        tree(&dest),
+        [
+            "20261203",
+            "20261203-daily.csv",
+            "20261203/part.csv",
+            "dates.json"
+        ]
+    );
+
+    // Held by the next archive though not selected from it, so it stays.
+    std::fs::write(dest.join("readme.txt"), "kept").unwrap();
+    // Left by an interrupted run.
+    std::fs::write(dest.join("20261202-daily.csv.part"), "half").unwrap();
+    publish(
+        dir.path(),
+        &["20261204-daily.csv", "20261204/part.csv", "readme.txt"],
+    );
+    let text = run_ok(dir.path());
+    assert_eq!(
+        tree(&dest),
+        [
+            "20261204",
+            "20261204-daily.csv",
+            "20261204/part.csv",
+            "dates.json",
+            "readme.txt"
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(dest.join("readme.txt")).unwrap(),
+        "kept"
+    );
+    assert!(text.contains("removed 3 file(s)"), "{text}");
+
+    // Clearing settles: an unchanged archive is skipped.
+    assert!(run_ok(dir.path()).contains("skipped"));
+}
+
+#[test]
+fn without_remove_stale_an_earlier_member_stays() {
+    let dir = make_clearing_protocol("build/daily", "", &["a.csv"]);
+    let manifest = dir.path().join("arcform.yaml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, text.replace("      remove_stale: true\n", "")).unwrap();
+    run_ok(dir.path());
+    publish(dir.path(), &["b.csv"]);
+    run_ok(dir.path());
+    assert_eq!(tree(&dir.path().join("build/daily")), ["a.csv", "b.csv"]);
+}
+
+/// On a case-insensitive filesystem the new spelling lands on the earlier file, which must
+/// not then be taken for a stale one.
+#[test]
+fn remove_stale_keeps_a_member_whose_name_changed_only_in_case() {
+    let dir = make_clearing_protocol("build/daily", "", &["Sub/Daily.csv"]);
+    run_ok(dir.path());
+    publish(dir.path(), &["sub/daily.CSV"]);
+    run_ok(dir.path());
+    let dest = dir.path().join("build/daily");
+    assert_eq!(
+        std::fs::read_to_string(dest.join("sub/daily.CSV")).unwrap(),
+        "sub/daily.CSV"
+    );
+    assert_eq!(tree(&dest).len(), 2, "{:?}", tree(&dest));
+}
+
+#[test]
+fn remove_stale_removes_nothing_when_the_step_fails() {
+    let dir = make_clearing_protocol("build/daily", "", &["a.csv"]);
+    let dest = dir.path().join("build/daily");
+    run_ok(dir.path());
+
+    publish(dir.path(), &["renamed.txt"]);
+    let text = run_refused(dir.path());
+    assert!(text.contains("no member of"), "{text}");
+    assert_eq!(tree(&dest), ["a.csv"]);
+
+    std::fs::write(dir.path().join("raw/daily.zip"), "not a zip").unwrap();
+    run_refused(dir.path());
+    assert_eq!(tree(&dest), ["a.csv"]);
+}
+
+#[test]
+fn remove_stale_refuses_a_dest_that_holds_more_than_the_extraction() {
+    for (dest, why) in [
+        (".", "it is the protocol directory"),
+        ("raw/..", "it is the protocol directory"),
+        // A path that does not exist: arc hashes a `dest` that does for the run record, and
+        // `..` here is the whole temporary directory.
+        ("../arc-no-such-folder", "outside"),
+        ("raw", "it holds the archive"),
+        ("build", "arc keeps its run records there"),
+        ("build/.arcform/x", "arc keeps its run records there"),
+    ] {
+        let dir = make_clearing_protocol(dest, "", &["a.csv"]);
+        std::fs::write(dir.path().join("raw/mine.txt"), "mine").unwrap();
+        let text = run_refused(dir.path());
+        assert!(text.contains(why), "dest {dest}: {text}");
+        assert_eq!(
+            tree(&dir.path().join("raw")),
+            ["daily.zip", "mine.txt"],
+            "dest {dest}"
+        );
+    }
+
+    // The Protocol's own database.
+    let dir = make_clearing_protocol("data", "", &["a.csv"]);
+    let manifest = dir.path().join("arcform.yaml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, format!("db: data/daily.duckdb\n{text}")).unwrap();
+    let text = run_refused(dir.path());
+    assert!(text.contains("it holds the database"), "{text}");
+    assert!(dir.path().join("data/daily.duckdb").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_stale_does_not_follow_a_symbolic_link() {
+    use std::os::unix::fs::symlink;
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("mine.csv"), "mine").unwrap();
+
+    // `dest` itself a link out of the Protocol: refused.
+    let dir = make_clearing_protocol("linked", "", &["a.csv"]);
+    symlink(outside.path(), dir.path().join("linked")).unwrap();
+    let text = run_refused(dir.path());
+    assert!(text.contains("outside"), "{text}");
+    assert_eq!(tree(outside.path()), ["mine.csv"]);
+
+    // A link inside `dest`: left alone, with what it points at.
+    let dir = make_clearing_protocol("build/daily", "", &["a.csv"]);
+    let dest = dir.path().join("build/daily");
+    std::fs::create_dir_all(&dest).unwrap();
+    symlink(outside.path(), dest.join("elsewhere")).unwrap();
+    std::fs::write(dest.join("old.csv"), "old").unwrap();
+    run_ok(dir.path());
+    assert_eq!(tree(&dest), ["a.csv", "elsewhere"]);
+    assert_eq!(tree(outside.path()), ["mine.csv"]);
+}

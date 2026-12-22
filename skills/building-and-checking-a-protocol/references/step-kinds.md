@@ -53,7 +53,7 @@ Use an operator for work that is not a query over tables already in the database
 
 | Purpose | Operators |
 | --- | --- |
-| Fetching | `http_fetch` (one file at an address; use `headers_env:` for secret headers), `html_link_discover` (the links on an index page; use `headers_env:` for secret headers), `archive_extract` (members of a zip), `dlt` (one resource of a paginated REST API, configured by dlt's `rest_api` source in `with: source:` and optional env-backed `with: auth:`) |
+| Fetching | `http_fetch` (one file at an address; use `headers_env:` for secret headers), `html_link_discover` (the links on an index page; use `headers_env:` for secret headers), `archive_extract` (members of a zip; `remove_stale: true` deletes what the current archive does not hold from `dest`, for a member renamed on each publish), `dlt` (one resource of a paginated REST API, configured by dlt's `rest_api` source in `with: source:` and optional env-backed `with: auth:`) |
 | Entity resolution | `splink` (scores record pairs with a Splink model the Protocol supplies, for any dataset) |
 | Prediction | `ydf` (trains a gradient boosted trees, random forest or CART model on a Parquet file and writes its predictions for that file or another, and the model when asked) |
 | Embedding and projection | `text_embed`, `umap_project` |
