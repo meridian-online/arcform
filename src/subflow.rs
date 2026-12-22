@@ -643,7 +643,7 @@ fn unchanged_output_folders(dir: &Path, manifest: &Manifest) -> BTreeSet<String>
         .collect()
 }
 
-/// Read declared `db:` / `targets.*.db` + `.wal` paths and recorded staged inputs from a nested
+/// Read declared `db:` / `targets.*.db` + `.wal` paths, recorded staged inputs and unchanged written folders from a nested
 /// regular `arcform.yaml`, if present. Returns `Ok(None)` if no regular `arcform.yaml` exists in `dir`.
 fn read_nested_manifest_exclusions(
     dir: &Path,

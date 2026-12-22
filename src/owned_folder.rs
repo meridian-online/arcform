@@ -107,14 +107,20 @@ pub(crate) fn unchanged_folders(dir: &Path, manifest: &Manifest) -> Vec<PathBuf>
         .filter_map(|step| {
             let model = std::fs::read_to_string(dir.join(step.sql.as_ref()?)).ok()?;
             let raw = crate::record::recorded_output_folder(&step.name, &model)?;
-            let name = key(dir, &dir.join(raw));
-            let recorded = store.get(&name).filter(|r| r.step == step.name)?;
-            let full = dir.join(&name);
+            let written = dir.join(raw);
+            let recorded = store
+                .get(&key(dir, &written))
+                .filter(|r| r.step == step.name)?;
+            // `models/../out` is inside and is `out`; a link before the `..` could make
+            // the two different folders, so both must resolve to one.
+            let name = crate::manifest::normalize_declared_path(&key(dir, &written));
+            let folder = dir.join(&name);
             let unchanged = crate::protocol_files::stays_inside_by_name(Path::new(&name))
-                && crate::protocol_files::resolves_inside(dir, &full).unwrap_or(false)
-                && full.symlink_metadata().is_ok_and(|m| m.is_dir())
-                && holds_link(&full).is_ok_and(|links| !links)
-                && hash_directory_contents(&full).as_ref() == Some(&recorded.contents);
+                && crate::protocol_files::resolves_inside(dir, &folder).unwrap_or(false)
+                && folder.canonicalize().ok()? == written.canonicalize().ok()?
+                && folder.symlink_metadata().is_ok_and(|m| m.is_dir())
+                && holds_link(&folder).is_ok_and(|links| !links)
+                && hash_directory_contents(&folder).as_ref() == Some(&recorded.contents);
             unchanged.then(|| PathBuf::from(name))
         })
         .collect()
@@ -443,5 +449,98 @@ mod tests {
         assert!(why.contains("stopped while writing"), "{why}");
         assert!(why.contains(".parts.arc-previous"), "{why}");
         assert!(place.aside().exists() && place.folder().join("half.csv").exists());
+    }
+
+    /// A Protocol at `dir` whose one step, `export`, is a recorded partitioned export to
+    /// `path`, with what a run leaves there and its record.
+    fn exported(dir: &Path, path: &str) -> Manifest {
+        let arguments = serde_json::json!({ "path": path, "partition_by": ["id"] });
+        let model = crate::record::operation_model(&crate::record::OperationRequest {
+            long_name: "write-delimited",
+            on: Some("orders"),
+            reads: &serde_json::Map::new(),
+            name: "export",
+            arguments: arguments.as_object().unwrap(),
+            description: None,
+            stage: None,
+            group: None,
+            tags: &[],
+            secrets: &[],
+        })
+        .unwrap();
+        let yaml = "name: p\nsteps:\n  - name: export\n    sql: models/export.sql\n";
+        fs::create_dir_all(dir.join("models")).unwrap();
+        fs::write(dir.join("arcform.yaml"), yaml).unwrap();
+        fs::write(dir.join("models/export.sql"), model.model).unwrap();
+        let folder = dir.join(path);
+        let ready = make_ready(dir, "export", &folder).unwrap();
+        fs::create_dir_all(folder.join("id=1")).unwrap();
+        fs::write(folder.join("id=1/data.csv"), "one").unwrap();
+        ready.finish(true);
+        serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn a_written_folder_is_matched_only_inside_the_protocol_and_unchanged() {
+        for path in ["out/parts", "./out/parts/", "models/../out/parts"] {
+            let root = tempfile::tempdir().unwrap();
+            let manifest = exported(root.path(), path);
+            let found = unchanged_folders(root.path(), &manifest);
+            assert_eq!(found, [PathBuf::from("out/parts")], "{path}");
+            fs::write(root.path().join("out/parts/mine.txt"), "keep").unwrap();
+            assert!(unchanged_folders(root.path(), &manifest).is_empty());
+        }
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        fs::create_dir(&dir).unwrap();
+        let manifest = exported(&dir, "../outside");
+        assert!(unchanged_folders(&dir, &manifest).is_empty());
+
+        let gone: Manifest = serde_yaml::from_str("name: p\nsteps: []\n").unwrap();
+        let manifest = exported(&dir, "out/parts");
+        assert_eq!(unchanged_folders(&dir, &manifest).len(), 1);
+        assert!(unchanged_folders(&dir, &gone).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_written_folder_reached_through_a_link_out_is_not_matched() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        let outside = root.path().join("outside");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("out")).unwrap();
+        let manifest = exported(&dir, "out/parts");
+        assert!(outside.join("parts/id=1/data.csv").exists());
+        assert!(unchanged_folders(&dir, &manifest).is_empty());
+    }
+
+    #[test]
+    fn a_nested_protocols_written_folder_is_not_an_authored_file() {
+        use crate::subflow::{hash_authored_tree, sync_authored_files};
+        let root = tempfile::tempdir().unwrap();
+        let (source, work) = (root.path().join("source"), root.path().join("work"));
+        let sub = source.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(source.join("arcform.yaml"), "name: outer\nsteps: []\n").unwrap();
+        exported(&sub, "out/parts");
+        let outer: Manifest = serde_yaml::from_str("name: outer\nsteps: []\n").unwrap();
+        let digest = || {
+            hash_authored_tree(&source, &outer, &mut std::collections::BTreeSet::new(), 0).unwrap()
+        };
+
+        let with_folder = digest();
+        sync_authored_files(&source, &work, &outer).unwrap();
+        assert!(work.join("sub/models/export.sql").exists());
+        assert!(!work.join("sub/out").exists());
+        fs::remove_dir_all(sub.join("out/parts")).unwrap();
+        assert_eq!(digest(), with_folder);
+
+        exported(&sub, "out/parts");
+        fs::write(sub.join("out/parts/mine.txt"), "keep").unwrap();
+        assert_ne!(digest(), with_folder);
+        sync_authored_files(&source, &work, &outer).unwrap();
+        assert!(work.join("sub/out/parts/mine.txt").exists());
     }
 }
