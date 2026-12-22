@@ -33,6 +33,7 @@ Extracts members of a zip archive into a directory.
 |---|---|---|---|---|
 | `members` | list of string | no | none | Explicit member names to extract (exact match). Supply this or `pattern`. |
 | `pattern` | string | no | none | Regex tested (unanchored) against each member name; matches are extracted. Supply this or `members`. |
+| `remove_stale` | boolean | no | `false` | After extracting, delete every file under `dest`, subdirectories included, that the archive does not hold, so a member renamed on each publish does not pile up. Anything else kept in `dest` is deleted too, apart from the `dates` file and symbolic links. The step refuses, deleting nothing, when no member is selected, or when `dest` is the protocol directory, is outside it, or holds the archive, the database or arc's run records. |
 
 ### Example step
 
