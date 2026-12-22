@@ -275,14 +275,30 @@ pub const VERSIONS_FILENAME: &str = "protocol-versions.jsonl";
 pub(crate) const OLD_VERSIONS_FILENAME: &str = "arcform-log.txt";
 
 /// The version history of the protocol folder `folder` as the place a reader
-/// names: the file under its name, or under its old name when only that is there.
+/// names: the file under its name, or under its old name when only that is there to
+/// read. A symbolic link under either name is no log, as [`read_versions_text`] has it.
 pub(crate) fn versions_file(folder: &Path) -> PathBuf {
     let current = folder.join(VERSIONS_FILENAME);
     let old = folder.join(OLD_VERSIONS_FILENAME);
-    if !current.exists() && old.is_file() {
+    let passed_over =
+        std::fs::symlink_metadata(&current).map_or(true, |m| m.file_type().is_symlink());
+    if passed_over && is_plain_file(&old) {
         old
     } else {
         current
+    }
+}
+
+/// Whether a regular file stands at `path` itself, not at the end of a link there.
+fn is_plain_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// Whether both paths resolve to one place. False when either resolves to none.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -358,15 +374,19 @@ pub(crate) fn read_versions_text(
 /// the same way: an older arc
 /// in another clone may still append to the old file, and removing it here would
 /// meet that append as a modify/delete conflict no merge rule resolves, while
-/// [`read_versions_text`] reads both.
+/// [`read_versions_text`] reads both. Anything at the new name, a dangling link
+/// included, keeps its place, and an old file `arcform.yaml` links to is the spec, not
+/// a log, and keeps its name.
 fn rename_old_versions_file(folder: &Path) -> std::io::Result<()> {
     let current = folder.join(VERSIONS_FILENAME);
     let old = folder.join(OLD_VERSIONS_FILENAME);
-    if !std::fs::symlink_metadata(&old).is_ok_and(|m| m.is_file()) {
+    if !is_plain_file(&old) || same_file(&folder.join(MANIFEST_FILENAME), &old) {
         return Ok(());
     }
-    if !current.exists() {
-        std::fs::rename(old, current)?;
+    match std::fs::symlink_metadata(&current) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::rename(old, current)?,
+        Err(e) => return Err(e),
+        Ok(_) => {}
     }
     let attributes = folder.join(crate::edit::ATTRIBUTES_FILENAME);
     if std::fs::symlink_metadata(attributes).is_ok_and(|m| m.is_file()) {
@@ -1344,7 +1364,7 @@ pub(crate) fn log_place_line(file: &Path) -> String {
                 "versions: one line per version, naming its file and no contents, at {}{} — inside \
                  the protocol, so it goes with the folder and `git add` stages it",
                 log.display(),
-                if log.exists() {
+                if is_plain_file(&log) {
                     ""
                 } else {
                     " (no line written yet)"
@@ -1468,6 +1488,10 @@ fn append_log_line(
     // the open refuses to follow one, so it gets no line (the caller passes
     // over the error), as a folder that is no protocol's gets none.
     let log_path = folder.join(VERSIONS_FILENAME);
+    // A spec that links to the log is the same file: a line would land in the spec.
+    if same_file(&folder.join(MANIFEST_FILENAME), &log_path) {
+        return Ok(());
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true).append(true).create(true);
     #[cfg(unix)]
@@ -1910,6 +1934,60 @@ mod tests {
             read_versions_text(&folder).unwrap().as_deref(),
             Some("{\"old\":true}\n")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_spec_that_links_to_a_version_log_is_neither_appended_to_nor_renamed() {
+        for name in [VERSIONS_FILENAME, OLD_VERSIONS_FILENAME] {
+            let (tmp, history) = store();
+            let folder = tmp.path().join("p");
+            std::fs::create_dir_all(&folder).unwrap();
+            let spec = "name: p\nsteps: []\n";
+            std::fs::write(folder.join(name), spec).unwrap();
+            let manifest = folder.join(MANIFEST_FILENAME);
+            std::os::unix::fs::symlink(name, &manifest).unwrap();
+
+            let readme = folder.join("README.md");
+            let saved = history.record_save_for_file(&readme, "# p\n").unwrap();
+            assert!(saved.is_some(), "{name}: the store keeps the version");
+            assert_eq!(std::fs::read_to_string(&manifest).unwrap(), spec, "{name}");
+            assert_eq!(
+                std::fs::read_to_string(folder.join(name)).unwrap(),
+                spec,
+                "{name}"
+            );
+            assert!(manifest.is_symlink(), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_log_link_is_not_replaced_and_the_old_log_is_the_place_named() {
+        let (tmp, history) = store();
+        let dir = protocol(&tmp);
+        let current = dir.join(VERSIONS_FILENAME);
+        let old = dir.join(OLD_VERSIONS_FILENAME);
+        std::os::unix::fs::symlink(tmp.path().join("gone"), &current).unwrap();
+        std::fs::write(&old, "{\"old\":true}\n").unwrap();
+
+        history
+            .record_save_for_file(&dir.join("README.md"), "# p\n")
+            .unwrap();
+        assert!(current.is_symlink());
+        assert!(!tmp.path().join("gone").exists());
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "{\"old\":true}\n");
+
+        // A link that resolves is passed over by the reader too, so it is not named.
+        let theirs = tmp.path().join("theirs.jsonl");
+        std::fs::write(&theirs, "").unwrap();
+        for target in [tmp.path().join("gone"), theirs] {
+            std::fs::remove_file(&current).unwrap();
+            std::os::unix::fs::symlink(&target, &current).unwrap();
+            assert_eq!(versions_file(&dir), old, "{}", target.display());
+        }
+        std::fs::remove_file(&old).unwrap();
+        assert!(log_place_line(&dir.join("README.md")).contains("no line written yet"));
     }
 
     fn store() -> (tempfile::TempDir, LocalHistory) {

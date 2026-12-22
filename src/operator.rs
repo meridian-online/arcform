@@ -10692,10 +10692,20 @@ impl Operator for Ydf {
 /// still carry a write, or the model directory's replacement, out of it. A dangling
 /// link at `out` itself is allowed, since the script renames its file over the link.
 fn ydf_refuse_writes_outside(cfg: &YdfConfig, dir: &Path) -> Result<()> {
+    use crate::protocol_files::ReplaceFault;
+
     let out = dir.join(crate::manifest::normalize_declared_path(&cfg.out));
     let mut outside = Vec::new();
-    if !crate::protocol_files::resolves_inside_for_replace(dir, &out)? {
-        outside.push(("out", &cfg.out));
+    match crate::protocol_files::replace_fault(dir, &out)? {
+        None => {}
+        Some(ReplaceFault::Outside) => outside.push(("out", &cfg.out)),
+        Some(ReplaceFault::Protected(own)) => {
+            return Err(Error::ManifestValidation(format!(
+                "ydf: `out: {}` is a Protocol's {own}, and the step does not write over a spec \
+                 or a version log",
+                cfg.out
+            )));
+        }
     }
     if let Some(model) = &cfg.model {
         let at = dir.join(crate::manifest::normalize_declared_path(model));

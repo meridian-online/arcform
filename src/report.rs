@@ -6,13 +6,12 @@
 //! database, charts, and checks before writing, and written verbatim with no
 //! static sections appended. Replaced reports are preserved in local history.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 use crate::history::LocalHistory;
 use crate::manifest::{MANIFEST_FILENAME, Manifest, normalise_report_path, report_resolves_inside};
-use crate::protocol_files::replace_file_with_history;
+use crate::protocol_files::{ReplaceFault, replace_fault, replace_file_with_history};
 use crate::report_parse::DEFAULT_REPORT_FILENAME;
 use crate::report_resolve::{
     DiagnosticSeverity, GuardStatus, ReportDiagnostic, check_report_markdown_for_target,
@@ -98,23 +97,33 @@ pub(crate) fn write_report(
     let manifest = Manifest::load(dir)?;
     let raw = manifest.report.as_deref().unwrap_or(REPORT_FILENAME);
     let rel = normalise_report_path(raw)?;
-    if !report_resolves_inside(dir, &rel)? {
-        return Err(refuse(format!(
+    let outside = || {
+        refuse(format!(
             "report: '{raw}' resolves outside the Protocol's folder"
-        )));
+        ))
+    };
+    if !report_resolves_inside(dir, &rel)? {
+        return Err(outside());
     }
     let path = dir.join(&rel);
+    match replace_fault(dir, &path)? {
+        None => {}
+        Some(ReplaceFault::Outside) => return Err(outside()),
+        Some(ReplaceFault::Protected(own)) => {
+            return Err(refuse(format!(
+                "report: '{raw}' is a Protocol's {own}; arc does not write a report over a \
+                 spec or a version log"
+            )));
+        }
+    }
     if path.is_dir() {
         return Err(refuse(format!(
             "report path '{}' is a directory",
             rel.display()
         )));
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
 
-    replace_file_with_history(&path, markdown, history)?;
+    replace_file_with_history(dir, &path, markdown, history)?;
 
     let warnings = check
         .diagnostics

@@ -8,11 +8,13 @@
 //! so a refused request leaves the folder as it was: no new `schemas/`,
 //! `charts/`, `dashboards/` or `checks/` folder, and no file.
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use crate::bound_dir::{BoundDir, Entry};
 use crate::chart_check::{CHARTS_DIR, DASHBOARDS_DIR, PANELS_DIR};
-use crate::edit::write_atomic;
 use crate::error::{Error, Result};
 use crate::history::LocalHistory;
 use crate::manifest::MANIFEST_FILENAME;
@@ -124,33 +126,165 @@ pub(crate) fn resolves_inside_for_replace(dir: &Path, path: &Path) -> Result<boo
     Ok(false)
 }
 
-/// Replace the file at `path` with `content`, keeping both the old and the new
-/// state in the file's history.
+/// Why a writer may not replace a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplaceFault {
+    /// The file, or the folder it is in, resolves outside the Protocol's folder.
+    Outside,
+    /// The file is the spec or version log of this name, of the Protocol or of one
+    /// nested in it, by its own name or because the spec or log links to it.
+    Protected(&'static str),
+}
+
+/// Why the file at `path` may not be replaced by a writer working in the Protocol at
+/// `dir`, or `None` when it may. Creates nothing, so a caller asks before it writes
+/// and words the refusal for its own request; [`replace_file`] asks again.
+pub(crate) fn replace_fault(dir: &Path, path: &Path) -> Result<Option<ReplaceFault>> {
+    if !resolves_inside_for_replace(dir, path)? {
+        return Ok(Some(ReplaceFault::Outside));
+    }
+    Ok(protected_destination(dir, path).map(ReplaceFault::Protected))
+}
+
+/// The files a Protocol's folder holds that no writer here may replace.
+const PROTECTED: [&str; 3] = [
+    MANIFEST_FILENAME,
+    crate::history::VERSIONS_FILENAME,
+    crate::history::OLD_VERSIONS_FILENAME,
+];
+
+/// The name of the spec or version log `path` would write over, if any: by its own
+/// name, by the name it resolves to, or by being what the spec or a version log of
+/// `dir`, of the Protocol nearest `path` or of any Protocol under `dir` links to.
+fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
+    let named = |p: &Path| {
+        let name = p.file_name()?.to_str()?;
+        PROTECTED.into_iter().find(|own| *own == name)
+    };
+    if let Some(own) = named(path) {
+        return Some(own);
+    }
+    let file = fs::canonicalize(path).ok()?;
+    if let Some(own) = named(&file) {
+        return Some(own);
+    }
+    if let Some(place) = crate::history::version_place(path)
+        && let Some(own) = PROTECTED
+            .into_iter()
+            .find(|own| crate::history::same_file(&place.folder.join(own), &file))
+    {
+        return Some(own);
+    }
+    // `file` has none of the names, so only a link by one of them can lead to it. A
+    // folder that cannot be listed holds no spec arc could read, and is passed over.
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if entry.file_name() != ".git" {
+                    folders.push(entry.path());
+                }
+            } else if kind.is_symlink()
+                && let Some(own) = named(&entry.path())
+                && crate::history::same_file(&entry.path(), &file)
+            {
+                return Some(own);
+            }
+        }
+    }
+    None
+}
+
+/// The folder of `path` held open, with the file's name in it, once
+/// [`replace_fault`] finds no fault with the place it was opened at. Missing folders
+/// are made.
+fn bind(dir: &Path, path: &Path) -> Result<(BoundDir, OsString)> {
+    let refuse = |why: &str| crate::record::refused(format!("{} {why}", path.display()));
+    let outside = || refuse("is outside the Protocol folder; arc does not write it");
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(outside());
+    };
+    let folder = BoundDir::open(dir, parent, true)?.ok_or_else(outside)?;
+    match replace_fault(dir, &folder.path().join(name))? {
+        None => Ok((folder, name.to_os_string())),
+        Some(ReplaceFault::Outside) => Err(outside()),
+        Some(ReplaceFault::Protected(own)) => Err(refuse(&format!(
+            "is a Protocol's {own}; arc does not write over a spec or a version log"
+        ))),
+    }
+}
+
+/// The text of the file `name` in `folder`, or `None` when there is none, a dangling
+/// link included. A link is followed only to a file inside `dir`.
+fn current_text(dir: &Path, folder: &BoundDir, name: &OsStr) -> Result<Option<String>> {
+    let path = folder.path().join(name);
+    let failed = |source: std::io::Error| Error::FileRead {
+        path: path.clone(),
+        source,
+    };
+    let moved = || failed(std::io::Error::other("the link changed while it was read"));
+    let mut file = match folder.entry(name).map_err(failed)? {
+        Entry::Absent => return Ok(None),
+        Entry::Opened(file) => file,
+        Entry::Link => {
+            let Ok(target) = fs::canonicalize(&path) else {
+                return Ok(None);
+            };
+            let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
+                return Err(moved());
+            };
+            let folder = BoundDir::open(dir, parent, false)?.ok_or_else(moved)?;
+            match folder.entry(name).map_err(failed)? {
+                Entry::Opened(file) => file,
+                Entry::Absent | Entry::Link => return Err(moved()),
+            }
+        }
+    };
+    if !file.metadata().map_err(failed)?.is_file() {
+        return Err(failed(std::io::Error::other("not a regular file")));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(failed)?;
+    Ok(Some(text))
+}
+
+/// Replace the file at `path`, a place in the Protocol at `dir`, with `bytes`, making
+/// the folders missing on the way. Refused as [`replace_fault`] describes. The file is
+/// written in the folder that was checked, whatever is put in that folder's place
+/// meanwhile (see [`crate::bound_dir`]).
+pub(crate) fn replace_file(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    let (folder, name) = bind(dir, path)?;
+    folder.replace(&name, bytes)?;
+    Ok(())
+}
+
+/// [`replace_file`], keeping both the old and the new state in the file's history.
 ///
 /// A file already there may never have been written through arc: its text is
 /// kept before it is replaced, and the write waits until that is kept. The new
 /// text is never merged into the last entry, so two quick writes keep both
-/// versions. The caller has made the parent folder and decided the path is
-/// inside the Protocol.
+/// versions.
 pub(crate) fn replace_file_with_history(
+    dir: &Path,
     path: &Path,
     content: &str,
     history: &LocalHistory,
 ) -> Result<()> {
+    let (folder, name) = bind(dir, path)?;
+    let path = folder.path().join(&name);
     let mut held = None;
-    if path.exists() {
-        let current = fs::read_to_string(path).map_err(|e| Error::FileRead {
-            path: path.to_path_buf(),
-            source: e,
-        })?;
-        held = history.checkpoint_held_for_file(path, &current)?;
+    if let Some(current) = current_text(dir, &folder, &name)? {
+        held = history.checkpoint_held_for_file(&path, &current)?;
     }
-    write_atomic(path, content.as_bytes())?;
+    folder.replace(&name, content.as_bytes())?;
     // The checkpoint's line in the folder's log lands with the write it was for.
     if let Some(held) = held {
         held.land();
     }
-    history.record_save_unmerged_for_file(path, content)?;
+    history.record_save_unmerged_for_file(&path, content)?;
     Ok(())
 }
 
@@ -321,17 +455,23 @@ pub(crate) fn write_protocol_file(
         ProtocolFileKind::Readme | ProtocolFileKind::Report => {}
     }
     let path = dir.join(rel);
-    if !resolves_inside_for_replace(dir, &path)? {
-        return Err(refuse(format!(
-            "{} is outside the Protocol folder {}; name a file inside it",
-            rel.display(),
-            dir.display()
-        )));
+    match replace_fault(dir, &path)? {
+        None => {}
+        Some(ReplaceFault::Outside) => {
+            return Err(refuse(format!(
+                "{} is outside the Protocol folder {}; name a file inside it",
+                rel.display(),
+                dir.display()
+            )));
+        }
+        Some(ReplaceFault::Protected(own)) => {
+            return Err(refuse(format!(
+                "{} is a Protocol's {own}; arc does not write over a spec or a version log",
+                rel.display()
+            )));
+        }
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    replace_file_with_history(&path, content, history)?;
+    replace_file_with_history(dir, &path, content, history)?;
     // The file is kept whatever it names; what the Protocol does not make is said.
     let warnings = if matches!(kind, ProtocolFileKind::Chart | ProtocolFileKind::Dashboard) {
         match crate::chart_check::check_chart(dir, rel) {
@@ -385,29 +525,35 @@ pub(crate) fn move_panels(dir: &Path, history: &LocalHistory) -> Result<Vec<(Pat
                 to.display()
             )));
         }
-        if !resolves_inside(dir, &dir.join(from))?
-            || !resolves_inside_for_replace(dir, &dir.join(to))?
-        {
-            return Err(refuse(format!(
-                "{} or {} is outside the Protocol folder {}; nothing was moved",
-                from.display(),
-                to.display(),
-                dir.display()
-            )));
+        for rel in [from, to] {
+            match replace_fault(dir, &dir.join(rel))? {
+                None => {}
+                Some(ReplaceFault::Outside) => {
+                    return Err(refuse(format!(
+                        "{} is outside the Protocol folder {}; nothing was moved",
+                        rel.display(),
+                        dir.display()
+                    )));
+                }
+                Some(ReplaceFault::Protected(own)) => {
+                    return Err(refuse(format!(
+                        "{} is a Protocol's {own}; nothing was moved",
+                        rel.display()
+                    )));
+                }
+            }
         }
     }
     for (from, to) in &moves {
         let source = dir.join(from);
-        let text = fs::read_to_string(&source).map_err(|e| Error::FileRead {
+        // The file is read from and removed from the same folder, held open.
+        let (folder, name) = bind(dir, &source)?;
+        let text = current_text(dir, &folder, &name)?.ok_or_else(|| Error::FileRead {
             path: source.clone(),
-            source: e,
+            source: std::io::ErrorKind::NotFound.into(),
         })?;
-        let target = dir.join(to);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        replace_file_with_history(&target, &text, history)?;
-        fs::remove_file(&source)?;
+        replace_file_with_history(dir, &dir.join(to), &text, history)?;
+        folder.remove(&name)?;
     }
     // Left in place when it still holds something other than the files moved.
     let _ = fs::remove_dir(dir.join(PANELS_DIR));
@@ -445,6 +591,114 @@ mod tests {
             std::fs::read_to_string(dir.join("inside.sql")).unwrap(),
             "SELECT 1\n"
         );
+    }
+
+    /// A Protocol in `<root>/p` whose spec is a link to `backing`, a path inside it.
+    #[cfg(unix)]
+    fn spec_behind(root: &Path, backing: &str) -> (PathBuf, LocalHistory) {
+        let dir = root.join("p");
+        let file = dir.join(backing);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, SPEC).unwrap();
+        std::os::unix::fs::symlink(backing, dir.join(MANIFEST_FILENAME)).unwrap();
+        (dir, LocalHistory::at_root(root.join("history")))
+    }
+
+    #[cfg(unix)]
+    const SPEC: &str = "name: p\nsteps: []\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_a_spec_links_to_is_not_written_or_moved() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = spec_behind(root.path(), "checks/q.sql");
+        let err = write_protocol_file(&dir, Path::new("checks/q.sql"), "SELECT 2", &history)
+            .expect_err("refused")
+            .to_string();
+        assert!(err.contains("a Protocol's arcform.yaml"), "{err}");
+        assert!(replace_file(&dir, &dir.join("checks/q.sql"), b"x").is_err());
+        assert_eq!(fs::read_to_string(dir.join("checks/q.sql")).unwrap(), SPEC);
+        assert!(dir.join(MANIFEST_FILENAME).is_symlink());
+
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = spec_behind(root.path(), "panels/a.yaml");
+        let err = move_panels(&dir, &history)
+            .expect_err("refused")
+            .to_string();
+        assert!(err.contains("nothing was moved"), "{err}");
+        assert_eq!(fs::read_to_string(dir.join("panels/a.yaml")).unwrap(), SPEC);
+        assert!(!dir.join(DASHBOARDS_DIR).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_a_nested_spec_or_log_links_to_is_not_written() {
+        for own in PROTECTED {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("p");
+            fs::create_dir_all(dir.join("deep/child")).unwrap();
+            fs::create_dir_all(dir.join("checks")).unwrap();
+            fs::write(dir.join(MANIFEST_FILENAME), SPEC).unwrap();
+            let backing = dir.join("checks/q.sql");
+            fs::write(&backing, "kept").unwrap();
+            let link = dir.join("deep/child").join(own);
+            std::os::unix::fs::symlink("../../checks/q.sql", &link).unwrap();
+            assert_eq!(
+                replace_fault(&dir, &backing).unwrap(),
+                Some(ReplaceFault::Protected(own))
+            );
+            assert!(replace_file(&dir, &backing, b"x").is_err());
+            assert_eq!(fs::read_to_string(&backing).unwrap(), "kept");
+            assert!(link.is_symlink());
+
+            // A file beside it that nothing links to is still written.
+            replace_file(&dir, &dir.join("checks/other.sql"), b"x").unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn panels_in_a_linked_folder_outside_are_not_moved_even_when_they_link_back_in() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        let away = root.path().join("away");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&away).unwrap();
+        fs::write(dir.join(MANIFEST_FILENAME), SPEC).unwrap();
+        fs::write(dir.join("inside.yaml"), "kept").unwrap();
+        std::os::unix::fs::symlink(dir.join("inside.yaml"), away.join("a.yaml")).unwrap();
+        std::os::unix::fs::symlink(&away, dir.join(PANELS_DIR)).unwrap();
+        let history = LocalHistory::at_root(root.path().join("history"));
+        // Whether the listing passes the linked folder over or the guard refuses it,
+        // the entry outside stays.
+        let _ = move_panels(&dir, &history);
+        assert!(away.join("a.yaml").is_symlink());
+        assert_eq!(
+            replace_fault(&dir, &dir.join("panels/a.yaml")).unwrap(),
+            Some(ReplaceFault::Outside)
+        );
+        assert_eq!(fs::read_to_string(dir.join("inside.yaml")).unwrap(), "kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_inside_is_replaced_and_what_it_led_to_is_kept_in_history() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        fs::create_dir_all(dir.join("checks")).unwrap();
+        fs::write(dir.join(MANIFEST_FILENAME), SPEC).unwrap();
+        fs::write(dir.join("real.sql"), "SELECT 1").unwrap();
+        let path = dir.join("checks/q.sql");
+        std::os::unix::fs::symlink("../real.sql", &path).unwrap();
+        let history = LocalHistory::at_root(root.path().join("history"));
+        replace_file_with_history(&dir, &path, "SELECT 2", &history).unwrap();
+        assert!(!path.is_symlink());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "SELECT 2");
+        assert_eq!(
+            fs::read_to_string(dir.join("real.sql")).unwrap(),
+            "SELECT 1"
+        );
+        assert_eq!(history.entries_for_file(&path).unwrap().len(), 2);
     }
 
     #[test]

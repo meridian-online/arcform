@@ -394,7 +394,7 @@ pub fn amend_step_sql(dir: &Path, step_name: &str, sql: &str, provenance: &str) 
     }
 
     checkpoint(dir);
-    write_atomic(&sql_abs, model_contents(provenance, sql).as_bytes())?;
+    crate::protocol_files::replace_file(dir, &sql_abs, model_contents(provenance, sql).as_bytes())?;
     Ok(PathBuf::from(sql_rel))
 }
 
@@ -10514,7 +10514,7 @@ fn read_step_sql_for_update(
     step_name: &str,
     sql_rel: &str,
 ) -> Result<(PathBuf, String)> {
-    use crate::protocol_files::{resolves_inside_for_replace, stays_inside_by_name};
+    use crate::protocol_files::{ReplaceFault, replace_fault, stays_inside_by_name};
 
     let outside = || {
         refused(format!(
@@ -10527,14 +10527,15 @@ fn read_step_sql_for_update(
         return Err(outside());
     }
     let sql_abs = dir.join(sql_rel);
-    if !resolves_inside_for_replace(dir, &sql_abs)? {
-        return Err(outside());
-    }
-    if let Some(own) = protected_destination(dir, &sql_abs) {
-        return Err(refused(format!(
-            "step `{step_name}` cites {sql_rel}, which is a Protocol's {own}; arc does not \
-             write SQL over a spec or a version log"
-        )));
+    match replace_fault(dir, &sql_abs)? {
+        None => {}
+        Some(ReplaceFault::Outside) => return Err(outside()),
+        Some(ReplaceFault::Protected(own)) => {
+            return Err(refused(format!(
+                "step `{step_name}` cites {sql_rel}, which is a Protocol's {own}; arc does not \
+                 write SQL over a spec or a version log"
+            )));
+        }
     }
     if std::fs::metadata(&sql_abs).is_ok_and(|m| !m.is_file()) {
         return Err(refused(format!(
@@ -10814,13 +10815,13 @@ fn update_operation_with_catalogue(
     let sql_changed = built.contents != current;
     let manifest_changed = !manifest_edits.is_empty();
     if sql_changed {
-        replace_file_with_history(&sql_abs, &built.contents, history)?;
+        replace_file_with_history(dir, &sql_abs, &built.contents, history)?;
     }
     if manifest_changed
         && let Err(e) = crate::history::edit_spec_with_history(dir, &manifest_edits, history)
     {
         if sql_changed
-            && let Err(restore_err) = replace_file_with_history(&sql_abs, &current, history)
+            && let Err(restore_err) = replace_file_with_history(dir, &sql_abs, &current, history)
         {
             return Err(Error::Io(std::io::Error::other(format!(
                 "{e}; rollback of {} also failed: {restore_err}",
@@ -11520,7 +11521,7 @@ fn rewrite_sql_with_catalogue(
     catalogue: &[Operation],
 ) -> Result<SqlRewritten> {
     use crate::protocol_files::{
-        replace_file_with_history, resolves_inside_for_replace, stays_inside_by_name,
+        ReplaceFault, replace_fault, replace_file, replace_file_with_history, stays_inside_by_name,
     };
 
     let manifest = Manifest::load(dir)?;
@@ -11557,14 +11558,15 @@ fn rewrite_sql_with_catalogue(
         return Err(outside());
     }
     let sql_abs = dir.join(sql_rel);
-    if !resolves_inside_for_replace(dir, &sql_abs)? {
-        return Err(outside());
-    }
-    if let Some(own) = protected_destination(dir, &sql_abs) {
-        return Err(refused(format!(
-            "step `{step_name}` cites {sql_rel}, which is a Protocol's {own}; arc does not \
-             write SQL over a spec or a version log"
-        )));
+    match replace_fault(dir, &sql_abs)? {
+        None => {}
+        Some(ReplaceFault::Outside) => return Err(outside()),
+        Some(ReplaceFault::Protected(own)) => {
+            return Err(refused(format!(
+                "step `{step_name}` cites {sql_rel}, which is a Protocol's {own}; arc does not \
+                 write SQL over a spec or a version log"
+            )));
+        }
     }
     // Only a regular file is read: a FIFO or a device could block the read forever.
     if std::fs::metadata(&sql_abs).is_ok_and(|m| !m.is_file()) {
@@ -11603,7 +11605,7 @@ fn rewrite_sql_with_catalogue(
                 "step `{step_name}` is a {what}: {why}, so arc does not write it"
             )));
         }
-        replace_file_with_history(&sql_abs, sql, history)?;
+        replace_file_with_history(dir, &sql_abs, sql, history)?;
         return Ok(SqlRewritten {
             model: PathBuf::from(sql_rel),
             operation: None,
@@ -11655,7 +11657,7 @@ fn rewrite_sql_with_catalogue(
     };
 
     if sql_changed {
-        replace_file_with_history(&sql_abs, &contents, history)?;
+        replace_file_with_history(dir, &sql_abs, &contents, history)?;
     }
     let extensions_changed = !manifest_edits.is_empty();
     if extensions_changed
@@ -11664,7 +11666,7 @@ fn rewrite_sql_with_catalogue(
         // Restore the SQL file if the manifest write failed so the step's
         // model and `step.extensions` stay consistent.
         if sql_changed {
-            let _ = write_atomic(&sql_abs, current.as_bytes());
+            let _ = replace_file(dir, &sql_abs, current.as_bytes());
         }
         return Err(e);
     }
@@ -11673,38 +11675,6 @@ fn rewrite_sql_with_catalogue(
         operation,
         changed: sql_changed || extensions_changed,
         query_kind,
-    })
-}
-
-/// The name of the spec or version log `path` would write over, if any: by the
-/// name the step cites, by the name it resolves to, or by being the same file as
-/// the spec or a version log of `dir` or of the Protocol nearest `path` (which may
-/// be one nested in `dir`), under any name.
-fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
-    const PROTECTED: [&str; 3] = [
-        MANIFEST_FILENAME,
-        crate::history::VERSIONS_FILENAME,
-        crate::history::OLD_VERSIONS_FILENAME,
-    ];
-    let named = |p: &Path| {
-        let name = p.file_name()?.to_str()?;
-        PROTECTED.into_iter().find(|own| *own == name)
-    };
-    if let Some(own) = named(path) {
-        return Some(own);
-    }
-    let file = std::fs::canonicalize(path).ok()?;
-    if let Some(own) = named(&file) {
-        return Some(own);
-    }
-    let mut folders = vec![dir.to_path_buf()];
-    if let Some(place) = crate::history::version_place(path) {
-        folders.push(place.folder);
-    }
-    folders.iter().find_map(|folder| {
-        PROTECTED
-            .into_iter()
-            .find(|own| std::fs::canonicalize(folder.join(own)).is_ok_and(|kept| kept == file))
     })
 }
 

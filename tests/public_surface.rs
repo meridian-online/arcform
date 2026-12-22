@@ -255,6 +255,8 @@ const MODULE_FILES: [&str; 105] = [
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
     "author.rs",
+    // A folder held open while a file in it is replaced. Private to the crate.
+    "bound_dir.rs",
     "bridge.rs",
     "chart_check.rs",
     // Has Brightfield draw a chart or dashboard to a PNG. Private to the crate.

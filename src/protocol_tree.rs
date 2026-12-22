@@ -15,10 +15,9 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::edit::write_atomic;
 use crate::error::{Error, Result};
 use crate::manifest::{MANIFEST_FILENAME, Manifest, Step};
-use crate::protocol_files::resolves_inside;
+use crate::protocol_files::{replace_file, resolves_inside};
 
 /// The opening marker `arc protocol readme --write` writes above the generated block.
 pub(crate) const OPEN_MARKER: &str = "<!-- protocol-steps: generated from arcform.yaml by arc protocol readme - do not edit this block by hand -->";
@@ -658,7 +657,7 @@ pub(crate) fn run_protocol_readme(
                         continue;
                     }
                 };
-                if let Err(error) = write_atomic(&write_target, updated.as_bytes()) {
+                if let Err(error) = replace_file(dir, &write_target, updated.as_bytes()) {
                     faults.push(format!(
                         "{}: cannot write README.md: {error}",
                         readme_path.display()
