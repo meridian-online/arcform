@@ -1655,6 +1655,13 @@ mod tests {
         assert!(follow(Path::new("src/lib.rs")).end.unwrap().is_file());
     }
 
+    #[test]
+    fn a_step_back_out_of_a_missing_folder_leaves_it() {
+        let here = std::fs::canonicalize(".").unwrap();
+        let trail = follow(Path::new("no-such-folder/../src/lib.rs"));
+        assert_eq!(trail.end, Some(here.join("src").join("lib.rs")));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_path_is_followed_through_as_many_links_as_linux_allows_and_no_more() {
