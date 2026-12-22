@@ -765,7 +765,9 @@ jobs:
   # evidence of safety.
   mutation-coverage:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Room for the baseline's own limit (25 minutes), the mutation budget (10), and the
+    # mutant and probe still running when the budget ends.
+    timeout-minutes: 75
     steps:
       # Full history: the gate diffs against the merge base with the target
       # branch, and a shallow clone has no merge base to find.

@@ -2992,6 +2992,26 @@ def _() -> None:
         check("repeats its panic", "assertion `left == right` failed" in out, out[-1500:])
 
 
+@case("END TO END: a baseline stopped at its limit says so, and does not blame a test")
+def _() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        build_fixture_crate(root, CRATE_LIB)
+        code, out = run_gate(root, "--quiet", "--baseline-timeout", "0.01")
+        check("exit 3", code == 3, f"exit {code}\n{out[-2000:]}")
+        check("names the limit", "stopped at its 0.01-second limit" in out, out[-1500:])
+        check("does not call the suite red", "not green" not in out, out[-1500:])
+
+
+@case("a mutant is given longer than the unmutated suite took")
+def _() -> None:
+    def baseline(seconds: float) -> object:
+        return mc.SuiteRun(0, 7, 0, [], compile_error=False, timed_out=False, seconds=seconds)
+
+    check("a quick suite keeps the floor", mc.mutant_timeout(900, baseline(60.0)) == 900)
+    check("a slow one raises it", mc.mutant_timeout(900, baseline(1000.0)) == 1500.0)
+
+
 # --------------------------------------------------------------------------- #
 
 def main() -> int:

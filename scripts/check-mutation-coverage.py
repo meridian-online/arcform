@@ -198,7 +198,13 @@ from pathlib import Path
 PROBE_MESSAGE = "mutation-coverage reachability probe"
 DEFAULT_BUDGET_SECONDS = 600
 DEFAULT_MAX_MUTANTS = 60
+# The least a mutant's run is given; see `mutant_timeout`.
 DEFAULT_TIMEOUT_SECONDS = 900
+# The baseline builds the workspace as well as running every test in it, so it has a
+# limit of its own.
+DEFAULT_BASELINE_TIMEOUT_SECONDS = 1500
+# A mutant's limit, as a multiple of the time the baseline took.
+MUTANT_TIMEOUT_FACTOR = 1.5
 
 # Calls that are already trivial: replacing them with `Default::default()` is
 # either a no-op or a compile error, so they cost a build and tell you nothing.
@@ -2121,6 +2127,15 @@ def _kill_group(proc: subprocess.Popen) -> None:
         pass
 
 
+def mutant_timeout(least: int | float, baseline: SuiteRun) -> int | float:
+    """How long one mutant's run is given, in seconds.
+
+    A timeout counts as a kill, so a limit near what the unmutated suite takes would
+    score a mutation no test notices as caught.
+    """
+    return max(least, MUTANT_TIMEOUT_FACTOR * baseline.seconds)
+
+
 def run_suite(root: Path, command: list[str], timeout: int | float) -> SuiteRun:
     """Run `command` in `root` with HOME at a scratch folder, removed afterwards.
 
@@ -2819,7 +2834,7 @@ def run_staged(
     full_command: list[str],
     mutant: Mutant,
     killers: dict[tuple[str, str], Killer],
-    timeout: int,
+    timeout: int | float,
 ) -> tuple[SuiteRun, str]:
     """Run the test suite in stages from cheapest to widest, stopping on any failure.
 
@@ -3062,7 +3077,7 @@ def evaluate(
     tree: Tree,
     mutants: list[Mutant],
     command: list[str],
-    timeout: int,
+    timeout: int | float,
     budget: float,
     max_mutants: int,
     verbose: bool,
@@ -3118,7 +3133,7 @@ def probe_reachability(
     tree: Tree,
     mutant: Mutant,
     command: list[str],
-    timeout: int,
+    timeout: int | float,
     verbose: bool,
     layout: WorkspaceLayout | None = None,
     feature_args: list[str] | None = None,
@@ -3519,7 +3534,18 @@ def main(argv: list[str] | None = None) -> int:
         help="wall-clock ceiling for the mutation loop",
     )
     parser.add_argument("--max-mutants", type=int, default=DEFAULT_MAX_MUTANTS)
-    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help="seconds a mutant's run is given, or 1.5 times the baseline's if longer",
+    )
+    parser.add_argument(
+        "--baseline-timeout",
+        type=float,
+        default=DEFAULT_BASELINE_TIMEOUT_SECONDS,
+        help="seconds the unmutated suite is given",
+    )
     parser.add_argument(
         "--strict", action="store_true", help="fail on UNREACHED survivors too"
     )
@@ -3595,7 +3621,14 @@ def main(argv: list[str] | None = None) -> int:
                 f"{', '.join(unknown_features)}, which Cargo.toml does not declare"
             )
         print("baseline          running...", flush=True)
-        baseline = run_suite(root, command, args.timeout)
+        baseline = run_suite(root, command, args.baseline_timeout)
+        if baseline.timed_out:
+            print(
+                f"SETUP: the baseline was stopped at its {args.baseline_timeout:g}-second "
+                "limit, before the suite finished."
+            )
+            print("       That is not a test failing. Run it again, or raise --baseline-timeout.")
+            return 3
         if baseline.exit_code != 0:
             print("SETUP: the suite is not green before any mutation was applied.")
             print("       Nothing below would mean anything; fix the branch first.")
@@ -3625,7 +3658,7 @@ def main(argv: list[str] | None = None) -> int:
                 tree,
                 mutants,
                 command,
-                args.timeout,
+                mutant_timeout(args.timeout, baseline),
                 args.budget_seconds,
                 args.max_mutants,
                 verbose,
