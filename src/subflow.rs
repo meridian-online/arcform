@@ -634,6 +634,15 @@ fn is_excluded_in_scopes(rel: &str, scopes: &[ExclusionScope]) -> bool {
     false
 }
 
+/// The folders the recorded steps of the Protocol at `dir` wrote when it was run by
+/// itself: outputs, not authored files.
+fn unchanged_output_folders(dir: &Path, manifest: &Manifest) -> BTreeSet<String> {
+    crate::owned_folder::unchanged_folders(dir, manifest)
+        .iter()
+        .map(|folder| normalize_declared_path(&folder.to_string_lossy()))
+        .collect()
+}
+
 /// Read declared `db:` / `targets.*.db` + `.wal` paths and recorded staged inputs from a nested
 /// regular `arcform.yaml`, if present. Returns `Ok(None)` if no regular `arcform.yaml` exists in `dir`.
 fn read_nested_manifest_exclusions(
@@ -653,10 +662,11 @@ fn read_nested_manifest_exclusions(
         source: e,
     })?;
     let exclusions = match serde_yaml::from_str::<Manifest>(&contents) {
-        Ok(nested) => (
-            excluded_db_paths(&nested),
-            recorded_staged_input_paths(dir, &nested)?,
-        ),
+        Ok(nested) => {
+            let mut extra = recorded_staged_input_paths(dir, &nested)?;
+            extra.extend(unchanged_output_folders(dir, &nested));
+            (excluded_db_paths(&nested), extra)
+        }
         Err(_) => (BTreeSet::new(), BTreeSet::new()),
     };
     Ok(Some(exclusions))
@@ -712,13 +722,7 @@ fn collect_authored_files(
     let top_excluded_dbs = excluded_db_paths(manifest);
     let mut top_extra_excluded = extra_excluded.clone();
     top_extra_excluded.extend(recorded_staged_input_paths(canon_source, manifest)?);
-    // Folders the Protocol's own recorded steps wrote when it was run by itself are
-    // outputs, not authored files.
-    top_extra_excluded.extend(
-        crate::owned_folder::unchanged_folders(canon_source, manifest)
-            .iter()
-            .map(|folder| normalize_declared_path(&folder.to_string_lossy())),
-    );
+    top_extra_excluded.extend(unchanged_output_folders(canon_source, manifest));
     let mut scopes = vec![ExclusionScope {
         prefix: String::new(),
         excluded_dbs: top_excluded_dbs.clone(),

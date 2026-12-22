@@ -110,7 +110,8 @@ pub(crate) fn unchanged_folders(dir: &Path, manifest: &Manifest) -> Vec<PathBuf>
             let name = key(dir, &dir.join(raw));
             let recorded = store.get(&name).filter(|r| r.step == step.name)?;
             let full = dir.join(&name);
-            let unchanged = Path::new(&name).is_relative()
+            let unchanged = crate::protocol_files::stays_inside_by_name(Path::new(&name))
+                && crate::protocol_files::resolves_inside(dir, &full).unwrap_or(false)
                 && full.symlink_metadata().is_ok_and(|m| m.is_dir())
                 && holds_link(&full).is_ok_and(|links| !links)
                 && hash_directory_contents(&full).as_ref() == Some(&recorded.contents);

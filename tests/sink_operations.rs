@@ -503,6 +503,11 @@ fn a_protocol_whose_export_has_been_written_still_runs_in_a_copy() {
         json!({ "path": "out/parts", "partition_by": ["id"] }),
     );
     protocol.record("write-file", "whole", json!({ "path": "build/whole.csv" }));
+    let manifest = protocol.text("arcform.yaml");
+    protocol.write(
+        "arcform.yaml",
+        &format!("{}\noutputs:\n  - build/whole.csv\n", manifest.trim_end()),
+    );
     protocol.run();
 
     protocol.write(
@@ -649,7 +654,7 @@ fn each_operation_declares_its_output_and_previews_its_rows() {
         assert_eq!(model.outputs[0].kind, kind, "{operation} {arguments}");
         let preview = model.preview_sql.expect("a preview query");
         let rows = protocol.query(&format!(
-            "{ORDERS} SELECT count(*), any_value(COLUMNS('id')) IS NOT NULL FROM ({preview})"
+            "{ORDERS} SELECT count(*), any_value(id) IS NOT NULL FROM ({preview})"
         ));
         assert_eq!(rows, "3,true", "{operation} {arguments}: {preview}");
     }
