@@ -525,6 +525,16 @@ impl Lake {
     /// and its sole resource's `bytes` and `hash` (`sha256:<hex>`) from the readable
     /// copy at the resource's `path`.
     pub fn full_descriptor(&self, table: &str) -> Result<Value> {
+        self.completed(table, None)
+    }
+
+    /// [`Lake::full_descriptor`], from `publication` when the caller already holds the one
+    /// that served the copy, so nothing is asked for at the copy's address.
+    pub(crate) fn completed(
+        &self,
+        table: &str,
+        publication: Option<&Publication>,
+    ) -> Result<Value> {
         let stored = self.stored.get(table).ok_or_else(|| {
             failed(format!(
                 "{table}: the lake's meta.descriptors has no row for this table"
@@ -555,7 +565,10 @@ impl Lake {
                 ))
             })?
             .to_string();
-        let found = self.publication(table, &path)?.map_err(failed)?;
+        let found = match publication {
+            Some(known) => known.clone(),
+            None => self.publication(table, &path)?.map_err(failed)?,
+        };
         let resource = resources[0]
             .as_object_mut()
             .ok_or_else(|| failed(format!("{table}: the stored resource is not an object")))?;

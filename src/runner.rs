@@ -5529,7 +5529,7 @@ fn expand_pattern(current: &Path, components: &[&str], out: &mut Vec<PathBuf>) -
 /// within the component, never across a separator), `?` (exactly one character), and
 /// `[abc]` / `[a-z]` / `[!abc]` character classes. An unclosed `[` is a literal
 /// bracket.
-fn component_matches(pattern: &str, name: &str) -> bool {
+pub(crate) fn component_matches(pattern: &str, name: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let n: Vec<char> = name.chars().collect();
     glob_match(&p, &n)
