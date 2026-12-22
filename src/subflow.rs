@@ -352,8 +352,11 @@ pub(crate) fn follow(path: &Path) -> Option<Trail> {
             if links.len() == MAX_LINKS {
                 return Some(Trail { links, end: None });
             }
-            links.push(place.clone());
+            // The folder in its canonical form, as `end` has it, so the two compare.
+            let name = place.file_name().map(PathBuf::from).unwrap_or_default();
             place.pop();
+            let folder = std::fs::canonicalize(&place).unwrap_or_else(|_| place.clone());
+            links.push(folder.join(name));
             walk(&mut left, &target);
         }
     }

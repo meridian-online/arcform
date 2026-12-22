@@ -793,6 +793,24 @@ mod tests {
         }
     }
 
+    /// Where the file system ignores case, a spec's link may spell a folder otherwise.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_a_spec_passes_through_in_another_case_is_not_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        fs::create_dir_all(dir.join("child")).unwrap();
+        fs::create_dir_all(dir.join("checks")).unwrap();
+        fs::write(dir.join(MANIFEST_FILENAME), SPEC).unwrap();
+        let path = dir.join("checks/q.sql");
+        std::os::unix::fs::symlink("q.sql", &path).unwrap();
+        let spec = dir.join("child").join(MANIFEST_FILENAME);
+        std::os::unix::fs::symlink("../CHECKS/q.sql", spec).unwrap();
+        // Where case counts, `CHECKS` is another folder and the file is free.
+        let ignores_case = dir.join("CHECKS").exists();
+        assert_eq!(replace_fault(&dir, &path).unwrap().is_some(), ignores_case);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_file_a_spec_reaches_through_a_dangling_folder_link_is_not_created() {
