@@ -309,35 +309,64 @@ pub(crate) fn deepest_existing_canonical(path: &Path) -> Option<(PathBuf, PathBu
     None
 }
 
-/// The canonical place `path` leads to, whether or not a file is there: links are
-/// followed to the end, a dangling one to where its file would be. `None` when the links
-/// loop or no part of `path` exists.
-pub(crate) fn place_led_to(path: &Path) -> Option<PathBuf> {
+/// Where a path leads, whether or not a file is there.
+pub(crate) struct Trail {
+    /// The place of every symbolic link followed on the way, in order: folders' links
+    /// and the file's own.
+    pub(crate) links: Vec<PathBuf>,
+    /// The canonical place the path ends at, a dangling link's being where its file
+    /// would be. `None` when the links loop.
+    pub(crate) end: Option<PathBuf>,
+}
+
+/// Follow `path` one component at a time, reading each link met, so a part that does
+/// not exist hides no link before or after it. `None` when the current directory, which
+/// a relative path starts from, cannot be resolved.
+pub(crate) fn follow(path: &Path) -> Option<Trail> {
     /// As many links as Linux follows before it calls them a loop.
     const MAX_LINKS: usize = 40;
 
-    if let Ok(place) = std::fs::canonicalize(path) {
-        return Some(place);
-    }
-    let mut at = path.to_path_buf();
-    for _ in 0..=MAX_LINKS {
-        let name = at.file_name()?.to_os_string();
-        let (mut place, missing) = deepest_existing_canonical(at.parent()?)?;
-        for component in missing.components() {
-            match component {
-                Component::ParentDir => {
-                    place.pop();
-                }
-                Component::CurDir => {}
-                other => place.push(other),
+    let mut place = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::fs::canonicalize(".").ok()?
+    };
+    let mut links = Vec::new();
+    // What is left to walk, the next component last.
+    let mut left: Vec<std::ffi::OsString> = Vec::new();
+    let walk = |left: &mut Vec<std::ffi::OsString>, path: &Path| {
+        left.extend(path.iter().rev().map(|part| part.to_os_string()));
+    };
+    walk(&mut left, path);
+    while let Some(part) = left.pop() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            place.pop();
+            continue;
+        }
+        // Pushing a root starts again from it, which is how an absolute target reads.
+        place.push(&part);
+        if let Ok(target) = std::fs::read_link(&place) {
+            if links.len() == MAX_LINKS {
+                return Some(Trail { links, end: None });
             }
-        }
-        match std::fs::read_link(place.join(&name)) {
-            Ok(target) => at = place.join(target),
-            Err(_) => return Some(place.join(name)),
+            links.push(place.clone());
+            place.pop();
+            walk(&mut left, &target);
         }
     }
-    None
+    // No link is left in `place`. Canonicalising what exists of it gives names the case
+    // they have on disk, where the file system ignores case.
+    let end = deepest_existing_canonical(&place).map(|(canon, missing)| {
+        if missing.as_os_str().is_empty() {
+            canon
+        } else {
+            canon.join(missing)
+        }
+    });
+    Some(Trail { links, end })
 }
 
 /// Canonicalise `path` (up to its deepest existing ancestor) and verify it remains inside `root`.

@@ -297,7 +297,7 @@ fn is_plain_file(path: &Path) -> bool {
 /// Whether both paths lead to one place, whether or not a file is there yet: a link
 /// to a file not yet written is that file once something writes it.
 pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
-    let place = crate::subflow::place_led_to;
+    let place = |path| crate::subflow::follow(path).and_then(|trail| trail.end);
     place(a).is_some_and(|a| place(b) == Some(a))
 }
 

@@ -154,10 +154,13 @@ const PROTECTED: [&str; 3] = [
 ];
 
 /// The name of the spec or version log `path` would write over, if any: by its own
-/// name, by the name it resolves to, or by being what the spec or a version log of
-/// `dir`, of the Protocol nearest `path` or of any Protocol under `dir` links to. A file
-/// not yet there counts, since writing it would give a dangling link its file.
+/// name, by the name it resolves to, or by being a place that the spec or a version log
+/// of `dir`, of the Protocol nearest `path` or of any Protocol under `dir` links to or
+/// through. A file not yet there counts, since writing it would give a dangling link its
+/// file, and so does a link that leads nowhere, since the write replaces it with a file.
 fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
+    use crate::subflow::follow;
+
     let named = |p: &Path| {
         let name = p.file_name()?.to_str()?;
         PROTECTED.into_iter().find(|own| *own == name)
@@ -165,32 +168,47 @@ fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
     if let Some(own) = named(path) {
         return Some(own);
     }
-    let file = crate::subflow::place_led_to(path)?;
-    if let Some(own) = named(&file) {
+    // The entry a write replaces, and the file it leads to when it is a link.
+    let entry = path
+        .parent()
+        .and_then(|parent| follow(parent)?.end)
+        .zip(path.file_name())
+        .map(|(parent, name)| parent.join(name));
+    let end = follow(path).and_then(|trail| trail.end);
+    if let Some(own) = end.as_deref().and_then(named) {
         return Some(own);
     }
+    let leads_here = |link: &Path| {
+        follow(link).is_some_and(|trail| {
+            let at_end = trail.end.is_some() && (trail.end == end || trail.end == entry);
+            at_end
+                || entry
+                    .as_ref()
+                    .is_some_and(|entry| trail.links.contains(entry))
+        })
+    };
     if let Some(place) = crate::history::version_place(path)
         && let Some(own) = PROTECTED
             .into_iter()
-            .find(|own| crate::history::same_file(&place.folder.join(own), &file))
+            .find(|own| leads_here(&place.folder.join(own)))
     {
         return Some(own);
     }
-    // `file` has none of the names, so only a link by one of them can lead to it. A
+    // `path` has none of the names, so only a link by one of them can lead to it. A
     // folder that cannot be listed holds no spec arc could read, and is passed over.
     let mut folders = vec![dir.to_path_buf()];
     while let Some(folder) = folders.pop() {
-        for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
-            let Ok(kind) = entry.file_type() else {
+        for found in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let Ok(kind) = found.file_type() else {
                 continue;
             };
             if kind.is_dir() {
-                if entry.file_name() != ".git" {
-                    folders.push(entry.path());
+                if found.file_name() != ".git" {
+                    folders.push(found.path());
                 }
             } else if kind.is_symlink()
-                && let Some(own) = named(&entry.path())
-                && crate::history::same_file(&entry.path(), &file)
+                && let Some(own) = named(&found.path())
+                && leads_here(&found.path())
             {
                 return Some(own);
             }
@@ -744,6 +762,54 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert!(restore_file_with_history(&dir, &path, &id, &history).is_err());
         assert!(!path.exists());
+    }
+
+    /// The entry a write would replace is a link that leads nowhere, and a nested spec
+    /// passes through it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_a_spec_passes_through_is_not_replaced() {
+        for target in ["../child/arcform.yaml", "q.sql", "missing/.."] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("p");
+            fs::create_dir_all(dir.join("child")).unwrap();
+            fs::create_dir_all(dir.join("checks")).unwrap();
+            fs::write(dir.join(MANIFEST_FILENAME), SPEC).unwrap();
+            let path = dir.join("checks/q.sql");
+            std::os::unix::fs::symlink(target, &path).unwrap();
+            // Nothing links through it yet, so only one that names a spec is refused.
+            let fault = replace_fault(&dir, &path).unwrap();
+            assert_eq!(fault.is_some(), target.ends_with(MANIFEST_FILENAME));
+
+            let spec = dir.join("child").join(MANIFEST_FILENAME);
+            std::os::unix::fs::symlink("../checks/q.sql", spec).unwrap();
+            assert_eq!(
+                replace_fault(&dir, &path).unwrap(),
+                Some(ReplaceFault::Protected(MANIFEST_FILENAME)),
+                "{target}"
+            );
+            assert!(replace_file(&dir, &path, b"x").is_err());
+            assert_eq!(fs::read_link(&path).unwrap(), Path::new(target));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_a_spec_reaches_through_a_dangling_folder_link_is_not_created() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        fs::create_dir_all(dir.join("child")).unwrap();
+        fs::write(dir.join(MANIFEST_FILENAME), SPEC).unwrap();
+        std::os::unix::fs::symlink("checks", dir.join("alias")).unwrap();
+        let spec = dir.join("child").join(MANIFEST_FILENAME);
+        std::os::unix::fs::symlink("../alias/q.sql", spec).unwrap();
+        let path = dir.join("checks/q.sql");
+        assert_eq!(
+            replace_fault(&dir, &path).unwrap(),
+            Some(ReplaceFault::Protected(MANIFEST_FILENAME))
+        );
+        assert!(replace_file(&dir, &path, b"x").is_err());
+        assert!(!dir.join("checks").exists());
     }
 
     #[cfg(unix)]
