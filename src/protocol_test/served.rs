@@ -162,8 +162,9 @@ fn makes_the_unseen(step: &Step, sql: Option<&StepSql>, dir: &Path) -> String {
     };
     let made = sql.statements.iter().zip(&sql.byte_ranges);
     let made = made.filter_map(|(assets, range)| {
-        let (start, end) = (*range)?;
-        let statement = text.get(start..end)?.trim_start().to_lowercase();
+        // A statement that cannot be placed has no text, so it makes nothing.
+        let (start, end) = range.unwrap_or_default();
+        let statement = text.get(start..end).unwrap_or_default().to_lowercase();
         let followed = [&assets.outputs, &assets.destroys, &assets.tracks_creates];
         let unseen = statement.starts_with("create") && followed.iter().all(|a| a.is_empty());
         unseen.then_some(statement)
@@ -544,8 +545,8 @@ pub(crate) fn run_over_served(
             // Nothing says which steps use a macro or a schema, so every later one may.
             let mut through = with_needs(&standings, at);
             for unseen in kept
-                .iter()
-                .filter(|s| **s < at && !standings[**s].unseen.is_empty())
+                .range(..at)
+                .filter(|s| !standings[**s].unseen.is_empty())
             {
                 through.extend(with_needs(&standings, *unseen));
             }
@@ -782,6 +783,7 @@ mod tests {
             "cat: build/raw.csv: No such file or directory",
             "cat: ./build/raw.csv: No such file or directory",
             "cat: build/raw data.csv: No such file or directory",
+            "cannot read build/raw.csv, no such file or directory",
             "IO Error: No files found that match the pattern \"build//raw.csv\"",
             "IO Error: No files found that match the pattern \"build/raw.csv\"",
             "Catalog Error: Table with name fips does not exist!",
