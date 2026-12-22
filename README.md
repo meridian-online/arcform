@@ -402,6 +402,12 @@ Pre-1.0. v0.2.0 is the first published release, and the command line, the `arc m
 
 ---
 
+## Contributing
+
+Bug reports, fixes, documentation and tests are welcome directly; a new feature starts as an issue. [CONTRIBUTING.md](CONTRIBUTING.md) says how to build and test arc, and [docs/EXTENDING.md](docs/EXTENDING.md) shows how to add to what arc does, with a Protocol, a script or a DuckDB extension.
+
+---
+
 ## Credits
 
 Part of the [Meridian](https://meridian.online) project.
