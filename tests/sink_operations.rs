@@ -520,8 +520,8 @@ fn a_protocol_whose_export_has_been_written_still_runs_in_a_copy() {
     std::fs::write(
         parent.join("arcform.yaml"),
         format!(
-            "name: parent\nengine: duckdb\nsteps:\n  - name: child\n    op: run_protocol@1\n    with:\n      protocol: {}\n      outputs:\n        build/whole.csv: build/child.csv\n",
-            protocol.dir().display()
+            "name: parent\nengine: duckdb\nsteps:\n  - name: child\n    op: run_protocol@1\n    with:\n      protocol: ../{}\n      outputs:\n        build/whole.csv: build/child.csv\n",
+            protocol.dir().file_name().unwrap().display()
         ),
     )
     .unwrap();
