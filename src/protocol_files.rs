@@ -198,23 +198,26 @@ fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
     None
 }
 
-/// The folder of `path` held open, with the file's name in it, once
-/// [`replace_fault`] finds no fault with the place it was opened at. Missing folders
-/// are made.
+/// The folder of `path` held open, with the file's name in it. [`replace_fault`] is
+/// asked twice: before a missing folder is made, so a refusal creates nothing, and of
+/// the place that was opened, which may have changed since.
 fn bind(dir: &Path, path: &Path) -> Result<(BoundDir, OsString)> {
     let refuse = |why: &str| crate::record::refused(format!("{} {why}", path.display()));
     let outside = || refuse("is outside the Protocol folder; arc does not write it");
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(outside());
     };
-    let folder = BoundDir::open(dir, parent, true)?.ok_or_else(outside)?;
-    match replace_fault(dir, &folder.path().join(name))? {
-        None => Ok((folder, name.to_os_string())),
+    let check = |path: &Path| match replace_fault(dir, path)? {
+        None => Ok(()),
         Some(ReplaceFault::Outside) => Err(outside()),
         Some(ReplaceFault::Protected(own)) => Err(refuse(&format!(
             "is a Protocol's {own}; arc does not write over a spec or a version log"
         ))),
-    }
+    };
+    check(path)?;
+    let folder = BoundDir::open(dir, parent, true)?.ok_or_else(outside)?;
+    check(&folder.path().join(name))?;
+    Ok((folder, name.to_os_string()))
 }
 
 /// The text of the file `name` in `folder`, or `None` when there is none, a dangling
@@ -650,6 +653,10 @@ mod tests {
             assert!(replace_file(&dir, &backing, b"x").is_err());
             assert_eq!(fs::read_to_string(&backing).unwrap(), "kept");
             assert!(link.is_symlink());
+
+            // A refusal makes no folder.
+            assert!(replace_file(&dir, &dir.join("new").join(own), b"x").is_err());
+            assert!(!dir.join("new").exists());
 
             // A file beside it that nothing links to is still written.
             replace_file(&dir, &dir.join("checks/other.sql"), b"x").unwrap();

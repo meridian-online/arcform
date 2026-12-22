@@ -375,12 +375,16 @@ pub(crate) fn read_versions_text(
 /// in another clone may still append to the old file, and removing it here would
 /// meet that append as a modify/delete conflict no merge rule resolves, while
 /// [`read_versions_text`] reads both. Anything at the new name, a dangling link
-/// included, keeps its place, and an old file `arcform.yaml` links to is the spec, not
-/// a log, and keeps its name.
+/// included, keeps its place. An old file `arcform.yaml` links to is the spec, not a
+/// log, and one with a second hard link may be another file's text: each keeps its name.
 fn rename_old_versions_file(folder: &Path) -> std::io::Result<()> {
     let current = folder.join(VERSIONS_FILENAME);
     let old = folder.join(OLD_VERSIONS_FILENAME);
     if !is_plain_file(&old) || same_file(&folder.join(MANIFEST_FILENAME), &old) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&std::fs::symlink_metadata(&old)?) > 1 {
         return Ok(());
     }
     match std::fs::symlink_metadata(&current) {
@@ -1959,6 +1963,24 @@ mod tests {
             );
             assert!(manifest.is_symlink(), "{name}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_old_log_with_a_second_hard_link_is_neither_renamed_nor_appended_to() {
+        let (tmp, history) = store();
+        let dir = protocol(&tmp);
+        let spec = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
+        let old = dir.join(OLD_VERSIONS_FILENAME);
+        std::fs::hard_link(dir.join(MANIFEST_FILENAME), &old).unwrap();
+        history
+            .record_save_for_file(&dir.join("README.md"), "# p\n")
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), spec);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap(),
+            spec
+        );
     }
 
     #[cfg(unix)]
