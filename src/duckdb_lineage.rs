@@ -1924,7 +1924,7 @@ pub(crate) mod recorded_steps {
     /// The `COPY`, `PIVOT` and `UNPIVOT` steps the tests of the other modules read from the
     /// recorded answers: forms only DuckDB parses, each one statement. A test
     /// that reads a step this does not list fails, naming the text to add here and record.
-    pub(crate) const READ_ELSEWHERE: [&str; 52] = [
+    pub(crate) const READ_ELSEWHERE: [&str; 60] = [
         "COPY a TO 'out' (HEADER);",
         "COPY (SELECT * FROM a) TO 'out' (HEADER);",
         "COPY a TO 'out' (FORMAT parquet);",
@@ -1939,6 +1939,14 @@ pub(crate) mod recorded_steps {
         "COPY (SELECT * FROM a) TO 'out' (FORMAT csv, FILE_SIZE_BYTES '1GB');",
         "COPY a TO 'out' (FORMAT parquet, ROW_GROUPS_PER_FILE 2);",
         "COPY (SELECT * FROM a) TO 'out' (FORMAT parquet, ROW_GROUPS_PER_FILE 2);",
+        "COPY a TO 'out' (FORMAT avro);",
+        "COPY (SELECT * FROM a) TO 'out' (FORMAT avro);",
+        "COPY a TO 'out' (FORMAT delta);",
+        "COPY (SELECT * FROM a) TO 'out' (FORMAT delta);",
+        "COPY a TO 'out' (FORMAT ICEBERG);",
+        "COPY (SELECT * FROM a) TO 'out' (FORMAT ICEBERG);",
+        "COPY a TO 'out' (FORMAT 'iceberg');",
+        "COPY (SELECT * FROM a) TO 'out' (FORMAT 'iceberg');",
         "PIVOT monthly_sales ON month USING SUM(amount) GROUP BY country;",
         "CREATE OR REPLACE TABLE installs AS PIVOT wide_sales ON days USING SUM(installs);",
         "UNPIVOT quarterly_report ON q1, q2, q3, q4 INTO NAME quarter VALUE amount;",
@@ -2026,7 +2034,11 @@ mod tests {
 "COMMENT ON COLUMN keyed.amount IS 'role: measure'":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a WHERE x > 1) TO 'out.csv' (HEADER)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a) TO 'e' WITH (PARTITION_BY (), PER_THREAD_OUTPUT 0)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (FORMAT 'iceberg')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (FORMAT ICEBERG)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (FORMAT avro)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a) TO 'out' (FORMAT csv, FILE_SIZE_BYTES '1GB')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (FORMAT delta)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a) TO 'out' (FORMAT parquet)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a) TO 'out' (FORMAT parquet, PARTITION_BY (region))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a) TO 'out' (FORMAT parquet, ROW_GROUPS_PER_FILE 2)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
@@ -2038,7 +2050,11 @@ mod tests {
 "COPY (SELECT 1) TO 'out.parquet'":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY FROM DATABASE a TO b":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY a TO 'one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT false)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (FORMAT 'iceberg')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (FORMAT ICEBERG)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (FORMAT avro)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY a TO 'out' (FORMAT csv, FILE_SIZE_BYTES '1GB')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (FORMAT delta)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY a TO 'out' (FORMAT parquet)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY a TO 'out' (FORMAT parquet, PARTITION_BY (region))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY a TO 'out' (FORMAT parquet, ROW_GROUPS_PER_FILE 2)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},

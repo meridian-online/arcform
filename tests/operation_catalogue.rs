@@ -96,6 +96,10 @@ const MANAGE_DDL: &str = "manage-ddl";
 const READ_COLUMNAR: &str = "read-columnar";
 const PARSE_XML: &str = "parse-xml";
 const TOKENISE_TEXT: &str = "tokenise-text";
+const WRITE_FILE: &str = "write-file";
+const WRITE_DELIMITED: &str = "write-delimited";
+const WRITE_JSON: &str = "write-json";
+const WRITE_COLUMNAR: &str = "write-columnar";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
@@ -433,6 +437,10 @@ fn list_prints_each_operation_with_a_sentence() {
         READ_COLUMNAR,
         PARSE_XML,
         TOKENISE_TEXT,
+        WRITE_FILE,
+        WRITE_DELIMITED,
+        WRITE_JSON,
+        WRITE_COLUMNAR,
     ] {
         let line = line_opening_with(&text, op);
         assert!(
@@ -502,6 +510,10 @@ fn list_prints_each_operation_with_a_sentence() {
         READ_COLUMNAR,
         PARSE_XML,
         TOKENISE_TEXT,
+        WRITE_FILE,
+        WRITE_DELIMITED,
+        WRITE_JSON,
+        WRITE_COLUMNAR,
     ] {
         let entry = entries
             .iter()
@@ -750,6 +762,10 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         READ_COLUMNAR,
         PARSE_XML,
         TOKENISE_TEXT,
+        WRITE_FILE,
+        WRITE_DELIMITED,
+        WRITE_JSON,
+        WRITE_COLUMNAR,
     ]) {
         let out = arc(&["operation", "describe", op]);
         assert_eq!(
@@ -772,7 +788,10 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
             &INTERNAL_OPERATOR_DESCRIPTION_KEYS
         } else if operators.contains(&op) {
             &EXPLORER_OPERATOR_DESCRIPTION_KEYS
-        } else if matches!(op, READ_COLUMNAR | PARSE_XML | TOKENISE_TEXT) {
+        } else if matches!(
+            op,
+            READ_COLUMNAR | PARSE_XML | TOKENISE_TEXT | WRITE_COLUMNAR
+        ) {
             &DESCRIPTION_KEYS_WITH_EXTENSIONS
         } else {
             &DESCRIPTION_KEYS
@@ -1171,6 +1190,10 @@ fn list_prints_operations_and_explorer_facing_operators_only() {
         READ_COLUMNAR,
         PARSE_XML,
         TOKENISE_TEXT,
+        WRITE_FILE,
+        WRITE_DELIMITED,
+        WRITE_JSON,
+        WRITE_COLUMNAR,
     ]
     .into_iter()
     .chain(EXPLORER_OPERATORS)

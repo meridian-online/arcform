@@ -2300,7 +2300,8 @@ pub(crate) fn run_with_overrides_and_scrubber(
                             prepared
                         };
                         ensure_sql_output_parents(step, dir, &asset_graph)?;
-                        execute_prepared_sql(
+                        let ready_folder = ready_output_folder(step, dir, prepared.path())?;
+                        let result = execute_prepared_sql(
                             engine,
                             &db_path,
                             &source,
@@ -2309,7 +2310,11 @@ pub(crate) fn run_with_overrides_and_scrubber(
                             step_timeout,
                             &mut extensions,
                             step_session.extra(),
-                        )
+                        );
+                        if let Some(folder) = ready_folder {
+                            folder.finish(result.is_ok());
+                        }
+                        result
                     })
                 } else if let Some(ref op_ref) = step.op {
                     operator::resolve(op_ref)
@@ -5201,6 +5206,31 @@ fn ensure_sql_output_parents_with_home(
         }
     }
     Ok(())
+}
+
+/// Make the folder a recorded file-writing step writes ready for it, moving aside what
+/// the step's last run left there (see [`crate::owned_folder`]). `None` for a step that
+/// writes no folder, and for hand-written SQL, whose folders are its author's to manage.
+fn ready_output_folder(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    sql_path: &Path,
+) -> Result<Option<crate::owned_folder::ReadyFolder>> {
+    let failed = |source| Error::StepExecution {
+        step: step.name.clone(),
+        source,
+    };
+    let sql = std::fs::read_to_string(sql_path).map_err(failed)?;
+    let Some(raw) = crate::record::recorded_output_folder(&step.name, &sql) else {
+        return Ok(None);
+    };
+    let home = process_home_dir();
+    let Some(folder) = resolve_local_asset_path(dir, &raw, home.as_deref(), true) else {
+        return Ok(None);
+    };
+    crate::owned_folder::make_ready(dir, &step.name, &folder)
+        .map(Some)
+        .map_err(failed)
 }
 
 /// Hash a single disk-backed asset (`File`, `Directory`, or `Pattern`) using the shared

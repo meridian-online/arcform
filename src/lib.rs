@@ -68,6 +68,7 @@ mod notify;
 #[cfg(feature = "http-fetch")]
 mod object;
 mod operator;
+mod owned_folder;
 mod precondition;
 mod protocol_files;
 mod protocol_read;

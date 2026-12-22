@@ -348,6 +348,13 @@ impl ProtocolCopy {
         // (their metadata in `build/` is excluded too, so copying them would leave unrecorded
         // symlinks or stale external files inside the test copy).
         if let Ok(m) = Manifest::load(dir) {
+            // The folders its recorded steps wrote, whose record is in `build/`: the
+            // copy's own steps write them again.
+            skip.extend(
+                crate::owned_folder::unchanged_folders(dir, &m)
+                    .iter()
+                    .filter_map(|folder| normalise(folder)),
+            );
             let dbs =
                 m.db.iter()
                     .chain(m.targets.values().filter_map(|t| t.db.as_ref()));

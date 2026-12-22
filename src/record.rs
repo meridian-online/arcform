@@ -75,6 +75,7 @@ use crate::words::Stage;
 mod acquire_ddl_ops;
 mod extension_ops;
 mod model_ops;
+mod sink_ops;
 mod table_ops;
 
 /// The one-line header every generated model file opens with. The text after
@@ -1193,7 +1194,6 @@ const STEP_TABLE: Role = Role {
 
 /// What a file-writing sink operation's step writes when it always writes a
 /// single file named by the `path` argument.
-#[allow(dead_code)] // Used by file-writing sink operations in follow-up tasks and unit tests.
 pub(crate) const STEP_FILE: Role = Role {
     name: "out",
     kind: "file",
@@ -1206,7 +1206,6 @@ pub(crate) const STEP_FILE: Role = Role {
 
 /// What a file-writing sink operation's step writes when the admitted arguments
 /// decide whether it writes a single file, a directory, or a remote URL.
-#[allow(dead_code)] // Used by file-writing sink operations in follow-up tasks and unit tests.
 pub(crate) const STEP_OUTPUT: Role = Role {
     name: "out",
     kind: "any",
@@ -2547,6 +2546,10 @@ const CATALOGUE: &[Operation] = &[
     extension_ops::READ_COLUMNAR_OP,
     extension_ops::PARSE_XML_OP,
     extension_ops::TOKENISE_TEXT_OP,
+    sink_ops::WRITE_FILE_OP,
+    sink_ops::WRITE_DELIMITED_OP,
+    sink_ops::WRITE_JSON_OP,
+    sink_ops::WRITE_COLUMNAR_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -9035,7 +9038,6 @@ fn read_file_notes(arguments: &serde_json::Map<String, serde_json::Value>) -> Ve
 /// `file://` in any case, or leaves the folder through `..` once its components
 /// are normalised. Nothing for a portable relative path inside the folder.
 /// Neither is a refusal.
-#[allow(dead_code)] // Used by file-writing sink operations in follow-up tasks and unit tests.
 pub(crate) fn sink_path_notes(
     arguments: &serde_json::Map<String, serde_json::Value>,
 ) -> Vec<String> {
@@ -10348,6 +10350,31 @@ fn parse_operation_record(
         as_recorded,
         raw_record: record,
     }))
+}
+
+/// The local folder the step `step_name` writes, as its `path` argument names it,
+/// when `model` is, byte for byte, what arc writes for a file-writing operation whose
+/// output is a folder: a partitioned export, or a Delta Lake or Iceberg table. `None`
+/// for any other step, including a hand-edited model, whose folder is the author's to
+/// manage.
+pub(crate) fn recorded_output_folder(step_name: &str, model: &str) -> Option<String> {
+    let parsed =
+        parse_operation_record(Path::new(step_name), step_name, model, CATALOGUE).ok()??;
+    if !parsed.as_recorded {
+        return None;
+    }
+    let op = operation(&parsed.long_name)?;
+    let build_outputs = op.outputs?;
+    let reads = op.admit_reads(parsed.on.as_deref(), &parsed.reads).ok()?;
+    build_outputs(&Recording {
+        name: step_name,
+        on: reads.one("table"),
+        reads: &reads,
+        arguments: &parsed.arguments,
+    })
+    .into_iter()
+    .find(|output| output.kind == OutputKind::Directory)
+    .map(|output| output.path)
 }
 
 /// What the step `step_name` of the protocol at `dir` was recorded as: the
@@ -13847,7 +13874,7 @@ mod tests {
             }
         }
         assert_eq!(
-            seen, 125,
+            seen, 129,
             "the column arguments the catalogue holds changed"
         );
         let new_ones = |op: &str| -> Vec<String> {

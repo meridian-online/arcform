@@ -311,6 +311,10 @@ fn called_with_each_operator_and_operation_it_returns_what_arc_operation_describ
                 "read-columnar",
                 "parse-xml",
                 "tokenise-text",
+                "write-file",
+                "write-delimited",
+                "write-json",
+                "write-columnar",
             ]
             .map(String::from),
         )
@@ -421,6 +425,10 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "read-columnar",
         "parse-xml",
         "tokenise-text",
+        "write-file",
+        "write-delimited",
+        "write-json",
+        "write-columnar",
     ]
     .into_iter()
     .chain(expected_operators)

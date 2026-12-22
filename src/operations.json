@@ -5309,6 +5309,311 @@
   {
    "aliases": [
     {
+     "source": "VisiData",
+     "word": "commit-sheet"
+    },
+    {
+     "source": "DuckDB",
+     "word": "COPY"
+    },
+    {
+     "word": "Copy Activity"
+    },
+    {
+     "word": "Output"
+    },
+    {
+     "word": "Output Data"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "PutFile"
+    }
+   ],
+   "long_name": "write-file",
+   "sentence": "Write a table to a CSV, TSV, JSON or Parquet file, picking the format from the file's ending.",
+   "title": "Write a file"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Apache Hop",
+     "word": "Beam file output"
+    },
+    {
+     "word": "Comma Separated Value (.csv)"
+    },
+    {
+     "word": "CSV"
+    },
+    {
+     "source": "VisiData",
+     "word": "csv (saver)"
+    },
+    {
+     "word": "CSV (write)"
+    },
+    {
+     "source": "KNIME",
+     "word": "CSV Writer"
+    },
+    {
+     "source": "YDF",
+     "word": "csv: (write)"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "CSVRecordSetWriter"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Custom tabular exporter"
+    },
+    {
+     "source": "DataFusion",
+     "word": "Data Insert: CSV"
+    },
+    {
+     "word": "Delimited text format (sink)"
+    },
+    {
+     "word": "Export into delimited text file"
+    },
+    {
+     "source": "VisiData",
+     "word": "fixed (saver)"
+    },
+    {
+     "word": "Fixed-width"
+    },
+    {
+     "word": "Hadoop File Output"
+    },
+    {
+     "source": "VisiData",
+     "word": "lsv (saver)"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Neo4j generate CSVs"
+    },
+    {
+     "source": "VisiData",
+     "word": "psv (saver)"
+    },
+    {
+     "word": "S3 File Output"
+    },
+    {
+     "source": "Polars",
+     "word": "sink_csv"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Spark file output"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Tab-separated value (TSV) or Comma-separated value (CSV)"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Text File Output"
+    },
+    {
+     "word": "tFileOutputDelimited"
+    },
+    {
+     "word": "tFileOutputMSDelimited"
+    },
+    {
+     "word": "tFileOutputMSPositional"
+    },
+    {
+     "word": "tFileOutputPositional"
+    },
+    {
+     "word": "TSV"
+    },
+    {
+     "source": "VisiData",
+     "word": "tsv (saver)"
+    },
+    {
+     "source": "VisiData",
+     "word": "usv (saver)"
+    },
+    {
+     "word": "Write CSV"
+    },
+    {
+     "source": "Polars",
+     "word": "write_clipboard"
+    },
+    {
+     "source": "Polars",
+     "word": "write_csv"
+    }
+   ],
+   "long_name": "write-delimited",
+   "sentence": "Write a table to a CSV, TSV, custom-delimited or fixed-width text file with explicit delimiter, header, quoting and date options.",
+   "title": "Write a CSV or delimited file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "CDC Compatible Debezium-json"
+    },
+    {
+     "source": "DataFusion",
+     "word": "Data Insert: JSON"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Enhanced JSON output"
+    },
+    {
+     "word": "JSON"
+    },
+    {
+     "source": "VisiData",
+     "word": "json (saver)"
+    },
+    {
+     "word": "JSON (write)"
+    },
+    {
+     "word": "JSON format (sink)"
+    },
+    {
+     "word": "JSON Lines"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "JSON Output"
+    },
+    {
+     "source": "KNIME",
+     "word": "JSON Row Combiner and Writer"
+    },
+    {
+     "source": "KNIME",
+     "word": "JSON Writer"
+    },
+    {
+     "source": "VisiData",
+     "word": "jsonl (saver)"
+    },
+    {
+     "word": "JSONL / NDJSON"
+    },
+    {
+     "source": "VisiData",
+     "word": "jsonla (saver)"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "JsonRecordSetWriter"
+    },
+    {
+     "word": "NDJSON"
+    },
+    {
+     "source": "Polars",
+     "word": "sink_ndjson"
+    },
+    {
+     "word": "tFileOutputJSON"
+    },
+    {
+     "source": "Polars",
+     "word": "write_json"
+    },
+    {
+     "source": "Polars",
+     "word": "write_ndjson"
+    }
+   ],
+   "long_name": "write-json",
+   "sentence": "Write a table to a JSON file, as one array of objects or as one object per line.",
+   "title": "Write a JSON file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Apache Iceberg"
+    },
+    {
+     "word": "Apache ORC"
+    },
+    {
+     "word": "Avro"
+    },
+    {
+     "word": "Delta format (sink)"
+    },
+    {
+     "word": "Delta Lake"
+    },
+    {
+     "word": "Delta Lake (write)"
+    },
+    {
+     "word": "Iceberg"
+    },
+    {
+     "word": "Iceberg (write)"
+    },
+    {
+     "word": "Iceberg format (sink)"
+    },
+    {
+     "word": "ORC"
+    },
+    {
+     "word": "ORC (write)"
+    },
+    {
+     "word": "ORC format (sink)"
+    },
+    {
+     "word": "ORC Output"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "PutIcebergRecord"
+    },
+    {
+     "source": "Polars",
+     "word": "sink_delta"
+    },
+    {
+     "source": "Polars",
+     "word": "sink_iceberg"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Spark lake table output"
+    },
+    {
+     "word": "tFileOutputORC"
+    },
+    {
+     "source": "Polars",
+     "word": "write_delta"
+    },
+    {
+     "source": "Polars",
+     "word": "write_iceberg"
+    }
+   ],
+   "long_name": "write-columnar",
+   "sentence": "Write a table to an Avro or ORC file, or to a new Apache Iceberg or Delta Lake table folder.",
+   "title": "Write a columnar file or lake table"
+  },
+  {
+   "aliases": [
+    {
      "source": "curl",
      "word": "curl"
     },
