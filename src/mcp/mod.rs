@@ -725,7 +725,7 @@ mod tests {
         );
         // Every tool advertises an object input schema.
         for tool in listed["tools"].as_array().unwrap() {
-            assert!(tool["description"].is_string());
+            assert!(tool["description"].as_str().is_some_and(|d| !d.is_empty()));
             assert_eq!(tool["inputSchema"]["type"], "object", "tool {tool:?}");
         }
     }

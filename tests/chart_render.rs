@@ -191,24 +191,72 @@ fn a_path_that_is_no_chart_of_the_protocol_never_reaches_brightfield() {
     let outside = tools.path().join("outside.yaml");
     std::fs::write(&outside, "plot: []\n").unwrap();
     std::os::unix::fs::symlink(&outside, dir.path().join("charts/linked.yaml")).unwrap();
-    for file in [
-        "arcform.yaml",
-        "charts/../arcform.yaml",
-        "charts/missing.yaml",
-        "charts/linked.yaml",
-        outside.to_str().unwrap(),
+    for (file, why) in [
+        ("arcform.yaml", "is not a chart or dashboard"),
+        ("charts/../arcform.yaml", "is not a chart or dashboard"),
+        (outside.to_str().unwrap(), "is not a chart or dashboard"),
+        ("charts/missing.yaml", "has no charts/missing.yaml"),
+        ("charts/linked.yaml", "outside"),
     ] {
         let out = render(dir.path(), &bin, &[file]);
         assert!(!out.status.success(), "{file}: {out:?}");
+        assert!(stderr(&out).contains(why), "{file}: {out:?}");
     }
+    let bare = tempfile::tempdir().unwrap();
+    std::fs::create_dir(bare.path().join("charts")).unwrap();
+    std::fs::write(bare.path().join("charts/trips.yaml"), "plot: []\n").unwrap();
+    let out = render(bare.path(), &bin, &["charts/trips.yaml"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr(&out).contains("holds no arcform.yaml"), "{out:?}");
     // Nor does a picture leave through a linked build folder.
     let elsewhere = tools.path().join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
     std::os::unix::fs::symlink(&elsewhere, dir.path().join("build")).unwrap();
     let out = render(dir.path(), &bin, &["charts/trips.yaml"]);
     assert!(!out.status.success(), "{out:?}");
+    assert!(stderr(&out).contains("outside"), "{out:?}");
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
     assert!(!tools.path().join("calls").exists());
+}
+
+#[test]
+fn a_place_that_cannot_be_written_stops_before_brightfield_draws() {
+    let tools = tempfile::tempdir().unwrap();
+    let bin = stand_in(tools.path(), THEMED, "exit 0");
+
+    // A folder where the picture goes cannot be cleared.
+    let dir = protocol();
+    std::fs::create_dir_all(picture(dir.path(), "charts/trips-dark.png")).unwrap();
+    let out = render(dir.path(), &bin, &["charts/trips.yaml"]);
+    assert!(!out.status.success(), "{out:?}");
+
+    // Nor can the pictures' folder be made where a file is.
+    let dir = protocol();
+    std::fs::create_dir_all(dir.path().join("build/.arcform")).unwrap();
+    std::fs::write(dir.path().join("build/.arcform/renders"), "").unwrap();
+    let out = render(dir.path(), &bin, &["charts/trips.yaml"]);
+    assert!(!out.status.success(), "{out:?}");
+
+    assert!(!tools.path().join("calls").exists());
+}
+
+#[test]
+fn an_empty_brightfield_bin_means_the_one_on_path() {
+    let dir = protocol();
+    let tools = tempfile::tempdir().unwrap();
+    let bin = stand_in(tools.path(), THEMED, "echo png > \"$5\"");
+    std::fs::rename(bin, tools.path().join("brightfield")).unwrap();
+    let path = format!("{}:/usr/bin:/bin", tools.path().display());
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(dir.path())
+        .env("BRIGHTFIELD_BIN", "")
+        .env("PATH", path)
+        .args(["chart", "render", "charts/trips.yaml", "--theme", "light"])
+        .output()
+        .expect("run arc");
+    assert!(out.status.success(), "{out:?}");
+    assert!(picture(dir.path(), "charts/trips-light.png").is_file());
+    assert!(!picture(dir.path(), "charts/trips-dark.png").exists());
 }
 
 #[cfg(feature = "mcp")]
@@ -248,12 +296,50 @@ fn the_tool_returns_the_pictures_themselves() {
         ]
     );
 
-    let result = call(
-        dir.path(),
-        &bin,
-        json!({ "path": "charts/trips.yaml", "theme": "sepia" }),
-    );
-    assert_eq!(result["isError"], true, "{result}");
+    for theme in ["light", "dark"] {
+        let result = call(
+            dir.path(),
+            &bin,
+            json!({ "path": "charts/trips.yaml", "theme": theme }),
+        );
+        let pictures = result["structuredContent"]["pictures"].as_array().unwrap();
+        assert_eq!(pictures.len(), 1, "{result}");
+        assert_eq!(pictures[0]["theme"], theme, "{result}");
+    }
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn the_tool_refuses_what_it_cannot_read_or_draw() {
+    let dir = protocol();
+    let tools = tempfile::tempdir().unwrap();
+    let bin = stand_in(tools.path(), THEMED, "echo png > \"$5\"; chmod 000 \"$5\"");
+    for (arguments, why) in [
+        (json!({}), "`path` is required"),
+        (
+            json!({ "path": "charts/trips.yaml", "dir": 7 }),
+            "`dir` must be a string",
+        ),
+        (
+            json!({ "path": "charts/trips.yaml", "theme": 7 }),
+            "`theme` must be a string",
+        ),
+        (
+            json!({ "path": "charts/trips.yaml", "theme": "sepia" }),
+            "`theme` must be light or dark, not sepia",
+        ),
+        (
+            json!({ "path": "charts/missing.yaml" }),
+            "has no charts/missing.yaml",
+        ),
+        // Drawn, but the picture cannot be read back.
+        (json!({ "path": "charts/trips.yaml" }), "trips-light.png"),
+    ] {
+        let result = call(dir.path(), &bin, arguments);
+        assert_eq!(result["isError"], true, "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(why), "{why}: {text}");
+    }
 }
 
 /// The contract with the real thing. Run it with `BRIGHTFIELD_BIN` set to a
