@@ -479,21 +479,12 @@ fn a_run_arc_cannot_place_in_the_data_folder_is_refused_before_any_step() {
     assert!(!blocked.join("ran").exists(), "no step ran");
 }
 
-// `arc registry run` of an entry whose `arcform.yaml` names no `db:` keeps the run's state
-// and its steps' tables in one database, the one in the data folder keyed to the entry's
-// folder in the registry cache: no `.duckdb` or `.wal` lands anywhere in the cache, the
-// table and the state rows are in that database, and a second run with nothing changed
-// skips both SQL steps against the same database. The index and the entry are filled in
-// the cache by hand, with a fresh fetch stamp, so the run fetches nothing; `HOME` points
-// into the fixture, and the developer's own `~/.arcform` gets no database for the entry.
-#[test]
-fn arc_registry_run_keeps_its_state_and_its_steps_tables_in_one_database_in_the_data_folder() {
-    let fx = Fixture::new();
-    let home = fx.root.path().join("home");
+/// A registry cache under the fixture holding one entry, `tally` v1.0, and a freshly
+/// stamped index naming it, so `arc registry run tally` fetches nothing. Returns the cache
+/// root and the entry's folder.
+fn registry_entry(fx: &Fixture, manifest: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
     let cache = fx.root.path().join("registry");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(&cache).unwrap();
-
+    let entry = fx.protocol("registry/tally/v1.0", manifest, files);
     std::fs::write(
         cache.join("index.yaml"),
         "version: 1
@@ -513,26 +504,43 @@ entries:
         .unwrap()
         .as_secs();
     std::fs::write(cache.join("index.yaml.fetched"), format!("{now}\n")).unwrap();
-    let entry = cache.join("tally").join("v1.0");
-    std::fs::create_dir_all(&entry).unwrap();
-    // Two table-building steps and no file output: `arc registry run` runs in the caller's
-    // working directory, not the entry's folder, so a relative file a step writes is a
-    // separate question from where the database is.
-    std::fs::write(
-        entry.join("arcform.yaml"),
-        "name: tally\nsteps:\n  - name: load\n    sql: models/load.sql\n  - name: count\n    sql: models/count.sql\n",
-    )
-    .unwrap();
-    for (path, body) in &TALLY_FILES[..2] {
-        let path = entry.join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, body).unwrap();
+    (cache, entry)
+}
+
+/// The folder `arc registry run` says a step's relative files went to.
+fn output_folder(stdout: &str) -> PathBuf {
+    let stdout = strip_ansi(stdout);
+    let named: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("output folder: "))
+        .collect();
+    assert_eq!(named.len(), 1, "one output folder line:\n{stdout}");
+    PathBuf::from(named[0])
+}
+
+// `arc registry run` of an entry whose `arcform.yaml` names no `db:` keeps the run's state
+// and its steps' tables in one database, the one in the data folder keyed to the entry's
+// folder in the registry cache: no `.duckdb` or `.wal` lands anywhere in the cache, the
+// table and the state rows are in that database, and a second run with nothing changed
+// skips every SQL step against the same database. A file a step names by a relative path
+// lands in the entry's folder, not the directory the command was started in, and the run
+// prints that folder. The index and the entry are filled in
+// the cache by hand, with a fresh fetch stamp, so the run fetches nothing; `HOME` points
+// into the fixture, and the developer's own `~/.arcform` gets no database for the entry.
+#[test]
+fn arc_registry_run_keeps_its_state_and_its_steps_tables_in_one_database_in_the_data_folder() {
+    let fx = Fixture::new();
+    let home = fx.root.path().join("home");
+    let caller = fx.root.path().join("caller");
+    for dir in [&home, &caller] {
+        std::fs::create_dir_all(dir).unwrap();
     }
-    let steps = ["load", "count"];
+    let (cache, entry) = registry_entry(&fx, TALLY, TALLY_FILES);
+    let steps = TALLY_SQL_STEPS;
 
     let data = home.join(".arcform").join("db");
     let registry_run = || {
-        let mut cmd = fx.command(fx.root.path(), &["registry", "run", "tally"]);
+        let mut cmd = fx.command(&caller, &["registry", "run", "tally"]);
         cmd.env("HOME", &home)
             .env("ARCFORM_REGISTRY_CACHE", &cache)
             .env(
@@ -567,7 +575,7 @@ entries:
             &db,
             "SELECT string_agg(step_name, ',' ORDER BY step_name) FROM _arcform_state"
         ),
-        "count,load",
+        "count,export,load",
         "the run's state, in the database that holds the steps' tables"
     );
 
@@ -579,6 +587,15 @@ entries:
             "{step} on a second run with nothing changed:\n{second}"
         );
     }
+    for stdout in [&first, &second] {
+        assert_eq!(output_folder(stdout), entry.canonicalize().unwrap());
+    }
+    assert_eq!(std::fs::read_to_string(entry.join("n.csv")).unwrap(), "3\n");
+    assert_eq!(
+        files_under(&caller).into_keys().collect::<Vec<_>>(),
+        Vec::<PathBuf>::new(),
+        "nothing in the directory the command was started in"
+    );
     assert_eq!(databases_under(&cache), Vec::<PathBuf>::new());
     assert_eq!(databases_under(&data), vec![db]);
 
@@ -590,4 +607,83 @@ entries:
             real.display()
         );
     }
+}
+
+// A registry run that fails part-way has already written files, so it names their folder too.
+// The cache root is given relative to the caller's directory, and still means that directory
+// to an `arc` a step starts after the run has entered the entry's folder.
+#[test]
+fn a_failed_arc_registry_run_names_the_folder_its_files_are_in() {
+    let fx = Fixture::new();
+    let (cache, entry) = registry_entry(
+        &fx,
+        "name: tally\nsteps:\n  - name: write\n    command: echo \"$ARCFORM_REGISTRY_CACHE\" > cache.txt\n  - name: stop\n    command: exit 1\n",
+        &[],
+    );
+
+    let out = fx
+        .command(fx.root.path(), &["registry", "run", "tally"])
+        .env("ARCFORM_REGISTRY_CACHE", "registry")
+        .env(
+            "ARCFORM_REGISTRY_INDEX",
+            "https://example.invalid/registry.yaml",
+        )
+        .output()
+        .expect("spawn arc");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "the second step fails:\n{stdout}");
+
+    assert_eq!(output_folder(&stdout), entry.canonicalize().unwrap());
+    let seen = std::fs::read_to_string(entry.join("cache.txt")).unwrap();
+    let seen = Path::new(seen.trim());
+    assert!(seen.is_absolute(), "{}", seen.display());
+    assert_eq!(seen.canonicalize().unwrap(), cache.canonicalize().unwrap());
+    assert!(!fx.root.path().join("cache.txt").exists());
+}
+
+// An entry whose folder can be listed but not entered is refused. The caller's directory holds
+// a Protocol of its own, which a run that carried on without entering would run instead.
+#[cfg(unix)]
+#[test]
+fn arc_registry_run_refuses_an_entry_folder_it_cannot_enter() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::new();
+    let (cache, entry) = registry_entry(&fx, TALLY, TALLY_FILES);
+    let caller = fx.protocol(
+        "caller",
+        "name: caller\nsteps:\n  - name: write\n    command: echo ran > ran.txt\n",
+        &[],
+    );
+
+    let set_mode = |mode| {
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o600);
+    if std::fs::metadata(entry.join("arcform.yaml")).is_ok() {
+        set_mode(0o755);
+        eprintln!("skipping: this process enters a 0o600 directory");
+        return;
+    }
+    let out = fx
+        .command(&caller, &["registry", "run", "tally"])
+        .env("ARCFORM_REGISTRY_CACHE", &cache)
+        .env(
+            "ARCFORM_REGISTRY_INDEX",
+            "https://example.invalid/registry.yaml",
+        )
+        .output();
+    set_mode(0o755);
+    let out = out.expect("spawn arc");
+
+    let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("cannot enter {}", entry.display())),
+        "{stderr}"
+    );
+    assert!(
+        !caller.join("ran.txt").exists(),
+        "the caller's own Protocol does not run"
+    );
 }

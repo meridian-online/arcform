@@ -746,7 +746,12 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 },
                 "pattern": { "type": "string", "description": "Regex tested (unanchored) against each member name; matches are extracted. Supply this or `members`." },
                 "dest": { "type": "string", "description": "Destination directory, relative to the protocol dir." },
-                "dates": { "type": "string", "description": "Optional JSON file path, relative to the protocol dir, recording each extracted member's zip-recorded date (local YYYY-MM-DD with no time zone) as `{\"member\", \"date\"}` rows." }
+                "dates": { "type": "string", "description": "Optional JSON file path, relative to the protocol dir, recording each extracted member's zip-recorded date (local YYYY-MM-DD with no time zone) as `{\"member\", \"date\"}` rows." },
+                "remove_stale": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "After extracting, delete every file under `dest`, subdirectories included, that the archive does not hold, so a member renamed on each publish does not pile up. Anything else kept in `dest` is deleted too, apart from the `dates` file and symbolic links. The step refuses, deleting nothing, when no member is selected, or when `dest` is the protocol directory, is outside it, or holds the archive, the database or arc's run records."
+                }
             }),
             &["archive", "dest"],
         ),
@@ -5830,6 +5835,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
                     "members": plan.members,
                     "pattern": plan.pattern.map(|p| p.as_str().to_string()),
                     "dates": plan.dates,
+                    "remove_stale": plan.remove_stale,
                 })
             }
             "datapackage_describe" => {
@@ -9668,6 +9674,10 @@ struct ArchiveExtractConfig {
     /// member's zip-recorded date as `[{"member": "<name>", "date": "YYYY-MM-DD"}]`.
     #[serde(default)]
     dates: Option<String>,
+    /// Whether to delete the files under `dest` the archive does not hold, once every
+    /// selected member is extracted.
+    #[serde(default)]
+    remove_stale: bool,
 }
 
 impl ArchiveExtractConfig {
@@ -9711,17 +9721,20 @@ impl ArchiveExtractConfig {
             members: self.members.clone(),
             pattern: self.compiled_pattern()?,
             dates: self.dates.as_deref().map(|d| dir.join(d)),
+            remove_stale: self.remove_stale,
         })
     }
 }
 
-/// The arguments an `archive_extract` step hands [`extract_members`].
+/// What an `archive_extract` step extracts with [`extract_members`], and whether it then
+/// clears `dest` with [`remove_stale_files`].
 struct Extraction {
     archive: PathBuf,
     dest: PathBuf,
     members: Vec<String>,
     pattern: Option<regex::Regex>,
     dates: Option<PathBuf>,
+    remove_stale: bool,
 }
 
 /// Whether a zip member is selected: an exact name in `members`, or a `pattern` hit.
@@ -9906,6 +9919,113 @@ fn read_central_directory_file_names<R: std::io::Read + std::io::Seek>(
     Ok(names)
 }
 
+/// Validate the zip in `reader` and return the name of every file it holds, duplicates
+/// included, with the reader to use again.
+fn archive_file_names<R: std::io::Read + std::io::Seek>(reader: R) -> Result<(Vec<String>, R)> {
+    let archive = zip::ZipArchive::new(reader)
+        .map_err(|e| fetch_failed(format!("archive_extract: open zip: {}", e)))?;
+    let cd_start = archive.central_directory_start();
+    let mut reader = archive.into_inner();
+    let names = read_central_directory_file_names(&mut reader, cd_start)?;
+    Ok((names, reader))
+}
+
+/// Refuse a `remove_stale` step that could delete something other than an earlier
+/// extraction: `dest` must resolve, symbolic links followed, to a directory below the
+/// Protocol's own that holds neither the archive, the database nor arc's run records.
+/// Called before anything is written.
+fn check_dest_can_be_cleared(plan: &Extraction, ctx: &OpContext) -> Result<()> {
+    let refuse = |why: String| {
+        fetch_failed(format!(
+            "archive_extract: `remove_stale` cannot clear `dest` {}: {}",
+            plan.dest.display(),
+            why
+        ))
+    };
+    let root = std::fs::canonicalize(ctx.dir)
+        .map_err(|e| refuse(format!("resolve the protocol directory: {}", e)))?;
+    let dest = crate::subflow::canonicalize_inside(&root, &plan.dest)
+        .map_err(|e| refuse(e.to_string()))?;
+    if dest == root {
+        return Err(refuse("it is the protocol directory".to_string()));
+    }
+    let resolve = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let records = resolve(&root.join("build").join(".arcform"));
+    if records.starts_with(&dest) || dest.starts_with(&records) {
+        return Err(refuse("arc keeps its run records there".to_string()));
+    }
+    for (what, path) in [("archive", &*plan.archive), ("database", ctx.db_path)] {
+        if resolve(path).starts_with(&dest) {
+            return Err(refuse(format!("it holds the {} {}", what, path.display())));
+        }
+    }
+    Ok(())
+}
+
+/// Delete every file under `dest` that is neither a file the archive holds (`held`, its
+/// member names) nor `dates`, and each subdirectory that leaves empty. Returns how many
+/// files went. A symbolic link is neither followed nor deleted: extraction never makes one.
+fn remove_stale_files(dest: &Path, held: &[String], dates: Option<&Path>) -> Result<usize> {
+    let root = std::fs::canonicalize(dest).map_err(|e| {
+        fetch_failed(format!(
+            "archive_extract: resolve {}: {}",
+            dest.display(),
+            e
+        ))
+    })?;
+    // A case-insensitive filesystem can keep an earlier spelling of a member's name when
+    // the new one is renamed over it, so each file is kept under the name on disk too.
+    let mut keep = std::collections::BTreeSet::new();
+    let paths = held
+        .iter()
+        .filter_map(|name| safe_relative(name))
+        .map(|rel| root.join(rel))
+        .chain(dates.map(Path::to_path_buf));
+    for path in paths {
+        if let Ok(on_disk) = std::fs::canonicalize(&path) {
+            keep.insert(on_disk);
+        }
+        keep.insert(path);
+    }
+    remove_files_except(&root, &keep)
+}
+
+/// The walk behind [`remove_stale_files`], over one directory.
+fn remove_files_except(dir: &Path, keep: &std::collections::BTreeSet<PathBuf>) -> Result<usize> {
+    let failed = |what: &str, path: &Path, e: std::io::Error| {
+        fetch_failed(format!(
+            "archive_extract: {} {}: {}",
+            what,
+            path.display(),
+            e
+        ))
+    };
+    let entries = std::fs::read_dir(dir)
+        .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>())
+        .map_err(|e| failed("list", dir, e))?;
+    let mut removed = 0;
+    for entry in entries {
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|e| failed("read", &path, e))?;
+        if kind.is_dir() {
+            let below = remove_files_except(&path, keep)?;
+            let emptied = below > 0
+                && std::fs::read_dir(&path)
+                    .map_err(|e| failed("list", &path, e))?
+                    .next()
+                    .is_none();
+            if emptied {
+                std::fs::remove_dir(&path).map_err(|e| failed("remove", &path, e))?;
+            }
+            removed += below;
+        } else if kind.is_file() && !keep.contains(&path) {
+            std::fs::remove_file(&path).map_err(|e| failed("remove", &path, e))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// Extract the selected members of a zip `reader` into `dest`: case-preserving on
 /// disk, zip-slip guarded, atomic per-file write. When `dates_out` is set, also writes
 /// each extracted member's zip-recorded local date (`YYYY-MM-DD`, no time zone) as a
@@ -9927,11 +10047,7 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
 
     // First validate the zip and read every central-directory file name (preserving
     // duplicates, which `zip::ZipArchive` collapses into an IndexMap).
-    let archive = zip::ZipArchive::new(reader)
-        .map_err(|e| fetch_failed(format!("archive_extract: open zip: {}", e)))?;
-    let cd_start = archive.central_directory_start();
-    let mut reader = archive.into_inner();
-    let cd_names = read_central_directory_file_names(&mut reader, cd_start)?;
+    let (cd_names, reader) = archive_file_names(reader)?;
 
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for name in &cd_names {
@@ -10172,6 +10288,23 @@ impl Operator for ArchiveExtract {
                 e
             ))
         })?;
+        let (held, file) = if plan.remove_stale {
+            check_dest_can_be_cleared(&plan, ctx)?;
+            let (held, file) = archive_file_names(file)?;
+            if !held
+                .iter()
+                .any(|name| member_selected(name, &plan.members, plan.pattern.as_ref()))
+            {
+                return Err(fetch_failed(format!(
+                    "archive_extract: no member of {} is selected, so `remove_stale` removed nothing from {}",
+                    plan.archive.display(),
+                    plan.dest.display()
+                )));
+            }
+            (held, file)
+        } else {
+            (Vec::new(), file)
+        };
         extract_members(
             file,
             &plan.dest,
@@ -10179,8 +10312,20 @@ impl Operator for ArchiveExtract {
             plan.pattern.as_ref(),
             plan.dates.as_deref(),
         )?;
+        // Last, so a failed extraction leaves the earlier files in place.
+        let mut stderr = String::new();
+        if plan.remove_stale {
+            let removed = remove_stale_files(&plan.dest, &held, plan.dates.as_deref())?;
+            if removed > 0 {
+                stderr = format!(
+                    "archive_extract: removed {} file(s) the archive does not hold from {}\n",
+                    removed,
+                    plan.dest.display()
+                );
+            }
+        }
         Ok(StepOutput {
-            stderr: String::new(),
+            stderr,
             stdout: None,
             report: None,
             child_run: None,
@@ -17285,6 +17430,64 @@ out: build/records.jsonl
             std::fs::read_to_string(dir.path().join("café.tsv")).unwrap(),
             "cp437"
         );
+    }
+
+    /// The Protocol's directory can reach an operator as a relative path, and `dest` is
+    /// already joined onto it, so the refusals must hold for that spelling too.
+    #[cfg(unix)]
+    #[test]
+    fn remove_stale_refuses_an_unsafe_dest_under_a_relative_protocol_directory() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("mine.txt"), "mine").unwrap();
+        // Below the working directory with no `..`, which would lead back to the same place
+        // from any directory deep enough and hide a path joined twice.
+        std::fs::create_dir_all("target").unwrap();
+        let held = tempfile::tempdir_in("target").unwrap();
+        let root = std::fs::canonicalize(held.path()).unwrap();
+        let dir = Path::new("target").join(root.file_name().unwrap());
+        for sub in ["raw", "build/.arcform", "data"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        std::os::unix::fs::symlink(outside.path(), root.join("linked")).unwrap();
+        std::fs::write(
+            root.join("raw/a.zip"),
+            build_zip(&[("a.csv", b"new")], zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        std::fs::write(root.join("data/p.duckdb"), "db").unwrap();
+
+        let env = HashMap::new();
+        let db = dir.join("data/p.duckdb");
+        let mut ctx = test_ctx(&dir, &env);
+        ctx.db_path = &db;
+        let run = |dest: &str| {
+            let with: Value = serde_yaml::from_str(&format!(
+                "archive: raw/a.zip\nmembers: [a.csv]\ndest: {dest}\nremove_stale: true"
+            ))
+            .unwrap();
+            ArchiveExtract.run(&with, &ctx)
+        };
+        for (dest, why) in [
+            (".", "it is the protocol directory"),
+            ("raw", "it holds the archive"),
+            ("data", "it holds the database"),
+            ("build", "arc keeps its run records there"),
+            ("linked", "outside"),
+        ] {
+            let refused = run(dest).err().map(|e| e.to_string());
+            assert!(
+                refused.as_deref().is_some_and(|e| e.contains(why)),
+                "dest {dest}: {refused:?}"
+            );
+        }
+        assert!(root.join("raw/a.zip").exists() && db.exists());
+        assert!(outside.path().join("mine.txt").exists());
+
+        std::fs::create_dir_all(root.join("build/daily")).unwrap();
+        std::fs::write(root.join("build/daily/old.csv"), "old").unwrap();
+        run("build/daily").unwrap();
+        assert!(root.join("build/daily/a.csv").exists());
+        assert!(!root.join("build/daily/old.csv").exists());
     }
 
     #[test]

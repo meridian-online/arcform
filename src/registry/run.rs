@@ -6,13 +6,11 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::engine::DuckDbEngine;
 use crate::error::{Error, Result};
 use crate::registry::cache::{IndexCache, cache_path, ensure_cache_root};
 use crate::registry::index::{Pillar, RegistryIndex};
 use crate::registry::resolve::{ResolvedEntry, VersionSpec, resolve};
 use crate::registry::transport::{Transport, TransportSrc};
-use crate::state::DuckDbStateBackend;
 use crate::terminal::{self, VerbTone};
 
 /// Options bundle for the registry subcommands. Bundling keeps the call surface
@@ -270,32 +268,35 @@ pub fn render_fetch_failure<W: Write>(
     writeln!(err_stream, "✗ {} {}: {}", display_name, ref_, err)
 }
 
-// -- handle_run ----------------------------------------------------
+// -- prepare_run ---------------------------------------------------
 
-/// `arc registry run <name>` — resolves, ensures cache, hands off to runner.
+/// What `arc registry run` runs: the cached entry's folder and the parsed `--param` values.
+pub struct PreparedRun {
+    pub dir: PathBuf,
+    pub params: Vec<(String, String)>,
+}
+
+/// The first half of `arc registry run <name>`: resolve the entry and make sure it is cached.
+/// The caller enters `dir` and runs it there, as `arc run` does, so this leaves the process
+/// working directory alone.
 ///
-/// Does NOT mutate process cwd. `--param` raw strings are parsed via the existing
-/// [`crate::runner::parse_params`] helper before any cache or transport work.
-pub fn handle_run(
+/// `--param` raw strings are parsed via the existing [`crate::runner::parse_params`] helper
+/// before any cache or transport work.
+pub fn prepare_run(
     opts: &RunOptions<'_>,
     query: &str,
     version: Option<String>,
     latest: bool,
-    force: bool,
     raw_params: &[String],
-) -> Result<()> {
+) -> Result<PreparedRun> {
     // Validate --param FIRST so a bad value does not even consult the transport.
-    let cli_params = crate::runner::parse_params(raw_params)?;
+    let params = crate::runner::parse_params(raw_params)?;
 
     let index = opts.index()?;
     let spec = version_spec_from_flags(version, latest);
     let resolved = resolve(&index, query, spec)?;
-    let cache = ensure_cached(opts.transport, &opts.cache_root, &resolved)?;
-
-    let engine = DuckDbEngine;
-    let manifest = crate::manifest::Manifest::load(&cache)?;
-    let state = DuckDbStateBackend::for_protocol(&manifest, &cache)?;
-    crate::runner::run_with_params(&cache, &engine, &state, force, &cli_params)
+    let dir = ensure_cached(opts.transport, &opts.cache_root, &resolved)?;
+    Ok(PreparedRun { dir, params })
 }
 
 #[cfg(test)]
@@ -650,28 +651,45 @@ entries:
             verbose: false,
         };
         let bad_params = vec!["NOEQUALSIGN".to_string()];
-        let err = handle_run(&opts, "brewtrend", None, false, false, &bad_params).unwrap_err();
+        let err = prepare_run(&opts, "brewtrend", None, false, &bad_params)
+            .err()
+            .unwrap();
         assert!(matches!(err, Error::ManifestValidation(_)));
     }
 
-    // cwd is unchanged after a registry run.
+    // A fetch that fails is the run's failure: there is no folder to run.
     #[test]
-    fn test_run_does_not_mutate_cwd() {
+    fn test_prepare_run_reports_a_failed_fetch() {
         let fixture_root = TempDir::new().unwrap();
         let cache_root = TempDir::new().unwrap();
         let src = fixture_root.path().join("practical/brewtrend/v1.0");
         std::fs::create_dir_all(&src).unwrap();
-        // Minimal arcform.yaml + a single command step that prints something.
-        std::fs::write(
-            src.join("arcform.yaml"),
-            r#"name: brewtrend
-engine: duckdb
-steps:
-  - id: hello
-    command: echo registry-run-ok
-"#,
-        )
-        .unwrap();
+        std::fs::write(src.join("arcform.yaml"), "name: brewtrend\n").unwrap();
+
+        let transport =
+            FixtureTransport::with_tree(fixture_root.path().to_path_buf(), fixture_index_yaml())
+                .with_fail_mid_fetch();
+        let opts = RunOptions {
+            transport: &transport,
+            cache_root: cache_root.path().to_path_buf(),
+            index_url: "u".to_string(),
+            refresh: false,
+            verbose: false,
+        };
+
+        assert!(prepare_run(&opts, "brewtrend", None, false, &[]).is_err());
+    }
+
+    // Preparing a run fetches the entry and names its folder, and does not enter it: the CLI
+    // does that once, just before the run. `tests/working_database.rs` covers where a run's
+    // relative files land.
+    #[test]
+    fn test_prepare_run_names_the_entry_folder_and_does_not_mutate_cwd() {
+        let fixture_root = TempDir::new().unwrap();
+        let cache_root = TempDir::new().unwrap();
+        let src = fixture_root.path().join("practical/brewtrend/v1.0");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("arcform.yaml"), "name: brewtrend\n").unwrap();
 
         let transport =
             FixtureTransport::with_tree(fixture_root.path().to_path_buf(), fixture_index_yaml());
@@ -684,10 +702,14 @@ steps:
         };
 
         let cwd_before = std::env::current_dir().unwrap();
-        // The run may itself fail (state backend etc) — that's fine; we only need to
-        // assert the function doesn't `chdir` the process before whatever happens.
-        let _ = handle_run(&opts, "brewtrend", None, false, false, &[]);
-        let cwd_after = std::env::current_dir().unwrap();
-        assert_eq!(cwd_before, cwd_after, "registry run must not mutate cwd");
+        let params = vec!["region=nsw".to_string()];
+        let prepared = prepare_run(&opts, "brewtrend", None, false, &params).unwrap();
+        assert_eq!(prepared.dir, cache_root.path().join("brewtrend/v1.0"));
+        assert!(prepared.dir.join("arcform.yaml").is_file());
+        assert_eq!(
+            prepared.params,
+            vec![("region".to_string(), "nsw".to_string())]
+        );
+        assert_eq!(cwd_before, std::env::current_dir().unwrap());
     }
 }
