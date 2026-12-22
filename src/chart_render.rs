@@ -82,13 +82,15 @@ fn render_with(bin: &str, dir: &Path, rel: &Path, themes: &[Theme]) -> Result<Re
             rel.display()
         ))
     })?;
-    if !dir.join(MANIFEST_FILENAME).is_file() {
-        return Err(refused(format!(
-            "{} holds no {MANIFEST_FILENAME}",
-            dir.display()
-        )));
-    }
-    let root = fs::canonicalize(dir)?;
+    let root = match fs::canonicalize(dir) {
+        Ok(root) if root.join(MANIFEST_FILENAME).is_file() => root,
+        _ => {
+            return Err(refused(format!(
+                "{} holds no {MANIFEST_FILENAME}",
+                dir.display()
+            )));
+        }
+    };
     let source = root.join(folder).join(format!("{stem}.yaml"));
     crate::subflow::canonicalize_inside(&root, &source)?;
     if !source.is_file() {
@@ -156,15 +158,15 @@ fn render_with(bin: &str, dir: &Path, rel: &Path, themes: &[Theme]) -> Result<Re
 /// The folder and the name without `.yaml` of a chart, dashboard or old panel
 /// at `rel`; none for any other path.
 fn chart_place(rel: &Path) -> Option<(&'static str, &str)> {
-    let parts: Vec<&str> = rel
+    let parts: Option<Vec<&str>> = rel
         .components()
         .filter(|c| !matches!(c, Component::CurDir))
         .map(|c| match c {
             Component::Normal(part) => part.to_str(),
             _ => None,
         })
-        .collect::<Option<_>>()?;
-    let [folder, file] = parts.as_slice() else {
+        .collect();
+    let Some([folder, file]) = parts.as_deref() else {
         return None;
     };
     let folder = [CHARTS_DIR, DASHBOARDS_DIR, PANELS_DIR]
@@ -180,11 +182,9 @@ fn chart_place(rel: &Path) -> Option<(&'static str, &str)> {
 /// drew `charts/` and `dashboards/`, so it stands for both.
 fn require_themed_export(bin: &str) -> Result<()> {
     let output = run(Command::new(bin).arg("--help"), bin)?;
-    let help = String::from_utf8_lossy(&output.stdout);
-    if output.status.success()
-        && help
-            .lines()
-            .any(|line| line.contains("export-png") && line.contains("--theme"))
+    if String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.contains("export-png") && line.contains("--theme"))
     {
         return Ok(());
     }

@@ -4241,10 +4241,12 @@ fn dispatch_chart(cmd: ChartCmd, out: &mut impl Write) -> Result<()> {
             for warning in &rendered.warnings {
                 eprintln!("warning: {warning}");
             }
-            for (_, path) in &rendered.pictures {
-                writeln!(out, "{}", path.display())?;
-            }
-            Ok(())
+            let paths: String = rendered
+                .pictures
+                .iter()
+                .map(|(_, path)| format!("{}\n", path.display()))
+                .collect();
+            out.write_all(paths.as_bytes()).map_err(Error::Io)
         }
         ChartCmd::MovePanels { dir } => {
             let moves = crate::protocol_files::move_panels(&dir, &open_history()?)?;

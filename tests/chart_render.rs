@@ -19,7 +19,8 @@ mod common;
 
 const THEMED: &str =
     "brightfield export-png <PROTOCOL> <PANEL> [--out PATH] [--scale N] [--theme light|dark]";
-const UNTHEMED: &str = "brightfield export-png <PROTOCOL> <PANEL> [--out PATH] [--scale N]";
+/// As v0.1.10 prints it: `--theme` is there, but for the window.
+const UNTHEMED: &str = "brightfield export-png <PROTOCOL> <PANEL> [--out PATH] [--scale N]\n  --theme <system|light|dark>";
 
 /// A Protocol holding one chart, with a dashboard and an old panel beside it.
 fn protocol() -> tempfile::TempDir {
@@ -91,7 +92,7 @@ fn a_chart_is_drawn_in_both_themes_and_each_path_printed() {
     let bin = stand_in(
         tools.path(),
         THEMED,
-        "echo 'one mark left out' >&2; echo png > \"$5\"",
+        "echo 'one mark left out' >&2; echo >&2; echo png > \"$5\"",
     );
     let out = render(dir.path(), &bin, &["charts/trips.yaml"]);
     assert!(out.status.success(), "{out:?}");
@@ -171,13 +172,17 @@ fn a_missing_or_older_brightfield_is_refused_naming_the_one_needed() {
     let dir = protocol();
     let tools = tempfile::tempdir().unwrap();
     let old = stand_in(tools.path(), UNTHEMED, "echo png > \"$5\"");
-    for bin in [old, tools.path().join("nowhere")] {
+    for (bin, why) in [
+        (old, "cannot draw charts and dashboards in light and dark"),
+        (tools.path().join("nowhere"), "could not run"),
+    ] {
         let out = render(dir.path(), &bin, &["charts/trips.yaml"]);
         assert!(!out.status.success(), "{out:?}");
         assert!(
             stderr(&out).contains("a Brightfield release after v0.1.10"),
             "{out:?}"
         );
+        assert!(stderr(&out).contains(why), "{out:?}");
         assert!(!dir.path().join("build").exists());
     }
     assert!(!tools.path().join("calls").exists());
@@ -230,10 +235,11 @@ fn a_place_that_cannot_be_written_stops_before_brightfield_draws() {
     let out = render(dir.path(), &bin, &["charts/trips.yaml"]);
     assert!(!out.status.success(), "{out:?}");
 
-    // Nor can the pictures' folder be made where a file is.
+    // Nor can the pictures' folder be made in one that takes no writes.
     let dir = protocol();
-    std::fs::create_dir_all(dir.path().join("build/.arcform")).unwrap();
-    std::fs::write(dir.path().join("build/.arcform/renders"), "").unwrap();
+    let renders = dir.path().join("build/.arcform/renders");
+    std::fs::create_dir_all(&renders).unwrap();
+    std::fs::set_permissions(&renders, std::fs::Permissions::from_mode(0o555)).unwrap();
     let out = render(dir.path(), &bin, &["charts/trips.yaml"]);
     assert!(!out.status.success(), "{out:?}");
 
