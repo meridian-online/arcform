@@ -354,7 +354,14 @@ pub(crate) fn follow(path: &Path) -> Trail {
     }
     // No link is left in `place`. Canonicalising what exists of it gives names the case
     // they have on disk, where the file system ignores case.
-    let end = deepest_existing_canonical(&place).map(|(canon, missing)| canon.join(missing));
+    let end = deepest_existing_canonical(&place).map(|(canon, missing)| {
+        // Joining an empty tail would end a file's path in a separator.
+        if missing.as_os_str().is_empty() {
+            canon
+        } else {
+            canon.join(missing)
+        }
+    });
     Trail { links, end }
 }
 

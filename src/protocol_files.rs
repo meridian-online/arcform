@@ -1000,7 +1000,7 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("inside.yaml")).unwrap(), "kept");
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "cli"))]
     #[test]
     fn a_restore_does_not_write_over_a_spec_behind_a_link_or_outside_the_folder() {
         let restore = |dir: &Path, file: &str, id: &str, history: &LocalHistory| {
