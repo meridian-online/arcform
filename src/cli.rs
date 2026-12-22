@@ -2572,13 +2572,15 @@ fn enter_protocol_dir(dir: &Path) -> Result<()> {
         "ARCFORM_ASSETS_DIR",
         "ARCFORM_ASSETS_CATALOGUE",
         "ARCFORM_FETCH_CACHE",
+        "ARCFORM_REGISTRY_CACHE",
         "FINETYPE_DUCKDB_EXT",
         "ARC_DUCKDB_BIN",
     ] {
         if let Some(value) = std::env::var_os(var)
             && let Some(absolute) = absolute_env_path(var, &value)?
         {
-            // SAFETY: this runs at the start of `arc run`, before any thread is started.
+            // SAFETY: this runs before `arc run` or `arc registry run` starts its Protocol, and
+            // no thread is running yet.
             unsafe { std::env::set_var(var, absolute) };
         }
     }
@@ -5173,6 +5175,31 @@ fn index_url() -> String {
     std::env::var(INDEX_URL_ENV).unwrap_or_else(|_| DEFAULT_INDEX_URL.to_string())
 }
 
+/// Run a cached registry entry from its own folder, as `arc run` runs a Protocol, then name
+/// that folder: the files its steps wrote by a relative path are there, not where the command
+/// was started. A failed run names it too, since earlier steps may have written files.
+fn run_registry_entry(
+    prepared: &crate::registry::PreparedRun,
+    force: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    enter_protocol_dir(&prepared.dir)?;
+    let dir = std::env::current_dir()?;
+    let manifest = Manifest::load(&dir)?;
+    let state = DuckDbStateBackend::for_protocol(&manifest, &dir)?;
+    let outcome =
+        crate::runner::run_with_params(&dir, &DuckDbEngine, &state, force, &prepared.params);
+    let named = writeln!(
+        out,
+        "{} {}",
+        terminal::Style::stdout().dimmed("output folder:"),
+        dir.display()
+    );
+    // The run's own failure is the one to report.
+    outcome?;
+    Ok(named?)
+}
+
 fn dispatch_registry(cmd: RegistryCmd, verbose: bool) -> Result<()> {
     let root = cache_root()?;
     let url = index_url();
@@ -5241,7 +5268,8 @@ fn dispatch_registry(cmd: RegistryCmd, verbose: bool) -> Result<()> {
                 refresh,
                 verbose,
             };
-            crate::registry::handle_run(&opts, &name, version, latest, force, &params)
+            let prepared = crate::registry::prepare_run(&opts, &name, version, latest, &params)?;
+            run_registry_entry(&prepared, force, &mut std::io::stdout())
         }
     }
 }
