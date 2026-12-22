@@ -2982,6 +2982,38 @@ steps:
         );
     }
 
+    /// An index makes no table, and is no macro either: it says nothing of the checks after it.
+    #[test]
+    fn an_index_on_a_fetched_table_neither_runs_nor_dates_a_finding() {
+        let f = sound();
+        let manifest = protocol_with(
+            "  - name: inputs\n",
+            "  - name: index\n    sql: models/index.sql\n  - name: unindex\n    \
+             sql: models/unindex.sql\n  - name: inputs\n",
+        );
+        let repo = protocol_repo(
+            &f,
+            &[
+                ("datasets/fips/arcform.yaml", &manifest),
+                (
+                    "datasets/fips/models/index.sql",
+                    "CREATE INDEX by_code ON fips (code);",
+                ),
+                ("datasets/fips/models/unindex.sql", "DROP INDEX by_code;"),
+                FAILS,
+            ],
+        );
+        put(
+            &repo,
+            "datasets/fips/models/index.sql",
+            "CREATE UNIQUE INDEX by_code ON fips (code);",
+        );
+        commit(&repo, AFTER);
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(kinds(&outcome), [("protocol_checks", DRIFT)]);
+        assert!(!outcome.findings[0].crash, "{:#?}", outcome.findings);
+    }
+
     /// arc measures every table a step makes, and the copy holds only those made in it.
     #[test]
     fn a_check_on_measures_runs_only_on_those_it_names_that_were_taken() {

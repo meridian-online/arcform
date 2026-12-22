@@ -89,6 +89,8 @@ struct Standing {
     shared: bool,
     /// The steps it reads from, by position.
     needs: BTreeSet<usize>,
+    /// It makes only what the graph does not follow, so any later step may use it.
+    unseen: bool,
 }
 
 /// One spelling for a path or table however it was written, as the graph lowercases it.
@@ -150,9 +152,16 @@ fn runs_a_script(step: &Step, dir: &Path, depth: usize) -> bool {
 }
 
 /// Whether a SQL step makes only what the graph does not follow, such as a macro, a type or
-/// a schema, so nothing says which later steps use it.
-fn makes_the_unseen(step: &Step, assets: &StepAssets) -> bool {
-    step.sql.is_some() && assets.produces.is_empty() && assets.destroys.is_empty()
+/// a schema, so nothing says which later steps use it. An index is followed to its table, and
+/// a step that only drops something makes nothing.
+fn makes_the_unseen(step: &Step, assets: &StepAssets, dir: &Path) -> bool {
+    let Some(file) = step.sql.as_ref().map(|file| dir.join(file)) else {
+        return false;
+    };
+    assets.produces.is_empty()
+        && assets.destroys.is_empty()
+        && assets.tracks_creates.is_empty()
+        && std::fs::read_to_string(file).is_ok_and(|sql| sql.to_lowercase().contains("create"))
 }
 
 /// Whether `text`, lowercased SQL, names a measure `step` takes, at the start of a string:
@@ -197,7 +206,10 @@ fn standings(
     let mut out: Vec<Standing> = Vec::with_capacity(before);
     for (at, step) in manifest.steps[..before].iter().enumerate() {
         let assets = graph.steps.get(&step.name).unwrap_or(&none);
-        let mut standing = Standing::default();
+        let mut standing = Standing {
+            unseen: makes_the_unseen(step, assets, dir),
+            ..Standing::default()
+        };
         let mut why: Vec<String> = Vec::new();
         if let Some(sql) = step.sql_file() {
             standing.files.insert(normalize_declared_path(sql));
@@ -376,12 +388,16 @@ fn lacks_left_out(
         .find_map(|(_, standing)| standing.blocked.clone())
 }
 
-/// Whether `line` holds `path` whole, or a path in it: not as part of a longer name.
+/// Whether `line` names `path` or something in it: as quoted text or a word, however either
+/// is spelled, and not as part of a longer name.
 fn names_path(line: &str, path: &str) -> bool {
-    let inside = |c: char| c.is_alphanumeric() || "_-./".contains(c);
-    line.match_indices(path).any(|(at, _)| {
-        let after = &line[at + path.len()..];
-        !line[..at].ends_with(inside) && (after.starts_with('/') || !after.starts_with(inside))
+    let quoted = ['"', '\'', '`']
+        .into_iter()
+        .flat_map(|quote| line.split(quote));
+    quoted.chain(line.split_whitespace()).any(|name| {
+        let name = key(name.trim_matches(|c: char| "\"'`:,;".contains(c)));
+        name.strip_prefix(path)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     })
 }
 
@@ -477,9 +493,7 @@ pub(crate) fn run_over_served(
     for (at, standing) in standings.iter().enumerate() {
         let step = &manifest.steps[at];
         let assets = graph.steps.get(&step.name).unwrap_or(&none);
-        if standing.blocked.is_none()
-            && (!standing.tables.is_empty() || makes_the_unseen(step, assets))
-        {
+        if standing.blocked.is_none() && (!standing.tables.is_empty() || standing.unseen) {
             queue.push(at);
         } else if is_gate(step, assets) {
             let why = standing
@@ -508,11 +522,8 @@ pub(crate) fn run_over_served(
         let judged = |at: usize, detail: String, crash: bool| {
             // Nothing says which steps use a macro or a schema, so every later one may.
             let mut through = with_needs(&standings, at);
-            for unseen in kept.iter().filter(|unseen| **unseen < at) {
-                let step = &manifest.steps[*unseen];
-                if makes_the_unseen(step, graph.steps.get(&step.name).unwrap_or(&none)) {
-                    through.extend(with_needs(&standings, *unseen));
-                }
+            for unseen in kept.iter().filter(|s| **s < at && standings[**s].unseen) {
+                through.extend(with_needs(&standings, *unseen));
             }
             Judged {
                 step: manifest.steps[at].name.clone(),
@@ -742,6 +753,8 @@ mod tests {
         for error in [
             "FileNotFoundError: [Errno 2] No such file or directory: 'build/raw.csv'",
             "cat: build/raw.csv: No such file or directory",
+            "cat: ./build/raw.csv: No such file or directory",
+            "IO Error: No files found that match the pattern \"build//raw.csv\"",
             "IO Error: No files found that match the pattern \"build/raw.csv\"",
             "Catalog Error: Table with name fips does not exist!",
             "IO Error: Cannot open file \"build/raw data.csv\": No such file or directory",
