@@ -166,7 +166,7 @@ pub(super) const TOKENISE_TEXT_OP: Operation = Operation {
     outputs: None,
 };
 
-fn check_non_empty_text(long_name: &str, key: &str, value: &str) -> Result<()> {
+pub(super) fn check_non_empty_text(long_name: &str, key: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() {
         return Err(refused(format!(
             "the argument `{key}` of `{long_name}` is empty or blank"
@@ -180,7 +180,7 @@ fn check_non_empty_text(long_name: &str, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_unique_names(long_name: &str, key: &str, names: &[&str]) -> Result<()> {
+pub(super) fn check_unique_names(long_name: &str, key: &str, names: &[&str]) -> Result<()> {
     let mut seen = HashSet::new();
     for name in names {
         check_non_empty_text(long_name, key, name)?;
@@ -194,7 +194,7 @@ fn check_unique_names(long_name: &str, key: &str, names: &[&str]) -> Result<()> 
     Ok(())
 }
 
-fn forbid_args(
+pub(super) fn forbid_args(
     long_name: &str,
     context: &str,
     arguments: &serde_json::Map<String, serde_json::Value>,
@@ -210,7 +210,7 @@ fn forbid_args(
     Ok(())
 }
 
-fn require_arg<'a>(
+pub(super) fn require_arg<'a>(
     long_name: &str,
     context: &str,
     arguments: &'a serde_json::Map<String, serde_json::Value>,
@@ -223,7 +223,7 @@ fn require_arg<'a>(
     })
 }
 
-fn arg_bool(
+pub(super) fn arg_bool(
     arguments: &serde_json::Map<String, serde_json::Value>,
     key: &str,
     default: bool,
@@ -238,7 +238,7 @@ fn arg_bool_opt(arguments: &serde_json::Map<String, serde_json::Value>, key: &st
     arguments.get(key).and_then(serde_json::Value::as_bool)
 }
 
-fn arg_str<'a>(
+pub(super) fn arg_str<'a>(
     arguments: &'a serde_json::Map<String, serde_json::Value>,
     key: &str,
 ) -> Option<&'a str> {

@@ -630,13 +630,16 @@ mod tests {
 
     /// Reading a file connects to data, joining, combining, comparing,
     /// grouping, merging and survivorship operations relate tables (`model`),
-    /// and every other operation shapes one. No operation publishes yet.
+    /// writing a file publishes, and every other operation shapes one.
     #[test]
     fn each_operation_declares_its_stage() {
         for op in crate::record::operations() {
             let expected = match op.long_name {
                 "read-file" | "read-delimited" | "read-columnar" | "list-files"
                 | "generate-rows" => Stage::Connect,
+                "write-file" | "write-delimited" | "write-json" | "write-columnar" => {
+                    Stage::Publish
+                }
                 "join-tables"
                 | "append-rows"
                 | "join-positional"

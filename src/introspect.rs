@@ -338,6 +338,27 @@ const DIRECTORY_WRITING_COPY_OPTIONS: [&str; 4] = [
     "ROW_GROUPS_PER_FILE",
 ];
 
+/// The `COPY … TO` formats that write a table folder at the target: a Delta Lake table
+/// (`_delta_log/` beside its data files) and an Apache Iceberg one (`metadata/` and
+/// `data/`). Neither extension writes a single file whatever its options.
+const DIRECTORY_WRITING_COPY_FORMATS: [&str; 2] = ["delta", "iceberg"];
+
+/// Whether a `COPY` option is a `FORMAT` naming one of
+/// [`DIRECTORY_WRITING_COPY_FORMATS`], bare or quoted, in any case.
+fn is_directory_format(option: &duckdb_lineage::CopyOption) -> bool {
+    option.name.eq_ignore_ascii_case("FORMAT")
+        && matches!(
+            &option.value,
+            Some(
+                ArgValue::Identifier(format)
+                    | ArgValue::QuotedIdentifier(format)
+                    | ArgValue::String(format)
+            ) if DIRECTORY_WRITING_COPY_FORMATS
+                .iter()
+                .any(|known| format.eq_ignore_ascii_case(known))
+        )
+}
+
 /// A `COPY … TO` option's value, as either reader gives it: what
 /// [`copy_option_is_on`] reads of it.
 #[derive(Debug, Clone, PartialEq)]
@@ -1410,7 +1431,13 @@ fn duckdb_statement_named(statement: &duckdb_lineage::Statement, naming: Naming)
             Relation::Table(table) => assets.record_table_output(naming.duckdb_table(table), verb),
             // The one file a statement produces is a `COPY … TO` target.
             Relation::File(path) => {
-                assets.record_output(path.clone(), copy_to_target_kind(path, &options), verb)
+                let kind = match copy_to_target_kind(path, &options) {
+                    AssetKind::File if statement.options.iter().any(is_directory_format) => {
+                        AssetKind::Directory
+                    }
+                    kind => kind,
+                };
+                assets.record_output(path.clone(), kind, verb)
             }
         }
     }
@@ -4217,6 +4244,10 @@ mod tests {
                 "(FORMAT parquet, ROW_GROUPS_PER_FILE 2)",
                 AssetKind::Directory,
             ),
+            ("(FORMAT avro)", AssetKind::File),
+            ("(FORMAT delta)", AssetKind::Directory),
+            ("(FORMAT ICEBERG)", AssetKind::Directory),
+            ("(FORMAT 'iceberg')", AssetKind::Directory),
         ] {
             let from_table = duckdb_assets(&format!("COPY a TO 'out' {options};"));
             let from_query = duckdb_assets(&format!("COPY (SELECT * FROM a) TO 'out' {options};"));

@@ -250,7 +250,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 101] = [
+const MODULE_FILES: [&str; 103] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -360,6 +360,7 @@ const MODULE_FILES: [&str; 101] = [
     // `run_protocol`, subflow execution step in a file of its own. Private to the crate:
     // it exports nothing.
     "operator/run_protocol.rs",
+    "owned_folder.rs",
     "precondition.rs",
     "protocol_files.rs",
     // What an application reads from a Protocol it did not write.
@@ -379,6 +380,7 @@ const MODULE_FILES: [&str; 101] = [
     "record/acquire_ddl_ops.rs",
     "record/extension_ops.rs",
     "record/model_ops.rs",
+    "record/sink_ops.rs",
     "record/table_ops.rs",
     "registry/cache.rs",
     "registry/index.rs",

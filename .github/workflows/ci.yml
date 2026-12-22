@@ -393,6 +393,7 @@ jobs:
           cargo test --workspace --lib protocol_test -- --include-ignored
           cargo test --workspace --test arc_test -- --include-ignored a_table_fixture_in_an_xlsx_file
           cargo test --workspace --test extension_operations -- --include-ignored
+          cargo test --workspace --test sink_operations -- --include-ignored
           cargo test --workspace --lib inspect::tests -- --include-ignored
           cargo test --workspace --test connections -- --include-ignored --skip a_live_postgres
 
