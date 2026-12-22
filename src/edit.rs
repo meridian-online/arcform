@@ -1248,6 +1248,22 @@ fn element_lines(text: &str, anchor: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// The lines (1-based, inclusive) each of the manifest's steps spans, in order, without the
+/// comments around it. `None` for a step that shares its line with others.
+pub(crate) fn step_lines(text: &str, steps: usize) -> Vec<Option<(usize, usize)>> {
+    let Ok(doc) = parse(text) else {
+        return vec![None; steps];
+    };
+    let line = |at: usize| text[..at].matches('\n').count() + 1;
+    (0..steps)
+        .map(|i| {
+            let path = [PathPart::Key("steps".into()), PathPart::Index(i)];
+            let (start, end) = element_span_at(text, &doc, &path).ok()?;
+            Some((line(start), line(text[..end].trim_end().len())))
+        })
+        .collect()
+}
+
 /// Extend `start` (a line start) upward over the element's flush comment
 /// header: contiguous `#` lines directly above with no blank line between,
 /// indented no deeper than the element. A more-deeply-indented comment above

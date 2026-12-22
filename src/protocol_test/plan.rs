@@ -549,7 +549,7 @@ fn step_assets<'a>(graph: &'a AssetGraph, step: &Step, empty: &'a StepAssets) ->
     graph.steps.get(&step.name).unwrap_or(empty)
 }
 
-fn declared_case(assets: &StepAssets, lowered: &str) -> String {
+pub(super) fn declared_case(assets: &StepAssets, lowered: &str) -> String {
     assets
         .declared_case
         .get(lowered)
@@ -558,16 +558,16 @@ fn declared_case(assets: &StepAssets, lowered: &str) -> String {
         .unwrap_or_else(|| lowered.to_string())
 }
 
-struct RootOptions<'a> {
-    tabled: &'a BTreeSet<&'a str>,
-    fixtured: &'a IndexMap<&'a str, BTreeSet<String>>,
-    removed_steps: &'a mut Vec<String>,
+pub(super) struct RootOptions<'a> {
+    pub(super) tabled: &'a BTreeSet<&'a str>,
+    pub(super) fixtured: &'a IndexMap<&'a str, BTreeSet<String>>,
+    pub(super) removed_steps: &'a mut Vec<String>,
 }
 
 /// Inspect a Protocol's kept steps, `run_protocol` children (recursively), `sql:` hooks,
 /// and declared `connections:` for offline and write-containment invariants. Returns any
 /// remote connections in `manifest` (to be stripped at root, or refused in a live child).
-fn inspect_protocol(
+pub(super) fn inspect_protocol(
     manifest: &Manifest,
     graph: &AssetGraph,
     dir: &Path,
@@ -842,7 +842,7 @@ fn with_kinds<'a>(
 
 /// What in a Protocol a test cannot reach: its remote connections, which for a test
 /// include a ducklake whose catalogue is a local file but whose data is at a URL.
-struct Reach<'a> {
+pub(super) struct Reach<'a> {
     manifest: &'a Manifest,
     /// The Protocol's connections, with such a ducklake made remote.
     catalog: ConnectionCatalog,
@@ -852,7 +852,7 @@ struct Reach<'a> {
 }
 
 impl<'a> Reach<'a> {
-    fn new(manifest: &'a Manifest) -> Self {
+    pub(super) fn new(manifest: &'a Manifest) -> Self {
         let mut catalog = connection_catalog(manifest);
         let mut remote_files = BTreeMap::new();
         for (name, conn) in &manifest.connections {
@@ -896,7 +896,7 @@ impl<'a> Reach<'a> {
 
     /// A remote connection `step` reads: the one its query runs on, or the first a table it
     /// reads is on. `None` when it reads none.
-    fn read_by(&self, step: &Step, assets: &StepAssets) -> Option<String> {
+    pub(super) fn read_by(&self, step: &Step, assets: &StepAssets) -> Option<String> {
         if let Some((alias, _)) = resolved_step_connection(self.manifest, step)
             && self.is_remote(alias)
         {
@@ -910,7 +910,7 @@ impl<'a> Reach<'a> {
 
     /// `connection 'app_db'`, or for the implicit connection of a non-DuckDB `engine:`,
     /// which the manifest does not name, `the engine: postgres database`.
-    fn describe(&self, alias: &str) -> String {
+    pub(super) fn describe(&self, alias: &str) -> String {
         if alias.eq_ignore_ascii_case(IMPLICIT_ENGINE_ALIAS) {
             format!("the engine: {} database", self.manifest.engine.trim())
         } else {
@@ -1045,7 +1045,7 @@ fn keep_inside(
 }
 
 /// The operator an `op:` step names, if it resolves.
-fn operator(step: &Step) -> Option<&'static dyn Operator> {
+pub(super) fn operator(step: &Step) -> Option<&'static dyn Operator> {
     step.op
         .as_deref()
         .and_then(|op| crate::operator::resolve(op).ok())

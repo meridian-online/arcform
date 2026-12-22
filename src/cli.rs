@@ -1606,14 +1606,17 @@ pub enum LakeCmd {
     /// apart from `bytes`, `hash` and `created` (footer); its rows against that
     /// descriptor's fields, types, constraints and keys (data); the DuckDB that wrote
     /// its footer against the one its publishing run wrote with, from that run's log
-    /// (engine); and, with `--readme`, each README catalogue row's row count against
-    /// the copy it links (row_counts).
+    /// (engine); with `--readme`, each README catalogue row's row count against the copy
+    /// it links (row_counts); and, with `--protocols`, the checks each Protocol runs
+    /// before it publishes, run again on the tables served, fetching and publishing
+    /// nothing (protocol_checks).
     ///
     /// Each finding is sorted. Drift is the lake contradicting itself, or a check that
     /// could not be made, and fails the check. A finding against a repository file (a
     /// README row, or a Protocol's `engine_version` when a run log names no pin) is
     /// awaiting publish when that file changed in git after the table was published,
-    /// or the table is not published yet, and main disagrees otherwise; neither fails.
+    /// or the table is not published yet, and main disagrees otherwise; neither fails. A
+    /// Protocol's check that reads only its own tables and folder is drift otherwise.
     /// Dating needs a full git checkout.
     ///
     /// Exits 0 with no drift, 1 with drift, 2 when the check cannot run.
@@ -1623,7 +1626,8 @@ pub enum LakeCmd {
         catalog: String,
 
         /// A folder of Protocols that publish into the lake (repeatable): each table
-        /// their `ducklake_write` steps publish is tied to its Protocol.
+        /// their `ducklake_write` steps publish is tied to its Protocol, whose own checks
+        /// run on it.
         #[arg(long = "protocols", value_name = "DIR")]
         protocols: Vec<PathBuf>,
 
