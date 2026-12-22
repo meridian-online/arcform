@@ -267,6 +267,42 @@ pub struct ProtocolInfo {
     /// Unlike `manifest_sha256` it covers the SQL files and scripts beside `arcform.yaml`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitInfo>,
+    /// The registry address the Protocol was published under and the version that ran, as
+    /// `<namespace>/<name>@<version>`: what `arc run --protocol-ref` was given, or the entry
+    /// and version `arc registry run` resolved. Absent for a run given no address, and in a
+    /// record written before this field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+}
+
+/// Check a `--protocol-ref` value: `<namespace>/<name>@<commit>`, each name starting with a
+/// letter or digit and holding only letters, digits, `.`, `_` and `-`, and the commit in full.
+/// It is the shape the runner image takes as `PROTOCOL_REF`, so a record never carries a
+/// branch, a URL or a path in place of a published version.
+///
+/// `crate::subflow::parse_protocol_ref` reads what a manifest may name, which is a local path
+/// or a moving revision too, and holds names to a narrower set of characters. This takes
+/// every name the image does, so a run the image accepted is never refused here.
+pub(crate) fn published_protocol_ref(text: &str) -> std::result::Result<String, String> {
+    let name_ok = |s: &str| {
+        s.len() <= 100
+            && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            && !s.contains("..")
+    };
+    let ok = text.split_once('@').is_some_and(|(address, commit)| {
+        commit.len() == 40
+            && commit.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+            && address
+                .split_once('/')
+                .is_some_and(|(namespace, name)| name_ok(namespace) && name_ok(name))
+    });
+    if ok {
+        Ok(text.to_string())
+    } else {
+        Err("expected <namespace>/<name>@<commit>, the commit in full (40 hex digits)".to_string())
+    }
 }
 
 /// The checkout a Protocol ran from, or the one `arc` was built from: the full commit id and
@@ -960,6 +996,8 @@ pub struct ContractInputs<'a> {
     /// The checkout the Protocol ran from, read by [`git_info`] before the run began, so what
     /// the run itself writes cannot make the tree look dirty.
     pub git: Option<GitInfo>,
+    /// The registry address and version the caller says it ran, from `RunOverrides`.
+    pub reference: Option<String>,
     /// The declared outputs as the run left them, from [`record_outputs`]; empty for a run
     /// that failed.
     pub outputs: Vec<OutputEntry>,
@@ -996,6 +1034,7 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
                 dir: inp.dir.display().to_string(),
                 possible_copies: inp.possible_copies,
                 git: inp.git,
+                reference: inp.reference,
             },
             engine: {
                 let (duckdb_cli, platform, extensions, skipped_installs, extensions_unreported) =
@@ -2447,6 +2486,51 @@ steps:
         assert!(engine.extensions_unreported.is_empty());
         assert_eq!(contract.run.protocol.possible_copies, Vec::new());
         assert_eq!(contract.run.protocol.git, None);
+        assert_eq!(contract.run.protocol.reference, None);
+        let written = serde_json::to_value(&contract).unwrap();
+        assert!(
+            written["run"]["protocol"].get("reference").is_none(),
+            "a record with no address leaves the field out"
+        );
+    }
+
+    #[test]
+    fn a_protocol_ref_names_a_namespace_a_name_and_a_full_commit() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let longest = format!("gleif/{}", "a".repeat(100));
+        for good in [
+            "gleif/lei",
+            "test/open-dataset-tools",
+            "m_a_p/x.y",
+            &longest,
+        ] {
+            let text = format!("{good}@{commit}");
+            assert_eq!(published_protocol_ref(&text), Ok(text.clone()));
+        }
+        for bad in [
+            "".to_string(),
+            "gleif/lei".to_string(),
+            "gleif/lei@main".to_string(),
+            format!("gleif/lei@{}", &commit[..12]),
+            format!("gleif/lei@{}", commit.to_uppercase()),
+            format!("lei@{commit}"),
+            format!("a/b/c@{commit}"),
+            format!("../lei@{commit}"),
+            format!("gleif/a..b@{commit}"),
+            format!("gleif/@{commit}"),
+            format!("gleif/.lei@{commit}"),
+            format!("gleif/l ei@{commit}"),
+            format!("gleif/{}@{commit}", "a".repeat(101)),
+            format!("gleif/lei@{commit}0"),
+            format!("gleif/lei@{}", "g".repeat(40)),
+            format!("gleif/lei@{commit}\n"),
+            format!("https://user:pw@forge/gleif/lei@{commit}"),
+        ] {
+            assert!(
+                published_protocol_ref(&bad).is_err(),
+                "{bad:?} was accepted"
+            );
+        }
     }
 
     fn run_git(dir: &Path, args: &[&str]) {
@@ -2935,6 +3019,7 @@ steps:
                     dir: ".".to_string(),
                     possible_copies: Vec::new(),
                     git: None,
+                    reference: None,
                 },
                 engine: EngineInfo {
                     arc: "0.3.0".to_string(),
@@ -3079,6 +3164,7 @@ steps:
                         warning: format!("copy warning mentioning {secret} and postgres"),
                     }],
                     git: None,
+                    reference: None,
                 },
                 engine: EngineInfo {
                     arc: "0.3.0".to_string(),
@@ -3611,6 +3697,7 @@ steps:
             connections: Vec::new(),
             possible_copies: Vec::new(),
             git: None,
+            reference: None,
             outputs: Vec::new(),
         });
         assert_eq!(
@@ -3693,6 +3780,7 @@ steps:
             connections: Vec::new(),
             possible_copies: Vec::new(),
             git: None,
+            reference: None,
             outputs: Vec::new(),
         });
         assert_eq!(

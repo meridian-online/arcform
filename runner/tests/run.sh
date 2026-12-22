@@ -338,6 +338,7 @@ expect "exit code 0, not $code" equals "$code" 0
 expect "no upload refused" equals "$(state | jq '.rejected_puts | length')" 0
 expect "run.json is written" contains "$(keys_under "$run")" "run.json"
 expect "run.log is written" contains "$(keys_under "$run")" "run.log"
+expect "the record names the published Protocol it ran" equals "$(jq -r .run.protocol.reference <<<"$record")" "test/with-outputs@$with_outputs"
 expect "the record lists four files" equals "$(jq '[.outputs[].files[]] | length' <<<"$record")" 4
 expect "the record lists the nested file" contains "$(jq -r '.outputs[].files[].path' <<<"$record")" "build/parts/sub/b.txt"
 while IFS=$'\t' read -r path sha; do

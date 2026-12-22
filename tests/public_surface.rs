@@ -250,13 +250,15 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 103] = [
+const MODULE_FILES: [&str; 105] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
     "author.rs",
     "bridge.rs",
     "chart_check.rs",
+    // Has Brightfield draw a chart or dashboard to a PNG. Private to the crate.
+    "chart_render.rs",
     // Reads a check or measure step's file as one query. Private to the crate.
     "check.rs",
     "cli.rs",
@@ -374,6 +376,7 @@ const MODULE_FILES: [&str; 103] = [
     "protocol_test/plan.rs",
     "protocol_test/report.rs",
     "protocol_test/run.rs",
+    "protocol_test/served.rs",
     "protocol_test/spec.rs",
     "protocol_tree.rs",
     "record.rs",

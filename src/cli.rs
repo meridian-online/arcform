@@ -271,6 +271,12 @@ pub enum Commands {
         /// `--secrets-stdin` (carries only variable names, never values).
         #[arg(long = "forwarded-secret", hide = true, value_name = "NAME")]
         forwarded_secrets: Vec<String>,
+
+        /// Record that this is the published Protocol at NAMESPACE/NAME@COMMIT, the commit in
+        /// full: the run log keeps it as `run.protocol.reference`. arc fetches nothing and
+        /// takes the caller's word for it; `arc registry run` records its own.
+        #[arg(long, value_name = "REF", value_parser = crate::contract::published_protocol_ref)]
+        protocol_ref: Option<String>,
     },
 
     /// Run the Protocol's tests in tests.yaml against their fixture files, in a temporary copy
@@ -391,6 +397,7 @@ pub enum Commands {
     /// of a spec or of a file beside it), `protocol_write_file` (write a Protocol's
     /// schema, chart, dashboard, check query or README file), `chart_check` (find charts and
     /// dashboards that name a table, column or chart the Protocol does not make),
+    /// `chart_render` (draw a chart or dashboard with Brightfield and return the pictures),
     /// `chart_move_panels` (move the files of an old `panels/` folder to
     /// `dashboards/`), `report_write` (validate and write a Protocol's bound
     /// Markdown report), `report_check` (validate a Protocol's bound Markdown
@@ -909,6 +916,13 @@ pub enum ReportCmd {
     },
 }
 
+/// The theme `arc chart render` draws in.
+#[derive(Clone, Copy, ValueEnum)]
+pub enum ThemeArg {
+    Light,
+    Dark,
+}
+
 /// The `arc chart` verbs.
 #[derive(Subcommand)]
 pub enum ChartCmd {
@@ -932,6 +946,25 @@ pub enum ChartCmd {
         /// database a run on no target uses.
         #[arg(long, value_name = "NAME")]
         target: Option<String>,
+    },
+    /// Draw a chart or dashboard with Brightfield, once in light and once in
+    /// dark, and print the path of each PNG, so it can be looked at. The
+    /// pictures go under build/.arcform/renders/, replacing the last ones, and
+    /// what Brightfield warns of goes to standard error. The protocol must have
+    /// run; the picture reads the database a run on no target uses. Needs a
+    /// Brightfield release after v0.1.10 on PATH, or at BRIGHTFIELD_BIN.
+    Render {
+        /// The file to draw, relative to the protocol: charts/<name>.yaml or
+        /// dashboards/<name>.yaml.
+        file: PathBuf,
+
+        /// Directory the protocol lives in.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        /// Draw in this theme only. Default: both.
+        #[arg(long, value_enum)]
+        theme: Option<ThemeArg>,
     },
     /// Move each file under panels/, from a protocol written before charts/ and
     /// dashboards/, to dashboards/ under the same name, recording each in its
@@ -1579,14 +1612,17 @@ pub enum LakeCmd {
     /// apart from `bytes`, `hash` and `created` (footer); its rows against that
     /// descriptor's fields, types, constraints and keys (data); the DuckDB that wrote
     /// its footer against the one its publishing run wrote with, from that run's log
-    /// (engine); and, with `--readme`, each README catalogue row's row count against
-    /// the copy it links (row_counts).
+    /// (engine); with `--readme`, each README catalogue row's row count against the copy
+    /// it links (row_counts); and, with `--protocols`, the checks each Protocol runs
+    /// before it publishes, run again on the tables served, fetching and publishing
+    /// nothing (protocol_checks).
     ///
     /// Each finding is sorted. Drift is the lake contradicting itself, or a check that
     /// could not be made, and fails the check. A finding against a repository file (a
     /// README row, or a Protocol's `engine_version` when a run log names no pin) is
     /// awaiting publish when that file changed in git after the table was published,
-    /// or the table is not published yet, and main disagrees otherwise; neither fails.
+    /// or the table is not published yet, and main disagrees otherwise; neither fails. A
+    /// Protocol's check that reads only its own tables and folder is drift otherwise.
     /// Dating needs a full git checkout.
     ///
     /// Exits 0 with no drift, 1 with drift, 2 when the check cannot run.
@@ -1596,7 +1632,8 @@ pub enum LakeCmd {
         catalog: String,
 
         /// A folder of Protocols that publish into the lake (repeatable): each table
-        /// their `ducklake_write` steps publish is tied to its Protocol.
+        /// their `ducklake_write` steps publish is tied to its Protocol, whose own checks
+        /// run on it.
         #[arg(long = "protocols", value_name = "DIR")]
         protocols: Vec<PathBuf>,
 
@@ -2467,6 +2504,8 @@ fn resolve_run_overrides_at(
         source_dir: source_dir.map(absolutise),
         db_override: db.map(absolutise),
         forwarded_secret_names,
+        // Not a path to resolve: the caller keeps the one it was given.
+        reference: None,
     })
 }
 
@@ -2894,6 +2933,7 @@ fn dispatch_inner(
             secrets_stdin,
             secrets_file,
             forwarded_secrets,
+            protocol_ref,
         } => {
             if preflight_assets {
                 let cli_params = crate::runner::parse_params(&params)?;
@@ -2930,6 +2970,7 @@ fn dispatch_inner(
                     source_dir,
                     db_override: db,
                     forwarded_secret_names: forwarded_secrets,
+                    reference: protocol_ref,
                 };
                 run_pipeline_with_scrubber(
                     &dir,
@@ -4166,7 +4207,8 @@ fn dispatch_skills(cmd: SkillsCmd, out: &mut impl Write) -> Result<()> {
 
 /// Execute an `arc chart` verb. `check` prints each finding on its own line and
 /// errs when there is any, with a note on standard error for each file of an
-/// old `panels/` folder; `move-panels` prints each move.
+/// old `panels/` folder; `render` prints each picture's path; `move-panels`
+/// prints each move.
 fn dispatch_chart(cmd: ChartCmd, out: &mut impl Write) -> Result<()> {
     match cmd {
         ChartCmd::Check { dir, target } => {
@@ -4201,6 +4243,24 @@ fn dispatch_chart(cmd: ChartCmd, out: &mut impl Write) -> Result<()> {
                     if found == 1 { "" } else { "s" }
                 ))))
             }
+        }
+        ChartCmd::Render { file, dir, theme } => {
+            use crate::chart_render::{Theme, render_chart};
+            let themes = match theme {
+                None => Theme::ALL.to_vec(),
+                Some(ThemeArg::Light) => vec![Theme::Light],
+                Some(ThemeArg::Dark) => vec![Theme::Dark],
+            };
+            let rendered = render_chart(&dir, &file, &themes)?;
+            for warning in &rendered.warnings {
+                eprintln!("warning: {warning}");
+            }
+            let paths: String = rendered
+                .pictures
+                .iter()
+                .map(|(_, path)| format!("{}\n", path.display()))
+                .collect();
+            out.write_all(paths.as_bytes()).map_err(Error::Io)
         }
         ChartCmd::MovePanels { dir } => {
             let moves = crate::protocol_files::move_panels(&dir, &open_history()?)?;
@@ -5187,8 +5247,22 @@ fn run_registry_entry(
     let dir = std::env::current_dir()?;
     let manifest = Manifest::load(&dir)?;
     let state = DuckDbStateBackend::for_protocol(&manifest, &dir)?;
-    let outcome =
-        crate::runner::run_with_params(&dir, &DuckDbEngine, &state, force, &prepared.params);
+    let overrides = crate::runner::RunOverrides {
+        reference: Some(prepared.reference.clone()),
+        ..Default::default()
+    };
+    let outcome = crate::runner::run_with_overrides(
+        &dir,
+        &DuckDbEngine,
+        &state,
+        force,
+        &prepared.params,
+        false,
+        false,
+        crate::runner::AssetRunOptions::default(),
+        None,
+        overrides,
+    );
     let named = writeln!(
         out,
         "{} {}",

@@ -542,7 +542,9 @@ fi
 step=run
 step_code=13
 offset=$(($(stat -c %s "$LOG") + 1))
-start_child arc run
+# Passed as a flag, not read from the environment, so a second `arc run` a step
+# starts does not record this Protocol's address as its own.
+start_child arc run --protocol-ref "$PROTOCOL_REF"
 # Stream the run's output to standard output, which the operator's logs keep.
 tail -c "+$offset" -f --pid="$child_pid" "$LOG" &
 tail_pid=$!

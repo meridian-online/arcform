@@ -1664,7 +1664,7 @@ fn table_describe_schema() -> Value {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// chart_check and chart_move_panels
+// chart_check, chart_render and chart_move_panels
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// What each chart and dashboard of a Protocol names that the Protocol does not
@@ -1700,6 +1700,46 @@ fn chart_check(args: &Value) -> ToolResult {
     Ok(ToolOutput::json(
         json!({ "clean": clean, "files": files, "to_move": to_move }),
     ))
+}
+
+/// Draw a chart or dashboard with Brightfield, as `arc chart render` does, and
+/// return the pictures themselves beside their paths.
+fn chart_render(args: &Value) -> ToolResult {
+    use crate::chart_render::{Theme, render_chart};
+    use base64::Engine as _;
+
+    let dir = dir_arg(args)?;
+    let path = required_string(args, "path")?;
+    let themes = match optional_string(args, "theme")? {
+        None => Theme::ALL.to_vec(),
+        Some("light") => vec![Theme::Light],
+        Some("dark") => vec![Theme::Dark],
+        Some(other) => return Err(format!("`theme` must be light or dark, not {other}")),
+    };
+    let rendered = render_chart(&dir, Path::new(path), &themes).map_err(|e| e.to_string())?;
+    let mut pngs = Vec::new();
+    let mut pictures = Vec::new();
+    for (theme, png) in &rendered.pictures {
+        let bytes = std::fs::read(png).map_err(|e| format!("{}: {e}", png.display()))?;
+        pngs.push(base64::engine::general_purpose::STANDARD.encode(bytes));
+        pictures.push(json!({ "theme": theme.word(), "path": png.display().to_string() }));
+    }
+    let mut output =
+        ToolOutput::json(json!({ "pictures": pictures, "warnings": rendered.warnings }));
+    output.pngs = pngs;
+    Ok(output)
+}
+
+fn chart_render_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string", "description": "The file to draw, relative to the Protocol directory: charts/<name>.yaml or dashboards/<name>.yaml." },
+            "theme": { "type": "string", "enum": ["light", "dark"], "description": "Draw in this theme only. Defaults to both." },
+            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." }
+        },
+        "required": ["path"]
+    })
 }
 
 /// Move each file of a Protocol's old `panels/` folder to `dashboards/`, as `arc
@@ -2030,6 +2070,13 @@ pub(super) fn tools() -> Vec<ToolDef> {
             input_schema: chart_check_schema,
             handler: chart_check,
             annotations: Annotations::READS_OPEN,
+        },
+        ToolDef {
+            name: "chart_render",
+            description: "Draw a chart (charts/<name>.yaml) or dashboard (dashboards/<name>.yaml) of a Protocol with Brightfield, once in light and once in dark, and return the pictures as images, as `arc chart render` does, so you can look at what you composed before handing it over. chart_check says whether the names in the file exist; this shows whether it reads. Returns `pictures`, each one's `theme` and `path` (PNG files under build/.arcform/renders/, replaced by the next render), in the order of the images, and `warnings`, what Brightfield said it could not draw. The Protocol must have run; the picture reads the database a run on no target uses. Needs a Brightfield release after v0.1.10 on PATH or at BRIGHTFIELD_BIN, and a GPU; without them the call fails saying so.",
+            input_schema: chart_render_schema,
+            handler: chart_render,
+            annotations: Annotations::WRITES,
         },
         ToolDef {
             name: "chart_move_panels",
