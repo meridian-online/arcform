@@ -23,7 +23,7 @@ How a responder reads the selection depends on its kind:
 
 You decide which views drive and which respond. Usually the focal view drives; when the claim is about a category ("vans are the slow ones"), the bars of that category may lead and the distribution respond.
 
-**Colour.** For a magnitude, Brightfield's default is `viridis`; a single-hue ramp is also fine; never a rainbow such as `turbo`. Prefer `viridis`: a single-hue ramp whose dark end is near a dark background loses its top values. You cannot render the dashboard, so when you use a single-hue ramp, ask the user to check the largest values in Brightfield's dark mode. Colour a dimension of eight values or fewer by identity (see the limits below).
+**Colour.** For a magnitude, Brightfield's default is `viridis`; a single-hue ramp is also fine; never a rainbow such as `turbo`. Prefer `viridis`: a single-hue ramp whose dark end is near a dark background loses its top values. When you use a single-hue ramp, look for the largest values in the dark picture `chart_render` (`arc chart render`) returns; if this machine cannot draw it, ask the user to check them in Brightfield's dark mode. Colour a dimension of eight values or fewer by identity (see the limits below).
 
 ## The data's quality, beside the views
 
@@ -79,11 +79,12 @@ When most bins hold a few rows and a handful hold very many, a linear ramp spend
 Before you hand over:
 
 1. `chart_check` (`arc chart check`) is clean, and `protocol_write_file` gave no `warnings`. It checks tables and bare-string columns; it does not look inside `{ bin: … }` or `{ count: }`, so check those column names with `table_describe`.
-2. The takeaway fits in one sentence, and the top-level `title` and the focal plot's `title` say it. For CC BY data, the focal plot's `title` also carries the credit.
-3. The dashboard reads without hover: every plot has a title or axis labels that say what it shows.
-4. Nothing is claimed as causal that is only associated.
-5. Every number in a title came from a query you ran.
-6. The quality view is there for the column the claim rests on, or, when those columns are complete, for the weakness that bears most on the claim.
+2. You have looked at the dashboard in light and dark with `chart_render` (`arc chart render`), or will say that this machine could not draw it.
+3. The takeaway fits in one sentence, and the top-level `title` and the focal plot's `title` say it. For CC BY data, the focal plot's `title` also carries the credit.
+4. The dashboard reads without hover: every plot has a title or axis labels that say what it shows.
+5. Nothing is claimed as causal that is only associated.
+6. Every number in a title came from a query you ran.
+7. The quality view is there for the column the claim rests on, or, when those columns are complete, for the weakness that bears most on the claim.
 
 ## One composition, worked
 

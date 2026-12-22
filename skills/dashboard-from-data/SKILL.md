@@ -28,6 +28,7 @@ Load `references/exploring.md` at step 4: the query loop, the drivers to look fo
 | Explore: read-only queries | `arc sql query "<select>" --limit 100 --dir <dir>` | `sql_query` with `sql`, `limit`, `dir` |
 | Write the dashboard | `arc protocol write-file dashboards/<name>.yaml --dir <dir> < dashboard.yaml` | `protocol_write_file` with `path`, `content`, `dir` |
 | Check the dashboard | `arc chart check --dir <dir>` | `chart_check` with `dir` |
+| Look at the dashboard | `arc chart render dashboards/<name>.yaml --dir <dir>`, then open the paths it prints | `chart_render` with `path`, `dir` |
 
 ## 1. Size from the data and the ask, not by interview
 
@@ -107,6 +108,7 @@ A concat dashboard's top-level `title` is not drawn. Keep the claim there for Mo
 ## 7. Check what was made
 
 - `chart_check` (`arc chart check`) comes back clean. Act on every warning as `presenting-findings` says, and write the dashboard again.
+- **Look at it.** `chart_render` (`arc chart render`) draws the dashboard in light and dark. Look at both pictures, not only at the call succeeding: is a view blank, a label clipped or overlapping, a title cut, a colour lost against the dark ground? Act on each of its `warnings`, fix what you see, write the dashboard again and look again. When the call fails because Brightfield is missing or too old, or there is no GPU, carry on, and say at hand-over that you have not seen it drawn.
 - **The story test**: the takeaway fits in one sentence, and that sentence is the claim.
 - **The intuition test**: the dashboard reads without hover. Titles and axis labels say what each view shows.
 - **The honesty test**: nothing is claimed as causal that is only associated, every number in a title came from a query you ran, and the quality view is there for the column the claim rests on, or for the data's main weakness when that column is complete.
@@ -137,6 +139,7 @@ Follow `presenting-findings`' route: the user opens the Protocol folder in Brigh
 | The claim or the CC BY credit sits only in the top-level `title`, and the exported picture lacks it | Brightfield does not draw that title. Put the claim in the focal plot's `title`, and append the credit to it |
 | A hexbin on a map projection, `r` or `opacity` on dots, or a log colour scale is not drawn | Brightfield cannot draw them. Use a hexbin over longitude and latitude, and clamp a skewed count with `colorDomain` (`references/composing.md`) |
 | `warning:` lines from `arc protocol write-file`, or `arc chart check` exits 1 | The dashboard names a table or column the Protocol does not make. Fix it from `table_describe` and write it again |
+| `chart_render` or `arc chart render` fails, naming the Brightfield it needs or a missing GPU | It cannot draw on this machine. Do not install anything unasked: hand over, saying the dashboard was checked but not seen |
 | Brushing one view changes nothing in the others | Each responder must read `data: { from: <table>, filterBy: $sel }`, and `params` must declare `sel`. See `references/composing.md` |
 | Ranked bars reorder, or their totals vanish, under a brush | They carry `filterBy`. Ranked bars and counts over time use `toggleY` and `highlight` instead |
 | The data has one usable column, a handful of rows or only identifiers | No story to tell. Hand over the profile and say why |

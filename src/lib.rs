@@ -41,6 +41,7 @@ mod asset_kind;
 mod author;
 mod bridge;
 mod chart_check;
+mod chart_render;
 mod check;
 #[cfg(feature = "cli")]
 mod cli;

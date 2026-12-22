@@ -397,6 +397,7 @@ pub enum Commands {
     /// of a spec or of a file beside it), `protocol_write_file` (write a Protocol's
     /// schema, chart, dashboard, check query or README file), `chart_check` (find charts and
     /// dashboards that name a table, column or chart the Protocol does not make),
+    /// `chart_render` (draw a chart or dashboard with Brightfield and return the pictures),
     /// `chart_move_panels` (move the files of an old `panels/` folder to
     /// `dashboards/`), `report_write` (validate and write a Protocol's bound
     /// Markdown report), `report_check` (validate a Protocol's bound Markdown
@@ -915,6 +916,13 @@ pub enum ReportCmd {
     },
 }
 
+/// The theme `arc chart render` draws in.
+#[derive(Clone, Copy, ValueEnum)]
+pub enum ThemeArg {
+    Light,
+    Dark,
+}
+
 /// The `arc chart` verbs.
 #[derive(Subcommand)]
 pub enum ChartCmd {
@@ -938,6 +946,25 @@ pub enum ChartCmd {
         /// database a run on no target uses.
         #[arg(long, value_name = "NAME")]
         target: Option<String>,
+    },
+    /// Draw a chart or dashboard with Brightfield, once in light and once in
+    /// dark, and print the path of each PNG, so it can be looked at. The
+    /// pictures go under build/.arcform/renders/, replacing the last ones, and
+    /// what Brightfield warns of goes to standard error. The protocol must have
+    /// run; the picture reads the database a run on no target uses. Needs a
+    /// Brightfield release after v0.1.10 on PATH, or at BRIGHTFIELD_BIN.
+    Render {
+        /// The file to draw, relative to the protocol: charts/<name>.yaml or
+        /// dashboards/<name>.yaml.
+        file: PathBuf,
+
+        /// Directory the protocol lives in.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        /// Draw in this theme only. Default: both.
+        #[arg(long, value_enum)]
+        theme: Option<ThemeArg>,
     },
     /// Move each file under panels/, from a protocol written before charts/ and
     /// dashboards/, to dashboards/ under the same name, recording each in its
@@ -4180,7 +4207,8 @@ fn dispatch_skills(cmd: SkillsCmd, out: &mut impl Write) -> Result<()> {
 
 /// Execute an `arc chart` verb. `check` prints each finding on its own line and
 /// errs when there is any, with a note on standard error for each file of an
-/// old `panels/` folder; `move-panels` prints each move.
+/// old `panels/` folder; `render` prints each picture's path; `move-panels`
+/// prints each move.
 fn dispatch_chart(cmd: ChartCmd, out: &mut impl Write) -> Result<()> {
     match cmd {
         ChartCmd::Check { dir, target } => {
@@ -4215,6 +4243,24 @@ fn dispatch_chart(cmd: ChartCmd, out: &mut impl Write) -> Result<()> {
                     if found == 1 { "" } else { "s" }
                 ))))
             }
+        }
+        ChartCmd::Render { file, dir, theme } => {
+            use crate::chart_render::{Theme, render_chart};
+            let themes = match theme {
+                None => Theme::ALL.to_vec(),
+                Some(ThemeArg::Light) => vec![Theme::Light],
+                Some(ThemeArg::Dark) => vec![Theme::Dark],
+            };
+            let rendered = render_chart(&dir, &file, &themes)?;
+            for warning in &rendered.warnings {
+                eprintln!("warning: {warning}");
+            }
+            let paths: String = rendered
+                .pictures
+                .iter()
+                .map(|(_, path)| format!("{}\n", path.display()))
+                .collect();
+            out.write_all(paths.as_bytes()).map_err(Error::Io)
         }
         ChartCmd::MovePanels { dir } => {
             let moves = crate::protocol_files::move_panels(&dir, &open_history()?)?;
