@@ -21,7 +21,19 @@ One Protocol can also run another as a step. The [`run_protocol`](../operators/r
 
 The [`uv`](../operators/uv/README.md) operator runs a Python script kept in the Protocol's folder. The step pins the script by its SHA-256 and each package to an exact version, so a later run uses the same code. It also says what the script reads and writes, which places the step in the Protocol's graph.
 
-For another language or a command line tool, use a `command:` step. arc runs its line on [the shell built into arc](COMMAND_SHELL.md), and does not install the tool for you.
+For another language or a command line tool, use a `command:` step. arc runs its line on [the shell built into arc](COMMAND_SHELL.md), and does not install the tool for you. Declare each program the line calls under the step's `preconditions:`, with a command that prints its version, or `arc run` refuses the Protocol before any step runs. Shell builtins and a few file utilities such as `cp` and `mkdir` need no declaration; [Allowed programs](COMMAND_SHELL.md#allowed-programs) lists them.
+
+```yaml
+steps:
+  - name: tidy
+    command: jq -c . in.json > out.json
+    preconditions:
+      - tool:
+          name: jq
+          version: '"$ARC_TOOL" --version'
+```
+
+A step with a `tool:` precondition is skipped on a later run when nothing it tracks has changed. The same section says how to make it run every time.
 
 Neither is sandboxed. Both run on your machine, as you.
 

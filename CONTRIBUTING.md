@@ -50,7 +50,13 @@ You need Rust (CI uses 1.94), Python 3, and both DuckDB's shared library and its
    export PATH="$DUCKDB_LIB_DIR:$PATH"
    ```
 
-3. Run what CI runs first:
+3. Install the two DuckDB extensions the tests expect to find. This needs the network:
+
+   ```sh
+   duckdb -c "INSTALL ducklake; INSTALL httpfs;"
+   ```
+
+4. Run what CI runs first:
 
    ```sh
    cargo fmt --all --check
@@ -59,9 +65,9 @@ You need Rust (CI uses 1.94), Python 3, and both DuckDB's shared library and its
    python3 -I scripts/check_wiring.py
    ```
 
-4. If you changed `arc mcp` or a skill, also run `cargo test --workspace --features mcp`.
+5. If you changed `arc mcp` or a skill, also run `cargo test --workspace --features mcp`.
 
-Some tests need `finetype`, `uv` or a DuckDB extension. They are skipped or marked as ignored on a machine without them, and [CI](.github/workflows/ci.yml) runs them on your pull request.
+Some tests need `finetype` or its DuckDB extension, `uv`, or DuckDB's `excel` or `sqlite` extension. Those are skipped or marked as ignored by default, and [CI](.github/workflows/ci.yml) runs them on your pull request.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes how arc is put together. Read the section for the part you are changing.
 
