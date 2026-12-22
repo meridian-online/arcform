@@ -44,7 +44,9 @@ Exit 0 all cases passed · 1 at least one failed · 3 the harness could not run.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -3010,6 +3012,54 @@ def _() -> None:
 
     check("a quick suite keeps the floor", mc.mutant_timeout(900, baseline(60.0)) == 900)
     check("a slow one raises it", mc.mutant_timeout(900, baseline(1000.0)) == 1500.0)
+
+
+@case("a fixture run gives its baseline and its mutants the gate's own limits")
+def _() -> None:
+    limits: list[float] = []
+    stopped = False
+
+    def suite(_root: Path, _command: list[str], timeout: float) -> object:
+        limits.append(timeout)
+        code = 124 if stopped else 0
+        return mc.SuiteRun(code, 7, 0, [], compile_error=False, timed_out=stopped, seconds=1000.0)
+
+    real = mc.run_suite
+    mc.run_suite = suite
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_fixture_crate(root, CRATE_LIB)
+            lines = CRATE_LIB.splitlines(keepends=True)
+            before = next(text for text in lines if lines.count(text) == 1 and text.strip())
+            spec = root / "fixtures.json"
+            fixture = {
+                "id": "F1",
+                "path": "src/lib.rs",
+                "operator": "TEST",
+                "function": "f",
+                "before": before,
+                "after": "// changed\n",
+                "expect": {"here": "SURVIVED"},
+            }
+            spec.write_text(json.dumps({"fixtures": [fixture]}))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = mc.run_fixtures(root, spec, "here", 900, 1300, False)
+            check("the fixture ran and matched", code == 0, out.getvalue())
+            check("each run had its own limit", limits == [1300, 1500.0], limits)
+
+            limits.clear()
+            stopped = True
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = mc.run_fixtures(root, spec, "here", 900, 1200, False)
+            check("a stopped baseline exits 3", code == 3, code)
+            check("and ran no mutant", limits == [1200], limits)
+            check("names the limit", "stopped at its 1200-second limit" in out.getvalue(), out.getvalue())
+            check("does not call the suite red", "not green" not in out.getvalue(), out.getvalue())
+    finally:
+        mc.run_suite = real
 
 
 # --------------------------------------------------------------------------- #

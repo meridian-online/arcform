@@ -2136,6 +2136,15 @@ def mutant_timeout(least: int | float, baseline: SuiteRun) -> int | float:
     return max(least, MUTANT_TIMEOUT_FACTOR * baseline.seconds)
 
 
+def stopped_at_limit(limit: int | float) -> str:
+    """What to say of a baseline stopped at its limit, which is no verdict on the suite."""
+    return (
+        f"SETUP: the baseline was stopped at its {limit:g}-second limit, before the suite "
+        "finished.\n"
+        "       That is not a test failing. Run it again, or raise --baseline-timeout."
+    )
+
+
 def run_suite(root: Path, command: list[str], timeout: int | float) -> SuiteRun:
     """Run `command` in `root` with HOME at a scratch folder, removed afterwards.
 
@@ -3421,7 +3430,14 @@ def report(
 # --------------------------------------------------------------------------- #
 
 
-def run_fixtures(root: Path, spec: Path, ref: str, timeout: int, verbose: bool) -> int:
+def run_fixtures(
+    root: Path,
+    spec: Path,
+    ref: str,
+    timeout: int | float,
+    baseline_timeout: int | float,
+    verbose: bool,
+) -> int:
     """Apply a recorded set of mutations at one commit and print the verdicts.
 
     This is the gate's regression fixture: mutations taken from builds that really
@@ -3434,7 +3450,10 @@ def run_fixtures(root: Path, spec: Path, ref: str, timeout: int, verbose: bool) 
     tree = Tree(root)
     command = ["cargo", "test", "--workspace"]
     print(f"fixture run at {ref} ({git(root, 'rev-parse', '--short', 'HEAD').strip()})")
-    baseline = run_suite(root, command, timeout)
+    baseline = run_suite(root, command, baseline_timeout)
+    if baseline.timed_out:
+        print(stopped_at_limit(baseline_timeout))
+        return 3
     if baseline.exit_code != 0 or baseline.passed == 0:
         print(f"SETUP: baseline is not green at {ref} ({baseline.passed} passed)")
         return 3
@@ -3460,7 +3479,7 @@ def run_fixtures(root: Path, spec: Path, ref: str, timeout: int, verbose: bool) 
             mutant.start, mutant.end = located
             tree.apply(mutant, mutant.after)
             try:
-                run = run_suite(root, command, timeout)
+                run = run_suite(root, command, mutant_timeout(timeout, baseline))
             finally:
                 tree.restore()
             got, detail = classify(run, fx["operator"])
@@ -3571,7 +3590,14 @@ def main(argv: list[str] | None = None) -> int:
             if not args.ref:
                 print("usage: --fixtures needs --ref", file=sys.stderr)
                 return 2
-            return run_fixtures(root, Path(args.fixtures), args.ref, args.timeout, verbose)
+            return run_fixtures(
+                root,
+                Path(args.fixtures),
+                args.ref,
+                args.timeout,
+                args.baseline_timeout,
+                verbose,
+            )
 
         equivalents = root / "scripts" / "mutation-coverage-equivalents.txt"
         rulings = load_equivalents(equivalents)
@@ -3623,11 +3649,7 @@ def main(argv: list[str] | None = None) -> int:
         print("baseline          running...", flush=True)
         baseline = run_suite(root, command, args.baseline_timeout)
         if baseline.timed_out:
-            print(
-                f"SETUP: the baseline was stopped at its {args.baseline_timeout:g}-second "
-                "limit, before the suite finished."
-            )
-            print("       That is not a test failing. Run it again, or raise --baseline-timeout.")
+            print(stopped_at_limit(args.baseline_timeout))
             return 3
         if baseline.exit_code != 0:
             print("SETUP: the suite is not green before any mutation was applied.")
