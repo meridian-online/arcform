@@ -35,6 +35,12 @@ impl ResolvedEntry {
             None => self.name.clone(),
         }
     }
+
+    /// The entry and the version resolved, `<owner>/<name>@<version>`, or `<name>@<version>`
+    /// for a canonical entry, which the index lists without an owner.
+    pub fn reference(&self) -> String {
+        format!("{}@{}", self.display_name(), self.ref_)
+    }
 }
 
 /// Parse a query string into (owner, name).

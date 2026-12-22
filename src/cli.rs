@@ -271,6 +271,12 @@ pub enum Commands {
         /// `--secrets-stdin` (carries only variable names, never values).
         #[arg(long = "forwarded-secret", hide = true, value_name = "NAME")]
         forwarded_secrets: Vec<String>,
+
+        /// Record that this is the published Protocol at NAMESPACE/NAME@COMMIT, the commit in
+        /// full: the run log keeps it as `run.protocol.reference`. arc fetches nothing and
+        /// takes the caller's word for it; `arc registry run` records its own.
+        #[arg(long, value_name = "REF", value_parser = crate::contract::published_protocol_ref)]
+        protocol_ref: Option<String>,
     },
 
     /// Run the Protocol's tests in tests.yaml against their fixture files, in a temporary copy
@@ -2471,6 +2477,8 @@ fn resolve_run_overrides_at(
         source_dir: source_dir.map(absolutise),
         db_override: db.map(absolutise),
         forwarded_secret_names,
+        // Not a path to resolve: the caller keeps the one it was given.
+        reference: None,
     })
 }
 
@@ -2898,6 +2906,7 @@ fn dispatch_inner(
             secrets_stdin,
             secrets_file,
             forwarded_secrets,
+            protocol_ref,
         } => {
             if preflight_assets {
                 let cli_params = crate::runner::parse_params(&params)?;
@@ -2934,6 +2943,7 @@ fn dispatch_inner(
                     source_dir,
                     db_override: db,
                     forwarded_secret_names: forwarded_secrets,
+                    reference: protocol_ref,
                 };
                 run_pipeline_with_scrubber(
                     &dir,
@@ -5191,8 +5201,22 @@ fn run_registry_entry(
     let dir = std::env::current_dir()?;
     let manifest = Manifest::load(&dir)?;
     let state = DuckDbStateBackend::for_protocol(&manifest, &dir)?;
-    let outcome =
-        crate::runner::run_with_params(&dir, &DuckDbEngine, &state, force, &prepared.params);
+    let overrides = crate::runner::RunOverrides {
+        reference: Some(prepared.reference.clone()),
+        ..Default::default()
+    };
+    let outcome = crate::runner::run_with_overrides(
+        &dir,
+        &DuckDbEngine,
+        &state,
+        force,
+        &prepared.params,
+        false,
+        false,
+        crate::runner::AssetRunOptions::default(),
+        None,
+        overrides,
+    );
     let named = writeln!(
         out,
         "{} {}",

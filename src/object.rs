@@ -396,6 +396,7 @@ pub(crate) fn trace(url: &str, catalog: &str, out: &mut impl Write) -> Result<()
     let rows = [
         ("protocol", text(protocol, "name")),
         ("manifest_sha256", text(protocol, "manifest_sha256")),
+        ("reference", text(protocol, "reference")),
         ("git_commit", text(&protocol["git"], "commit")),
         (
             "git_dirty",
@@ -701,11 +702,28 @@ mod tests {
             "engine           arc 0.2.0, duckdb v2.0.1".to_string(),
             "target           prod".to_string(),
             "outcome          success".to_string(),
+            "reference        not recorded".to_string(),
             "git_commit       not recorded".to_string(),
             "git_dirty        not recorded".to_string(),
         ] {
             assert!(out.contains(&want), "missing {want:?} in\n{out}");
         }
+    }
+
+    #[test]
+    fn trace_names_the_published_version_a_run_record_carries() {
+        let dir = TempDir::new().unwrap();
+        let lake = lake(dir.path());
+        let path = dir.path().join("runs/run-1.json");
+        let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let reference = "census/fips@0123456789abcdef0123456789abcdef01234567";
+        record["run"]["protocol"]["reference"] = json!(reference);
+        std::fs::write(&path, record.to_string()).unwrap();
+        let url = lake.server.url("census/fips.parquet");
+        let (result, out) = run_trace(&url, &lake.catalog_url());
+        result.unwrap();
+        let want = format!("reference        {reference}");
+        assert!(out.contains(&want), "missing {want:?} in\n{out}");
     }
 
     #[test]

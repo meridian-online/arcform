@@ -1673,6 +1673,7 @@ mod tests {
                     dir: ".".to_string(),
                     possible_copies: Vec::new(),
                     git: None,
+                    reference: None,
                 },
                 engine: EngineInfo {
                     arc: "0.3.0".to_string(),
