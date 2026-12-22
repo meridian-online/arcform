@@ -97,6 +97,7 @@ const INSTRUCTIONS: &str = "Use arc whenever the user asks a question about tabu
     checks, their risks and sample rows, and its measures, so a failed check can be traced. Check: table_validate tests a \
     table against a schema file with FineType's DuckDB extension, and chart_check reports a \
     chart or dashboard that names a table, column or chart the Protocol does not make; \
+    chart_render draws one with Brightfield and returns the pictures, so you can look at it; \
     chart_move_panels moves an older Protocol's panels/ files to dashboards/, which \
     Brightfield draws only after v0.1.9. Present: report_write validates and writes the \
     Protocol's bound Markdown report (`report.md`, or the manifest's `report:` path) with live \
@@ -122,6 +123,9 @@ const INSTRUCTIONS: &str = "Use arc whenever the user asks a question about tabu
 pub(crate) struct ToolOutput {
     pub text: String,
     pub structured: Option<Value>,
+    /// PNG pictures, base64-encoded, sent after the text as `image` content for
+    /// a client that cannot open the files a tool names.
+    pub pngs: Vec<String>,
 }
 
 impl ToolOutput {
@@ -130,6 +134,7 @@ impl ToolOutput {
         ToolOutput {
             text: text.into(),
             structured: None,
+            pngs: Vec::new(),
         }
     }
 
@@ -139,6 +144,7 @@ impl ToolOutput {
         ToolOutput {
             text: serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()),
             structured: Some(value),
+            pngs: Vec::new(),
         }
     }
 
@@ -150,6 +156,7 @@ impl ToolOutput {
             Ok(value) => ToolOutput {
                 text: stdout,
                 structured: Some(value),
+                pngs: Vec::new(),
             },
             Err(_) => ToolOutput::text(stdout),
         }
@@ -332,8 +339,14 @@ fn tools_call(params: &Value) -> std::result::Result<Value, (i64, String)> {
 fn call_result(result: ToolResult) -> Value {
     match result {
         Ok(out) => {
+            let mut content = vec![json!({ "type": "text", "text": out.text })];
+            content.extend(
+                out.pngs
+                    .iter()
+                    .map(|data| json!({ "type": "image", "data": data, "mimeType": "image/png" })),
+            );
             let mut value = json!({
-                "content": [ { "type": "text", "text": out.text } ],
+                "content": content,
                 "isError": false,
             });
             if let (Some(structured), Some(map)) = (out.structured, value.as_object_mut())
@@ -694,6 +707,7 @@ mod tests {
             "table_validate",
             "sql_query",
             "chart_check",
+            "chart_render",
             "chart_move_panels",
             "run_checks",
         ];

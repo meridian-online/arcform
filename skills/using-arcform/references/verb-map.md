@@ -78,6 +78,7 @@ Recording writes the step into `arcform.yaml` (and a model under `models/`) and 
 | Write a chart Brightfield opens | `arc protocol write-file charts/<name>.yaml --dir <dir> < chart.yaml` | `protocol_write_file` with `path`, `content`, `dir` |
 | Write a dashboard that arranges charts | `arc protocol write-file dashboards/<name>.yaml --dir <dir> < dashboard.yaml` | `protocol_write_file` with `path`, `content`, `dir` |
 | Report each chart or dashboard that names a table, column or chart the Protocol does not make | `arc chart check --dir <dir>` | `chart_check` with `dir` |
+| Look at a chart or dashboard: Brightfield draws it in light and dark | `arc chart render charts/<name>.yaml --dir <dir>` (or `dashboards/<name>.yaml`; optional `--theme light` or `--theme dark`), then open the paths it prints | `chart_render` with `path`, `theme`, `dir` |
 | Move the files of an older Protocol's `panels/` folder to `dashboards/` | `arc chart move-panels --dir <dir>` | `chart_move_panels` with `dir` |
 | Validate and write the bound report (`report.md`, or `report:` in `arcform.yaml`) | `arc report write --dir <dir> < report.md` (or `--file <path>`, `--prose "<text>"`, `--target <name>`) | `report_write` with `prose`, `dir`, `target` |
 | Validate the saved bound report against the latest run, database and charts | `arc report check --dir <dir>` (optional `--target <name>`) | `report_check` with `dir`, `target` |
