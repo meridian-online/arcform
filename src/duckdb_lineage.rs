@@ -3892,6 +3892,108 @@ mod tests {
         assert!(base_table(&unknown_recurring, "recurring.other", &with).is_some());
     }
 
+    #[test]
+    fn load_prefixed_copy_to_frames_load_as_no_data_and_copy_with_target_and_options() {
+        let piece_of = |sql: &str, words: &[&str]| {
+            let mut tokens = Vec::new();
+            let mut at = 0;
+            for word in words {
+                let start = sql[at..].find(word).unwrap() + at;
+                tokens.push(Token {
+                    start,
+                    token_type: String::new(),
+                    word: (*word).to_string(),
+                });
+                at = start + word.len();
+            }
+            Piece {
+                text: sql.to_string(),
+                tokens,
+                line: 1,
+                byte_range: Some((0, sql.len())),
+            }
+        };
+
+        let load_parquet = piece_of("LOAD parquet", &["LOAD", "parquet"]);
+        assert_eq!(frame(&load_parquet).form, Form::NoData);
+
+        let load_httpfs = piece_of("LOAD httpfs", &["LOAD", "httpfs"]);
+        assert_eq!(frame(&load_httpfs).form, Form::NoData);
+
+        let copy_file = piece_of(
+            "COPY orders TO 'exports/a.parquet' (FORMAT parquet)",
+            &[
+                "COPY",
+                "orders",
+                "TO",
+                "'exports/a.parquet'",
+                "(",
+                "FORMAT",
+                "parquet",
+                ")",
+            ],
+        );
+        let framed_file = frame(&copy_file);
+        assert_eq!(framed_file.form, Form::Copy);
+        assert_eq!(
+            framed_file.produces,
+            vec![Relation::File("exports/a.parquet".to_string())]
+        );
+
+        let copy_parts = piece_of(
+            "COPY orders TO 'exports/parts' (FORMAT parquet, PARTITION_BY (region))",
+            &[
+                "COPY",
+                "orders",
+                "TO",
+                "'exports/parts'",
+                "(",
+                "FORMAT",
+                "parquet",
+                ",",
+                "PARTITION_BY",
+                "(",
+                "region",
+                ")",
+                ")",
+            ],
+        );
+        let framed_parts = frame(&copy_parts);
+        assert_eq!(framed_parts.form, Form::Copy);
+        assert_eq!(
+            framed_parts.produces,
+            vec![Relation::File("exports/parts".to_string())]
+        );
+        assert!(
+            framed_parts
+                .options
+                .iter()
+                .any(|o| o.name.eq_ignore_ascii_case("PARTITION_BY")),
+            "{:?}",
+            framed_parts.options
+        );
+
+        let copy_url = piece_of(
+            "COPY orders TO 's3://b/a.parquet' (FORMAT parquet)",
+            &[
+                "COPY",
+                "orders",
+                "TO",
+                "'s3://b/a.parquet'",
+                "(",
+                "FORMAT",
+                "parquet",
+                ")",
+            ],
+        );
+        let framed_url = frame(&copy_url);
+        assert_eq!(framed_url.form, Form::Copy);
+        assert_eq!(
+            framed_url.produces,
+            vec![Relation::File("s3://b/a.parquet".to_string())]
+        );
+    }
+
     /// The reader takes nothing from the parser arc reads other steps with.
     #[test]
     fn the_reader_uses_nothing_of_the_other_parser() {

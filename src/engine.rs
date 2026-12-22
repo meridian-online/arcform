@@ -1816,8 +1816,8 @@ fn install_query_farm_and_name(name: &str, install: &str, what: &str) -> Result<
 }
 
 /// Expand a leading `~` or `~/` (or `~\` on Windows) against `home`, matching DuckDB's path
-/// handling for extension directory settings.
-fn expand_home_dir(dir: &str, home: Option<&str>) -> PathBuf {
+/// handling for extension directory settings and local `COPY ... TO` paths.
+pub(crate) fn expand_home_dir(dir: &str, home: Option<&str>) -> PathBuf {
     if let Some(home) = home {
         if dir == "~" {
             return PathBuf::from(home);

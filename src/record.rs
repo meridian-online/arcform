@@ -9055,10 +9055,14 @@ pub(crate) fn sink_path_notes(
 }
 
 /// Whether the relative or absolute `path` reaches outside the folder it is
-/// read from: it has a root, or a `..` climbs above where its components
-/// started once each `.` is dropped and each `..` takes back the name before
-/// it.
+/// read from: it has a root, opens with `~` (which DuckDB's `FileSystem::ExpandPath`
+/// expands against the home directory for any `~`-prefixed path, matching
+/// [`path_place`]), or a `..` climbs above where its components started once each
+/// `.` is dropped and each `..` takes back the name before it.
 pub(crate) fn leaves_the_folder(path: &str) -> bool {
+    if path.starts_with('~') {
+        return true;
+    }
     use std::path::Component;
     let mut depth = 0usize;
     for component in Path::new(path).components() {
@@ -20541,6 +20545,23 @@ steps:
                 "{remote}: {got:?}"
             );
             assert!(got[0].ends_with('.') && !got[0].contains('\n'), "{remote}");
+        }
+    }
+
+    #[test]
+    fn leaves_the_folder_rejects_home_relative_paths() {
+        for outside in [
+            "~",
+            "~/out.csv",
+            "~\\out.csv",
+            "~draft.csv",
+            "/abs/out.csv",
+            "../out.csv",
+        ] {
+            assert!(leaves_the_folder(outside), "{outside}");
+        }
+        for inside in ["exports/out.csv", "./exports/out.csv", "exports/~draft.csv"] {
+            assert!(!leaves_the_folder(inside), "{inside}");
         }
     }
 }
