@@ -343,6 +343,13 @@ impl ProtocolCopy {
             }
         };
         let mut skip = vec![PathBuf::from("build")];
+        // The folders recorded steps wrote, whose record is in `build/`: the copy's own
+        // steps write them again.
+        skip.extend(
+            crate::owned_folder::unchanged_folders(dir)
+                .iter()
+                .filter_map(|folder| normalise(folder)),
+        );
         // Every database the manifest names, its targets' included: a test runs on its own.
         // Also leave out arc-staged input entries recorded by prior `arc run --input` runs
         // (their metadata in `build/` is excluded too, so copying them would leave unrecorded

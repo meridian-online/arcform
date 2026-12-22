@@ -331,11 +331,22 @@ impl Operator for RunProtocol {
             })
             .filter(|p| !p.is_empty() && p != ".")
             .collect();
+        // Inputs the parent supplies, and folders the child's own steps wrote when it was
+        // run by itself, whose record stays in the source's `build/`.
+        let excluded: BTreeSet<String> = supplied_child_input_paths
+            .iter()
+            .cloned()
+            .chain(
+                crate::owned_folder::unchanged_folders(&resolved.source_dir)
+                    .iter()
+                    .map(|folder| normalize_declared_path(&folder.to_string_lossy())),
+            )
+            .collect();
         sync_authored_files_excluding(
             &resolved.source_dir,
             &canon_work_dir,
             &child_manifest,
-            &supplied_child_input_paths,
+            &excluded,
         )?;
         let canon_work_dir = canonicalize_inside(ctx.dir, &work_dir_raw)?;
         let canon_db_dir = canonicalize_inside(ctx.dir, &db_dir_raw)?;

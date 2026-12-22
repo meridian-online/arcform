@@ -90,6 +90,24 @@ fn exists(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
 }
 
+/// The folders inside `dir`, relative to it, that hold exactly what a recorded step of
+/// that Protocol last wrote there. A copy of the Protocol leaves these out: it does not
+/// carry `build/`, so a copied folder would be one its step has no record of writing.
+pub(crate) fn unchanged_folders(dir: &Path) -> Vec<PathBuf> {
+    read_store(dir)
+        .into_iter()
+        .map(|(folder, recorded)| (PathBuf::from(folder), recorded))
+        .filter(|(folder, recorded)| {
+            let full = dir.join(folder);
+            folder.is_relative()
+                && full.symlink_metadata().is_ok_and(|m| m.is_dir())
+                && holds_link(&full).is_ok_and(|links| !links)
+                && hash_directory_contents(&full).as_ref() == Some(&recorded.contents)
+        })
+        .map(|(folder, _)| folder)
+        .collect()
+}
+
 /// A step's output folder made ready to be written, with what it held kept beside it
 /// until [`finish`](Self::finish) says how the write went.
 #[derive(Debug)]
@@ -106,6 +124,8 @@ pub(crate) struct ReadyFolder {
 /// `step` left there last time is moved to a hidden sibling; anything else is an error
 /// saying why it was not touched.
 pub(crate) fn make_ready(dir: &Path, step: &str, folder: &Path) -> io::Result<ReadyFolder> {
+    // Without a trailing `/`, which would have the system follow a link at the folder.
+    let folder = &folder.components().collect::<PathBuf>();
     let refuse = |why: String| {
         Err(io::Error::other(format!(
             "'{}' {why}, so arc will not replace it; remove it or write to another path",
@@ -348,6 +368,17 @@ mod tests {
     }
 
     #[test]
+    fn only_a_folder_still_as_written_is_left_out_of_a_copy() {
+        let place = Place::written();
+        assert_eq!(
+            unchanged_folders(place.dir()),
+            [PathBuf::from("exports/parts")]
+        );
+        place.write("mine.txt", "keep");
+        assert!(unchanged_folders(place.dir()).is_empty());
+    }
+
+    #[test]
     fn forgetting_the_record_refuses_to_replace() {
         let place = Place::written();
         fs::remove_dir_all(place.dir().join("build")).unwrap();
@@ -380,6 +411,9 @@ mod tests {
         fs::remove_dir_all(place.folder()).unwrap();
         symlink(&outside, place.folder()).unwrap();
         assert!(place.refusal("export").contains("is a symbolic link"));
+        let slashed = place.dir().join("exports/parts/");
+        let why = make_ready(place.dir(), "export", &slashed).unwrap_err();
+        assert!(why.to_string().contains("is a symbolic link"), "{why}");
         assert!(outside.join("theirs.txt").exists());
     }
 

@@ -478,6 +478,48 @@ fn a_folder_holding_other_files_is_left_alone() {
     assert_eq!(step_outcome(&protocol.run(), "parts"), "ran");
 }
 
+/// A copy of the Protocol does not carry `build/`, where arc records which folders its
+/// steps wrote, so it must not carry those folders either.
+#[test]
+fn a_protocol_whose_export_has_been_written_still_runs_in_a_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let protocol = Protocol::new();
+    protocol.record(
+        "write-delimited",
+        "parts",
+        json!({ "path": "out/parts", "partition_by": ["id"] }),
+    );
+    protocol.record("write-file", "whole", json!({ "path": "build/whole.csv" }));
+    protocol.run();
+
+    protocol.write(
+        "tests.yaml",
+        "- name: three orders\n  risk: an order is lost\n  checks:\n    - SELECT 1 FROM orders HAVING count(*) <> 3\n",
+    );
+    let tested = protocol.arc(&["test"]);
+    let printed = strip_ansi(&String::from_utf8_lossy(
+        &[tested.stdout, tested.stderr].concat(),
+    ));
+    assert!(tested.status.success(), "{printed}");
+    assert!(printed.contains("Passed three orders"), "{printed}");
+
+    let parent = root.path();
+    std::fs::write(
+        parent.join("arcform.yaml"),
+        format!(
+            "name: parent\nengine: duckdb\nsteps:\n  - name: child\n    op: run_protocol@1\n    with:\n      protocol: {}\n      outputs:\n        build/whole.csv: build/child.csv\n",
+            protocol.dir().display()
+        ),
+    )
+    .unwrap();
+    assert_eq!(step_outcome(&arc_run(parent), "child"), "ran");
+    assert!(parent.join("build/child.csv").is_file());
+    assert_eq!(
+        partition_names(&protocol, "out/parts"),
+        ["id=1", "id=2", "id=3"]
+    );
+}
+
 fn ensure_extensions() {
     static READY: OnceLock<()> = OnceLock::new();
     READY.get_or_init(|| {
