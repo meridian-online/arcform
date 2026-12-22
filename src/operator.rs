@@ -9944,7 +9944,7 @@ fn check_dest_can_be_cleared(plan: &Extraction, ctx: &OpContext) -> Result<()> {
     };
     let root = std::fs::canonicalize(ctx.dir)
         .map_err(|e| refuse(format!("resolve the protocol directory: {}", e)))?;
-    let dest = crate::subflow::canonicalize_inside(&root, &root.join(&plan.dest))
+    let dest = crate::subflow::canonicalize_inside(&root, &plan.dest)
         .map_err(|e| refuse(e.to_string()))?;
     if dest == root {
         return Err(refuse("it is the protocol directory".to_string()));
@@ -17430,6 +17430,64 @@ out: build/records.jsonl
             std::fs::read_to_string(dir.path().join("café.tsv")).unwrap(),
             "cp437"
         );
+    }
+
+    /// The Protocol's directory can reach an operator as a relative path, and `dest` is
+    /// already joined onto it, so the refusals must hold for that spelling too.
+    #[cfg(unix)]
+    #[test]
+    fn remove_stale_refuses_an_unsafe_dest_under_a_relative_protocol_directory() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("mine.txt"), "mine").unwrap();
+        // Below the working directory with no `..`, which would lead back to the same place
+        // from any directory deep enough and hide a path joined twice.
+        std::fs::create_dir_all("target").unwrap();
+        let held = tempfile::tempdir_in("target").unwrap();
+        let root = std::fs::canonicalize(held.path()).unwrap();
+        let dir = Path::new("target").join(root.file_name().unwrap());
+        for sub in ["raw", "build/.arcform", "data"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        std::os::unix::fs::symlink(outside.path(), root.join("linked")).unwrap();
+        std::fs::write(
+            root.join("raw/a.zip"),
+            build_zip(&[("a.csv", b"new")], zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        std::fs::write(root.join("data/p.duckdb"), "db").unwrap();
+
+        let env = HashMap::new();
+        let db = dir.join("data/p.duckdb");
+        let mut ctx = test_ctx(&dir, &env);
+        ctx.db_path = &db;
+        let run = |dest: &str| {
+            let with: Value = serde_yaml::from_str(&format!(
+                "archive: raw/a.zip\nmembers: [a.csv]\ndest: {dest}\nremove_stale: true"
+            ))
+            .unwrap();
+            ArchiveExtract.run(&with, &ctx)
+        };
+        for (dest, why) in [
+            (".", "it is the protocol directory"),
+            ("raw", "it holds the archive"),
+            ("data", "it holds the database"),
+            ("build", "arc keeps its run records there"),
+            ("linked", "outside"),
+        ] {
+            let refused = run(dest).err().map(|e| e.to_string());
+            assert!(
+                refused.as_deref().is_some_and(|e| e.contains(why)),
+                "dest {dest}: {refused:?}"
+            );
+        }
+        assert!(root.join("raw/a.zip").exists() && db.exists());
+        assert!(outside.path().join("mine.txt").exists());
+
+        std::fs::create_dir_all(root.join("build/daily")).unwrap();
+        std::fs::write(root.join("build/daily/old.csv"), "old").unwrap();
+        run("build/daily").unwrap();
+        assert!(root.join("build/daily/a.csv").exists());
+        assert!(!root.join("build/daily/old.csv").exists());
     }
 
     #[test]
