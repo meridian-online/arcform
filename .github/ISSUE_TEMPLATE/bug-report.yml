@@ -1,0 +1,32 @@
+name: Bug report
+description: Something arc does wrong, or a message that misled you.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "For a security problem, stop here and [tell us privately](https://github.com/meridian-online/arcform/blob/main/CONTRIBUTING.md#report-a-security-problem)."
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the full message arc printed. Remove any passwords, keys and private data first.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can we see it ourselves?
+      description: The smallest arcform.yaml, SQL and commands that show the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions
+      description: Paste what these commands print.
+      value: |
+        arc --version:
+        duckdb --version:
+        Operating system and processor:
+    validations:
+      required: true

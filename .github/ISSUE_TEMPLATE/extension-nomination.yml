@@ -1,0 +1,56 @@
+name: Extension nomination
+description: Suggest a DuckDB extension for arc's vetted list.
+title: "Extension: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: "Check [the list](https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md#the-list) first. DuckDB's own extensions need no nomination. Only the first four answers are required, and we can run the checks you cannot."
+  - type: input
+    id: name
+    attributes:
+      label: Extension name
+      description: The name you give to INSTALL.
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: Where is it installed from?
+      options:
+        - DuckDB's community extensions (FROM community)
+        - Query.Farm (FROM query_farm)
+        - Somewhere else (this needs a change to arc)
+    validations:
+      required: true
+  - type: input
+    id: repository
+    attributes:
+      label: Source code
+      placeholder: https://github.com/…
+    validations:
+      required: true
+  - type: textarea
+    id: use
+    attributes:
+      label: What would you use it for in a Protocol?
+    validations:
+      required: true
+  - type: textarea
+    id: licence
+    attributes:
+      label: Licence
+      description: The extension's own licence, and those of any libraries it bundles. Each must be permissive, such as MIT, BSD or Apache-2.0.
+  - type: textarea
+    id: proof
+    attributes:
+      label: A statement that shows it works
+      description: SQL that runs the extension on a little data, the result you got, and the DuckDB version and platform you ran it on.
+      render: sql
+  - type: checkboxes
+    id: platforms
+    attributes:
+      label: Platforms you have installed it on
+      options:
+        - label: linux_amd64
+        - label: osx_arm64

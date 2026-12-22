@@ -1,0 +1,37 @@
+name: Operator or feature proposal
+description: Suggest an operator, an operation, a command or a change to how arc works.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: "Please wait for a maintainer to agree before you write the code. [Extending arc](https://github.com/meridian-online/arcform/blob/main/docs/EXTENDING.md) shows what you can add today without changing arc."
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to do?
+      description: The analysis or task, and what gets in the way now.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What do you suggest?
+      description: For an operator, say what a step reads, what it writes and which settings it takes.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What have you tried?
+      description: SQL, a script in the Protocol, or a DuckDB extension, and where each fell short.
+  - type: textarea
+    id: general
+    attributes:
+      label: For an operator, who else would use it?
+      description: Name two or three different sources or Protocols it would serve. We do not add an operator written for one source.
+  - type: checkboxes
+    id: build
+    attributes:
+      label: Building it
+      options:
+        - label: I would like to write this if a maintainer agrees.
