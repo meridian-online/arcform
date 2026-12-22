@@ -1507,7 +1507,7 @@ fn section(title: &str, items: &[&Finding]) -> Vec<String> {
         lines.push("None.".into());
     }
     for item in items {
-        let when = if !(item.inputs.is_empty() && item.spans.is_empty()) && !item.tables.is_empty()
+        let when = if !item.tables.is_empty() && (!item.inputs.is_empty() || !item.spans.is_empty())
         {
             format!(
                 " (published {}, inputs last changed {})",
@@ -2909,6 +2909,16 @@ steps:
             "{:?}",
             outcome.notes
         );
+
+        // Nothing links the macro to the check, and its change after the publish still dates it.
+        put(
+            &repo,
+            "datasets/fips/models/helpers.sql",
+            "CREATE OR REPLACE MACRO known(x) AS x IN ('02');",
+        );
+        commit(&repo, AFTER);
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(kinds(&outcome), [("protocol_checks", AWAITING)]);
     }
 
     /// A copy has no earlier runs, and a measure of a fetched table is not taken: a check on
@@ -2970,6 +2980,35 @@ steps:
             ),
             "{note}"
         );
+    }
+
+    /// arc measures every table a step makes; the loaded table's rows are not there to compare.
+    #[test]
+    fn a_check_on_arcs_own_table_measures_is_named_not_passed() {
+        let f = sound();
+        let loss = "SELECT m.* FROM measures m, served WHERE m.name = 'table:fips.row_count';";
+        let named = "not run, because they read arc's measures of tables that were not all made \
+                     here: check_codes";
+        let repo = protocol_repo(&f, &[("datasets/fips/checks/codes.sql", loss)]);
+        let outcome = protocol_outcome(&f, &repo);
+        assert!(outcome.findings.is_empty(), "{:#?}", outcome.findings);
+        assert!(outcome.notes[0].contains(named), "{:?}", outcome.notes);
+
+        // A measure of the served table before it does not stand in for the loaded one's.
+        let manifest = protocol_with(
+            "  - name: check_codes\n",
+            "  - name: count_served\n    measure: measures/served.sql\n  - name: check_codes\n",
+        );
+        put(&repo, "datasets/fips/arcform.yaml", &manifest);
+        put(
+            &repo,
+            "datasets/fips/measures/served.sql",
+            "SELECT count(*) AS n FROM served;",
+        );
+        commit(&repo, BEFORE);
+        let outcome = protocol_outcome(&f, &repo);
+        assert!(outcome.findings.is_empty(), "{:#?}", outcome.findings);
+        assert!(outcome.notes[0].contains(named), "{:?}", outcome.notes);
     }
 
     /// A child Protocol's script is as able to fetch as the Protocol's own.

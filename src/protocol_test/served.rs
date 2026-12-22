@@ -55,7 +55,8 @@ pub(crate) struct Judged {
     /// The published tables it reads, through the steps before it.
     pub tables: BTreeSet<String>,
     /// The files it reads the same way, relative to the Protocol's folder: data, and the
-    /// SQL, script or child Protocol of the check and of the steps it reads through.
+    /// SQL, `uv` script or child Protocol of the check and of the steps it reads through. A
+    /// script a `command:` runs is one only when the step's `depends_on:` names it.
     pub files: BTreeSet<String>,
     /// The lines of the manifest that define those steps, 1-based and inclusive. `None`
     /// when one cannot be told from its neighbours, so the manifest counts whole.
@@ -218,6 +219,16 @@ fn standings(
         }
         if kept_by_arc.remove("measure_history") {
             why.push("read measure_history, and a copy has no earlier runs".to_string());
+        }
+        // arc also measures each table a step makes, and those made from a fetch are not here.
+        if kept_by_arc.contains("measures") {
+            let text = step
+                .sql_file()
+                .and_then(|f| std::fs::read_to_string(dir.join(f)).ok());
+            if !makers.contains_key("measures") || text.is_none_or(|t| t.contains("table:")) {
+                kept_by_arc.remove("measures");
+                why.push("read arc's measures of tables that were not all made here".to_string());
+            }
         }
         for read in assets.reads.iter().chain(&kept_by_arc) {
             let name = key(read);
@@ -456,17 +467,27 @@ pub(crate) fn run_over_served(
         let mut plan = inspect(&manifest, &graph, dir, &|name| names.contains(name))?;
         plan.placements = placements(placed);
         let run = run_kept(dir, &plan, &params, &DuckDbEngine)?;
-        let judged = |at: usize, detail: String, crash: bool| Judged {
-            step: manifest.steps[at].name.clone(),
-            detail,
-            crash,
-            tables: standings[at].tables.clone(),
-            files: standings[at].files.clone(),
-            lines: with_needs(&standings, at)
-                .into_iter()
-                .map(|step| defined[step])
-                .collect(),
-            shared: standings[at].shared,
+        let judged = |at: usize, detail: String, crash: bool| {
+            // Nothing says which steps use a macro or a schema, so every later one may.
+            let mut through = with_needs(&standings, at);
+            for unseen in kept.iter().filter(|unseen| **unseen < at) {
+                let step = &manifest.steps[*unseen];
+                if makes_the_unseen(step, graph.steps.get(&step.name).unwrap_or(&none)) {
+                    through.extend(with_needs(&standings, *unseen));
+                }
+            }
+            Judged {
+                step: manifest.steps[at].name.clone(),
+                detail,
+                crash,
+                tables: standings[at].tables.clone(),
+                files: through
+                    .iter()
+                    .flat_map(|step| standings[*step].files.iter().cloned())
+                    .collect(),
+                lines: through.iter().map(|step| defined[*step]).collect(),
+                shared: through.iter().any(|step| standings[*step].shared),
+            }
         };
         let Some(message) = run.failure else {
             let log = run
