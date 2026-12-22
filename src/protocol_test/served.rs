@@ -21,6 +21,7 @@ use crate::engine::DuckDbEngine;
 use crate::introspect::{StepSql, engine_is_duckdb};
 use crate::manifest::{Manifest, Severity, Step, normalize_declared_path};
 use crate::operator::RunProtocolConfig;
+use crate::runner::component_matches;
 use crate::subflow::{MAX_SUBFLOW_DEPTH, ProtocolRef, parse_protocol_ref};
 
 use super::plan::{
@@ -318,77 +319,70 @@ fn standings(
     out
 }
 
-/// The steps that make `name`: by that name, or, for a path, as a folder it is in or a file
-/// in the folder it names. A pattern's folder is what comes before its first wildcard.
+/// The steps that make `name`: by that name, or, for a path, as a folder it is in, a file in
+/// the folder it names, or a file its pattern matches.
 fn makers_of(makers: &BTreeMap<String, Vec<usize>>, name: &str) -> BTreeSet<usize> {
-    let literal = |path: &str| -> PathBuf {
-        Path::new(path)
-            .components()
-            .take_while(|c| !c.as_os_str().to_string_lossy().contains(['*', '?', '[']))
-            .collect()
-    };
-    let wanted = literal(name);
-    let by_path = name.contains('/');
     makers
         .iter()
         .filter(|(made, _)| {
-            let path = literal(made);
-            *made == name
-                || (by_path
-                    && made.contains('/')
-                    && (wanted.starts_with(&path) || path.starts_with(&wanted)))
+            *made == name || (name.contains('/') && made.contains('/') && paths_meet(name, made))
         })
         .flat_map(|(_, steps)| steps.iter().copied())
         .collect()
 }
 
+/// Whether two paths, either of which may be a pattern, can name the same file or one a
+/// folder the other is in. Two patterns in one component, or a `**`, are taken to meet.
+fn paths_meet(a: &str, b: &str) -> bool {
+    let wild = |part: &str| part.contains(['*', '?', '[']);
+    a.split('/')
+        .zip(b.split('/'))
+        .take_while(|(a, b)| *a != "**" && *b != "**")
+        .all(|(a, b)| (wild(a) && wild(b)) || component_matches(a, b) || component_matches(b, a))
+}
+
 /// Why `error` came of leaving steps out, when it says that a table or file one of them
-/// makes is not there: the graph does not see every read, such as one inside a macro.
+/// makes is not there: the graph does not see every read, such as one inside a macro. A file
+/// in `given` is there.
 fn lacks_left_out(
     manifest: &Manifest,
     graph: &AssetGraph,
     standings: &[Standing],
+    given: &BTreeSet<String>,
     error: &str,
 ) -> Option<String> {
     let error = error.to_lowercase();
-    // DuckDB names a missing table `with name <table>`; a missing file is a path somewhere in
-    // the line, quoted as the tool that failed quotes it.
-    let missing: Vec<String> = error.lines().find_map(|line| {
-        if line.contains("does not exist") {
-            let name = line
-                .split_once(" with name ")?
-                .1
-                .split_whitespace()
-                .next()?;
-            return Some(vec![name.trim_matches('"').to_string()]);
-        }
-        let file = line.contains("no files found") || line.contains("no such file");
-        file.then(|| {
-            line.split(|c: char| c.is_whitespace() || "\"'`".contains(c))
-                .map(|word| word.trim_end_matches([':', ',', ';']))
-                .filter(|word| word.contains(['/', '.']))
-                .map(key)
-                .collect()
-        })
+    let missing = error.lines().find(|line| {
+        ["does not exist", "no files found", "no such file"]
+            .iter()
+            .any(|said| line.contains(said))
     })?;
-    let mut makers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (at, standing) in standings.iter().enumerate() {
-        let made = graph.steps.get(&manifest.steps[at].name);
-        if standing.blocked.is_none() {
-            continue;
-        }
-        for name in made.into_iter().flat_map(|assets| &assets.produces) {
-            makers.entry(key(name)).or_default().push(at);
-            // The message leaves out a table's schema.
-            if let Some((_, table)) = name.rsplit_once('.').filter(|_| !name.contains('/')) {
-                makers.entry(table.to_string()).or_default().push(at);
-            }
-        }
-    }
-    let maker = missing
+    // DuckDB names a missing table `with name <table>`, without its schema.
+    let table = missing
+        .split_once(" with name ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .map(|name| name.trim_matches('"'));
+    let lacks = |made: &str| match table {
+        Some(table) => made == table || made.rsplit('.').next() == Some(table),
+        None => made.contains(['/', '.']) && !given.contains(made) && names_path(missing, made),
+    };
+    manifest.steps[..standings.len()]
         .iter()
-        .find_map(|name| makers_of(&makers, name).into_iter().next())?;
-    standings[maker].blocked.clone()
+        .zip(standings)
+        .filter(|(step, _)| {
+            let assets = graph.steps.get(&step.name);
+            assets.is_some_and(|assets| assets.produces.iter().any(|made| lacks(&key(made))))
+        })
+        .find_map(|(_, standing)| standing.blocked.clone())
+}
+
+/// Whether `line` holds `path` whole, or a path in it: not as part of a longer name.
+fn names_path(line: &str, path: &str) -> bool {
+    let inside = |c: char| c.is_alphanumeric() || "_-./".contains(c);
+    line.match_indices(path).any(|(at, _)| {
+        let after = &line[at + path.len()..];
+        !line[..at].ends_with(inside) && (after.starts_with('/') || !after.starts_with(inside))
+    })
 }
 
 /// The plan that runs the steps `keep` names, with no placement; or why one of them would
@@ -463,6 +457,11 @@ pub(crate) fn run_over_served(
     let none = StepAssets::default();
     let standings = standings(&manifest, &graph, &sql_steps, dir, placed);
     let mut served = Served::default();
+    let given: BTreeSet<String> = placed
+        .iter()
+        .filter(|p| p.file.is_ok())
+        .map(|p| key(&p.path))
+        .collect();
     let text = std::fs::read_to_string(dir.join("arcform.yaml")).unwrap_or_default();
     let defined = crate::edit::step_lines(&text, manifest.steps.len());
     for step in &manifest.steps[standings.len()..] {
@@ -560,7 +559,7 @@ pub(crate) fn run_over_served(
             return Err(message);
         };
         let error = entry.status.error.clone().unwrap_or(message);
-        let lacks = lacks_left_out(&manifest, &graph, &standings, &error);
+        let lacks = lacks_left_out(&manifest, &graph, &standings, &given, &error);
         let crash = !is_verdict(&manifest.steps[at], &error);
         // A needed step reading no published table is still what kept those checks from
         // running, so it is filed under the tables they read.
@@ -681,6 +680,10 @@ mod tests {
         assert_eq!(of("orders"), [3]);
         assert!(of("build/rawer/x.csv").is_empty());
         assert!(of("order").is_empty());
+        // A pattern beside a file is not a pattern that matches it.
+        assert!(of("build/part_*.parquet").is_empty());
+        assert!(of("build/parts/*.parquet").is_empty());
+        assert_eq!(of("build/**/a.csv"), [0, 1, 2]);
     }
 
     #[test]
@@ -716,9 +719,15 @@ mod tests {
             serde_yaml::from_str("name: p\nengine: duckdb\nsteps: [{name: fetch, command: x}]")
                 .unwrap();
         let made = StepAssets {
-            produces: ["build/raw.csv", "directory", "s.fips"]
-                .map(String::from)
-                .into(),
+            produces: [
+                "build/raw.csv",
+                "build/raw data.csv",
+                "build/fips.parquet",
+                "directory",
+                "s.fips",
+            ]
+            .map(String::from)
+            .into(),
             ..StepAssets::default()
         };
         let mut graph = AssetGraph::build(&manifest, Path::new("no-such-folder"));
@@ -727,12 +736,15 @@ mod tests {
             blocked: Some("need the fetch".into()),
             ..Standing::default()
         }];
-        let excused = |error: &str| lacks_left_out(&manifest, &graph, &standings, error).is_some();
+        let given = BTreeSet::from(["build/fips.parquet".to_string()]);
+        let excused =
+            |error: &str| lacks_left_out(&manifest, &graph, &standings, &given, error).is_some();
         for error in [
             "FileNotFoundError: [Errno 2] No such file or directory: 'build/raw.csv'",
             "cat: build/raw.csv: No such file or directory",
             "IO Error: No files found that match the pattern \"build/raw.csv\"",
             "Catalog Error: Table with name fips does not exist!",
+            "IO Error: Cannot open file \"build/raw data.csv\": No such file or directory",
         ] {
             assert!(excused(error), "{error}");
         }
@@ -741,6 +753,10 @@ mod tests {
             "IO Error: No files found that match the pattern \"fips.csv\"",
             "Catalog Error: Table with name states does not exist!",
             "Conversion Error in build/raw.csv",
+            "No such file or directory: 'build/fips.parquet' -> 'out/fips.parquet'",
+            "IO Error: No files found that match the pattern \"build/typo_*.parquet\"",
+            "cat: old/build/raw.csv: No such file or directory",
+            "cat: build/raw.csv.gz: No such file or directory",
         ] {
             assert!(!excused(error), "{error}");
         }
