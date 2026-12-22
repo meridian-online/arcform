@@ -320,17 +320,14 @@ pub(crate) struct Trail {
 }
 
 /// Follow `path` one component at a time, reading each link met, so a part that does
-/// not exist hides no link before or after it. `None` when the current directory, which
-/// a relative path starts from, cannot be resolved.
-pub(crate) fn follow(path: &Path) -> Option<Trail> {
+/// not exist hides no link before or after it.
+pub(crate) fn follow(path: &Path) -> Trail {
     /// As many links as Linux follows before it calls them a loop.
     const MAX_LINKS: usize = 40;
 
-    let mut place = if path.is_absolute() {
-        PathBuf::new()
-    } else {
-        std::fs::canonicalize(".").ok()?
-    };
+    // Where a relative path starts. An absolute one's root replaces it when pushed, as
+    // an absolute link target's does below.
+    let mut place = std::fs::canonicalize(".").unwrap_or_default();
     let mut links = Vec::new();
     // What is left to walk, the next component last.
     let mut left: Vec<std::ffi::OsString> = Vec::new();
@@ -339,37 +336,26 @@ pub(crate) fn follow(path: &Path) -> Option<Trail> {
     };
     walk(&mut left, path);
     while let Some(part) = left.pop() {
-        if part == "." {
-            continue;
-        }
         if part == ".." {
             place.pop();
             continue;
         }
-        // Pushing a root starts again from it, which is how an absolute target reads.
         place.push(&part);
         if let Ok(target) = std::fs::read_link(&place) {
             if links.len() == MAX_LINKS {
-                return Some(Trail { links, end: None });
+                return Trail { links, end: None };
             }
-            // The folder in its canonical form, as `end` has it, so the two compare.
-            let name = place.file_name().map(PathBuf::from).unwrap_or_default();
             place.pop();
+            // The folder in its canonical form, as `end` has it, so the two compare.
             let folder = std::fs::canonicalize(&place).unwrap_or_else(|_| place.clone());
-            links.push(folder.join(name));
+            links.push(folder.join(&part));
             walk(&mut left, &target);
         }
     }
     // No link is left in `place`. Canonicalising what exists of it gives names the case
     // they have on disk, where the file system ignores case.
-    let end = deepest_existing_canonical(&place).map(|(canon, missing)| {
-        if missing.as_os_str().is_empty() {
-            canon
-        } else {
-            canon.join(missing)
-        }
-    });
-    Some(Trail { links, end })
+    let end = deepest_existing_canonical(&place).map(|(canon, missing)| canon.join(missing));
+    Trail { links, end }
 }
 
 /// Canonicalise `path` (up to its deepest existing ancestor) and verify it remains inside `root`.
@@ -1653,6 +1639,31 @@ pub(crate) fn check_cycle_and_depth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_path_is_followed_from_the_current_folder() {
+        let here = std::fs::canonicalize(".").unwrap();
+        let trail = follow(Path::new("src/../../no-such-file"));
+        assert_eq!(trail.end, Some(here.parent().unwrap().join("no-such-file")));
+        assert!(follow(Path::new("src/lib.rs")).end.unwrap().is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_is_followed_through_as_many_links_as_linux_allows_and_no_more() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        for n in 1..=41 {
+            let target = format!("l{}", n - 1);
+            std::os::unix::fs::symlink(target, dir.join(format!("l{n}"))).unwrap();
+        }
+        // `l0` does not exist, and is where the chain ends all the same.
+        let trail = follow(&dir.join("l40"));
+        assert_eq!(trail.end, Some(dir.join("l0")));
+        assert_eq!(trail.links.len(), 40);
+        assert_eq!(trail.links[0], dir.join("l40"));
+        assert_eq!(follow(&dir.join("l41")).end, None);
+    }
     use std::fs;
     use tempfile::tempdir;
 

@@ -106,7 +106,7 @@ pub(crate) fn write_report(
         return Err(outside());
     }
     let path = dir.join(&rel);
-    match replace_fault(dir, &path)? {
+    match replace_fault(dir, &path) {
         None => {}
         Some(ReplaceFault::Outside) => return Err(outside()),
         Some(ReplaceFault::Protected(own)) => {

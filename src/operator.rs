@@ -10696,7 +10696,7 @@ fn ydf_refuse_writes_outside(cfg: &YdfConfig, dir: &Path) -> Result<()> {
 
     let out = dir.join(crate::manifest::normalize_declared_path(&cfg.out));
     let mut outside = Vec::new();
-    match crate::protocol_files::replace_fault(dir, &out)? {
+    match crate::protocol_files::replace_fault(dir, &out) {
         None => {}
         Some(ReplaceFault::Outside) => outside.push(("out", &cfg.out)),
         Some(ReplaceFault::Protected(own)) => {

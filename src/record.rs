@@ -10527,7 +10527,7 @@ fn read_step_sql_for_update(
         return Err(outside());
     }
     let sql_abs = dir.join(sql_rel);
-    match replace_fault(dir, &sql_abs)? {
+    match replace_fault(dir, &sql_abs) {
         None => {}
         Some(ReplaceFault::Outside) => return Err(outside()),
         Some(ReplaceFault::Protected(own)) => {
@@ -11558,7 +11558,7 @@ fn rewrite_sql_with_catalogue(
         return Err(outside());
     }
     let sql_abs = dir.join(sql_rel);
-    match replace_fault(dir, &sql_abs)? {
+    match replace_fault(dir, &sql_abs) {
         None => {}
         Some(ReplaceFault::Outside) => return Err(outside()),
         Some(ReplaceFault::Protected(own)) => {

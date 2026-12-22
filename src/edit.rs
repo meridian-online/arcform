@@ -3680,6 +3680,23 @@ steps:
         );
         assert_eq!(taken.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
         assert!(removed.borrow().is_empty());
+
+        // A temp file that was made is removed when it cannot land, and only then.
+        let dir = tempfile::tempdir().unwrap();
+        let write = |lands: bool| {
+            write_through_temp(
+                std::ffi::OsStr::new("a"),
+                b"x",
+                |tmp| std::fs::File::create_new(dir.path().join(tmp)),
+                |_| {},
+                |_| lands.then_some(()).ok_or(std::io::ErrorKind::Other.into()),
+                |tmp| removed.borrow_mut().push(tmp.to_string()),
+            )
+        };
+        assert!(write(true).is_ok());
+        assert!(removed.borrow().is_empty());
+        assert!(write(false).is_err());
+        assert_eq!(removed.borrow().len(), 1);
     }
 
     #[cfg(unix)]
