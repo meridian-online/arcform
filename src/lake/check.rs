@@ -2949,7 +2949,7 @@ steps:
                 ),
                 (
                     "datasets/fips/checks/served.sql",
-                    "SELECT * FROM measures WHERE value < 1000;",
+                    "SELECT * FROM measures WHERE name = 'count_served.n' AND value < 1000;",
                 ),
                 (
                     "datasets/fips/checks/history.sql",
@@ -2982,33 +2982,71 @@ steps:
         );
     }
 
-    /// arc measures every table a step makes; the loaded table's rows are not there to compare.
+    /// arc measures every table a step makes, and the copy holds only those made in it.
     #[test]
-    fn a_check_on_arcs_own_table_measures_is_named_not_passed() {
+    fn a_check_on_measures_runs_only_on_those_it_names_that_were_taken() {
         let f = sound();
-        let loss = "SELECT m.* FROM measures m, served WHERE m.name = 'table:fips.row_count';";
-        let named = "not run, because they read arc's measures of tables that were not all made \
-                     here: check_codes";
-        let repo = protocol_repo(&f, &[("datasets/fips/checks/codes.sql", loss)]);
-        let outcome = protocol_outcome(&f, &repo);
-        assert!(outcome.findings.is_empty(), "{:#?}", outcome.findings);
-        assert!(outcome.notes[0].contains(named), "{:?}", outcome.notes);
-
-        // A measure of the served table before it does not stand in for the loaded one's.
         let manifest = protocol_with(
             "  - name: check_codes\n",
-            "  - name: count_served\n    measure: measures/served.sql\n  - name: check_codes\n",
+            "  - name: count_served\n    measure: measures/served.sql\n  \
+             - name: copy_served\n    sql: models/copied.sql\n  - name: check_codes\n",
         );
-        put(&repo, "datasets/fips/arcform.yaml", &manifest);
-        put(
-            &repo,
-            "datasets/fips/measures/served.sql",
-            "SELECT count(*) AS n FROM served;",
-        );
-        commit(&repo, BEFORE);
-        let outcome = protocol_outcome(&f, &repo);
+        let of = |check: &str| {
+            let repo = protocol_repo(
+                &f,
+                &[
+                    ("datasets/fips/arcform.yaml", &manifest),
+                    (
+                        "datasets/fips/measures/served.sql",
+                        "SELECT count(*) AS n FROM served;",
+                    ),
+                    (
+                        "datasets/fips/models/copied.sql",
+                        "CREATE OR REPLACE TABLE copied AS SELECT * FROM served;",
+                    ),
+                    ("datasets/fips/checks/codes.sql", check),
+                ],
+            );
+            let outcome = protocol_outcome(&f, &repo);
+            std::fs::remove_dir_all(&repo).unwrap();
+            outcome
+        };
+        // The fetched table's rows are not there to compare.
+        let outcome = of("SELECT * FROM measures, served WHERE name = 'table:fips.row_count';");
         assert!(outcome.findings.is_empty(), "{:#?}", outcome.findings);
-        assert!(outcome.notes[0].contains(named), "{:?}", outcome.notes);
+        assert!(
+            outcome.notes[0].contains("which fetches (http_fetch): check_loaded, check_codes"),
+            "{:?}",
+            outcome.notes
+        );
+        // Nor can one that names none be told to have them.
+        let outcome = of("SELECT * FROM measures WHERE name LIKE '%.row_count' AND value = 0;");
+        assert!(outcome.findings.is_empty(), "{:#?}", outcome.findings);
+        assert!(
+            outcome.notes[0].contains("read measures without naming one taken here: check_codes"),
+            "{:?}",
+            outcome.notes
+        );
+        // A table made here from the served one is measured here.
+        let outcome = of("SELECT * FROM measures WHERE name = 'table:copied.row_count';");
+        assert_eq!(kinds(&outcome), [("protocol_checks", DRIFT)]);
+        assert!(!outcome.findings[0].crash, "{:#?}", outcome.findings);
+    }
+
+    /// A missing file is the Protocol's fault, however like a fetched table's its name is.
+    #[test]
+    fn a_missing_file_named_like_a_fetched_table_is_a_crash() {
+        let f = sound();
+        let repo = protocol_repo(
+            &f,
+            &[(
+                "datasets/fips/checks/codes.sql",
+                "SELECT s.code FROM served s, read_csv('fips.csv') t;",
+            )],
+        );
+        let outcome = protocol_outcome(&f, &repo);
+        assert_eq!(kinds(&outcome), [("protocol_checks", DRIFT)]);
+        assert!(outcome.findings[0].crash, "{:#?}", outcome.findings);
     }
 
     /// A child Protocol's script is as able to fetch as the Protocol's own.

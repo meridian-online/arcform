@@ -154,6 +154,28 @@ fn makes_the_unseen(step: &Step, assets: &StepAssets) -> bool {
     step.sql.is_some() && assets.produces.is_empty() && assets.destroys.is_empty()
 }
 
+/// Whether `text`, lowercased SQL, names a measure `step` takes: `<step>.<column>`, or arc's
+/// own `table:<table>.` of a table it makes.
+fn names_a_measure(step: &Step, graph: &AssetGraph, text: &str) -> bool {
+    if step.is_measure() {
+        return text.contains(&format!("{}.", step.name.to_lowercase()));
+    }
+    graph.steps.get(&step.name).is_some_and(|assets| {
+        let mut made = assets.produces.iter();
+        made.any(|table| text.contains(&format!("table:{table}.")))
+    })
+}
+
+/// Give `standing` what the step `maker` before it reads, and what keeps that from running.
+fn inherit(standing: &mut Standing, why: &mut Vec<String>, before: &[Standing], maker: usize) {
+    let earlier = &before[maker];
+    standing.needs.insert(maker);
+    standing.tables.extend(earlier.tables.iter().cloned());
+    standing.files.extend(earlier.files.iter().cloned());
+    standing.shared |= earlier.shared;
+    why.extend(earlier.blocked.clone());
+}
+
 /// Each step before the last publishing one, by position, and where it stands.
 fn standings(
     manifest: &Manifest,
@@ -220,17 +242,23 @@ fn standings(
         if kept_by_arc.remove("measure_history") {
             why.push("read measure_history, and a copy has no earlier runs".to_string());
         }
-        // arc also measures each table a step makes, and those made from a fetch are not here.
+        // Only a measure the check names can be told to have been taken here.
+        let mut measured = BTreeSet::new();
         if kept_by_arc.contains("measures") {
-            let text = step
-                .sql_file()
-                .and_then(|f| std::fs::read_to_string(dir.join(f)).ok());
-            if !makers.contains_key("measures") || text.is_none_or(|t| t.contains("table:")) {
-                kept_by_arc.remove("measures");
-                why.push("read arc's measures of tables that were not all made here".to_string());
+            let file = step.sql_file().map(|f| dir.join(f));
+            let text = file.and_then(|f| std::fs::read_to_string(f).ok());
+            let text = text.unwrap_or_default().to_lowercase();
+            measured = (0..at)
+                .filter(|earlier| names_a_measure(&manifest.steps[*earlier], graph, &text))
+                .collect();
+            if measured.is_empty() {
+                why.push("read measures without naming one taken here".to_string());
             }
         }
-        for read in assets.reads.iter().chain(&kept_by_arc) {
+        for maker in measured {
+            inherit(&mut standing, &mut why, &out, maker);
+        }
+        for read in &assets.reads {
             let name = key(read);
             if let Some(p) = given.get(&name) {
                 standing.tables.extend(p.table.clone());
@@ -242,13 +270,8 @@ fn standings(
             }
             let from = makers_of(&makers, &name);
             if !from.is_empty() {
-                for maker in &from {
-                    let earlier = &out[*maker];
-                    standing.needs.insert(*maker);
-                    standing.tables.extend(earlier.tables.iter().cloned());
-                    standing.files.extend(earlier.files.iter().cloned());
-                    standing.shared |= earlier.shared;
-                    why.extend(earlier.blocked.clone());
+                for maker in from {
+                    inherit(&mut standing, &mut why, &out, maker);
                 }
                 continue;
             }
@@ -287,9 +310,6 @@ fn standings(
             ));
         }
         standing.blocked = why.into_iter().next();
-        if step.is_measure() {
-            makers.entry("measures".into()).or_default().push(at);
-        }
         for made in &assets.produces {
             makers.entry(key(made)).or_default().push(at);
         }
@@ -331,25 +351,35 @@ fn lacks_left_out(
     error: &str,
 ) -> Option<String> {
     let error = error.to_lowercase();
-    // Only what the message says is missing, not DuckDB's echo of the SQL under it.
-    let missing = error.lines().find(|line| {
-        ["does not exist", "no files found", "no such file"]
-            .iter()
-            .any(|said| line.contains(said))
+    // DuckDB names a missing table `with name <table>`, and a missing file in quotes.
+    let missing = error.lines().find_map(|line| {
+        if line.contains("does not exist") {
+            let name = line
+                .split_once(" with name ")?
+                .1
+                .split_whitespace()
+                .next()?;
+            return Some(name.trim_matches('"').to_string());
+        }
+        let file = line.contains("no files found") || line.contains("no such file");
+        file.then(|| line.split('"').nth(1).map(key))?
     })?;
-    let words: BTreeSet<&str> = missing
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .collect();
-    manifest.steps[..standings.len()]
-        .iter()
-        .zip(standings)
-        .find_map(|(step, standing)| {
-            let why = standing.blocked.as_ref()?;
-            let made = &graph.steps.get(&step.name)?.produces;
-            made.iter()
-                .any(|m| words.contains(m.as_str()) || (m.contains('/') && missing.contains(m)))
-                .then(|| why.clone())
-        })
+    let mut makers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (at, standing) in standings.iter().enumerate() {
+        let made = graph.steps.get(&manifest.steps[at].name);
+        if standing.blocked.is_none() {
+            continue;
+        }
+        for name in made.into_iter().flat_map(|assets| &assets.produces) {
+            makers.entry(key(name)).or_default().push(at);
+            // The message leaves out a table's schema.
+            if let Some((_, table)) = name.rsplit_once('.').filter(|_| !name.contains('/')) {
+                makers.entry(table.to_string()).or_default().push(at);
+            }
+        }
+    }
+    let maker = makers_of(&makers, &missing).into_iter().next()?;
+    standings[maker].blocked.clone()
 }
 
 /// The plan that runs the steps `keep` names, with no placement; or why one of them would
