@@ -490,7 +490,7 @@ pub(crate) fn run_over_served(
         return Err(graph.passthrough_refusals.join("\n"));
     }
     let none = StepAssets::default();
-    let standings = standings(&manifest, &graph, &sql_steps, dir, placed);
+    let mut standings = standings(&manifest, &graph, &sql_steps, dir, placed);
     let mut served = Served::default();
     let given: BTreeSet<String> = placed
         .iter()
@@ -600,15 +600,18 @@ pub(crate) fn run_over_served(
         // running, so it is filed under the tables they read.
         let mut out = judged(at, error, crash);
         let gone = dependants(&standings, &kept, at);
+        let why = lacks
+            .clone()
+            .unwrap_or_else(|| format!("need step '{}', which failed", out.step));
         for other in &gone {
             out.tables.extend(standings[*other].tables.iter().cloned());
+            // What a later step lacks of this one's, out of the graph's sight, is lacked for
+            // the same reason.
+            standings[*other].blocked = Some(why.clone());
             let step = &manifest.steps[*other];
             let reported = *other == at && lacks.is_none();
             if !reported && is_gate(step, graph.steps.get(&step.name).unwrap_or(&none)) {
-                let why = lacks
-                    .clone()
-                    .unwrap_or_else(|| format!("need step '{}', which failed", out.step));
-                let steps = served.left_out.entry(why).or_default();
+                let steps = served.left_out.entry(why.clone()).or_default();
                 steps.push(step.name.clone());
             }
         }

@@ -2982,20 +2982,19 @@ steps:
         );
     }
 
-    /// A macro is found and kept though its file indexes a table too, and a check that lacks
-    /// one because that table is fetched is named, not a crash.
+    /// A macro is kept with whatever else its file does, and a check that lacks one because
+    /// that needs a fetch, or failed, is named and not a second crash.
     #[test]
-    fn a_macro_beside_an_index_stands_or_falls_with_the_indexed_table() {
+    fn a_macro_stands_or_falls_with_the_rest_of_its_step() {
         let f = sound();
         let manifest = protocol_with(
             "  - name: check_codes\n",
             "  - name: copy_served\n    sql: models/copied.sql\n  - name: helpers\n    \
              sql: models/helpers.sql\n  - name: check_codes\n",
         );
-        let of = |indexed: &str| {
+        let of = |first: &str| {
             let helpers = format!(
-                "-- helpers\nCREATE INDEX by_code ON {indexed} (code);\n\
-                 -- known states\nCREATE MACRO known(x) AS x = '02';"
+                "-- helpers\n{first};\n-- known states\nCREATE MACRO known(x) AS x = '02';"
             );
             let repo = protocol_repo(
                 &f,
@@ -3016,13 +3015,31 @@ steps:
             std::fs::remove_dir_all(&repo).unwrap();
             outcome
         };
-        let outcome = of("copied");
+        for first in [
+            "CREATE INDEX by_code ON copied (code)",
+            "UPDATE copied SET code = trim(code)",
+        ] {
+            let outcome = of(first);
+            assert_eq!(kinds(&outcome), [("protocol_checks", DRIFT)], "{first}");
+            assert!(!outcome.findings[0].crash, "{:#?}", outcome.findings);
+        }
+        for first in [
+            "CREATE INDEX by_code ON fips (code)",
+            "UPDATE fips SET code = trim(code)",
+        ] {
+            let outcome = of(first);
+            assert!(outcome.findings.is_empty(), "{:#?}", outcome.findings);
+            assert!(
+                outcome.notes[0].contains("which fetches (http_fetch): check_loaded, check_codes"),
+                "{first}: {:?}",
+                outcome.notes
+            );
+        }
+        let outcome = of("SELECT error('broken')");
         assert_eq!(kinds(&outcome), [("protocol_checks", DRIFT)]);
-        assert!(!outcome.findings[0].crash, "{:#?}", outcome.findings);
-        let outcome = of("fips");
-        assert!(outcome.findings.is_empty(), "{:#?}", outcome.findings);
+        assert!(outcome.findings[0].detail.contains("step 'helpers'"));
         assert!(
-            outcome.notes[0].contains("which fetches (http_fetch): check_loaded, check_codes"),
+            outcome.notes[0].contains("need step 'helpers', which failed: check_codes"),
             "{:?}",
             outcome.notes
         );
