@@ -2982,6 +2982,52 @@ steps:
         );
     }
 
+    /// A macro is found and kept though its file indexes a table too, and a check that lacks
+    /// one because that table is fetched is named, not a crash.
+    #[test]
+    fn a_macro_beside_an_index_stands_or_falls_with_the_indexed_table() {
+        let f = sound();
+        let manifest = protocol_with(
+            "  - name: check_codes\n",
+            "  - name: copy_served\n    sql: models/copied.sql\n  - name: helpers\n    \
+             sql: models/helpers.sql\n  - name: check_codes\n",
+        );
+        let of = |indexed: &str| {
+            let helpers = format!(
+                "-- helpers\nCREATE INDEX by_code ON {indexed} (code);\n\
+                 -- known states\nCREATE MACRO known(x) AS x = '02';"
+            );
+            let repo = protocol_repo(
+                &f,
+                &[
+                    ("datasets/fips/arcform.yaml", &manifest),
+                    (
+                        "datasets/fips/models/copied.sql",
+                        "CREATE OR REPLACE TABLE copied AS SELECT * FROM served;",
+                    ),
+                    ("datasets/fips/models/helpers.sql", &helpers),
+                    (
+                        "datasets/fips/checks/codes.sql",
+                        "SELECT code FROM served WHERE NOT known(code);",
+                    ),
+                ],
+            );
+            let outcome = protocol_outcome(&f, &repo);
+            std::fs::remove_dir_all(&repo).unwrap();
+            outcome
+        };
+        let outcome = of("copied");
+        assert_eq!(kinds(&outcome), [("protocol_checks", DRIFT)]);
+        assert!(!outcome.findings[0].crash, "{:#?}", outcome.findings);
+        let outcome = of("fips");
+        assert!(outcome.findings.is_empty(), "{:#?}", outcome.findings);
+        assert!(
+            outcome.notes[0].contains("which fetches (http_fetch): check_loaded, check_codes"),
+            "{:?}",
+            outcome.notes
+        );
+    }
+
     /// An index makes no table, and is no macro either: it says nothing of the checks after it.
     #[test]
     fn an_index_on_a_fetched_table_neither_runs_nor_dates_a_finding() {
@@ -2997,16 +3043,19 @@ steps:
                 ("datasets/fips/arcform.yaml", &manifest),
                 (
                     "datasets/fips/models/index.sql",
-                    "CREATE INDEX by_code ON fips (code);",
+                    "CREATE INDEX by_created_at ON fips (code);",
                 ),
-                ("datasets/fips/models/unindex.sql", "DROP INDEX by_code;"),
+                (
+                    "datasets/fips/models/unindex.sql",
+                    "-- before the load that will recreate it\nDROP INDEX by_created_at;",
+                ),
                 FAILS,
             ],
         );
         put(
             &repo,
             "datasets/fips/models/index.sql",
-            "CREATE UNIQUE INDEX by_code ON fips (code);",
+            "CREATE UNIQUE INDEX by_created_at ON fips (code);",
         );
         commit(&repo, AFTER);
         let outcome = protocol_outcome(&f, &repo);

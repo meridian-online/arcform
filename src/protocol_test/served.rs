@@ -89,8 +89,8 @@ struct Standing {
     shared: bool,
     /// The steps it reads from, by position.
     needs: BTreeSet<usize>,
-    /// It makes only what the graph does not follow, so any later step may use it.
-    unseen: bool,
+    /// The statements making what the graph does not follow, which any later step may use.
+    unseen: String,
 }
 
 /// One spelling for a path or table however it was written, as the graph lowercases it.
@@ -151,17 +151,24 @@ fn runs_a_script(step: &Step, dir: &Path, depth: usize) -> bool {
             .any(|step| runs_a_script(step, &folder, depth + 1))
 }
 
-/// Whether a SQL step makes only what the graph does not follow, such as a macro, a type or
-/// a schema, so nothing says which later steps use it. An index is followed to its table, and
-/// a step that only drops something makes nothing.
-fn makes_the_unseen(step: &Step, assets: &StepAssets, dir: &Path) -> bool {
-    let Some(file) = step.sql.as_ref().map(|file| dir.join(file)) else {
-        return false;
+/// The statements of a SQL step, lowercased, that make what the graph does not follow, such
+/// as a macro, a type or a schema: nothing says which later steps use it. An index is
+/// followed to its table.
+fn makes_the_unseen(step: &Step, sql: Option<&StepSql>, dir: &Path) -> String {
+    let text = step.sql.as_ref().map(|file| dir.join(file));
+    let text = text.and_then(|file| std::fs::read_to_string(file).ok());
+    let (Some(sql), Some(text)) = (sql, text) else {
+        return String::new();
     };
-    assets.produces.is_empty()
-        && assets.destroys.is_empty()
-        && assets.tracks_creates.is_empty()
-        && std::fs::read_to_string(file).is_ok_and(|sql| sql.to_lowercase().contains("create"))
+    let made = sql.statements.iter().zip(&sql.byte_ranges);
+    let made = made.filter_map(|(assets, range)| {
+        let (start, end) = (*range)?;
+        let statement = text.get(start..end)?.trim_start().to_lowercase();
+        let followed = [&assets.outputs, &assets.destroys, &assets.tracks_creates];
+        let unseen = statement.starts_with("create") && followed.iter().all(|a| a.is_empty());
+        unseen.then_some(statement)
+    });
+    made.collect::<Vec<_>>().join("\n")
 }
 
 /// Whether `text`, lowercased SQL, names a measure `step` takes, at the start of a string:
@@ -207,7 +214,7 @@ fn standings(
     for (at, step) in manifest.steps[..before].iter().enumerate() {
         let assets = graph.steps.get(&step.name).unwrap_or(&none);
         let mut standing = Standing {
-            unseen: makes_the_unseen(step, assets, dir),
+            unseen: makes_the_unseen(step, sql.get(&step.name), dir),
             ..Standing::default()
         };
         let mut why: Vec<String> = Vec::new();
@@ -270,6 +277,11 @@ fn standings(
         }
         for maker in measured {
             inherit(&mut standing, &mut why, &out, maker);
+        }
+        for indexed in &assets.tracks_creates {
+            for maker in makers_of(&makers, &key(indexed)) {
+                inherit(&mut standing, &mut why, &out, maker);
+            }
         }
         for read in &assets.reads {
             let name = key(read);
@@ -369,7 +381,8 @@ fn lacks_left_out(
             .iter()
             .any(|said| line.contains(said))
     })?;
-    // DuckDB names a missing table `with name <table>`, without its schema.
+    // DuckDB names a missing table, macro, type or schema `with name <name>`, a table's
+    // without its schema.
     let table = missing
         .split_once(" with name ")
         .and_then(|(_, rest)| rest.split_whitespace().next())
@@ -381,9 +394,13 @@ fn lacks_left_out(
     manifest.steps[..standings.len()]
         .iter()
         .zip(standings)
-        .filter(|(step, _)| {
+        .filter(|(step, standing)| {
             let assets = graph.steps.get(&step.name);
+            let mut words = standing
+                .unseen
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'));
             assets.is_some_and(|assets| assets.produces.iter().any(|made| lacks(&key(made))))
+                || table.is_some_and(|name| words.any(|word| word == name))
         })
         .find_map(|(_, standing)| standing.blocked.clone())
 }
@@ -394,8 +411,10 @@ fn names_path(line: &str, path: &str) -> bool {
     let quoted = ['"', '\'', '`']
         .into_iter()
         .flat_map(|quote| line.split(quote));
-    quoted.chain(line.split_whitespace()).any(|name| {
-        let name = key(name.trim_matches(|c: char| "\"'`:,;".contains(c)));
+    let mut named = quoted.chain(line.split_whitespace()).chain(line.split(':'));
+    named.any(|name| {
+        let around = |c: char| c.is_whitespace() || "\"'`:,;".contains(c);
+        let name = key(name.trim_matches(around));
         name.strip_prefix(path)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     })
@@ -493,7 +512,9 @@ pub(crate) fn run_over_served(
     for (at, standing) in standings.iter().enumerate() {
         let step = &manifest.steps[at];
         let assets = graph.steps.get(&step.name).unwrap_or(&none);
-        if standing.blocked.is_none() && (!standing.tables.is_empty() || standing.unseen) {
+        if standing.blocked.is_none()
+            && (!standing.tables.is_empty() || !standing.unseen.is_empty())
+        {
             queue.push(at);
         } else if is_gate(step, assets) {
             let why = standing
@@ -522,7 +543,10 @@ pub(crate) fn run_over_served(
         let judged = |at: usize, detail: String, crash: bool| {
             // Nothing says which steps use a macro or a schema, so every later one may.
             let mut through = with_needs(&standings, at);
-            for unseen in kept.iter().filter(|s| **s < at && standings[**s].unseen) {
+            for unseen in kept
+                .iter()
+                .filter(|s| **s < at && !standings[**s].unseen.is_empty())
+            {
                 through.extend(with_needs(&standings, *unseen));
             }
             Judged {
@@ -754,6 +778,7 @@ mod tests {
             "FileNotFoundError: [Errno 2] No such file or directory: 'build/raw.csv'",
             "cat: build/raw.csv: No such file or directory",
             "cat: ./build/raw.csv: No such file or directory",
+            "cat: build/raw data.csv: No such file or directory",
             "IO Error: No files found that match the pattern \"build//raw.csv\"",
             "IO Error: No files found that match the pattern \"build/raw.csv\"",
             "Catalog Error: Table with name fips does not exist!",
