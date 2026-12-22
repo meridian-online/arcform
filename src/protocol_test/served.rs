@@ -154,15 +154,15 @@ fn makes_the_unseen(step: &Step, assets: &StepAssets) -> bool {
     step.sql.is_some() && assets.produces.is_empty() && assets.destroys.is_empty()
 }
 
-/// Whether `text`, lowercased SQL, names a measure `step` takes: `<step>.<column>`, or arc's
-/// own `table:<table>.` of a table it makes.
+/// Whether `text`, lowercased SQL, names a measure `step` takes, at the start of a string:
+/// `'<step>.<column>'`, or arc's own `'table:<table>.` of a table it makes.
 fn names_a_measure(step: &Step, graph: &AssetGraph, text: &str) -> bool {
     if step.is_measure() {
-        return text.contains(&format!("{}.", step.name.to_lowercase()));
+        return text.contains(&format!("'{}.", step.name.to_lowercase()));
     }
     graph.steps.get(&step.name).is_some_and(|assets| {
         let mut made = assets.produces.iter();
-        made.any(|table| text.contains(&format!("table:{table}.")))
+        made.any(|table| text.contains(&format!("'table:{table}.")))
     })
 }
 
@@ -351,18 +351,25 @@ fn lacks_left_out(
     error: &str,
 ) -> Option<String> {
     let error = error.to_lowercase();
-    // DuckDB names a missing table `with name <table>`, and a missing file in quotes.
-    let missing = error.lines().find_map(|line| {
+    // DuckDB names a missing table `with name <table>`; a missing file is a path somewhere in
+    // the line, quoted as the tool that failed quotes it.
+    let missing: Vec<String> = error.lines().find_map(|line| {
         if line.contains("does not exist") {
             let name = line
                 .split_once(" with name ")?
                 .1
                 .split_whitespace()
                 .next()?;
-            return Some(name.trim_matches('"').to_string());
+            return Some(vec![name.trim_matches('"').to_string()]);
         }
         let file = line.contains("no files found") || line.contains("no such file");
-        file.then(|| line.split('"').nth(1).map(key))?
+        file.then(|| {
+            line.split(|c: char| c.is_whitespace() || "\"'`".contains(c))
+                .map(|word| word.trim_end_matches([':', ',', ';']))
+                .filter(|word| word.contains(['/', '.']))
+                .map(key)
+                .collect()
+        })
     })?;
     let mut makers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (at, standing) in standings.iter().enumerate() {
@@ -378,7 +385,9 @@ fn lacks_left_out(
             }
         }
     }
-    let maker = makers_of(&makers, &missing).into_iter().next()?;
+    let maker = missing
+        .iter()
+        .find_map(|name| makers_of(&makers, name).into_iter().next())?;
     standings[maker].blocked.clone()
 }
 
@@ -699,6 +708,61 @@ mod tests {
         assert!(standings[0].files.contains("scripts/shape.py"));
         assert_eq!(standings[0].tables, BTreeSet::from(["s.a".to_string()]));
         assert!(runs_a_script(&manifest.steps[0], dir, 0));
+    }
+
+    #[test]
+    fn a_missing_file_is_excused_only_when_a_step_left_out_makes_it() {
+        let manifest: Manifest =
+            serde_yaml::from_str("name: p\nengine: duckdb\nsteps: [{name: fetch, command: x}]")
+                .unwrap();
+        let made = StepAssets {
+            produces: ["build/raw.csv", "directory", "s.fips"]
+                .map(String::from)
+                .into(),
+            ..StepAssets::default()
+        };
+        let mut graph = AssetGraph::build(&manifest, Path::new("no-such-folder"));
+        graph.steps.insert("fetch".into(), made);
+        let standings = [Standing {
+            blocked: Some("need the fetch".into()),
+            ..Standing::default()
+        }];
+        let excused = |error: &str| lacks_left_out(&manifest, &graph, &standings, error).is_some();
+        for error in [
+            "FileNotFoundError: [Errno 2] No such file or directory: 'build/raw.csv'",
+            "cat: build/raw.csv: No such file or directory",
+            "IO Error: No files found that match the pattern \"build/raw.csv\"",
+            "Catalog Error: Table with name fips does not exist!",
+        ] {
+            assert!(excused(error), "{error}");
+        }
+        for error in [
+            "cat: raw.csv: No such file or directory",
+            "IO Error: No files found that match the pattern \"fips.csv\"",
+            "Catalog Error: Table with name states does not exist!",
+            "Conversion Error in build/raw.csv",
+        ] {
+            assert!(!excused(error), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_measure_is_named_whole_and_as_a_string() {
+        let step: Step = serde_yaml::from_str("name: rows\nmeasure: m.sql").unwrap();
+        let manifest: Manifest =
+            serde_yaml::from_str("name: p\nengine: duckdb\nsteps: []").unwrap();
+        let graph = AssetGraph::build(&manifest, Path::new("no-such-folder"));
+        assert!(names_a_measure(&step, &graph, "where name = 'rows.n'"));
+        assert!(!names_a_measure(
+            &step,
+            &graph,
+            "where name = 'served_rows.n'"
+        ));
+        assert!(!names_a_measure(
+            &step,
+            &graph,
+            "select rows.code from rows"
+        ));
     }
 
     #[test]
