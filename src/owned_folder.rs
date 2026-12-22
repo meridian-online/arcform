@@ -116,8 +116,10 @@ pub(crate) fn unchanged_folders(dir: &Path, manifest: &Manifest) -> Vec<PathBuf>
             let name = crate::manifest::normalize_declared_path(&key(dir, &written));
             let folder = dir.join(&name);
             let unchanged = crate::protocol_files::stays_inside_by_name(Path::new(&name))
-                && crate::protocol_files::resolves_inside(dir, &folder).unwrap_or(false)
-                && folder.canonicalize().ok()? == written.canonicalize().ok()?
+                && crate::protocol_files::resolves_inside(dir, &folder).is_ok_and(|inside| inside)
+                && written
+                    .canonicalize()
+                    .is_ok_and(|w| folder.canonicalize().is_ok_and(|f| f == w))
                 && folder.symlink_metadata().is_ok_and(|m| m.is_dir())
                 && holds_link(&folder).is_ok_and(|links| !links)
                 && hash_directory_contents(&folder).as_ref() == Some(&recorded.contents);
@@ -513,6 +515,15 @@ mod tests {
         std::os::unix::fs::symlink(&outside, dir.join("out")).unwrap();
         let manifest = exported(&dir, "out/parts");
         assert!(outside.join("parts/id=1/data.csv").exists());
+        assert!(unchanged_folders(&dir, &manifest).is_empty());
+
+        // `link/../made` is `real/made`, whatever `made` itself holds.
+        fs::create_dir_all(dir.join("real/nested")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real/nested"), dir.join("link")).unwrap();
+        let manifest = exported(&dir, "link/../made");
+        assert!(dir.join("real/made/id=1/data.csv").exists());
+        fs::create_dir_all(dir.join("made/id=1")).unwrap();
+        fs::write(dir.join("made/id=1/data.csv"), "one").unwrap();
         assert!(unchanged_folders(&dir, &manifest).is_empty());
     }
 
