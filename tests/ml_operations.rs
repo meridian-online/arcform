@@ -1042,7 +1042,7 @@ fn statistical_tests_match_scipy_live() {
     close(
         "fair",
         &row("chi_square, p_value", "fair"),
-        &[2.0, 0.84914503608460956],
+        &[2.0, 0.849_145_036_084_609_6],
         1e-9,
     );
 
