@@ -3,6 +3,8 @@
 //! table when the step asks for one. No DuckDB extension under a permissive licence
 //! reads these formats.
 
+#![cfg_attr(not(feature = "file-readers"), allow(dead_code))]
+
 use serde::Deserialize;
 use serde_yaml::Value;
 
@@ -115,9 +117,9 @@ mod read {
     use std::path::Path;
 
     use duckdb::types::{TimeUnit, Value};
-    use polars_core::prelude::{AnyValue, DataFrame, DataType, TimeUnit as FrameUnit};
+    use polars_core::prelude::{AnyValue, DataFrame, DataType, Series, TimeUnit as FrameUnit};
     use polars_readstat_rs::{
-        ReadStatFormat, ScanOptions, metadata_json_por, read_por, readstat_batch_iter,
+        ReadStatFormat, ScanOptions, StataReader, metadata_json_por, read_por, readstat_batch_iter,
         readstat_metadata_json, readstat_schema,
     };
 
@@ -128,6 +130,9 @@ mod read {
     use crate::engine::StepOutput;
     use crate::error::Result;
     use crate::operator::OpContext;
+
+    /// Rows of a Stata file held in memory at a time.
+    const STATA_ROWS: usize = 200_000;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum FileFormat {
@@ -204,19 +209,120 @@ mod read {
         Ok(())
     }
 
-    fn sql_type(data_type: &DataType) -> &'static str {
-        match data_type {
-            DataType::Boolean => "BOOLEAN",
-            DataType::Int8 => "TINYINT",
-            DataType::Int16 => "SMALLINT",
-            DataType::Int32 => "INTEGER",
-            DataType::Int64 => "BIGINT",
-            DataType::Float32 => "FLOAT",
-            DataType::Float64 => "DOUBLE",
-            DataType::Date => "DATE",
-            DataType::Datetime(..) => "TIMESTAMP",
-            DataType::Time => "TIME",
-            _ => "VARCHAR",
+    /// What a Stata display format says its variable's number counts, from 1 January 1960.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum StataPeriod {
+        Milliseconds,
+        Days,
+        /// Of 52 a year, the last taking the days left over.
+        Weeks,
+        /// Periods of this many months.
+        Months(i64),
+    }
+
+    impl StataPeriod {
+        /// The period a format such as `%tm` or `%tcDD_Mon_CCYY` counts. `None` for a
+        /// number that is not a date, and for those that are loaded as stored: a year
+        /// (`%ty`), a time counting leap seconds (`%tC`) and a business calendar (`%tb`).
+        fn of(format: &str) -> Option<Self> {
+            let format = format.trim().strip_prefix('%')?;
+            let format = format.strip_prefix('-').unwrap_or(format);
+            if format.starts_with('d') {
+                return Some(Self::Days);
+            }
+            Some(match format.strip_prefix('t')?.chars().next()? {
+                'c' => Self::Milliseconds,
+                'd' => Self::Days,
+                'w' => Self::Weeks,
+                'm' => Self::Months(1),
+                'q' => Self::Months(3),
+                'h' => Self::Months(6),
+                _ => return None,
+            })
+        }
+
+        fn sql_type(self) -> &'static str {
+            match self {
+                Self::Milliseconds => "TIMESTAMP",
+                _ => "DATE",
+            }
+        }
+
+        /// The date or time `count` periods from the start of 1960: the first day of a
+        /// week, month, quarter or half-year. `None` when DuckDB cannot hold it.
+        fn value(self, count: f64) -> Option<Value> {
+            // Far inside i64, and past any date either program holds.
+            if !count.is_finite() || count.abs() > 1e15 {
+                return None;
+            }
+            let count = count.floor() as i64;
+            let days = match self {
+                Self::Milliseconds => {
+                    let micros = (count - EPOCH_DAYS * 86_400_000).checked_mul(1_000)?;
+                    return Some(Value::Timestamp(TimeUnit::Microsecond, micros));
+                }
+                Self::Days => count - EPOCH_DAYS,
+                Self::Weeks => first_of_month(count.div_euclid(52) * 12) + count.rem_euclid(52) * 7,
+                Self::Months(months) => first_of_month(count * months),
+            };
+            i32::try_from(days).ok().map(Value::Date32)
+        }
+    }
+
+    /// Days from 1 January 1960 to the Unix epoch.
+    const EPOCH_DAYS: i64 = 3653;
+
+    /// The first day of the month `months` after January 1960, in days since the Unix
+    /// epoch.
+    fn first_of_month(months: i64) -> i64 {
+        // Counted from March, so that a leap day ends its year.
+        let from_march = months + 1960 * 12 - 2;
+        let (year, month) = (from_march.div_euclid(12), from_march.rem_euclid(12));
+        365 * year + year.div_euclid(4) - year.div_euclid(100)
+            + year.div_euclid(400)
+            + (153 * month + 2) / 5
+            - 719_468
+    }
+
+    /// How a column's cells become DuckDB values.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Conversion {
+        AsRead,
+        /// SPSS and SAS times: seconds elapsed, which may pass a day or be negative.
+        Elapsed,
+        Stata(StataPeriod),
+    }
+
+    impl Conversion {
+        fn of(data_type: &DataType, stata_format: Option<&str>) -> Self {
+            match data_type {
+                DataType::Time => Self::Elapsed,
+                // A labelled column can already be text.
+                DataType::String => Self::AsRead,
+                _ => stata_format
+                    .and_then(StataPeriod::of)
+                    .map_or(Self::AsRead, Self::Stata),
+            }
+        }
+
+        fn sql_type(self, data_type: &DataType) -> &'static str {
+            match self {
+                Self::Elapsed => return "INTERVAL",
+                Self::Stata(period) => return period.sql_type(),
+                Self::AsRead => {}
+            }
+            match data_type {
+                DataType::Boolean => "BOOLEAN",
+                DataType::Int8 => "TINYINT",
+                DataType::Int16 => "SMALLINT",
+                DataType::Int32 => "INTEGER",
+                DataType::Int64 => "BIGINT",
+                DataType::Float32 => "FLOAT",
+                DataType::Float64 => "DOUBLE",
+                DataType::Date => "DATE",
+                DataType::Datetime(..) => "TIMESTAMP",
+                _ => "VARCHAR",
+            }
         }
     }
 
@@ -242,37 +348,96 @@ mod read {
             AnyValue::Date(days) => Value::Date32(days),
             AnyValue::Datetime(t, unit, _) => at(t, unit),
             AnyValue::DatetimeOwned(t, unit, _) => at(t, unit),
-            AnyValue::Time(nanos) => Value::Time64(TimeUnit::Microsecond, nanos / 1_000),
             AnyValue::String(v) => Value::Text(v.to_string()),
             AnyValue::StringOwned(v) => Value::Text(v.to_string()),
             other => Value::Text(other.to_string()),
         }
     }
 
-    fn append(frame: &DataFrame, push: &mut dyn FnMut(Vec<Value>) -> Result<()>) -> Result<()> {
-        let series: Vec<_> = frame
-            .columns()
-            .iter()
-            .map(|c| c.as_materialized_series().rechunk())
-            .collect();
-        let mut cells: Vec<_> = series.iter().map(|s| s.iter()).collect();
+    /// A time column's values as intervals.
+    ///
+    /// The crate gives elapsed seconds as a time of day, and the frame marks one outside
+    /// 0 to 24 hours as missing. It keeps the number it marked, where a value the file has
+    /// missing is stored as 0, so the two can be told apart and nothing is lost.
+    fn elapsed(series: &Series) -> polars_core::error::PolarsResult<Vec<Value>> {
+        let stored = series.to_physical_repr();
+        let mut values = Vec::with_capacity(series.len());
+        for chunk in stored.i64()?.downcast_iter() {
+            let present = chunk.validity();
+            for (row, nanos) in chunk.values().iter().enumerate() {
+                let missing = *nanos == 0 && present.is_some_and(|p| !p.get_bit(row));
+                values.push(if missing {
+                    Value::Null
+                } else {
+                    Value::Interval {
+                        months: 0,
+                        days: 0,
+                        nanos: *nanos,
+                    }
+                });
+            }
+        }
+        Ok(values)
+    }
+
+    fn append(
+        frame: &DataFrame,
+        conversions: &[Conversion],
+        push: &mut dyn FnMut(Vec<Value>) -> Result<()>,
+    ) -> Result<()> {
+        let mut columns = Vec::with_capacity(conversions.len());
+        for (column, conversion) in frame.columns().iter().zip(conversions) {
+            let series = column.as_materialized_series();
+            let cells = match conversion {
+                Conversion::AsRead => series.rechunk().iter().map(value).collect(),
+                Conversion::Elapsed => elapsed(series).map_err(|e| failed(NAME, e))?,
+                Conversion::Stata(period) => series
+                    .rechunk()
+                    .iter()
+                    .map(|cell| match cell.extract::<f64>() {
+                        None => Ok(Value::Null),
+                        Some(count) => period.value(count).ok_or_else(|| {
+                            failed(
+                                NAME,
+                                format!(
+                                    "column '{}' holds {count}, too far off to be a date",
+                                    series.name()
+                                ),
+                            )
+                        }),
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            };
+            columns.push(cells.into_iter());
+        }
         for _ in 0..frame.height() {
             push(
-                cells
+                columns
                     .iter_mut()
-                    .map(|column| column.next().map_or(Value::Null, value))
+                    .map(|cells| cells.next().unwrap_or(Value::Null))
                     .collect(),
             )?;
         }
         Ok(())
     }
 
-    fn columns_of<'a>(
-        fields: impl Iterator<Item = (impl std::fmt::Display + 'a, &'a DataType)>,
-    ) -> Vec<Column> {
+    /// The table's columns and how each is converted. `formats` are a Stata file's display
+    /// formats, one for each column, and empty for another file's.
+    fn layout<'a>(
+        fields: impl Iterator<Item = (impl std::fmt::Display, &'a DataType)>,
+        formats: &[Option<String>],
+    ) -> (Vec<Column>, Vec<Conversion>) {
         fields
-            .map(|(name, ty)| Column::new(name.to_string(), sql_type(ty)))
-            .collect()
+            .enumerate()
+            .map(|(i, (name, data_type))| {
+                let conversion =
+                    Conversion::of(data_type, formats.get(i).and_then(Option::as_deref));
+                (
+                    Column::new(name.to_string(), conversion.sql_type(data_type)),
+                    conversion,
+                )
+            })
+            .unzip()
     }
 
     /// SPSS's name for a print format's numeric code.
@@ -373,17 +538,55 @@ mod read {
             |e: &dyn std::fmt::Display| failed(NAME, format!("read {}: {e}", path.display()));
         let loader = Loader::open(NAME, ctx.db_path)?;
         let mut columns;
+        let conversions;
         let names: Vec<String>;
         let renames;
-        if let Some(stream) = format.stream() {
+        let labels = cfg.values == CodedValues::Labels;
+        if format == FileFormat::Stata {
+            // Read through the reader, which gives dates as the numbers stored. The
+            // crate's own batches convert them, taking weeks, months, quarters and years
+            // for days, and drop a time whose display format shows a date.
+            let reader = StataReader::open(path).map_err(|e| unreadable(&e))?;
+            let read = |offset: usize, limit: usize| {
+                reader
+                    .read()
+                    .value_labels_as_strings(labels)
+                    .with_offset(offset)
+                    .with_limit(limit)
+                    .finish()
+                    .map_err(|e| unreadable(&e))
+            };
+            let formats: Vec<Option<String>> = reader
+                .metadata()
+                .variables
+                .iter()
+                .map(|v| v.format.clone())
+                .collect();
+            let rows = usize::try_from(reader.metadata().row_count).map_err(|e| unreadable(&e))?;
+            let first = read(0, STATA_ROWS.min(rows))?;
+            (columns, conversions) = layout(first.schema().iter(), &formats);
+            names = columns.iter().map(|c| c.name.clone()).collect();
+            renames = number_repeated_names(&mut columns);
+            loader.table(&cfg.output, &columns, |push| {
+                append(&first, &conversions, push)?;
+                for offset in (STATA_ROWS..rows).step_by(STATA_ROWS) {
+                    append(
+                        &read(offset, STATA_ROWS.min(rows - offset))?,
+                        &conversions,
+                        push,
+                    )?;
+                }
+                Ok(())
+            })?;
+        } else if let Some(stream) = format.stream() {
             let options = || ScanOptions {
                 preserve_order: Some(true),
-                value_labels_as_strings: Some(cfg.values == CodedValues::Labels),
+                value_labels_as_strings: Some(labels),
                 ..ScanOptions::default()
             };
             let schema =
                 readstat_schema(path, Some(options()), Some(stream)).map_err(|e| unreadable(&e))?;
-            columns = columns_of(schema.iter());
+            (columns, conversions) = layout(schema.iter(), &[]);
             names = columns.iter().map(|c| c.name.clone()).collect();
             renames = number_repeated_names(&mut columns);
             let batches =
@@ -391,16 +594,18 @@ mod read {
                     .map_err(|e| unreadable(&e))?;
             loader.table(&cfg.output, &columns, |push| {
                 for batch in batches {
-                    append(&batch.map_err(|e| unreadable(&e))?, push)?;
+                    append(&batch.map_err(|e| unreadable(&e))?, &conversions, push)?;
                 }
                 Ok(())
             })?;
         } else {
             let (_, frame) = read_por(path).map_err(|e| unreadable(&e))?;
-            columns = columns_of(frame.schema().iter());
+            (columns, conversions) = layout(frame.schema().iter(), &[]);
             names = columns.iter().map(|c| c.name.clone()).collect();
             renames = number_repeated_names(&mut columns);
-            loader.table(&cfg.output, &columns, |push| append(&frame, push))?;
+            loader.table(&cfg.output, &columns, |push| {
+                append(&frame, &conversions, push)
+            })?;
         }
 
         if let Some(table) = &cfg.variables {
@@ -477,6 +682,39 @@ mod read {
             ] {
                 assert_eq!(format_of(&variable).as_deref(), want, "{variable}");
             }
+        }
+
+        #[test]
+        fn a_stata_number_is_dated_by_the_period_its_format_counts() {
+            let day = |date: &str| {
+                let at = humantime::parse_rfc3339(&format!("{date}T00:00:00Z")).unwrap();
+                let seconds = at.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                Value::Date32(i32::try_from(seconds / 86_400).unwrap())
+            };
+            for (format, count, want) in [
+                ("%td", 24108.0, day("2026-01-02")),
+                ("%d", 24108.0, day("2026-01-02")),
+                ("%-tdDD_Mon_CCYY", 24108.0, day("2026-01-02")),
+                ("%tw", 3433.0, day("2026-01-08")),
+                ("%tm", 792.0, day("2026-01-01")),
+                ("%tm", 529.0, day("2004-02-01")),
+                ("%tm", 530.0, day("2004-03-01")),
+                ("%tq", 265.0, day("2026-04-01")),
+                ("%th", 133.0, day("2026-07-01")),
+                ("%tm", -1.0, Value::Date32(-3684)),
+                (
+                    "%tcHH:MM",
+                    315_619_200_000.0,
+                    Value::Timestamp(TimeUnit::Microsecond, 0),
+                ),
+            ] {
+                let period = StataPeriod::of(format).unwrap();
+                assert_eq!(period.value(count), Some(want), "{format} {count}");
+            }
+            for format in ["%ty", "%tC", "%tbnyse", "%9.0g", "%10s", ""] {
+                assert_eq!(StataPeriod::of(format), None, "{format}");
+            }
+            assert_eq!(StataPeriod::Days.value(1e12), None);
         }
 
         #[test]

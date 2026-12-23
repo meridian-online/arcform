@@ -245,6 +245,53 @@ fn statistics_read_loads_labels_in_place_of_codes_when_asked() {
 }
 
 #[test]
+fn statistics_read_dates_each_stata_format_by_what_it_counts() {
+    let protocol = Protocol::operator(
+        "statistics_read",
+        &json!({"path": "raw/periods.dta", "output": "periods"}),
+    );
+    protocol.run();
+    assert_eq!(
+        protocol.columns("periods"),
+        [
+            "id DOUBLE",
+            "day DATE",
+            "week DATE",
+            "month DATE",
+            "quarter DATE",
+            "half DATE",
+            "year DOUBLE",
+            "at TIMESTAMP",
+            "at_custom TIMESTAMP",
+            "at_leap DOUBLE"
+        ]
+    );
+    assert_eq!(
+        protocol.query("SELECT * EXCLUDE (id, at_leap), at_leap::BIGINT FROM periods ORDER BY id"),
+        [
+            "2026-01-02,2026-01-01,2026-01-01,2026-01-01,2026-01-01,2026.0,2026-01-02 03:04:05,2026-01-02 03:04:05,2082942272000",
+            "NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL",
+        ]
+    );
+}
+
+#[test]
+fn statistics_read_keeps_a_time_past_a_day_or_below_zero() {
+    for file in ["elapsed.sav", "elapsed.xpt"] {
+        let protocol = Protocol::operator(
+            "statistics_read",
+            &json!({"path": format!("raw/{file}"), "output": "elapsed"}),
+        );
+        protocol.run();
+        assert_eq!(
+            protocol.query("SELECT id::INT, took FROM elapsed ORDER BY id"),
+            ["1,08:15:00", "2,30:00:00", "3,-01:00:00", "4,NULL"],
+            "{file}"
+        );
+    }
+}
+
+#[test]
 fn statistics_read_loads_a_sas_dataset() {
     let protocol = Protocol::operator(
         "statistics_read",

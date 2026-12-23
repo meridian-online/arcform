@@ -147,9 +147,10 @@ brush-builtins = { version = "=0.3.0", optional = true }
 # can stop every program its line started rather than leave them running.
 # The readers behind the `file-readers` operators. `polars-readstat-rs` is held at the
 # newest release that builds with the Rust version CI pins: later ones need 1.95.
-# `polars-core` only names the types of the frames it returns.
+# `polars-core` names the types of the frames it returns, and is held at the release
+# whose time columns `statistics_read` reads past the values marked missing.
 polars-readstat-rs = { version = "=0.21.1", optional = true }
-polars-core = { version = "0.53", default-features = false, features = ["dtype-date", "dtype-datetime", "dtype-time"], optional = true }
+polars-core = { version = "=0.53.0", default-features = false, features = ["dtype-date", "dtype-datetime", "dtype-time"], optional = true }
 pdf-extract = { version = "0.12.1", optional = true }
 evtx = { version = "0.17", default-features = false, optional = true }
 

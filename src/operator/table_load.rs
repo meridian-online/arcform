@@ -2,6 +2,8 @@
 //! share: loading the rows a Rust reader gives into tables of the pipeline's database,
 //! each replaced whole, and all of a step's tables in one transaction.
 
+#![cfg_attr(not(feature = "file-readers"), allow(dead_code))]
+
 use std::path::Path;
 
 use duckdb::types::Value;

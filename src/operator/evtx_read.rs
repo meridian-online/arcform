@@ -1,6 +1,8 @@
 //! `evtx_read@1`: a Windows event log (`.evtx`) as a table, a row for each event, over
 //! the `evtx` crate. No DuckDB extension reads the format.
 
+#![cfg_attr(not(feature = "file-readers"), allow(dead_code))]
+
 use serde::Deserialize;
 use serde_yaml::Value;
 
@@ -72,6 +74,8 @@ impl Operator for EvtxRead {
 
 #[cfg(feature = "file-readers")]
 mod read {
+    use std::path::Path;
+
     use duckdb::types::{TimeUnit, Value};
 
     use super::super::table_load::{Column, Loader, OnError, failed, no_panic, step_output, text};
@@ -98,10 +102,14 @@ mod read {
 
     pub(super) fn run(cfg: &EvtxReadConfig, ctx: &OpContext) -> Result<StepOutput> {
         let path = ctx.dir.join(&cfg.path);
+        no_panic(NAME, &path, || load(cfg, ctx, &path))
+    }
+
+    fn load(cfg: &EvtxReadConfig, ctx: &OpContext, path: &Path) -> Result<StepOutput> {
         let settings = evtx::ParserSettings::new()
             // An attribute beside its element, so a field keeps one type in every event.
             .separate_json_attributes(true);
-        let mut parser = evtx::EvtxParser::from_path(&path)
+        let mut parser = evtx::EvtxParser::from_path(path)
             .map_err(|e| failed(NAME, format!("open {}: {e}", path.display())))?
             .with_configuration(settings);
         let columns = [

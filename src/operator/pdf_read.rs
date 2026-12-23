@@ -1,6 +1,8 @@
 //! `pdf_read@1`: the text of a PDF as a table, a row for each page with the document's
 //! metadata beside it, over the `pdf-extract` crate and the `lopdf` it re-exports.
 
+#![cfg_attr(not(feature = "file-readers"), allow(dead_code))]
+
 use serde::Deserialize;
 use serde_yaml::Value;
 
