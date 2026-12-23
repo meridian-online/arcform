@@ -33,7 +33,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pysubgroup
 import wittgenstein
-from sklearn.datasets import load_breast_cancer
+from sklearn.datasets import load_breast_cancer, load_wine
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -108,7 +108,7 @@ class EndToEnd(unittest.TestCase):
     def test_subgroups_are_pysubgroups_own(self):
         frame = tumours()
         rules = self.found(frame, "--method", "subgroups", "--max-rules", "20", "--max-conditions", "2")
-        features = frame.drop(columns="kind")
+        features = frame.drop(columns="kind").astype({"hundreds": float})
         target = pysubgroup.BinaryTarget().fit(frame, "kind", "malignant")
         task = pysubgroup.SubgroupDiscoveryTask(frame, target, pysubgroup.generate_conditions(features),
                                                 pysubgroup.WRAccQF(), result_set_size=20, depth=2)
@@ -142,6 +142,10 @@ class EndToEnd(unittest.TestCase):
         for rule in few:
             self.assertEqual(len(set(re.findall('"([^"]+)"', rule["condition"]))), 1, rule)
         self.assertNotEqual(self.found(tumours(), "--seed", "1"), self.found(tumours(), "--seed", "2"))
+        # Seed 1 is one where wittgenstein by itself regrows a rule past the limit.
+        wine = load_wine(as_frame=True).frame
+        for rule in self.found(wine, "--max-conditions", "1", "--seed", "1", label="target", positive="1"):
+            self.assertEqual(len(set(re.findall('"([^"]+)"', rule["condition"]))), 1, rule)
         default = self.found(tumours(), "--method", "subgroups")
         self.assertEqual(len(default), script.SUBGROUPS_MAX_RULES)
 
@@ -169,6 +173,18 @@ class EndToEnd(unittest.TestCase):
             self.assertIn(part, said)
         whole = table.select(["single", "few", "price", "category", "member"])
         self.assert_duckdb_agrees(self.found(whole, label="member", positive="true"), "member", "true")
+
+    def test_an_integer_is_cut_into_ranges_of_as_many_rows_and_a_double_matches_exactly(self):
+        calls = [i % 5 if i % 10 else i // 10 for i in range(1000)]
+        table = pa.table({"calls": calls, "rate": [(12 / 13, 1 / 3, 0.7)[i % 3] for i in range(1000)],
+                          "y": [c < 1 or i % 3 == 0 for i, c in enumerate(calls)]})
+        for method in script.METHODS:
+            rules = self.found(table, "--method", method, "--max-conditions", "1", "--bins", "4",
+                               label="y", positive="true")
+            self.assert_duckdb_agrees(rules, "y", "true")
+            self.assertTrue(any('"rate" = 0.923' in r["condition"] for r in rules), rules)
+        ranges = [r for r in rules if '"calls"' in r["condition"]]
+        self.assertTrue(ranges and all(r["rows"] < 500 for r in ranges), ranges)
 
     def test_an_integer_label_and_a_group_nothing_describes(self):
         table = pa.table({"flat": ["same"] * 40, "y": [i % 2 for i in range(40)]})

@@ -47,7 +47,7 @@ Finds rules that describe a labelled group in a Parquet file, by RIPPER or subgr
 
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `bins` | integer | no | `10` | How many ranges a number is cut into, each holding about as many rows. A column with no more different values than this is tested value by value. |
+| `bins` | integer | no | `10` | How many ranges a number is cut into, each holding about as many rows as its repeated values allow. A column with no more different values than this is tested value by value. |
 | `max_conditions` | integer | no | none | The most columns one rule tests. Unset, `ripper` has no limit and `subgroups` takes 3. The subgroup search grows steeply with it. |
 | `max_rules` | integer | no | none | The most rules to write. Unset, `ripper` stops when another rule would not help, and `subgroups` writes 10. |
 | `method` | one of `ripper`, `subgroups` | no | `ripper` | How rules are found. `ripper`: a short set of rules that together pick out the group, by RIPPER rule induction. `subgroups`: the single descriptions under which the group is most over-represented, each ranked by itself, by an exhaustive subgroup search. |

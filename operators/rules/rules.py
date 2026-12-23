@@ -36,6 +36,7 @@ learns rules for a label or searches for subgroups.
 from __future__ import annotations
 
 import argparse
+import functools
 import math
 import os
 import sys
@@ -212,6 +213,8 @@ def ripper(frame, in_group, max_rules, max_conditions, bins, seed) -> list[list[
 
     model = wittgenstein.RIPPER(max_rules=max_rules, max_rule_conds=max_conditions,
                                 n_discretize_bins=bins, random_state=seed)
+    # wittgenstein's `fit` leaves the limit out of the pass that regrows each rule.
+    model._optimize_ruleset_cn = functools.partial(model._optimize_ruleset_cn, max_rule_conds=max_conditions)
     model.fit(frame, y=in_group.tolist(), pos_class=True)
     binned = model.bin_transformer_
 
@@ -308,7 +311,9 @@ def run(*, input_path, label, positive, out, method, features, max_rules, max_co
             columns[f"f{n}"] = pd.Series(column.to_pylist(), dtype=object)
         elif held == "boolean":
             columns[f"f{n}"] = pd.Series(column.to_pylist(), dtype=object if column.null_count else bool)
-        elif held == "integer" and not column.null_count:
+        elif held == "integer" and not column.null_count and len(column.unique()) <= bins:
+            # One tested value by value stays whole. pysubgroup would cut a longer one into
+            # ranges of as many values, not as many rows, so that is taken as a number.
             columns[f"f{n}"] = pd.Series(column.to_numpy())
         else:
             numbers = column.cast(pa.float64(), safe=False)
