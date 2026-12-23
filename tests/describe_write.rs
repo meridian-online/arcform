@@ -77,7 +77,13 @@ fn a_table_passes_the_schema_written_for_it_and_its_dictionary_describes_it() {
     );
     let (report, _) = ok(arc(
         dir.path(),
-        &["table", "validate", "contacts", "schemas/contacts.json"],
+        &[
+            "table",
+            "validate",
+            "contacts",
+            "--schema",
+            "schemas/contacts.json",
+        ],
         None,
     ));
     let report: Value = serde_json::from_str(&report).unwrap();
