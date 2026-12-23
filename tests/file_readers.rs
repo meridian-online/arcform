@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
 
+#[allow(dead_code)]
 mod common;
 use common::strip_ansi;
 
@@ -267,12 +268,26 @@ fn statistics_read_dates_each_stata_format_by_what_it_counts() {
         ]
     );
     assert_eq!(
-        protocol.query("SELECT * EXCLUDE (id, at_leap), at_leap::BIGINT FROM periods ORDER BY id"),
+        protocol
+            .query("SELECT * EXCLUDE (id, at_leap), at_leap::BIGINT FROM periods ORDER BY rowid"),
         [
             "2026-01-02,2026-01-01,2026-01-01,2026-01-01,2026-01-01,2026.0,2026-01-02 03:04:05,2026-01-02 03:04:05,2082942272000",
             "NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL",
+            "NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL",
         ]
     );
+}
+
+#[test]
+fn statistics_read_keeps_the_columns_of_a_stata_file_of_no_rows() {
+    let protocol = Protocol::operator(
+        "statistics_read",
+        &json!({"path": "raw/no_rows.dta", "output": "empty", "variables": "described"}),
+    );
+    protocol.run();
+    assert_eq!(protocol.columns("empty"), ["id DOUBLE", "month DATE"]);
+    assert_eq!(protocol.query("SELECT count(*) FROM empty"), ["0"]);
+    assert_eq!(protocol.query("SELECT count(*) FROM described"), ["2"]);
 }
 
 #[test]

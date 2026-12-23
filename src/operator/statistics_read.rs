@@ -113,13 +113,15 @@ impl Operator for StatisticsRead {
 
 #[cfg(feature = "file-readers")]
 mod read {
-    use std::io::Read;
+    use std::fs::File;
+    use std::io::{BufReader, Read, Seek, SeekFrom};
     use std::path::Path;
 
     use duckdb::types::{TimeUnit, Value};
     use polars_core::prelude::{AnyValue, DataFrame, DataType, Series, TimeUnit as FrameUnit};
+    use polars_readstat_rs::stata::{Endian, NumericType, StataReader, VarType};
     use polars_readstat_rs::{
-        ReadStatFormat, ScanOptions, StataReader, metadata_json_por, read_por, readstat_batch_iter,
+        ReadStatFormat, ScanOptions, metadata_json_por, read_por, readstat_batch_iter,
         readstat_metadata_json, readstat_schema,
     };
 
@@ -130,9 +132,6 @@ mod read {
     use crate::engine::StepOutput;
     use crate::error::Result;
     use crate::operator::OpContext;
-
-    /// Rows of a Stata file held in memory at a time.
-    const STATA_ROWS: usize = 200_000;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum FileFormat {
@@ -177,7 +176,7 @@ mod read {
     /// the first and take the others' bytes for its rows.
     fn check_one_dataset(path: &Path) -> Result<()> {
         let unreadable = |e: std::io::Error| failed(NAME, format!("read {}: {e}", path.display()));
-        let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(unreadable)?);
+        let mut file = BufReader::new(File::open(path).map_err(unreadable)?);
         let mut record = [0u8; 80];
         let mut datasets = 0;
         loop {
@@ -284,31 +283,183 @@ mod read {
             - 719_468
     }
 
+    /// A number of a Stata row, decoded from its bytes.
+    struct StataNumber {
+        /// Where its bytes start in the row.
+        at: usize,
+        stored_as: NumericType,
+        /// `None` loads the number as stored.
+        period: Option<StataPeriod>,
+    }
+
+    impl StataNumber {
+        fn sql_type(&self) -> &'static str {
+            match (self.period, self.stored_as) {
+                (Some(period), _) => period.sql_type(),
+                (None, NumericType::Byte) => "TINYINT",
+                (None, NumericType::Int) => "SMALLINT",
+                (None, NumericType::Long) => "INTEGER",
+                (None, NumericType::Float) => "FLOAT",
+                (None, NumericType::Double) => "DOUBLE",
+            }
+        }
+
+        /// The number in `row`, or `None` for one of Stata's missing values: the largest
+        /// numbers of each type, of which releases from 8 (format 113) set aside 27.
+        /// `Err` holds a number too far off to be a date.
+        fn read(&self, row: &[u8], big: bool, version: u16) -> std::result::Result<Value, f64> {
+            macro_rules! number {
+                ($t:ty) => {{
+                    let mut bytes = [0u8; size_of::<$t>()];
+                    bytes.copy_from_slice(&row[self.at..self.at + size_of::<$t>()]);
+                    if big {
+                        bytes.reverse();
+                    }
+                    <$t>::from_le_bytes(bytes)
+                }};
+            }
+            let old = version < 113;
+            let (count, stored) = match self.stored_as {
+                NumericType::Byte => {
+                    let v = number!(i8);
+                    let present = v <= if old { 126 } else { 100 };
+                    (present.then_some(f64::from(v)), Value::TinyInt(v))
+                }
+                NumericType::Int => {
+                    let v = number!(i16);
+                    let present = v <= if old { 32_766 } else { 32_740 };
+                    (present.then_some(f64::from(v)), Value::SmallInt(v))
+                }
+                NumericType::Long => {
+                    let v = number!(i32);
+                    let present = v <= if old { 2_147_483_646 } else { 2_147_483_620 };
+                    (present.then_some(f64::from(v)), Value::Int(v))
+                }
+                NumericType::Float => {
+                    let v = number!(f32);
+                    let present = v < f32::from_bits(0x7f00_0000);
+                    (present.then_some(f64::from(v)), Value::Float(v))
+                }
+                NumericType::Double => {
+                    let v = number!(f64);
+                    let present = v < f64::from_bits(0x7fe0_0000_0000_0000);
+                    (present.then_some(v), Value::Double(v))
+                }
+            };
+            match (count, self.period) {
+                (None, _) => Ok(Value::Null),
+                (Some(_), None) => Ok(stored),
+                (Some(count), Some(period)) => period.value(count).ok_or(count),
+            }
+        }
+    }
+
+    /// The numbers a Stata file shows as dates, read from its rows by arc.
+    ///
+    /// The crate converts them itself with no way to turn that off, taking weeks, months,
+    /// quarters and years for days, and dropping a time whose display format shows a date.
+    struct StataDates {
+        rows: BufReader<File>,
+        row: Vec<u8>,
+        big: bool,
+        version: u16,
+        /// By the variable's place in the file, in that order.
+        numbers: Vec<(usize, StataNumber)>,
+    }
+
+    impl StataDates {
+        /// `labelled` says whether a variable is loaded as its value labels instead.
+        fn open(
+            path: &Path,
+            labelled: impl Fn(usize) -> bool,
+        ) -> std::result::Result<Self, String> {
+            let reader = StataReader::open(path).map_err(|e| e.to_string())?;
+            let (header, metadata) = (reader.header(), reader.metadata());
+            let mut numbers = Vec::new();
+            let mut at = 0;
+            for (i, (variable, width)) in metadata
+                .variables
+                .iter()
+                .zip(&metadata.storage_widths)
+                .enumerate()
+            {
+                // A number's own formats start with a digit, as in `%9.0g`.
+                let format = variable.format.as_deref().unwrap_or_default().trim();
+                let dated = format
+                    .trim_start_matches('%')
+                    .trim_start_matches('-')
+                    .starts_with(|c: char| c.is_ascii_alphabetic());
+                if let VarType::Numeric(stored_as) = variable.var_type
+                    && dated
+                    && !labelled(i)
+                {
+                    let period = StataPeriod::of(format);
+                    numbers.push((
+                        i,
+                        StataNumber {
+                            at,
+                            stored_as,
+                            period,
+                        },
+                    ));
+                }
+                at += usize::from(*width);
+            }
+            // From format 117 the rows follow a `<data>` tag.
+            let tag = if header.version >= 117 { 6 } else { 0 };
+            let start = metadata
+                .data_offset
+                .ok_or("it does not say where its rows are")?
+                + tag;
+            let mut rows = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+            rows.seek(SeekFrom::Start(start))
+                .map_err(|e| e.to_string())?;
+            Ok(Self {
+                rows,
+                row: vec![0; at],
+                big: header.endian == Endian::Big,
+                version: header.version,
+                numbers,
+            })
+        }
+
+        /// Each number's values in the next `height` rows.
+        fn next(&mut self, height: usize) -> std::result::Result<Vec<Vec<Value>>, String> {
+            let mut columns = vec![Vec::with_capacity(height); self.numbers.len()];
+            if self.numbers.is_empty() {
+                return Ok(columns);
+            }
+            for _ in 0..height {
+                self.rows
+                    .read_exact(&mut self.row)
+                    .map_err(|e| e.to_string())?;
+                for (column, (i, number)) in columns.iter_mut().zip(&self.numbers) {
+                    column.push(number.read(&self.row, self.big, self.version).map_err(
+                        |count| {
+                            format!("variable {} holds {count}, too far off to be a date", i + 1)
+                        },
+                    )?);
+                }
+            }
+            Ok(columns)
+        }
+    }
+
     /// How a column's cells become DuckDB values.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Conversion {
         AsRead,
         /// SPSS and SAS times: seconds elapsed, which may pass a day or be negative.
         Elapsed,
-        Stata(StataPeriod),
+        /// A Stata date, read by [`StataDates`], and its DuckDB type.
+        Stored(&'static str),
     }
 
     impl Conversion {
-        fn of(data_type: &DataType, stata_format: Option<&str>) -> Self {
-            match data_type {
-                DataType::Time => Self::Elapsed,
-                // A labelled column can already be text.
-                DataType::String => Self::AsRead,
-                _ => stata_format
-                    .and_then(StataPeriod::of)
-                    .map_or(Self::AsRead, Self::Stata),
-            }
-        }
-
         fn sql_type(self, data_type: &DataType) -> &'static str {
             match self {
                 Self::Elapsed => return "INTERVAL",
-                Self::Stata(period) => return period.sql_type(),
+                Self::Stored(sql_type) => return sql_type,
                 Self::AsRead => {}
             }
             match data_type {
@@ -343,6 +494,10 @@ mod read {
             AnyValue::Int16(v) => Value::SmallInt(v),
             AnyValue::Int32(v) => Value::Int(v),
             AnyValue::Int64(v) => Value::BigInt(v),
+            // The crate's reading of Stata's extended missing values, `.a` to `.z`. None
+            // of these programs stores a NaN of its own.
+            AnyValue::Float32(v) if v.is_nan() => Value::Null,
+            AnyValue::Float64(v) if v.is_nan() => Value::Null,
             AnyValue::Float32(v) => Value::Float(v),
             AnyValue::Float64(v) => Value::Double(v),
             AnyValue::Date(days) => Value::Date32(days),
@@ -358,7 +513,8 @@ mod read {
     ///
     /// The crate gives elapsed seconds as a time of day, and the frame marks one outside
     /// 0 to 24 hours as missing. It keeps the number it marked, where a value the file has
-    /// missing is stored as 0, so the two can be told apart and nothing is lost.
+    /// missing is stored as 0, so the two can be told apart. An SPSS
+    /// time is already cut to the whole second.
     fn elapsed(series: &Series) -> polars_core::error::PolarsResult<Vec<Value>> {
         let stored = series.to_physical_repr();
         let mut values = Vec::with_capacity(series.len());
@@ -380,33 +536,21 @@ mod read {
         Ok(values)
     }
 
+    /// Push a frame's rows. `stored` holds the [`Conversion::Stored`] columns, in order.
     fn append(
         frame: &DataFrame,
         conversions: &[Conversion],
+        stored: Vec<Vec<Value>>,
         push: &mut dyn FnMut(Vec<Value>) -> Result<()>,
     ) -> Result<()> {
+        let mut stored = stored.into_iter();
         let mut columns = Vec::with_capacity(conversions.len());
         for (column, conversion) in frame.columns().iter().zip(conversions) {
             let series = column.as_materialized_series();
             let cells = match conversion {
                 Conversion::AsRead => series.rechunk().iter().map(value).collect(),
                 Conversion::Elapsed => elapsed(series).map_err(|e| failed(NAME, e))?,
-                Conversion::Stata(period) => series
-                    .rechunk()
-                    .iter()
-                    .map(|cell| match cell.extract::<f64>() {
-                        None => Ok(Value::Null),
-                        Some(count) => period.value(count).ok_or_else(|| {
-                            failed(
-                                NAME,
-                                format!(
-                                    "column '{}' holds {count}, too far off to be a date",
-                                    series.name()
-                                ),
-                            )
-                        }),
-                    })
-                    .collect::<Result<Vec<_>>>()?,
+                Conversion::Stored(_) => stored.next().unwrap_or_default(),
             };
             columns.push(cells.into_iter());
         }
@@ -421,17 +565,21 @@ mod read {
         Ok(())
     }
 
-    /// The table's columns and how each is converted. `formats` are a Stata file's display
-    /// formats, one for each column, and empty for another file's.
+    /// The table's columns and how each is converted.
     fn layout<'a>(
         fields: impl Iterator<Item = (impl std::fmt::Display, &'a DataType)>,
-        formats: &[Option<String>],
+        dates: Option<&StataDates>,
     ) -> (Vec<Column>, Vec<Conversion>) {
         fields
             .enumerate()
             .map(|(i, (name, data_type))| {
-                let conversion =
-                    Conversion::of(data_type, formats.get(i).and_then(Option::as_deref));
+                let date =
+                    dates.and_then(|d| d.numbers.iter().find(|(variable, _)| *variable == i));
+                let conversion = match (date, data_type) {
+                    (Some((_, number)), _) => Conversion::Stored(number.sql_type()),
+                    (None, DataType::Time) => Conversion::Elapsed,
+                    _ => Conversion::AsRead,
+                };
                 (
                     Column::new(name.to_string(), conversion.sql_type(data_type)),
                     conversion,
@@ -520,8 +668,7 @@ mod read {
                 ),
             ));
         }
-        std::fs::File::open(&path)
-            .map_err(|e| failed(NAME, format!("open {}: {e}", path.display())))?;
+        File::open(&path).map_err(|e| failed(NAME, format!("open {}: {e}", path.display())))?;
         if format == FileFormat::SasTransport {
             check_one_dataset(&path)?;
         }
@@ -542,43 +689,7 @@ mod read {
         let names: Vec<String>;
         let renames;
         let labels = cfg.values == CodedValues::Labels;
-        if format == FileFormat::Stata {
-            // Read through the reader, which gives dates as the numbers stored. The
-            // crate's own batches convert them, taking weeks, months, quarters and years
-            // for days, and drop a time whose display format shows a date.
-            let reader = StataReader::open(path).map_err(|e| unreadable(&e))?;
-            let read = |offset: usize, limit: usize| {
-                reader
-                    .read()
-                    .value_labels_as_strings(labels)
-                    .with_offset(offset)
-                    .with_limit(limit)
-                    .finish()
-                    .map_err(|e| unreadable(&e))
-            };
-            let formats: Vec<Option<String>> = reader
-                .metadata()
-                .variables
-                .iter()
-                .map(|v| v.format.clone())
-                .collect();
-            let rows = usize::try_from(reader.metadata().row_count).map_err(|e| unreadable(&e))?;
-            let first = read(0, STATA_ROWS.min(rows))?;
-            (columns, conversions) = layout(first.schema().iter(), &formats);
-            names = columns.iter().map(|c| c.name.clone()).collect();
-            renames = number_repeated_names(&mut columns);
-            loader.table(&cfg.output, &columns, |push| {
-                append(&first, &conversions, push)?;
-                for offset in (STATA_ROWS..rows).step_by(STATA_ROWS) {
-                    append(
-                        &read(offset, STATA_ROWS.min(rows - offset))?,
-                        &conversions,
-                        push,
-                    )?;
-                }
-                Ok(())
-            })?;
-        } else if let Some(stream) = format.stream() {
+        if let Some(stream) = format.stream() {
             let options = || ScanOptions {
                 preserve_order: Some(true),
                 value_labels_as_strings: Some(labels),
@@ -586,7 +697,16 @@ mod read {
             };
             let schema =
                 readstat_schema(path, Some(options()), Some(stream)).map_err(|e| unreadable(&e))?;
-            (columns, conversions) = layout(schema.iter(), &[]);
+            let mut dates = None;
+            if format == FileFormat::Stata {
+                let labelled = |i: usize| {
+                    schema
+                        .get_at_index(i)
+                        .is_some_and(|(_, data_type)| *data_type == DataType::String)
+                };
+                dates = Some(StataDates::open(path, labelled).map_err(|e| unreadable(&e))?);
+            }
+            (columns, conversions) = layout(schema.iter(), dates.as_ref());
             names = columns.iter().map(|c| c.name.clone()).collect();
             renames = number_repeated_names(&mut columns);
             let batches =
@@ -594,17 +714,22 @@ mod read {
                     .map_err(|e| unreadable(&e))?;
             loader.table(&cfg.output, &columns, |push| {
                 for batch in batches {
-                    append(&batch.map_err(|e| unreadable(&e))?, &conversions, push)?;
+                    let batch = batch.map_err(|e| unreadable(&e))?;
+                    let stored = match &mut dates {
+                        Some(dates) => dates.next(batch.height()).map_err(|e| unreadable(&e))?,
+                        None => Vec::new(),
+                    };
+                    append(&batch, &conversions, stored, push)?;
                 }
                 Ok(())
             })?;
         } else {
             let (_, frame) = read_por(path).map_err(|e| unreadable(&e))?;
-            (columns, conversions) = layout(frame.schema().iter(), &[]);
+            (columns, conversions) = layout(frame.schema().iter(), None);
             names = columns.iter().map(|c| c.name.clone()).collect();
             renames = number_repeated_names(&mut columns);
             loader.table(&cfg.output, &columns, |push| {
-                append(&frame, &conversions, push)
+                append(&frame, &conversions, Vec::new(), push)
             })?;
         }
 
@@ -715,6 +840,50 @@ mod read {
                 assert_eq!(StataPeriod::of(format), None, "{format}");
             }
             assert_eq!(StataPeriod::Days.value(1e12), None);
+        }
+
+        #[test]
+        fn a_stata_number_is_read_in_either_byte_order_with_its_missing_values() {
+            let read = |stored_as, bytes: &[u8], big, version| {
+                let number = StataNumber {
+                    at: 1,
+                    stored_as,
+                    period: None,
+                };
+                number.read(&[&[9], bytes].concat(), big, version)
+            };
+            use NumericType::{Byte, Double, Float, Int, Long};
+            for (big, version) in [(false, 118), (true, 118), (true, 110)] {
+                let order = |mut bytes: Vec<u8>| {
+                    if !big {
+                        bytes.reverse();
+                    }
+                    bytes
+                };
+                let check = |stored_as, bytes: Vec<u8>, want| {
+                    let got = read(stored_as, &order(bytes), big, version);
+                    assert_eq!(got, Ok(want), "{stored_as:?} {big} {version}");
+                };
+                check(Int, vec![0x07, 0xea], Value::SmallInt(2026));
+                check(Long, 792i32.to_be_bytes().to_vec(), Value::Int(792));
+                check(Float, 792f32.to_be_bytes().to_vec(), Value::Float(792.0));
+                check(Double, (-1f64).to_be_bytes().to_vec(), Value::Double(-1.0));
+                // `.`, and the `.a` that releases from 8 added.
+                check(
+                    Double,
+                    0x7fe0_0000_0000_0000u64.to_be_bytes().to_vec(),
+                    Value::Null,
+                );
+                check(
+                    Double,
+                    0x7fe0_0100_0000_0000u64.to_be_bytes().to_vec(),
+                    Value::Null,
+                );
+                check(Float, 0x7f00_0800u32.to_be_bytes().to_vec(), Value::Null);
+            }
+            assert_eq!(read(Byte, &[101], false, 118), Ok(Value::Null));
+            assert_eq!(read(Byte, &[101], false, 110), Ok(Value::TinyInt(101)));
+            assert_eq!(read(Byte, &[127], false, 110), Ok(Value::Null));
         }
 
         #[test]
