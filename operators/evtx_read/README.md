@@ -13,7 +13,7 @@ Loads a Windows event log into a DuckDB table, a row for each event. Its code li
 
 <!-- Generated from arc's operator catalogue (src/operator.rs). Edit it there, then run `ARC_UPDATE_READMES=1 cargo test --lib operator::reference`. -->
 
-Reads a Windows event log (.evtx) into a table, a row for each event.
+Reads a Windows event log into a table, a row for each event.
 
 ### What it wraps
 
@@ -24,7 +24,7 @@ Reads a Windows event log (.evtx) into a table, a row for each event.
 
 | Key | Names | Required | Description |
 |---|---|---|---|
-| `path` | file | yes | The `.evtx` event log. |
+| `path` | file | yes | The Windows event log. |
 
 ### Writes
 

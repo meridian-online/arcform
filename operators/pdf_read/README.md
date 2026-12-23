@@ -27,13 +27,13 @@ Reads the text of a PDF into a table, a row for each page with the document's ti
 
 | Key | Names | Required | Description |
 |---|---|---|---|
-| `path` | file | yes | The PDF. One that needs a password to open is refused. |
+| `path` | file | yes | The PDF, which must open without a password. |
 
 ### Writes
 
 | Key | Names | Required | Description |
 |---|---|---|---|
-| `output` | table | yes | The table written in the pipeline's database: `page` (from 1), `text`, `page_count`, `title`, `author`, `subject`, `keywords`, `creator`, `producer`, `created_at` and `modified_at` (UTC). A page with no text layer, such as a scan, has empty `text`. |
+| `output` | table | yes | The table written in the pipeline's database: `page` (from 1), `text`, `page_count`, `title`, `author`, `subject`, `keywords`, `creator`, `producer`, `created_at` and `modified_at` (UTC), with empty `text` for a page with no text layer, such as a scan. |
 
 ### Parameters
 

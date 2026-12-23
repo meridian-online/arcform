@@ -114,15 +114,16 @@ mod read {
             Some(b'-') => -1,
             Some(_) => return None,
         };
-        let mut parts = zone.get(1..).unwrap_or_default().split('\'');
-        let mut part = || match parts.next() {
-            None | Some("") => Some(0),
-            Some(n) => n.parse::<i64>().ok(),
-        };
-        let offset = if sign == 0 {
-            0
-        } else {
-            part()? * 3600 + part()? * 60
+        // `+10'00'`, and the forms other writers leave: `+10'00`, `+1000` and `+10`.
+        let zone: String = zone.chars().skip(1).filter(|c| *c != '\'').collect();
+        if !zone.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let offset = match (sign, zone.len()) {
+            (0, _) | (_, 0) => 0,
+            (_, 2) => zone.parse::<i64>().ok()? * 3600,
+            (_, 4) => zone[..2].parse::<i64>().ok()? * 3600 + zone[2..].parse::<i64>().ok()? * 60,
+            _ => return None,
         };
         Some((seconds - sign * offset) * 1_000_000)
     }
@@ -251,7 +252,10 @@ mod read {
         fn a_pdf_date_is_read_in_utc_with_its_missing_parts_filled() {
             for (date, want) in [
                 ("D:20260102030405+10'00'", Some("2026-01-01T17:04:05Z")),
-                ("D:20260102030405-0330", None),
+                ("D:20260102030405-0330", Some("2026-01-02T06:34:05Z")),
+                ("D:20260102030405+10", Some("2026-01-01T17:04:05Z")),
+                ("D:20260102030405+330", None),
+                ("D:20260102030405+AEST", None),
                 ("D:20260102030405-03'30", Some("2026-01-02T06:34:05Z")),
                 ("D:20260102030405Z00'00'", Some("2026-01-02T03:04:05Z")),
                 ("D:2026", Some("2026-01-01T00:00:00Z")),

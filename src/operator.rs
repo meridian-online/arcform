@@ -2498,7 +2498,7 @@ const DESCRIBED: &[Described] = &[
         reads: &[role(
             "path",
             "file",
-            "The data file, its format told by its extension: `.sas7bdat` or `.xpt` (SAS), `.sav`, `.zsav` or `.por` (SPSS), or `.dta` (Stata). A value the file declares missing becomes NULL.",
+            "The SAS, SPSS or Stata data file, its format told by its extension.",
         )],
         writes: &[
             role(
@@ -2548,12 +2548,12 @@ const DESCRIBED: &[Described] = &[
         reads: &[role(
             "path",
             "file",
-            "The PDF. One that needs a password to open is refused.",
+            "The PDF, which must open without a password.",
         )],
         writes: &[role(
             "output",
             "table",
-            "The table written in the pipeline's database: `page` (from 1), `text`, `page_count`, `title`, `author`, `subject`, `keywords`, `creator`, `producer`, `created_at` and `modified_at` (UTC). A page with no text layer, such as a scan, has empty `text`.",
+            "The table written in the pipeline's database: `page` (from 1), `text`, `page_count`, `title`, `author`, `subject`, `keywords`, `creator`, `producer`, `created_at` and `modified_at` (UTC), with empty `text` for a page with no text layer, such as a scan.",
         )],
         sources: &[],
     },
@@ -2561,7 +2561,7 @@ const DESCRIBED: &[Described] = &[
         name: "evtx_read",
         stage: crate::words::Stage::Connect,
         explorer_facing: true,
-        summary: "Reads a Windows event log (.evtx) into a table, a row for each event.",
+        summary: "Reads a Windows event log into a table, a row for each event.",
         wraps: &[
             Wraps {
                 id: "evtx",
@@ -2582,7 +2582,7 @@ const DESCRIBED: &[Described] = &[
     path: raw/Security.evtx
     output: security_events
 "#,
-        reads: &[role("path", "file", "The `.evtx` event log.")],
+        reads: &[role("path", "file", "The Windows event log.")],
         writes: &[role(
             "output",
             "table",

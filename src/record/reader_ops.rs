@@ -76,7 +76,7 @@ pub(super) const READ_ODS_OP: Operation = Operation {
     extension_hint: Some(ExtensionHint::Fixed(&["rusty_sheet"])),
     ..reader(
         READ_ODS,
-        "Reads one sheet of an OpenDocument spreadsheet (.ods) into a table.",
+        "Reads one sheet of an OpenDocument spreadsheet into a table.",
         read_ods_parameters,
         read_ods_sql,
         read_ods_checks,

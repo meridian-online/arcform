@@ -28,7 +28,7 @@ Reads a SAS, SPSS or Stata data file into a table, with its variables' labels an
 
 | Key | Names | Required | Description |
 |---|---|---|---|
-| `path` | file | yes | The data file, its format told by its extension: `.sas7bdat` or `.xpt` (SAS), `.sav`, `.zsav` or `.por` (SPSS), or `.dta` (Stata). A value the file declares missing becomes NULL. |
+| `path` | file | yes | The SAS, SPSS or Stata data file, its format told by its extension. |
 
 ### Writes
 

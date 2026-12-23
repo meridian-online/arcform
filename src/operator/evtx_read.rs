@@ -125,15 +125,9 @@ mod read {
         let mut skipped = 0;
         let loader = Loader::open(NAME, ctx.db_path)?;
         loader.table(&cfg.output, &columns, |push| {
-            for record in parser.records_json() {
-                // An event is read only when its JSON is, so a damaged one is one case.
-                let read = record.map_err(|e| e.to_string()).and_then(|record| {
-                    let json: serde_json::Value =
-                        serde_json::from_str(&record.data).map_err(|e| e.to_string())?;
-                    Ok((record, json))
-                });
-                let (record, json) = match read {
-                    Ok(read) => read,
+            for record in parser.records_json_value() {
+                let record = match record {
+                    Ok(record) => record,
                     Err(_) if cfg.on_error == OnError::Skip => {
                         skipped += 1;
                         continue;
@@ -149,16 +143,16 @@ mod read {
                         ));
                     }
                 };
-                let system = &json["Event"]["System"];
+                let system = &record.data["Event"]["System"];
                 push(vec![
                     i64::try_from(record.event_record_id).map_or(Value::Null, Value::BigInt),
-                    Value::Timestamp(TimeUnit::Microsecond, record.timestamp.as_microsecond()),
+                    Value::Timestamp(TimeUnit::Microsecond, record.timestamp.timestamp_micros()),
                     number(&system["EventID"]),
                     number(&system["Level"]),
                     text(field(&system["Provider_attributes"]["Name"])),
                     text(field(&system["Channel"])),
                     text(field(&system["Computer"])),
-                    Value::Text(record.data),
+                    Value::Text(record.data.to_string()),
                 ])?;
             }
             Ok(())
