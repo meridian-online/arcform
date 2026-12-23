@@ -265,6 +265,7 @@ fn a_warned_run_posts_one_signed_v1_payload_the_receiver_verifies() {
     }
 
     let payload: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+    // The whole payload, so a data row in it would fail this too.
     assert_eq!(
         payload,
         serde_json::json!({
@@ -278,14 +279,6 @@ fn a_warned_run_posts_one_signed_v1_payload_the_receiver_verifies() {
             ],
             "log": null,
         })
-    );
-    // Without its run id, whose time and random part can spell `11-1` by chance, as
-    // `20261223-142611-1a588001` does.
-    let run_id = record["run"]["run_id"].as_str().unwrap();
-    let body = String::from_utf8_lossy(&request.body).replace(run_id, "");
-    assert!(
-        !body.contains("11-1"),
-        "the payload carries a data row: {body}"
     );
     assert_never_names(&url, &[&stdout, &stderr, &text]);
 }
