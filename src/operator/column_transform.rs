@@ -1,5 +1,7 @@
-//! Shared DuckDB table-column rewrite helper for local Rust column operators
-//! (`convert_charset@1`, `encrypt_column@1`).
+//! Shared DuckDB table-column helpers for local Rust column operators:
+//! [`rewrite_column`] replaces or adds one column (`convert_charset@1`,
+//! `encrypt_column@1`), and [`derive_columns`] adds several read from others
+//! (`standardise_contact@1`, `parse_international_address@1`, `reconcile@1`).
 //!
 //! Keeps untouched columns inside DuckDB so complex types (`STRUCT`, `LIST`, `MAP`,
 //! `DECIMAL`, `TIMESTAMP`, `UUID`, `ENUM`, etc.) pass through without lossy Rust
@@ -395,9 +397,372 @@ where
     }
 }
 
+/// The columns of a table or view, as (name, DuckDB type), in order.
+fn describe(
+    conn: &duckdb::Connection,
+    input: &str,
+) -> std::result::Result<Vec<(String, String)>, String> {
+    let fault = |e: duckdb::Error| format!("read input '{input}': {e}");
+    let mut stmt = conn
+        .prepare(&format!(
+            "DESCRIBE SELECT * FROM {}",
+            quote_table_ref(input)
+        ))
+        .map_err(fault)?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(fault)?;
+    rows.collect::<std::result::Result<_, _>>().map_err(fault)
+}
+
+/// The name `input` gives `column`: an exact match first, then one in any case.
+fn matched_column<'c>(
+    columns: &'c [(String, String)],
+    column: &str,
+    input: &str,
+) -> std::result::Result<&'c str, String> {
+    let named = |same: &dyn Fn(&str) -> bool| {
+        columns
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .find(|name| same(name))
+    };
+    named(&|name| name == column)
+        .or_else(|| named(&|name| name.eq_ignore_ascii_case(column)))
+        .ok_or_else(|| format!("column '{column}' not found in '{input}'"))
+}
+
+/// A column [`derive_columns`] adds: its name and its DuckDB type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NewColumn {
+    pub(crate) name: String,
+    pub(crate) sql_type: &'static str,
+}
+
+/// Each distinct value of `column` in `input` once trimmed, sorted, leaving out NULL
+/// and blank ones. The connection is closed on return, so a caller can go to the
+/// network without holding the database.
+#[cfg_attr(not(feature = "http-fetch"), allow(dead_code))]
+pub(crate) fn distinct_values(
+    op: &str,
+    db_path: &Path,
+    input: &str,
+    column: &str,
+) -> Result<Vec<String>> {
+    let read = || -> std::result::Result<Vec<String>, String> {
+        let conn = crate::scratch_duckdb::open(db_path)
+            .map_err(|e| format!("open db {}: {e}", db_path.display()))?;
+        let columns = describe(&conn, input)?;
+        let source = quote_ident(matched_column(&columns, column, input)?);
+        let fault = |e: duckdb::Error| format!("read column '{column}' from '{input}': {e}");
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT DISTINCT CAST({source} AS VARCHAR) FROM {} WHERE {source} IS NOT NULL",
+                quote_table_ref(input)
+            ))
+            .map_err(fault)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(fault)?;
+        // Trimmed and sorted here, not in SQL, so a value is told apart exactly as
+        // the caller's own `str::trim` does it.
+        let mut values = std::collections::BTreeSet::new();
+        for row in rows {
+            let value = row.map_err(fault)?;
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                values.insert(trimmed.to_string());
+            }
+        }
+        Ok(values.into_iter().collect())
+    };
+    read().map_err(|msg| Error::StepFailed {
+        step: String::new(),
+        code: 1,
+        stderr: format!("{op}: {msg}"),
+    })
+}
+
+/// Write `input` to `output` with `added` columns after its own, in one transaction.
+///
+/// `derive` receives the text of each of `sources` for a row, in order, and returns one
+/// value for each of `added`. `also` writes whatever else the step makes in the same
+/// transaction, so a step that writes two tables lands both or neither. Every column of
+/// `input`, and its row order, are kept.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn derive_columns<D, W>(
+    op: &str,
+    db_path: &Path,
+    input: &str,
+    output: &str,
+    sources: &[&str],
+    added: &[NewColumn],
+    derive: D,
+    also: W,
+) -> Result<()>
+where
+    D: FnMut(&[Option<String>]) -> std::result::Result<Vec<duckdb::types::Value>, String>,
+    W: FnOnce(&duckdb::Connection) -> std::result::Result<(), String>,
+{
+    derive_columns_in_chunks(
+        op, db_path, input, output, sources, added, CHUNK_SIZE, derive, also,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn derive_columns_in_chunks<D, W>(
+    op: &str,
+    db_path: &Path,
+    input: &str,
+    output: &str,
+    sources: &[&str],
+    added: &[NewColumn],
+    chunk_size: i64,
+    mut derive: D,
+    also: W,
+) -> Result<()>
+where
+    D: FnMut(&[Option<String>]) -> std::result::Result<Vec<duckdb::types::Value>, String>,
+    W: FnOnce(&duckdb::Connection) -> std::result::Result<(), String>,
+{
+    let step_err = |msg: String| Error::StepFailed {
+        step: String::new(),
+        code: 1,
+        stderr: format!("{op}: {msg}"),
+    };
+    let conn = crate::scratch_duckdb::open(db_path)
+        .map_err(|e| step_err(format!("open db {}: {e}", db_path.display())))?;
+    conn.execute_batch("BEGIN TRANSACTION;")
+        .map_err(|e| step_err(format!("begin transaction: {e}")))?;
+
+    let outcome = (|| -> std::result::Result<(), String> {
+        let columns = describe(&conn, input)?;
+        for (i, new) in added.iter().enumerate() {
+            let taken = columns.iter().map(|(name, _)| name);
+            let earlier = added[..i].iter().map(|c| &c.name);
+            if taken
+                .chain(earlier)
+                .any(|n| n.eq_ignore_ascii_case(&new.name))
+            {
+                return Err(format!(
+                    "output column '{}' already exists in '{input}'; choose another prefix",
+                    new.name
+                ));
+            }
+        }
+        let texts: Vec<String> = sources
+            .iter()
+            .map(|source| {
+                matched_column(&columns, source, input)
+                    .map(|name| format!("CAST({} AS VARCHAR)", quote_ident(name)))
+            })
+            .collect::<std::result::Result<_, _>>()?;
+
+        let rowid = quote_ident(&choose_rowid_column(&columns));
+        let src = "__arc_derive_src";
+        let out = "__arc_derive_out";
+        let declared: String = added
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!(", v{i} {}", c.sql_type))
+            .collect();
+        conn.execute_batch(&format!(
+            "CREATE TEMP TABLE {src} AS SELECT row_number() OVER () AS {rowid}, * FROM {};\n\
+             CREATE TEMP TABLE {out} (r BIGINT{declared});",
+            quote_table_ref(input)
+        ))
+        .map_err(|e| format!("prepare staging tables for '{input}': {e}"))?;
+        let total: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM temp.{src}"), [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| format!("count rows in '{input}': {e}"))?;
+
+        let fault = |e: duckdb::Error| format!("read rows of '{input}': {e}");
+        let mut start = 1i64;
+        while start <= total {
+            let end = (start + chunk_size - 1).min(total);
+            let mut batch: Vec<Vec<duckdb::types::Value>> = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT {rowid}, {} FROM temp.{src} \
+                         WHERE {rowid} BETWEEN ? AND ? ORDER BY {rowid}",
+                        texts.join(", ")
+                    ))
+                    .map_err(fault)?;
+                let mut rows = stmt.query(duckdb::params![start, end]).map_err(fault)?;
+                while let Some(row) = rows.next().map_err(fault)? {
+                    let id: i64 = row.get(0).map_err(fault)?;
+                    let given: Vec<Option<String>> = (1..=sources.len())
+                        .map(|i| row.get(i))
+                        .collect::<std::result::Result<_, _>>()
+                        .map_err(fault)?;
+                    let values = derive(&given).map_err(|e| format!("row {id}: {e}"))?;
+                    debug_assert_eq!(values.len(), added.len());
+                    let mut record = Vec::with_capacity(values.len() + 1);
+                    record.push(duckdb::types::Value::BigInt(id));
+                    record.extend(values);
+                    batch.push(record);
+                }
+            }
+            append(&conn, out, batch)?;
+            start = end + 1;
+        }
+
+        if let (Some(schema), _) = split_table_ref(output) {
+            conn.execute_batch(&format!(
+                "CREATE SCHEMA IF NOT EXISTS {};",
+                quote_ident(schema)
+            ))
+            .map_err(|e| format!("create schema '{schema}': {e}"))?;
+        }
+        let kept = columns.iter().map(|(n, _)| format!("s.{}", quote_ident(n)));
+        let new = added
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("c.v{i} AS {}", quote_ident(&c.name)));
+        conn.execute_batch(&format!(
+            "CREATE OR REPLACE TABLE {} AS SELECT {} FROM temp.{src} s \
+             JOIN temp.{out} c ON s.{rowid} = c.r ORDER BY s.{rowid};\n\
+             DROP TABLE temp.{out};\nDROP TABLE temp.{src};",
+            quote_table_ref(output),
+            kept.chain(new).collect::<Vec<_>>().join(", "),
+        ))
+        .map_err(|e| format!("write output table '{output}': {e}"))?;
+        also(&conn)
+    })();
+
+    match outcome {
+        Ok(()) => conn
+            .execute_batch("COMMIT;")
+            .map_err(|e| step_err(format!("commit output table '{output}': {e}"))),
+        Err(msg) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(step_err(msg))
+        }
+    }
+}
+
+/// Append `rows` to the temporary table `table`.
+pub(crate) fn append(
+    conn: &duckdb::Connection,
+    table: &str,
+    rows: Vec<Vec<duckdb::types::Value>>,
+) -> std::result::Result<(), String> {
+    let fault = |e: duckdb::Error| format!("append rows to '{table}': {e}");
+    let mut appender = conn
+        .appender_to_catalog_and_db(table, "temp", "main")
+        .map_err(fault)?;
+    for row in rows {
+        appender
+            .append_row(duckdb::appender_params_from_iter(row))
+            .map_err(fault)?;
+    }
+    appender.flush().map_err(fault)
+}
+
+/// A text value, or NULL.
+pub(crate) fn text(value: Option<impl Into<String>>) -> duckdb::types::Value {
+    value.map_or(duckdb::types::Value::Null, |v| {
+        duckdb::types::Value::Text(v.into())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derive_columns_keeps_rows_in_order_across_chunks_and_rolls_back_both_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("derive.duckdb");
+        {
+            let conn = crate::scratch_duckdb::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE src AS SELECT i AS id, [i] AS l, \
+                 CASE WHEN i = 3 THEN NULL ELSE 'v' || i END AS t FROM range(5) r(i);
+                 CREATE TABLE side AS SELECT 'old' AS x;",
+            )
+            .unwrap();
+        }
+        let added = [NewColumn {
+            name: "up".into(),
+            sql_type: "VARCHAR",
+        }];
+        let upper =
+            |given: &[Option<String>]| Ok(vec![text(given[0].as_ref().map(|v| v.to_uppercase()))]);
+        derive_columns_in_chunks("t", &db, "src", "out", &["T"], &added, 2, upper, |_| Ok(()))
+            .unwrap();
+        let rows = |sql: &str| -> String {
+            let conn = crate::scratch_duckdb::open(&db).unwrap();
+            conn.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(
+            rows(
+                "SELECT string_agg(id || ':' || coalesce(up, '-') || ':' || l::VARCHAR, ' ') FROM out"
+            ),
+            "0:V0:[0] 1:V1:[1] 2:V2:[2] 3:-:[3] 4:V4:[4]"
+        );
+
+        // A failure in the second table leaves the first as it was, too.
+        let failed = derive_columns_in_chunks(
+            "t",
+            &db,
+            "src",
+            "out",
+            &["t"],
+            &[NewColumn {
+                name: "other".into(),
+                sql_type: "VARCHAR",
+            }],
+            2,
+            upper,
+            |conn| {
+                conn.execute_batch("CREATE OR REPLACE TABLE side AS SELECT 'new' AS x")
+                    .unwrap();
+                Err("no second table".into())
+            },
+        );
+        assert!(failed.unwrap_err().to_string().contains("no second table"));
+        assert_eq!(rows("SELECT x FROM side"), "old");
+        assert_eq!(rows("SELECT max(up) FROM out"), "V4");
+
+        // A name the input holds, in any case, is refused rather than doubled.
+        let clash = derive_columns(
+            "t",
+            &db,
+            "src",
+            "out",
+            &["t"],
+            &[NewColumn {
+                name: "ID".into(),
+                sql_type: "VARCHAR",
+            }],
+            upper,
+            |_| Ok(()),
+        );
+        assert!(
+            clash
+                .unwrap_err()
+                .to_string()
+                .contains("'ID' already exists")
+        );
+    }
+
+    #[test]
+    fn distinct_values_are_trimmed_sorted_and_hold_no_blank() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("distinct.duckdb");
+        crate::scratch_duckdb::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE src(v VARCHAR);
+                 INSERT INTO src VALUES ('b'), (' a '), ('a'), (NULL), ('  '), ('b');",
+            )
+            .unwrap();
+        assert_eq!(distinct_values("t", &db, "src", "V").unwrap(), ["a", "b"]);
+    }
 
     #[test]
     fn rewrite_column_crosses_chunk_boundaries_without_dropping_or_duplicating_rows() {

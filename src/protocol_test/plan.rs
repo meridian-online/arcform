@@ -1128,6 +1128,7 @@ mod tests {
             "http_fetch",
             "lake_descriptor",
             "opendal_fetch",
+            "reconcile",
         ];
         let mut ingress = ingress;
         ingress.sort_unstable();

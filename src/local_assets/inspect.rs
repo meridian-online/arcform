@@ -15,9 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::fetch_cache::{CachedFetchEntry, FetchCache};
-use crate::local_assets::catalogue::{
-    PackCatalogue, PackDef, PackPolicy, PackRevision, PackSource,
-};
+use crate::local_assets::catalogue::{PackCatalogue, PackDef, PackPolicy, PackRevision};
 use crate::local_assets::store::{
     AssetIndex, AssetStore, InstalledRevision, InstalledVia, PackIndexEntry, dir_size_bytes,
     validate_pack_id,
@@ -403,7 +401,7 @@ pub(crate) fn inspect_pack(
                     licence: r.licence.clone(),
                     attribution_url: r.attribution_url.clone(),
                     urls: r.source.urls().into_iter().map(str::to_string).collect(),
-                    file_count: source_file_count(&r.source),
+                    file_count: r.source.file_count(),
                     installed: is_installed,
                 }
             })
@@ -890,13 +888,6 @@ fn compute_pack_status(
     }
 }
 
-fn source_file_count(source: &PackSource) -> usize {
-    match source {
-        PackSource::Files(files) => files.len(),
-        PackSource::Archive { files, .. } => files.len(),
-    }
-}
-
 fn inspect_cached_datasets() -> Result<CachedDatasetsSummary> {
     let Some(cache) = FetchCache::from_env() else {
         return Ok(CachedDatasetsSummary {
@@ -1045,7 +1036,7 @@ fn detect_uv_cache_dir(home: Option<&Path>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_assets::catalogue::{PackFileSpec, compute_pack_sha256};
+    use crate::local_assets::catalogue::{PackFileSpec, PackSource, compute_pack_sha256};
 
     #[test]
     fn parse_pack_spec_splits_optional_revision_and_rejects_malformed() {

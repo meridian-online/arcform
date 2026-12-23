@@ -539,6 +539,46 @@ jobs:
           cargo test --no-default-features --lib shell::
           cargo test --no-default-features --test transport_free_reading
 
+  # `parse_international_address@1` on addresses from ten countries, with the model it
+  # downloads for a user: the pack's URLs, digests and layout, the C library's build and
+  # the parser's answers, none of which a test without the model can show. The pack is
+  # kept between runs under the hash of the catalogue that names it.
+  libpostal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      ARCFORM_ASSETS_DIR: ${{ github.workspace }}/../arc-assets
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.94"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: libpostal
+      - name: Install DuckDB (C library + CLI)
+        run: |
+          set -euo pipefail
+          base="https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}"
+          mkdir -p "$HOME/duckdb"
+          curl -fsSL -o /tmp/duckdb-shared-libs.tar.gz "$base/duckdb-shared-libs-linux-amd64.tar.gz"
+          tar -xzf /tmp/duckdb-shared-libs.tar.gz -C "$HOME/duckdb"
+          curl -fsSL -o /tmp/duckdb-cli.tar.gz "$base/duckdb-cli-linux-amd64.tar.gz"
+          tar -xzf /tmp/duckdb-cli.tar.gz -C "$HOME/duckdb"
+          chmod +x "$HOME/duckdb/duckdb"
+          {
+            echo "DUCKDB_LIB_DIR=$HOME/duckdb"
+            echo "DUCKDB_INCLUDE_DIR=$HOME/duckdb"
+            echo "LD_LIBRARY_PATH=$HOME/duckdb${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
+          echo "$HOME/duckdb" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.ARCFORM_ASSETS_DIR }}
+          key: libpostal-pack-${{ hashFiles('src/local_assets/catalogue.rs') }}
+      - name: test (addresses from several countries)
+        run: cargo test --workspace --features libpostal --test names_and_addresses -- --include-ignored
+
   # What crates.io would receive, checked on every pull request so a packaging fault
   # shows before a tag. arcform is published as `arcform`, and every dependency of it
   # is on crates.io. The last step builds what `cargo package` produces: the .crate
@@ -665,14 +705,14 @@ jobs:
         run: |
           set -euo pipefail
           test -z "${DUCKDB_LIB_DIR:-}"
-          cargo test --release --locked --features mcp,bundled-duckdb,opendal
+          cargo test --release --locked --features mcp,bundled-duckdb,opendal,libpostal
 
       # The binary itself, not just the test harness: it starts, and it names no
       # libduckdb among the shared libraries it needs.
       - name: the release binary carries DuckDB
         run: |
           set -euo pipefail
-          cargo build --release --locked --features mcp,bundled-duckdb,opendal
+          cargo build --release --locked --features mcp,bundled-duckdb,opendal,libpostal
           ./target/release/arc --version
           if ldd target/release/arc | grep -i duckdb; then
             echo "target/release/arc links a shared libduckdb" >&2
@@ -710,7 +750,7 @@ jobs:
       - name: the release binary links and runs a SQL step
         run: |
           set -euo pipefail
-          cargo build --release --locked --features mcp,bundled-duckdb,opendal
+          cargo build --release --locked --features mcp,bundled-duckdb,opendal,libpostal
           bin="$PWD/target/release/arc"
           "$bin" --version
           if ldd "$bin" | grep -i duckdb; then

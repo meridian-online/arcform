@@ -11,6 +11,12 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **arc splits names, phone numbers and addresses into columns, and matches names to a reference service.** One SQL operation and three operators:
+  - **`parse-address`** splits United States addresses into street number, street name, unit, city, state, ZIP code and nine other parts, with DuckDB's `us_address_standardizer` extension.
+  - **`parse_international_address@1`** splits addresses from any country with libpostal. Its model is the first downloaded asset pack arc offers: 763 MB to download and 1.9 GB on disk, fetched once for the machine, and `arc run --preflight-assets` says so before anything starts.
+  - **`standardise_contact@1`** splits people's names into title, given, middle, family and suffix, and writes phone numbers in international and national form, each marked valid or not.
+  - **`reconcile@1`** sends a column's distinct values to a service that answers the Reconciliation Service API, such as Wikidata's, and writes the best match, its score and whether it is `matched`, for `review` or `none`. `candidates` keeps every candidate in a second table.
+- **A `libpostal` build feature.** Running `parse_international_address@1` needs it, and building it needs `make` and a C compiler. Release binaries have it.
 - **Four file-writing SQL operations join arc's operation catalogue (`write-file`, `write-delimited`, `write-json` and `write-columnar`).** Each writes a table with one `COPY … TO`, declares the file, folder or URL it writes, and gives its rows as a preview query that writes nothing.
   - **`write-file`** picks CSV, TSV, JSON, newline-delimited JSON or Parquet from the file's ending and refuses an ending it does not know.
   - **`write-delimited`** writes CSV, TSV, custom-delimited or fixed-width text, with delimiter, header, quoting, missing-value, date and compression options.
