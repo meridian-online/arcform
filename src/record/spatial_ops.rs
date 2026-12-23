@@ -631,11 +631,21 @@ fn make_geometry_checks(arguments: &Arguments) -> Result<()> {
 fn make_geometry_sql(recording: &Recording) -> String {
     let arguments = recording.arguments;
     let column = recording.column("column");
+    let lenient = choice(arguments, "unreadable", &UNREADABLE) == "null";
     let mut shape = match choice(arguments, "format", &GEOMETRY_FORMATS) {
         "coordinates" => {
             let x = format!("CAST({} AS DOUBLE)", recording.column("x"));
             let y = format!("CAST({} AS DOUBLE)", recording.column("y"));
-            format!("CASE WHEN isfinite({x}) AND isfinite({y}) THEN ST_Point({x}, {y}) END")
+            // DuckDB refuses `error` inside the `TRY` a lenient step wraps this in.
+            let refuse = if lenient {
+                String::new()
+            } else {
+                format!(
+                    " WHEN {x} IS NOT NULL AND {y} IS NOT NULL \
+                     THEN error('a coordinate is infinite or not a number, so it makes no point')"
+                )
+            };
+            format!("CASE WHEN isfinite({x}) AND isfinite({y}) THEN ST_Point({x}, {y}){refuse} END")
         }
         "wkt" => format!("ST_GeomFromText(CAST({column} AS VARCHAR))"),
         "wkb" => format!("ST_GeomFromWKB({column})"),
@@ -643,7 +653,7 @@ fn make_geometry_sql(recording: &Recording) -> String {
         "geojson" => format!("ST_GeomFromGeoJSON(CAST({column} AS VARCHAR))"),
         _ => unreachable!("admitted geometry format enum"),
     };
-    if choice(arguments, "unreadable", &UNREADABLE) == "null" {
+    if lenient {
         shape = format!("TRY({shape})");
     }
     if let Some(crs) = arg_str(arguments, "crs") {
@@ -1101,14 +1111,23 @@ fn geocode_address_checks(arguments: &Arguments) -> Result<()> {
         "match_count_column",
     ];
     let reverse_only = ["geometry", "max_distance", "distance_column"];
-    let (needed, refused_here, new_columns): (_, &[&str], &[&str]) = if mode == "forward" {
+    // Each new column with the name it takes when none is given, which can clash too.
+    let (needed, refused_here, new_columns): (_, &[&str], &[(&str, &str)]) = if mode == "forward" {
         (
             "address",
             &reverse_only,
-            &["into", "matched_on_column", "match_count_column"],
+            &[
+                ("into", "geometry"),
+                ("matched_on_column", "matched_on"),
+                ("match_count_column", "match_count"),
+            ],
         )
     } else {
-        ("geometry", &forward_only, &["into", "distance_column"])
+        (
+            "geometry",
+            &forward_only,
+            &[("into", "address"), ("distance_column", "distance")],
+        )
     };
     forbid_args(GEOCODE_ADDRESS, &context, arguments, refused_here)?;
     require_arg(GEOCODE_ADDRESS, &context, arguments, needed)?;
@@ -1119,7 +1138,7 @@ fn geocode_address_checks(arguments: &Arguments) -> Result<()> {
     )?;
     let named: Vec<&str> = new_columns
         .iter()
-        .filter_map(|key| arg_str(arguments, key))
+        .map(|(key, default)| arg_str(arguments, key).unwrap_or(default))
         .collect();
     check_unique_names(GEOCODE_ADDRESS, "the new columns", &named)
 }
@@ -1182,7 +1201,10 @@ fn geocode_forward_sql(recording: &Recording) -> String {
            SELECT __arc_key, ST_Centroid(ST_Collect(list(__arc_at))) AS __arc_at, count(*) AS __arc_n\n       \
            FROM (SELECT __arc_text AS __arc_key, __arc_at FROM __arc_known\n             \
                  UNION ALL\n             \
-                 SELECT __arc_text || ' ' || __arc_postcode, __arc_at FROM __arc_known WHERE __arc_postcode <> '')\n       \
+                 SELECT __arc_text || ' ' || __arc_postcode, __arc_at FROM __arc_known WHERE __arc_postcode <> ''\n             \
+                 UNION ALL\n             \
+                 SELECT __arc_text || ' ' || replace(__arc_postcode, ' ', ''), __arc_at FROM __arc_known \
+         WHERE contains(__arc_postcode, ' '))\n       \
            WHERE __arc_key <> ''\n       \
            GROUP BY __arc_key),\n     \
          __arc_by_postcode AS (\n       \

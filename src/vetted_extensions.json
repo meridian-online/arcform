@@ -1,6 +1,6 @@
 {
-  "registry_commit": "ee95adbcaaf2",
-  "probed": "2026-12-17",
+  "registry_commit": "e7b2ce5f552f",
+  "probed": "2026-12-23",
   "platforms": ["linux_amd64", "osx_arm64"],
   "extensions": [
     {

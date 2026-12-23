@@ -291,6 +291,40 @@ fn arguments_that_do_not_belong_together_are_refused_naming_them() {
             "it needs two tables",
         ),
         (
+            "geocode-address",
+            "table=a addresses=b",
+            &[
+                "address=g",
+                "address_columns=g",
+                "address_geometry=g",
+                "into=matched_on",
+            ],
+            "twice",
+        ),
+        (
+            "geocode-address",
+            "table=a addresses=b",
+            &[
+                "address=g",
+                "address_columns=g",
+                "address_geometry=g",
+                "matched_on_column=Geometry",
+            ],
+            "twice",
+        ),
+        (
+            "geocode-address",
+            "table=a addresses=b",
+            &[
+                "mode=reverse",
+                "geometry=g",
+                "address_columns=g",
+                "address_geometry=g",
+                "distance_column=address",
+            ],
+            "twice",
+        ),
+        (
             "grid-cell",
             "table=a",
             &["geometry=g", "resolution=16"],
@@ -489,6 +523,24 @@ fn shapes_are_made_from_coordinates_and_each_written_form() {
         &["format=wkt", "column=junk"],
     );
     p.run_fails("Expected geometry type");
+
+    let q = Protocol::live(&[(
+        "odd",
+        "SELECT * FROM (VALUES (1, 1.0::DOUBLE, 'inf'::DOUBLE), (2, NULL, 'nan'::DOUBLE), (3, 1, 2)) t(id, x, y)",
+    )]);
+    q.record(
+        "make-geometry",
+        "lenient",
+        "table=odd",
+        &["x=x", "y=y", "unreadable=null"],
+    );
+    q.run();
+    assert_eq!(
+        q.rows("SELECT id, ST_AsText(geometry) FROM lenient ORDER BY id"),
+        ["1|NULL", "2|NULL", "3|POINT (1 2)"]
+    );
+    q.record("make-geometry", "strict", "table=odd", &["x=x", "y=y"]);
+    q.run_fails("a coordinate is infinite or not a number");
 }
 
 #[test]
@@ -877,7 +929,8 @@ fn addresses_are_found_in_a_supplied_table_and_back() {
         (
             "asked",
             "SELECT * FROM (VALUES (1, '10 downing st, LONDON'), (2, '221b  Baker St., London NW1 6XE'), \
-             (3, '99 Downing Street, London SW1A2AB'), (4, '1 Cafe Road Lyon'), (5, '7 Nowhere Lane'), (6, NULL), (7, 'SW1A 2AA')) t(q, address)",
+             (3, '99 Downing Street, London SW1A2AB'), (4, '1 Cafe Road Lyon'), (5, '7 Nowhere Lane'), (6, NULL), (7, 'SW1A 2AA'), \
+             (8, '11 Downing Street, London SW1A2AB'), (9, '11 Downing Street, London SW1A 2AB')) t(q, address)",
         ),
         (
             "spots",
@@ -924,6 +977,8 @@ fn addresses_are_found_in_a_supplied_table_and_back() {
             "5|NULL|NULL|NULL|NULL",
             "6|NULL|NULL|NULL|NULL",
             "7|-0.1276|51.5034|postcode|1",
+            "8|-0.1278|51.5036|address|1",
+            "9|-0.1278|51.5036|address|1",
         ]
     );
     assert_eq!(
