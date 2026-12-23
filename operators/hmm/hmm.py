@@ -469,11 +469,12 @@ def main(argv=None) -> int:
     p.add_argument("--out", required=True)
     p.add_argument("--parameters")
     p.add_argument("--log-likelihoods")
-    a = p.parse_args(argv)
-    return run(input_path=a.input, sequence=a.sequence, order_by=a.order_by, values=a.value,
-               states=a.states, emissions=a.emissions, covariance=a.covariance,
-               restarts=a.restarts, iterations=a.iterations, seed=a.seed, out=a.out,
-               parameters_path=a.parameters, log_likelihoods_path=a.log_likelihoods)
+    args = p.parse_args(argv)
+    return run(input_path=args.input, sequence=args.sequence, order_by=args.order_by,
+               values=args.value, states=args.states, emissions=args.emissions,
+               covariance=args.covariance, restarts=args.restarts, iterations=args.iterations,
+               seed=args.seed, out=args.out, parameters_path=args.parameters,
+               log_likelihoods_path=args.log_likelihoods)
 
 
 if __name__ == "__main__":
