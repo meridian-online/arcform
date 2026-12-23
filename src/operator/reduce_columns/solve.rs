@@ -516,14 +516,15 @@ impl Fit {
     /// Each row's components. A row's answer depends on that row alone, added up in one
     /// order, so it is the same number whatever other rows are beside it.
     fn project(&self, x: &Array2<f64>) -> Outcome<Array2<f64>> {
-        let parts = Array2::from_shape_fn((x.nrows(), self.directions.len()), |(row, at)| {
-            x.row(row)
-                .iter()
-                .zip(&self.mean)
-                .zip(&self.directions[at])
-                .map(|((value, mean), weight)| (value - mean.0) * weight.0)
-                .sum()
-        });
+        let parts: Array2<f64> =
+            Array2::from_shape_fn((x.nrows(), self.directions.len()), |(row, at)| {
+                x.row(row)
+                    .iter()
+                    .zip(&self.mean)
+                    .zip(&self.directions[at])
+                    .map(|((value, mean), weight)| (value - mean.0) * weight.0)
+                    .sum()
+            });
         if parts.iter().any(|v| !v.is_finite()) {
             return Err(TOO_LARGE.into());
         }
