@@ -5309,6 +5309,35 @@
   {
    "aliases": [
     {
+     "word": "Address parser"
+    },
+    {
+     "word": "Address standardisation"
+    },
+    {
+     "source": "DuckDB",
+     "word": "addrust_parse"
+    },
+    {
+     "word": "Split address"
+    },
+    {
+     "word": "Street address"
+    },
+    {
+     "word": "US address"
+    },
+    {
+     "word": "ZIP code"
+    }
+   ],
+   "long_name": "parse-address",
+   "sentence": "Split United States addresses into street number, street name, unit, city, state and ZIP code, one column each.",
+   "title": "Split US addresses"
+  },
+  {
+   "aliases": [
+    {
      "source": "VisiData",
      "word": "commit-sheet"
     },
@@ -5887,6 +5916,67 @@
   {
    "aliases": [
     {
+     "word": "Contact details"
+    },
+    {
+     "word": "E.164"
+    },
+    {
+     "word": "First name"
+    },
+    {
+     "word": "Format phone numbers"
+    },
+    {
+     "word": "libphonenumber"
+    },
+    {
+     "word": "Parse names"
+    },
+    {
+     "word": "Surname"
+    },
+    {
+     "word": "Telephone number"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "standardise_contact",
+   "sentence": "Split people's names into given name, family name and other parts, and write phone numbers in one form with a valid flag.",
+   "title": "Standardise names and phone numbers"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Address parser"
+    },
+    {
+     "word": "Geocoding preparation"
+    },
+    {
+     "word": "International address"
+    },
+    {
+     "word": "libpostal"
+    },
+    {
+     "word": "Postal address"
+    },
+    {
+     "word": "Postcode"
+    },
+    {
+     "word": "Split address"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "parse_international_address",
+   "sentence": "Split addresses from any country into house number, road, city, postcode and other parts, one column each.",
+   "title": "Split international addresses"
+  },
+  {
+   "aliases": [
+    {
      "word": "Entity resolution"
     },
     {
@@ -5907,6 +5997,36 @@
    "long_name": "splink",
    "sentence": "Score record pairs across one or more Parquet files with a pre-trained Splink Fellegi-Sunter model.",
    "title": "Score record pairs with Splink"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Authority matching"
+    },
+    {
+     "word": "Entity linking"
+    },
+    {
+     "word": "Entity lookup"
+    },
+    {
+     "word": "Match to a reference list"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Reconcile"
+    },
+    {
+     "word": "Reconciliation API"
+    },
+    {
+     "word": "Wikidata"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "reconcile",
+   "sentence": "Look up each value of a column in a reference service and keep the best match, its score and whether it needs review.",
+   "title": "Match names to a reference service"
   },
   {
    "aliases": [

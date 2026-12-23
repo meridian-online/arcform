@@ -1,5 +1,5 @@
 //! Extension-backed SQL catalogue operations: `read-columnar`, `parse-xml`,
-//! and `tokenise-text`.
+//! `tokenise-text` and `parse-address`.
 //!
 //! Kept in a private submodule of `record` (alongside `acquire_ddl_ops`,
 //! `model_ops`, and `table_ops`) so every catalogue entry still flows through
@@ -12,6 +12,29 @@ use super::*;
 pub(super) const READ_COLUMNAR: &str = "read-columnar";
 pub(super) const PARSE_XML: &str = "parse-xml";
 pub(super) const TOKENISE_TEXT: &str = "tokenise-text";
+pub(super) const PARSE_ADDRESS: &str = "parse-address";
+
+/// The fields `addrust_parse` returns, in its order. Each becomes one column, named
+/// with the step's `prefix`.
+const US_ADDRESS_FIELDS: [&str; 15] = [
+    "street_number",
+    "pre_direction",
+    "street_name",
+    "suffix",
+    "post_direction",
+    "unit_type",
+    "unit",
+    "po_box",
+    "building",
+    "building_type",
+    "extra_front",
+    "extra_back",
+    "city",
+    "state",
+    "zip",
+];
+
+const DEFAULT_ADDRESS_PREFIX: &str = "address_";
 
 const COLUMNAR_FORMATS: [&str; 6] = ["parquet", "avro", "orc", "arrow", "delta", "iceberg"];
 
@@ -162,6 +185,43 @@ pub(super) const TOKENISE_TEXT_OP: Operation = Operation {
     notes: None,
     extensions: Some(tokenise_text_extensions),
     extension_hint: Some(ExtensionHint::ByArgument(&["fts"])),
+    preview_sql: None,
+    outputs: None,
+};
+
+pub(super) const PARSE_ADDRESS_OP: Operation = Operation {
+    long_name: PARSE_ADDRESS,
+    stage: Stage::Shape,
+    summary: "Splits a column of United States addresses into street number, street name, suffix, unit, city, state and ZIP code columns.",
+    reads: &[
+        Role {
+            name: "table",
+            kind: "table",
+            list: false,
+            required: true,
+            of: None,
+            min_items: None,
+            description: "The table holding the address column to parse.",
+        },
+        Role {
+            name: "column",
+            kind: "column",
+            list: false,
+            required: false,
+            of: Some("table"),
+            min_items: None,
+            description: "The address column parsed, which the `column` argument names.",
+        },
+    ],
+    writes: &[STEP_TABLE],
+    parameters: parse_address_parameters,
+    sql: parse_address_sql,
+    recognised: None,
+    checks: Some(parse_address_checks),
+    reads_checks: None,
+    notes: None,
+    extensions: Some(parse_address_extensions),
+    extension_hint: Some(ExtensionHint::Fixed(&["us_address_standardizer"])),
     preview_sql: None,
     outputs: None,
 };
@@ -1306,9 +1366,134 @@ fn tokenise_text_sql(recording: &Recording) -> String {
     }
 }
 
+// ------------------------------------------------------------ parse-address
+
+fn parse_address_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["column"],
+        "properties": {
+            "column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-of": ["table"],
+                "description": "Column of one-line United States addresses to parse.",
+            },
+            "prefix": {
+                "type": "string",
+                "default": DEFAULT_ADDRESS_PREFIX,
+                "description": "Text put before each new column's name, as in `address_city`. \
+                    An empty string adds the columns under their bare names.",
+            },
+            "keep_source": {
+                "type": "boolean",
+                "default": true,
+                "description": "Keep the source address column beside the parsed columns.",
+            },
+        },
+    })
+}
+
+fn parse_address_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    match arg_str(arguments, "prefix") {
+        Some(prefix) if !prefix.is_empty() => check_non_empty_text(PARSE_ADDRESS, "prefix", prefix),
+        _ => Ok(()),
+    }
+}
+
+fn parse_address_extensions(_recording: &Recording) -> Vec<&'static str> {
+    vec!["us_address_standardizer"]
+}
+
+/// `addrust_parse` is never handed a NULL: given a column holding one, the extension
+/// crashes the DuckDB process rather than returning an error. `coalesce` sits in the
+/// function's own argument, where a `CASE` around the call would leave the guard to
+/// DuckDB's evaluation order. An empty address parses to all-NULL parts, so a NULL one
+/// does too.
+fn parse_address_sql(recording: &Recording) -> String {
+    let prelude = load_extensions_sql(&parse_address_extensions(recording));
+    let table = quote_ident(recording.name);
+    let source = recording.column("column");
+    let from = from_ident(recording.on);
+    let prefix = arg_str(recording.arguments, "prefix").unwrap_or(DEFAULT_ADDRESS_PREFIX);
+    let excluded = if arg_bool(recording.arguments, "keep_source", true) {
+        "__arc_address".to_string()
+    } else {
+        format!("__arc_address, {source}")
+    };
+    let mut parts = Vec::with_capacity(US_ADDRESS_FIELDS.len());
+    let mut renames = String::new();
+    for field in US_ADDRESS_FIELDS {
+        parts.push(format!("    __arc_address.{field} AS __arc_{field}"));
+        renames.push_str(&format!(
+            "ALTER TABLE {table} RENAME COLUMN __arc_{field} TO {};\n",
+            column_ident(&format!("{prefix}{field}"))
+        ));
+    }
+    format!(
+        "{prelude}BEGIN TRANSACTION;\n\
+         CREATE OR REPLACE TABLE {table} AS\n\
+         WITH __arc_parsed AS (\n\
+             SELECT *, addrust_parse(coalesce(CAST({source} AS VARCHAR), '')) AS __arc_address\n\
+             FROM {from}\n\
+         )\n\
+         SELECT * EXCLUDE ({excluded}),\n{}\n\
+         FROM __arc_parsed;\n\
+         {renames}COMMIT;\n",
+        parts.join(",\n")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_address_never_hands_the_extension_a_null() {
+        let (sql, extensions) = render_model(
+            PARSE_ADDRESS,
+            Some("offices"),
+            serde_json::json!({ "column": "addr" }),
+        )
+        .unwrap();
+        assert_eq!(extensions, vec!["us_address_standardizer"]);
+        assert!(sql.starts_with("LOAD us_address_standardizer;\nBEGIN TRANSACTION;\n"));
+        assert_eq!(sql.matches("addrust_parse(").count(), 1, "{sql}");
+        assert!(
+            sql.contains("addrust_parse(coalesce(CAST(addr AS VARCHAR), ''))"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("RENAME COLUMN __arc_city TO address_city;"),
+            "{sql}"
+        );
+        assert!(sql.contains("* EXCLUDE (__arc_address),"), "{sql}");
+    }
+
+    #[test]
+    fn parse_address_takes_a_prefix_an_empty_one_and_drops_its_source() {
+        let (sql, _) = render_model(
+            PARSE_ADDRESS,
+            Some("offices"),
+            serde_json::json!({ "column": "addr", "prefix": "", "keep_source": false }),
+        )
+        .unwrap();
+        assert!(sql.contains("RENAME COLUMN __arc_city TO city;"), "{sql}");
+        assert!(sql.contains("* EXCLUDE (__arc_address, addr),"), "{sql}");
+        for prefix in ["  ", "a\nb"] {
+            assert!(
+                render_model(
+                    PARSE_ADDRESS,
+                    Some("offices"),
+                    serde_json::json!({ "column": "addr", "prefix": prefix }),
+                )
+                .is_err(),
+                "{prefix:?}"
+            );
+        }
+    }
 
     fn args(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
         value.as_object().cloned().expect("object arguments")
