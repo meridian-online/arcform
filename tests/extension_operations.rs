@@ -2307,7 +2307,7 @@ fn live_read_elements_reads_pages_and_documents_in_order() {
         .collect();
     p.write_file(
         "docs/a.xml",
-        &format!("\u{feff}<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n<list xmlns=\"urn:x\">{items}</list>").as_bytes(),
+        format!("\u{feff}<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n<list xmlns=\"urn:x\">{items}</list>").as_bytes(),
     );
     p.write_file(
         "docs/b.xml",
