@@ -1,8 +1,8 @@
 # Linking machine learning libraries into arc
 
-`ydf@1` and arc's other modelling operators run Python under `uv`. An app that may start no other program, such as one in the Mac App Sandbox, cannot run them. This page records which machine learning libraries can be linked into `arc` instead, what each costs, and what to watch for. It is a proof, tested on 24 December 2026: nothing here is in `arc` yet.
+`ydf@1`, `splink@1`, `umap_project@1` and `text_embed@1` run Python under `uv`. An app that may start no other program, such as one in the Mac App Sandbox, cannot run them. This page records which machine learning libraries can be linked into `arc` instead, what each costs, and what to watch for. It is a proof, tested on 24 December 2026: nothing here is in `arc` yet.
 
-**All of them link, on macOS arm64, Linux arm64 and Linux amd64.** YDF and LightGBM predict what their Python packages predict. The others work with the limits below.
+**All of them link, on macOS arm64, Linux arm64 and Linux amd64.** Intel macOS, which arc also releases for, was not tried. YDF and LightGBM predict what their Python packages predict. The others work with the limits below.
 
 ## What each library does
 
@@ -24,13 +24,13 @@ Every classifier and regressor was given the same five folds, read from a column
 
 Bytes added to `arc` were measured on Linux arm64 by linking each library into `arc` itself, built with the features of a release. Stripped, that `arc` is 93.5 MB. All five together add 15.5 MB, and link beside the DuckDB compiled into `arc` without a clash.
 
-| Library | Added to `arc`, stripped | Clean build | New Rust crates |
+| Library | Added to `arc`, stripped | Clean build | Crates added to `Cargo.lock` |
 |---|---|---|---|
 | YDF | 5.7 MB | 3 min 40 s on macOS (6 jobs); 10 min on Linux arm64 and 16 min cross-compiled to amd64 (3 jobs each) | none |
-| LightGBM | 5.6 MB | in the total below | 1 |
+| LightGBM | 5.6 MB | in the total below | 8, of which 7 only build it |
 | mlpack, with OpenBLAS | 3.5 MB | 36 s, and 5 to 11 min for OpenBLAS on Linux | none |
-| linfa | 0.7 MB | in the total below | 27 |
-| Prophet | 0.6 MB | in the total below | 11 |
+| linfa | 0.7 MB | in the total below | 29 |
+| Prophet | 0.6 MB | in the total below | 17 |
 
 LightGBM, Prophet, linfa and the mlpack wrapper together built from clean in 2 min 51 s on macOS. The first three took about 4 min on Linux arm64. The machine was busy, so treat the times as upper bounds.
 
@@ -50,7 +50,8 @@ All of it is permissive (MIT, Apache-2.0, BSD, Boost, Zlib) except one library:
 - **YDF** (Apache-2.0) also links Abseil and Highway (Apache-2.0), Protocol Buffers (BSD-3-Clause), Boost (BSL-1.0), FarmHash (MIT) and zlib.
 - **LightGBM** (MIT) also links fmt (MIT), fast_double_parser (Apache-2.0 or BSL-1.0) and nanoarrow (Apache-2.0).
 - **mlpack** (BSD-3-Clause) also links Armadillo (Apache-2.0), ensmallen and cereal (BSD-3-Clause), and on Linux OpenBLAS (BSD-3-Clause).
-- **Prophet's port and linfa** are MIT or Apache-2.0, as are the crates under them, apart from a few under other permissive licences.
+- **Prophet's port and linfa** are MIT or Apache-2.0, and so can be every crate they add.
+- **The crates that only build LightGBM** (`bindgen`, `doxygen-rs`, `clang-sys`, `libloading`, `cexpr`, `phf_macros` and `shlex`) are BSD-3-Clause, Apache-2.0, ISC or MIT.
 
 ## YDF
 
@@ -70,8 +71,8 @@ All of it is permissive (MIT, Apache-2.0, BSD, Boost, Zlib) except one library:
 
 ## Prophet
 
-- **What it adds beside `forecast@1`:** seasons that follow the calendar, several at once (a week and a year in daily data), holidays, extra columns that help explain the series, a trend that changes direction, and dates with gaps. `forecast@1` offers one season length and refuses gaps.
-- **It is not better everywhere.** Mean absolute error on the periods held back (the Rust port differs a little between platforms):
+- **What it adds beside classical models** such as AutoETS, AutoARIMA and AutoTheta, which take one season length and evenly spaced dates: seasons that follow the calendar, several at once (a week and a year in daily data), holidays, extra columns that help explain the series, a trend that changes direction, and dates with gaps.
+- **It is not better everywhere.** Mean absolute error on the periods held back (the Rust port differs a little between platforms; the other models are those of the Python package `statsforecast`):
 
   | Series | Prophet (Rust) | Prophet (Python) | AutoETS | AutoARIMA | AutoTheta | Last season |
   |---|---|---|---|---|---|---|
@@ -84,7 +85,7 @@ All of it is permissive (MIT, Apache-2.0, BSD, Boost, Zlib) except one library:
 
 ## mlpack and linfa
 
-**The poor linear SVM result is explained: the optimiser stops early.** mlpack trains it with L-BFGS, which expects a smooth function, and the SVM's is not. On columns that are not centred on zero it stalls. On a table of 50,000 rows by 10 columns between 0 and 1, with two classes split by a straight line:
+**mlpack's linear SVM can be far less accurate than scikit-learn's, because its default optimiser stops early.** mlpack trains it with L-BFGS, which expects a smooth function, and the SVM's is not. On columns that are not centred on zero it stalls. On a table of 50,000 rows by 10 columns between 0 and 1, with two classes split by a straight line:
 
 | Method | Accuracy |
 |---|---|
@@ -101,7 +102,7 @@ L-BFGS stopped at a training loss of 0.763, where Adam reached 0.116. On standar
 
 ## Order to build in
 
-1. **LightGBM**, as an operator of its own. It is the least work: a crate builds it, the release process does not change, and it gives a second tool to compare with YDF.
+1. **LightGBM**, as an operator of its own. It is the least work: Cargo builds it from a crate, with no library to prepare first, and it gives a second tool to compare with YDF. Every place that builds arc for release needs `cmake` and `libclang`, which `runner/Dockerfile` does not install, and the cross-compiled Intel macOS build has to be tried first.
 2. **YDF**, behind `ydf@1`, keeping its keys. It is worth the most, since it lets an existing operator run in a sandbox and on Linux arm64, but it needs a library built for each platform first.
 3. **k-means and Gaussian mixtures through linfa**, if they are wanted: small, no C++, and as good as scikit-learn.
 4. **Prophet**, once its intervals can be repeated.
@@ -110,5 +111,6 @@ L-BFGS stopped at a training loss of 0.763, where Adam reached 0.116. On standar
 ## How it was tested
 
 - **Linux amd64 was emulated** (QEMU, an Intel Nehalem processor without AVX, AVX2 or AVX-512), so it shows the code runs without them, not how fast it is. It has not run on a real amd64 machine.
+- **Intel macOS (`x86_64-apple-darwin`) was not tried** for any library.
 - **Data:** 6,000 rows of UCI Adult, UCI Abalone, scikit-learn's digits and breast cancer tables, and made-up tables. YDF's three learners were not all run on every table.
 - **The code** is on the branch `native-ml-proof-sources` in this repository: the C interface to YDF, the test program, and the scripts that build and compare.
