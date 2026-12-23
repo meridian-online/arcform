@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 use serde::Serialize;
@@ -188,6 +189,8 @@ struct Published {
     from: Option<String>,
     /// The descriptor its step publishes beside it.
     descriptor: Option<String>,
+    /// Every step of the Protocol, as its manifest writes them.
+    steps: Arc<Vec<serde_yaml::Value>>,
 }
 
 /// Each table a Protocol under `dirs` publishes, by `schema.table`, read from its
@@ -213,7 +216,8 @@ fn protocols(dirs: &[PathBuf], root: &Path) -> Result<BTreeMap<String, Published
             .and_then(serde_yaml::Value::as_str)
             .map(str::to_string);
         let steps = doc.get("steps").and_then(serde_yaml::Value::as_sequence);
-        for step in steps.into_iter().flatten() {
+        let steps = Arc::new(steps.cloned().unwrap_or_default());
+        for step in steps.iter() {
             let op = step
                 .get("op")
                 .and_then(serde_yaml::Value::as_str)
@@ -261,6 +265,7 @@ fn protocols(dirs: &[PathBuf], root: &Path) -> Result<BTreeMap<String, Published
                         manifest: rel.clone(),
                         engine_version: engine_version.clone(),
                         url,
+                        steps: Arc::clone(&steps),
                     },
                 );
             }
@@ -1156,6 +1161,7 @@ fn check_protocols(
         }
         let folder = Path::new(manifest).parent().unwrap_or(Path::new(""));
         let dir = root.join(folder);
+        let steps = &tables[0].1.steps;
         let mut placed = Vec::new();
         for (table, p) in &tables {
             if let Some(path) = &p.from {
@@ -1180,7 +1186,7 @@ fn check_protocols(
             }
         }
         // What a step would read from the lake is this lake's, already read.
-        for (path, table) in lake_reads(&dir)? {
+        for (path, table) in lake_reads(steps) {
             placed.push(match table {
                 Some(table) => Placed {
                     path,
@@ -1200,7 +1206,7 @@ fn check_protocols(
         // file the publishing step reads is the Protocol's own table, whatever else wrote it.
         let at = |path: &str| crate::manifest::normalize_declared_path(path).to_lowercase();
         let taken: BTreeSet<String> = placed.iter().map(|p| at(&p.path)).collect();
-        for fetch in fetches(&dir)? {
+        for fetch in fetches(steps) {
             if !taken.contains(&at(&fetch.out))
                 && let Some(file) = served_copy(lake, copies, &own, &fetch)
             {
@@ -1276,23 +1282,18 @@ fn counted(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
-/// The `with:` of each step of the Protocol in `dir` that runs the operator `name`.
-fn steps_running(dir: &Path, name: &str) -> Result<Vec<serde_yaml::Value>> {
-    let path = dir.join(crate::manifest::MANIFEST_FILENAME);
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| fault(format!("{} could not be read: {e}", path.display())))?;
-    let doc: serde_yaml::Value = serde_yaml::from_str(&text)
-        .map_err(|e| fault(format!("{} is not YAML: {e}", path.display())))?;
-    let steps = doc.get("steps").and_then(serde_yaml::Value::as_sequence);
-    Ok(steps
-        .into_iter()
-        .flatten()
-        .filter(|step| {
+/// The `with:` of each of `steps` that runs the operator `name`.
+fn steps_running<'a>(
+    steps: &'a [serde_yaml::Value],
+    name: &str,
+) -> impl Iterator<Item = &'a serde_yaml::Value> {
+    steps
+        .iter()
+        .filter(move |step| {
             let op = step.get("op").and_then(serde_yaml::Value::as_str);
             op.and_then(|op| op.split('@').next()) == Some(name)
         })
-        .filter_map(|step| step.get("with").cloned())
-        .collect())
+        .filter_map(|step| step.get("with"))
 }
 
 /// The text `with` gives `key`.
@@ -1302,19 +1303,19 @@ fn text_of(with: &serde_yaml::Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Each file a `lake_descriptor` step of the Protocol in `dir` writes, with the table it
-/// describes, or `None` for the file holding every table's.
-fn lake_reads(dir: &Path) -> Result<Vec<(String, Option<String>)>> {
+/// Each file a `lake_descriptor` step among `steps` writes, with the table it describes, or
+/// `None` for the file holding every table's.
+fn lake_reads(steps: &[serde_yaml::Value]) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
-    for with in steps_running(dir, "lake_descriptor")? {
-        if let (Some(file), Some(table)) = (text_of(&with, "out"), text_of(&with, "table")) {
+    for with in steps_running(steps, "lake_descriptor") {
+        if let (Some(file), Some(table)) = (text_of(with, "out"), text_of(with, "table")) {
             out.push((file, Some(table)));
         }
-        if let Some(file) = text_of(&with, "all") {
+        if let Some(file) = text_of(with, "all") {
             out.push((file, None));
         }
     }
-    Ok(out)
+    out
 }
 
 /// What an `http_fetch` step fetches, and where it writes it.
@@ -1325,19 +1326,21 @@ struct Fetch {
     sha256: Option<String>,
 }
 
-/// What each `http_fetch` step of the Protocol in `dir` fetches into its folder.
-fn fetches(dir: &Path) -> Result<Vec<Fetch>> {
-    Ok(steps_running(dir, "http_fetch")?
-        .iter()
-        .filter_map(|with| {
-            Some(Fetch {
-                url: text_of(with, "url")?,
-                out: text_of(with, "out")?,
+/// What each `http_fetch` step among `steps` fetches into the Protocol's folder.
+fn fetches(steps: &[serde_yaml::Value]) -> Vec<Fetch> {
+    let mut fetched = Vec::new();
+    for with in steps_running(steps, "http_fetch") {
+        if let (Some(url), Some(out)) = (text_of(with, "url"), text_of(with, "out"))
+            && !crate::record::leaves_the_folder(&out)
+        {
+            fetched.push(Fetch {
+                url,
+                out,
                 sha256: text_of(with, "sha256"),
-            })
-        })
-        .filter(|fetch| !crate::record::leaves_the_folder(&fetch.out))
-        .collect())
+            });
+        }
+    }
+    fetched
 }
 
 /// The file `fetch` would write, when it names the readable copy of a table the lake serves
@@ -2952,6 +2955,22 @@ steps:
             );
             assert!(!notes.contains("check_join"), "{notes}");
         }
+    }
+
+    #[test]
+    fn a_fetch_pinned_to_the_digest_of_the_copy_served_reads_that_copy() {
+        let (f, url) = beside("('01', 'Alabama')");
+        let copy = f.lake.root.join("census/states.parquet");
+        let digest = crate::fetch_cache::hash_file(&copy).unwrap();
+        let pinned = joining(&url).replacen(
+            "out: ./build/states.parquet",
+            &format!("out: ./build/states.parquet, sha256: \"{digest}\""),
+            1,
+        );
+        assert!(pinned.contains(&digest));
+        let (found, _) = joined(&f, &pinned);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].detail.ends_with("1 row: code\n  02"), "{found:#?}");
     }
 
     #[test]
