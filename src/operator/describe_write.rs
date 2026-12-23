@@ -38,16 +38,12 @@ const DROPPED_KEY: &str = "x-arc-rules-dropped";
 #[serde(deny_unknown_fields)]
 pub(crate) struct DescribeWriteConfig {
     /// Table or view in the pipeline database the dictionary and the schema describe.
-    #[serde(default)]
     input: Option<String>,
     /// Data dictionary to write; the file's ending picks CSV, JSON or Markdown.
-    #[serde(default)]
     dictionary: Option<String>,
     /// JSON Schema to write.
-    #[serde(default)]
     schema: Option<String>,
     /// Lineage to write, as JSON.
-    #[serde(default)]
     lineage: Option<String>,
     /// A description for each column named, used before any other.
     #[serde(default)]
@@ -758,6 +754,46 @@ mod tests {
         let types = json!([{ "key": "a.b.c", "description": "What it is.\nFormat notes.\n" }]);
         assert_eq!(type_description(&types, "a.b.c").unwrap(), "What it is.");
         assert_eq!(type_description(&types, "unknown"), None);
+    }
+
+    /// What the runner is told when a step writing its lineage to `path` in `dir` fails.
+    fn failure(dir: &Path, path: &str) -> String {
+        let env = std::collections::HashMap::new();
+        let with = serde_yaml::from_str(&format!("{{lineage: {path}}}")).unwrap();
+        let ctx = crate::operator::tests::test_ctx(dir, &env);
+        match DescribeWrite.run(&with, &ctx) {
+            Err(Error::StepFailed {
+                code: 1, stderr, ..
+            }) => stderr,
+            other => panic!("not the step's own failure: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_fails_the_step() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            "name: p\nengine: duckdb\nsteps:\n  - name: a\n    command: echo ok\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("docs"), "a file, not a folder").unwrap();
+        std::fs::create_dir(dir.path().join("l.json")).unwrap();
+        for (path, why) in [
+            (
+                "docs/l.json",
+                "describe_write: make the folder of docs/l.json: ",
+            ),
+            ("l.json", "describe_write: write l.json: "),
+        ] {
+            let said = failure(dir.path(), path);
+            assert!(said.starts_with(why), "{said}");
+        }
+        let said = failure(&dir.path().join("gone"), "l.json");
+        assert!(
+            said.starts_with("describe_write: ") && !said.contains("outside"),
+            "a folder that cannot be read is not one the path leaves: {said}"
+        );
     }
 
     #[test]

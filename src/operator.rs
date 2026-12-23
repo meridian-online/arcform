@@ -12584,7 +12584,7 @@ impl Operator for Uv {
 mod tests {
     use super::*;
 
-    fn test_ctx<'a>(dir: &'a Path, env: &'a HashMap<String, String>) -> OpContext<'a> {
+    pub(super) fn test_ctx<'a>(dir: &'a Path, env: &'a HashMap<String, String>) -> OpContext<'a> {
         static EMPTY_SECRETS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
             std::sync::OnceLock::new();
         OpContext {
