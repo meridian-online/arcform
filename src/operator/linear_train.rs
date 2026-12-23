@@ -126,15 +126,18 @@ impl LinearTrainConfig {
     }
 
     /// Writes the model table, in `train-linear-model`'s layout, from the script's
-    /// parameters.
+    /// parameters, and its schema when there is none.
     fn model_sql(&self, params: &Path) -> String {
+        let schema = split_table_ref(&self.model).0.map_or(String::new(), |s| {
+            format!("CREATE SCHEMA IF NOT EXISTS {};\n", quote_ident(s))
+        });
         let names: Vec<String> = self
             .features
             .iter()
             .map(|f| sql_string_literal(f))
             .collect();
         format!(
-            "CREATE OR REPLACE TABLE {} AS\n\
+            "{schema}CREATE OR REPLACE TABLE {} AS\n\
              SELECT {} AS algorithm, {} AS target,\n  \
                (SELECT any_value(typeof(__arc_t.{})) FROM {} AS __arc_t) AS target_type,\n  \
                class, [{}][nullif(position, 0)] AS feature,\n  \
@@ -172,17 +175,23 @@ impl LinearTrainConfig {
         let finite: Vec<String> = (1..=self.features.len())
             .map(|i| format!("coalesce(bool_and(isfinite(x{i})), true)"))
             .collect();
-        let bad: Option<i64> = conn
+        let names: Vec<String> = self
+            .features
+            .iter()
+            .map(|f| sql_string_literal(f))
+            .collect();
+        let bad: Option<String> = conn
             .query_row(
                 &format!(
-                    "SELECT list_position([{}], false) FROM {source}",
+                    "SELECT [{}][list_position([{}], false)] FROM {source}",
+                    names.join(", "),
                     finite.join(", ")
                 ),
                 [],
                 |r| r.get(0),
             )
             .map_err(failed)?;
-        match bad.and_then(|at| self.features.get(usize::try_from(at).ok()?.checked_sub(1)?)) {
+        match bad {
             Some(feature) => Err(failed(format!(
                 "feature `{feature}` holds a NaN or infinite value; replace it or filter it out in \
                  a SQL step first"
@@ -190,6 +199,26 @@ impl LinearTrainConfig {
             None => Ok(()),
         }
     }
+
+    fn write_model(&self, conn: &duckdb::Connection, params: &Path) -> Result<()> {
+        conn.execute_batch(&self.model_sql(params))
+            .map_err(|e| failed(format!("write `model: {}`: {e}", self.model)))
+    }
+}
+
+/// A temporary folder only this user can open: the rows in it are the Protocol's data.
+fn private_folder() -> Result<AnswerDir> {
+    let Some(folder) = AnswerDir::new() else {
+        return Err(failed("could not create a private temporary directory"));
+    };
+    #[cfg(unix)]
+    let folder = std::fs::set_permissions(
+        folder.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .map(|()| folder)
+    .map_err(failed)?;
+    Ok(folder)
 }
 
 fn path_literal(path: &Path) -> String {
@@ -199,20 +228,21 @@ fn path_literal(path: &Path) -> String {
 /// The argv `run` hands `uv`: the frozen script, the rows it reads and the parameters it
 /// writes.
 fn invocation(cfg: &LinearTrainConfig, rows: &Path, params: &Path) -> Result<Vec<String>> {
-    let script = super::materialize_frozen_script(NAME, "1.0.0", SCRIPT)?;
-    Ok(super::uv_run_args(
-        &script.to_string_lossy(),
-        &[
-            "--rows".to_string(),
-            rows.display().to_string(),
-            "--algorithm".to_string(),
-            cfg.algorithm.clone(),
-            "--regularisation".to_string(),
-            cfg.regularisation.to_string(),
-            "--out".to_string(),
-            params.display().to_string(),
-        ],
-    ))
+    super::materialize_frozen_script(NAME, "1.0.0", SCRIPT).map(|script| {
+        super::uv_run_args(
+            &script.to_string_lossy(),
+            &[
+                "--rows".to_string(),
+                rows.display().to_string(),
+                "--algorithm".to_string(),
+                cfg.algorithm.clone(),
+                "--regularisation".to_string(),
+                cfg.regularisation.to_string(),
+                "--out".to_string(),
+                params.display().to_string(),
+            ],
+        )
+    })
 }
 
 impl Operator for LinearTrain {
@@ -234,25 +264,9 @@ impl Operator for LinearTrain {
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = LinearTrainConfig::parse(with)?;
-        let private = |source| Error::StepExecution {
-            step: NAME.to_string(),
-            source,
-        };
-        let work = AnswerDir::new().ok_or_else(|| {
-            private(std::io::Error::other(
-                "could not create a private temporary directory",
-            ))
-        })?;
-        // The rows are the Protocol's data: no other user of the machine reads them.
-        #[cfg(unix)]
-        std::fs::set_permissions(
-            work.path(),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .map_err(private)?;
+        let work = private_folder()?;
         let rows = work.path().join("rows.parquet");
         let params = work.path().join("params.parquet");
-        let args = invocation(&cfg, &rows, &params)?;
 
         let open = || {
             crate::scratch_duckdb::open(ctx.db_path)
@@ -265,19 +279,10 @@ impl Operator for LinearTrain {
             cfg.check_rows(&conn, &rows)?;
         }
         // The database is closed while the model trains, which can take minutes.
-        let output = super::run_process("uv", &args, ctx, OutputMode::Inherit, NAME)?;
+        let output = invocation(&cfg, &rows, &params)
+            .and_then(|args| super::run_process("uv", &args, ctx, OutputMode::Inherit, NAME))?;
 
-        let conn = open()?;
-        if let (Some(schema), _) = split_table_ref(&cfg.model) {
-            conn.execute_batch(&format!(
-                "CREATE SCHEMA IF NOT EXISTS {}",
-                quote_ident(schema)
-            ))
-            .map_err(|e| failed(format!("create schema `{schema}`: {e}")))?;
-        }
-        conn.execute_batch(&cfg.model_sql(&params))
-            .map_err(|e| failed(format!("write `model: {}`: {e}", cfg.model)))?;
-        Ok(output)
+        cfg.write_model(&open()?, &params).map(|()| output)
     }
 }
 
@@ -306,7 +311,15 @@ mod tests {
     #[test]
     fn a_step_that_cannot_train_is_refused_at_load() {
         for (from, to, says) in [
+            ("table: t", "table: a.b.t", "`table` must be"),
+            ("model: m", "model: a.b.m", "`model` must be"),
             ("model: m", "model: main.T", "different table"),
+            (
+                "target_column: y",
+                "target_column: ''",
+                "`target_column` must be",
+            ),
+            ("[a, b]", "[a, '']", "`features` must be"),
             ("[a, b]", "[]", "names no column"),
             ("[a, b]", "[a, A]", "named more than once"),
             ("[a, b]", "[a, Y]", "is the target column"),
@@ -337,7 +350,7 @@ mod tests {
         ))
         .unwrap();
         let cfg = parse(&format!("{WITH}model: m")).unwrap();
-        conn.execute_batch(&cfg.model_sql(&params)).unwrap();
+        cfg.write_model(&conn, &params).unwrap();
         let text = |sql: &str| -> Vec<String> {
             let mut statement = conn.prepare(sql).unwrap();
             let rows = statement.query_map([], |r| r.get(0)).unwrap();
@@ -367,6 +380,41 @@ mod tests {
                 "linear_svm y SMALLINT 7 b coefficient 0.5 scikit-learn 1.0",
             ]
         );
+        let elsewhere = parse(&format!("{WITH}model: models.m")).unwrap();
+        elsewhere.write_model(&conn, &params).unwrap();
+        assert_eq!(text("SELECT DISTINCT target FROM models.m"), ["y"]);
+        let err = cfg.write_model(&conn, &dir.path().join("none.parquet"));
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains("write `model: m`"), "{err}");
+    }
+
+    /// Rows that cannot be read are an error, never a count of none or a clean bill.
+    #[test]
+    fn rows_that_cannot_be_read_are_not_checked_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        let cfg = parse(&format!("{WITH}model: m")).unwrap();
+        let rows = dir.path().join("rows.parquet");
+        let err = cfg.check_rows(&conn, &rows).unwrap_err();
+        assert!(matches!(err, Error::StepFailed { code: 1, .. }), "{err}");
+        assert!(!err.to_string().contains("at least two classes"), "{err}");
+
+        conn.execute_batch(&format!(
+            "COPY (SELECT unnest(['p', 'q']) AS class) TO {} (FORMAT parquet)",
+            path_literal(&rows)
+        ))
+        .unwrap();
+        let err = cfg.check_rows(&conn, &rows).unwrap_err().to_string();
+        assert!(err.contains("x1"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_rows_go_in_a_folder_no_other_user_can_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = private_folder().unwrap();
+        let mode = std::fs::metadata(folder.path()).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o700);
     }
 
     /// Each refusal comes before `uv` starts, so this needs none, and leaves an earlier
