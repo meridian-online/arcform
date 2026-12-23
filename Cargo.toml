@@ -166,7 +166,7 @@ default = ["cli"]
 # and can exit the caller's process, so it has no business being reachable from a
 # crate that only wants the spec loader. Pulls in `http-fetch`: the engine only ever
 # runs a pipeline via the CLI, so the ingress operators ride with it and the shipped
-# binary is always whole.
+# binary is always whole; `reduce-columns` rides with it for the same reason.
 cli = ["dep:clap", "http-fetch", "reduce-columns", "dep:brush-core", "dep:brush-builtins", "dep:tokio"]
 # The ureq-backed HTTP ingress path — the `http_fetch` + `html_link_discover`
 # operators and the `fresh` precondition's HEAD probe — and the lake publish step,
