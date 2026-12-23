@@ -1016,7 +1016,7 @@ Three operators in Rust add columns to a table through `derive_columns` (`src/op
 
 - **`standardise_contact@1`** (`src/operator/standardise_contact.rs`) splits people's names with the `human_name` crate and writes phone numbers in E.164 and national form with `phonenumber`, whose numbering plans are compiled in. A number without `+` is read in `phone_region`; one that cannot be read has `valid` false and no other part, and an empty one is NULL throughout. An extension goes in its own column, because E.164 has no place for one.
 - **`parse_international_address@1`** (`src/operator/parse_international_address.rs`) splits addresses with libpostal, whose C source `libpostal-sys` compiles in under the `libpostal` feature. The feature is off by default, because it needs `make` and a C compiler, and on in release builds; `.cargo/config.toml` sets the flag GCC 14 and later need to compile it. The model is the `libpostal` pack: a 763 MB download, 1.9 GB on disk, loaded into memory for the step and freed after it. libpostal lower-cases what it returns. The library's state is process-wide, so the step holds the crate's lock from load to free.
-- **`reconcile@1`** (`src/operator/reconcile.rs`) sends each distinct value of a column to a service that answers the Reconciliation Service API, and writes the best candidate's id, name and score beside each row, and every candidate to a second table when `candidates` names one.
+- **`reconcile@1`** (`src/operator/reconcile.rs`) sends each distinct value of a column to a service that answers the Reconciliation Service API, and writes the best candidate's id, name and score beside each row, and the best `limit` candidates to a second table when `candidates` names one.
 
 The design decisions behind `reconcile@1`:
 

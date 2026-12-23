@@ -68,7 +68,7 @@ pub(crate) struct ReconcileConfig {
     service: String,
     /// The lowest score, on the service's own scale, at which a best candidate is a match.
     threshold: f64,
-    /// Table every candidate is written to. Omitted, only the best is kept.
+    /// Table the best `limit` candidates are written to. Omitted, only the best is kept.
     candidates: Option<String>,
     /// Id of the entity type candidates are limited to, as the service names it.
     #[serde(rename = "type")]

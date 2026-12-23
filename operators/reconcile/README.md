@@ -46,7 +46,7 @@ Matches a column's values to entities held by a reference service, keeping the b
 | Key | Names | Required | Description |
 |---|---|---|---|
 | `output` | table | yes | The table written in the pipeline's database: every column of `input`, then the best match's id, name and score, and its status: `matched`, `review` or `none`. |
-| `candidates` | table | no | The table every candidate is written to, ranked within its value. |
+| `candidates` | table | no | The table the best `limit` candidates for each value are written to, ranked. |
 
 ### Parameters
 
