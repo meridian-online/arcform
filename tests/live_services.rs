@@ -655,12 +655,12 @@ fn sftp_host_keys() -> String {
     keys
 }
 
-/// The fingerprint `ssh-keygen` gives the server's ed25519 key, the one arc prefers.
-fn sftp_fingerprint() -> String {
+/// The fingerprint `ssh-keygen` gives the server's key of `kind`. arc prefers `ssh-ed25519`.
+fn sftp_fingerprint(kind: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let key = dir.path().join("key");
     let keys = sftp_host_keys();
-    let line = keys.lines().find(|l| l.contains("ssh-ed25519")).unwrap();
+    let line = keys.lines().find(|l| l.contains(kind)).unwrap();
     std::fs::write(&key, format!("{line}\n")).unwrap();
     let out = Command::new("ssh-keygen")
         .arg("-lf")
@@ -682,7 +682,7 @@ fn sftp_takes_lists_and_gives_back() {
         &format!("sftp://{}/home/{user}", address("SFTP")),
         &format!(
             "{{ type: sftp, host_key: \"{}\", env: {{ username: ARC_LIVE_USER, password: ARC_LIVE_PASSWORD }} }}",
-            sftp_fingerprint()
+            sftp_fingerprint("ssh-ed25519")
         ),
         &[
             ("ARC_LIVE_USER", user),
@@ -748,7 +748,7 @@ fn sftp_signs_in_with_a_key_to_a_known_host() {
 #[ignore = "needs an SFTP server and --features opendal: scripts/test-services.sh up"]
 fn sftp_refuses_a_server_it_does_not_know() {
     let to = unique("refused");
-    let fingerprint = sftp_fingerprint();
+    let fingerprint = sftp_fingerprint("ssh-ed25519");
     let said = sends_by_sftp(&to, SFTP_PASSWORD, "").run_fails();
     assert!(said.contains("not in ~/.ssh/known_hosts"), "{said}");
     assert!(said.contains(&fingerprint), "{said}");
@@ -761,15 +761,18 @@ fn sftp_refuses_a_server_it_does_not_know() {
         "{said}"
     );
 
-    // The key a step pins is the one asked for, whichever this machine has recorded.
+    // A record of another of the server's keys does not get in the way of the one pinned,
+    // and a record of the one pinned has the server offer it.
     let rsa: String = sftp_host_keys()
         .lines()
         .filter(|l| l.contains("ssh-rsa"))
         .map(|l| format!("{l}\n"))
         .collect();
     assert!(!rsa.is_empty(), "the server has no RSA key to record");
-    let pinned = SFTP_PASSWORD.replace("sftp,", &format!("sftp, host_key: \"{fingerprint}\","));
-    sends_by_sftp(&to, &pinned, &rsa).arc(&["run", "--publish"]);
+    for pin in [fingerprint, sftp_fingerprint("ssh-rsa")] {
+        let pinned = SFTP_PASSWORD.replace("sftp,", &format!("sftp, host_key: \"{pin}\","));
+        sends_by_sftp(&to, &pinned, &rsa).arc(&["run", "--publish"]);
+    }
 }
 
 // ---------------------------------------------------------------------------------------
