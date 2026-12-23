@@ -360,6 +360,7 @@ mod tests {
     fn a_value_that_would_change_is_refused_naming_its_column() {
         for (select, why) in [
             ("SELECT 9007199254740993 AS big", "\"big\" holds a whole"),
+            ("SELECT -9007199254740993 AS low", "\"low\" holds a whole"),
             (
                 "SELECT 340282366920938463463374607431768211455::UHUGEINT AS huge",
                 "\"huge\" holds a whole",

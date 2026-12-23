@@ -5093,30 +5093,21 @@ fn always_runs(step: &crate::manifest::Step) -> bool {
         .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.always_runs_for(with)))
 }
 
-/// The remote assets that decide whether `step` is up to date, without the outputs of
-/// an operator whose addresses say nothing of what they hold
-/// (`Operator::outputs_have_validators`).
+/// The remote assets that decide whether `step` is up to date: none for an operator
+/// whose URLs say nothing of what is there (`Operator::urls_have_validators`).
 fn step_remote_assets(
     step: &crate::manifest::Step,
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
 ) -> remote_freshness::StepRemoteAssets {
-    use remote_freshness::StepRemoteAssets;
-
-    let remote =
-        remote_freshness::step_remote_assets(asset_graph.steps.get(&step.name), all_produced);
-    let blind = step
+    let unprobed = step
         .op
         .as_deref()
-        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| !o.outputs_have_validators()));
-    match remote {
-        StepRemoteAssets::Urls { reads, .. } if blind && reads.is_empty() => StepRemoteAssets::None,
-        StepRemoteAssets::Urls { reads, .. } if blind => StepRemoteAssets::Urls {
-            reads,
-            produces: Vec::new(),
-        },
-        remote => remote,
+        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| !o.urls_have_validators()));
+    if unprobed {
+        return remote_freshness::StepRemoteAssets::None;
     }
+    remote_freshness::step_remote_assets(asset_graph.steps.get(&step.name), all_produced)
 }
 
 /// Whether `step` is a publishing operator (`Operator::publishes`).
@@ -7207,15 +7198,16 @@ mod tests {
         let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
         let graph = AssetGraph::build(&manifest, dir.path());
         let produced = all_produced_assets(&graph);
-        let urls = |i: usize| {
-            step_remote_assets(&manifest.steps[i], &graph, &produced)
-                .all_urls()
-                .into_iter()
-                .collect::<Vec<_>>()
-        };
+        let remote = |i: usize| step_remote_assets(&manifest.steps[i], &graph, &produced);
         assert!(step_can_skip(&manifest.steps[0]));
-        assert!(urls(0).is_empty(), "{:?}", urls(0));
-        assert_eq!(urls(1), ["https://files.example.com/a.csv"]);
+        assert_eq!(remote(0), remote_freshness::StepRemoteAssets::None);
+        assert_eq!(
+            remote(1),
+            remote_freshness::StepRemoteAssets::Urls {
+                reads: Vec::new(),
+                produces: vec!["https://files.example.com/a.csv".to_string()],
+            }
+        );
         assert!(
             produced
                 .iter()

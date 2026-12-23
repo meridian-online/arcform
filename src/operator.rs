@@ -311,10 +311,10 @@ pub trait Operator: Sync {
         false
     }
 
-    /// Whether asking for the headers of a URL the step writes says if that output has
-    /// changed since. `false` for an address in a web app, whose headers say nothing
+    /// Whether asking for the headers of a URL the step reads or writes says if what is
+    /// there has changed. `false` for an address in a web app, whose headers say nothing
     /// of the data behind it: the step then runs again on its own inputs alone.
-    fn outputs_have_validators(&self) -> bool {
+    fn urls_have_validators(&self) -> bool {
         true
     }
 
@@ -4108,6 +4108,20 @@ mod with_schema_tests {
         )
         .expect("umap_project has a with: schema");
         assert!(faults.is_empty(), "{faults:?}");
+    }
+
+    /// Without its URLs probed, a step passes over a change someone else made there, so
+    /// the one operator that goes without is named.
+    #[test]
+    fn only_a_google_sheet_is_an_address_whose_headers_say_nothing() {
+        for op in catalog() {
+            assert_eq!(
+                op.urls_have_validators(),
+                op.name() != "google_sheets_write",
+                "{}",
+                op.name()
+            );
+        }
     }
 
     /// Every name `assets()` records comes from a key the description lists in the
