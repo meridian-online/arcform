@@ -5555,7 +5555,7 @@ mod tests {
     fn a_sql_steps_stderr_is_read_without_waiting_for_a_process_it_left() {
         let mut child = std::process::Command::new("sh")
             .arg("-c")
-            .arg("echo refused >&2; sleep 20 &")
+            .arg("echo refused >&2; sleep 20 >/dev/null &")
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
