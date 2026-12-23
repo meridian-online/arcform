@@ -5,7 +5,7 @@ Packs files into a zip, tar or gzipped tar archive. Its code lives in arc itself
 ## What goes in
 
 - Each entry of `files` is a path or a pattern. A pattern takes files only, and passes over hidden ones (`.env`, `.git/`) unless it names a hidden file or folder itself.
-- A named file that is missing, or a pattern that matches nothing, fails the step and leaves the last archive in place. So does a symbolic link to a file outside the Protocol's folder.
+- A named file that is missing, or a pattern that matches nothing, fails the step and leaves the last archive in place. So does a symbolic link to a file outside the Protocol's folder, unless arc made the link for a file or folder given with `arc run --input`.
 - A member keeps its path from the Protocol's folder. Set `relative_to: build/extracts` to pack `build/extracts/a.csv` as `a.csv`.
 - The archive cannot be among the files a pattern matches, since each run would then pack the last one. Write it to another folder.
 

@@ -123,6 +123,58 @@ fn an_archive_holds_the_files_an_earlier_step_wrote() {
     assert_eq!(std::fs::read(dir.join("sent/all.zip")).unwrap(), last);
 }
 
+/// A folder given with `--input` is a symbolic link arc made, so its files are outside
+/// the Protocol's folder. The same link made by anyone else is refused.
+#[cfg(unix)]
+#[test]
+fn an_archive_holds_the_files_of_a_folder_given_to_the_run() {
+    let dir = protocol(
+        "  - name: pack\n    op: archive_create@1\n    with:\n      \
+         files: ['data/parts/*.csv']\n      dest: sent/all.zip\n      relative_to: data/parts\n\
+         inputs:\n  parts:\n    path: data/parts/\n    kind: directory\n",
+    );
+    let dir = dir.path();
+    let given = tempfile::tempdir().unwrap();
+    std::fs::write(given.path().join("a.csv"), "id\n1\n").unwrap();
+    std::fs::write(given.path().join("b.txt"), "not matched").unwrap();
+    let run = || {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(dir)
+            .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+            .args(["run", "--input"])
+            .arg(format!("parts={}", given.path().display()))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(step_outcome(&run(), "pack"), "ran");
+    assert_eq!(step_outcome(&run(), "pack"), "skip: hash_clean");
+    std::fs::write(given.path().join("a.csv"), "id\n2\n").unwrap();
+    assert_eq!(step_outcome(&run(), "pack"), "ran");
+    let mut zip =
+        zip::ZipArchive::new(std::fs::File::open(dir.join("sent/all.zip")).unwrap()).unwrap();
+    assert_eq!(zip.file_names().collect::<Vec<_>>(), ["a.csv"]);
+    let packed = std::io::read_to_string(zip.by_name("a.csv").unwrap()).unwrap();
+    assert_eq!(packed, "id\n2\n");
+
+    // The preview, which is given no inputs, finds them in the Protocol's own spec.
+    let with = json!({ "files": ["data/parts/*.csv"], "dest": "sent/all.zip" });
+    let sql = operator_preview_sql(dir, "archive_create@1", &with)
+        .unwrap()
+        .unwrap();
+    assert!(sql.contains("'data/parts/a.csv', 5"), "{sql}");
+
+    let planted = tempfile::tempdir().unwrap();
+    std::fs::write(planted.path().join("a.csv"), "private").unwrap();
+    std::fs::remove_file(dir.join("data/parts")).unwrap();
+    std::os::unix::fs::symlink(planted.path(), dir.join("data/parts")).unwrap();
+    let refused = operator_preview_sql(dir, "archive_create@1", &with)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("outside the Protocol"), "{refused}");
+}
+
 #[test]
 fn a_stata_file_is_written_replaced_and_kept_when_a_run_fails() {
     let dir = protocol(

@@ -240,7 +240,8 @@ pub fn check_operator_with(op_ref: &str, with: &serde_json::Value) -> Result<Che
 /// that writes a table out, or the name and size of each file one would pack. `None` for
 /// an operator with no such query.
 ///
-/// Reads the Protocol's folder `dir` only to list files, and writes nothing. The query
+/// Reads the Protocol's folder `dir` only to list files, and its spec to follow the links
+/// `arc run --input` made, and writes nothing. The query
 /// reads no file and no network, so it runs on a connection with external access off.
 /// Returns `Err` for an unknown operator, a `with:` that [`check_operator_with`] faults,
 /// or a named file that is not there.

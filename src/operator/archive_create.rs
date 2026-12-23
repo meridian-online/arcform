@@ -10,15 +10,18 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_yaml::Value;
 
 use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
+use crate::manifest::{InputSpec, Manifest};
 use crate::operator::table_cells::{check_relative_path, failed, ready_dest, write_beside};
 use crate::operator::{OpAssets, OpContext, Operator, sql_string_literal};
 use crate::runner::{component_matches, expand_pattern};
+use crate::subflow::resolve_staged_input;
 
 const NAME: &str = "archive_create";
 
@@ -42,6 +45,12 @@ pub(crate) struct ArchiveCreateConfig {
 
 fn is_pattern(path: &str) -> bool {
     path.contains(['*', '?', '['])
+}
+
+/// `path` with `/` between its names, or `None` when one is not UTF-8.
+fn slashed(path: &Path) -> Option<String> {
+    let names: Option<Vec<&str>> = path.iter().map(|name| name.to_str()).collect();
+    Some(names?.join("/"))
 }
 
 /// Whether `pattern` matches `path`, one component at a time, as `expand_pattern` does.
@@ -109,8 +118,13 @@ impl ArchiveCreateConfig {
         }
     }
 
-    /// Each file to pack, by its name in the archive.
-    fn members(&self, dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    /// Each file to pack, by its name in the archive. A symbolic link is followed only to
+    /// a file in the folder, or where arc itself linked one of the Protocol's `inputs`.
+    fn members(
+        &self,
+        dir: &Path,
+        inputs: &IndexMap<String, InputSpec>,
+    ) -> Result<BTreeMap<String, PathBuf>> {
         let root = std::fs::canonicalize(dir)
             .map_err(|e| failed(NAME, format!("open {}: {e}", dir.display())))?;
         let base = match &self.relative_to {
@@ -128,14 +142,21 @@ impl ArchiveCreateConfig {
                 return Err(failed(NAME, format!("`{file}` matches no file")));
             }
             for path in found {
-                let shown = path.strip_prefix(dir).unwrap_or(&path).display();
-                let real = std::fs::canonicalize(&path)
+                let from_dir = path.strip_prefix(dir).unwrap_or(&path);
+                let shown = from_dir.display();
+                let mut real = std::fs::canonicalize(&path)
                     .map_err(|e| failed(NAME, format!("read {shown}: {e}")))?;
                 if !real.starts_with(&root) {
-                    return Err(failed(
-                        NAME,
-                        format!("{shown} is a link to a file outside the Protocol's folder"),
-                    ));
+                    let outside = || {
+                        failed(
+                            NAME,
+                            format!("{shown} is a link to a file outside the Protocol's folder"),
+                        )
+                    };
+                    let rel = slashed(from_dir).ok_or_else(outside)?;
+                    real = resolve_staged_input(dir, inputs, &rel)
+                        .map_err(|e| failed(NAME, e))?
+                        .ok_or_else(outside)?;
                 }
                 if !real.is_file() {
                     return Err(failed(
@@ -143,22 +164,17 @@ impl ArchiveCreateConfig {
                         format!("{shown} is a folder; name what is in it, as `{shown}/**`"),
                     ));
                 }
-                let name = path
-                    .strip_prefix(&base)
-                    .map_err(|_| {
-                        failed(
-                            NAME,
-                            format!(
-                                "{shown} is not under `relative_to`, {}",
-                                self.relative_to.as_deref().unwrap_or_default()
-                            ),
-                        )
-                    })?
-                    .iter()
-                    .map(|part| part.to_str())
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(|| failed(NAME, format!("{shown} has a name that is not UTF-8")))?
-                    .join("/");
+                let below = path.strip_prefix(&base).map_err(|_| {
+                    failed(
+                        NAME,
+                        format!(
+                            "{shown} is not under `relative_to`, {}",
+                            self.relative_to.as_deref().unwrap_or_default()
+                        ),
+                    )
+                })?;
+                let name = slashed(below)
+                    .ok_or_else(|| failed(NAME, format!("{shown} has a name that is not UTF-8")))?;
                 if name.is_empty() {
                     return Err(failed(
                         NAME,
@@ -266,7 +282,11 @@ impl Operator for ArchiveCreate {
 
     /// The names the archive would hold and the size of each file, read from the folder.
     fn preview_sql(&self, with: &Value, dir: &Path) -> Result<Option<String>> {
-        let members = ArchiveCreateConfig::parse(with)?.members(dir)?;
+        // A folder with no spec that loads has no inputs, so a link out of it is refused.
+        let inputs = Manifest::load(dir)
+            .map(|spec| spec.inputs)
+            .unwrap_or_default();
+        let members = ArchiveCreateConfig::parse(with)?.members(dir, &inputs)?;
         let rows = members
             .iter()
             .map(|(name, path)| {
@@ -284,7 +304,7 @@ impl Operator for ArchiveCreate {
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = ArchiveCreateConfig::parse(with)?;
-        let members = cfg.members(ctx.dir)?;
+        let members = cfg.members(ctx.dir, ctx.parent_inputs)?;
         let format = cfg.format().expect("parse checked the ending");
         let dest = ready_dest(NAME, "dest", ctx.dir, &cfg.dest)?;
         write_beside(NAME, &dest, |part| {
@@ -343,7 +363,7 @@ mod tests {
 
     fn names(yaml: &str, dir: &Path) -> Vec<String> {
         parse(yaml)
-            .and_then(|cfg| cfg.members(dir))
+            .and_then(|cfg| cfg.members(dir, &IndexMap::new()))
             .unwrap_or_else(|e| panic!("{yaml}: {e}"))
             .into_keys()
             .collect()
@@ -397,11 +417,54 @@ mod tests {
             ),
         ] {
             let refused = parse(yaml)
-                .and_then(|cfg| cfg.members(dir.path()))
+                .and_then(|cfg| cfg.members(dir.path(), &IndexMap::new()))
                 .unwrap_err()
                 .to_string();
             assert!(refused.contains(why), "{yaml}: {refused}");
         }
+    }
+
+    /// A link arc made for an input is followed; one to the same folder that arc did not
+    /// make is not, nor is one that leads out of the input's own folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_followed_only_where_arc_linked_an_input() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let parts = outside.path().join("parts");
+        std::fs::create_dir(&parts).unwrap();
+        std::fs::write(parts.join("a.csv"), "id\n1\n").unwrap();
+        std::fs::write(outside.path().join("private.txt"), "private").unwrap();
+        symlink(outside.path().join("private.txt"), parts.join("b.txt")).unwrap();
+        let dir = folder();
+        for link in ["given", "planted"] {
+            symlink(&parts, dir.path().join(link)).unwrap();
+        }
+        let inputs = crate::manifest::Manifest::from_yaml_str(
+            "name: p\ninputs:\n  given:\n    path: given/\n    kind: directory\n  \
+             planted:\n    path: planted/\n    kind: directory\nsteps:\n  - name: s\n    \
+             command: echo ok\n",
+        )
+        .unwrap()
+        .inputs;
+        let made = crate::subflow::record_staged_entry(&dir.path().join("given")).unwrap();
+        let made = BTreeMap::from([("given".to_string(), made)]);
+        crate::subflow::write_staged_inputs(dir.path(), &made).unwrap();
+
+        let members = |files: &str| {
+            parse(&format!("{{files: [{files}], dest: a.zip}}"))
+                .unwrap()
+                .members(dir.path(), &inputs)
+                .map(|members| members.into_keys().collect::<Vec<_>>())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(members("'given/*.csv'").unwrap(), ["given/a.csv"]);
+        assert_eq!(members("given/a.csv").unwrap(), ["given/a.csv"]);
+        for files in ["'planted/*.csv'", "planted/a.csv", "'given/*.txt'"] {
+            let refused = members(files).unwrap_err();
+            assert!(refused.contains("outside the "), "{files}: {refused}");
+        }
+        assert!(members("given").unwrap_err().contains("given/**"));
     }
 
     #[cfg(unix)]
@@ -412,7 +475,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), dir.path().join("out/z.csv")).unwrap();
         let refused = parse("{files: ['out/*.csv'], dest: a.zip}")
             .unwrap()
-            .members(dir.path())
+            .members(dir.path(), &IndexMap::new())
             .unwrap_err()
             .to_string();
         assert!(refused.contains("outside the Protocol"), "{refused}");
@@ -432,7 +495,7 @@ mod tests {
             let bytes = |dir: &Path| {
                 let members = parse("{files: ['out/**'], dest: a.zip}")
                     .unwrap()
-                    .members(dir)
+                    .members(dir, &IndexMap::new())
                     .unwrap();
                 let out = dir.join("packed");
                 pack(format, &members, File::create(&out).unwrap()).unwrap();
