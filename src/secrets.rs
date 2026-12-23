@@ -1701,6 +1701,9 @@ impl SecretScrubber {
                             &val,
                         ));
                     }
+                    if item.consumers.iter().any(|c| c.slot == "token") {
+                        collected.push(crate::storage::in_a_query(&val));
+                    }
                     collected.push(val);
                 }
             } else {
@@ -4052,6 +4055,37 @@ steps:
             err.to_string().contains("nonexistent_operator"),
             "unexpected error: {err}"
         );
+    }
+
+    /// A WebHDFS token travels in the URL, which a failed request's error quotes.
+    #[cfg(feature = "opendal")]
+    #[test]
+    fn a_token_opendal_puts_in_a_url_is_scrubbed_as_the_url_holds_it() {
+        let manifest: Manifest = serde_yaml::from_str(
+            r#"
+name: hdfs
+steps:
+  - name: fetch
+    op: opendal_fetch@1
+    with:
+      from: webhdfs://files.example/a.csv
+      to: a.csv
+      credential: { type: webhdfs, env: { token: HDFS_TOKEN } }
+"#,
+        )
+        .unwrap();
+        let token = "ab+cd/ef~gh==";
+        let resolver = SecretResolver::with_process_env(
+            BTreeMap::from([("HDFS_TOKEN".to_string(), token.to_string())]),
+            None,
+            HashMap::new(),
+        );
+        let scrubber = SecretScrubber::from_run(&manifest, &HashMap::new(), &resolver).unwrap();
+        assert_eq!(
+            scrubber.scrub("GET http://files.example/a?delegation=ab%2Bcd%2Fef%7Egh%3D%3D&op=OPEN"),
+            "GET http://files.example/a?delegation=***REDACTED***&op=OPEN"
+        );
+        assert_eq!(scrubber.scrub(token), "***REDACTED***");
     }
 
     #[test]

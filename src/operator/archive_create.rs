@@ -284,7 +284,7 @@ impl Operator for ArchiveCreate {
         let cfg = ArchiveCreateConfig::parse(with)?;
         let members = cfg.members(ctx.dir)?;
         let format = cfg.format().expect("parse checked the ending");
-        let dest = ready_dest(NAME, ctx.dir, &cfg.dest)?;
+        let dest = ready_dest(NAME, "dest", ctx.dir, &cfg.dest)?;
         write_beside(NAME, &dest, |part| {
             File::create(part)
                 .and_then(|out| pack(format, &members, out))

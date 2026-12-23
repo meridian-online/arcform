@@ -94,6 +94,7 @@ const LIST_FILES: &str = "list-files";
 const GENERATE_ROWS: &str = "generate-rows";
 const MANAGE_DDL: &str = "manage-ddl";
 const READ_COLUMNAR: &str = "read-columnar";
+const READ_ELEMENTS: &str = "read-elements";
 const PARSE_XML: &str = "parse-xml";
 const TOKENISE_TEXT: &str = "tokenise-text";
 const PARSE_ADDRESS: &str = "parse-address";
@@ -109,9 +110,9 @@ const WRITE_MAP: &str = "write-map";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
-/// `lake_descriptor`, `reconcile`, `google_sheets_write`, `stata_write` and `opendal_fetch`,
+/// `lake_descriptor`, `reconcile`, `google_sheets_write`, `stata_write` and the `opendal_*` operators,
 /// and `libpostal` only running `parse_international_address`.
-const OPERATORS: [&str; 26] = [
+const OPERATORS: [&str; 28] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -129,6 +130,8 @@ const OPERATORS: [&str; 26] = [
     "ducklake_write",
     "lake_descriptor",
     "opendal_fetch",
+    "opendal_list",
+    "opendal_put",
     "run_protocol",
     "convert_charset",
     "encrypt_column",
@@ -146,10 +149,12 @@ const OPERATORS: [&str; 26] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 23] = [
+const EXPLORER_OPERATORS: [&str; 25] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
+    "opendal_list",
+    "opendal_put",
     "archive_extract",
     "datapackage_describe",
     "finetype_validate",
@@ -454,6 +459,7 @@ fn list_prints_each_operation_with_a_sentence() {
         GENERATE_ROWS,
         MANAGE_DDL,
         READ_COLUMNAR,
+        READ_ELEMENTS,
         PARSE_XML,
         TOKENISE_TEXT,
         PARSE_ADDRESS,
@@ -533,6 +539,7 @@ fn list_prints_each_operation_with_a_sentence() {
         GENERATE_ROWS,
         MANAGE_DDL,
         READ_COLUMNAR,
+        READ_ELEMENTS,
         PARSE_XML,
         TOKENISE_TEXT,
         PARSE_ADDRESS,
@@ -791,6 +798,7 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         GENERATE_ROWS,
         MANAGE_DDL,
         READ_COLUMNAR,
+        READ_ELEMENTS,
         PARSE_XML,
         TOKENISE_TEXT,
         PARSE_ADDRESS,
@@ -828,6 +836,7 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         } else if matches!(
             op,
             READ_COLUMNAR
+                | READ_ELEMENTS
                 | PARSE_XML
                 | TOKENISE_TEXT
                 | PARSE_ADDRESS
@@ -1010,12 +1019,19 @@ fn describe_names_what_each_operators_step_reads_and_writes_by_role() {
 
 #[test]
 fn a_fetcher_reads_nothing_and_a_check_or_a_publish_writes_nothing() {
+    let http = arc_json(&["operation", "describe", "http_fetch"]);
+    assert_eq!(
+        roles(&http, "reads"),
+        [entry("body_file", "file", None)],
+        "`http_fetch` reads the file it sends as a request body, and nothing else:\n{http}"
+    );
+    assert_eq!(roles(&http, "writes"), [entry("out", "file", None)]);
     let fetchers = [
-        "http_fetch",
         "html_link_discover",
         "dlt",
         "lake_descriptor",
         "opendal_fetch",
+        "opendal_list",
     ];
     for op in fetchers {
         let description = arc_json(&["operation", "describe", op]);
@@ -1234,6 +1250,7 @@ fn list_prints_operations_and_explorer_facing_operators_only() {
         GENERATE_ROWS,
         MANAGE_DDL,
         READ_COLUMNAR,
+        READ_ELEMENTS,
         PARSE_XML,
         TOKENISE_TEXT,
         PARSE_ADDRESS,
