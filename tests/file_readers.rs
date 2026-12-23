@@ -188,7 +188,12 @@ fn statistics_read_gives_the_same_rows_from_each_format() {
             "statistics_read",
             &json!({"path": format!("raw/{file}"), "output": "survey", "variables": "about"}),
         );
-        protocol.run();
+        let said = protocol.run();
+        assert_eq!(
+            said.contains("missing values declared in a .por file are not read"),
+            file == "survey.por",
+            "{file}: {said}"
+        );
         // Transport and portable files hold names in upper case.
         assert_eq!(
             protocol.query(
