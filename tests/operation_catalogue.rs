@@ -820,7 +820,15 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
             &EXPLORER_OPERATOR_DESCRIPTION_KEYS
         } else if matches!(
             op,
-            READ_COLUMNAR | PARSE_XML | TOKENISE_TEXT | WRITE_COLUMNAR
+            READ_COLUMNAR
+                | PARSE_XML
+                | TOKENISE_TEXT
+                | WRITE_COLUMNAR
+                | READ_YAML
+                | READ_ODS
+                | READ_GOOGLE_SHEET
+                | READ_XML
+                | READ_HTML_TABLE
         ) {
             &DESCRIPTION_KEYS_WITH_EXTENSIONS
         } else {
