@@ -1093,13 +1093,18 @@ fn read_google_sheet_loads_the_export_with_the_steps_credential() {
         ["Paper,12.5", "\"Ink, black\",40.0"]
     );
     let seen = seen.lock().unwrap();
-    assert!(!seen.is_empty());
-    for request in seen.iter() {
+    // arc also asks whether the sheet has changed since the last run. That request never
+    // carries a credential, and Google's answer to it leaves the step to run again.
+    let read: Vec<String> = seen
+        .iter()
+        .map(|request| request.to_lowercase())
+        .filter(|request| request.contains("user-agent: duckdb/"))
+        .collect();
+    assert!(!read.is_empty(), "{seen:?}");
+    for request in read {
         assert!(
-            request
-                .to_lowercase()
-                .contains("authorization: bearer a-test-token"),
-            "a request went without the step's credential"
+            request.contains("authorization: bearer a-test-token"),
+            "a read went without the step's credential: {request}"
         );
     }
 }
