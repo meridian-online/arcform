@@ -30,7 +30,7 @@ use crate::protocol_reading::{ProtocolReading, ReadOptions, read_protocol};
 const NAME: &str = "describe_write";
 const LABEL_KEY: &str = "x-finetype-label";
 /// The key a column's schema carries when [`hold`] took rules out of it: how many of the
-/// table's rows broke them.
+/// table's rows broke them, and FineType's label when that had to go as well.
 const DROPPED_KEY: &str = "x-arc-rules-dropped";
 
 /// Typed `with:` configuration for `describe_write@1`.
@@ -565,6 +565,7 @@ fn hold(
                     column.column, column.message
                 )));
             };
+            let label = rules.get(LABEL_KEY).cloned();
             let kept: Map<String, Json> = std::mem::take(rules)
                 .into_iter()
                 .filter(|(key, _)| describes(key) && (keep_label || key != LABEL_KEY))
@@ -588,6 +589,10 @@ fn hold(
                         super::elide(&column.message, super::DRIFT_MESSAGE_WIDTH)
                     ),
                 );
+            }
+            // Under a key that is no rule, so the schema still says what the dictionary does.
+            if !keep_label && let Some(label) = label {
+                rules[DROPPED_KEY]["finetype_label"] = label;
             }
         }
     }
@@ -734,8 +739,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             schema["properties"]["bad"],
-            json!({ "x-arc-rules-dropped": told }),
-            "the count is of the rows that broke any rule"
+            json!({ "x-arc-rules-dropped":
+                { "rejected_rows": 3, "rows": 10, "finetype_label": "m" } }),
+            "the label moves to where it is no rule, and the count is of the rows that broke any rule"
         );
         assert_eq!(dropped.len(), 1);
     }
