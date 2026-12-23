@@ -193,21 +193,19 @@ impl Store {
     pub(super) fn list(&self, prefix: &str, recursive: bool) -> Result<Vec<Stored>> {
         let mut found: Vec<Stored> = match &self.client {
             Client::Dal(dal) => {
-                let options = opendal::options::ListOptions {
-                    recursive,
-                    ..Default::default()
-                };
-                let entries = self
-                    .rt
-                    .block_on(dal.list_options(prefix, options))
-                    .map_err(|e| self.failed("list", prefix, e))?;
-                // HDFS, and some FTP servers, answer for a missing folder as for an empty
-                // one.
-                if self.folders && !prefix.is_empty() && entries.is_empty() {
+                let entries = if self.folders {
                     self.rt
-                        .block_on(dal.stat(prefix))
-                        .map_err(|e| self.failed("list", prefix, e))?;
-                }
+                        .block_on(walk_folders(dal, prefix, recursive))
+                        .map_err(|(folder, e)| self.failed("list", &folder, e))?
+                } else {
+                    let options = opendal::options::ListOptions {
+                        recursive,
+                        ..Default::default()
+                    };
+                    self.rt
+                        .block_on(dal.list_options(prefix, options))
+                        .map_err(|e| self.failed("list", prefix, e))?
+                };
                 entries
                     .into_iter()
                     .filter(|entry| !entry.metadata().is_dir())
@@ -251,6 +249,44 @@ fn failed(op: &str, message: String) -> Error {
 fn micros(at: std::time::SystemTime) -> Option<i64> {
     let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
     i64::try_from(since.as_micros()).ok()
+}
+
+/// The files in `folder` of a server, and with `recursive` in every folder below it. On
+/// failure, the folder that could not be listed.
+///
+/// arc asks for one folder at a time. OpenDAL's own recursive listing of an FTP server asks
+/// without end for a folder the server refuses, and leaves out one it may not open.
+#[cfg(feature = "opendal")]
+async fn walk_folders(
+    dal: &opendal::Operator,
+    folder: &str,
+    recursive: bool,
+) -> std::result::Result<Vec<opendal::Entry>, (String, opendal::Error)> {
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_string()];
+    while let Some(at) = folders.pop() {
+        let entries = match dal.list(&at).await {
+            // HDFS, and some FTP servers, answer for a missing folder as for an empty one.
+            Ok(entries) if entries.is_empty() && !at.is_empty() => {
+                dal.stat(&at).await.map(|_| entries)
+            }
+            answer => answer,
+        }
+        .map_err(|e| (at.clone(), e))?;
+        for entry in entries {
+            if !entry.metadata().is_dir() {
+                found.push(entry);
+                continue;
+            }
+            let path = entry.path().trim_matches('/');
+            // A listing may hold the folder itself, and on some FTP servers `.` and `..`.
+            let name = path.rsplit('/').next().unwrap_or_default();
+            if recursive && path != at.trim_matches('/') && !matches!(name, "" | "." | "..") {
+                folders.push(format!("{path}/"));
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Send `from` to `path`: in parts where the store takes them, so a large file is never
@@ -302,4 +338,99 @@ async fn write_dal(
         let _ = writer.abort().await;
     }
     sent
+}
+
+#[cfg(all(test, feature = "opendal"))]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    /// An FTP server that holds the folder `raw`, with a file, a folder it will not open
+    /// and an empty one. It refuses to list any folder it does not hold.
+    fn ftp_server() -> String {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = server.local_addr().unwrap().to_string();
+        let serve = |control: std::net::TcpStream| -> std::io::Result<()> {
+            let mut say = control.try_clone()?;
+            let mut data = None;
+            say.write_all(b"220 ready\r\n")?;
+            for line in BufReader::new(control).lines() {
+                let line = line?;
+                let (command, about) = line.split_once(' ').unwrap_or((&line, ""));
+                let answer = match command {
+                    "USER" => "331 password".to_string(),
+                    "PASS" => "230 in".to_string(),
+                    "CWD" => "250 there".to_string(),
+                    "PASV" => {
+                        let listener = TcpListener::bind("127.0.0.1:0")?;
+                        let port = listener.local_addr()?.port();
+                        data = Some(listener);
+                        format!("227 ok (127,0,0,1,{},{})", port / 256, port % 256)
+                    }
+                    "LIST" => {
+                        let (mut to, _) = data.take().expect("PASV comes first").accept()?;
+                        let holds = match about.trim_end_matches('/') {
+                            "" => "drwxr-xr-x 2 a a 0 Jan 01 2024 raw\r\n",
+                            "raw" => {
+                                "drwxr-xr-x 2 a a 0 Jan 01 2024 .\r\n\
+                                 drwxr-xr-x 2 a a 0 Jan 01 2024 ..\r\n\
+                                 -rw-r--r-- 1 a a 3 Jan 01 2024 a.csv\r\n\
+                                 drwxr-xr-x 2 a a 0 Jan 01 2024 empty\r\n\
+                                 d--------- 2 a a 0 Jan 01 2024 shut\r\n"
+                            }
+                            "raw/empty" => "",
+                            _ => {
+                                say.write_all(b"550 no such folder\r\n")?;
+                                continue;
+                            }
+                        };
+                        say.write_all(b"150 coming\r\n")?;
+                        to.write_all(holds.as_bytes())?;
+                        drop(to);
+                        "226 done".to_string()
+                    }
+                    _ => "200 ok".to_string(),
+                };
+                say.write_all(format!("{answer}\r\n").as_bytes())?;
+            }
+            Ok(())
+        };
+        std::thread::spawn(move || {
+            for control in server.incoming().flatten() {
+                std::thread::spawn(move || serve(control));
+            }
+        });
+        at
+    }
+
+    #[test]
+    fn opendal_walk_ends_at_a_folder_the_server_refuses() {
+        let dal = opendal::Operator::new(
+            opendal::services::Ftp::default()
+                .endpoint(&format!("ftp://{}", ftp_server()))
+                .user("anonymous")
+                .password("anonymous"),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let walk = |folder: &str, recursive: bool| {
+            rt.block_on(async {
+                let limit = std::time::Duration::from_secs(20);
+                tokio::time::timeout(limit, walk_folders(&dal, folder, recursive))
+                    .await
+                    .expect("the listing never ended")
+            })
+            .map(|found| -> Vec<String> { found.iter().map(|e| e.path().to_string()).collect() })
+            .map_err(|(folder, _)| folder)
+        };
+        assert_eq!(walk("raw/", false), Ok(vec!["raw/a.csv".to_string()]));
+        assert_eq!(walk("raw/empty/", true), Ok(vec![]));
+        assert_eq!(walk("nowhere/", true), Err("nowhere/".to_string()));
+        assert_eq!(walk("raw/", true), Err("raw/shut/".to_string()));
+    }
 }
