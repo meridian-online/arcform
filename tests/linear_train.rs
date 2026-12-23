@@ -210,3 +210,20 @@ fn two_classes_train_on_a_table_of_awkward_columns() {
         [5000]
     );
 }
+
+/// What only the script can find stops the step with the script's own message, and an
+/// earlier model stays.
+#[test]
+#[ignore = "needs `uv` and resolves scikit-learn from the network: run under ci.yml's uv \
+            job, which passes --include-ignored"]
+fn a_feature_too_large_to_scale_fails_the_step_and_keeps_the_earlier_model() {
+    let p = Protocol::new(
+        "CREATE OR REPLACE TABLE t AS SELECT 1e200 * i AS x, i % 2 AS y FROM range(50) r(i);\n\
+         CREATE OR REPLACE TABLE model AS SELECT 'kept' AS was;\n",
+        &train("model", "t", "y", "x", "linear_svm"),
+    );
+    let (ok, said) = p.arc(&["run"]);
+    assert!(!ok, "{said}");
+    assert!(said.contains("too large to scale"), "{said}");
+    assert_eq!(p.column::<String>("SELECT was FROM model"), ["kept"]);
+}
