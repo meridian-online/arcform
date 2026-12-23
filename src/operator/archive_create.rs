@@ -216,58 +216,65 @@ impl ArchiveCreateConfig {
         inputs: &IndexMap<String, InputSpec>,
     ) -> Result<()> {
         let hidden = |path: &str| path.split('/').any(|name| name.starts_with('.'));
+        let mut linked = Vec::new();
         for spec in inputs.values().filter(|s| s.kind == InputKind::Directory) {
             let folder = normalize_declared_path(&spec.path);
             let named = format!("{folder}/");
             let link = dir.join(&folder);
             // A link whose folder has gone has no files to miss.
-            if self.files.iter().any(|file| file.starts_with(&named))
-                || !std::fs::symlink_metadata(&link).is_ok_and(|m| m.is_symlink())
-                || !link.is_dir()
+            if !self.files.iter().any(|file| file.starts_with(&named))
+                && std::fs::symlink_metadata(&link).is_ok_and(|m| m.is_symlink())
+                && link.is_dir()
+                && resolve_staged_input(dir, inputs, &folder)
+                    .map_err(|e| failed(NAME, e))?
+                    .is_some()
             {
-                continue;
+                linked.push(folder);
             }
-            let components: Vec<&str> = folder.split('/').collect();
-            for file in self.files.iter().filter(|file| is_pattern(file)) {
-                if hidden(&folder) && !hidden(file) {
+        }
+        if linked.is_empty() {
+            return Ok(());
+        }
+        // A name after a wildcard, as in `**/parts/*.csv`, does follow the link.
+        let mut packed = BTreeSet::new();
+        for file in self.files.iter().filter(|file| is_pattern(file)) {
+            packed.extend(self.matched(dir, file)?);
+        }
+        for file in self.files.iter().filter(|file| is_pattern(file)) {
+            let pattern: Vec<&str> = file.split('/').collect();
+            let mut missed = Vec::new();
+            for folder in &linked {
+                if hidden(folder) && !hidden(file) {
                     continue;
                 }
-                let pattern: Vec<&str> = file.split('/').collect();
+                let components: Vec<&str> = folder.split('/').collect();
                 let mut rests = Vec::new();
                 below_folder(&pattern, &components, &mut rests);
                 for rest in rests {
-                    let missed = format!("{folder}/{}", rest.join("/"));
-                    let there = self.matched(dir, &missed)?;
-                    if there.is_empty()
-                        || resolve_staged_input(dir, inputs, &folder)
-                            .map_err(|e| failed(NAME, e))?
-                            .is_none()
-                    {
-                        continue;
+                    let there = format!("{folder}/{}", rest.join("/"));
+                    let files = self.matched(dir, &there)?;
+                    if files.iter().any(|path| !packed.contains(path)) {
+                        missed.push(format!("`{there}`"));
                     }
-                    // A name after a wildcard, as in `**/parts/*.csv`, does follow the link.
-                    let mut packed = BTreeSet::new();
-                    for entry in self.files.iter().filter(|entry| is_pattern(entry)) {
-                        packed.extend(self.matched(dir, entry)?);
-                    }
-                    if there.iter().all(|path| packed.contains(path)) {
-                        continue;
-                    }
-                    // Left in, a pattern that matches nothing else fails the step itself.
-                    let instead = if self.matched(dir, file)?.is_empty() {
-                        format!("put `{missed}` in its place")
-                    } else {
-                        format!("add `{missed}` to `files`")
-                    };
-                    return Err(failed(
-                        NAME,
-                        format!(
-                            "`{file}` does not reach every file it matches in {folder}, an input \
-                             given to the run as a link; {instead}"
-                        ),
-                    ));
                 }
             }
+            if missed.is_empty() {
+                continue;
+            }
+            let missed = missed.join(" and ");
+            // Left in, a pattern that matches nothing else fails the step itself.
+            let instead = if self.matched(dir, file)?.is_empty() {
+                format!("put {missed} in its place")
+            } else {
+                format!("add {missed} to `files`")
+            };
+            return Err(failed(
+                NAME,
+                format!(
+                    "`{file}` does not reach every file it matches in a folder given to the run \
+                     as an input, which is a link; {instead}"
+                ),
+            ));
         }
         Ok(())
     }
@@ -526,15 +533,25 @@ mod tests {
         for link in ["data/given", "data/planted"] {
             symlink(&parts, dir.path().join(link)).unwrap();
         }
+        let more = outside.path().join("more");
+        std::fs::create_dir(&more).unwrap();
+        std::fs::write(more.join("m.json"), "{}").unwrap();
+        std::fs::write(parts.join("p.json"), "{}").unwrap();
+        symlink(&more, dir.path().join("data/more")).unwrap();
         let inputs = Manifest::from_yaml_str(
             "name: p\ninputs:\n  given:\n    path: data/given/\n    kind: directory\n  \
+             more:\n    path: data/more/\n    kind: directory\n  \
              planted:\n    path: data/planted/\n    kind: directory\nsteps:\n  - name: s\n    \
              command: echo ok\n",
         )
         .unwrap()
         .inputs;
-        let made = crate::subflow::record_staged_entry(&dir.path().join("data/given")).unwrap();
-        let made = BTreeMap::from([("given".to_string(), made)]);
+        let made = ["given", "more"].map(|slot| {
+            let link = dir.path().join("data").join(slot);
+            let made = crate::subflow::record_staged_entry(&link).unwrap();
+            (slot.to_string(), made)
+        });
+        let made = BTreeMap::from(made);
         crate::subflow::write_staged_inputs(dir.path(), &made).unwrap();
 
         let members = |files: &str| {
@@ -557,6 +574,10 @@ mod tests {
                 "'*/*/*.csv', data/given/a.csv",
                 vec!["data/given/a.csv", "out/deep/c.csv"],
             ),
+            (
+                "'data/given/*.json', 'data/more/*.json'",
+                vec!["data/given/p.json", "data/more/m.json"],
+            ),
             // Nothing in the input would match, so nothing is missed.
             ("'**/*.md'", vec!["README.md"]),
         ] {
@@ -568,7 +589,10 @@ mod tests {
             ("'data/given/*.txt'", "outside"),
             ("data/given", "data/given/**"),
             ("'*/*/*.csv'", "add `data/given/*.csv`"),
-            ("'data/**'", "put `data/given/**` in its place"),
+            (
+                "'data/*/*.json'",
+                "put `data/given/*.json` and `data/more/*.json` in its place",
+            ),
         ] {
             let refused = members(files).unwrap_err();
             assert!(refused.contains(why), "{files}: {refused}");
