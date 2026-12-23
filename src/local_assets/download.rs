@@ -76,8 +76,9 @@ pub(crate) enum DownloadEvent {
 }
 
 /// Disk space required before starting a transfer for `source`:
-/// - `Archive`: `download_bytes + unpacked_bytes` (archive is deleted once extracted,
-///   so peak disk usage is both together), plus a safety margin.
+/// - `Archive` and `Archives`: `unpacked_bytes` plus the `download_bytes` of the largest
+///   single archive (each is deleted once extracted, before the next is fetched), plus a
+///   safety margin.
 /// - `Files`: `unpacked_bytes` plus a safety margin.
 pub(crate) fn required_disk_bytes(source: &PackSource) -> u64 {
     let base = match source {
