@@ -106,7 +106,7 @@ const WRITE_COLUMNAR: &str = "write-columnar";
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
 /// `lake_descriptor`, `reconcile` and `opendal_fetch`, and `libpostal` only running
 /// `parse_international_address`.
-const OPERATORS: [&str; 23] = [
+const OPERATORS: [&str; 25] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -114,6 +114,8 @@ const OPERATORS: [&str; 23] = [
     "frictionless_validate",
     "splink",
     "ydf",
+    "mlp_train",
+    "rules",
     "dlt",
     "umap_project",
     "text_embed",
@@ -138,7 +140,7 @@ const OPERATORS: [&str; 23] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 20] = [
+const EXPLORER_OPERATORS: [&str; 22] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
@@ -148,6 +150,8 @@ const EXPLORER_OPERATORS: [&str; 20] = [
     "frictionless_validate",
     "splink",
     "ydf",
+    "mlp_train",
+    "rules",
     "dlt",
     "umap_project",
     "text_embed",

@@ -11,6 +11,8 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **A new operator, `mlp_train@1`, trains a small neural network with scikit-learn.** It learns a class or a number from the columns of a Parquet file, with the layer sizes, activation, solver, seed and validation split the step gives, and saves the network to a directory with a record of the library and version that trained it. The saved network loads without running code from the file. With `out` it also writes predictions for the training table or another. Two runs with one seed give the same predictions.
+- **A new operator, `rules@1`, finds rules that describe a labelled group.** It learns a set of rules with RIPPER (`ripper`, the default) or searches for the best subgroups (`subgroups`), and writes one row per rule: the condition as SQL to paste into a `WHERE`, the rows it covers, and its support, precision, recall, lift and quality.
 - **arc splits names, phone numbers and addresses into columns, and matches names to a reference service.** One SQL operation and three operators:
   - **`parse-address`** splits United States addresses into street number, street name, unit, city, state, ZIP code and nine other parts, with DuckDB's `us_address_standardizer` extension.
   - **`parse_international_address@1`** splits addresses from any country with libpostal. Its model is the first downloaded asset pack arc offers: 763 MB to download and 1.9 GB on disk, fetched once for the machine, and `arc run --preflight-assets` says so before anything starts.

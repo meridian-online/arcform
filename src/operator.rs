@@ -35,6 +35,7 @@ mod ducklake_publish;
 mod ducklake_write;
 mod encrypt_column;
 mod lake_descriptor;
+mod mlp_train;
 #[cfg(debug_assertions)]
 mod pack_probe;
 mod parse_international_address;
@@ -43,6 +44,7 @@ mod standardise_contact;
 // Only its test reads it: the generated README sections are checked, not built.
 #[cfg(test)]
 mod reference;
+mod rules;
 mod run_protocol;
 pub(crate) use run_protocol::RunProtocolConfig;
 #[cfg(test)]
@@ -338,6 +340,8 @@ static FINETYPE_VALIDATE: FinetypeValidate = FinetypeValidate;
 static FRICTIONLESS_VALIDATE: FrictionlessValidate = FrictionlessValidate;
 static SPLINK: Splink = Splink;
 static YDF: Ydf = Ydf;
+static MLP_TRAIN: mlp_train::MlpTrain = mlp_train::MlpTrain;
+static RULES: rules::Rules = rules::Rules;
 static DLT: Dlt = Dlt;
 static UMAP_PROJECT: UmapProject = UmapProject;
 static TEXT_EMBED: TextEmbed = TextEmbed;
@@ -376,6 +380,8 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &FRICTIONLESS_VALIDATE,
         &SPLINK,
         &YDF,
+        &MLP_TRAIN,
+        &RULES,
         &DLT,
         &UMAP_PROJECT,
         &TEXT_EMBED,
@@ -524,7 +530,9 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         | "encrypt_column"
         | "standardise_contact"
         | "parse_international_address" => Some("shape"),
-        "splink" | "ydf" | "umap_project" | "text_embed" | "reconcile" => Some("model"),
+        "splink" | "ydf" | "mlp_train" | "rules" | "umap_project" | "text_embed" | "reconcile" => {
+            Some("model")
+        }
         "parquet_export"
         | "datapackage_describe"
         | "finetype_validate"
@@ -858,6 +866,40 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "model": { "type": "string", "description": "A directory the trained model is saved to, in YDF's own format, which YDF's tools read. Replaced on every run, so it must be absent, empty or a YDF model already; the step refuses to replace any other directory. YDF's saved files differ in their bytes from run to run even when the model is the same, so a step reading the directory re-runs after every training." }
             }),
             &["train", "label", "out"],
+        ),
+        "mlp_train" => object(
+            json!({
+                "train": { "type": "string", "description": "The Parquet file the network is trained on, relative to the protocol directory." },
+                "label": { "type": "string", "description": "The column the network learns to predict. A training row with a NULL label is refused: filter it out in a SQL step first." },
+                "model": { "type": "string", "description": "The directory the trained network is saved to, as `model.skops` (the fitted scikit-learn pipeline, which `skops.io.load` reads back without running code from the file) and `model.json` (the library and version that trained it, the SHA-256 of `model.skops`, the features, and how training went). Replaced on every run, so it must be absent, empty or a model this step saved already; the step refuses to replace any other directory. The saved files differ in their bytes from run to run even when the network is the same, so a step reading the directory re-runs after every training." },
+                "task": { "type": "string", "enum": mlp_train::TASKS, "default": "classification", "description": "What the label is. `classification`: a class, held as text, an integer or a boolean, and the prediction is the most probable class. `regression`: a number, and the prediction is a number." },
+                "features": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The columns the network learns from. Leave it out to learn from every column of `train` but the label, which includes an id column if the table has one; name the features to leave such a column out. Each is a number, a boolean or text. Numbers are scaled to mean 0 and variance 1, and each value of a text column becomes an input of its own, up to 1,000 values. A NULL is refused: fill or filter it in a SQL step first." },
+                "hidden_layers": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1, "description": "How many units each hidden layer has, from the input side: `[64, 32]` is a layer of 64, then one of 32. Unset, one layer of 100." },
+                "activation": { "type": "string", "enum": mlp_train::ACTIVATIONS, "default": "relu", "description": "How a hidden unit responds to its input." },
+                "solver": { "type": "string", "enum": mlp_train::SOLVERS, "default": "adam", "description": "How the weights are found. `adam`: gradient descent that sets its own step sizes. `sgd`: plain stochastic gradient descent. `lbfgs`: a method that uses every row at once, often the best on a small table and slow on a large one." },
+                "max_iter": { "type": "integer", "minimum": 1, "default": 200, "description": "The most passes training makes over the rows, or, for `lbfgs`, the most iterations. Training that uses them all prints a line saying so." },
+                "validation_fraction": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1, "description": "The share of the training rows held back to decide when to stop: training ends once the score on them stops improving, and the best network is kept. `model.json` records that score: the share classified correctly, or R squared for a regression. Unset, every row is trained on. Refused with `lbfgs`." },
+                "seed": { "type": "integer", "minimum": 0, "exclusiveMaximum": 4294967296u64, "default": 123456, "description": "The random seed for the starting weights, the order rows are visited in and the rows held back. The same seed and the same rows in the same order train the same network: training runs on one thread." },
+                "score": { "type": "string", "description": "The Parquet file the network is applied to, relative to the protocol directory. Unset, the training table is scored. It needs every feature, with the same types; it need not hold the label. Needs `out`." },
+                "out": { "type": "string", "description": "The Parquet file predictions are written to: every row and column of the scored table, in the file's order, plus the prediction column, and for classification `<prediction column>_probability`, the probability of the predicted class. Unset, the step only trains and saves. Two runs on the same inputs and seed write the same bytes." },
+                "prediction_column": { "type": "string", "default": "prediction", "description": "The name of the prediction column in `out`. The prediction has the label's type for classification and is DOUBLE for regression. Refused when the scored table already has the column. Needs `out`." }
+            }),
+            &["train", "label", "model"],
+        ),
+        "rules" => object(
+            json!({
+                "input": { "type": "string", "description": "The Parquet file the rules describe, relative to the protocol directory." },
+                "label": { "type": "string", "description": "The column that marks the group: text, an integer or a boolean. A row with a NULL label is refused: filter it out in a SQL step first." },
+                "positive": { "type": "string", "description": "The value of `label` that rows in the group hold, as text: quote a number or a boolean (`\"1\"`, `\"true\"`)." },
+                "method": { "type": "string", "enum": rules::METHODS, "default": "ripper", "description": "How rules are found. `ripper`: a short set of rules that together pick out the group, by RIPPER rule induction. `subgroups`: the single descriptions under which the group is most over-represented, each ranked by itself, by an exhaustive subgroup search." },
+                "features": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The columns a rule may test. Leave it out for every column of `input` but the label. Each is a number, a boolean, or text with at most 100 different values. `ripper` refuses a NULL; `subgroups` can test for one." },
+                "max_rules": { "type": "integer", "minimum": 1, "description": "The most rules to write. Unset, `ripper` stops when another rule would not help, and `subgroups` writes 10." },
+                "max_conditions": { "type": "integer", "minimum": 1, "description": "The most columns one rule tests. Unset, `ripper` has no limit and `subgroups` takes 3. The subgroup search grows steeply with it." },
+                "bins": { "type": "integer", "minimum": 2, "default": 10, "description": "How many ranges a number is cut into, each holding about as many rows as its repeated values allow. A column with no more different values than this is tested value by value." },
+                "seed": { "type": "integer", "minimum": 0, "default": 123456, "description": "The random seed for the rows `ripper` holds back to prune its rules. The same seed and the same rows in the same order find the same rules. `subgroups` draws nothing at random, so the seed does not change it." },
+                "out": { "type": "string", "description": "The Parquet file rules are written to, one row for each: `rule` (its number, from 1), `condition` (the rule as a DuckDB SQL condition over the columns of `input`), `rows` (how many it covers), `positives` (how many of those are in the group), `support` (`rows` as a share of the table), `precision` (`positives` as a share of `rows`), `recall` (`positives` as a share of the group), `lift` (`precision` over the group's share of the table) and `quality` (weighted relative accuracy: `support` times `precision` less the group's share). `ripper`'s rules are in the order it learned them and `subgroups`' best first. No rule found writes no rows." }
+            }),
+            &["input", "label", "positive", "out"],
         ),
         "dlt" => object(
             json!({
@@ -1306,9 +1348,10 @@ use serde_json::Value as Json;
 ///
 /// This is not a general JSON Schema validator. It reads the keywords the
 /// operator schemas use and no others: `type` (`object`, `array`, `string`,
-/// `integer`, `number`), `enum`, `properties`, `required`, `additionalProperties`
-/// (`false` or a schema), `items`, `minItems`, `minProperties`, `minimum`,
-/// `exclusiveMaximum` and `pattern`. A keyword it does not read (`default`,
+/// `integer`, `number`, `boolean`), `enum`, `properties`, `required`,
+/// `additionalProperties` (`false` or a schema), `items`, `minItems`,
+/// `minProperties`, `minimum`, `exclusiveMinimum`, `exclusiveMaximum`, `pattern`
+/// and `oneOf`. A keyword it does not read (`default`,
 /// `description`, `x-at-most`) is not checked here; the operator's own typed
 /// parse at load stays the gate for those, as the schema's own doc says.
 /// `every_keyword_a_with_schema_uses_is_one_the_check_reads` fails when a schema
@@ -1435,6 +1478,7 @@ const READ_KEYWORDS: &[&str] = &[
     "minItems",
     "minProperties",
     "minimum",
+    "exclusiveMinimum",
     "exclusiveMaximum",
     "pattern",
     "oneOf",
@@ -1515,6 +1559,15 @@ fn check_against(
                 faults,
                 at.to_string(),
                 format!("`{at}` is {value}, below the least, {least}"),
+            );
+        }
+        if let Some(bound) = schema.get("exclusiveMinimum").and_then(Json::as_f64)
+            && number <= bound
+        {
+            push_fault(
+                faults,
+                at.to_string(),
+                format!("`{at}` is {value}, which must be above {bound}"),
             );
         }
         if let Some(bound) = schema.get("exclusiveMaximum").and_then(Json::as_f64)
@@ -2093,6 +2146,124 @@ const DESCRIBED: &[Described] = &[
                 "The trained model, in YDF's own format.",
             ),
         ],
+        sources: &[],
+    },
+    Described {
+        name: "mlp_train",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Trains a small neural network with scikit-learn on a Parquet file, saves it, and writes its predictions when asked.",
+        wraps: &[
+            Wraps {
+                id: "scikit-learn",
+                name: "scikit-learn",
+                url: "https://scikit-learn.org",
+                use_: "Scales the features, trains the multilayer perceptron and applies it.",
+            },
+            Wraps {
+                id: "skops",
+                name: "skops",
+                url: "https://skops.readthedocs.io",
+                use_: "Saves the trained network in a format that loads without running code from the file.",
+            },
+            Wraps {
+                id: "pyarrow",
+                name: "Apache Arrow (pyarrow)",
+                url: "https://arrow.apache.org/docs/python/",
+                use_: "Reads the Parquet inputs and writes the predictions.",
+            },
+        ],
+        example: r#"- name: predict_demand
+  op: mlp_train@1
+  with:
+    train: build/orders_past.parquet
+    label: units_sold
+    task: regression
+    features: [price, weekday, temperature]
+    hidden_layers: [64, 32]
+    validation_fraction: 0.1
+    model: build/demand_network
+    score: build/orders_next.parquet
+    out: build/demand_predictions.parquet
+"#,
+        reads: &[
+            role(
+                "train",
+                "file",
+                "The Parquet file the network is trained on.",
+            ),
+            column_of(
+                "label",
+                "train",
+                "The column the network learns to predict.",
+            ),
+            column_of("features", "train", "The columns the network learns from."),
+            role(
+                "score",
+                "file",
+                "The Parquet file the network is applied to; the training table when unset.",
+            ),
+        ],
+        writes: &[
+            role(
+                "model",
+                "directory",
+                "The trained network, and a record of what trained it.",
+            ),
+            role(
+                "out",
+                "file",
+                "The Parquet file of predictions: the scored rows plus the prediction column.",
+            ),
+        ],
+        sources: &[],
+    },
+    Described {
+        name: "rules",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Finds rules that describe a labelled group in a Parquet file, by RIPPER or subgroup discovery, and writes one row per rule.",
+        wraps: &[
+            Wraps {
+                id: "wittgenstein",
+                name: "wittgenstein",
+                url: "https://github.com/imoscovitz/wittgenstein",
+                use_: "Learns the set of rules for `ripper`.",
+            },
+            Wraps {
+                id: "pysubgroup",
+                name: "pysubgroup",
+                url: "https://github.com/flemmerich/pysubgroup",
+                use_: "Searches for the best descriptions for `subgroups`.",
+            },
+            Wraps {
+                id: "pyarrow",
+                name: "Apache Arrow (pyarrow)",
+                url: "https://arrow.apache.org/docs/python/",
+                use_: "Reads the Parquet input and writes the rules.",
+            },
+        ],
+        example: r#"- name: describe_churn
+  op: rules@1
+  with:
+    input: build/customers.parquet
+    label: churned
+    positive: "true"
+    method: subgroups
+    features: [plan, tenure_months, support_calls]
+    max_conditions: 2
+    out: build/churn_rules.parquet
+"#,
+        reads: &[
+            role("input", "file", "The Parquet file the rules describe."),
+            column_of("label", "input", "The column that marks the group."),
+            column_of("features", "input", "The columns a rule may test."),
+        ],
+        writes: &[role(
+            "out",
+            "file",
+            "The Parquet file of rules, one row for each.",
+        )],
         sources: &[],
     },
     Described {
@@ -3043,6 +3214,16 @@ mod with_schema_tests {
         );
         assert_eq!(bounded.len(), 3, "{bounded:?}");
 
+        let fraction = |value: serde_json::Value| {
+            faults(
+                "mlp_train",
+                json!({"train": "t", "label": "l", "model": "m", "validation_fraction": value}),
+            )
+        };
+        assert!(fraction(json!(0.1)).is_empty());
+        assert!(fraction(json!(0))[0].contains("must be above 0"));
+        assert!(fraction(json!(1))[0].contains("must be below 1"));
+
         let pattern = faults(
             "uv",
             json!({"script": "s", "sha256": "xyz", "reads": ["a"], "produces": ["b"], "deps": ["numpy>=1"]}),
@@ -3397,6 +3578,8 @@ mod with_schema_tests {
             "frictionless_validate" => configuration_fields::<FrictionlessValidateConfig>(),
             "splink" => configuration_fields::<SplinkConfig>(),
             "ydf" => configuration_fields::<YdfConfig>(),
+            "mlp_train" => configuration_fields::<mlp_train::MlpTrainConfig>(),
+            "rules" => configuration_fields::<rules::RulesConfig>(),
             "dlt" => configuration_fields::<DltConfig>(),
             "umap_project" => configuration_fields::<UmapProjectConfig>(),
             "text_embed" => configuration_fields::<TextEmbedConfig>(),
@@ -3685,6 +3868,10 @@ mod with_schema_tests {
             Some("array") => {
                 let first = probe(&format!("{key}_0"), &prop["items"]);
                 let mut second = probe(&format!("{key}_1"), &prop["items"]);
+                // Two equal numbers would be refused where a list may not repeat one.
+                if let Some(n) = first.as_i64().filter(|_| first == second) {
+                    second = json!(n + 1);
+                }
                 // Two items built from one object schema would carry equal strings,
                 // which a configuration that keys a list by a field (`inputs`' roles)
                 // refuses as a repeat. The second takes a `_1` suffix wherever its
@@ -3716,12 +3903,30 @@ mod with_schema_tests {
                         .as_array()
                         .map(|keys| keys.iter().skip(1).filter_map(Json::as_str).collect())
                         .unwrap_or_default();
-                    properties(prop)
+                    let mut held: serde_json::Map<_, _> = properties(prop)
                         .into_iter()
                         .filter(|(k, _)| !excluded.contains(&k.as_str()))
                         .map(|(k, p)| (k.clone(), probe(k, p)))
-                        .collect::<serde_json::Map<_, _>>()
-                        .into()
+                        .collect();
+                    // Two keys at one whole number could not be told apart in an argv,
+                    // so a repeat counts up to the next number no key holds.
+                    let mut taken = BTreeSet::new();
+                    for value in held.values_mut() {
+                        let numbers = match value {
+                            Json::Array(items) => items.iter_mut().collect(),
+                            other => vec![other],
+                        };
+                        for number in numbers {
+                            let Some(mut n) = number.as_i64() else {
+                                continue;
+                            };
+                            while !taken.insert(n) {
+                                n += 1;
+                            }
+                            *number = json!(n);
+                        }
+                    }
+                    held.into()
                 }
                 None if key == "source" && prop.get("additionalProperties").is_none() => json!({
                     "client": { "base_url": "https://probe.example/" },
@@ -4391,10 +4596,12 @@ mod with_schema_tests {
     }
 
     /// The operators that run a frozen Python script.
-    const SCRIPT_OPERATORS: [&str; 6] = [
+    const SCRIPT_OPERATORS: [&str; 8] = [
         "frictionless_validate",
         "splink",
         "ydf",
+        "mlp_train",
+        "rules",
         "dlt",
         "umap_project",
         "text_embed",
@@ -4422,6 +4629,8 @@ mod with_schema_tests {
                 cfg.validate()?;
                 ydf_invocation(&cfg, dir)
             }
+            "mlp_train" => mlp_train::invocation(&mlp_train::MlpTrainConfig::parse(with)?, dir),
+            "rules" => rules::invocation(&rules::RulesConfig::parse(with)?, dir),
             "dlt" => {
                 let cfg = DltConfig::parse(with)?;
                 let auth_file = cfg.auth.as_ref().map(|_| dir.join("probe_auth.json"));
@@ -4671,8 +4880,13 @@ mod with_schema_tests {
         let mut current = None;
         for argument in tail {
             if argument.starts_with("--") {
-                passed.entry(argument.clone()).or_default();
-                current = Some(argument);
+                // `--flag=value` carries its one value with it.
+                let (flag, value) = match argument.split_once('=') {
+                    Some((flag, value)) => (flag, Some(value.to_string())),
+                    None => (argument.as_str(), None),
+                };
+                passed.entry(flag.to_string()).or_default().extend(value);
+                current = Some(flag);
             } else if let Some(option) = current {
                 passed.get_mut(option).unwrap().push(argument.clone());
             } else {
@@ -5935,6 +6149,8 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "frictionless_validate" => read_as::<FrictionlessValidateConfig>(with),
             "splink" => read_as::<SplinkConfig>(with),
             "ydf" => read_as::<YdfConfig>(with),
+            "mlp_train" => read_as::<mlp_train::MlpTrainConfig>(with),
+            "rules" => read_as::<rules::RulesConfig>(with),
             "dlt" => read_as::<DltConfig>(with),
             "umap_project" => read_as::<UmapProjectConfig>(with),
             "text_embed" => read_as::<TextEmbedConfig>(with),
@@ -11060,6 +11276,42 @@ fn ydf_invocation(cfg: &YdfConfig, dir: &Path) -> Result<Vec<String>> {
     Ok(uv_run_args(&script.to_string_lossy(), &extra))
 }
 
+/// Refuse an empty `label`, and `features` that name nothing, one column twice or the
+/// label itself.
+fn refuse_label_and_features(op: &str, label: &str, features: Option<&[String]>) -> Result<()> {
+    let refuse = |why: String| Err(Error::ManifestValidation(format!("{op}: {why}")));
+    if label.is_empty() {
+        return refuse("`label` is empty".to_string());
+    }
+    let Some(features) = features else {
+        return Ok(());
+    };
+    if features.is_empty() {
+        return refuse(
+            "`features` is empty; leave it out to use every column but the label".to_string(),
+        );
+    }
+    for (at, feature) in features.iter().enumerate() {
+        if feature == label {
+            return refuse(format!(
+                "feature {feature:?} is the label, which cannot explain itself"
+            ));
+        }
+        if features[..at].contains(feature) {
+            return refuse(format!("feature {feature:?} is named more than once"));
+        }
+    }
+    Ok(())
+}
+
+/// The refusal of a write that a symbolic link carries out of the Protocol's folder.
+fn write_leaves_protocol(op: &str, key: &str, path: &str) -> Error {
+    Error::ManifestValidation(format!(
+        "{op}: `{key}: {path}` resolves outside the Protocol's folder through a symbolic link, \
+         and the step writes only inside it"
+    ))
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // dlt (ingress) — page one resource of a REST API through dlt's `rest_api` source
 // and write its records as sorted JSON Lines.
@@ -12832,7 +13084,7 @@ impl Operator for Uv {
 mod tests {
     use super::*;
 
-    fn test_ctx<'a>(dir: &'a Path, env: &'a HashMap<String, String>) -> OpContext<'a> {
+    pub(super) fn test_ctx<'a>(dir: &'a Path, env: &'a HashMap<String, String>) -> OpContext<'a> {
         static EMPTY_SECRETS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
             std::sync::OnceLock::new();
         OpContext {
@@ -15695,6 +15947,28 @@ out: build/records.jsonl
                         YDF_CACHE_DIR,
                     )
                 }
+                "mlp_train" => {
+                    let with: Value =
+                        serde_yaml::from_str("train: in.parquet\nlabel: kind\nmodel: net").unwrap();
+                    (
+                        mlp_train::MlpTrain
+                            .run(&with, &ctx)
+                            .expect_err("a script cache that cannot be written must stop the step"),
+                        mlp_train::CACHE_DIR,
+                    )
+                }
+                "rules" => {
+                    let with: Value = serde_yaml::from_str(
+                        "input: in.parquet\nlabel: kind\npositive: a\nout: out.parquet",
+                    )
+                    .unwrap();
+                    (
+                        rules::Rules
+                            .run(&with, &ctx)
+                            .expect_err("a script cache that cannot be written must stop the step"),
+                        rules::CACHE_DIR,
+                    )
+                }
                 "dlt" => {
                     let with: Value = serde_yaml::from_str(
                         "source: {client: {base_url: 'https://api.example.org/'}, resources: [r]}\nout: out.jsonl",
@@ -15743,6 +16017,8 @@ out: build/records.jsonl
             ("text_embed", TEXT_EMBED_CACHE_DIR, "text_embed.py"),
             ("splink", SPLINK_CACHE_DIR, "splink.py"),
             ("ydf", YDF_CACHE_DIR, YDF_SCRIPT_FILE),
+            ("mlp_train", mlp_train::CACHE_DIR, "mlp_train.py"),
+            ("rules", rules::CACHE_DIR, "rules.py"),
             ("dlt", DLT_CACHE_DIR, DLT_SCRIPT_FILE),
             (
                 "frictionless_validate",

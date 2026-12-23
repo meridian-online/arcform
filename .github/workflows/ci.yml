@@ -88,6 +88,13 @@ jobs:
       # here with the standard library alone.
       - name: ydf tests
         run: python3 operators/ydf/test_ydf.py
+      # mlp_train.py and rules.py import scikit-learn and the rule libraries inside
+      # `run()`, so their refusals, what a saved network may replace and how a rule is
+      # written as SQL are tested here with the standard library alone.
+      - name: mlp_train tests
+        run: python3 operators/mlp_train/test_mlp_train.py
+      - name: rules tests
+        run: python3 operators/rules/test_rules.py
       # rest_fetch.py, the dlt operator's script, likewise imports dlt inside `fetch()`,
       # so its refusals and its canonical, atomic write are tested here with the
       # standard library alone.
@@ -450,6 +457,15 @@ jobs:
       - name: ydf end to end
         run: uv run operators/ydf/test_ydf_e2e.py
 
+      # `mlp_train@1` and `rules@1` end to end, on tables scikit-learn ships. They pin
+      # what the stdlib suites cannot reach: that each gives the answer its library gives
+      # on the same data, that two runs with one seed agree, that a saved network loads
+      # back, and that DuckDB counts the rows each rule's condition says it covers.
+      - name: mlp_train end to end
+        run: uv run operators/mlp_train/test_mlp_train_e2e.py
+      - name: rules end to end
+        run: uv run operators/rules/test_rules_e2e.py
+
       # `dlt@1` end to end: the script pages a local three-page API through dlt under
       # `uv`, which the `operators` job has none of. It pins what the stdlib suite cannot
       # reach: that bracketed query keys reach the request unchanged, that following
@@ -468,6 +484,10 @@ jobs:
       # directory, where a script named for its package would import itself.
       - name: ydf through arc
         run: cargo test --workspace --test ydf -- --include-ignored
+
+      # `mlp_train@1` and `rules@1` driven through `arc run`, for the same reason.
+      - name: mlp_train and rules through arc
+        run: cargo test --workspace --test mlp_rules -- --include-ignored
 
       # `frictionless_validate@1` end to end: real Frictionless validation under `uv`
       # (both standalone and driven through `arc run`).
