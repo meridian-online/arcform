@@ -181,26 +181,31 @@ fn name_parts(raw: Option<&str>) -> Vec<duckdb::types::Value> {
     ]
 }
 
-/// `title` with each abbreviation ending in a full stop, such as `DR.`, `Pfc.` or `revd.`,
-/// written as the crate writes it without one: `Dr.`, `PFC` and `Rev.`. The crate keeps a
+/// `title` with each abbreviation ending in a full stop, such as `DR.`, `Pfc.` or `MSgt.`,
+/// written as the crate writes it without one: `Dr.`, `PFC` and `MSgt`. The crate keeps a
 /// title with a full stop as it came, which would give one title several spellings. A word
-/// with capitals inside it, such as `LtCol.` or `H.E.`, stays as it is.
+/// it does not know keeps any capitals inside it, and initials such as `H.E.` stay as they are.
 fn one_way_title(title: &str) -> String {
     let word = |word: &str| match word.strip_suffix('.') {
-        Some(letters)
-            if letters.len() > 1
-                && letters.chars().all(|c| c.is_ascii_alphabetic())
-                && (letters[1..] == letters[1..].to_ascii_uppercase()
-                    || letters[1..] == letters[1..].to_ascii_lowercase()) =>
-        {
-            let bare = format!(
-                "{}{}",
-                letters[..1].to_ascii_uppercase(),
-                letters[1..].to_ascii_lowercase()
-            );
-            human_name::Name::parse(&format!("{bare} Jane Smith"))
-                .and_then(|name| name.honorific_prefix().map(str::to_string))
-                .unwrap_or_else(|| format!("{bare}."))
+        Some(letters) if letters.len() > 1 && letters.chars().all(|c| c.is_ascii_alphabetic()) => {
+            let capitals = letters.to_ascii_uppercase();
+            let small = letters.to_ascii_lowercase();
+            let capitalised = format!("{}{}", &capitals[..1], &small[1..]);
+            // The crate knows some titles only capitalised and others only in capitals, and
+            // gives back a word it does not know unchanged.
+            let known = [&capitalised, &capitals].into_iter().find_map(|bare| {
+                human_name::Name::parse(&format!("{bare} Jane Smith"))?
+                    .honorific_prefix()
+                    .filter(|title| title != bare)
+                    .map(str::to_string)
+            });
+            known.unwrap_or_else(|| {
+                if letters[1..] == small[1..] || letters == capitals {
+                    format!("{capitalised}.")
+                } else {
+                    word.to_string()
+                }
+            })
         }
         _ => word.to_string(),
     };
@@ -457,7 +462,11 @@ mod tests {
             ("dr.", "Dr."),
             ("Dr.", "Dr."),
             ("LT. COL.", "Lt. Col."),
-            ("LtCol.", "LtCol."),
+            ("LtCol.", "Lt. Col."),
+            ("MSgt.", "MSgt"),
+            ("MSGT.", "MSgt"),
+            ("CCMSGT.", "CCM"),
+            ("Sir.", "Sir"),
             ("H.E.", "H.E."),
             ("Miss", "Miss"),
         ] {
