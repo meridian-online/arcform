@@ -88,6 +88,10 @@ jobs:
       # here with the standard library alone.
       - name: ydf tests
         run: python3 operators/ydf/test_ydf.py
+      # ydf_apply.py is the same shape: its refusals and its reading of a raw prediction
+      # are tested here with the standard library alone.
+      - name: ydf_apply tests
+        run: python3 operators/ydf_apply/test_ydf_apply.py
       # rest_fetch.py, the dlt operator's script, likewise imports dlt inside `fetch()`,
       # so its refusals and its canonical, atomic write are tested here with the
       # standard library alone.
@@ -394,6 +398,7 @@ jobs:
           cargo test --workspace --test arc_test -- --include-ignored a_table_fixture_in_an_xlsx_file
           cargo test --workspace --test extension_operations -- --include-ignored
           cargo test --workspace --test sink_operations -- --include-ignored
+          cargo test --workspace --test ml_operations -- --include-ignored
           cargo test --workspace --lib inspect::tests -- --include-ignored
           cargo test --workspace --test connections -- --include-ignored
 
@@ -448,6 +453,11 @@ jobs:
       - name: ydf end to end
         run: uv run operators/ydf/test_ydf_e2e.py
 
+      # `ydf_apply@1` end to end: a model `ydf@1` saved, loaded in another process,
+      # gives the predictions the step that trained it gave.
+      - name: ydf_apply end to end
+        run: uv run operators/ydf_apply/test_ydf_apply_e2e.py
+
       # `dlt@1` end to end: the script pages a local three-page API through dlt under
       # `uv`, which the `operators` job has none of. It pins what the stdlib suite cannot
       # reach: that bracketed query keys reach the request unchanged, that following
@@ -462,7 +472,7 @@ jobs:
       - name: splink through arc
         run: cargo test --workspace --test splink -- --include-ignored
 
-      # `ydf@1` driven through `arc run`, from the script materialised in the temp
+      # `ydf@1`, then `ydf_apply@1` on the model it saved, driven through `arc run`, from the script materialised in the temp
       # directory, where a script named for its package would import itself.
       - name: ydf through arc
         run: cargo test --workspace --test ydf -- --include-ignored

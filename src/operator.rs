@@ -35,12 +35,14 @@ mod ducklake_publish;
 mod ducklake_write;
 mod encrypt_column;
 mod lake_descriptor;
+mod model_store;
 #[cfg(debug_assertions)]
 mod pack_probe;
 // Only its test reads it: the generated README sections are checked, not built.
 #[cfg(test)]
 mod reference;
 mod run_protocol;
+mod ydf_apply;
 pub(crate) use run_protocol::RunProtocolConfig;
 #[cfg(test)]
 pub(crate) use run_protocol::test_run_hook;
@@ -335,6 +337,8 @@ static FINETYPE_VALIDATE: FinetypeValidate = FinetypeValidate;
 static FRICTIONLESS_VALIDATE: FrictionlessValidate = FrictionlessValidate;
 static SPLINK: Splink = Splink;
 static YDF: Ydf = Ydf;
+static YDF_APPLY: ydf_apply::YdfApply = ydf_apply::YdfApply;
+static MODEL_STORE: model_store::ModelStore = model_store::ModelStore;
 static DLT: Dlt = Dlt;
 static UMAP_PROJECT: UmapProject = UmapProject;
 static TEXT_EMBED: TextEmbed = TextEmbed;
@@ -368,6 +372,8 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &FRICTIONLESS_VALIDATE,
         &SPLINK,
         &YDF,
+        &YDF_APPLY,
+        &MODEL_STORE,
         &DLT,
         &UMAP_PROJECT,
         &TEXT_EMBED,
@@ -509,7 +515,9 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
     match name {
         "http_fetch" | "opendal_fetch" | "html_link_discover" | "dlt" => Some("acquire"),
         "archive_extract" | "uv" | "convert_charset" | "encrypt_column" => Some("shape"),
-        "splink" | "ydf" | "umap_project" | "text_embed" => Some("model"),
+        "splink" | "ydf" | "ydf_apply" | "model_store" | "umap_project" | "text_embed" => {
+            Some("model")
+        }
         "parquet_export"
         | "datapackage_describe"
         | "finetype_validate"
@@ -836,6 +844,26 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "model": { "type": "string", "description": "A directory the trained model is saved to, in YDF's own format, which YDF's tools read. Replaced on every run, so it must be absent, empty or a YDF model already; the step refuses to replace any other directory. YDF's saved files differ in their bytes from run to run even when the model is the same, so a step reading the directory re-runs after every training." }
             }),
             &["train", "label", "out"],
+        ),
+        "ydf_apply" => object(
+            json!({
+                "model": { "type": "string", "description": "The directory holding the saved model, as the `model` of a `ydf@1` step names it, relative to the protocol directory." },
+                "score": { "type": "string", "description": "The Parquet file the model is applied to, relative to the protocol directory. It needs every feature the model learned from, with a type the model can read, and need not hold the label." },
+                "out": { "type": "string", "description": "The Parquet file predictions are written to: every row and column of `score`, in the file's order, plus the prediction column, and for a classification model `<prediction column>_probability`, the probability of the predicted class." },
+                "prediction_column": { "type": "string", "default": "prediction", "description": "The name of the prediction column in `out`. A class comes back as text, because a YDF model does not keep its label's type; a regression model's prediction is DOUBLE. Refused when the scored table already has the column." }
+            }),
+            &["model", "score", "out"],
+        ),
+        "model_store" => object(
+            json!({
+                "table": { "type": "string", "description": "The model table to save, as `train-linear-model` made it. Set it with `store`." },
+                "store": { "type": "string", "description": "The folder the model is saved to, relative to the protocol directory. It is replaced on every run, so it must be absent, empty or a saved model already; the step refuses to replace any other folder." },
+                "from": { "type": "string", "description": "The folder of a saved model to load. Set it with `into`, `library` and `library_version`." },
+                "into": { "type": "string", "description": "The table the saved model is loaded into, which `apply-model` reads." },
+                "library": { "type": "string", "description": "The library the loaded model must have been trained with, as the model table's `library` column names it: `duckdb`, `mlpack` or `stats_duck`. The step refuses a model of another." },
+                "library_version": { "type": "string", "description": "The version of `library` the loaded model must have been trained with, as the model table's `library_version` column holds it. The step refuses a model of another version." }
+            }),
+            &[],
         ),
         "dlt" => object(
             json!({
@@ -1959,6 +1987,76 @@ const DESCRIBED: &[Described] = &[
                 "directory",
                 "The trained model, in YDF's own format.",
             ),
+        ],
+        sources: &[],
+    },
+    Described {
+        name: "ydf_apply",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Scores a Parquet file with a decision forest that `ydf` saved, without its training data.",
+        wraps: &[
+            Wraps {
+                id: "ydf",
+                name: "YDF (Yggdrasil Decision Forests)",
+                url: "https://ydf.readthedocs.io",
+                use_: "Loads the saved model and applies it.",
+            },
+            Wraps {
+                id: "pyarrow",
+                name: "Apache Arrow (pyarrow)",
+                url: "https://arrow.apache.org/docs/python/",
+                use_: "Reads the Parquet input and writes the predictions.",
+            },
+        ],
+        example: r#"- name: score_new_customers
+  op: ydf_apply@1
+  with:
+    model: build/churn_model
+    score: build/customers_new.parquet
+    out: build/churn_new.parquet
+"#,
+        reads: &[
+            role(
+                "model",
+                "directory",
+                "The directory holding the saved model.",
+            ),
+            role("score", "file", "The Parquet file the model is applied to."),
+        ],
+        writes: &[role(
+            "out",
+            "file",
+            "The Parquet file of predictions: the scored rows plus the prediction column.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "model_store",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Saves a trained model table to a folder, or loads one back, refusing a model of another library or version.",
+        wraps: &[Wraps {
+            id: "duckdb",
+            name: "DuckDB",
+            url: "https://duckdb.org",
+            use_: "Writes the model table to a Parquet file and reads it back.",
+        }],
+        example: r#"- name: load_churn_model
+  op: model_store@1
+  with:
+    from: models/churn
+    into: churn_model
+    library: stats_duck
+    library_version: v0.9.1
+"#,
+        reads: &[
+            role("table", "table", "The model table to save."),
+            role("from", "directory", "The folder of a saved model to load."),
+        ],
+        writes: &[
+            role("store", "directory", "The folder the model is saved to."),
+            role("into", "table", "The table the saved model is loaded into."),
         ],
         sources: &[],
     },
@@ -3105,6 +3203,8 @@ mod with_schema_tests {
             "frictionless_validate" => configuration_fields::<FrictionlessValidateConfig>(),
             "splink" => configuration_fields::<SplinkConfig>(),
             "ydf" => configuration_fields::<YdfConfig>(),
+            "ydf_apply" => configuration_fields::<ydf_apply::YdfApplyConfig>(),
+            "model_store" => configuration_fields::<model_store::ModelStoreConfig>(),
             "dlt" => configuration_fields::<DltConfig>(),
             "umap_project" => configuration_fields::<UmapProjectConfig>(),
             "text_embed" => configuration_fields::<TextEmbedConfig>(),
@@ -4092,10 +4192,11 @@ mod with_schema_tests {
     }
 
     /// The operators that run a frozen Python script.
-    const SCRIPT_OPERATORS: [&str; 6] = [
+    const SCRIPT_OPERATORS: [&str; 7] = [
         "frictionless_validate",
         "splink",
         "ydf",
+        "ydf_apply",
         "dlt",
         "umap_project",
         "text_embed",
@@ -4123,6 +4224,7 @@ mod with_schema_tests {
                 cfg.validate()?;
                 ydf_invocation(&cfg, dir)
             }
+            "ydf_apply" => ydf_apply::invocation(&ydf_apply::YdfApplyConfig::parse(with)?, dir),
             "dlt" => {
                 let cfg = DltConfig::parse(with)?;
                 let auth_file = cfg.auth.as_ref().map(|_| dir.join("probe_auth.json"));
@@ -5636,6 +5738,8 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "frictionless_validate" => read_as::<FrictionlessValidateConfig>(with),
             "splink" => read_as::<SplinkConfig>(with),
             "ydf" => read_as::<YdfConfig>(with),
+            "ydf_apply" => read_as::<ydf_apply::YdfApplyConfig>(with),
+            "model_store" => read_as::<model_store::ModelStoreConfig>(with),
             "dlt" => read_as::<DltConfig>(with),
             "umap_project" => read_as::<UmapProjectConfig>(with),
             "text_embed" => read_as::<TextEmbedConfig>(with),
@@ -5870,6 +5974,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "run_protocol" => run_protocol::plan(&with, dir).map_err(refused)?,
             "convert_charset" => convert_charset::plan(&with).map_err(refused)?,
             "encrypt_column" => encrypt_column::plan(&with).map_err(refused)?,
+            "model_store" => model_store::plan(&with).map_err(refused)?,
             other => panic!(
                 "operator `{other}` is in the catalogue, but plan_of does not build its plan \
                  — add it there"
@@ -12523,7 +12628,7 @@ impl Operator for Uv {
 mod tests {
     use super::*;
 
-    fn test_ctx<'a>(dir: &'a Path, env: &'a HashMap<String, String>) -> OpContext<'a> {
+    pub(super) fn test_ctx<'a>(dir: &'a Path, env: &'a HashMap<String, String>) -> OpContext<'a> {
         static EMPTY_SECRETS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
             std::sync::OnceLock::new();
         OpContext {
@@ -15386,6 +15491,17 @@ out: build/records.jsonl
                         YDF_CACHE_DIR,
                     )
                 }
+                "ydf_apply" => {
+                    let with: Value =
+                        serde_yaml::from_str("model: m\nscore: in.parquet\nout: out.parquet")
+                            .unwrap();
+                    (
+                        ydf_apply::YdfApply
+                            .run(&with, &ctx)
+                            .expect_err("a script cache that cannot be written must stop the step"),
+                        ydf_apply::CACHE_DIR,
+                    )
+                }
                 "dlt" => {
                     let with: Value = serde_yaml::from_str(
                         "source: {client: {base_url: 'https://api.example.org/'}, resources: [r]}\nout: out.jsonl",
@@ -15434,6 +15550,7 @@ out: build/records.jsonl
             ("text_embed", TEXT_EMBED_CACHE_DIR, "text_embed.py"),
             ("splink", SPLINK_CACHE_DIR, "splink.py"),
             ("ydf", YDF_CACHE_DIR, YDF_SCRIPT_FILE),
+            ("ydf_apply", ydf_apply::CACHE_DIR, "ydf_apply.py"),
             ("dlt", DLT_CACHE_DIR, DLT_SCRIPT_FILE),
             (
                 "frictionless_validate",

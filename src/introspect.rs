@@ -85,6 +85,11 @@ pub struct SqlAssets {
     pub(crate) through_connections: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// The in-memory database a `train-linear-model` step attaches for `mlpack` to work in,
+/// and detaches at its end. Its tables are gone before the next step, so they are no
+/// asset of the Protocol, and a call given only their names leaves nothing unread.
+const SCRATCH_DATABASE: &str = "__arc_mlpack";
+
 /// How a statement's table names are recorded: against the Protocol's connections, and
 /// whether a table keeps every part of its name.
 #[derive(Debug, Clone, Copy)]
@@ -123,6 +128,7 @@ impl<'a> Naming<'a> {
         {
             return TableAsset::on_connection(target, lowered.join("."));
         }
+        let scratch = lowered.len() >= 2 && lowered[0] == SCRATCH_DATABASE;
         let name = if self.whole_names {
             lowered.join(".")
         } else {
@@ -132,6 +138,7 @@ impl<'a> Naming<'a> {
             name,
             kind: AssetKind::Table,
             through: None,
+            scratch,
         }
     }
 
@@ -142,6 +149,7 @@ impl<'a> Naming<'a> {
                 name: String::new(),
                 kind: AssetKind::Table,
                 through: None,
+                scratch: false,
             };
         }
         let parts: Vec<&str> = name
@@ -195,6 +203,8 @@ struct TableAsset {
     /// The connection-qualified table, when `name` is the database file a local
     /// connection reads.
     through: Option<String>,
+    /// Whether it is in [`SCRATCH_DATABASE`], and so not recorded.
+    scratch: bool,
 }
 
 impl TableAsset {
@@ -207,11 +217,13 @@ impl TableAsset {
                 name: qualified,
                 kind: AssetKind::Remote,
                 through: None,
+                scratch: false,
             },
             ConnectionAssetTarget::LocalFile(path) => TableAsset {
                 name: path.clone(),
                 kind: AssetKind::File,
                 through: Some(qualified),
+                scratch: false,
             },
         }
     }
@@ -254,6 +266,9 @@ impl SqlAssets {
 
     /// Record a table the statement reads.
     fn record_table_input(&mut self, table: TableAsset) {
+        if table.scratch {
+            return;
+        }
         self.note_through(&table);
         self.record_input(table.name, table.kind);
     }
@@ -261,6 +276,9 @@ impl SqlAssets {
     /// Record a table the statement writes. A write into a local connection's database
     /// file changes that file, whatever the statement does to the table in it.
     fn record_table_output(&mut self, table: TableAsset, verb: OutputVerb) {
+        if table.scratch {
+            return;
+        }
         self.note_through(&table);
         let verb = if table.kind == AssetKind::File {
             OutputVerb::Change
@@ -273,6 +291,9 @@ impl SqlAssets {
     /// Record a table the statement drops. A drop inside a local connection's database
     /// file changes that file.
     fn record_table_destroyed(&mut self, table: TableAsset) {
+        if table.scratch {
+            return;
+        }
         if table.kind == AssetKind::File {
             self.record_table_output(table, OutputVerb::Change);
         } else {
@@ -1567,6 +1588,18 @@ struct FunctionCall {
     name_is_a_table: bool,
 }
 
+impl FunctionCall {
+    /// Whether every unnamed argument is a string naming a table of [`SCRATCH_DATABASE`].
+    fn names_only_scratch(&self) -> bool {
+        !self.positional.is_empty()
+            && self.positional.iter().all(|arg| {
+                arg.as_deref()
+                    .and_then(|name| name.strip_prefix(SCRATCH_DATABASE))
+                    .is_some_and(|rest| rest.starts_with('.'))
+            })
+    }
+}
+
 /// What a table function call reads, by the same rules whichever reader found it.
 fn record_table_call(call: &FunctionCall, assets: &mut SqlAssets, naming: Naming) {
     if is_file_reader(&call.function) || call.function == "glob" {
@@ -1586,6 +1619,9 @@ fn record_table_call(call: &FunctionCall, assets: &mut SqlAssets, naming: Naming
         // connection: what it reads is on that connection, so the call reads the
         // connection itself, `app_db:`, and is not left unread.
         assets.record_input(format!("{alias}:"), AssetKind::Remote);
+    } else if call.names_only_scratch() {
+        // `mlpack_linear_svm_train('__arc_mlpack.main.features', …)`, as arc writes it: the
+        // tables it names are the step's own, filled by statements arc has read.
     } else if call.names_something {
         // Any other table-valued function whose arguments hold a string or a quoted
         // identifier (an extension's `mlpack_…_train("X", "Y", …)`, `query('…')`): those
@@ -2191,14 +2227,15 @@ fn is_file_reader(fn_name: &str) -> bool {
 
 /// Whether a table-valued function name produces rows with no backing table to
 /// record — a row-generator (`range`, `generate_series`) or a catalog/introspection
-/// function (`duckdb_functions`, `duckdb_tables`, `duckdb_secrets`). Matched
+/// function (`duckdb_extensions`, `duckdb_functions`, `duckdb_tables`, `duckdb_secrets`). Matched
 /// case-insensitively against the fn name that [`object_name_to_string`] already
 /// lowercased. `glob` is not here: it reads a path pattern, handled alongside
 /// [`is_file_reader`] instead.
 fn reads_no_table(fn_name: &str) -> bool {
-    const NO_TABLE: [&str; 5] = [
+    const NO_TABLE: [&str; 6] = [
         "range",
         "generate_series",
+        "duckdb_extensions",
         "duckdb_functions",
         "duckdb_tables",
         "duckdb_secrets",
@@ -3863,6 +3900,7 @@ mod tests {
         for call in [
             "range(3)",
             "generate_series(1, 5)",
+            "duckdb_extensions()",
             "duckdb_functions()",
             "duckdb_tables()",
             "duckdb_secrets()",

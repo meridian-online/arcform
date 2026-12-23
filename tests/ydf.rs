@@ -1,4 +1,5 @@
-//! End to end for the `ydf` operator: a real `arc run` of a one-step Protocol, so the
+//! End to end for the `ydf` and `ydf_apply` operators: a real `arc run` of a Protocol that trains a forest with `ydf` and scores with
+//! `ydf_apply`, so the
 //! whole route is exercised, arc to `uv` to the frozen script to YDF. The unit tests in
 //! `src/operator.rs` read the argv; this is the test that would catch a script that
 //! cannot import `ydf` once arc has put it in the temp directory.
@@ -39,6 +40,12 @@ steps:
       num_trees: 10
       out: build/predicted.parquet
       model: build/kind_model
+  - name: score_again
+    op: ydf_apply@1
+    with:
+      model: build/kind_model
+      score: build/train.parquet
+      out: build/again.parquet
 ";
 
 #[test]
@@ -89,4 +96,18 @@ fn a_protocol_trains_a_forest_and_writes_its_predictions_and_model() {
         "only {right} of 200 rows predicted their own class"
     );
     assert!(dir.join("build/kind_model/header.pb").is_file());
+
+    // The saved model, loaded by a step of its own, gives the same answers.
+    let differing: i64 = conn
+        .query_row(
+            &format!(
+                "SELECT count(*) FROM (FROM read_parquet('{0}/predicted.parquet') \
+                 EXCEPT ALL FROM read_parquet('{0}/again.parquet'))",
+                dir.join("build").display()
+            ),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(differing, 0);
 }

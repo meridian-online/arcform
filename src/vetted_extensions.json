@@ -36,6 +36,14 @@
       "proof": "render a template once per row and once over all rows"
     },
     {
+      "name": "mlpack",
+      "source": "community",
+      "licence": "MIT",
+      "repository": "eddelbuettel/duckdb-mlpack",
+      "duckdb_versions": ["v2.0.1"],
+      "proof": "a softmax regression and a linear SVM trained on the iris data predict the classes scikit-learn does"
+    },
+    {
       "name": "nanoarrow",
       "source": "community",
       "licence": "MIT",
@@ -66,6 +74,14 @@
       "repository": "moj-analytical-services/splink_udfs",
       "duckdb_versions": ["v2.0.0", "v2.0.1"],
       "proof": "names are blocked by the soundex of the surname and compared without diacritics"
+    },
+    {
+      "name": "stats_duck",
+      "source": "community",
+      "licence": "Apache-2.0",
+      "repository": "KoliStat/the-stats-duck",
+      "duckdb_versions": ["v2.0.1"],
+      "proof": "t-tests, a one-way analysis of variance, chi-square tests and regressions give SciPy's and scikit-learn's answers on the iris data"
     },
     {
       "name": "stochastic",
