@@ -37,7 +37,7 @@ Packs named or matched files into a zip, tar or gzipped tar archive.
 
 | Key | Names | Required | Description |
 |---|---|---|---|
-| `dest` | file | yes | The archive written. The same files give the same bytes on every run: each member carries one fixed date (1980-01-01 in a zip, 1970-01-01 in a tar) and permission instead of its own. |
+| `dest` | file | yes | The archive written, byte for byte the same whenever the files are. |
 
 ### Parameters
 

@@ -301,7 +301,9 @@ mod tests {
         };
         let first = shown(0);
         assert_eq!(first[..2], ["1", "100000"]);
-        assert_eq!(first[2].parse::<f64>().unwrap(), 9007199254740992.0);
+        // Shown, a long number is shortened, so this one is read as it is held.
+        let large = back.column("large").unwrap().f64().unwrap();
+        assert_eq!(large.get(0), Some(9007199254740992.0));
         assert_eq!(first[3..6], ["1.5", "\"café \"", "1"]);
         assert_eq!(first[6], "1959-12-31");
         assert!(first[7].starts_with("2026-01-02 03:04:05.678"), "{first:?}");

@@ -6198,10 +6198,6 @@
     },
     {
      "word": "Stata"
-    },
-    {
-     "source": "pandas",
-     "word": "to_stata"
     }
    ],
    "kind": "operator",

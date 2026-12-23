@@ -39,13 +39,18 @@ Replaces what a sheet of a Google Sheets spreadsheet holds with a table.
 |---|---|---|---|
 | `input` | table | yes | The table or view in the pipeline's database to write. |
 
+### Writes
+
+| Key | Names | Required | Description |
+|---|---|---|---|
+| `spreadsheet` | remote | yes | The spreadsheet holding the sheet that is replaced, as its id or its address in the browser. |
+
 ### Parameters
 
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `credentials_env` | string | yes | none | Environment variable holding the credential, supplied through local secrets management and never stored in `arcform.yaml`: a Google service account's JSON key, or an OAuth access token for the Sheets API, which lasts about an hour. |
 | `sheet` | string | yes | none | Name of the sheet (tab) to write. Everything it holds is replaced; its formatting is kept, apart from date columns, which are set to show dates. It is added when the spreadsheet has none of that name. |
-| `spreadsheet` | string | yes | none | The spreadsheet's id, or its address in the browser. It must exist, and be shared with the service account when the credential is a service account's key. |
 
 ### Example step
 

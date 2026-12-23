@@ -2510,7 +2510,7 @@ const DESCRIBED: &[Described] = &[
         writes: &[role(
             "dest",
             "file",
-            "The archive written. The same files give the same bytes on every run: each member carries one fixed date (1980-01-01 in a zip, 1970-01-01 in a tar) and permission instead of its own.",
+            "The archive written, byte for byte the same whenever the files are.",
         )],
         sources: &[],
     },
@@ -2589,7 +2589,11 @@ const DESCRIBED: &[Described] = &[
             "table",
             "The table or view in the pipeline's database to write.",
         )],
-        writes: &[],
+        writes: &[role(
+            "spreadsheet",
+            "remote",
+            "The spreadsheet holding the sheet that is replaced, as its id or its address in the browser.",
+        )],
         sources: &[],
     },
 ];
@@ -4106,7 +4110,8 @@ mod with_schema_tests {
     /// load admits, so each optional role is read set and unset, and `archive_extract`
     /// with `members` and with `pattern`. A file recorded under the directory a
     /// `directory` role names counts as that role: `archive_extract`'s `dest` with
-    /// `members` set.
+    /// `members` set. A sheet counts as the spreadsheet a `remote` role names:
+    /// `google_sheets_write`'s `spreadsheet`.
     #[test]
     fn every_operators_roles_are_the_keys_its_assets_record_from() {
         let mut faults = Vec::new();
@@ -4151,6 +4156,9 @@ mod with_schema_tests {
                                             "{}/",
                                             value.trim_end_matches('/')
                                         )))
+                                    || (role_kind == "remote"
+                                        && kind == "remote"
+                                        && name.contains(&format!("/{value}/edit#")))
                             }
                             Json::Array(values) => kind_holds && values.iter().any(|v| v == name),
                             Json::Object(map) => kind_holds && map.values().any(|v| v == name),
