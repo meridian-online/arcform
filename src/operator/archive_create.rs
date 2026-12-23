@@ -5,7 +5,7 @@
 //! Matching is the engine's own (`crate::runner::expand_pattern`), so the files a
 //! pattern packs are among those the engine watches to tell whether the step is stale.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -230,18 +230,24 @@ impl ArchiveCreateConfig {
                 let pattern: Vec<&str> = file.split('/').collect();
                 let mut rests = Vec::new();
                 below_folder(&pattern, &components, &mut rests);
+                if rests.is_empty() {
+                    continue;
+                }
+                // A name after the wildcard, as in `**/parts/*.csv`, does follow the link.
+                let reached: BTreeSet<PathBuf> = self.matched(dir, file)?.into_iter().collect();
                 for rest in rests {
                     let missed = format!("{folder}/{}", rest.join("/"));
                     let hidden = |path: &str| path.split('/').any(|name| name.starts_with('.'));
                     if hidden(&folder) && !hidden(file) {
                         continue;
                     }
-                    if !self.matched(dir, &missed)?.is_empty() {
+                    let there = self.matched(dir, &missed)?;
+                    if there.iter().any(|path| !reached.contains(path)) {
                         return Err(failed(
                             NAME,
                             format!(
-                                "`{file}` does not reach the files in {folder}, an input given \
-                                 to the run as a link; add `{missed}` to `files`"
+                                "`{file}` does not reach every file it matches in {folder}, an \
+                                 input given to the run as a link; add `{missed}` to `files`"
                             ),
                         ));
                     }
@@ -540,6 +546,7 @@ mod tests {
             members("'*/a.csv', given/a.csv").unwrap(),
             ["given/a.csv", "out/a.csv"]
         );
+        assert_eq!(members("'**/given/*.csv'").unwrap(), ["given/a.csv"]);
         // Nothing there would match, so nothing is missed.
         assert_eq!(members("'**/*.md', '*'").unwrap(), ["README.md"]);
         assert!(members("given").unwrap_err().contains("given/**"));
