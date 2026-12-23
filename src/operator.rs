@@ -2541,7 +2541,7 @@ const DESCRIBED: &[Described] = &[
         summary: "Splits people's names into their parts and writes phone numbers in one form, marking each number valid or not.",
         wraps: &[
             Wraps {
-                id: "human_name",
+                id: "human-name",
                 name: "human_name",
                 url: "https://github.com/djudd/human-name",
                 use_: "Splits a person's name into its parts, whatever its order and capitals.",

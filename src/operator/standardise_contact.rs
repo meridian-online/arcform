@@ -342,11 +342,19 @@ impl Operator for StandardiseContact {
 pub(crate) fn plan(with: &Value) -> Result<serde_json::Value> {
     let cfg = StandardiseContactConfig::parse(with)?;
     let (sources, added) = cfg.columns();
+    let added: Vec<&str> = added.iter().map(|c| c.name.as_str()).collect();
+    let (names, phones) = added.split_at(cfg.name_column.as_ref().map_or(0, |_| NAME_PARTS.len()));
+    // Each kind of column is in the plan only when the step names a column to make it from.
+    let added: serde_json::Map<String, serde_json::Value> = [("names", names), ("phones", phones)]
+        .into_iter()
+        .filter(|(_, columns)| !columns.is_empty())
+        .map(|(kind, columns)| (kind.to_string(), columns.into()))
+        .collect();
     Ok(serde_json::json!({
         "input": cfg.input,
         "output": cfg.output,
         "sources": sources,
-        "added": added.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        "added": added,
         "region": cfg.region()?.map(|id| id.as_ref().to_string()),
     }))
 }
