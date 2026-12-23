@@ -208,8 +208,7 @@ impl ArchiveCreateConfig {
 
     /// Refuse a wildcard that would match files in a folder arc linked for an input, when
     /// no entry of `files` packs them. The engine's matching does not follow a link a
-    /// wildcard lands on, so those files would be left out unsaid. An entry that names the
-    /// folder settles which to pack.
+    /// wildcard lands on, so those files would be left out unsaid.
     fn check_no_input_is_missed(
         &self,
         dir: &Path,
@@ -219,11 +218,9 @@ impl ArchiveCreateConfig {
         let mut linked = Vec::new();
         for spec in inputs.values().filter(|s| s.kind == InputKind::Directory) {
             let folder = normalize_declared_path(&spec.path);
-            let named = format!("{folder}/");
             let link = dir.join(&folder);
             // A link whose folder has gone has no files to miss.
-            if !self.files.iter().any(|file| file.starts_with(&named))
-                && std::fs::symlink_metadata(&link).is_ok_and(|m| m.is_symlink())
+            if std::fs::symlink_metadata(&link).is_ok_and(|m| m.is_symlink())
                 && link.is_dir()
                 && resolve_staged_input(dir, inputs, &folder)
                     .map_err(|e| failed(NAME, e))?
@@ -237,7 +234,7 @@ impl ArchiveCreateConfig {
         }
         // A name after a wildcard, as in `**/parts/*.csv`, does follow the link.
         let mut packed = BTreeSet::new();
-        for file in self.files.iter().filter(|file| is_pattern(file)) {
+        for file in &self.files {
             packed.extend(self.matched(dir, file)?);
         }
         for file in self.files.iter().filter(|file| is_pattern(file)) {
@@ -589,6 +586,10 @@ mod tests {
             ("'data/given/*.txt'", "outside"),
             ("data/given", "data/given/**"),
             ("'*/*/*.csv'", "add `data/given/*.csv`"),
+            (
+                "'**/*.csv', '**/*.json', 'data/given/*.csv'",
+                "put `data/given/**/*.json` and `data/more/**/*.json` in its place",
+            ),
             (
                 "'data/*/*.json'",
                 "put `data/given/*.json` and `data/more/*.json` in its place",
