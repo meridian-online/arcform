@@ -84,7 +84,7 @@ impl Operator for GoogleSheetsWrite {
         true
     }
 
-    fn urls_have_validators(&self) -> bool {
+    fn outputs_have_validators(&self) -> bool {
         false
     }
 

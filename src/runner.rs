@@ -5093,21 +5093,30 @@ fn always_runs(step: &crate::manifest::Step) -> bool {
         .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.always_runs_for(with)))
 }
 
-/// The remote assets that decide whether `step` is up to date: none for an operator
-/// whose URLs say nothing of what is there (`Operator::urls_have_validators`).
+/// The remote assets that decide whether `step` is up to date, without the outputs of
+/// an operator whose addresses say nothing of what they hold
+/// (`Operator::outputs_have_validators`).
 fn step_remote_assets(
     step: &crate::manifest::Step,
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
 ) -> remote_freshness::StepRemoteAssets {
-    let unprobed = step
+    use remote_freshness::StepRemoteAssets;
+
+    let remote =
+        remote_freshness::step_remote_assets(asset_graph.steps.get(&step.name), all_produced);
+    let blind = step
         .op
         .as_deref()
-        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| !o.urls_have_validators()));
-    if unprobed {
-        return remote_freshness::StepRemoteAssets::None;
+        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| !o.outputs_have_validators()));
+    match remote {
+        StepRemoteAssets::Urls { reads, .. } if blind && reads.is_empty() => StepRemoteAssets::None,
+        StepRemoteAssets::Urls { reads, .. } if blind => StepRemoteAssets::Urls {
+            reads,
+            produces: Vec::new(),
+        },
+        remote => remote,
     }
-    remote_freshness::step_remote_assets(asset_graph.steps.get(&step.name), all_produced)
 }
 
 /// Whether `step` is a publishing operator (`Operator::publishes`).
@@ -7189,7 +7198,10 @@ mod tests {
             dir.path(),
             "name: t\nsteps:\n  - name: sheet\n    op: google_sheets_write@1\n    with:\n      \
              input: totals\n      spreadsheet: abc\n      sheet: S\n      credentials_env: KEY\n  \
-             - name: copy\n    sql: copy.sql\n",
+             - name: copy\n    sql: copy.sql\n  \
+             - name: rated\n    op: google_sheets_write@1\n    \
+             depends_on: ['https://files.example.com/rates.csv']\n    with:\n      \
+             input: totals\n      spreadsheet: abc\n      sheet: R\n      credentials_env: KEY\n",
             &[(
                 "copy.sql",
                 "COPY totals TO 'https://files.example.com/a.csv';",
@@ -7207,6 +7219,14 @@ mod tests {
                 reads: Vec::new(),
                 produces: vec!["https://files.example.com/a.csv".to_string()],
             }
+        );
+        assert_eq!(
+            remote(2),
+            remote_freshness::StepRemoteAssets::Urls {
+                reads: vec!["https://files.example.com/rates.csv".to_string()],
+                produces: Vec::new(),
+            },
+            "a URL the step is told it depends on is still probed"
         );
         assert!(
             produced
