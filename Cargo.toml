@@ -79,6 +79,16 @@ encoding_rs = "0.8"
 # encryption (AES-256-SIV) for DuckDB table columns (Apache-2.0 OR MIT). Pure Rust;
 # deterministic so repeated runs produce identical bytes.
 aes-siv = { version = "0.8", default-features = false, features = ["alloc"] }
+# `reduce_columns@1` (model.reduce): PCA and SVD by linfa-linalg's QR and SVD (MIT OR
+# Apache-2.0), t-SNE by bhtsne (MIT), the engine under linfa-tsne, whose own API cannot
+# be given a seed. All pure Rust, behind `reduce-columns`. ndarray and rayon are named
+# to hand each its matrix and its thread. Pinned exact where a new release could move
+# the numbers a seed or a saved fit stands for: move one deliberately, with an operator
+# version.
+linfa-linalg = { version = "=0.2.1", default-features = false, optional = true }
+bhtsne = { version = "=0.5.12", default-features = false, optional = true }
+ndarray = { version = "0.16", optional = true }
+rayon = { version = "1", optional = true }
 humantime = "2"
 # The ureq-backed HTTP ingress path: the `http_fetch` + `html_link_discover`
 # operators and the `fresh` precondition's remote HEAD probe (blocking, http/https,
@@ -156,8 +166,8 @@ default = ["cli"]
 # and can exit the caller's process, so it has no business being reachable from a
 # crate that only wants the spec loader. Pulls in `http-fetch`: the engine only ever
 # runs a pipeline via the CLI, so the ingress operators ride with it and the shipped
-# binary is always whole.
-cli = ["dep:clap", "http-fetch", "dep:brush-core", "dep:brush-builtins", "dep:tokio"]
+# binary is always whole; `reduce-columns` rides with it for the same reason.
+cli = ["dep:clap", "http-fetch", "reduce-columns", "dep:brush-core", "dep:brush-builtins", "dep:tokio"]
 # The ureq-backed HTTP ingress path — the `http_fetch` + `html_link_discover`
 # operators and the `fresh` precondition's HEAD probe — and the lake publish step,
 # `ducklake_write`, whose object store sends its requests with ureq. Enabled via `cli` (never
@@ -168,6 +178,10 @@ cli = ["dep:clap", "http-fetch", "dep:brush-core", "dep:brush-builtins", "dep:to
 # argv parser. A build without it still holds these operators in its catalogue, so it
 # validates and describes a manifest naming them; only running one needs the feature.
 http-fetch = ["dep:ureq", "dep:rusty-s3"]
+# Running `reduce_columns`: the matrix and t-SNE crates it works with. Enabled via `cli`,
+# as `http-fetch` is and for the same reason, so an app that links arc to read Protocols
+# compiles none of them, while still validating and describing a step that uses it.
+reduce-columns = ["dep:linfa-linalg", "dep:bhtsne", "dep:ndarray", "dep:rayon"]
 # Running the OpenDAL-backed opendal_fetch operator and `arc storage ls` bridge
 # (multi-backend ingress and listing across s3://, r2://, gcs://, azblob://).
 # Without it the operator is still validated and described, as above, and

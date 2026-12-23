@@ -253,7 +253,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 105] = [
+const MODULE_FILES: [&str; 107] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -359,6 +359,11 @@ const MODULE_FILES: [&str; 105] = [
     // `pack_probe`, a test-only operator that requires the packs its `with:` names.
     // Compiled into debug builds only; it exports nothing.
     "operator/pack_probe.rs",
+    // `reduce_columns`: the step's `with:`, refusals and assets, and the PCA, SVD and
+    // t-SNE it runs, compiled only under `reduce-columns`. Private to the crate: they
+    // export nothing.
+    "operator/reduce_columns.rs",
+    "operator/reduce_columns/solve.rs",
     // The generated Reference section of each operator's README, and the test that
     // holds the READMEs to it. Compiled only for tests; it exports nothing.
     "operator/reference.rs",
@@ -1754,14 +1759,23 @@ fn cargo_toml_gates_the_binary_entry_point() {
     );
     assert!(
         manifest.contains(
-            "\ncli = [\"dep:clap\", \"http-fetch\", \"dep:brush-core\", \
+            "\ncli = [\"dep:clap\", \"http-fetch\", \"reduce-columns\", \"dep:brush-core\", \
              \"dep:brush-builtins\", \"dep:tokio\"]"
         ),
         "the `cli` feature must be declared and own `clap`; it also pulls in \
-         `http-fetch` so the CLI-driven engine always ships the ingress operators, and \
-         the shell `arc shell` runs a command line on. With the feature off, neither \
-         the argv parser, nor ureq, nor the shell and its runtime is in a library \
-         consumer's dependency graph"
+         `http-fetch` so the CLI-driven engine always ships the ingress operators, \
+         `reduce-columns` so it always runs `reduce_columns`, and the shell `arc shell` \
+         runs a command line on. With the feature off, none of the argv parser, ureq, \
+         the matrix crates, or the shell and its runtime is in a library consumer's \
+         dependency graph"
+    );
+    assert!(
+        manifest.contains(
+            "\nreduce-columns = [\"dep:linfa-linalg\", \"dep:bhtsne\", \"dep:ndarray\", \
+             \"dep:rayon\"]"
+        ),
+        "`reduce-columns` must be declared and own the matrix and t-SNE crates, so \
+         turning it off (which `default-features = false` does) drops them"
     );
     assert!(
         manifest.contains("clap = { version = \"4\", features = [\"derive\"], optional = true }"),

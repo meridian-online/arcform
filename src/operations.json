@@ -5940,6 +5940,36 @@
   {
    "aliases": [
     {
+     "word": "Dimensionality reduction"
+    },
+    {
+     "source": "KNIME",
+     "word": "PCA"
+    },
+    {
+     "word": "Principal component analysis"
+    },
+    {
+     "word": "Singular value decomposition"
+    },
+    {
+     "word": "SVD"
+    },
+    {
+     "word": "t-SNE"
+    },
+    {
+     "word": "Truncated SVD"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "reduce_columns",
+   "sentence": "Reduce many numeric columns of a Parquet file to a few with PCA, truncated SVD or t-SNE, keeping the PCA or SVD fit for appended rows.",
+   "title": "Reduce many columns to a few"
+  },
+  {
+   "aliases": [
+    {
      "word": "Semantic embeddings"
     },
     {
