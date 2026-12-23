@@ -73,11 +73,9 @@ pub(super) struct ReduceColumnsConfig {
     #[serde(default = "default_components")]
     components: u32,
     /// Where PCA's or SVD's fit is kept between runs.
-    #[serde(default)]
     fit: Option<String>,
     /// t-SNE's perplexity. Unset, [`USUAL_PERPLEXITY`] or the most the row count
     /// allows, whichever is smaller.
-    #[serde(default)]
     perplexity: Option<f64>,
     /// Where t-SNE starts. PCA and SVD are worked out exactly, with nothing random.
     #[serde(default)]

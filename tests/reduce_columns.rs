@@ -229,6 +229,11 @@ fn input_that_cannot_be_reduced_is_refused_by_name() {
             "the same length",
         ),
         ("SELECT i AS a, i AS b FROM range(0) t(i)", "has no rows"),
+        ("SELECT 1 AS a, 2 AS b", "a fit needs two or more"),
+        (
+            "SELECT i AS a, []::DOUBLE[] AS b FROM range(9) t(i)",
+            "the lists in column \"b\" are empty",
+        ),
         (
             "SELECT i AS a, i AS b, 1 AS Component_2 FROM range(9) t(i)",
             "already has a column named \"Component_2\"",

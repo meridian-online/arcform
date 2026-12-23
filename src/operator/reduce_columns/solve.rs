@@ -927,6 +927,15 @@ mod tests {
             ),
             (text[..text.len() / 2].to_string(), "not a fit"),
             (String::new(), "not a fit"),
+            (text.replacen('{', "{\n  \"extra\": 1,", 1), "not a fit"),
+            (
+                text.replacen("\"format\": 1", "\"format\": 2", 1),
+                "format 2",
+            ),
+            (
+                text.replacen(&format!("\"{:?}\"", fit.mean[0].0), "\"inf\"", 1),
+                "is not a number",
+            ),
         ] {
             assert_ne!(altered, text);
             std::fs::write(&path, altered).unwrap();
