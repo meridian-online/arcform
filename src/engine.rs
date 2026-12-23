@@ -979,9 +979,11 @@ fn stop_with_descendants(child: &mut std::process::Child) {
         signal(child.id(), libc::SIGTERM);
         signal(child.id(), libc::SIGCONT);
         let asked = Instant::now();
+        // Once `child` has exited and been reaped its id may be another program's, so
+        // nothing signals it again.
+        let mut exited = false;
         loop {
-            // Reaps `child`, which would otherwise count as running.
-            let exited = matches!(child.try_wait(), Ok(Some(_)));
+            exited = exited || matches!(child.try_wait(), Ok(Some(_)));
             // Signal 0 only asks whether the process is there.
             running.retain(|&pid| signal(pid, 0));
             if exited && running.is_empty() {
@@ -995,12 +997,17 @@ fn stop_with_descendants(child: &mut std::process::Child) {
         for &pid in &running {
             signal(pid, libc::SIGKILL);
         }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         // A kill takes a moment to land.
         let killed = Instant::now();
         while running.iter().any(|&pid| signal(pid, 0)) && killed.elapsed() < STOP_GRACE {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+    #[cfg(not(unix))]
     stop(child);
 }
 
