@@ -195,6 +195,19 @@ class EndToEnd(unittest.TestCase):
         # hmmlearn's fixed prior on its own puts the calm state's spread near 0.006.
         self.assertAlmostEqual(min(spreads[0]), x[path == 0].std(), delta=2e-4)
 
+    def test_counts_of_very_different_sizes_are_fitted_together(self):
+        rng = np.random.default_rng(2)
+        path = next(sticky(rng, [300]))
+        x = np.where(path[:, None] == 0, rng.poisson([5, 60_000], (300, 2)),
+                     rng.poisson([12, 50_000], (300, 2)))
+        out, params, _ = self.ok(
+            pa.table({"t": range(300), "orders": x[:, 0], "views": x[:, 1]}), "--order-by", "t",
+            "--value", "orders", "--value", "views", "--states", "2", "--emissions", "poisson")
+        np.testing.assert_array_equal(out.column("state").to_numpy(), path)
+        np.testing.assert_allclose(self.values(params, "rate"),
+                                   [*x[path == 0].mean(axis=0), *x[path == 1].mean(axis=0)],
+                                   rtol=1e-6)
+
     def test_categorical_symbols_and_a_state_only_seen_last(self):
         # Two sentences, so no model can beat the odds of drawing each: a state to a word.
         said = [["a", "b", "end"], ["b", "end"], ["a", "b", "end"]]
@@ -297,6 +310,10 @@ class EndToEnd(unittest.TestCase):
             said = self.refused(pa.table({**good, **over}), *args, *extra)
             self.assertIn(says, said, over)
             self.assertEqual(said.count("\n"), 1, said)
+        # A date or time is named as one, though the rows are sorted by its stored number.
+        for kind, stored in ((pa.date32(), 19723), (pa.timestamp("ns"), 19723 * 86400 * 10**9 + 1)):
+            again = {"r": pa.array([stored] * 4, kind), "t": [1, 2, 2, 3]}
+            self.assertIn("of sequence 2024-01-01", self.refused(pa.table({**good, **again}), *args))
         self.assertIn("no rows", self.refused(pa.table(good).slice(4), *args))
         self.input.write_bytes(b"not parquet")
         code, said = self.fit(*args)

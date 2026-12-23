@@ -169,8 +169,8 @@ class Fit:
             x = (x - self.shift) / self.scale
         best = None
         for k in range(restarts):
-            model = self._model(states, covariance, iterations, (seed + k) % (MAX_SEED + 1),
-                                x.shape[1], symbols)
+            model = self._model(x, states, covariance, iterations, (seed + k) % (MAX_SEED + 1),
+                                symbols)
             found = self._fitted(model, x, lengths)
             if found is not None and (best is None or found > best[0]):
                 best = (found, model)
@@ -211,18 +211,25 @@ class Fit:
             start += n
         self.states = place[np.concatenate(path)]
 
-    def _model(self, states, covariance, iterations, seed, width, symbols):
+    def _model(self, x, states, covariance, iterations, seed, symbols):
         from hmmlearn import hmm
 
         options = {"n_components": states, "n_iter": iterations, "tol": TOLERANCE,
                    "random_state": seed}
         if self.emissions == "poisson":
-            return hmm.PoissonHMM(**options)
+            # hmmlearn draws every column's first rates from the counts of all of them, which
+            # puts a small column's rates out of reach. These are its own draws, a column at
+            # a time, so one column starts just where hmmlearn starts it.
+            model = hmm.PoissonHMM(init_params="st", **options)
+            mean, var = x.mean(axis=0), x.var(axis=0)
+            model.lambdas_ = self.np.random.RandomState(seed).gamma(
+                mean**2 / var, var / mean, size=(states, x.shape[1]))
+            return model
         if self.emissions == "categorical":
             return hmm.CategoricalHMM(n_features=symbols, **options)
         # hmmlearn adds the prior to every cell of a full covariance; on the diagonal alone
         # it also keeps the matrix invertible when two columns move together.
-        prior = VARIANCE_PRIOR if covariance == "diag" else VARIANCE_PRIOR * self.np.eye(width)
+        prior = VARIANCE_PRIOR if covariance == "diag" else VARIANCE_PRIOR * self.np.eye(x.shape[1])
         return hmm.GaussianHMM(covariance_type=covariance, covars_prior=prior, **options)
 
     def _fitted(self, model, x, lengths) -> float | None:
@@ -358,6 +365,9 @@ def run(*, input_path, sequence, order_by, values, states, emissions, covariance
                 lengths.append(0)
             elif place[before] == place[at]:
                 where = f" of sequence {group[at]!r}" if sequence is not None else ""
+                if sequence is not None and pa.types.is_temporal(table.schema.field(sequence).type):
+                    named = table.column(sequence).slice(at, 1).cast(pa.string())
+                    where = f" of sequence {named[0].as_py()}"
                 raise Refusal(f"two rows{where} have the same {order_by!r}, so their order is "
                               "not known; make it unique in a SQL step first")
             lengths[-1] += 1
