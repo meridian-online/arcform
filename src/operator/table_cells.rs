@@ -226,10 +226,12 @@ fn cell_sql(column: &Column) -> String {
             format!("CAST({c} AS BIGINT)"),
             "holds a whole number past 2^53, which would lose its last digits",
         ),
-        // Both sides of a missing value are missing, and count as the same.
+        // Compared by its digits: cast straight back, a double is multiplied up to the
+        // column's scale, which alone changes 16400.1 in a DECIMAL(36,12). Both sides of
+        // a missing value are missing, and count as the same.
         Kind::Number if column.duckdb_type.starts_with("DECIMAL") => (
             format!(
-                "TRY_CAST(CAST({c} AS DOUBLE) AS {}) IS NOT DISTINCT FROM {c}",
+                "TRY_CAST(CAST(CAST({c} AS DOUBLE) AS VARCHAR) AS {}) IS NOT DISTINCT FROM {c}",
                 column.duckdb_type
             ),
             format!("CAST({c} AS DOUBLE)"),
@@ -311,6 +313,25 @@ mod tests {
             ]
         );
         assert_eq!(rows[1], vec![Cell::Missing; 7]);
+    }
+
+    /// The scale is far past what a double can count in, though the digits are few.
+    #[test]
+    fn a_short_decimal_is_read_at_any_scale() {
+        let (_, rows) = read(
+            "SELECT 16400.1::DECIMAL(36,12) AS a, 0.7::DECIMAL(38,20) AS b, \
+             100000000000000000000::DECIMAL(38,2) AS c, NULL::DECIMAL(38,20) AS d",
+        )
+        .unwrap();
+        assert_eq!(
+            rows[0],
+            [
+                Cell::Number(16400.1),
+                Cell::Number(0.7),
+                Cell::Number(1e20),
+                Cell::Missing
+            ]
+        );
     }
 
     #[test]
