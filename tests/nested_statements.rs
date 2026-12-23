@@ -71,10 +71,11 @@ fn protocol(query: &str) -> tempfile::TempDir {
 }
 
 /// Read on a thread of 1 MiB, less than an app may ask from: the reading brings its own
-/// stack. The 990 subtractions are near the 1,000 levels DuckDB stops an expression at.
+/// stack. 200 is enough to need it and not so many that the reading, which parses the
+/// statement again at each `-`, is slow in a debug build.
 #[test]
 fn a_nested_filter_is_recognised_with_its_condition_as_typed() {
-    for count in [50, 990] {
+    for count in [50, 200] {
         let condition = format!("amount > {}", subtractions(count));
         let sql = format!("select * from orders where {condition}");
         let read = std::thread::Builder::new()
@@ -90,6 +91,19 @@ fn a_nested_filter_is_recognised_with_its_condition_as_typed() {
     }
 }
 
+/// 990 `WITH`s make a tree 4,957 levels deep, just inside the 5,000 arc reads, so the stack
+/// holds the deepest tree there is to read, walk, compare and drop.
+#[test]
+fn the_deepest_tree_arc_reads_fits_the_stack() {
+    let read = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| recognise_statement(&nested_withs(990), &|| false))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(read.expect("the statement is read"), None);
+}
+
 #[test]
 fn a_nested_statement_is_run_recorded_and_queried() {
     let value = subtractions(990);
@@ -98,7 +112,8 @@ fn a_nested_statement_is_run_recorded_and_queried() {
 
     stdout(&arc(dir, &["run"]));
 
-    let sql = format!("select * from orders where amount > {value} - 1");
+    let nested = subtractions(200);
+    let sql = format!("select * from orders where amount > {nested}");
     stdout(&arc(dir, &["sql", "record", &sql, "--name", "kept"]));
     let model = std::fs::read_to_string(dir.join("models/01_kept.sql")).expect("the model");
     assert!(model.contains("\"operation\":\"filter-rows\""), "{model}");
@@ -122,9 +137,30 @@ fn a_nested_statement_is_run_recorded_and_queried() {
         ],
     ));
 
-    let query = format!("select {value} as answer");
+    // Two nested statements among shallow ones, a `;` in a string and in a comment, an
+    // empty statement, and a comment at the end, which each could cut the text wrongly.
+    let query = format!(
+        "select 'é;' as a; ; select {value} as answer /* ; */; select 7; select {nested} -- end"
+    );
     let answer = stdout(&arc(dir, &["sql", "query", &query]));
-    assert!(answer.contains("-989"), "{answer}");
+    let answer: serde_json::Value = serde_json::from_str(&answer).expect("JSON");
+    let rows: Vec<&serde_json::Value> = answer["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|result| &result["rows"])
+        .collect();
+    assert_eq!(
+        serde_json::json!(rows),
+        serde_json::json!([[["é;"]], [[-989]], [[7]], [[-199]]])
+    );
+
+    // The gate still reads a nested statement before it runs.
+    let refused = refusal(&arc(
+        dir,
+        &["sql", "query", &format!("{query}\n; drop table orders")],
+    ));
+    assert!(refused.contains("not a SELECT"), "{refused}");
 }
 
 #[test]

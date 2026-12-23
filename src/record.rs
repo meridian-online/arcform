@@ -74,6 +74,7 @@ use crate::words::Stage;
 
 mod acquire_ddl_ops;
 mod extension_ops;
+mod format_ops;
 mod model_ops;
 mod sink_ops;
 mod table_ops;
@@ -1112,8 +1113,8 @@ pub(crate) struct Role {
     /// The role's name, unique among what the step reads, and among what it
     /// writes. An operator's is the `with:` key it is set under.
     pub(crate) name: &'static str,
-    /// What kind of thing fills it: `table`, `file`, `directory` or `pattern`,
-    /// the kinds of asset arc records; `column`; or `any`, for a role whose kind
+    /// What kind of thing fills it: `table`, `file`, `directory`, `pattern` or
+    /// `remote`, the kinds of asset arc records; `column`; or `any`, for a role whose kind
     /// each value decides by how its name is written.
     pub(crate) kind: &'static str,
     /// Whether it is filled by a list of values rather than by one.
@@ -2546,10 +2547,16 @@ const CATALOGUE: &[Operation] = &[
     extension_ops::READ_COLUMNAR_OP,
     extension_ops::PARSE_XML_OP,
     extension_ops::TOKENISE_TEXT_OP,
+    extension_ops::PARSE_ADDRESS_OP,
     sink_ops::WRITE_FILE_OP,
     sink_ops::WRITE_DELIMITED_OP,
     sink_ops::WRITE_JSON_OP,
     sink_ops::WRITE_COLUMNAR_OP,
+    format_ops::WRITE_XLSX_OP,
+    format_ops::WRITE_XML_OP,
+    format_ops::WRITE_HTML_TABLE_OP,
+    format_ops::WRITE_FEED_OP,
+    format_ops::WRITE_MAP_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -9814,7 +9821,7 @@ fn tree_json(con: &duckdb::Connection, text: &str) -> duckdb::Result<String> {
 /// `tree` with each `query_location` and `query_location_length` key left out, at
 /// every depth: DuckDB 2.0 gives a node the length of its text as well as where it
 /// starts, and `"order"` is longer than `order`, or `*` than nothing.
-fn unlocated(tree: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn unlocated(tree: &serde_json::Value) -> serde_json::Value {
     match tree {
         serde_json::Value::Object(node) => node
             .iter()
@@ -13999,7 +14006,7 @@ mod tests {
             }
         }
         assert_eq!(
-            seen, 129,
+            seen, 136,
             "the column arguments the catalogue holds changed"
         );
         let new_ones = |op: &str| -> Vec<String> {
@@ -14052,6 +14059,7 @@ mod tests {
             new_ones(extension_ops::TOKENISE_TEXT),
             ["into", "position_column", "token_column"]
         );
+        assert!(new_ones(extension_ops::PARSE_ADDRESS).is_empty());
         assert!(new_ones(HIDE_COLUMN).is_empty());
         assert!(new_ones(FILL_ROWS).is_empty());
         assert!(new_ones(PATCH_ROWS).is_empty());

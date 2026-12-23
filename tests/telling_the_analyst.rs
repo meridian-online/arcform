@@ -265,6 +265,7 @@ fn a_warned_run_posts_one_signed_v1_payload_the_receiver_verifies() {
     }
 
     let payload: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+    // The whole payload, so a data row in it would fail this too.
     assert_eq!(
         payload,
         serde_json::json!({
@@ -278,11 +279,6 @@ fn a_warned_run_posts_one_signed_v1_payload_the_receiver_verifies() {
             ],
             "log": null,
         })
-    );
-    let body = String::from_utf8_lossy(&request.body);
-    assert!(
-        !body.contains("11-1"),
-        "the payload carries a data row: {body}"
     );
     assert_never_names(&url, &[&stdout, &stderr, &text]);
 }

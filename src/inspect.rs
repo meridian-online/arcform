@@ -1108,15 +1108,76 @@ fn gate_on_deep_stack(conn: &Connection, sql: &str, connections: bool) -> Result
         }
     }
     statements
-        .into_iter()
+        .iter()
         .map(|statement| {
             let one = json!({ "error": false, "statements": [statement] }).to_string();
             conn.query_row("SELECT json_deserialize_sql(?::JSON)", [one], |r| {
                 r.get::<_, String>(0)
             })
-            .map_err(db_error)
+            .or_else(|e| as_typed(conn, sql, statement).ok_or_else(|| db_error(e)))
         })
         .collect()
+}
+
+/// The text in `sql` of the statement whose tree is `gated`, for one `json_deserialize_sql`
+/// cannot write back: it stops at 256 levels of JSON, which 84 subtractions pass.
+///
+/// DuckDB's tree says where its nodes start in `sql`, so the text runs from a `;` before the
+/// first of them to a `;` after the last. A `;` may be inside a comment there, so the nearest
+/// are tried in turn, and only a text DuckDB reads as `gated`, the tree the gate admitted, is
+/// answered: nothing runs that the gate did not read. Found without `sql_tokenize`, which the
+/// DuckDB compiled into a release build does not have.
+fn as_typed(conn: &Connection, sql: &str, gated: &Value) -> Option<String> {
+    /// The most texts tried, so that text full of `;` is not parsed without end.
+    const TRIED: usize = 64;
+    let (first, last) = located(gated)?;
+    let ends = || sql.match_indices(';').map(|(at, _)| at);
+    let mut starts: Vec<usize> = ends().map(|at| at + 1).filter(|at| *at <= first).collect();
+    starts.insert(0, 0);
+    let shape = crate::record::unlocated(gated);
+    let text = starts
+        .into_iter()
+        .rev()
+        .flat_map(|start| {
+            ends()
+                .filter(|end| *end > last)
+                .chain([sql.len()])
+                .filter_map(move |end| sql.get(start..end))
+        })
+        .take(TRIED)
+        .find(|text| {
+            conn.query_row("SELECT json_serialize_sql(?::VARCHAR)", [text], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok()
+            .and_then(|json| crate::sql_tree::parse(&json).ok())
+            .is_some_and(|tree| {
+                tree["statements"].as_array().is_some_and(|statements| {
+                    matches!(statements.as_slice(), [one] if crate::record::unlocated(one) == shape)
+                })
+            })
+        })?;
+    // The new line ends a comment the text closes with, which would hide what follows it.
+    Some(format!("{}\n", text.trim()))
+}
+
+/// Where the first and the last node of `tree` that has a place start, in bytes of the text
+/// DuckDB parsed. DuckDB gives a node with no place the largest 64-bit number.
+fn located(tree: &Value) -> Option<(usize, usize)> {
+    let widest = |a: (usize, usize), b: (usize, usize)| (a.0.min(b.0), a.1.max(b.1));
+    match tree {
+        Value::Object(node) => {
+            let own = node
+                .get("query_location")
+                .and_then(Value::as_u64)
+                .filter(|at| *at != u64::MAX)
+                .and_then(|at| usize::try_from(at).ok())
+                .map(|at| (at, at));
+            node.values().filter_map(located).chain(own).reduce(widest)
+        }
+        Value::Array(items) => items.iter().filter_map(located).reduce(widest),
+        _ => None,
+    }
 }
 
 /// One statement's result: see [`query`].
