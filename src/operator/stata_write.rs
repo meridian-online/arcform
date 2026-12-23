@@ -90,8 +90,8 @@ impl Operator for StataWrite {
         write_beside(NAME, &dest, |part| {
             polars_readstat_rs::stata::writer::StataWriter::new(part)
                 .write_df(&frame)
-                .map_err(|e| failed(NAME, format!("write {}: {e}", cfg.dest)))?;
-            writer::check_complete(part)
+                .map_err(|e| failed(NAME, format!("write {}: {e}", cfg.dest)))
+                .and_then(|()| writer::check_complete(part))
         })?;
         Ok(StepOutput {
             stderr: format!("{NAME}: wrote {} row(s) to {}\n", frame.height(), cfg.dest),
@@ -140,21 +140,25 @@ mod writer {
         use std::io::{Read, Seek, SeekFrom};
 
         const END: &[u8] = b"</stata_dta>";
-        let unfinished = |e: std::io::Error| {
-            failed(
-                NAME,
-                format!("the file was not written in full, as on a full disk: {e}"),
-            )
-        };
-        let mut file = std::fs::File::open(path).map_err(unfinished)?;
         let mut tail = [0; END.len()];
-        file.seek(SeekFrom::End(-(END.len() as i64)))
-            .and_then(|_| file.read_exact(&mut tail))
-            .map_err(unfinished)?;
-        if tail != END {
-            return Err(unfinished(std::io::ErrorKind::UnexpectedEof.into()));
-        }
-        Ok(())
+        std::fs::File::open(path)
+            .and_then(|mut file| {
+                file.seek(SeekFrom::End(-(END.len() as i64)))
+                    .and_then(|_| file.read_exact(&mut tail))
+            })
+            .and_then(|()| {
+                if tail == END {
+                    Ok(())
+                } else {
+                    Err(std::io::ErrorKind::UnexpectedEof.into())
+                }
+            })
+            .map_err(|e| {
+                failed(
+                    NAME,
+                    format!("the file was not written in full, as on a full disk: {e}"),
+                )
+            })
     }
 
     fn check_names(columns: &[Column]) -> Result<()> {

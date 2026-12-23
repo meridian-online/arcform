@@ -37,7 +37,6 @@ pub(crate) struct ArchiveCreateConfig {
     /// The archive to write; its ending picks the format.
     dest: String,
     /// Folder the names inside the archive start from. Omitted, the Protocol's folder.
-    #[serde(default)]
     relative_to: Option<String>,
 }
 

@@ -221,9 +221,6 @@ pub(crate) fn for_each_row(
     Ok(())
 }
 
-#[cfg(any(feature = "file-writers", feature = "http-fetch"))]
-const PAST_EXACT: &str = "holds a whole number past 2^53, which would lose its last digits";
-
 /// The SQL that reads `column` as its kind, failing on a value a double or a calendar
 /// date cannot stand for.
 #[cfg(any(feature = "file-writers", feature = "http-fetch"))]
@@ -232,35 +229,41 @@ fn cell_sql(column: &Column) -> String {
     let (holds, value, why) = match column.kind {
         Kind::Text => return format!("CAST({c} AS VARCHAR)"),
         Kind::Boolean => return c,
-        // DuckDB compares the widest unsigned type with a negative number by a cast that
-        // its largest values fail.
-        Kind::Whole if column.duckdb_type.starts_with('U') => (
-            format!("{c} <= {EXACT_WHOLE}"),
-            format!("CAST({c} AS BIGINT)"),
-            PAST_EXACT,
-        ),
-        Kind::Whole => (
-            format!("{c} BETWEEN -{EXACT_WHOLE} AND {EXACT_WHOLE}"),
-            format!("CAST({c} AS BIGINT)"),
-            PAST_EXACT,
-        ),
-        // Compared by its digits: cast straight back, a double is multiplied up to the
-        // column's scale, which alone changes 16400.1 in a DECIMAL(36,12). At the widest
-        // precision, since DuckDB reads `1e-05` into no type without whole digits. Both
-        // sides of a missing value are missing, and count as the same.
-        Kind::Number if column.duckdb_type.starts_with("DECIMAL") => (
-            format!(
-                "TRY_CAST(CAST(CAST({c} AS DOUBLE) AS VARCHAR) AS DECIMAL(38,{})) IS NOT DISTINCT FROM {c}",
-                scale_of(&column.duckdb_type)
-            ),
-            format!("CAST({c} AS DOUBLE)"),
-            "holds a decimal with more digits than a double keeps",
-        ),
-        Kind::Number => (
-            format!("isfinite(CAST({c} AS DOUBLE))"),
-            format!("CAST({c} AS DOUBLE)"),
-            "holds NaN or an infinity",
-        ),
+        Kind::Whole => {
+            // DuckDB compares the widest unsigned type with a negative number by a cast
+            // that its largest values fail.
+            let holds = if column.duckdb_type.starts_with('U') {
+                format!("{c} <= {EXACT_WHOLE}")
+            } else {
+                format!("{c} BETWEEN -{EXACT_WHOLE} AND {EXACT_WHOLE}")
+            };
+            (
+                holds,
+                format!("CAST({c} AS BIGINT)"),
+                "holds a whole number past 2^53, which would lose its last digits",
+            )
+        }
+        Kind::Number => {
+            // A decimal is compared by its digits: cast straight back, a double is
+            // multiplied up to the column's scale, which alone changes 16400.1 in a
+            // DECIMAL(36,12). At the widest precision, since DuckDB reads `1e-05` into no
+            // type without whole digits. Both sides of a missing value are missing, and
+            // count as the same.
+            let double = format!("CAST({c} AS DOUBLE)");
+            let (holds, why) = if column.duckdb_type.starts_with("DECIMAL") {
+                let scale = scale_of(&column.duckdb_type);
+                (
+                    format!(
+                        "TRY_CAST(CAST({double} AS VARCHAR) AS DECIMAL(38,{scale})) \
+                         IS NOT DISTINCT FROM {c}"
+                    ),
+                    "holds a decimal with more digits than a double keeps",
+                )
+            } else {
+                (format!("isfinite({double})"), "holds NaN or an infinity")
+            };
+            (holds, double, why)
+        }
         Kind::Date => (
             format!("isfinite({c})"),
             format!("CAST({c} - DATE '1970-01-01' AS BIGINT)"),
