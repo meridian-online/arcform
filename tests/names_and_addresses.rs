@@ -335,7 +335,10 @@ fn reconcile_sees_a_tie_when_it_keeps_one_candidate() {
         rows(dir.path(), "SELECT match_status, match_id FROM matched"),
         ["review|Q4"]
     );
-    assert_eq!(rows(dir.path(), "SELECT rank, id FROM found"), ["1|Q4"]);
+    assert_eq!(
+        rows(dir.path(), "SELECT rank, id, name FROM found"),
+        ["1|Q4|First Bank"]
+    );
 }
 
 #[test]

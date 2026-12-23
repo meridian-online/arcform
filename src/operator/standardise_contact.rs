@@ -226,7 +226,7 @@ fn phone_parts(
     };
     let e164 = written(&number, phonenumber::Mode::E164);
     // The extension has its own column, so the national form is written without it.
-    let national = with_national(&number, &number.national().to_string())
+    let national = with_national(&number, &number.national().to_string(), None)
         .and_then(|bare| written(&bare, phonenumber::Mode::National));
     vec![
         text(e164),
@@ -306,7 +306,7 @@ fn with_lost_digits(raw: &str, number: phonenumber::PhoneNumber) -> phonenumber:
         .map_or(0, str::len);
     let longer = [lost.saturating_sub(prefix).max(after_code), after_code, 0]
         .map(|start| &given[start.min(lost)..]);
-    let valid = |digits: &str| with_national(&number, digits).is_some_and(|n| n.is_valid());
+    let valid = |digits: &str| with_national(&number, digits, None).is_some_and(|n| n.is_valid());
     let possible = |digits: &str| {
         regions.iter().map(|region| region.descriptors()).any(|of| {
             of.general().is_match(digits)
@@ -324,25 +324,22 @@ fn with_lost_digits(raw: &str, number: phonenumber::PhoneNumber) -> phonenumber:
         longer.find(|digits| digits.len() <= no_code && !possible(&kept) && possible(digits))
     });
     restored
-        .and_then(|digits| {
-            let mut restored = serde_json::to_value(with_national(&number, digits)?).ok()?;
-            restored["extension"] = serde_json::to_value(number.extension()).ok()?;
-            serde_json::from_value(restored).ok()
-        })
+        .and_then(|digits| with_national(&number, digits, extension.as_deref()))
         .unwrap_or(number)
 }
 
-/// `number` with `national` as its national digits, and no extension or carrier. The crate
+/// `number` with `national` as its national digits, `extension` and no carrier. The crate
 /// makes a number only by parsing, which takes digits off, or from its serialised form.
 fn with_national(
     number: &phonenumber::PhoneNumber,
     national: &str,
+    extension: Option<&str>,
 ) -> Option<phonenumber::PhoneNumber> {
     let national: phonenumber::NationalNumber = national.parse().ok()?;
     serde_json::from_value(serde_json::json!({
         "code": number.code(),
         "national": national,
-        "extension": null,
+        "extension": extension,
         "carrier": null,
     }))
     .ok()
@@ -584,6 +581,7 @@ mod tests {
             ("US", "+49 151 23456789", "+4915123456789"),
             ("AU", "+39 02 3661 8300", "+390236618300"),
             ("US", "011 86 138 1234 5678", "+8613812345678"),
+            ("US", "011 49 151 23456789", "+4915123456789"),
             ("AU", "+0011 86 138 1234 5678", "+8613812345678"),
             ("GB", "+0044 20 7031 3000", "+442070313000"),
         ] {
@@ -618,6 +616,7 @@ mod tests {
             ("DE", "49 30 12345678", "+493012345678", "true"),
             ("DE", "49 151 23456789", "+4915123456789", "true"),
             ("ID", "62 21 5551234", "+62215551234", "true"),
+            ("DE", "49 (0)30 123456", "+4930123456", "true"),
             // A number cut short is not made valid with part of a country code, nor longer
             // with a prefix no number in its country starts with.
             ("FR", "33 2 34 56 78 9", "+3323456789", "false"),
