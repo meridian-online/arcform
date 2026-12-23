@@ -395,7 +395,7 @@ jobs:
           cargo test --workspace --test extension_operations -- --include-ignored
           cargo test --workspace --test sink_operations -- --include-ignored
           cargo test --workspace --lib inspect::tests -- --include-ignored
-          cargo test --workspace --test connections -- --include-ignored --skip a_live_postgres
+          cargo test --workspace --test connections -- --include-ignored
 
       # `uv` — and unlike the subtoken extension, it is cheap enough to belong on
       # the routine gate. `tests/uv_operator.rs` proves three of its four properties
@@ -538,6 +538,57 @@ jobs:
           cargo test --no-default-features --lib operator::
           cargo test --no-default-features --lib shell::
           cargo test --no-default-features --test transport_free_reading
+
+  # tests/live_services.rs: Protocols run against a real PostgreSQL, MySQL, MongoDB,
+  # S3-compatible store, FTP server, SFTP server and HTTP echo server, which
+  # scripts/test-services.sh starts in Docker as it does on a developer's machine. Every
+  # test there is #[ignore]d, so the other jobs report them by name as ignored; this one
+  # runs them all, and a service that does not start or answer is a red step.
+  services:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.94"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: services
+      - name: The service scripts are POSIX sh
+        run: shellcheck -x --shell=sh scripts/test-services.sh tests/services/files/entrypoint.sh
+      - name: Install DuckDB (C library + CLI)
+        run: |
+          set -euo pipefail
+          base="https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}"
+          mkdir -p "$HOME/duckdb"
+          curl -fsSL -o /tmp/duckdb-shared-libs.tar.gz "$base/duckdb-shared-libs-linux-amd64.tar.gz"
+          tar -xzf /tmp/duckdb-shared-libs.tar.gz -C "$HOME/duckdb"
+          curl -fsSL -o /tmp/duckdb-cli.tar.gz "$base/duckdb-cli-linux-amd64.tar.gz"
+          tar -xzf /tmp/duckdb-cli.tar.gz -C "$HOME/duckdb"
+          chmod +x "$HOME/duckdb/duckdb"
+          {
+            echo "DUCKDB_LIB_DIR=$HOME/duckdb"
+            echo "DUCKDB_INCLUDE_DIR=$HOME/duckdb"
+            echo "LD_LIBRARY_PATH=$HOME/duckdb${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
+          echo "$HOME/duckdb" >> "$GITHUB_PATH"
+      # arc installs these itself; staged first so a registry that serves nothing is a red
+      # step here, and the tests do not each download one at once.
+      - name: Stage the postgres, mysql, ducklake and httpfs DuckDB extensions
+        run: |
+          set -euo pipefail
+          "$HOME/duckdb/duckdb" -c "INSTALL postgres; INSTALL mysql; INSTALL ducklake; INSTALL httpfs;"
+          dir="$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64"
+          for name in postgres_scanner mysql_scanner ducklake httpfs; do
+            test -f "$dir/$name.duckdb_extension"
+          done
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+      - name: Start the services
+        run: scripts/test-services.sh up
+      - name: test (live services)
+        run: cargo test --features opendal --test live_services -- --include-ignored
 
   # What crates.io would receive, checked on every pull request so a packaging fault
   # shows before a tag. arcform is published as `arcform`, and every dependency of it
