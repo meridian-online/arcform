@@ -781,7 +781,15 @@ mod read {
             names = columns.iter().map(|c| c.name.clone()).collect();
             renames = number_repeated_names(&mut columns);
             loader.table(&cfg.output, &columns, |push| {
-                append(&frame, &conversions, Vec::new(), push)
+                append(&frame, &conversions, Vec::new(), &mut |mut row| {
+                    for cell in &mut row {
+                        // The format cannot store an empty text, which SPSS writes as a space.
+                        if matches!(cell, Value::Text(text) if text == " ") {
+                            *cell = Value::Null;
+                        }
+                    }
+                    push(row)
+                })
             })?;
         }
 

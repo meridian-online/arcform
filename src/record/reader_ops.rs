@@ -748,6 +748,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_range_of_cells_may_leave_out_a_row_or_a_column() {
+        for range in ["A2:E100", "A:E", "A2:E", "2:9", "a1:xfd9"] {
+            assert!(is_cell_range(range), "{range}");
+        }
+        for range in ["", ":", "A2", "all of it", "A2:E1:F9", "ABCD1:E9", "A1B:C2"] {
+            assert!(!is_cell_range(range), "{range}");
+        }
+    }
+
+    #[test]
     fn a_sheet_is_named_by_its_address_or_its_id() {
         const ID: &str = "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms";
         for (given, want) in [
