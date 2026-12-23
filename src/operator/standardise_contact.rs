@@ -191,17 +191,21 @@ fn one_way_title(title: &str) -> String {
             let capitals = letters.to_ascii_uppercase();
             let small = letters.to_ascii_lowercase();
             let capitalised = format!("{}{}", &capitals[..1], &small[1..]);
-            // The crate knows some titles only capitalised and others only in capitals, and
-            // gives back a word it does not know unchanged.
+            let abbreviated = format!("{capitalised}.");
+            // The crate finds some titles only capitalised and others only in capitals. Two
+            // of its answers do not mean it knows the word: one it made up by adding the full
+            // stop, and a capitalised word with no vowels given back unchanged.
+            let vowelless = !small.contains(['a', 'e', 'i', 'o', 'u', 'y']);
             let known = [&capitalised, &capitals].into_iter().find_map(|bare| {
                 human_name::Name::parse(&format!("{bare} Jane Smith"))?
                     .honorific_prefix()
-                    .filter(|title| title != bare)
+                    .filter(|title| *title != abbreviated)
+                    .filter(|title| !(vowelless && bare == &capitalised && title == bare))
                     .map(str::to_string)
             });
             known.unwrap_or_else(|| {
                 if letters[1..] == small[1..] || letters == capitals {
-                    format!("{capitalised}.")
+                    abbreviated
                 } else {
                     word.to_string()
                 }
@@ -467,6 +471,10 @@ mod tests {
             ("MSGT.", "MSgt"),
             ("CCMSGT.", "CCM"),
             ("Sir.", "Sir"),
+            ("Bishop.", "Bishop"),
+            ("PASTOR.", "Pastor"),
+            ("LtGov.", "LtGov."),
+            ("SgtMjr.", "SgtMjr."),
             ("H.E.", "H.E."),
             ("Miss", "Miss"),
         ] {
