@@ -569,6 +569,40 @@ FROM read_parquet('all.parquet');\n",
     if base.starts_with("s3://") || base.starts_with("azblob://") {
         missing.arc(&["run", "--publish"]);
         assert!(missing.path("missing.parquet").exists());
+
+        // There a path is the start of a key, which need not end at a `/`.
+        let mut starting = Protocol::new(&format!(
+            "name: live\nsteps:\n{}{}  - name: listed\n    sql: listed.sql\n",
+            step(
+                "list_pe",
+                "opendal_list",
+                &format!("{folder}/pe"),
+                "pe.parquet",
+                ""
+            ),
+            step(
+                "list_de",
+                "opendal_list",
+                &format!("{folder}/de"),
+                "de.parquet",
+                "      recursive: false\n",
+            ),
+        ));
+        for (key, value) in env {
+            starting = starting.env(key, value);
+        }
+        starting.write(
+            "listed.sql",
+            "CREATE OR REPLACE TABLE listed AS
+SELECT 'pe' AS start, name FROM read_parquet('pe.parquet')
+UNION ALL SELECT 'de', name FROM read_parquet('de.parquet');\n",
+        );
+        starting.arc(&["run", "--publish"]);
+        // `deep/` starts so too, and what it holds is below it.
+        assert_eq!(
+            starting.rows("SELECT start, name FROM listed"),
+            json!([["pe", "people.csv"]])
+        );
     } else {
         let said = missing.run_fails();
         assert!(said.contains("nowhere"), "{said}");

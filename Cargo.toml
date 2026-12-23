@@ -140,9 +140,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal"]
 # src/sftp.rs lists the signatures it accepts, and SHA-1 is not one.
 russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"], optional = true }
 russh-sftp = { version = "4", optional = true }
-# opendal_put's writes to an FTP server (src/operator/store.rs). OpenDAL reads and lists
+# Sending a file to an FTP server and fetching one (src/operator/store.rs). OpenDAL lists
 # FTP over this same crate, but its writer sends to the server's root folder first, which
-# few users may write to, and makes no file for one with no bytes.
+# few users may write to, and makes no file for one with no bytes; and its reader takes a
+# transfer that broke off for a whole file.
 suppaftp = { version = "8", default-features = false, optional = true }
 # `parse_international_address@1`: libpostal's C source and its bindings, linked
 # statically (MIT, bindings Apache-2.0 OR MIT). Pinned exact because the model the

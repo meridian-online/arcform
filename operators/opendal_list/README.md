@@ -14,7 +14,7 @@ Lists the files a storage service, file server or HDFS holds, one row each, with
 
 ### What it wraps
 
-- [Apache OpenDAL](https://opendal.apache.org): Reaches the storage service its address names, such as S3, Azure or FTP: every one but SFTP.
+- [Apache OpenDAL](https://opendal.apache.org): Reaches the storage service its address names, such as S3, Azure or HDFS.
 - [russh](https://github.com/Eugeny/russh): The SSH client that carries SFTP.
 
 ### Writes

@@ -1696,7 +1696,7 @@ const OPENDAL: Wraps = Wraps {
     id: "opendal",
     name: "Apache OpenDAL",
     url: "https://opendal.apache.org",
-    use_: "Reaches the storage service its address names, such as S3, Azure or FTP: every one but SFTP.",
+    use_: "Reaches the storage service its address names, such as S3, Azure or HDFS.",
 };
 const RUSSH: Wraps = Wraps {
     id: "russh",
@@ -1708,7 +1708,7 @@ const SUPPAFTP: Wraps = Wraps {
     id: "suppaftp",
     name: "suppaftp",
     url: "https://github.com/veeso/suppaftp",
-    use_: "The FTP client that sends a file to an FTP server.",
+    use_: "The FTP client that sends a file to an FTP server or fetches one.",
 };
 
 /// What an operator's description says beyond its `with:` schema: one sentence
@@ -1843,7 +1843,7 @@ const DESCRIBED: &[Described] = &[
         stage: crate::words::Stage::Connect,
         explorer_facing: true,
         summary: "Copies one file from a storage service, a file server, HDFS or an HTTPS address.",
-        wraps: &[OPENDAL, RUSSH],
+        wraps: &[OPENDAL, RUSSH, SUPPAFTP],
         example: r#"- name: fetch_breweries
   op: opendal_fetch@1
   with:

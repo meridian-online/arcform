@@ -2,7 +2,8 @@
 //! step names, and opening it.
 //!
 //! Every store is reached through OpenDAL save SFTP, which goes through
-//! [`crate::sftp`], and writes to FTP, which go through suppaftp (see [`write_ftp`]).
+//! [`crate::sftp`], and files sent to or fetched from FTP, which go through suppaftp (see
+//! [`write_ftp`] and [`read_ftp`]).
 
 use crate::error::{Error, Result};
 #[cfg(feature = "opendal")]
@@ -182,6 +183,9 @@ impl Store {
 
     /// Copy the file at `path` into `to`.
     pub(super) fn read(&self, path: &str, to: &mut std::fs::File) -> Result<()> {
+        if let Some(login) = &self.ftp {
+            return read_ftp(login, path, to).map_err(|e| self.failed("read", path, e));
+        }
         match &self.client {
             Client::Dal(dal) => {
                 let bytes = self
@@ -322,22 +326,12 @@ async fn walk_folders(
     Ok(found)
 }
 
-/// Send `from` to `path` on an FTP server, making the folders above it. The bytes go to a
-/// name beside it that is then renamed, so nobody reading `path` finds half a file.
-///
-/// OpenDAL's own FTP writer sends to the server's root folder before it renames, which few
-/// users may write to, and reports success for an empty file without making one.
+/// Sign in to an FTP server, to move files as they are.
 #[cfg(feature = "opendal")]
-fn write_ftp(
-    rt: &tokio::runtime::Runtime,
-    login: &FtpLogin,
-    from: &std::path::Path,
-    path: &str,
-) -> std::result::Result<(), String> {
+fn sign_in_ftp(login: &FtpLogin) -> std::result::Result<suppaftp::FtpStream, String> {
     use std::net::ToSocketAddrs;
     use suppaftp::{FtpError, FtpStream, types::FileType};
 
-    let mut from = std::fs::File::open(from).map_err(|e| e.to_string())?;
     let said = |e: FtpError| e.to_string();
     let patience = login.patience;
     let connect = move |at: std::net::SocketAddr| -> std::io::Result<std::net::TcpStream> {
@@ -361,6 +355,49 @@ fn write_ftp(
         .login(&login.username, &login.password)
         .map_err(said)?;
     server.transfer_type(FileType::Binary).map_err(said)?;
+    Ok(server)
+}
+
+/// Copy the file at `path` on an FTP server into `to`.
+///
+/// The end of the bytes is only the server closing a connection, as it also does when a
+/// transfer breaks off, so the file is whole only once the server says it is. OpenDAL's
+/// own FTP reader does not wait to hear.
+#[cfg(feature = "opendal")]
+fn read_ftp(
+    login: &FtpLogin,
+    path: &str,
+    to: &mut std::fs::File,
+) -> std::result::Result<(), String> {
+    let mut server = sign_in_ftp(login)?;
+    let mut from = server
+        .retr_as_stream(format!("/{path}"))
+        .map_err(|e| e.to_string())?;
+    std::io::copy(&mut from, to).map_err(|e| e.to_string())?;
+    server
+        .finalize_retr_stream(from)
+        .map_err(|e| format!("the server did not send the whole file: {e}"))?;
+    let _ = server.quit();
+    Ok(())
+}
+
+/// Send `from` to `path` on an FTP server, making the folders above it. The bytes go to a
+/// name beside it that is then renamed, so nobody reading `path` finds half a file.
+///
+/// OpenDAL's own FTP writer sends to the server's root folder before it renames, which few
+/// users may write to, and reports success for an empty file without making one.
+#[cfg(feature = "opendal")]
+fn write_ftp(
+    rt: &tokio::runtime::Runtime,
+    login: &FtpLogin,
+    from: &std::path::Path,
+    path: &str,
+) -> std::result::Result<(), String> {
+    use suppaftp::FtpError;
+
+    let mut from = std::fs::File::open(from).map_err(|e| e.to_string())?;
+    let said = |e: FtpError| e.to_string();
+    let mut server = sign_in_ftp(login)?;
 
     let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
     let mut above = String::new();
@@ -486,6 +523,8 @@ mod tests {
         RenamesNothing,
         /// Takes a transfer's connection and never reads from it.
         ReadsNothing,
+        /// Sends the first half of a file, then says the transfer broke off.
+        SendsHalf,
     }
 
     type Files = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
@@ -555,6 +594,21 @@ mod tests {
                     drop(to);
                     "226 done".to_string()
                 }
+                "RETR" => {
+                    let (mut to, _) = data.take().expect("PASV comes first").accept()?;
+                    let Some(bytes) = files.lock().unwrap().get(about).cloned() else {
+                        say.write_all(b"550 no such file\r\n")?;
+                        continue;
+                    };
+                    say.write_all(b"150 coming\r\n")?;
+                    let (sent, answer) = match manner {
+                        Manner::SendsHalf => (bytes.len() / 2, "426 broke off"),
+                        _ => (bytes.len(), "226 done"),
+                    };
+                    to.write_all(&bytes[..sent])?;
+                    drop(to);
+                    answer.to_string()
+                }
                 "STOR" => {
                     let (mut sent, _) = data.take().expect("PASV comes first").accept()?;
                     say.write_all(b"150 send it\r\n")?;
@@ -581,7 +635,7 @@ mod tests {
                             files.keys().any(taken)
                         }
                         Manner::KeepsPartsAsTheyAre => renamed.ends_with(".part"),
-                        Manner::Obliging | Manner::ReadsNothing => false,
+                        Manner::Obliging | Manner::ReadsNothing | Manner::SendsHalf => false,
                     };
                     match files.remove(&renamed) {
                         Some(bytes) if !refuses => {
@@ -615,18 +669,49 @@ mod tests {
             .unwrap()
     }
 
+    fn login(server: String) -> FtpLogin {
+        FtpLogin {
+            server,
+            username: "anonymous".to_string(),
+            password: "anonymous".to_string(),
+            patience: Duration::from_millis(500),
+        }
+    }
+
     /// Sends `new` to `/out/a.csv` on `server`.
     fn send(server: String, new: &[u8]) -> std::result::Result<(), String> {
         let dir = tempfile::tempdir().unwrap();
         let from = dir.path().join("a.csv");
         std::fs::write(&from, new).unwrap();
-        let login = FtpLogin {
-            server,
-            username: "anonymous".to_string(),
-            password: "anonymous".to_string(),
-            patience: Duration::from_millis(500),
+        write_ftp(&runtime(), &login(server), &from, "out/a.csv")
+    }
+
+    #[test]
+    fn opendal_ftp_fetch_refuses_a_file_that_breaks_off() {
+        let fetch = |manner: Manner, held: &[u8], path: &str| {
+            let files: Files = Arc::new(Mutex::new(BTreeMap::from([(
+                "/out/a.csv".to_string(),
+                held.to_vec(),
+            )])));
+            let dir = tempfile::tempdir().unwrap();
+            let to = dir.path().join("a.csv");
+            let mut file = std::fs::File::create(&to).unwrap();
+            read_ftp(&login(ftp_server(manner, &files)), path, &mut file)
+                .map(|()| std::fs::read(&to).unwrap())
         };
-        write_ftp(&runtime(), &login, &from, "out/a.csv")
+        for held in [&b"id\n1\n2\n"[..], b""] {
+            assert_eq!(
+                fetch(Manner::Obliging, held, "out/a.csv"),
+                Ok(held.to_vec())
+            );
+        }
+        let said = fetch(Manner::SendsHalf, b"id\n1\n2\n", "out/a.csv").unwrap_err();
+        assert!(
+            said.contains("whole file") && said.contains("broke off"),
+            "{said}"
+        );
+        let said = fetch(Manner::Obliging, b"", "out/b.csv").unwrap_err();
+        assert!(said.contains("no such file"), "{said}");
     }
 
     #[test]

@@ -12,8 +12,9 @@ Copies one file from a storage service, a file server, HDFS or an HTTPS address.
 
 ### What it wraps
 
-- [Apache OpenDAL](https://opendal.apache.org): Reaches the storage service its address names, such as S3, Azure or FTP: every one but SFTP.
+- [Apache OpenDAL](https://opendal.apache.org): Reaches the storage service its address names, such as S3, Azure or HDFS.
 - [russh](https://github.com/Eugeny/russh): The SSH client that carries SFTP.
+- [suppaftp](https://github.com/veeso/suppaftp): The FTP client that sends a file to an FTP server or fetches one.
 
 ### Writes
 

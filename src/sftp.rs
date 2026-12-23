@@ -26,6 +26,11 @@ type Said<T> = std::result::Result<T, String>;
 /// How long a server has to accept a connection and a sign-in.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a server has to answer one request. Several wait at a time, each for the bytes
+/// of those before it, so on a slow link the library's 10 seconds runs out mid-file. A
+/// server that has gone away is noticed sooner, by the keepalive.
+const ANSWER_SECONDS: u64 = 120;
+
 const BLOCK: usize = 256 * 1024;
 
 /// How to sign in.
@@ -327,7 +332,11 @@ impl Sftp {
             .request_subsystem(true, "sftp")
             .await
             .map_err(|e| format!("start SFTP: {e}"))?;
-        let session = SftpSession::new(channel.into_stream())
+        let limits = russh_sftp::client::Config {
+            request_timeout_secs: ANSWER_SECONDS,
+            ..Default::default()
+        };
+        let session = SftpSession::new_with_config(channel.into_stream(), limits)
             .await
             .map_err(|e| format!("start SFTP: {}", sftp_said(e)))?;
         Ok(Sftp {
