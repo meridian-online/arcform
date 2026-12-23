@@ -1,0 +1,150 @@
+#!/bin/sh
+# Start or stop the services tests/live_services.rs talks to, in Docker: PostgreSQL, MySQL,
+# MongoDB, an S3-compatible store, FTP and SFTP servers, and an HTTP server that echoes
+# each request. Their addresses, passwords and pinned images are in
+# tests/services/services.env.
+#
+#   scripts/test-services.sh up      start those not already running, and wait for each
+#   scripts/test-services.sh down    remove them and everything they hold
+#
+# `up` leaves a running container alone unless what it was started from has changed, so
+# several checkouts can share one set.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+services="$root/tests/services"
+# shellcheck source=tests/services/services.env
+. "$services/services.env"
+
+names="postgres mysql mongodb s3 ftp sftp http"
+files_image=arc-test-files
+# How long a service has to answer, counted from when its container starts.
+wait_seconds=120
+# What a container was started from; one carrying another value is replaced.
+config=$(cat "$0" "$services/services.env" "$services/files/"* | cksum | tr ' ' '-')
+
+# run <name> <host port>:<container port> <docker run arguments...>
+run() {
+  name=$1 ports=$2
+  shift 2
+  docker rm --force --volumes "arc-test-$name" >/dev/null 2>&1 || true
+  docker run --detach --name "arc-test-$name" --label "arc-test-config=$config" \
+    --publish "$ARC_TEST_HOST:$ports" "$@" >/dev/null
+}
+
+current() {
+  state=$(docker inspect --format \
+    '{{.State.Running}} {{index .Config.Labels "arc-test-config"}}' "arc-test-$1" 2>/dev/null) || return 1
+  [ "$state" = "true $config" ]
+}
+
+start() {
+  case "$1" in
+    postgres)
+      run postgres "$ARC_TEST_POSTGRES_PORT:5432" \
+        --env POSTGRES_USER="$ARC_TEST_USER" --env POSTGRES_PASSWORD="$ARC_TEST_PASSWORD" \
+        --env POSTGRES_DB="$ARC_TEST_DATABASE" "$ARC_TEST_POSTGRES_IMAGE" ;;
+    mysql)
+      run mysql "$ARC_TEST_MYSQL_PORT:3306" \
+        --env MYSQL_USER="$ARC_TEST_USER" --env MYSQL_PASSWORD="$ARC_TEST_PASSWORD" \
+        --env MYSQL_DATABASE="$ARC_TEST_DATABASE" --env MYSQL_RANDOM_ROOT_PASSWORD=yes \
+        "$ARC_TEST_MYSQL_IMAGE" ;;
+    mongodb)
+      run mongodb "$ARC_TEST_MONGODB_PORT:27017" \
+        --env MONGO_INITDB_ROOT_USERNAME="$ARC_TEST_USER" \
+        --env MONGO_INITDB_ROOT_PASSWORD="$ARC_TEST_PASSWORD" "$ARC_TEST_MONGODB_IMAGE" ;;
+    s3)
+      run s3 "$ARC_TEST_S3_PORT:7070" \
+        --env ROOT_ACCESS_KEY="$ARC_TEST_USER" --env ROOT_SECRET_KEY="$ARC_TEST_PASSWORD" \
+        --volume /data "$ARC_TEST_S3_IMAGE" posix /data ;;
+    ftp)
+      run ftp "$ARC_TEST_FTP_PORT:21" \
+        --publish "$ARC_TEST_HOST:$ARC_TEST_FTP_PASSIVE_FIRST-$ARC_TEST_FTP_PASSIVE_LAST:$ARC_TEST_FTP_PASSIVE_FIRST-$ARC_TEST_FTP_PASSIVE_LAST" \
+        --env FILES_USER="$ARC_TEST_USER" --env FILES_PASSWORD="$ARC_TEST_PASSWORD" \
+        --env FTP_ADDRESS="$ARC_TEST_HOST" --env FTP_PASSIVE_FIRST="$ARC_TEST_FTP_PASSIVE_FIRST" \
+        --env FTP_PASSIVE_LAST="$ARC_TEST_FTP_PASSIVE_LAST" "$files_image" ftp ;;
+    sftp)
+      run sftp "$ARC_TEST_SFTP_PORT:22" \
+        --env FILES_USER="$ARC_TEST_USER" --env FILES_PASSWORD="$ARC_TEST_PASSWORD" \
+        "$files_image" sftp ;;
+    http)
+      run http "$ARC_TEST_HTTP_PORT:8080" "$ARC_TEST_HTTP_IMAGE" ;;
+  esac
+}
+
+# Whether the service answers. The databases are asked over their network address, since
+# each image first runs a private server to set itself up, which answers locally.
+ready() {
+  case "$1" in
+    postgres)
+      docker exec arc-test-postgres pg_isready --quiet --host 127.0.0.1 --username "$ARC_TEST_USER" &&
+        nc -z "$ARC_TEST_HOST" "$ARC_TEST_POSTGRES_PORT" ;;
+    mysql)
+      docker exec --env MYSQL_PWD="$ARC_TEST_PASSWORD" arc-test-mysql mysql --protocol=tcp \
+        --host 127.0.0.1 --user "$ARC_TEST_USER" --execute 'SELECT 1' "$ARC_TEST_DATABASE" &&
+        nc -z "$ARC_TEST_HOST" "$ARC_TEST_MYSQL_PORT" ;;
+    mongodb)
+      docker exec arc-test-mongodb sh -c 'mongosh --quiet --host "$(hostname)" \
+        --username "$MONGO_INITDB_ROOT_USERNAME" --password "$MONGO_INITDB_ROOT_PASSWORD" \
+        --eval "db.adminCommand({ping: 1})"' && nc -z "$ARC_TEST_HOST" "$ARC_TEST_MONGODB_PORT" ;;
+    s3)
+      # A folder under the store's root is a bucket.
+      docker exec arc-test-s3 mkdir -p "/data/$ARC_TEST_S3_BUCKET" &&
+        curl --silent --max-time 5 --output /dev/null "http://$ARC_TEST_HOST:$ARC_TEST_S3_PORT/" ;;
+    ftp)
+      curl --silent --fail --max-time 5 --user "$ARC_TEST_USER:$ARC_TEST_PASSWORD" \
+        "ftp://$ARC_TEST_HOST:$ARC_TEST_FTP_PORT/" ;;
+    sftp)
+      # The banner, not just an open port: Docker's proxy accepts before the server does.
+      nc -w 2 "$ARC_TEST_HOST" "$ARC_TEST_SFTP_PORT" </dev/null | grep -q '^SSH-2.0' ;;
+    http)
+      curl --silent --fail --max-time 5 "http://$ARC_TEST_HOST:$ARC_TEST_HTTP_PORT/get" ;;
+  esac >/dev/null 2>&1
+}
+
+bring_up() {
+  current "$1" || start "$1" || return 1
+  deadline=$(($(date +%s) + wait_seconds))
+  until ready "$1"; do
+    problem=
+    if ! current "$1"; then
+      problem="stopped"
+    elif [ "$(date +%s)" -ge "$deadline" ]; then
+      problem="did not answer within ${wait_seconds}s"
+    fi
+    if [ -n "$problem" ]; then
+      echo "test-services: $1 $problem; its log ends:" >&2
+      docker logs --tail 20 "arc-test-$1" >&2 || true
+      return 1
+    fi
+    sleep 1
+  done
+  echo "test-services: $1 is ready"
+}
+
+case "${1:-}" in
+  up)
+    docker build --quiet --tag "$files_image" --build-arg BASE="$ARC_TEST_FILES_BASE" \
+      "$services/files" >/dev/null
+    # All at once: MySQL alone takes most of the wait.
+    pids=
+    for name in $names; do
+      bring_up "$name" &
+      pids="$pids $!"
+    done
+    failed=0
+    for pid in $pids; do
+      wait "$pid" || failed=1
+    done
+    exit "$failed"
+    ;;
+  down)
+    for name in $names; do
+      docker rm --force --volumes "arc-test-$name" >/dev/null
+    done
+    ;;
+  *)
+    echo "usage: scripts/test-services.sh up|down" >&2
+    exit 64
+    ;;
+esac
