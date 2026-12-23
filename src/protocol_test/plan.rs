@@ -244,7 +244,13 @@ pub(crate) fn plan_test(
     for (key, fixture) in &test.fixtures {
         let target = if let Some(step) = manifest.steps.iter().find(|s| s.name == *key) {
             if let StandsIn::Tables(tables) = refuse_unfixturable(key, step)? {
-                let [table] = tables.as_slice() else {
+                // A step is often named after one of the tables it makes.
+                let lowered = key.to_lowercase();
+                let named = match tables.as_slice() {
+                    [one] => Some(one),
+                    several => several.iter().find(|t| **t == lowered),
+                };
+                let Some(table) = named else {
                     let list: Vec<String> = tables.iter().map(|t| declared(step, t)).collect();
                     return Err(format!(
                         "fixture '{key}': step '{key}' makes {} tables ({}); key a fixture by \
@@ -2451,6 +2457,20 @@ steps:
         assert!(err.contains("but not for ref.Matched"), "{err}");
         let err = refused(&[]);
         assert!(err.contains("fetches data (reconcile)"), "{err}");
+
+        // A step named after one of its tables: the name is that table's key.
+        let plan = plan_manifest(
+            &two.replace("name: match", "name: found"),
+            &[],
+            &test_with(&both, &[]),
+        )
+        .unwrap();
+        let tables: Vec<Option<&str>> = plan
+            .placements
+            .iter()
+            .map(|p| p.table_target.as_deref())
+            .collect();
+        assert_eq!(tables, [Some("found"), Some("Matched")]);
     }
 
     #[test]
