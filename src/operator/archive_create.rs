@@ -2,8 +2,9 @@
 //!
 //! The same files give the same bytes on every run and every machine: members are
 //! sorted by name, and carry one fixed date and permission rather than the files' own.
-//! Matching is the engine's own (`crate::runner::expand_pattern`), so the files a
-//! pattern packs are among those the engine watches to tell whether the step is stale.
+//! Matching is the engine's own (`crate::runner::expand_pattern`, then
+//! `crate::runner::drop_hidden_matches`), so the files a pattern packs are the ones the
+//! engine hashes to tell whether the step is stale.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -18,7 +19,7 @@ use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 use crate::operator::table_cells::{check_relative_path, failed, ready_dest, write_beside};
 use crate::operator::{OpAssets, OpContext, Operator, sql_string_literal};
-use crate::runner::{component_matches, expand_pattern};
+use crate::runner::{component_matches, drop_hidden_matches, expand_pattern};
 
 const NAME: &str = "archive_create";
 
@@ -182,15 +183,7 @@ impl ArchiveCreateConfig {
                 format!("could not list the files `{pattern}` matches"),
             )
         })?;
-        if !components.iter().any(|c| c.starts_with('.')) {
-            found.retain(|path| {
-                !path
-                    .strip_prefix(dir)
-                    .unwrap_or(path)
-                    .iter()
-                    .any(|part| part.to_string_lossy().starts_with('.'))
-            });
-        }
+        drop_hidden_matches(dir, &components, &mut found);
         Ok(found)
     }
 }
@@ -262,6 +255,11 @@ impl Operator for ArchiveCreate {
         }
         assets.record_produces(cfg.dest, AssetKind::File);
         Ok(assets)
+    }
+
+    fn skips_hidden_matches(&self, with: &Value, pattern: &str) -> bool {
+        ArchiveCreateConfig::parse(with)
+            .is_ok_and(|cfg| cfg.files.iter().any(|file| file.to_lowercase() == pattern))
     }
 
     /// The names the archive would hold and the size of each file, read from the folder.

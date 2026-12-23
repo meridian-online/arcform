@@ -124,6 +124,58 @@ fn an_archive_holds_the_files_an_earlier_step_wrote() {
 }
 
 #[test]
+fn hidden_files_an_archive_leaves_out_do_not_make_it_pack_again() {
+    let step = |name: &str, files: &str| {
+        format!(
+            "  - name: {name}\n    op: archive_create@1\n    with:\n      files: [{files}]\n      \
+             dest: sent/{name}.zip\n"
+        )
+    };
+    // `made` is matched by what an earlier step declares, `build` by nothing but its own
+    // pattern, and `named` names a hidden folder itself. `tally` is SQL that reads what
+    // `build` packs: hidden files count for it, so arc's own run logs make it run each time.
+    let dir = protocol(&format!(
+        "  - name: make\n    command: mkdir -p made && echo 1 > made/a.csv\n    \
+         produces: ['made/**']\n  - name: tally\n    sql: models/tally.sql\n    \
+         depends_on: ['build/**']\n{}{}{}",
+        step("build", "'build/**'"),
+        step("made", "'made/**'"),
+        step("named", "'build/.kept/*'"),
+    ));
+    let dir = dir.path();
+    std::fs::write(
+        dir.join("models/tally.sql"),
+        "CREATE OR REPLACE TABLE tally AS SELECT 1 AS n;\n",
+    )
+    .unwrap();
+    for file in ["build/a.csv", "build/.DS_Store", "build/.kept/k.csv"] {
+        let file = dir.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "1").unwrap();
+    }
+    let outcomes = || {
+        let out = arc_run(dir);
+        assert_eq!(step_outcome(&out, "tally"), "ran");
+        ["build", "made", "named"].map(|step| step_outcome(&out, step))
+    };
+    const CLEAN: &str = "skip: hash_clean";
+    assert_eq!(outcomes(), ["ran", "ran", "ran"]);
+    // Each run also writes its own log under `build/.arcform/runs/`.
+    assert!(dir.join("build/.arcform/runs").is_dir());
+    assert_eq!(outcomes(), [CLEAN; 3]);
+
+    std::fs::write(dir.join("build/.DS_Store"), "changed").unwrap();
+    std::fs::write(dir.join("made/.DS_Store"), "new").unwrap();
+    assert_eq!(outcomes(), [CLEAN; 3]);
+
+    std::fs::write(dir.join("build/.kept/k.csv"), "changed").unwrap();
+    assert_eq!(outcomes(), [CLEAN, CLEAN, "ran"]);
+
+    std::fs::write(dir.join("build/a.csv"), "changed").unwrap();
+    assert_eq!(outcomes(), ["ran", CLEAN, CLEAN]);
+}
+
+#[test]
 fn a_stata_file_is_written_replaced_and_kept_when_a_run_fails() {
     let dir = protocol(
         "  - name: stata\n    op: stata_write@1\n    with:\n      input: orders\n      \
