@@ -976,6 +976,8 @@ mod tests {
             ("encrypt_column", Stage::Shape),
             ("splink", Stage::Model),
             ("ydf", Stage::Model),
+            ("mlp_train", Stage::Model),
+            ("rules", Stage::Model),
             ("umap_project", Stage::Model),
             ("text_embed", Stage::Model),
             ("parquet_export", Stage::Publish),
@@ -1033,9 +1035,12 @@ mod tests {
             "dbt",
             "dlt",
             "mlpack",
+            "pysubgroup",
+            "scikit-learn",
             "subtoken",
             "umap-learn",
             "uv",
+            "wittgenstein",
         ];
         for words in operations() {
             assert!(

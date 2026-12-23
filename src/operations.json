@@ -5919,6 +5919,65 @@
   {
    "aliases": [
     {
+     "word": "Deep learning"
+    },
+    {
+     "word": "MLP"
+    },
+    {
+     "source": "scikit-learn",
+     "word": "MLPClassifier"
+    },
+    {
+     "source": "scikit-learn",
+     "word": "MLPRegressor"
+    },
+    {
+     "word": "Multilayer perceptron"
+    },
+    {
+     "word": "Neural network"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "mlp_train",
+   "sentence": "Train a small neural network for classification or regression on a Parquet file with scikit-learn, save it, and write its predictions when asked.",
+   "title": "Train a neural network"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Decision rules"
+    },
+    {
+     "word": "Describe a group"
+    },
+    {
+     "source": "pysubgroup",
+     "word": "pysubgroup"
+    },
+    {
+     "word": "RIPPER"
+    },
+    {
+     "word": "Rule induction"
+    },
+    {
+     "word": "Subgroup discovery"
+    },
+    {
+     "source": "wittgenstein",
+     "word": "wittgenstein"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "rules",
+   "sentence": "Find rules that describe a labelled group in a Parquet file, as SQL conditions with their support and precision.",
+   "title": "Find rules that describe a group"
+  },
+  {
+   "aliases": [
+    {
      "word": "2D projection"
     },
     {
