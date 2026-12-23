@@ -56,6 +56,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Changed
 
+- **`archive_extract@1` extracts an archive of many small files far faster on macOS.** It flushed the drive's cache after every member, at about 250 files a second. It now flushes once, after the last member and before the step is recorded as done. Each member is still written to a temporary name and renamed.
 - **`COPY … TO` with `FORMAT delta` or `FORMAT iceberg` is read as writing a folder, not a file.** Such a step, hand-written or recorded, is now hashed by the folder's contents, so an unchanged re-run skips it.
 - **Object-store OpenDAL requests refuse HTTP redirects across all backends and scrub nested Azure connection-string secrets.** Every S3, R2, GCS, and Azure request through `src/storage.rs` (explicit, ambient, or anonymous credentials) and every credentialed HTTP/HTTPS fetch now disables HTTP redirect following, and `SecretScrubber` extracts `AccountKey` and `SharedAccessSignature` values from Azure `connection_string` secrets for both `arc run` and `arc storage ls`.
 - **`arc run` refuses a `LOAD` of an extension file's path.** A step's or hook's `LOAD '<path>'`, whose name holds a `.`, a `/` or a `\`, is now refused before any step runs (and when its file is read again) whether or not it has a `FROM`, as `INSTALL '<path>'` already was. DuckDB loads whatever build sits at that path, which no pin in `arcform.yaml` covers. A quoted name holding none of the three, such as `LOAD 'httpfs'`, is still a bare `LOAD`.

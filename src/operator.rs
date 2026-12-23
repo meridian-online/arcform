@@ -10338,10 +10338,77 @@ fn remove_files_except(dir: &Path, keep: &std::collections::BTreeSet<PathBuf>) -
     Ok(removed)
 }
 
+/// Begin putting one extracted member on disk, before it is renamed into place.
+/// [`finish_member_sync`] completes the work for every member at once.
+///
+/// `File::sync_all` is a full flush of the drive's own cache on macOS (`F_FULLFSYNC`),
+/// at about 4 ms a file, which took hours over a million members. A plain `fsync` there
+/// hands the file to the drive without that flush. Linux needs nothing for each file,
+/// because `syncfs` waits for them all at the end. Elsewhere each file is synced in full.
+///
+/// Best-effort, as some filesystems refuse to sync.
+fn start_member_sync(file: &std::fs::File) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` is open for the whole call.
+        let _ = unsafe { libc::fsync(file.as_raw_fd()) };
+    }
+    #[cfg(target_os = "linux")]
+    let _ = file;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = file.sync_all();
+}
+
+/// Put every extracted member, and the names they were renamed to, on disk before the
+/// step is recorded as done. `dirs` is every directory written to. Returns how many
+/// filesystems took a full sync, which is always 0 where each file was synced in full.
+///
+/// A crash before this returns can leave a member incomplete under its own name. The
+/// step was not recorded as done, and arc hashes what a step wrote before it skips one,
+/// so the next run extracts again.
+fn finish_member_sync(dirs: &std::collections::BTreeSet<PathBuf>) -> usize {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // One full sync for each filesystem: a linked subdirectory can be on another.
+        let mut filesystems = std::collections::BTreeMap::new();
+        for dir in dirs {
+            if let Ok(dir) = std::fs::File::open(dir)
+                && let Ok(meta) = dir.metadata()
+            {
+                start_member_sync(&dir);
+                filesystems.insert(meta.dev(), dir);
+            }
+        }
+        filesystems.values().filter(|dir| sync_drive(dir)).count()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = dirs;
+        0
+    }
+}
+
+/// Flush the drive's own cache, which covers every file already handed to that drive.
+#[cfg(target_os = "macos")]
+fn sync_drive(dir: &std::fs::File) -> bool {
+    dir.sync_all().is_ok()
+}
+
+/// Write out everything waiting on the filesystem `dir` is on.
+#[cfg(target_os = "linux")]
+fn sync_drive(dir: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `dir` is open for the whole call.
+    unsafe { libc::syncfs(dir.as_raw_fd()) == 0 }
+}
+
 /// Extract the selected members of a zip `reader` into `dest`: case-preserving on
-/// disk, zip-slip guarded, atomic per-file write. When `dates_out` is set, also writes
-/// each extracted member's zip-recorded local date (`YYYY-MM-DD`, no time zone) as a
-/// JSON array of `{"member", "date"}` objects sorted by `member`.
+/// disk, zip-slip guarded, atomic per-file write, with one full sync to disk after the
+/// last member. When `dates_out` is set, also writes each extracted member's
+/// zip-recorded local date (`YYYY-MM-DD`, no time zone) as a JSON array of
+/// `{"member", "date"}` objects sorted by `member`.
 ///
 /// Validates all selected members before creating or writing any output: every explicit
 /// entry in `members` must appear in the archive exactly once, no selected member may
@@ -10354,6 +10421,21 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
     members: &[String],
     pattern: Option<&regex::Regex>,
     dates_out: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    extract_members_then(reader, dest, members, pattern, dates_out, |dirs| {
+        finish_member_sync(dirs);
+    })
+}
+
+/// [`extract_members`], with `finish` called once every member is in place, on every
+/// directory written to, `dest` included.
+fn extract_members_then<R: std::io::Read + std::io::Seek>(
+    reader: R,
+    dest: &Path,
+    members: &[String],
+    pattern: Option<&regex::Regex>,
+    dates_out: Option<&Path>,
+    finish: impl FnOnce(&std::collections::BTreeSet<PathBuf>),
 ) -> Result<Vec<PathBuf>> {
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -10463,6 +10545,7 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
 
     let mut written = Vec::with_capacity(plan.len());
     let mut recorded_dates = Vec::with_capacity(plan.len());
+    let mut dirs = BTreeSet::from([dest.to_path_buf()]);
     for item in plan {
         let mut entry = archive.by_index(item.index).map_err(|e| {
             fetch_failed(format!("archive_extract: read entry {}: {}", item.index, e))
@@ -10478,6 +10561,9 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
                     e
                 ))
             })?;
+            // Every directory from the member's own up to `dest`, since any of them may be new.
+            let below_dest = parent.ancestors().take_while(|dir| *dir != dest);
+            dirs.extend(below_dest.map(Path::to_path_buf));
         }
         // Atomic per-file write: sibling `<target>.part`, then rename.
         let mut tmp_os = target.clone().into_os_string();
@@ -10489,7 +10575,7 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
         std::io::copy(&mut entry, &mut f).map_err(|e| {
             fetch_failed(format!("archive_extract: extract '{}': {}", item.name, e))
         })?;
-        let _ = f.sync_all();
+        start_member_sync(&f);
         drop(f);
         std::fs::rename(&tmp, &target).map_err(|e| {
             fetch_failed(format!(
@@ -10506,6 +10592,8 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
             });
         }
     }
+
+    finish(&dirs);
 
     if let Some(dates_path) = dates_out {
         recorded_dates.sort_by(|a, b| a.member.cmp(&b.member));
@@ -17800,6 +17888,54 @@ out: build/records.jsonl
         run("build/daily").unwrap();
         assert!(root.join("build/daily/a.csv").exists());
         assert!(!root.join("build/daily/old.csv").exists());
+    }
+
+    #[test]
+    fn extraction_syncs_once_over_every_directory_it_wrote_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("out");
+        let zip_bytes = build_zip(
+            &[
+                ("top.txt", b"a"),
+                ("a/b/deep.txt", b"b"),
+                ("a/b/other.txt", b"c"),
+                ("skipped/not.json", b"d"),
+            ],
+            zip::CompressionMethod::Deflated,
+        );
+        let re = regex::Regex::new(r"\.txt$").unwrap();
+        let mut synced = Vec::new();
+        extract_members_then(
+            std::io::Cursor::new(&zip_bytes),
+            &dest,
+            &[],
+            Some(&re),
+            None,
+            |dirs| {
+                assert_eq!(std::fs::read(dest.join("top.txt")).unwrap(), b"a");
+                assert_eq!(std::fs::read(dest.join("a/b/other.txt")).unwrap(), b"c");
+                synced.push(dirs.iter().cloned().collect::<Vec<_>>());
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            synced,
+            [[dest.clone(), dest.join("a"), dest.join("a/b")].to_vec()]
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn the_last_sync_runs_once_for_each_filesystem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let missing = tmp.path().join("missing");
+        assert_eq!(finish_member_sync(&[missing.clone()].into()), 0);
+        assert_eq!(
+            finish_member_sync(&[tmp.path().to_path_buf(), sub, missing].into()),
+            1
+        );
     }
 
     #[test]
