@@ -127,7 +127,7 @@ class EndToEnd(unittest.TestCase):
 
     def test_a_users_scores_are_surprises_own_predictions(self):
         for algorithm in script.ALGORITHMS:
-            model = script.Model(algorithm, RATINGS, None, None, None, 1)
+            model = script.Model(algorithm, RATINGS, None, None, 1)
             for user in (0, 50):
                 for at, score in enumerate(model.scores(user)):
                     self.assertAlmostEqual(

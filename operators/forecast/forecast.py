@@ -449,10 +449,10 @@ def main(argv=None) -> int:
     p.add_argument("--season-length", type=int)
     p.add_argument("--level", type=int, action="append", dest="levels")
     p.add_argument("--out", required=True)
-    a = p.parse_args(argv)
-    return run(input_path=a.input, series=a.series, time=a.time, value=a.value,
-               horizon=a.horizon, model=a.model, season_length=a.season_length,
-               levels=a.levels, out=a.out)
+    args = p.parse_args(argv)
+    return run(input_path=args.input, series=args.series, time=args.time, value=args.value,
+               horizon=args.horizon, model=args.model, season_length=args.season_length,
+               levels=args.levels, out=args.out)
 
 
 if __name__ == "__main__":

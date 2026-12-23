@@ -46,10 +46,9 @@ Learns from users' ratings of items in a Parquet file with Surprise and writes t
 
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `algorithm` | one of `knn`, `nmf`, `svd` | no | `svd` | How to learn from the ratings. `svd`: matrix factorisation with a bias for each user and item. `nmf`: matrix factorisation with factors that are never negative, which refuses a negative rating. `knn`: a weighted average of the user's ratings of the most similar items, the slowest of the three on a large table. |
+| `algorithm` | one of `knn`, `nmf`, `svd` | no | `svd` | How to learn from the ratings. `svd`: matrix factorisation with a bias for each user and item. `nmf`: matrix factorisation with factors that are never negative, which refuses a negative rating. `knn`: a weighted average of the user's ratings of the 40 most similar items, the slowest of the three on a large table. |
 | `epochs` | integer | no | none | How many passes training makes over the ratings. Unset, Surprise's default (20 for `svd`, 50 for `nmf`). Refused with `knn`. |
 | `factors` | integer | no | none | How many factors describe each user and item. Unset, Surprise's default (100 for `svd`, 15 for `nmf`). Refused with `knn`. |
-| `neighbours` | integer | no | none | The most similar items a prediction averages over. Unset, 40. Refused with `svd` and `nmf`. |
 | `seed` | integer | no | `123456` | The random seed the factors start from. The same seed and ratings write the same bytes, whatever order the ratings are in. `knn` draws nothing at random, so the seed does not change it. |
 | `top_n` | integer | no | `10` | How many items to recommend to each user. A user with fewer unrated items gets those. |
 

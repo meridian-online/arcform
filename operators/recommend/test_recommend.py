@@ -14,13 +14,13 @@ import recommend as r
 class Options(unittest.TestCase):
     def problems(self, **over) -> str:
         given = dict(user="person", item="film", rating="stars", algorithm="svd", factors=None,
-                     epochs=None, neighbours=None, seed=1, top_n=10, pairs=None, predictions=None)
+                     epochs=None, seed=1, top_n=10, pairs=None, predictions=None)
         return "\n".join(r.option_problems(**{**given, **over}))
 
     def test_a_sound_step_has_no_problems(self):
         self.assertEqual(self.problems(), "")
         self.assertEqual(self.problems(factors=5, epochs=5, pairs="p", predictions="q"), "")
-        self.assertEqual(self.problems(algorithm="knn", neighbours=5, predictions="q"), "")
+        self.assertEqual(self.problems(algorithm="knn", predictions="q"), "")
 
     def test_each_refusal(self):
         for over, says in (
@@ -31,7 +31,6 @@ class Options(unittest.TestCase):
             ({"user": "predicted_rating"}, "'predicted_rating' has the name"),
             ({"algorithm": "knn", "factors": 5}, "factors is set"),
             ({"algorithm": "knn", "epochs": 5}, "epochs is set"),
-            ({"neighbours": 5}, "svd uses no neighbours"),
             ({"top_n": 0}, "top_n 0"),
             ({"factors": 0}, "factors 0"),
             ({"seed": 2**32}, "seed 4294967296"),

@@ -14,8 +14,8 @@ columns that hold the user, the item and the rating, and the algorithm. The scri
 no source's columns.
 
     recommend.py --ratings PATH --user COL --item COL --rating COL
-                 [--algorithm A] [--factors N] [--epochs N] [--neighbours N]
-                 [--seed N] [--top-n N] --out PATH
+                 [--algorithm A] [--factors N] [--epochs N] [--seed N]
+                 [--top-n N] --out PATH
                  [--pairs PATH] [--predictions PATH]
 
 It learns from the ratings and writes to `--out` the items each user has not rated that
@@ -45,6 +45,9 @@ DEFAULT_SEED = 123456
 DEFAULT_TOP_N = 10
 # numpy's legacy generator, which Surprise draws from, takes a 32-bit seed.
 MAX_SEED = 2**32 - 1
+# The most similar items `knn` averages over: Surprise's own default, held here so that
+# a new release cannot change it.
+NEIGHBOURS = 40
 RANK = "rank"
 PREDICTED = "predicted_rating"
 
@@ -54,8 +57,7 @@ class Refusal(Exception):
 
 
 def option_problems(user: str, item: str, rating: str, algorithm: str, factors: int | None,
-                    epochs: int | None, neighbours: int | None, seed: int, top_n: int,
-                    pairs: str | None, predictions: str | None) -> list[str]:
+                    epochs: int | None, seed: int, top_n: int, pairs: str | None, predictions: str | None) -> list[str]:
     """One message per setting that can be refused without reading a table."""
     problems = []
     for key, col in (("user", user), ("item", item), ("rating", rating)):
@@ -73,10 +75,7 @@ def option_problems(user: str, item: str, rating: str, algorithm: str, factors: 
         for key, n in (("factors", factors), ("epochs", epochs)):
             if n is not None:
                 problems.append(f"{key} is set, but knn learns no factors")
-    elif neighbours is not None:
-        problems.append(f"neighbours is set, but {algorithm} uses no neighbours")
-    for key, n in (("factors", factors), ("epochs", epochs), ("neighbours", neighbours),
-                   ("top_n", top_n)):
+    for key, n in (("factors", factors), ("epochs", epochs), ("top_n", top_n)):
         if n is not None and n < 1:
             problems.append(f"{key} {n} must be at least 1")
     if not 0 <= seed <= MAX_SEED:
@@ -132,7 +131,7 @@ class Model:
     `users` and `items`.
     """
 
-    def __init__(self, algorithm: str, rows: list[tuple], factors, epochs, neighbours, seed):
+    def __init__(self, algorithm: str, rows: list[tuple], factors, epochs, seed):
         import numpy as np
         import surprise
 
@@ -147,7 +146,7 @@ class Model:
         self.items = [self.train.to_raw_iid(i) for i in range(self.train.n_items)]
         if algorithm == "knn":
             self.algo = surprise.KNNBaseline(
-                k=neighbours or 40,
+                k=NEIGHBOURS,
                 sim_options={"name": "pearson_baseline", "user_based": False},
                 verbose=False,
             )
@@ -183,10 +182,10 @@ class Model:
         return float(self.algo.predict(user, item, clip=False).est)
 
 
-def run(*, ratings_path, user, item, rating, algorithm, factors, epochs, neighbours, seed,
-        top_n, out, pairs_path, predictions_path) -> int:
-    problems = option_problems(user, item, rating, algorithm, factors, epochs, neighbours,
-                               seed, top_n, pairs_path, predictions_path)
+def run(*, ratings_path, user, item, rating, algorithm, factors, epochs, seed, top_n,
+        out, pairs_path, predictions_path) -> int:
+    problems = option_problems(user, item, rating, algorithm, factors, epochs, seed,
+                               top_n, pairs_path, predictions_path)
     if problems:
         return _refuse(problems)
 
@@ -254,7 +253,7 @@ def run(*, ratings_path, user, item, rating, algorithm, factors, epochs, neighbo
 
         try:
             with np.errstate(all="ignore"):
-                model = Model(algorithm, rows, factors, epochs, neighbours, seed)
+                model = Model(algorithm, rows, factors, epochs, seed)
         except ZeroDivisionError as e:
             raise Refusal(f"{algorithm} could not be fitted to these ratings: {e}")
 
@@ -361,17 +360,16 @@ def main(argv=None) -> int:
     p.add_argument("--algorithm", choices=ALGORITHMS, default=DEFAULT_ALGORITHM)
     p.add_argument("--factors", type=int)
     p.add_argument("--epochs", type=int)
-    p.add_argument("--neighbours", type=int)
     p.add_argument("--seed", type=int, default=DEFAULT_SEED)
     p.add_argument("--top-n", type=int, default=DEFAULT_TOP_N)
     p.add_argument("--out", required=True)
     p.add_argument("--pairs")
     p.add_argument("--predictions")
-    a = p.parse_args(argv)
-    return run(ratings_path=a.ratings, user=a.user, item=a.item, rating=a.rating,
-               algorithm=a.algorithm, factors=a.factors, epochs=a.epochs,
-               neighbours=a.neighbours, seed=a.seed, top_n=a.top_n, out=a.out,
-               pairs_path=a.pairs, predictions_path=a.predictions)
+    args = p.parse_args(argv)
+    return run(ratings_path=args.ratings, user=args.user, item=args.item, rating=args.rating,
+               algorithm=args.algorithm, factors=args.factors, epochs=args.epochs,
+               seed=args.seed, top_n=args.top_n, out=args.out, pairs_path=args.pairs,
+               predictions_path=args.predictions)
 
 
 if __name__ == "__main__":

@@ -852,7 +852,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "horizon": { "type": "integer", "minimum": 1, "description": "How many periods to forecast after each series' last one." },
                 "model": { "type": "string", "enum": FORECAST_MODELS, "default": "auto", "description": "The model. `arima`, `ets` and `theta` each select their own form for a series. `naive` repeats the last value, `seasonal_naive` the last season, `mean` the average, and `drift` carries on the line from the first value to the last. `auto` chooses for each series between `arima` (with a season of 12 or less, since it is slow on a longer one), `ets`, `theta`, `seasonal_naive` (with a season) and `naive`, by the smallest mean absolute error over up to three of the series' own last horizons; a series too short to test on gets `seasonal_naive`, or `naive` when it has no season or too few rows for one." },
                 "season_length": { "type": "integer", "minimum": 1, "description": "How many periods make a season; 1 is no season. Unset, it follows the time step: 12 for months, 4 for quarters, 7 for days, 24 for hours, and 1 for any other step or an integer time." },
-                "levels": { "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 99 }, "minItems": 1, "default": FORECAST_LEVELS, "description": "The prediction intervals to write, as percentages: `95` writes `lower_95` and `upper_95`, the range the model expects to hold the value 95 times in 100." },
+                "levels": { "type": "array", "items": { "type": "integer", "minimum": 1, "exclusiveMaximum": 100 }, "minItems": 1, "description": "The prediction intervals to write, as percentages. Unset, 80 and 95. `95` writes `lower_95` and `upper_95`, the range the model expects to hold the value 95 times in 100." },
                 "out": { "type": "string", "description": "The Parquet file forecasts are written to: one row for each series and future period, sorted by both, with the series and time columns under their own names and types, `model` (the model used), `forecast`, and `lower_<level>` and `upper_<level>` for each level. Two runs on the same input write the same bytes; no model draws on a random seed the step could set." }
             }),
             &["input", "time", "value", "horizon", "out"],
@@ -863,11 +863,10 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "user": { "type": "string", "description": "The column that names the user: text, an integer or another type that is not a floating-point number." },
                 "item": { "type": "string", "description": "The column that names the item, of a type `user` could have." },
                 "rating": { "type": "string", "description": "The numeric column holding the rating. Predicted ratings are held between the lowest and highest rating in the table." },
-                "algorithm": { "type": "string", "enum": RECOMMEND_ALGORITHMS, "default": "svd", "description": "How to learn from the ratings. `svd`: matrix factorisation with a bias for each user and item. `nmf`: matrix factorisation with factors that are never negative, which refuses a negative rating. `knn`: a weighted average of the user's ratings of the most similar items, the slowest of the three on a large table." },
+                "algorithm": { "type": "string", "enum": RECOMMEND_ALGORITHMS, "default": "svd", "description": "How to learn from the ratings. `svd`: matrix factorisation with a bias for each user and item. `nmf`: matrix factorisation with factors that are never negative, which refuses a negative rating. `knn`: a weighted average of the user's ratings of the 40 most similar items, the slowest of the three on a large table." },
                 "factors": { "type": "integer", "minimum": 1, "description": "How many factors describe each user and item. Unset, Surprise's default (100 for `svd`, 15 for `nmf`). Refused with `knn`." },
                 "epochs": { "type": "integer", "minimum": 1, "description": "How many passes training makes over the ratings. Unset, Surprise's default (20 for `svd`, 50 for `nmf`). Refused with `knn`." },
-                "neighbours": { "type": "integer", "minimum": 1, "description": "The most similar items a prediction averages over. Unset, 40. Refused with `svd` and `nmf`." },
-                "seed": { "type": "integer", "minimum": 0, "maximum": u32::MAX, "default": 123456, "description": "The random seed the factors start from. The same seed and ratings write the same bytes, whatever order the ratings are in. `knn` draws nothing at random, so the seed does not change it." },
+                "seed": { "type": "integer", "minimum": 0, "exclusiveMaximum": 4294967296u64, "default": 123456, "description": "The random seed the factors start from. The same seed and ratings write the same bytes, whatever order the ratings are in. `knn` draws nothing at random, so the seed does not change it." },
                 "top_n": { "type": "integer", "minimum": 1, "default": 10, "description": "How many items to recommend to each user. A user with fewer unrated items gets those." },
                 "out": { "type": "string", "description": "The Parquet file recommendations are written to: for each user, the items they have not rated that the model rates highest, as the user and item columns, `rank` (1 is the best) and `predicted_rating`. Items are ranked before a rating is held to the scale, so two that both show the highest rating are still in the model's order." },
                 "pairs": { "type": "string", "description": "A Parquet file of users and items to predict ratings for, with the same user and item columns as `ratings`. A user or item with no known rating gets a prediction from what is known of the other, or the mean rating. Needs `predictions`." },
@@ -3530,6 +3529,10 @@ mod with_schema_tests {
             Some("array") => {
                 let first = probe(&format!("{key}_0"), &prop["items"]);
                 let mut second = probe(&format!("{key}_1"), &prop["items"]);
+                // Two equal numbers would be refused where a list may not repeat one.
+                if let Some(n) = first.as_i64().filter(|_| first == second) {
+                    second = json!(n + 1);
+                }
                 // Two items built from one object schema would carry equal strings,
                 // which a configuration that keys a list by a field (`inputs`' roles)
                 // refuses as a repeat. The second takes a `_1` suffix wherever its
@@ -3561,12 +3564,30 @@ mod with_schema_tests {
                         .as_array()
                         .map(|keys| keys.iter().skip(1).filter_map(Json::as_str).collect())
                         .unwrap_or_default();
-                    properties(prop)
+                    let mut held: serde_json::Map<_, _> = properties(prop)
                         .into_iter()
                         .filter(|(k, _)| !excluded.contains(&k.as_str()))
                         .map(|(k, p)| (k.clone(), probe(k, p)))
-                        .collect::<serde_json::Map<_, _>>()
-                        .into()
+                        .collect();
+                    // Two keys at one whole number could not be told apart in an argv,
+                    // so a repeat counts up to the next number no key holds.
+                    let mut taken = BTreeSet::new();
+                    for value in held.values_mut() {
+                        let numbers = match value {
+                            Json::Array(items) => items.iter_mut().collect(),
+                            other => vec![other],
+                        };
+                        for number in numbers {
+                            let Some(mut n) = number.as_i64() else {
+                                continue;
+                            };
+                            while !taken.insert(n) {
+                                n += 1;
+                            }
+                            *number = json!(n);
+                        }
+                    }
+                    held.into()
                 }
                 None if key == "source" && prop.get("additionalProperties").is_none() => json!({
                     "client": { "base_url": "https://probe.example/" },
@@ -4528,8 +4549,13 @@ mod with_schema_tests {
         let mut current = None;
         for argument in tail {
             if argument.starts_with("--") {
-                passed.entry(argument.clone()).or_default();
-                current = Some(argument);
+                // `--flag=value` carries its one value with it.
+                let (flag, value) = match argument.split_once('=') {
+                    Some((flag, value)) => (flag, Some(value.to_string())),
+                    None => (argument.as_str(), None),
+                };
+                passed.entry(flag.to_string()).or_default().extend(value);
+                current = Some(flag);
             } else if let Some(option) = current {
                 passed.get_mut(option).unwrap().push(argument.clone());
             } else {
@@ -11112,8 +11138,6 @@ struct RecommendConfig {
     #[serde(default)]
     epochs: Option<u64>,
     #[serde(default)]
-    neighbours: Option<u64>,
-    #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
     top_n: Option<u64>,
@@ -11148,7 +11172,6 @@ impl RecommendConfig {
         for (key, value, used) in [
             ("factors", self.factors, algorithm != "knn"),
             ("epochs", self.epochs, algorithm != "knn"),
-            ("neighbours", self.neighbours, algorithm == "knn"),
             ("top_n", self.top_n, true),
         ] {
             if value.is_some() && !used {
@@ -11249,7 +11272,6 @@ fn recommend_invocation(cfg: &RecommendConfig, dir: &Path) -> Result<Vec<String>
     option("--algorithm", cfg.algorithm.clone());
     option("--factors", cfg.factors.map(|n| n.to_string()));
     option("--epochs", cfg.epochs.map(|n| n.to_string()));
-    option("--neighbours", cfg.neighbours.map(|n| n.to_string()));
     option("--seed", cfg.seed.map(|n| n.to_string()));
     option("--top-n", cfg.top_n.map(|n| n.to_string()));
     option("--out", Some(path_in(dir, &cfg.out)));
@@ -14896,11 +14918,6 @@ mod tests {
                 recommend_with("algorithm: knn\nfactors: 5"),
                 "`knn` does not use it",
             ),
-            (
-                "recommend",
-                recommend_with("neighbours: 5"),
-                "`svd` does not use it",
-            ),
             ("recommend", recommend_with("top_n: 0"), "`top_n: 0`"),
             ("recommend", recommend_with("seed: 4294967296"), "at most"),
             (
@@ -15019,7 +15036,7 @@ mod tests {
         };
         assert_eq!(
             argv(&recommend_with(
-                "algorithm: nmf\nfactors: 4\nepochs: 9\nneighbours: 3\nseed: 7\ntop_n: 2\npairs: p\npredictions: ./q"
+                "algorithm: nmf\nfactors: 4\nepochs: 9\nseed: 7\ntop_n: 2\npairs: p\npredictions: ./q"
             )),
             [
                 "--ratings=proto/build/r.parquet",
@@ -15029,7 +15046,6 @@ mod tests {
                 "--algorithm=nmf",
                 "--factors=4",
                 "--epochs=9",
-                "--neighbours=3",
                 "--seed=7",
                 "--top-n=2",
                 "--out=proto/build/out.parquet",
