@@ -181,8 +181,9 @@ fn name_parts(raw: Option<&str>) -> Vec<duckdb::types::Value> {
     ]
 }
 
-/// `title` with each abbreviation written in capitals or small letters, such as `DR.`, as
-/// `Dr.`. The crate does this for `DR` but keeps a title with a full stop as it was written.
+/// `title` with each abbreviation in capitals or small letters, such as `DR.` or `PFC.`,
+/// written as the crate writes it without the full stop: `Dr.` and `PFC`. The crate keeps
+/// a title with a full stop as it came, which would give one title two spellings.
 fn one_case_title(title: &str) -> String {
     let word = |word: &str| match word.strip_suffix('.') {
         Some(letters)
@@ -191,12 +192,10 @@ fn one_case_title(title: &str) -> String {
                 && (letters == letters.to_ascii_uppercase()
                     || letters == letters.to_ascii_lowercase()) =>
         {
-            let (first, rest) = letters.split_at(1);
-            format!(
-                "{}{}.",
-                first.to_ascii_uppercase(),
-                rest.to_ascii_lowercase()
-            )
+            let bare = letters.to_ascii_uppercase();
+            human_name::Name::parse(&format!("{bare} Jane Smith"))
+                .and_then(|name| name.honorific_prefix().map(str::to_string))
+                .unwrap_or_else(|| format!("{}{}.", &bare[..1], bare[1..].to_ascii_lowercase()))
         }
         _ => word.to_string(),
     };
@@ -458,6 +457,16 @@ mod tests {
             ("Miss", "Miss"),
         ] {
             assert_eq!(one_case_title(given), written);
+        }
+        for (dotted, bare) in [
+            ("PFC. JOHN SMITH", "PFC JOHN SMITH"),
+            ("DR. JOHN SMITH", "DR JOHN SMITH"),
+            ("COL. JOHN SMITH", "COL JOHN SMITH"),
+        ] {
+            assert_eq!(
+                shown(name_parts(Some(dotted))),
+                shown(name_parts(Some(bare)))
+            );
         }
     }
 

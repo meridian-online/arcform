@@ -5938,7 +5938,6 @@
      "word": "International address"
     },
     {
-     "source": "libpostal",
      "word": "libpostal"
     },
     {
@@ -6002,7 +6001,6 @@
      "word": "Reconciliation API"
     },
     {
-     "source": "Wikidata",
      "word": "Wikidata"
     }
    ],
