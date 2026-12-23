@@ -64,6 +64,7 @@ mod local_assets;
 mod manifest;
 #[cfg(feature = "mcp")]
 mod mcp;
+mod new_file;
 mod notify;
 #[cfg(feature = "http-fetch")]
 mod object;

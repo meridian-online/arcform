@@ -325,6 +325,9 @@ const MODULE_FILES: [&str; 108] = [
     "mcp/finetype.rs",
     "mcp/hero.rs",
     "mcp/mod.rs",
+    // Makes a file new, following no link, for the steps that fetch or extract. Private to
+    // the crate: it exports nothing.
+    "new_file.rs",
     // The end-of-run summary, `arc runs show`, and the signed webhook. Private to the
     // crate: it exports nothing.
     "notify.rs",
