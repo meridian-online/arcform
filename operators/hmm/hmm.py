@@ -218,12 +218,14 @@ class Fit:
                    "random_state": seed}
         if self.emissions == "poisson":
             # hmmlearn draws every column's first rates from the counts of all of them, which
-            # puts a small column's rates out of reach. These are its own draws, a column at
-            # a time, so one column starts just where hmmlearn starts it.
+            # puts a small column's rates out of reach. This makes the same draw a column at
+            # a time. A shape under 1, from a column that is nearly always zero, would draw
+            # rates of nothing, which no fit recovers from, so it is held at 1.
             model = hmm.PoissonHMM(init_params="st", **options)
             mean, var = x.mean(axis=0), x.var(axis=0)
+            shape = self.np.maximum(mean**2 / var, 1)
             model.lambdas_ = self.np.random.RandomState(seed).gamma(
-                mean**2 / var, var / mean, size=(states, x.shape[1]))
+                shape, mean / shape, size=(states, x.shape[1]))
             return model
         if self.emissions == "categorical":
             return hmm.CategoricalHMM(n_features=symbols, **options)

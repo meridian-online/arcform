@@ -208,6 +208,25 @@ class EndToEnd(unittest.TestCase):
                                    [*x[path == 0].mean(axis=0), *x[path == 1].mean(axis=0)],
                                    rtol=1e-6)
 
+    def test_a_count_that_is_nearly_always_zero_is_fitted_beside_an_ordinary_one(self):
+        rng = np.random.default_rng(4)
+        path = next(sticky(rng, [4000]))
+        orders = rng.poisson(np.where(path == 0, 5, 40))
+        errors = np.zeros(4000, dtype="int64")
+        for state in (0, 1):
+            errors[np.flatnonzero(path == state)[[100, 900]]] = 1
+        table = pa.table({"t": range(4000), "orders": orders, "errors": errors})
+        # One start at a time: the best of ten can hide the ones that go nowhere.
+        for seed in range(5):
+            out, params, _ = self.ok(
+                table, "--order-by", "t", "--value", "orders", "--value", "errors", "--states",
+                "2", "--emissions", "poisson", "--restarts", "1", "--seed", str(seed))
+            np.testing.assert_array_equal(out.column("state").to_numpy(), path)
+            np.testing.assert_allclose(
+                self.values(params, "rate"),
+                [v for s in (0, 1) for v in (orders[path == s].mean(), errors[path == s].mean())],
+                rtol=1e-2)
+
     def test_categorical_symbols_and_a_state_only_seen_last(self):
         # Two sentences, so no model can beat the odds of drawing each: a state to a word.
         said = [["a", "b", "end"], ["b", "end"], ["a", "b", "end"]]
