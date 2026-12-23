@@ -12235,6 +12235,16 @@ impl Operation {
                     )));
                 }
             }
+            for (bound, within, limit) in [
+                ("greater", Ordering::Greater, &shape["exclusiveMinimum"]),
+                ("less", Ordering::Less, &shape["exclusiveMaximum"]),
+            ] {
+                if compare_numbers(item, limit).is_some_and(|side| side != within) {
+                    return Err(refused(format!(
+                        "each item of the argument `{key}` of `{long_name}` must be {bound} than {limit}, not {item}"
+                    )));
+                }
+            }
             if let Some(ty) = shape["type"].as_str()
                 && !is_of_type(item, ty)
             {

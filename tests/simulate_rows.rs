@@ -260,7 +260,7 @@ fn the_edges_of_each_parameter_still_draw() {
               {"name":"wide","distribution":"uniform_integer","low":-4503599627370495,"high":4503599627370495},
               {"name":"rare","distribution":"poisson","mean":1e-7},
               {"name":"most","distribution":"binomial","trials":1000000,"probability":0.999999},
-              {"name":"only","distribution":"categorical","values":[true]}
+              {"name":"single","distribution":"categorical","values":[true]}
             ]"#,
         ],
     );
@@ -271,7 +271,7 @@ fn the_edges_of_each_parameter_still_draw() {
             "SELECT count(*) FROM edges WHERE never = 0 AND always = 5 AND fixed = -3 \
              AND rising BETWEEN -1 AND 1 AND falling BETWEEN -1 AND 1 \
              AND abs(wide) <= 4503599627370495 AND rare = 0 \
-             AND most BETWEEN 999980 AND 1000000 AND only"
+             AND most BETWEEN 999980 AND 1000000 AND single"
         ),
         1000.0
     );
@@ -294,10 +294,11 @@ fn a_recorded_step_reads_back_and_depends_on_no_table() {
     let read: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let step = &read["steps"][0];
     assert_eq!(step["name"], "draws");
-    let text = step.to_string();
-    assert!(
-        !text.contains("__arc_"),
-        "an inner name is read as a table: {text}"
+    assert_eq!(step["creates"], serde_json::json!(["draws"]));
+    assert_eq!(
+        step["reads"],
+        serde_json::json!([]),
+        "an inner name is read as a table"
     );
 }
 
@@ -363,6 +364,10 @@ fn arguments_a_distribution_cannot_take_are_refused_and_nothing_is_written() {
         ),
         (
             r#""distribution":"categorical","values":["a","b"],"weights":[1,0]"#,
+            "greater than 0",
+        ),
+        (
+            r#""distribution":"categorical","values":["a","b"],"weights":[3,-1]"#,
             "greater than 0",
         ),
         (
