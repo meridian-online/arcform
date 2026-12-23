@@ -2643,6 +2643,7 @@ fn filter_rows_recognised(statement: &Statement) -> Option<Reading> {
     from["table_name"].as_str().and_then(|on| {
         let from = from_ident_on(&statement.con, on);
         conditions(&statement.text)
+            .take_while(|_| !(statement.stopped)())
             .find(|condition| {
                 let enclosed = format!("(\n{condition}\n)");
                 statement.reads_as(&filter_rows_query(&from, &enclosed))
@@ -9706,8 +9707,8 @@ fn read_as_operation_with_catalogue(
             return Ok(Some((op.long_name, reading)));
         }
     }
-    // A stopped statement reads as nothing (`Statement::reads_as`), which is
-    // not the answer that it is no operation.
+    // A reader that stopped part way found nothing, which is not the answer
+    // that the statement is no operation.
     if stopped() {
         return Err(ended());
     }
@@ -9733,7 +9734,8 @@ struct Statement<'a> {
     shape: serde_json::Value,
     /// The in-memory database `tree` was asked on.
     con: duckdb::Connection,
-    /// Whether the caller has stopped waiting for the reading.
+    /// Whether the caller has stopped waiting for the reading. A reader that
+    /// tries several texts asks before each, and tries no more once it is true.
     stopped: &'a dyn Fn() -> bool,
 }
 
@@ -9767,11 +9769,9 @@ impl<'a> Statement<'a> {
     /// this one with each node's location left out ([`unlocated`]), since a
     /// location says where a node is written and not what it is. A text DuckDB cannot
     /// parse, or does not serialize, gives an error in place of a tree, which
-    /// is not this statement's. Once the caller has stopped the reading, no text
-    /// is parsed and none reads as it.
+    /// is not this statement's.
     fn reads_as(&self, text: &str) -> bool {
-        !(self.stopped)()
-            && tree(&self.con, text).is_some_and(|tree| unlocated(&tree) == self.shape)
+        tree(&self.con, text).is_some_and(|tree| unlocated(&tree) == self.shape)
     }
 }
 

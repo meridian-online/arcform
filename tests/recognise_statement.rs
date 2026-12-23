@@ -86,4 +86,17 @@ fn a_stopped_reading_is_an_error_and_not_an_answer() {
     .unwrap_err()
     .to_string();
     assert!(refusal.contains("stopped"), "{refusal}");
+    // The call that answered `true`, and the one that tells a stop from a
+    // statement read to its end.
+    assert_eq!(asked.get(), 7, "no candidate is tried after the stop");
+}
+
+/// A call stopped before it starts parses nothing, so text it would refuse is
+/// reported as stopped and not as refused.
+#[test]
+fn a_call_already_stopped_parses_nothing() {
+    for sql in ["", "select from where", "select 1; select 2"] {
+        let refusal = recognise_statement(sql, &|| true).unwrap_err().to_string();
+        assert!(refusal.contains("stopped"), "{sql:?}: {refusal}");
+    }
 }
