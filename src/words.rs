@@ -635,8 +635,8 @@ mod tests {
     fn each_operation_declares_its_stage() {
         for op in crate::record::operations() {
             let expected = match op.long_name {
-                "read-file" | "read-delimited" | "read-columnar" | "list-files"
-                | "generate-rows" => Stage::Connect,
+                "read-file" | "read-delimited" | "read-columnar" | "read-elements"
+                | "list-files" | "generate-rows" => Stage::Connect,
                 "write-file" | "write-delimited" | "write-json" | "write-columnar" => {
                     Stage::Publish
                 }

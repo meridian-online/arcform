@@ -21,7 +21,7 @@ Lists the files a storage service, file server or HDFS holds, one row each, with
 
 | Key | Names | Required | Description |
 |---|---|---|---|
-| `to` | file | yes | The Parquet file holding a row per stored file, relative to the protocol directory. Its columns are `uri`, `path`, `name`, `size` in bytes, `last_modified` and `etag`, each null where the store does not give it. |
+| `to` | file | yes | The Parquet file with a row per stored file, relative to the protocol directory, whose columns are `uri`, `path`, `name`, `size` in bytes, `last_modified` and `etag`, the last three null where the store does not give them. |
 
 ### Parameters
 
