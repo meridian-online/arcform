@@ -304,11 +304,8 @@ fn with_lost_digits(raw: &str, number: phonenumber::PhoneNumber) -> phonenumber:
         .first()
         .and_then(|region| region.national_prefix())
         .map_or(0, str::len);
-    let longer: Vec<&str> = [lost.saturating_sub(prefix).max(after_code), after_code, 0]
-        .into_iter()
-        .filter(|start| *start < lost)
-        .map(|start| &given[start..])
-        .collect();
+    let longer = [lost.saturating_sub(prefix).max(after_code), after_code, 0]
+        .map(|start| &given[start.min(lost)..]);
     let valid = |digits: &str| with_national(&number, digits).is_some_and(|n| n.is_valid());
     let possible = |digits: &str| {
         regions.iter().map(|region| region.descriptors()).any(|of| {
@@ -319,10 +316,11 @@ fn with_lost_digits(raw: &str, number: phonenumber::PhoneNumber) -> phonenumber:
                     .any(|kind| kind.possible_length().contains(&(digits.len() as u16)))
         })
     };
-    // A number already as long as its country's can be has lost nothing.
+    // Where nothing was taken off, these are the digits kept, which neither search picks. A
+    // number already as long as its country's can be has lost nothing.
     let restored = longer.iter().find(|digits| valid(digits)).or_else(|| {
         let mut longer = longer.iter();
-        let no_code = given.len() - after_code;
+        let no_code = given.len().saturating_sub(after_code);
         longer.find(|digits| digits.len() <= no_code && !possible(&kept) && possible(digits))
     });
     restored
