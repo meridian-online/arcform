@@ -358,7 +358,7 @@ fn arguments_a_distribution_cannot_take_are_refused_and_nothing_is_written() {
         ),
         (
             r#""distribution":"weibull","shape":1e-309,"scale":1"#,
-            "too close to 0",
+            "too close to 0: 1e-309",
         ),
         (
             r#""distribution":"bernoulli","probability":1.1"#,

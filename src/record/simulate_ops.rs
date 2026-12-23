@@ -296,7 +296,7 @@ fn simulate_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) 
             }
             "weibull" if !(1.0 / number(column, "shape")).is_finite() => {
                 return refuse(format!(
-                    "has a `shape` too close to 0: {}",
+                    "has a `shape` too close to 0: {:?}",
                     number(column, "shape")
                 ));
             }
