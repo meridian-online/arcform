@@ -316,6 +316,16 @@ fn called_with_each_operator_and_operation_it_returns_what_arc_operation_describ
                 "write-delimited",
                 "write-json",
                 "write-columnar",
+                "make-geometry",
+                "measure-geometry",
+                "buffer-geometry",
+                "transform-geometry",
+                "overlay-geometry",
+                "test-geometry-relation",
+                "geocode-address",
+                "grid-cell",
+                "route-network",
+                "join-spatial",
             ]
             .map(String::from),
         )
@@ -434,6 +444,16 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "write-delimited",
         "write-json",
         "write-columnar",
+        "make-geometry",
+        "measure-geometry",
+        "buffer-geometry",
+        "transform-geometry",
+        "overlay-geometry",
+        "test-geometry-relation",
+        "geocode-address",
+        "grid-cell",
+        "route-network",
+        "join-spatial",
     ]
     .into_iter()
     .chain(expected_operators)

@@ -11,6 +11,13 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **Ten map operations join arc's operation catalogue.** Shapes are DuckDB `GEOMETRY` columns, and each step loads the extension it needs.
+  - **`make-geometry`, `measure-geometry`, `buffer-geometry` and `transform-geometry`** make shapes from coordinates or text, measure them on a flat plane or in metres on the earth, grow or shrink them, and reproject, simplify, repair or take the centre of them.
+  - **`overlay-geometry`** cuts one table's shapes by another's, and **`test-geometry-relation`** flags how two shapes in a row relate.
+  - **`join-spatial`** joins two tables where shapes intersect, contain, lie within or touch each other, or lie within a distance.
+  - **`geocode-address`** finds an address in a table you supply, or the nearest address to a point, and calls no service.
+  - **`grid-cell`** puts points in H3 cells, and **`route-network`** finds the cheapest path over a table of links, or every place within a cost.
+- **`onager` joins the vetted extensions** for DuckDB v2.0.1 (`CogitatorTech/onager`, MIT OR Apache-2.0), for `route-network`.
 - **arc splits names, phone numbers and addresses into columns, and matches names to a reference service.** One SQL operation and three operators:
   - **`parse-address`** splits United States addresses into street number, street name, unit, city, state, ZIP code and nine other parts, with DuckDB's `us_address_standardizer` extension.
   - **`parse_international_address@1`** splits addresses from any country with libpostal. Its model is the first downloaded asset pack arc offers: 763 MB to download and 1.9 GB on disk, fetched once for the machine, and `arc run --preflight-assets` says so before anything starts.

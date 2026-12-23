@@ -76,6 +76,7 @@ mod acquire_ddl_ops;
 mod extension_ops;
 mod model_ops;
 mod sink_ops;
+mod spatial_ops;
 mod table_ops;
 
 /// The one-line header every generated model file opens with. The text after
@@ -2551,6 +2552,16 @@ const CATALOGUE: &[Operation] = &[
     sink_ops::WRITE_DELIMITED_OP,
     sink_ops::WRITE_JSON_OP,
     sink_ops::WRITE_COLUMNAR_OP,
+    spatial_ops::MAKE_GEOMETRY_OP,
+    spatial_ops::MEASURE_GEOMETRY_OP,
+    spatial_ops::BUFFER_GEOMETRY_OP,
+    spatial_ops::TRANSFORM_GEOMETRY_OP,
+    spatial_ops::OVERLAY_GEOMETRY_OP,
+    spatial_ops::TEST_GEOMETRY_RELATION_OP,
+    spatial_ops::GEOCODE_ADDRESS_OP,
+    spatial_ops::GRID_CELL_OP,
+    spatial_ops::ROUTE_NETWORK_OP,
+    spatial_ops::JOIN_SPATIAL_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -13980,7 +13991,7 @@ mod tests {
             }
         }
         assert_eq!(
-            seen, 130,
+            seen, 163,
             "the column arguments the catalogue holds changed"
         );
         let new_ones = |op: &str| -> Vec<String> {
@@ -14034,6 +14045,27 @@ mod tests {
             ["into", "position_column", "token_column"]
         );
         assert!(new_ones(extension_ops::PARSE_ADDRESS).is_empty());
+        assert_eq!(new_ones(spatial_ops::MAKE_GEOMETRY), ["into"]);
+        assert_eq!(new_ones(spatial_ops::MEASURE_GEOMETRY), ["into"]);
+        assert_eq!(new_ones(spatial_ops::BUFFER_GEOMETRY), ["into"]);
+        assert_eq!(new_ones(spatial_ops::TRANSFORM_GEOMETRY), ["into"]);
+        assert!(new_ones(spatial_ops::OVERLAY_GEOMETRY).is_empty());
+        assert_eq!(new_ones(spatial_ops::TEST_GEOMETRY_RELATION), ["into"]);
+        assert_eq!(
+            new_ones(spatial_ops::GEOCODE_ADDRESS),
+            [
+                "distance_column",
+                "into",
+                "match_count_column",
+                "matched_on_column"
+            ]
+        );
+        assert_eq!(
+            new_ones(spatial_ops::GRID_CELL),
+            ["boundary_column", "into"]
+        );
+        assert!(new_ones(spatial_ops::ROUTE_NETWORK).is_empty());
+        assert!(new_ones(spatial_ops::JOIN_SPATIAL).is_empty());
         assert!(new_ones(HIDE_COLUMN).is_empty());
         assert!(new_ones(FILL_ROWS).is_empty());
         assert!(new_ones(PATCH_ROWS).is_empty());

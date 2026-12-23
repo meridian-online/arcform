@@ -44,6 +44,14 @@
       "proof": "read an Arrow IPC file, stream and hive-partitioned dataset"
     },
     {
+      "name": "onager",
+      "source": "community",
+      "licence": "MIT OR Apache-2.0",
+      "repository": "CogitatorTech/onager",
+      "duckdb_versions": ["v2.0.1"],
+      "proof": "the cheapest path over a small network of links"
+    },
+    {
       "name": "orc",
       "source": "community",
       "licence": "MIT",
