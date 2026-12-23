@@ -928,7 +928,10 @@ fn addresses_are_found_in_a_supplied_table_and_back() {
              ('10', 'Damrak', 'Amsterdam', '1012 PL', 'POINT (4.8952 52.3752)'), \
              ('12', 'Damrak', 'Amsterdam', '1012PL', 'POINT (4.8954 52.3754)'), \
              ('10', 'Drottninggatan', 'Stockholm', 'SE-111 22', 'POINT (18.0632 59.3326)'), \
-             (NULL, NULL, NULL, 'SW1A 2AA', 'POINT (-0.1276 51.5034)')) t(number, street, city, postcode, pt)",
+             (NULL, NULL, NULL, 'SW1A 2AA', 'POINT (-0.1276 51.5034)'), \
+             ('', '', '', 'SW1A 2AA', 'POINT (-0.1276 51.5034)'), \
+             ('1', 'Marunouchi', 'Tokyo', '100-0001', 'POINT (139.7528 35.6852)'), \
+             ('1', 'Karl Johans gate', 'Oslo', '0001', 'POINT (10.7461 59.9127)')) t(number, street, city, postcode, pt)",
         ),
         (
             "asked",
@@ -938,7 +941,8 @@ fn addresses_are_found_in_a_supplied_table_and_back() {
              (10, '10 Damrak, Amsterdam 1012PL'), (11, '10 Damrak, Amsterdam 1012 PL'), \
              (12, '12 Damrak, Amsterdam 1012 PL'), (13, '99 Damrak, Amsterdam 1012 PL'), \
              (14, '10 Drottninggatan, Stockholm SE-111 22'), (15, '10 Drottninggatan, Stockholm SE11122'), \
-             (16, '99 Drottninggatan, Stockholm SE-11122')) t(q, address)",
+             (16, '99 Drottninggatan, Stockholm SE-11122'), \
+             (17, '99 Marunouchi, Tokyo 100-0001'), (18, '99 Karl Johans gate, Oslo 0001')) t(q, address)",
         ),
         (
             "spots",
@@ -984,7 +988,7 @@ fn addresses_are_found_in_a_supplied_table_and_back() {
             "4|4.8|45.7|address|1",
             "5|NULL|NULL|NULL|NULL",
             "6|NULL|NULL|NULL|NULL",
-            "7|-0.1276|51.5034|postcode|2",
+            "7|-0.1276|51.5034|postcode|3",
             "8|-0.1278|51.5036|address|1",
             "9|-0.1278|51.5036|address|1",
             "10|4.8952|52.3752|address|1",
@@ -994,6 +998,8 @@ fn addresses_are_found_in_a_supplied_table_and_back() {
             "14|18.0632|59.3326|address|1",
             "15|18.0632|59.3326|address|1",
             "16|18.0632|59.3326|postcode|1",
+            "17|139.7528|35.6852|postcode|1",
+            "18|10.7461|59.9127|postcode|1",
         ]
     );
     assert_eq!(

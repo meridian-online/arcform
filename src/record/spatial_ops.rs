@@ -1210,10 +1210,11 @@ fn geocode_forward_sql(recording: &Recording) -> String {
         },
     );
     // An asked address may end with its postcode, typed as one word or as several, so
-    // each of its last few words, run together, is tried as one: the fewest first.
+    // each of its last few words, run together, is tried as one. The most come first, so
+    // `100-0001` is not taken for another country's `0001`.
     let (mut found, mut by_postcode) = (vec!["__arc_a".to_string()], Vec::new());
     let mut joins = String::new();
-    for n in 1..=POSTCODE_WORDS {
+    for n in (1..=POSTCODE_WORDS).rev() {
         joins.push_str(&format!(
             "\nLEFT JOIN __arc_by_full AS __arc_f{n}\n  \
                ON __arc_f{n}.__arc_text = array_to_string(string_split(__arc_asked.__arc_text, ' ')[:-{}], ' ')\n \
@@ -1286,7 +1287,7 @@ fn geocode_reverse_sql(recording: &Recording) -> String {
         "WITH __arc_known AS (\n       \
            SELECT {} AS __arc_text, {} AS __arc_at\n       \
            FROM {known}\n       \
-           WHERE __arc_text <> ''),\n     \
+           WHERE {} <> ''),\n     \
          __arc_asked AS (\n       \
            SELECT *, {} AS __arc_at, row_number() OVER () AS __arc_row\n       \
            FROM {t}),\n     \
@@ -1304,6 +1305,7 @@ fn geocode_reverse_sql(recording: &Recording) -> String {
          FROM __arc_asked LEFT JOIN __arc_near USING (__arc_row)",
         written_address(recording),
         lon_lat(&recording.column("address_geometry")),
+        plain_words(&written_address(recording)),
         lon_lat(&recording.column("geometry")),
         near_in_latitude("__arc_asked.__arc_at", "__arc_known.__arc_at", &max),
     );
