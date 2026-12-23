@@ -139,6 +139,104 @@ fn host_key_algorithms(known: &[Algorithm]) -> Vec<Algorithm> {
     accepted
 }
 
+/// Why a server did not do what it was asked.
+pub(crate) enum Undone {
+    /// It said no.
+    Refused(String),
+    /// It gave no answer, so it may have done it.
+    Unknown(String),
+}
+
+impl Undone {
+    pub(crate) fn said(self) -> String {
+        match self {
+            Undone::Refused(said) | Undone::Unknown(said) => said,
+        }
+    }
+}
+
+/// What [`rename_over`] asks of a file server, SFTP or FTP.
+pub(crate) trait FileNames {
+    async fn rename(&mut self, from: &str, to: &str) -> Result<(), Undone>;
+    async fn is_folder(&mut self, path: &str) -> Result<bool, Undone>;
+    async fn remove(&mut self, path: &str) -> Result<(), Undone>;
+}
+
+/// The name in `folder` that the bytes of its file `name` are sent under. No two are the
+/// same, so what a run that was cut off left behind is in nobody's way.
+pub(crate) fn part_name(folder: &str, name: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!(
+        "{folder}/.{name}.{}-{:x}.part",
+        std::process::id(),
+        now.as_nanos()
+    )
+}
+
+/// Rename `part` to `path`, over any file there. Some servers will not rename over a file,
+/// so there the old one is moved aside first, and put back if that does not help.
+pub(crate) async fn rename_over(server: &mut impl FileNames, part: &str, path: &str) -> Said<()> {
+    let refused = match server.rename(part, path).await {
+        Ok(()) => return Ok(()),
+        Err(Undone::Refused(said)) => said,
+        Err(Undone::Unknown(said)) => return Err(said),
+    };
+    // A folder would move aside as readily as a file, with all it holds.
+    if server.is_folder(path).await.map_err(Undone::said)? {
+        return Err(format!("{path} is a folder"));
+    }
+    let aside = format!("{part}.old");
+    match server.rename(path, &aside).await {
+        Ok(()) => {}
+        Err(Undone::Refused(_)) => return Err(refused),
+        Err(Undone::Unknown(said)) => {
+            return Err(format!(
+                "{said}; the file that was there may now be {aside}"
+            ));
+        }
+    }
+    if let Err(undone) = server.rename(part, path).await {
+        let said = undone.said();
+        return Err(match server.rename(&aside, path).await {
+            Ok(()) => said,
+            Err(_) => format!("{said}; the file that was there is now {aside}"),
+        });
+    }
+    server.remove(&aside).await.map_err(|undone| {
+        let said = undone.said();
+        format!("the file was sent, but the one it replaces is left as {aside}: {said}")
+    })
+}
+
+fn sftp_undone(e: SftpError) -> Undone {
+    match e {
+        SftpError::Status(_) => Undone::Refused(sftp_said(e)),
+        _ => Undone::Unknown(sftp_said(e)),
+    }
+}
+
+impl FileNames for &SftpSession {
+    async fn rename(&mut self, from: &str, to: &str) -> Result<(), Undone> {
+        SftpSession::rename(self, from, to)
+            .await
+            .map_err(sftp_undone)
+    }
+
+    async fn is_folder(&mut self, path: &str) -> Result<bool, Undone> {
+        match self.metadata(path).await {
+            Ok(there) => Ok(there.is_dir()),
+            Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => Ok(false),
+            Err(e) => Err(sftp_undone(e)),
+        }
+    }
+
+    async fn remove(&mut self, path: &str) -> Result<(), Undone> {
+        self.remove_file(path).await.map_err(sftp_undone)
+    }
+}
+
 fn sftp_said(e: SftpError) -> String {
     match e {
         SftpError::Status(s) if s.error_message.is_empty() => s.status_code.to_string(),
@@ -251,7 +349,7 @@ impl Sftp {
     pub(crate) async fn write(&self, from: &Path, path: &str) -> Said<()> {
         let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
         self.make_folders(folder).await;
-        let part = format!("{folder}/.{name}.{}.part", std::process::id());
+        let part = part_name(folder, name);
         let sent = match self.send(from, &part).await {
             Ok(()) => self.replace(&part, path).await,
             Err(e) => Err(e),
@@ -278,50 +376,14 @@ impl Sftp {
         to.close().await.map_err(|e| e.to_string())
     }
 
-    /// Rename `part` over `path`. A server without OpenSSH's replacing rename will not
-    /// rename over a file, so there the old one is moved aside first, and put back if the
-    /// new one cannot take its name.
+    /// Rename `part` over `path`: at once on a server with OpenSSH's replacing rename, and
+    /// by [`rename_over`] on any other.
     async fn replace(&self, part: &str, path: &str) -> Said<()> {
-        if self
-            .session
-            .posix_rename(part, path)
-            .await
-            .map_err(sftp_said)?
-        {
-            return Ok(());
+        match self.session.posix_rename(part, path).await {
+            Ok(true) => Ok(()),
+            Ok(false) => rename_over(&mut &self.session, part, path).await,
+            Err(e) => Err(sftp_said(e)),
         }
-        match self.session.metadata(path).await {
-            Ok(there) if there.is_dir() => return Err(format!("{path} is a folder")),
-            Ok(_) => {}
-            Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
-                return self.session.rename(part, path).await.map_err(sftp_said);
-            }
-            Err(e) => return Err(sftp_said(e)),
-        }
-        let aside = format!("{part}.old");
-        if let Err(e) = self.session.rename(path, aside.as_str()).await {
-            return Err(match e {
-                SftpError::Status(_) => sftp_said(e),
-                // No answer, so it may have been done.
-                _ => format!(
-                    "{}; the file that was there may now be {aside}",
-                    sftp_said(e)
-                ),
-            });
-        }
-        if let Err(e) = self.session.rename(part, path).await {
-            let e = sftp_said(e);
-            return Err(match self.session.rename(aside.as_str(), path).await {
-                Ok(()) => e,
-                Err(_) => format!("{e}; the file that was there is now {aside}"),
-            });
-        }
-        self.session.remove_file(aside.as_str()).await.map_err(|e| {
-            format!(
-                "the file was sent, but the one it replaces is left as {aside}: {}",
-                sftp_said(e)
-            )
-        })
     }
 
     /// Make `folder` and those above it that are missing. A folder that cannot be made is

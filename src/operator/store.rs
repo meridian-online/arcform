@@ -5,6 +5,8 @@
 //! [`crate::sftp`], and writes to FTP, which go through suppaftp (see [`write_ftp`]).
 
 use crate::error::{Error, Result};
+#[cfg(feature = "opendal")]
+use crate::sftp::{FileNames, Undone, part_name, rename_over};
 use crate::storage::{OpendalCredential, ParsedStorageUri, SERVER_SCHEMES, parse_store_url};
 
 /// Check the store URL a step gives under `key`, and that `credential` fits it.
@@ -202,7 +204,8 @@ impl Store {
     /// Store `from`, byte for byte, as `path`, over any file already there.
     pub(super) fn write(&self, from: &std::path::Path, path: &str) -> Result<()> {
         if let Some(login) = &self.ftp {
-            return write_ftp(login, from, path).map_err(|e| self.failed("write", path, e));
+            return write_ftp(&self.rt, login, from, path)
+                .map_err(|e| self.failed("write", path, e));
         }
         match &self.client {
             Client::Dal(dal) => self
@@ -326,6 +329,7 @@ async fn walk_folders(
 /// users may write to, and reports success for an empty file without making one.
 #[cfg(feature = "opendal")]
 fn write_ftp(
+    rt: &tokio::runtime::Runtime,
     login: &FtpLogin,
     from: &std::path::Path,
     path: &str,
@@ -369,10 +373,10 @@ fn write_ftp(
             Err(e) => return Err(said(e)),
         }
     }
-    let part = format!("{above}/.{name}.{}.part", std::process::id());
+    let part = part_name(&above, name);
     let path = format!("/{path}");
     let sent = match server.put_file(&part, &mut from) {
-        Ok(_) => rename_over(&mut server, &part, &path),
+        Ok(_) => rt.block_on(rename_over(&mut server, &part, &path)),
         Err(e) => Err(said(e)),
     };
     if sent.is_err() {
@@ -382,42 +386,33 @@ fn write_ftp(
     sent
 }
 
-/// Rename `part` to `path`, over any file there. Some servers will not rename over a file,
-/// so there the old one is moved aside first, and put back if that does not help.
 #[cfg(feature = "opendal")]
-fn rename_over(
-    server: &mut suppaftp::FtpStream,
-    part: &str,
-    path: &str,
-) -> std::result::Result<(), String> {
-    use suppaftp::FtpError::UnexpectedResponse;
+impl FileNames for suppaftp::FtpStream {
+    async fn rename(&mut self, from: &str, to: &str) -> std::result::Result<(), Undone> {
+        suppaftp::FtpStream::rename(self, from, to).map_err(ftp_undone)
+    }
 
-    let refused = match server.rename(part, path) {
-        Ok(()) => return Ok(()),
-        Err(e @ UnexpectedResponse(_)) => e,
-        Err(e) => return Err(e.to_string()),
-    };
-    // A folder would move aside as readily as a file, with all it holds.
-    match server.cwd(path) {
-        Ok(()) => return Err(format!("{path} is a folder")),
-        Err(UnexpectedResponse(_)) => {}
-        Err(e) => return Err(e.to_string()),
+    /// A folder is what can be moved into. Every path arc uses starts at the root, so
+    /// being in another folder changes none.
+    async fn is_folder(&mut self, path: &str) -> std::result::Result<bool, Undone> {
+        match self.cwd(path).map_err(ftp_undone) {
+            Ok(()) => Ok(true),
+            Err(Undone::Refused(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
-    let aside = format!("{part}.old");
-    match server.rename(path, &aside) {
-        Ok(()) => {}
-        Err(UnexpectedResponse(_)) => return Err(refused.to_string()),
-        Err(e) => return Err(format!("{e}; the file that was there may now be {aside}")),
+
+    async fn remove(&mut self, path: &str) -> std::result::Result<(), Undone> {
+        self.rm(path).map_err(ftp_undone)
     }
-    if let Err(refused) = server.rename(part, path) {
-        return Err(match server.rename(&aside, path) {
-            Ok(()) => refused.to_string(),
-            Err(_) => format!("{refused}; the file that was there is now {aside}"),
-        });
+}
+
+#[cfg(feature = "opendal")]
+fn ftp_undone(e: suppaftp::FtpError) -> Undone {
+    match e {
+        suppaftp::FtpError::UnexpectedResponse(_) => Undone::Refused(e.to_string()),
+        _ => Undone::Unknown(e.to_string()),
     }
-    server
-        .rm(&aside)
-        .map_err(|e| format!("the file was sent, but the one it replaces is left as {aside}: {e}"))
 }
 
 /// Send `from` to `path`: in parts where the store takes them, so a large file is never
@@ -612,6 +607,14 @@ mod tests {
         Ok(())
     }
 
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
     /// Sends `new` to `/out/a.csv` on `server`.
     fn send(server: String, new: &[u8]) -> std::result::Result<(), String> {
         let dir = tempfile::tempdir().unwrap();
@@ -623,7 +626,7 @@ mod tests {
             password: "anonymous".to_string(),
             patience: Duration::from_millis(500),
         };
-        write_ftp(&login, &from, "out/a.csv")
+        write_ftp(&runtime(), &login, &from, "out/a.csv")
     }
 
     #[test]
@@ -691,11 +694,7 @@ mod tests {
                 .password("anonymous"),
         )
         .unwrap();
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = runtime();
         let walk = |folder: &str, recursive: bool| {
             rt.block_on(async {
                 let limit = Duration::from_secs(20);
