@@ -201,24 +201,35 @@ fn each_operator_shows_what_it_would_write_and_writes_nothing() {
     assert!(operator_preview_sql(dir, "no_such_operator", &json!({})).is_err());
 }
 
-/// The credential reaches Google only when the run gets that far: a run without it, or
-/// one told not to publish, sends nothing.
+/// A run needs the credential to start, and one told not to publish passes over the
+/// step. The key here is unusable, so a run that reaches the step fails before it sends
+/// anything.
 #[test]
 fn a_google_sheet_needs_its_credential_and_a_run_that_publishes() {
     let dir = protocol(
         "  - name: sheet\n    op: google_sheets_write@1\n    with:\n      input: orders\n      \
-         spreadsheet: abc\n      sheet: S\n      credentials_env: ARC_TEST_NO_SUCH_KEY\n",
+         spreadsheet: abc\n      sheet: S\n      credentials_env: ARC_TEST_SHEETS_KEY\n",
     );
     let failed = failing_run(dir.path());
-    assert!(failed.contains("ARC_TEST_NO_SUCH_KEY"), "{failed}");
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
-        .current_dir(dir.path())
-        .args(["run", "--no-publish"])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(failed.contains("ARC_TEST_SHEETS_KEY"), "{failed}");
+
+    let run = |flags: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(dir.path())
+            .env(
+                "ARC_TEST_SHEETS_KEY",
+                r#"{"client_email": "nobody@example.com", "private_key": "unusable"}"#,
+            )
+            .arg("run")
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let skipped = run(&["--no-publish"]);
+    let printed = String::from_utf8_lossy(&skipped.stderr);
+    assert!(skipped.status.success(), "{printed}");
+    let reached = run(&[]);
+    let printed = String::from_utf8_lossy(&reached.stderr);
+    assert!(!reached.status.success(), "{printed}");
+    assert!(printed.contains("private_key"), "{printed}");
 }
