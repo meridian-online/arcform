@@ -359,6 +359,11 @@ const MODULE_FILES: [&str; 105] = [
     // `pack_probe`, a test-only operator that requires the packs its `with:` names.
     // Compiled into debug builds only; it exports nothing.
     "operator/pack_probe.rs",
+    // `reduce_columns`: the step's `with:`, refusals and assets, and the PCA, SVD and
+    // t-SNE it runs, compiled only under `reduce-columns`. Private to the crate: they
+    // export nothing.
+    "operator/reduce_columns.rs",
+    "operator/reduce_columns/solve.rs",
     // The generated Reference section of each operator's README, and the test that
     // holds the READMEs to it. Compiled only for tests; it exports nothing.
     "operator/reference.rs",

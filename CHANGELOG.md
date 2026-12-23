@@ -11,6 +11,9 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **`reduce_columns@1` reduces many numeric columns of a Parquet file to a few with PCA, truncated SVD or t-SNE, inside arc.** It keeps every input column and adds `component_1`, `component_2` and so on, with `component_fit_id` naming the fit they came from. Vector columns count as one feature for each element.
+  - **PCA and SVD** are worked out exactly. `fit:` keeps the result in a file, so rows added later are placed in the same space and earlier rows keep their components. A component's sign is settled, so it does not flip between runs.
+  - **t-SNE** takes a `seed:`: the same seed, data and settings give the same layout on the same machine.
 - **An app that links arc can ask what a SQL statement is read as, without starting `arc`.** `arcform::spec` exports `recognise_statement`, which gives the answer `arc sql recognise` prints as a `RecognisedOperation` (the operation's long name, its table, its other reads and its arguments). The caller can stop a reading it no longer needs.
 - **Four file-writing SQL operations join arc's operation catalogue (`write-file`, `write-delimited`, `write-json` and `write-columnar`).** Each writes a table with one `COPY … TO`, declares the file, folder or URL it writes, and gives its rows as a preview query that writes nothing.
   - **`write-file`** picks CSV, TSV, JSON, newline-delimited JSON or Parquet from the file's ending and refuses an ending it does not know.

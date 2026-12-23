@@ -37,6 +37,7 @@ mod encrypt_column;
 mod lake_descriptor;
 #[cfg(debug_assertions)]
 mod pack_probe;
+mod reduce_columns;
 // Only its test reads it: the generated README sections are checked, not built.
 #[cfg(test)]
 mod reference;
@@ -346,6 +347,7 @@ static OPENDAL_FETCH: OpendalFetch = OpendalFetch;
 static RUN_PROTOCOL: run_protocol::RunProtocol = run_protocol::RunProtocol;
 static CONVERT_CHARSET: convert_charset::ConvertCharset = convert_charset::ConvertCharset;
 static ENCRYPT_COLUMN: encrypt_column::EncryptColumn = encrypt_column::EncryptColumn;
+static REDUCE_COLUMNS: reduce_columns::ReduceColumns = reduce_columns::ReduceColumns;
 
 /// The built-in operator catalog: every operator, in every build.
 ///
@@ -355,8 +357,9 @@ static ENCRYPT_COLUMN: encrypt_column::EncryptColumn = encrypt_column::EncryptCo
 /// (`http_fetch`, `html_link_discover`, and the lake's `ducklake_write` and
 /// `lake_descriptor`) run only under `http-fetch` (enabled via `cli`; a
 /// `default-features = false` library consumer builds without ureq, see Cargo.toml),
-/// and `opendal_fetch` runs only under `opendal` (off by default to keep the single
-/// binary lean). Run without its feature, each fails naming the feature it needs:
+/// `opendal_fetch` runs only under `opendal` (off by default to keep the single
+/// binary lean), and `reduce_columns` only under `reduce-columns`, which gates its
+/// matrix crates in the same way (enabled via `cli`). Run without its feature, each fails naming the feature it needs:
 /// see [`transport_missing`].
 fn catalog() -> Vec<&'static dyn Operator> {
     #[allow(unused_mut)]
@@ -381,6 +384,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &RUN_PROTOCOL,
         &CONVERT_CHARSET,
         &ENCRYPT_COLUMN,
+        &REDUCE_COLUMNS,
     ];
     // A test-only operator that requires the packs its `with:` names, so the run's pack
     // handling can be tested end to end before a shipped operator needs a pack. Present
@@ -393,9 +397,9 @@ fn catalog() -> Vec<&'static dyn Operator> {
 }
 
 /// The error for an operator step this build cannot run, because it leaves out
-/// the transport feature the operator runs on: the operator is in the catalog, so
-/// its step validates and is described, but nothing in this build can carry its
-/// requests. `step` is the step's name, or the operator's where the step's is not
+/// the feature the operator runs on: the operator is in the catalog, so
+/// its step validates and is described, but nothing in this build can do its
+/// work. `step` is the step's name, or the operator's where the step's is not
 /// known.
 pub(crate) fn transport_missing(step: &str, op: &str, feature: &str) -> Error {
     Error::StepExecution {
@@ -509,7 +513,7 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
     match name {
         "http_fetch" | "opendal_fetch" | "html_link_discover" | "dlt" => Some("acquire"),
         "archive_extract" | "uv" | "convert_charset" | "encrypt_column" => Some("shape"),
-        "splink" | "ydf" | "umap_project" | "text_embed" => Some("model"),
+        "splink" | "ydf" | "umap_project" | "text_embed" | "reduce_columns" => Some("model"),
         "parquet_export"
         | "datapackage_describe"
         | "finetype_validate"
@@ -915,6 +919,23 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             }),
             &["input", "columns", "out"],
         ),
+        "reduce_columns" => {
+            let mut schema = object(
+                json!({
+                    "input": { "type": "string", "description": "The Parquet file holding the columns to reduce, relative to the protocol directory." },
+                    "columns": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The numeric columns to reduce, in order. A column of numbers gives one feature; a list or array of numbers, such as a vector column, gives one for each element, and every row's list must be the same length. A NULL, a NaN or an infinity is refused. Nothing here scales a column, so one with a wider spread counts for more: scale them in a SQL step first if they should count alike." },
+                    "method": { "type": "string", "enum": reduce_columns::METHODS, "description": "How to reduce them. `pca` takes the mean off each column and finds the directions the rows vary most in. `svd` does the same without taking the mean off, which suits counts and other columns where 0 means none. `tsne` lays the rows out so that similar ones sit together: distances between far groups mean little, and a new row cannot be placed in an earlier layout. It compares every row with every other, so it is slow past some tens of thousands of rows." },
+                    "out": { "type": "string", "description": "The Parquet file to write, relative to the protocol directory: every input column in the input's row order, then `component_1`, `component_2` and so on as DOUBLE, and `component_fit_id`, the same text on every row, which names the fit (or, for `tsne`, the data and settings) the components came from." },
+                    "components": { "type": "integer", "minimum": 1, "default": 2, "description": "How many columns to reduce to. `pca` and `svd` take up to the number of features or of rows, whichever is smaller; `tsne` takes 2 or 3." },
+                    "fit": { "type": "string", "description": "For `pca` and `svd`: the file the fit is kept in, as JSON. The first run writes it and every later one reads it, so rows added later are placed in the same space and earlier rows keep their components. A step that changes `method`, `columns` or `components` while the file exists is refused; delete the file to fit again. Leave it out and every run fits the rows it is given. Refused with `tsne`." },
+                    "perplexity": { "type": "number", "minimum": 1, "description": "For `tsne`: roughly how many neighbours each row is kept near. Low draws small groups, high the overall shape. At most a third of the other rows. Unset, 30 or that bound, whichever is smaller. Refused with `pca` and `svd`." },
+                    "seed": { "type": "integer", "minimum": 0, "default": 0, "description": "Where `tsne` starts its layout. The same seed, data and settings give the same layout on the same machine. `pca` and `svd` are worked out exactly, with nothing random, so they give the same answer whatever the seed." }
+                }),
+                &["input", "columns", "method", "out"],
+            );
+            schema["x-at-most-one-of"] = json!(["fit", "perplexity"]);
+            schema
+        }
         "text_embed" => object(
             json!({
                 "input": { "type": "string", "description": "Parquet holding the corpus." },
@@ -2063,6 +2084,72 @@ const DESCRIBED: &[Described] = &[
         sources: &[],
     },
     Described {
+        name: "reduce_columns",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Reduces the numeric columns of a Parquet file to a few with PCA, truncated SVD or t-SNE.",
+        wraps: &[
+            Wraps {
+                id: "linfa",
+                name: "linfa",
+                url: "https://github.com/rust-ml/linfa",
+                use_: "Its linear algebra crate, `linfa-linalg`, works out the decompositions PCA and SVD are read from.",
+            },
+            Wraps {
+                id: "bhtsne",
+                name: "bhtsne",
+                url: "https://github.com/frjnn/bhtsne",
+                use_: "Lays the rows out with Barnes-Hut t-SNE, from a start and neighbours arc works out.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Reads the input Parquet and writes the output.",
+            },
+        ],
+        example: r#"- name: reduce
+  op: reduce_columns@1
+  with:
+    input: build/measurements.parquet
+    columns: [height, weight, age, income]
+    method: pca
+    components: 2
+    fit: build/measurements.pca.json
+    out: build/measurements_reduced.parquet
+"#,
+        reads: &[
+            role(
+                "input",
+                "file",
+                "The Parquet file holding the columns to reduce.",
+            ),
+            column_of(
+                "columns",
+                "input",
+                "The numeric columns of `input` to reduce, in order.",
+            ),
+            role(
+                "fit",
+                "file",
+                "The PCA or SVD fit an earlier run kept, read back so new rows are placed in the same space.",
+            ),
+        ],
+        writes: &[
+            role(
+                "out",
+                "file",
+                "The Parquet file written, every input column plus each row's components.",
+            ),
+            role(
+                "fit",
+                "file",
+                "The PCA or SVD fit this run keeps, so a later run places new rows in the same space.",
+            ),
+        ],
+        sources: &[],
+    },
+    Described {
         name: "text_embed",
         stage: crate::words::Stage::Model,
         explorer_facing: true,
@@ -3115,6 +3202,7 @@ mod with_schema_tests {
             "run_protocol" => configuration_fields::<run_protocol::RunProtocolConfig>(),
             "convert_charset" => configuration_fields::<convert_charset::ConvertCharsetConfig>(),
             "encrypt_column" => configuration_fields::<encrypt_column::EncryptColumnConfig>(),
+            "reduce_columns" => configuration_fields::<reduce_columns::ReduceColumnsConfig>(),
             other => panic!(
                 "operator `{other}` is in the catalogue, but configuration_fields_of does \
                  not name its configuration struct — add it there"
@@ -5646,6 +5734,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "run_protocol" => read_as::<run_protocol::RunProtocolConfig>(with),
             "convert_charset" => read_as::<convert_charset::ConvertCharsetConfig>(with),
             "encrypt_column" => read_as::<encrypt_column::EncryptColumnConfig>(with),
+            "reduce_columns" => read_as::<reduce_columns::ReduceColumnsConfig>(with),
             other => panic!(
                 "operator `{other}` is in the catalogue, but configured does not name its \
                  configuration struct — add it there"
@@ -5870,6 +5959,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "run_protocol" => run_protocol::plan(&with, dir).map_err(refused)?,
             "convert_charset" => convert_charset::plan(&with).map_err(refused)?,
             "encrypt_column" => encrypt_column::plan(&with).map_err(refused)?,
+            "reduce_columns" => reduce_columns::plan(&with).map_err(refused)?,
             other => panic!(
                 "operator `{other}` is in the catalogue, but plan_of does not build its plan \
                  — add it there"
@@ -5895,6 +5985,11 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "ducklake_write",
             "tables.0.key",
             "omitted, the descriptor's primaryKey",
+        ),
+        (
+            "reduce_columns",
+            "perplexity",
+            "omitted, 30 or a third of the other rows, whichever is smaller",
         ),
     ];
 
@@ -16993,7 +17088,13 @@ out: build/records.jsonl
     }
 
     /// Each operator a transport feature carries, with a `with:` block it accepts.
-    const TRANSPORT_OPERATORS: [(&str, &str, bool, &str); 5] = [
+    const TRANSPORT_OPERATORS: [(&str, &str, bool, &str); 6] = [
+        (
+            "reduce_columns",
+            "reduce-columns",
+            cfg!(feature = "reduce-columns"),
+            "input: data/a.parquet\ncolumns: [a, b]\nmethod: pca\nout: build/a.parquet",
+        ),
         (
             "http_fetch",
             "http-fetch",

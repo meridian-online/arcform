@@ -977,6 +977,7 @@ mod tests {
             ("splink", Stage::Model),
             ("ydf", Stage::Model),
             ("umap_project", Stage::Model),
+            ("reduce_columns", Stage::Model),
             ("text_embed", Stage::Model),
             ("parquet_export", Stage::Publish),
             ("ducklake_publish", Stage::Publish),
