@@ -86,7 +86,7 @@ impl Operator for OpendalPut {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let (cfg, place) = OpendalPutConfig::parse(with)?;
         // Before the store is opened, so a missing file is not blamed on the network.
-        let from = super::table_cells::ready_source(NAME, "from", ctx.dir, &cfg.from)?;
+        let from = super::table_cells::ready_source(NAME, "from", ctx, &cfg.from)?;
         store::Store::open(
             NAME,
             &place.scheme,

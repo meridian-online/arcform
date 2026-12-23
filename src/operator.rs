@@ -7980,11 +7980,11 @@ impl HttpFetchConfig {
 
     /// The bytes sent as the request body, read from `body_file` when it names them.
     #[cfg(any(feature = "http-fetch", test))]
-    fn body_bytes(&self, dir: &Path) -> Result<Vec<u8>> {
+    fn body_bytes(&self, ctx: &OpContext) -> Result<Vec<u8>> {
         match (&self.body, &self.body_file) {
             (Some(text), _) => Ok(text.clone().into_bytes()),
             (None, Some(file)) => {
-                let from = table_cells::ready_source("http_fetch", "body_file", dir, file)?;
+                let from = table_cells::ready_source("http_fetch", "body_file", ctx, file)?;
                 std::fs::read(from)
                     .map_err(|e| fetch_failed(format!("http_fetch: read `body_file` {file}: {e}")))
             }
@@ -8256,13 +8256,13 @@ fn send_request(
     cfg: &HttpFetchConfig,
     secret_headers: &[(String, String)],
     pin: Option<&str>,
-    dir: &Path,
+    ctx: &OpContext,
     out: &Path,
 ) -> Result<StepOutput> {
     use std::io::Read;
 
     let verb = cfg.method.as_str();
-    let body = cfg.body_bytes(dir)?;
+    let body = cfg.body_bytes(ctx)?;
     let mut req = ureq::builder().redirects(0).build().request(verb, &cfg.url);
     for (k, v) in request_headers(&cfg.headers, secret_headers, true) {
         req = req.set(&k, &v);
@@ -8421,7 +8421,7 @@ impl Operator for HttpFetch {
         }
 
         if cfg.method != HttpMethod::Get {
-            return send_request(&cfg, &secret_headers, pin.as_deref(), ctx.dir, &out);
+            return send_request(&cfg, &secret_headers, pin.as_deref(), ctx, &out);
         }
 
         // The shared cache, unless this fetch carries a credential — see
@@ -19236,6 +19236,57 @@ out: build/records.jsonl
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_source_is_in_the_folder_or_in_an_input_arc_linked() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let parts = outside.path().join("parts");
+        std::fs::create_dir(&parts).unwrap();
+        std::fs::write(parts.join("a.csv"), "given").unwrap();
+        std::fs::write(outside.path().join("b.csv"), "private").unwrap();
+        symlink(outside.path().join("b.csv"), parts.join("b.csv")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("in")).unwrap();
+        std::fs::write(dir.path().join("in/a.csv"), "ours").unwrap();
+        symlink(dir.path().join("in/a.csv"), dir.path().join("ours.csv")).unwrap();
+        for link in ["given", "planted"] {
+            symlink(&parts, dir.path().join(link)).unwrap();
+        }
+        let inputs = crate::manifest::Manifest::from_yaml_str(
+            "name: p\ninputs:\n  given:\n    path: given/\n    kind: directory\n  \
+             planted:\n    path: planted/\n    kind: directory\nsteps:\n  - name: s\n    \
+             command: echo ok\n",
+        )
+        .unwrap()
+        .inputs;
+        let made = crate::subflow::record_staged_entry(&dir.path().join("given")).unwrap();
+        let made = std::collections::BTreeMap::from([("given".to_string(), made)]);
+        crate::subflow::write_staged_inputs(dir.path(), &made).unwrap();
+
+        let env = HashMap::new();
+        let mut ctx = test_ctx(dir.path(), &env);
+        ctx.parent_inputs = &inputs;
+        let read = |path: &str| {
+            table_cells::ready_source("op", "from", &ctx, path)
+                .map(|file| std::fs::read_to_string(file).unwrap())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(read("in/a.csv").unwrap(), "ours");
+        assert_eq!(read("ours.csv").unwrap(), "ours");
+        assert_eq!(read("given/a.csv").unwrap(), "given");
+        for path in [
+            "planted/a.csv",
+            "given/b.csv",
+            "given/c.csv",
+            "given",
+            "in",
+            "c.csv",
+        ] {
+            assert!(read(path).is_err(), "{path}");
+        }
+    }
+
     /// What a link names is outside the folder, so nothing is sent, and nothing written.
     #[cfg(all(unix, feature = "http-fetch"))]
     #[test]
@@ -19282,7 +19333,7 @@ out: build/records.jsonl
     fn an_opendal_fetch_that_fails_leaves_nothing_behind() {
         let dir = tempfile::tempdir().unwrap();
         let env = HashMap::new();
-        let with = "from: ftp://127.0.0.1:1/a.csv\nout: build/a.csv";
+        let with = "from: ftp://127.0.0.1:1/a.csv\nto: build/a.csv";
         let said = OpendalFetch
             .run(
                 &serde_yaml::from_str(with).unwrap(),

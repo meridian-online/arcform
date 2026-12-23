@@ -21,11 +21,10 @@ use crate::manifest::{
     validate_relative_output_paths,
 };
 use crate::subflow::{
-    MAX_SUBFLOW_DEPTH, ProtocolRef, SUBFLOW_DEPTH_ENV, SUBFLOW_STACK_ENV, StagedInputRecord,
-    canonicalize_inside, check_cycle_and_depth, hand_back_output_zero_copy,
-    is_recorded_staged_entry, is_recorded_staged_symlink, parse_protocol_ref, read_staged_inputs,
-    remove_staged_path, resolve_protocol, step_workspace_key, sync_authored_files_excluding,
-    write_staged_inputs,
+    MAX_SUBFLOW_DEPTH, ProtocolRef, SUBFLOW_DEPTH_ENV, SUBFLOW_STACK_ENV, canonicalize_inside,
+    check_cycle_and_depth, hand_back_output_zero_copy, is_recorded_staged_entry,
+    parse_protocol_ref, read_staged_inputs, remove_staged_path, resolve_protocol,
+    resolve_staged_input, step_workspace_key, sync_authored_files_excluding, write_staged_inputs,
 };
 
 const NAME: &str = "run_protocol";
@@ -818,81 +817,20 @@ fn resolve_secrets(names: &[String], ctx: &OpContext) -> Result<Vec<(String, Str
     Ok(resolved)
 }
 
-fn resolve_recorded_staged_parent_input(
-    ctx: &OpContext,
-    child_slot: &str,
-    parent_rel: &str,
-    norm_rel: &str,
-    staged_map: &mut Option<BTreeMap<String, StagedInputRecord>>,
-    orig_err: Error,
-) -> Result<PathBuf> {
-    if norm_rel.is_empty() || norm_rel == "." {
-        return Err(orig_err);
-    }
-    let Some((parent_slot, slot_norm)) = ctx.parent_inputs.iter().find_map(|(slot, spec)| {
-        let slot_norm = normalize_declared_path(&spec.path);
-        if slot_norm.is_empty() || slot_norm == "." {
-            return None;
-        }
-        if slot_norm == norm_rel
-            || (spec.kind == InputKind::Directory && norm_rel.starts_with(&format!("{slot_norm}/")))
-        {
-            Some((slot, slot_norm))
-        } else {
-            None
-        }
-    }) else {
-        return Err(orig_err);
-    };
-    let slot_path = ctx.dir.join(&slot_norm);
-    let slot_parent = slot_path.parent().unwrap_or(ctx.dir);
-    if !crate::protocol_files::resolves_inside(ctx.dir, slot_parent)? {
-        return Err(orig_err);
-    }
-    let map = staged_map.get_or_insert_with(|| read_staged_inputs(ctx.dir));
-    if !is_recorded_staged_symlink(map, parent_slot, &slot_path) {
-        return Err(orig_err);
-    }
-    let slot_target = std::fs::canonicalize(&slot_path).map_err(|e| {
-        Error::ManifestValidation(format!(
-            "{NAME}: step '{}' input '{child_slot}' at '{parent_rel}' cannot be read: {e}",
-            ctx.step_name
-        ))
-    })?;
-    if norm_rel == slot_norm {
-        return Ok(slot_target);
-    }
-    let rel_tail = &norm_rel[slot_norm.len() + 1..];
-    let resolved = canonicalize_inside(&slot_target, &slot_target.join(rel_tail))?;
-    std::fs::metadata(&resolved).map_err(|e| {
-        Error::ManifestValidation(format!(
-            "{NAME}: step '{}' input '{child_slot}' at '{parent_rel}' cannot be read: {e}",
-            ctx.step_name
-        ))
-    })?;
-    Ok(resolved)
-}
-
 fn resolve_parent_inputs(
     cfg: &RunProtocolConfig,
     child: &Manifest,
     ctx: &OpContext,
 ) -> Result<Vec<(String, PathBuf)>> {
-    let mut staged_map: Option<BTreeMap<String, StagedInputRecord>> = None;
     let mut resolved = Vec::with_capacity(cfg.inputs.len());
     for (slot, parent_rel) in &cfg.inputs {
         let norm_rel = normalize_declared_path(parent_rel);
         let joined = ctx.dir.join(&norm_rel);
         let canon = match canonicalize_inside(ctx.dir, &joined) {
             Ok(canon) => canon,
-            Err(orig_err) => resolve_recorded_staged_parent_input(
-                ctx,
-                slot,
-                parent_rel,
-                &norm_rel,
-                &mut staged_map,
-                orig_err,
-            )?,
+            Err(orig_err) => {
+                resolve_staged_input(ctx.dir, ctx.parent_inputs, &norm_rel)?.ok_or(orig_err)?
+            }
         };
         let meta = std::fs::metadata(&canon).map_err(|e| {
             Error::ManifestValidation(format!(

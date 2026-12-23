@@ -84,10 +84,19 @@ pub(crate) fn check_relative_path(op: &str, field: &str, path: &str) -> Result<(
 }
 
 /// The file at `path` below `dir`, which the setting `field` names and the operator is
-/// about to send somewhere. A symbolic link is followed only to a file in `dir`.
+/// about to send somewhere. A symbolic link is followed only to a file in the folder, or
+/// where arc itself linked one of the Protocol's `inputs`.
 #[cfg(any(feature = "http-fetch", feature = "opendal", test))]
-pub(crate) fn ready_source(op: &str, field: &str, dir: &Path, path: &str) -> Result<PathBuf> {
-    let file = crate::subflow::canonicalize_inside(dir, &dir.join(path))
+pub(crate) fn ready_source(
+    op: &str,
+    field: &str,
+    ctx: &crate::operator::OpContext,
+    path: &str,
+) -> Result<PathBuf> {
+    let file = crate::subflow::canonicalize_inside(ctx.dir, &ctx.dir.join(path))
+        .or_else(|outside| {
+            crate::subflow::resolve_staged_input(ctx.dir, ctx.parent_inputs, path)?.ok_or(outside)
+        })
         .map_err(|e| failed(op, format!("`{field}`: {e}")))?;
     if !file.is_file() {
         return Err(failed(op, format!("`{field}`: {path} is not a file")));
@@ -458,30 +467,6 @@ mod tests {
         assert!(ready_dest("op", "dest", dir.path(), "out/a.zip").is_err());
         assert!(ready_dest("op", "dest", dir.path(), "made/here/a.zip").is_ok());
         assert!(dir.path().join("made/here").is_dir());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_source_is_a_file_in_the_folder_wherever_its_links_lead() {
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::write(outside.path().join("a.csv"), "private").unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("in")).unwrap();
-        std::fs::write(dir.path().join("in/a.csv"), "ours").unwrap();
-        for (to, link) in [
-            (outside.path().join("a.csv"), "file.csv"),
-            (outside.path().to_path_buf(), "out"),
-            (dir.path().join("in/a.csv"), "ours.csv"),
-        ] {
-            std::os::unix::fs::symlink(to, dir.path().join(link)).unwrap();
-        }
-        let ready = |path: &str| ready_source("op", "from", dir.path(), path);
-        for path in ["file.csv", "out/a.csv", "in", "missing.csv"] {
-            assert!(ready(path).is_err(), "{path}");
-        }
-        for path in ["in/a.csv", "ours.csv"] {
-            assert_eq!(std::fs::read(ready(path).unwrap()).unwrap(), b"ours");
-        }
     }
 
     /// A link to the Protocol's own folder resolves inside it, but the file beside it
