@@ -517,6 +517,9 @@ mod api {
             updates: usize,
             formats: Vec<Json>,
             assertion: String,
+            /// Another run adds a sheet of its own after the next read of the sheets,
+            /// taking the id after the highest there.
+            another_run_adds: bool,
         }
 
         impl Fake {
@@ -547,6 +550,16 @@ mod api {
                             } })
                         })
                         .collect();
+                    if std::mem::take(&mut self.another_run_adds) {
+                        let next = self.tabs.keys().max().unwrap_or(&0) + 1;
+                        let theirs = Tab {
+                            title: "Theirs".into(),
+                            rows: 1,
+                            width: 1,
+                            cells: BTreeMap::new(),
+                        };
+                        self.tabs.insert(next, theirs);
+                    }
                     return (200, json!({ "sheets": sheets }));
                 }
                 assert!(head.starts_with("POST /book:batchUpdate "), "{head}");
@@ -560,8 +573,12 @@ mod api {
                             if new["sheetId"] == 0 {
                                 return refused("an id for Google to pick");
                             }
+                            let id = new["sheetId"].as_i64().unwrap();
+                            if self.tabs.contains_key(&id) {
+                                return refused(&format!("Sheet with id {id} already exists"));
+                            }
                             self.tabs.insert(
-                                new["sheetId"].as_i64().unwrap(),
+                                id,
                                 Tab {
                                     title: new["title"].as_str().unwrap().to_string(),
                                     rows: new["gridProperties"]["rowCount"].as_u64().unwrap(),
@@ -760,6 +777,21 @@ mod api {
             let fake = held.lock().unwrap();
             let notes = fake.tabs.values().find(|t| t.title == "Notes").unwrap();
             assert_eq!(notes.cells, kept, "no other sheet is touched");
+        }
+
+        #[test]
+        fn a_sheet_added_between_the_read_and_the_write_is_no_clash() {
+            let (address, fake) = serve(Fake {
+                another_run_adds: true,
+                ..Fake::default()
+            });
+            google(&address)
+                .replace(&table(ROWS), &config("Data"))
+                .unwrap();
+            let fake = fake.lock().unwrap();
+            let mut titles: Vec<&str> = fake.tabs.values().map(|t| t.title.as_str()).collect();
+            titles.sort_unstable();
+            assert_eq!(titles, ["Data", "Theirs"]);
         }
 
         #[test]
