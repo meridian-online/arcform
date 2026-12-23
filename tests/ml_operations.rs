@@ -418,6 +418,59 @@ fn naive_bayes_trains_and_applies_as_scikit_learn_does() {
     );
 }
 
+/// The tables `mlpack` works on are gone when its step ends: they are no table of the
+/// Protocol, link no two steps, and draw no warning about SQL arc wrote. The seed fails,
+/// so nothing is installed; the run's contract holds what arc read either way.
+#[test]
+fn a_training_steps_working_tables_are_not_the_protocols() {
+    let p = Protocol::new(
+        "SELECT error('stop here');\nCREATE OR REPLACE TABLE iris AS SELECT 1 AS id;\n",
+    );
+    for (name, algorithm) in [
+        ("softmax", "algorithm=softmax_regression"),
+        ("svm", "algorithm=linear_svm"),
+        ("model", "algorithm=naive_bayes"),
+    ] {
+        let args = ["target_column=species", FEATURES, algorithm];
+        p.record("train-linear-model", "iris", name, &args);
+    }
+    let printed = p.fails(&["run"]);
+    assert!(printed.contains("stop here"), "{printed}");
+    assert!(!printed.contains("calls the table function"), "{printed}");
+
+    let contract = std::fs::read_dir(p.dir.join("build/.arcform/runs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|x| x == "json"))
+        .expect("a run contract");
+    let contract: Value = serde_json::from_slice(&std::fs::read(contract).unwrap()).unwrap();
+    let assets: Vec<(&str, &Value, &Value)> = contract["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            (
+                a["name"].as_str().unwrap(),
+                &a["produced_by"],
+                &a["consumed_by"],
+            )
+        })
+        .collect();
+    let mut tables: Vec<&str> = assets.iter().map(|(name, ..)| *name).collect();
+    tables.sort_unstable();
+    assert_eq!(tables, ["iris", "model", "softmax", "svm"], "{assets:?}");
+    for (name, by, read_by) in &assets {
+        let maker = if *name == "iris" { "seed" } else { name };
+        assert_eq!(by.as_str(), Some(maker), "{name}: {by}");
+        let readers = read_by.as_array().map_or(0, Vec::len);
+        assert_eq!(
+            readers,
+            if *name == "iris" { 3 } else { 0 },
+            "{name}: {read_by}"
+        );
+    }
+}
+
 /// A model scores rows of a table that never held its target, matches features
 /// whatever their case or place, keeps a row it cannot score, and predicts in the
 /// target's own type.
@@ -425,12 +478,13 @@ fn naive_bayes_trains_and_applies_as_scikit_learn_does() {
 fn apply_model_scores_new_rows_without_the_training_table() {
     let p = Protocol::new(
         "CREATE OR REPLACE TABLE train AS
-           SELECT i, i::DOUBLE AS a, (i % 5)::DOUBLE AS \"b c\", i % 2 AS odd, i > 20 AS late, 10 + (i > 20)::INT AS code
+           SELECT i, i::DOUBLE AS a, (i % 5)::DOUBLE AS \"b c\", i % 2 AS odd, i > 20 AS late, 10 + (i > 20)::INT AS code,
+                  CASE WHEN i > 20 THEN 170141183460469231731687303715884105727 ELSE 7 END::HUGEINT AS total
            FROM range(41) r(i);
          CREATE OR REPLACE TABLE fresh AS SELECT * FROM (VALUES
            ('low', 2.0, 3), ('gone', 1.0, NULL), ('high', 0.0, 39)) v(\"name\", \"B C\", A);\n",
     );
-    for target in ["late", "code"] {
+    for target in ["late", "code", "total"] {
         let target_arg = format!("target_column={target}");
         let model = format!("{target}_model");
         p.record(
@@ -455,6 +509,15 @@ fn apply_model_scores_new_rows_without_the_training_table() {
     assert_eq!(
         p.column::<Option<i64>>("SELECT says FROM code_scored"),
         [Some(10), None, Some(11)]
+    );
+    // A `sum` of whole numbers is a HUGEINT, wider than a BIGINT holds.
+    assert_eq!(
+        p.column::<Option<String>>("SELECT typeof(says) || ' ' || says FROM total_scored"),
+        [
+            Some("HUGEINT 7".to_string()),
+            None,
+            Some("HUGEINT 170141183460469231731687303715884105727".to_string())
+        ]
     );
     assert_eq!(
         p.column::<String>("SELECT column_name FROM information_schema.columns WHERE table_name = 'late_scored' ORDER BY ordinal_position"),

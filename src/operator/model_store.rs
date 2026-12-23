@@ -348,14 +348,27 @@ fn refuse_other_contents(store: &Path, called: &str) -> Result<()> {
     if !at.is_dir() {
         return left("exists and is not a folder");
     }
-    let entries = std::fs::read_dir(store)
+    let entries: Vec<std::ffi::OsString> = std::fs::read_dir(store)
         .and_then(|entries| entries.collect::<std::io::Result<Vec<std::fs::DirEntry>>>())
-        .map_err(|e| failed(format!("read `store: {called}`: {e}")))?;
-    if entries
+        .map_err(|e| failed(format!("read `store: {called}`: {e}")))?
         .iter()
-        .any(|e| e.file_name() != MODEL_FILE && e.file_name() != RECORD_FILE)
-    {
-        return left("holds files no saved model has");
+        .map(std::fs::DirEntry::file_name)
+        .collect();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    // Both files and nothing else, and the record this operator writes, whatever its
+    // layout: a file of the same name something else wrote is not a store's.
+    let is_store = entries.len() == 2
+        && entries
+            .iter()
+            .all(|name| name == MODEL_FILE || name == RECORD_FILE)
+        && std::fs::read_to_string(store.join(RECORD_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Record>(&text).ok())
+            .is_some();
+    if !is_store {
+        return left("holds files that are not a saved model");
     }
     Ok(())
 }
@@ -590,12 +603,32 @@ mod tests {
     #[test]
     fn a_folder_that_is_no_store_is_left_as_it_is() {
         let bench = Bench::new();
-        let notes = bench.dir.path().join("models/m/notes.txt");
-        std::fs::create_dir_all(notes.parent().unwrap()).unwrap();
-        std::fs::write(&notes, "keep").unwrap();
-        let err = bench.run(SAVE).unwrap_err();
-        assert!(err.contains("holds files no saved model has"), "{err}");
-        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "keep");
+        let store = bench.dir.path().join("models/m");
+        // The last two are named as a store's files are, and something else wrote them.
+        for files in [
+            &["notes.txt"][..],
+            &["model.parquet"],
+            &["model.json"],
+            &["model.json", "model.parquet"],
+        ] {
+            std::fs::create_dir_all(&store).unwrap();
+            for file in files {
+                std::fs::write(store.join(file), "{\"kept\": true}").unwrap();
+            }
+            let err = bench.run(SAVE).unwrap_err();
+            assert!(
+                err.contains("holds files that are not a saved model"),
+                "{files:?}: {err}"
+            );
+            for file in files {
+                assert_eq!(
+                    std::fs::read_to_string(store.join(file)).unwrap(),
+                    "{\"kept\": true}",
+                    "{files:?}"
+                );
+            }
+            std::fs::remove_dir_all(&store).unwrap();
+        }
     }
 
     #[cfg(unix)]

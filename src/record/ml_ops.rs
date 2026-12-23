@@ -696,6 +696,8 @@ fn apply_model_sql(recording: &Recording) -> String {
            SELECT CASE\n    \
              WHEN min(algorithm) = 'linear_regression' THEN '__arc_double'\n    \
              WHEN min(target_type) IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'UTINYINT', 'USMALLINT', 'UINTEGER') THEN '__arc_bigint'\n    \
+             WHEN min(target_type) IN ('UBIGINT', 'HUGEINT') THEN '__arc_hugeint'\n    \
+             WHEN min(target_type) = 'UHUGEINT' THEN '__arc_uhugeint'\n    \
              WHEN min(target_type) = 'BOOLEAN' THEN '__arc_boolean'\n    \
              ELSE '__arc_varchar' END\n  \
            FROM {model}\n\
@@ -745,6 +747,8 @@ fn apply_model_sql(recording: &Recording) -> String {
          __arc_typed AS (\n  \
            SELECT __arc_rn, any_value(__arc_top) AS __arc_double,\n         \
              TRY_CAST(any_value(b.__arc_class) AS BIGINT) AS __arc_bigint,\n         \
+             TRY_CAST(any_value(b.__arc_class) AS HUGEINT) AS __arc_hugeint,\n         \
+             TRY_CAST(any_value(b.__arc_class) AS UHUGEINT) AS __arc_uhugeint,\n         \
              TRY_CAST(any_value(b.__arc_class) AS BOOLEAN) AS __arc_boolean,\n         \
              any_value(b.__arc_class) AS __arc_varchar,\n         \
              1 / sum(exp(__arc_score - __arc_top)) AS __arc_share\n  \
