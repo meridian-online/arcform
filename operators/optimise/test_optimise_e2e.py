@@ -258,7 +258,7 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(pq.read_table(self.out).schema.field("name").type, pa.int32())
 
     def test_a_time_limit_is_reported(self):
-        # Market split: equalities over yes/no variables, too hard to finish in no time.
+        # Market split: equalities over yes/no variables, too hard to finish in a second.
         import random
         draw = random.Random(1)
         names = [f"x{i}" for i in range(40)]
@@ -267,7 +267,7 @@ class EndToEnd(unittest.TestCase):
             row = {n: draw.randrange(100) for n in names}
             rows[f"r{r}"] = (sum(row.values()) // 2, row, sum(row.values()) // 2)
         plan, summary = self.solve("minimise", variables(**{n: (1, *YES_NO) for n in names}),
-                                   limits(**rows), time_limit=0.05)
+                                   limits(**rows), time_limit=1)
         self.assertEqual((summary["status"], summary["objective"]), ("time_limit", None))
         self.assertEqual(set(plan.values()), {None})
 

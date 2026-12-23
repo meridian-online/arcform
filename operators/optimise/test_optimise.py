@@ -29,7 +29,7 @@ class Options(unittest.TestCase):
     def test_sound_steps_have_no_problems(self):
         for given in (BASE, LIMITS, CURVE, {**LIMITS, **CURVE}):
             self.assertEqual(self.problems(given), "")
-        self.assertEqual(self.problems(LIMITS, time_limit=1.5, mip_gap=0), "")
+        self.assertEqual(self.problems(LIMITS, time_limit=2, mip_gap=0), "")
         # One column name may hold different things in different tables.
         self.assertEqual(self.problems(LIMITS, coefficient="profit"), "")
 
@@ -49,8 +49,7 @@ class Options(unittest.TestCase):
             (BASE, {"other_variable": "x"}, "other_variable is set without quadratic"),
             (CURVE, {"other_variable": None}, "quadratic is set without other_variable"),
             (CURVE, {"other_variable": "product"}, "variable and other_variable both name"),
-            (BASE, {"time_limit": 0}, "time_limit 0.0"),
-            (BASE, {"time_limit": "nan"}, "time_limit nan"),
+            (BASE, {"time_limit": 0}, "time_limit 0"),
             (BASE, {"mip_gap": 1}, "mip_gap 1.0"),
             (BASE, {"mip_gap": -0.1}, "mip_gap -0.1"),
         ):

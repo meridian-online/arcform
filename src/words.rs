@@ -1022,6 +1022,7 @@ mod tests {
             "FineType",
             "Frictionless",
             "HTTP",
+            "HiGHS",
             "Ibis",
             "KNIME",
             "OpenRefine",

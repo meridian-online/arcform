@@ -3846,7 +3846,9 @@ mod with_schema_tests {
     /// keys at their probe values and asking manifest load which it admits: removing
     /// one key from a full manifest is not the same question, since `text_embed`
     /// refuses `model` without `model_release`, and neither is the required keys
-    /// alone, since `archive_extract` wants `members` or `pattern`.
+    /// alone, since `archive_extract` wants `members` or `pattern`. An object of 16 keys
+    /// or more has too many subsets, so there it is every one within three keys of the
+    /// full manifest or of the required keys alone.
     #[test]
     fn every_operators_schema_requires_the_keys_every_admitted_manifest_holds() {
         let mut faults = Vec::new();
@@ -3856,8 +3858,8 @@ mod with_schema_tests {
             for (path, object) in schema_objects(&schema) {
                 let keys = properties(object);
                 assert!(
-                    keys.len() < 16,
-                    "{op}: `{path}` has too many keys to enumerate"
+                    keys.len() < 32,
+                    "{op}: `{path}` has more keys than a mask holds"
                 );
                 let declared = required(object);
                 for key in &declared {
@@ -3876,7 +3878,25 @@ mod with_schema_tests {
                         .collect::<serde_json::Map<_, _>>()
                         .into()
                 };
-                let admitted: Vec<u32> = (0..1u32 << keys.len())
+                let every = (1u32 << keys.len()) - 1;
+                let masks: Vec<u32> = if keys.len() < 16 {
+                    (0..=every).collect()
+                } else {
+                    let needed = keys
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (k, _))| declared.contains(*k))
+                        .fold(0, |mask, (i, _)| mask | 1 << i);
+                    (0..=every)
+                        .filter(|mask| {
+                            [every, needed]
+                                .iter()
+                                .any(|from| (mask ^ from).count_ones() <= 3)
+                        })
+                        .collect()
+                };
+                let admitted: Vec<u32> = masks
+                    .into_iter()
                     .filter(|&mask| admits(op, &with_object_at(&full, &path, subset(mask))).is_ok())
                     .collect();
                 if admitted.is_empty() {

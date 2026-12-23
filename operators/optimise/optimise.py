@@ -95,8 +95,8 @@ def option_problems(o: argparse.Namespace) -> list[str]:
                 if col in named:
                     problems.append(f"{named[col]} and {key} both name column {col!r} of {table}")
                 named.setdefault(col, key)
-    if o.time_limit is not None and not (math.isfinite(o.time_limit) and o.time_limit > 0):
-        problems.append(f"time_limit {o.time_limit} must be a number of seconds above 0")
+    if o.time_limit is not None and o.time_limit < 1:
+        problems.append(f"time_limit {o.time_limit} must be at least 1 second")
     if o.mip_gap is not None and not 0 <= o.mip_gap < 1:
         problems.append(f"mip_gap {o.mip_gap} must be a fraction from 0 to below 1")
     return problems
@@ -409,8 +409,9 @@ def _solve(np, o, cost, lower, upper, whole, row_lower, row_upper, matrix, hessi
         h = highspy.Highs()
         # One thread and a fixed seed, so the same problem takes the same path every run.
         for option, value in (("output_flag", False), ("threads", 1), ("parallel", "off"),
-                              ("random_seed", 0), ("time_limit", o.time_limit),
-                              ("mip_rel_gap", o.mip_gap)):
+                              ("random_seed", 0), ("time_limit", o.time_limit), ("mip_rel_gap", o.mip_gap)):
+            # HiGHS takes a time limit as a float only.
+            value = float(value) if option == "time_limit" and value is not None else value
             if value is not None and h.setOptionValue(option, value) != highspy.HighsStatus.kOk:
                 raise Refusal(f"HiGHS refused {option} {value}")
         lp = highspy.HighsLp()
@@ -516,11 +517,20 @@ def parse(argv=None) -> argparse.Namespace:
     p.add_argument("--coefficient")
     p.add_argument("--quadratic")
     p.add_argument("--other-variable")
-    p.add_argument("--time-limit", type=float)
+    p.add_argument("--time-limit", type=int)
     p.add_argument("--mip-gap", type=float)
     p.add_argument("--out", required=True)
     p.add_argument("--summary", required=True)
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    # Each option is handed on as it was given: none takes a default here or later.
+    return argparse.Namespace(
+        variables=args.variables, variable=args.variable, sense=args.sense,
+        objective=args.objective, lower=args.lower, upper=args.upper, type=args.type,
+        constraints=args.constraints, constraint=args.constraint,
+        constraint_lower=args.constraint_lower, constraint_upper=args.constraint_upper,
+        coefficients=args.coefficients, coefficient=args.coefficient,
+        quadratic=args.quadratic, other_variable=args.other_variable,
+        time_limit=args.time_limit, mip_gap=args.mip_gap, out=args.out, summary=args.summary)
 
 
 if __name__ == "__main__":
