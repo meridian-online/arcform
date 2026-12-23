@@ -333,27 +333,13 @@ pub(crate) fn plan_test(
                 .iter()
                 .find(|s| assets(s).produces.contains(&lowered))
             {
-                match refuse_unfixturable(key, step)? {
-                    // This key found the step by one of the tables it makes.
-                    StandsIn::Tables(_) => FixtureTarget::Step {
-                        step,
-                        output: lowered,
-                        table: true,
-                    },
-                    StandsIn::Files => {
-                        if assets(step).declared_kind.get(&lowered) != Some(&AssetKind::File) {
-                            return Err(format!(
-                                "fixture '{key}': step '{}' does not write it as a single file, \
-                                 which is what a fixture stands in for",
-                                step.name
-                            ));
-                        }
-                        FixtureTarget::Step {
-                            step,
-                            output: lowered,
-                            table: false,
-                        }
-                    }
+                // The key is one of this step's tables, so a step that passes is one whose
+                // tables a fixture can stand in for.
+                refuse_unfixturable(key, step)?;
+                FixtureTarget::Step {
+                    step,
+                    output: lowered,
+                    table: true,
                 }
             } else {
                 return Err(format!(
@@ -2437,8 +2423,8 @@ steps:
             ("ref.matched", "testdata/m.csv"),
         ];
         let plan = plan_manifest(&two, &[], &test_with(&both, &[])).unwrap();
-        let mut dests: Vec<&str> = plan.placements.iter().map(|p| p.dest.as_str()).collect();
-        dests.sort();
+        // In the fixtures' order, each numbered by its own table's place among the step's.
+        let dests: Vec<&str> = plan.placements.iter().map(|p| p.dest.as_str()).collect();
         assert_eq!(
             dests,
             [

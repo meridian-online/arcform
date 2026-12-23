@@ -71,13 +71,10 @@ pub(crate) struct StandardiseContactConfig {
     /// Destination table created or replaced in the pipeline database.
     output: String,
     /// Column of `input` holding people's names.
-    #[serde(default)]
     name_column: Option<String>,
     /// Column of `input` holding phone numbers.
-    #[serde(default)]
     phone_column: Option<String>,
     /// ISO 3166-1 alpha-2 region a phone number with no `+` prefix is read in.
-    #[serde(default)]
     phone_region: Option<String>,
     /// Text before each name column's name. Default: `name_`.
     #[serde(default = "name_prefix")]
@@ -261,7 +258,10 @@ fn read_phone(
     match number.code().source() {
         Source::Default | Source::Number => Some(number),
         // `+` can stand before the international prefix too, as in `+0044 20 7031 3000`.
-        Source::Plus | Source::Idd => phonenumber::parse(None, with_plus(raw, region?)?).ok(),
+        Source::Plus | Source::Idd => {
+            let raw = with_plus(raw, region?);
+            raw.and_then(|raw| phonenumber::parse(None, raw).ok())
+        }
     }
 }
 
@@ -274,11 +274,10 @@ fn with_plus(raw: &str, region: phonenumber::country::Id) -> Option<String> {
         .find(&digits)
         .filter(|found| found.start() == 0)?
         .end();
-    let (rest, _) = raw
-        .char_indices()
+    raw.char_indices()
         .filter(|(_, c)| c.is_ascii_digit())
-        .nth(prefix)?;
-    Some(format!("+{}", &raw[rest..]))
+        .nth(prefix)
+        .map(|(rest, _)| format!("+{}", &raw[rest..]))
 }
 
 /// `number` in one written form, or `None` where its country code has no numbering plan:

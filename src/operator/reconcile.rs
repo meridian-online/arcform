@@ -69,10 +69,9 @@ pub(crate) struct ReconcileConfig {
     /// The lowest score, on the service's own scale, at which a best candidate is a match.
     threshold: f64,
     /// Table every candidate is written to. Omitted, only the best is kept.
-    #[serde(default)]
     candidates: Option<String>,
     /// Id of the entity type candidates are limited to, as the service names it.
-    #[serde(default, rename = "type")]
+    #[serde(rename = "type")]
     entity_type: Option<String>,
     /// Most candidates asked for each value. Default: 5.
     #[serde(default = "default_limit")]
@@ -552,6 +551,18 @@ mod tests {
             score,
             confident,
         }
+    }
+
+    #[test]
+    fn a_header_taken_from_the_environment_is_a_secret_the_step_requires() {
+        let with = serde_yaml::from_str(
+            "{ input: a, output: b, column: c, service: 'https://x.example/', threshold: 1, \
+             headers_env: { X-Api-Key: BANK_KEY } }",
+        )
+        .unwrap();
+        let required = Reconcile.required_secrets(&with).unwrap();
+        let names: Vec<&str> = required.iter().map(|s| s.env_var.as_str()).collect();
+        assert_eq!(names, ["BANK_KEY"]);
     }
 
     #[test]

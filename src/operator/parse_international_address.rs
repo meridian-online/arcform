@@ -113,7 +113,7 @@ fn arranged(parts: &[(String, String)]) -> Vec<duckdb::types::Value> {
 /// Set once a load has failed. The library frees a half-loaded parser but keeps the pointer
 /// to it, so freeing it again, or loading again, would touch freed memory.
 #[cfg(feature = "libpostal")]
-static LOAD_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOAD_FAILED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 /// libpostal's parser with its data loaded.
 ///
@@ -128,7 +128,6 @@ struct Parser {
 #[cfg(feature = "libpostal")]
 impl Parser {
     fn load(data_dir: &std::path::Path) -> std::result::Result<Self, String> {
-        use std::sync::atomic::Ordering;
         let failed = || {
             format!(
                 "libpostal could not load its data from {}; run `arc assets verify {PACK}`",
@@ -142,7 +141,7 @@ impl Parser {
         let lock = libpostal_sys::GLOBAL_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if LOAD_FAILED.load(Ordering::SeqCst) {
+        if LOAD_FAILED.get().is_some() {
             return Err(failed());
         }
         // SAFETY: the lock is held, no load has failed in this process, `dir` is
@@ -153,7 +152,7 @@ impl Parser {
         };
         if !loaded {
             // Whatever did load is left in memory: see `LOAD_FAILED`.
-            LOAD_FAILED.store(true, Ordering::SeqCst);
+            LOAD_FAILED.get_or_init(|| ());
             return Err(failed());
         }
         Ok(Parser { _lock: lock })

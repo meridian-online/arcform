@@ -738,7 +738,9 @@ mod tests {
                 Err("no second table".into())
             },
         );
-        assert!(failed.unwrap_err().to_string().contains("no second table"));
+        let failed = failed.unwrap_err();
+        assert!(matches!(&failed, Error::StepFailed { code: 1, .. }));
+        assert!(failed.to_string().contains("no second table"));
         assert_eq!(rows("SELECT x FROM side"), "old");
         assert_eq!(rows("SELECT max(up) FROM out"), "V4");
 
@@ -779,6 +781,9 @@ mod tests {
             distinct_values("t", &db, "src", "V", &[]).unwrap(),
             ["a", "b"]
         );
+        let missing = distinct_values("t", &db, "src", "w", &[]).unwrap_err();
+        assert!(matches!(&missing, Error::StepFailed { code: 1, .. }));
+        assert!(missing.to_string().contains("'w' not found in 'src'"));
     }
 
     #[test]

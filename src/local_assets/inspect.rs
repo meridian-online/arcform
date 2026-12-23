@@ -1053,6 +1053,16 @@ mod tests {
     }
 
     #[test]
+    fn a_pack_in_several_archives_reports_the_files_of_all_of_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AssetStore::at(dir.path().join("assets"));
+        let report = inspect_pack(&store, &PackCatalogue::builtin(), "libpostal").unwrap();
+        let revision = &report.available_revisions[0];
+        assert_eq!((revision.urls.len(), revision.file_count), (2, 7));
+        assert!(!revision.installed);
+    }
+
+    #[test]
     fn format_bytes_scales_cleanly_across_units() {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(512), "512 B");
