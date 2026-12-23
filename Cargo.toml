@@ -165,6 +165,15 @@ brush-parser = "=0.5.0"
 brush-core = { version = "=0.6.0", optional = true }
 brush-builtins = { version = "=0.3.0", optional = true }
 
+# The writer behind `stata_write`. `polars-readstat-rs` is held at the newest release
+# that builds with the Rust version CI pins: later ones need 1.95. `polars-core` builds
+# the frame it takes, and is the release it uses.
+polars-readstat-rs = { version = "=0.21.1", optional = true }
+polars-core = { version = "=0.53.0", default-features = false, features = ["dtype-date", "dtype-datetime", "dtype-time"], optional = true }
+# `google_sheets_write` signs a service account's request for a token with it. ureq's TLS
+# is built on it already.
+ring = { version = "0.17", optional = true }
+
 # A step's timeout asks its process to stop (SIGTERM) before killing it, so `arc shell`
 # can stop every program its line started rather than leave them running.
 [target.'cfg(unix)'.dependencies]
@@ -179,7 +188,7 @@ default = ["cli"]
 # crate that only wants the spec loader. Pulls in `http-fetch`: the engine only ever
 # runs a pipeline via the CLI, so the ingress operators ride with it and the shipped
 # binary is always whole.
-cli = ["dep:clap", "http-fetch", "dep:brush-core", "dep:brush-builtins", "dep:tokio"]
+cli = ["dep:clap", "http-fetch", "file-writers", "dep:brush-core", "dep:brush-builtins", "dep:tokio"]
 # The ureq-backed HTTP ingress path — the `http_fetch` + `html_link_discover`
 # operators and the `fresh` precondition's HEAD probe — and the lake publish step,
 # `ducklake_write`, whose object store sends its requests with ureq. Enabled via `cli` (never
@@ -189,7 +198,10 @@ cli = ["dep:clap", "http-fetch", "dep:brush-core", "dep:brush-builtins", "dep:to
 # engine-as-library consumer could opt the fetch path back in without the clap
 # argv parser. A build without it still holds these operators in its catalogue, so it
 # validates and describes a manifest naming them; only running one needs the feature.
-http-fetch = ["dep:ureq", "dep:rusty-s3"]
+http-fetch = ["dep:ureq", "dep:rusty-s3", "dep:ring"]
+# Running `stata_write`, whose data-frame crates are the heaviest here. Without it the
+# operator is still validated and described, as above.
+file-writers = ["dep:polars-readstat-rs", "dep:polars-core"]
 # Running the opendal_fetch, opendal_list and opendal_put operators (s3://, r2://, gcs://,
 # azblob://, ftp://, sftp://, webhdfs://) and the `arc storage ls` bridge.
 # Without it the operators are still validated and described, as above, and

@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 159] = [
+const EXPORTED: [(&str, &str); 160] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -183,6 +183,7 @@ const EXPORTED: [(&str, &str); 159] = [
     ("CheckWithResult", "protocol_reading.rs"),
     ("check_operator_with", "protocol_reading.rs"),
     ("operator_catalog_names", "protocol_reading.rs"),
+    ("operator_preview_sql", "protocol_reading.rs"),
     ("default_stage_for_operator", "protocol_reading.rs"),
     ("StatementReading", "protocol_reading.rs"),
     ("Declared", "protocol_reading.rs"),
@@ -253,7 +254,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 112] = [
+const MODULE_FILES: [&str; 117] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -332,6 +333,9 @@ const MODULE_FILES: [&str; 112] = [
     // crate: it exports nothing.
     "object.rs",
     "operator.rs",
+    // `archive_create`, over `zip`, `tar` and `flate2`. Private to the crate: it exports
+    // nothing.
+    "operator/archive_create.rs",
     // Works out a parameter's `x-at-most` bound on the data a step reads, for the run's
     // refusal and for a description. Private to the crate: it exports nothing.
     "operator/bound.rs",
@@ -353,6 +357,8 @@ const MODULE_FILES: [&str; 112] = [
     // `encrypt_column`, deterministic AES-256-SIV column encryption over `aes-siv`.
     // Private to the crate: it exports nothing.
     "operator/encrypt_column.rs",
+    // `google_sheets_write`, over the Sheets API. Private to the crate: it exports nothing.
+    "operator/google_sheets_write.rs",
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
     // Private to the crate: it exports nothing.
     "operator/lake_descriptor.rs",
@@ -376,7 +382,12 @@ const MODULE_FILES: [&str; 112] = [
     // `standardise_contact`, names and phone numbers over `human_name` and `phonenumber`.
     // Private to the crate: it exports nothing.
     "operator/standardise_contact.rs",
+    // `stata_write`, over `polars-readstat-rs`. Private to the crate: it exports nothing.
+    "operator/stata_write.rs",
     "operator/store.rs",
+    // The rows of a table as the values `stata_write` and `google_sheets_write` can hold.
+    // Private to the crate: it exports nothing.
+    "operator/table_cells.rs",
     "owned_folder.rs",
     "precondition.rs",
     "protocol_files.rs",
@@ -397,6 +408,7 @@ const MODULE_FILES: [&str; 112] = [
     "record.rs",
     "record/acquire_ddl_ops.rs",
     "record/extension_ops.rs",
+    "record/format_ops.rs",
     "record/model_ops.rs",
     "record/sink_ops.rs",
     "record/table_ops.rs",
@@ -1767,12 +1779,12 @@ fn cargo_toml_gates_the_binary_entry_point() {
     );
     assert!(
         manifest.contains(
-            "\ncli = [\"dep:clap\", \"http-fetch\", \"dep:brush-core\", \
-             \"dep:brush-builtins\", \"dep:tokio\"]"
+            "\ncli = [\"dep:clap\", \"http-fetch\", \"file-writers\", \
+             \"dep:brush-core\", \"dep:brush-builtins\", \"dep:tokio\"]"
         ),
         "the `cli` feature must be declared and own `clap`; it also pulls in \
-         `http-fetch` so the CLI-driven engine always ships the ingress operators, and \
-         the shell `arc shell` runs a command line on. With the feature off, neither \
+         `http-fetch` so the CLI-driven engine always ships the ingress operators, \
+         `file-writers` for `stata_write`, and the shell `arc shell` runs a command line on. With the feature off, neither \
          the argv parser, nor ureq, nor the shell and its runtime is in a library \
          consumer's dependency graph"
     );
@@ -1785,11 +1797,24 @@ fn cargo_toml_gates_the_binary_entry_point() {
     // ureq and, as its sole runtime consumer, the whole rustls/ring TLS stack. See
     // src/operator.rs (http_fetch) for the reachability rationale.
     assert!(
-        manifest.contains("\nhttp-fetch = [\"dep:ureq\", \"dep:rusty-s3\"]"),
+        manifest.contains("\nhttp-fetch = [\"dep:ureq\", \"dep:rusty-s3\", \"dep:ring\"]"),
         "`http-fetch` must be declared and own `ureq`, so turning it off (which \
          `default-features = false` does) drops the HTTP client and its TLS stack. \
-         It also owns `rusty-s3`, the request signer the lake publish object store uses"
+         It also owns `rusty-s3`, the request signer the lake publish object store uses, \
+         and `ring`, which signs a Google service account's request for a token"
     );
+    assert!(
+        manifest.contains("\nfile-writers = [\"dep:polars-readstat-rs\", \"dep:polars-core\"]"),
+        "`file-writers` must own the data-frame crates `stata_write` runs on, so a \
+         library consumer does not build them"
+    );
+    for owned in ["ring", "polars-readstat-rs", "polars-core"] {
+        let line = manifest
+            .lines()
+            .find(|line| line.starts_with(&format!("{owned} = ")))
+            .unwrap_or_else(|| panic!("Cargo.toml has no `{owned}`"));
+        assert!(line.contains("optional = true"), "{line}");
+    }
     assert!(
         manifest.contains(
             "ureq = { version = \"2\", default-features = false, features = [\"tls\"], optional = true }"
@@ -2207,6 +2232,7 @@ fn exported_modules_declare_only_contracted_items() {
             "CheckWithResult",
             "check_operator_with",
             "operator_catalog_names",
+            "operator_preview_sql",
             "default_stage_for_operator",
             "StatementReading",
             "Declared",

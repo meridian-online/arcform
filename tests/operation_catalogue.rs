@@ -102,12 +102,17 @@ const WRITE_FILE: &str = "write-file";
 const WRITE_DELIMITED: &str = "write-delimited";
 const WRITE_JSON: &str = "write-json";
 const WRITE_COLUMNAR: &str = "write-columnar";
+const WRITE_XLSX: &str = "write-xlsx";
+const WRITE_XML: &str = "write-xml";
+const WRITE_HTML_TABLE: &str = "write-html-table";
+const WRITE_FEED: &str = "write-feed";
+const WRITE_MAP: &str = "write-map";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
-/// `lake_descriptor`, `reconcile` and the `opendal_*` operators, and `libpostal` only running
-/// `parse_international_address`.
-const OPERATORS: [&str; 25] = [
+/// `lake_descriptor`, `reconcile`, `google_sheets_write`, `stata_write` and the `opendal_*` operators,
+/// and `libpostal` only running `parse_international_address`.
+const OPERATORS: [&str; 28] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -133,6 +138,9 @@ const OPERATORS: [&str; 25] = [
     "standardise_contact",
     "parse_international_address",
     "reconcile",
+    "archive_create",
+    "stata_write",
+    "google_sheets_write",
 ];
 
 /// Internal publishing/discovery operators that remain resolvable by exact name
@@ -141,7 +149,7 @@ const OPERATORS: [&str; 25] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 22] = [
+const EXPLORER_OPERATORS: [&str; 25] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
@@ -164,6 +172,9 @@ const EXPLORER_OPERATORS: [&str; 22] = [
     "standardise_contact",
     "parse_international_address",
     "reconcile",
+    "archive_create",
+    "stata_write",
+    "google_sheets_write",
 ];
 
 /// Every operator this build holds: [`OPERATORS`].
@@ -456,6 +467,11 @@ fn list_prints_each_operation_with_a_sentence() {
         WRITE_DELIMITED,
         WRITE_JSON,
         WRITE_COLUMNAR,
+        WRITE_XLSX,
+        WRITE_XML,
+        WRITE_HTML_TABLE,
+        WRITE_FEED,
+        WRITE_MAP,
     ] {
         let line = line_opening_with(&text, op);
         assert!(
@@ -531,6 +547,11 @@ fn list_prints_each_operation_with_a_sentence() {
         WRITE_DELIMITED,
         WRITE_JSON,
         WRITE_COLUMNAR,
+        WRITE_XLSX,
+        WRITE_XML,
+        WRITE_HTML_TABLE,
+        WRITE_FEED,
+        WRITE_MAP,
     ] {
         let entry = entries
             .iter()
@@ -785,6 +806,11 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         WRITE_DELIMITED,
         WRITE_JSON,
         WRITE_COLUMNAR,
+        WRITE_XLSX,
+        WRITE_XML,
+        WRITE_HTML_TABLE,
+        WRITE_FEED,
+        WRITE_MAP,
     ]) {
         let out = arc(&["operation", "describe", op]);
         assert_eq!(
@@ -815,6 +841,11 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
                 | TOKENISE_TEXT
                 | PARSE_ADDRESS
                 | WRITE_COLUMNAR
+                | WRITE_XLSX
+                | WRITE_XML
+                | WRITE_HTML_TABLE
+                | WRITE_FEED
+                | WRITE_MAP
         ) {
             &DESCRIPTION_KEYS_WITH_EXTENSIONS
         } else {
@@ -1227,6 +1258,11 @@ fn list_prints_operations_and_explorer_facing_operators_only() {
         WRITE_DELIMITED,
         WRITE_JSON,
         WRITE_COLUMNAR,
+        WRITE_XLSX,
+        WRITE_XML,
+        WRITE_HTML_TABLE,
+        WRITE_FEED,
+        WRITE_MAP,
     ]
     .into_iter()
     .chain(EXPLORER_OPERATORS)
