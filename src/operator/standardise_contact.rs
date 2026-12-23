@@ -268,8 +268,9 @@ fn read_phone(
 /// digits start with one, though they can be part of the number: `+7 812 326-00-00` would
 /// lose its 8. Its check that enough digits are left never fails, because its metadata
 /// gives no lengths for a country as a whole. So a number that came out not valid is given
-/// back what was taken off, a whole prefix or country code at a time, until it is valid or,
-/// when it never is, until it starts and is as long as its country's numbers can be.
+/// back what was taken off, a whole prefix or country code at a time, until it is valid.
+/// When it never is, it is given back only a national prefix, and only where it then starts
+/// and is as long as its country's numbers can be.
 fn with_lost_digits(raw: &str, number: phonenumber::PhoneNumber) -> phonenumber::PhoneNumber {
     use phonenumber::Type;
     use phonenumber::country::Source;
@@ -321,7 +322,8 @@ fn with_lost_digits(raw: &str, number: phonenumber::PhoneNumber) -> phonenumber:
     // A number already as long as its country's can be has lost nothing.
     let restored = longer.iter().find(|digits| valid(digits)).or_else(|| {
         let mut longer = longer.iter();
-        longer.find(|digits| !possible(&kept) && possible(digits))
+        let no_code = given.len() - after_code;
+        longer.find(|digits| digits.len() <= no_code && !possible(&kept) && possible(digits))
     });
     restored
         .and_then(|digits| {
@@ -624,6 +626,9 @@ mod tests {
             ("FR", "01 23 45 67 8", "+3312345678", "false"),
             ("AU", "02 9374 400", "+6129374400", "false"),
             ("GB", "44 20 7031 30", "+4420703130", "false"),
+            ("BE", "32 234 56 78", "+322345678", "false"),
+            ("IN", "91 98765 4321", "+91987654321", "false"),
+            ("RU", "7 495 123-45-6", "+7495123456", "false"),
             ("US", "1 650 253 000", "+1650253000", "false"),
         ] {
             let parts = shown(phone_parts(Some(raw), region.parse().ok()));
