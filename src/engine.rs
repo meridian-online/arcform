@@ -79,7 +79,7 @@ fn stream_stderr(child: &mut std::process::Child) -> String {
     String::from_utf8_lossy(&captured).to_string()
 }
 
-/// How many lines of a failed `command:` or `uv` step's standard error its
+/// How many lines of a failed `command:`, `uv`, `bun` or `uvr` step's standard error its
 /// [`Error::StepFailed`] keeps: enough for a script's own refusal and the traceback above it.
 pub(crate) const FAILED_STEP_STDERR_LINES: usize = 20;
 
@@ -951,24 +951,54 @@ fn stream_stderr_scrubbed(
 /// How long a timed-out process has to stop after it is asked before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 
-/// Stop a timed-out `child` and every program it started, found with `ps`. For a program
-/// such as uvr that starts the real work as a child of its own and, asked to stop, leaves
-/// it running. Where `ps` is missing only `child` is stopped.
+/// Stop a timed-out `child` and every program it started, found with `ps`, returning once
+/// they have all exited. For a program such as uvr that starts the real work as a child of
+/// its own and, asked to stop, leaves it running. They are asked first (SIGTERM), and
+/// whatever has not exited after [`STOP_GRACE`] is killed. Where `ps` is missing only
+/// `child` is stopped.
+///
+/// They stay in arc's own process group, so that Ctrl-C still reaches them.
 fn stop_with_descendants(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
+        // SAFETY: `kill` takes no pointers.
+        let signal = |pid: u32, signal: libc::c_int| {
+            libc::pid_t::try_from(pid).is_ok_and(|pid| unsafe { libc::kill(pid, signal) } == 0)
+        };
+        // Held still while its children are listed, so it cannot start another meanwhile.
+        signal(child.id(), libc::SIGSTOP);
         let listed = std::process::Command::new("ps")
             .args(["-A", "-o", "pid=,ppid="])
             .output()
             .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
             .unwrap_or_default();
-        let found = descendants(&listed, child.id());
-        // Before their parent: asking it first could let it start another.
-        for pid in found {
-            if let Ok(pid) = libc::pid_t::try_from(pid) {
-                // SAFETY: `kill` takes no pointers.
-                unsafe { libc::kill(pid, libc::SIGTERM) };
+        let mut running = descendants(&listed, child.id());
+        for &pid in &running {
+            signal(pid, libc::SIGTERM);
+        }
+        signal(child.id(), libc::SIGTERM);
+        signal(child.id(), libc::SIGCONT);
+        let asked = Instant::now();
+        loop {
+            // Reaps `child`, which would otherwise count as running.
+            let exited = matches!(child.try_wait(), Ok(Some(_)));
+            // Signal 0 only asks whether the process is there.
+            running.retain(|&pid| signal(pid, 0));
+            if exited && running.is_empty() {
+                return;
             }
+            if asked.elapsed() >= STOP_GRACE {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for &pid in &running {
+            signal(pid, libc::SIGKILL);
+        }
+        // A kill takes a moment to land.
+        let killed = Instant::now();
+        while running.iter().any(|&pid| signal(pid, 0)) && killed.elapsed() < STOP_GRACE {
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
     stop(child);

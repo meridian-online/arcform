@@ -10,7 +10,6 @@
 
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
 
 mod common;
 use common::{step_outcome, strip_ansi};
@@ -132,24 +131,35 @@ fn a_release_too_old_to_honour_the_pins_is_refused() {
 }
 
 /// uvr runs R as a child and leaves it running when it is stopped itself. The stand-in's
-/// child would write the step's output two seconds after the timeout.
+/// child would write the step's output after the timeout, and the second one ignores being
+/// asked to stop, as R can inside native code.
 #[test]
 fn a_timed_out_uvr_step_stops_the_r_it_started() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    let with = "      r: 4.5.1\n";
-    protocol(dir, "uvr", "s.R", "# one\n", with, "    timeout_sec: 1\n");
-    let body = "sh -c 'touch r-started; sleep 3; echo late > build/out.txt' &\nwait";
-    let bin = stand_in(dir, "uvr", "uvr 0.4.9", body);
+    for ignores in ["", "trap \"\" TERM; "] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let with = "      r: 4.5.1\n";
+        protocol(dir, "uvr", "s.R", "# one\n", with, "    timeout_sec: 1\n");
+        let body = format!(
+            "sh -c '{ignores}echo $$ > r-pid; sleep 30; echo late > build/out.txt' &\nwait"
+        );
+        let bin = stand_in(dir, "uvr", "uvr 0.4.9", &body);
 
-    let (code, stdout, stderr) = arc_run(dir, Some(&bin), &[]);
-    assert_ne!(code, Some(0), "{stdout}\n{stderr}");
-    assert!(dir.join("r-started").exists(), "the child started");
-    std::thread::sleep(Duration::from_secs(4));
-    assert!(
-        !dir.join("build/out.txt").exists(),
-        "the child wrote its output after the step had timed out"
-    );
+        let (code, stdout, stderr) = arc_run(dir, Some(&bin), &[]);
+        assert_ne!(code, Some(0), "{stdout}\n{stderr}");
+        assert!(stderr.contains("timed out"), "{stderr}");
+        let pid = std::fs::read_to_string(dir.join("r-pid")).expect("the child started");
+        let running = Command::new("kill")
+            .args(["-0", pid.trim()])
+            .output()
+            .unwrap();
+        assert!(
+            !running.status.success(),
+            "the child outlived the step (ignoring SIGTERM: {})",
+            !ignores.is_empty()
+        );
+        assert!(!dir.join("build/out.txt").exists());
+    }
 }
 
 /// `program` on PATH, or a hard failure: a run that asked for the ignored tests claimed

@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -390,6 +390,17 @@ fn bun_run_args(env: &Path, file: &str, args: &[String]) -> Vec<String> {
     argv
 }
 
+/// What is left of the step's `timeout`, or its timeout error once none is: a script
+/// started with no time left could still write its outputs before it was stopped.
+fn time_left(timeout: Option<Duration>, spent: Duration) -> Result<Option<Duration>> {
+    match timeout.map(|t| t.saturating_sub(spent)) {
+        Some(Duration::ZERO) => Err(Error::StepTimeout {
+            step: "bun".to_string(),
+        }),
+        left => Ok(left),
+    }
+}
+
 impl Operator for Bun {
     fn name(&self) -> &'static str {
         "bun"
@@ -433,7 +444,7 @@ impl Operator for Bun {
             let install = bun_install_args(env.path());
             run_process("bun", &install, ctx, OutputMode::Inherit, "bun")?;
         }
-        let left = ctx.timeout.map(|t| t.saturating_sub(started.elapsed()));
+        let left = time_left(ctx.timeout, started.elapsed())?;
         let argv = bun_run_args(env.path(), file, &cfg.args);
         run_process_within("bun", &argv, ctx, left, OutputMode::Inherit, "bun")
     }
@@ -850,6 +861,17 @@ mod tests {
             cfg.package_json().unwrap(),
             json!({"private": true, "dependencies": {"is-odd": "3.0.1", "@a/b": "1.0.0"}})
         );
+    }
+
+    #[test]
+    fn a_script_is_not_started_once_the_install_has_used_the_timeout() {
+        let secs = Duration::from_secs;
+        assert_eq!(time_left(None, secs(9)).unwrap(), None);
+        assert_eq!(time_left(Some(secs(5)), secs(2)).unwrap(), Some(secs(3)));
+        for spent in [5, 6] {
+            let err = time_left(Some(secs(5)), secs(spent)).unwrap_err();
+            assert!(matches!(err, Error::StepTimeout { .. }), "{err}");
+        }
     }
 
     #[test]

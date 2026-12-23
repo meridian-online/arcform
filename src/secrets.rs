@@ -3042,7 +3042,7 @@ secrets:
 
     #[test]
     fn manifest_refuses_step_secrets_on_typed_operators_and_unknown_sql_secrets() {
-        // Typed operator other than uv@1 refuses step.secrets.
+        // Typed operator other than uv@1, bun@1 and uvr@1 refuses step.secrets.
         let typed_op = r#"
 name: typed_op_secret
 steps:
