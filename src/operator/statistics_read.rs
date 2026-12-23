@@ -455,17 +455,33 @@ mod read {
     /// The crate's batches of rows.
     ///
     /// Dropped with rows still to come, as on an error, its iterators for every format but
-    /// `.sas7bdat` wait for threads that are themselves waiting to hand over a batch.
-    /// Taking what is left first lets those finish.
+    /// `.sas7bdat` wait for threads that are themselves waiting to hand over a batch. A
+    /// thread of its own takes what is left, so those finish and the error is not kept
+    /// waiting for the rest of the file.
     struct Batches {
-        rows: ReadstatBatchIter,
+        /// `None` once every row is read.
+        rows: Option<ReadstatBatchIter>,
         waits_when_dropped: bool,
+    }
+
+    impl Iterator for Batches {
+        type Item = <ReadstatBatchIter as Iterator>::Item;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let batch = self.rows.as_mut()?.next();
+            if batch.is_none() {
+                self.rows = None;
+            }
+            batch
+        }
     }
 
     impl Drop for Batches {
         fn drop(&mut self) {
-            if self.waits_when_dropped {
-                self.rows.by_ref().for_each(drop);
+            if let Some(rows) = self.rows.take()
+                && self.waits_when_dropped
+            {
+                std::thread::spawn(move || rows.for_each(drop));
             }
         }
     }
@@ -742,13 +758,14 @@ mod read {
             (columns, conversions) = layout(schema.iter(), dates.as_ref());
             names = columns.iter().map(|c| c.name.clone()).collect();
             renames = number_repeated_names(&mut columns);
-            let mut batches = Batches {
-                rows: readstat_batch_iter(path, Some(options()), Some(stream), None, None, None)
-                    .map_err(|e| unreadable(&e))?,
+            let rows = readstat_batch_iter(path, Some(options()), Some(stream), None, None, None)
+                .map_err(|e| unreadable(&e))?;
+            let batches = Batches {
+                rows: Some(rows),
                 waits_when_dropped: format != FileFormat::Sas,
             };
             loader.table(&cfg.output, &columns, |push| {
-                for batch in batches.rows.by_ref() {
+                for batch in batches {
                     let batch = batch.map_err(|e| unreadable(&e))?;
                     let stored = match &mut dates {
                         Some(dates) => dates.next(batch.height()).map_err(|e| unreadable(&e))?,
