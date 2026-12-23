@@ -254,12 +254,17 @@ impl Sftp {
         let part = format!("{folder}/.{name}.{}.part", std::process::id());
         let sent = match self.send(from, &part).await {
             Ok(()) => self.replace(&part, path).await,
-            Err(e) => Err(e),
+            Err(e) => Err((e, false)),
         };
-        if sent.is_err() {
-            let _ = self.session.remove_file(part.as_str()).await;
+        match sent {
+            Ok(()) => Ok(()),
+            // The only copy the server has left.
+            Err((e, true)) => Err(format!("{e}; the file is there as {part}")),
+            Err((e, false)) => {
+                let _ = self.session.remove_file(part.as_str()).await;
+                Err(e)
+            }
         }
-        sent
     }
 
     async fn send(&self, from: &Path, part: &str) -> Said<()> {
@@ -279,20 +284,19 @@ impl Sftp {
     }
 
     /// Rename `part` over `path`. A server without OpenSSH's replacing rename will not
-    /// rename over a file, so there the old one is removed first.
-    async fn replace(&self, part: &str, path: &str) -> Said<()> {
-        if self
-            .session
-            .posix_rename(part, path)
-            .await
-            .map_err(sftp_said)?
-        {
+    /// rename over a file, so there the old one is removed first. A failure says whether
+    /// that had happened.
+    async fn replace(&self, part: &str, path: &str) -> Result<(), (String, bool)> {
+        let kept = |e| (sftp_said(e), false);
+        if self.session.posix_rename(part, path).await.map_err(kept)? {
             return Ok(());
         }
-        if self.session.try_exists(path).await.map_err(sftp_said)? {
-            self.session.remove_file(path).await.map_err(sftp_said)?;
+        let old = self.session.try_exists(path).await.map_err(kept)?;
+        if old {
+            self.session.remove_file(path).await.map_err(kept)?;
         }
-        self.session.rename(part, path).await.map_err(sftp_said)
+        let renamed = self.session.rename(part, path).await;
+        renamed.map_err(|e| (sftp_said(e), old))
     }
 
     /// Make `folder` and those above it that are missing. A folder that cannot be made is

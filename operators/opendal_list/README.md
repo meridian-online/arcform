@@ -2,7 +2,7 @@
 
 Lists the files a storage service, a file server or HDFS holds, and writes a Parquet file with one row for each. It is in an `arc` built with the `opendal` feature. Its code lives in arc itself (`src/operator/opendal_list.rs`).
 
-The step runs on every run, since what it lists can change when the Protocol does not. A link on an SFTP server is listed as the file it leads to; a link to a folder is not followed.
+The step runs on every run, since what it lists can change when the Protocol does not. A link on an SFTP server is listed as the file it leads to; a link to a folder is not followed. A folder that cannot be listed ends the step in an error, except on an FTP server that answers for a folder you may not open as if it were empty.
 
 <!-- arc:reference:start -->
 
@@ -14,14 +14,14 @@ Lists the files a storage service, file server or HDFS holds, one row each, with
 
 ### What it wraps
 
-- [Apache OpenDAL](https://opendal.apache.org): Reaches the storage service its address names, such as S3, FTP or HTTP: every one but SFTP.
+- [Apache OpenDAL](https://opendal.apache.org): Reaches the storage service its address names, such as S3, Azure or FTP: every one but SFTP.
 - [russh](https://github.com/Eugeny/russh): The SSH client that carries SFTP.
 
 ### Writes
 
 | Key | Names | Required | Description |
 |---|---|---|---|
-| `to` | file | yes | The Parquet file holding a row per stored file, relative to the protocol directory. |
+| `to` | file | yes | The Parquet file holding a row per stored file, relative to the protocol directory. Its columns are `uri`, `path`, `name`, `size` in bytes, `last_modified` and `etag`, each null where the store does not give it. |
 
 ### Parameters
 

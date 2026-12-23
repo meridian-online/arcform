@@ -1695,13 +1695,19 @@ const OPENDAL: Wraps = Wraps {
     id: "opendal",
     name: "Apache OpenDAL",
     url: "https://opendal.apache.org",
-    use_: "Reaches the storage service its address names, such as S3, FTP or HTTP: every one but SFTP.",
+    use_: "Reaches the storage service its address names, such as S3, Azure or FTP: every one but SFTP.",
 };
 const RUSSH: Wraps = Wraps {
     id: "russh",
     name: "russh",
     url: "https://github.com/Eugeny/russh",
     use_: "The SSH client that carries SFTP.",
+};
+const SUPPAFTP: Wraps = Wraps {
+    id: "suppaftp",
+    name: "suppaftp",
+    url: "https://github.com/veeso/suppaftp",
+    use_: "The FTP client that sends a file to an FTP server.",
 };
 
 /// What an operator's description says beyond its `with:` schema: one sentence
@@ -1867,7 +1873,7 @@ const DESCRIBED: &[Described] = &[
         writes: &[role(
             "to",
             "file",
-            "The Parquet file holding a row per stored file, relative to the protocol directory.",
+            "The Parquet file holding a row per stored file, relative to the protocol directory. Its columns are `uri`, `path`, `name`, `size` in bytes, `last_modified` and `etag`, each null where the store does not give it.",
         )],
         sources: &["from"],
     },
@@ -1876,7 +1882,7 @@ const DESCRIBED: &[Described] = &[
         stage: crate::words::Stage::Publish,
         explorer_facing: true,
         summary: "Copies a file, as it is, to a storage service, a file server or HDFS.",
-        wraps: &[OPENDAL, RUSSH],
+        wraps: &[OPENDAL, RUSSH, SUPPAFTP],
         example: r#"- name: send_breweries
   op: opendal_put@1
   with:

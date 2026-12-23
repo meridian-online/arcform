@@ -140,6 +140,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal"]
 # src/sftp.rs lists the signatures it accepts, and SHA-1 is not one.
 russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"], optional = true }
 russh-sftp = { version = "4", optional = true }
+# opendal_put's writes to an FTP server (src/operator/store.rs). OpenDAL reads and lists
+# FTP over this same crate, but its writer sends to the server's root folder first, which
+# few users may write to, and makes no file for one with no bytes.
+suppaftp = { version = "8", default-features = false, optional = true }
 # `parse_international_address@1`: libpostal's C source and its bindings, linked
 # statically (MIT, bindings Apache-2.0 OR MIT). Pinned exact because the model the
 # `libpostal` asset pack downloads is read by this version of the library.
@@ -189,7 +193,7 @@ http-fetch = ["dep:ureq", "dep:rusty-s3"]
 # azblob://, ftp://, sftp://, webhdfs://) and the `arc storage ls` bridge.
 # Without it the operators are still validated and described, as above, and
 # `arc storage ls` reports `missing_feature`.
-opendal = ["dep:opendal", "dep:opendal-http-transport-reqwest", "dep:reqwest", "dep:tokio", "dep:russh", "dep:russh-sftp"]
+opendal = ["dep:opendal", "dep:opendal-http-transport-reqwest", "dep:reqwest", "dep:tokio", "dep:russh", "dep:russh-sftp", "dep:suppaftp"]
 # The `arc mcp` entry point: a Model Context Protocol server over stdio that
 # federates the `finetype` CLI as tools and adds arc's own (the set is in src/mcp).
 # Gated OFF by default (like `opendal`) so the flagship binary stays lean and pulls

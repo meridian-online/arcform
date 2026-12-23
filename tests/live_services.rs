@@ -527,7 +527,8 @@ FROM read_parquet('all.parquet');\n",
 
     for people in ["id,name\n1,Ann\n", "id,name\n1,Ann\n2,Bo\n"] {
         p.write("people.csv", people);
-        p.arc(&["run", "--publish"]);
+        // An unchanged fetch step is otherwise left alone on the second run.
+        p.arc(&["run", "--publish", "--force"]);
         assert_eq!(p.read("back/people.csv"), people);
         assert_eq!(p.read("back/empty.txt"), "");
         assert!(
@@ -899,6 +900,8 @@ steps:
 #[test]
 #[ignore = "needs an HTTP echo server: scripts/test-services.sh up"]
 fn http_fetch_posts_a_body_and_keeps_the_reply() {
+    const ENVELOPE_BASE64: &str =
+        "PEVudmVsb3BlPjxCb2R5PjxHZXRQcmljZSBpdGVtPSJhbGUiLz48L0JvZHk-PC9FbnZlbG9wZT4=";
     let envelope = "<Envelope><Body><GetPrice item=\"ale\"/></Body></Envelope>";
     let at = address("HTTP");
     let p = Protocol::new(&format!(
@@ -933,7 +936,9 @@ steps:
         json!(["GetPrice"]),
         "{inline}"
     );
-    assert_eq!(inline["data"], envelope, "{inline}");
+    // The server gives back a body that is not a form, JSON or plain text in base64.
+    let sent = format!("data:text/xml;base64,{ENVELOPE_BASE64}");
+    assert_eq!(inline["data"], sent, "{inline}");
     let from_file = reply("from_file.json");
     assert_eq!(from_file["method"], "PUT", "{from_file}");
     assert_eq!(from_file["json"], json!({"page": 2}), "{from_file}");

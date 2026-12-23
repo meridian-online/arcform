@@ -473,7 +473,7 @@ impl OpendalCredential {
 /// `authority` with `port` added when it names none. An authority here is a host with an
 /// optional port, never an IPv6 address: [`parse_store_url`] admits no brackets.
 #[cfg(feature = "opendal")]
-fn with_port(authority: &str, port: u16) -> String {
+pub(crate) fn with_port(authority: &str, port: u16) -> String {
     if authority.contains(':') {
         authority.to_string()
     } else {

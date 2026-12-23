@@ -2,7 +2,7 @@
 //! step names, and opening it.
 //!
 //! Every store is reached through OpenDAL save SFTP, which goes through
-//! [`crate::sftp`].
+//! [`crate::sftp`], and writes to FTP, which go through suppaftp (see [`write_ftp`]).
 
 use crate::error::{Error, Result};
 use crate::storage::{OpendalCredential, ParsedStorageUri, SERVER_SCHEMES, parse_store_url};
@@ -89,9 +89,18 @@ pub(super) struct Store {
     /// `scheme://bucket` or `scheme://server`, for an error.
     at: String,
     folders: bool,
+    ftp: Option<FtpLogin>,
     // Declared before the runtime, so it is dropped while that still runs.
     client: Client,
     rt: tokio::runtime::Runtime,
+}
+
+/// An FTP server, `host:port`, and who signs in to it.
+#[cfg(feature = "opendal")]
+struct FtpLogin {
+    server: String,
+    username: String,
+    password: String,
 }
 
 /// How much of a file is sent at a time to a store that takes one in parts.
@@ -115,6 +124,19 @@ impl Store {
             .build()
             .map_err(|e| failed(op, format!("tokio runtime: {e}")))?;
         let secret = |var: &str| ctx.secret(var).map(str::to_string);
+        let ftp = if scheme == "ftp" {
+            let (username, password) = match credential {
+                Some(c) => (secret(&c.env["username"])?, secret(&c.env["password"])?),
+                None => ("anonymous".to_string(), "anonymous".to_string()),
+            };
+            Some(FtpLogin {
+                server: crate::storage::with_port(authority, 21),
+                username,
+                password,
+            })
+        } else {
+            None
+        };
         let client = match credential {
             Some(credential) if scheme == "sftp" => {
                 let address = crate::storage::sftp_address(authority, credential, secret)?;
@@ -143,6 +165,7 @@ impl Store {
             op,
             at,
             folders: has_folders(scheme),
+            ftp,
             client,
             rt,
         })
@@ -175,6 +198,9 @@ impl Store {
 
     /// Store `from`, byte for byte, as `path`, over any file already there.
     pub(super) fn write(&self, from: &std::path::Path, path: &str) -> Result<()> {
+        if let Some(login) = &self.ftp {
+            return write_ftp(login, from, path).map_err(|e| self.failed("write", path, e));
+        }
         match &self.client {
             Client::Dal(dal) => self
                 .rt
@@ -255,7 +281,8 @@ fn micros(at: std::time::SystemTime) -> Option<i64> {
 /// failure, the folder that could not be listed.
 ///
 /// arc asks for one folder at a time. OpenDAL's own recursive listing of an FTP server asks
-/// without end for a folder the server refuses, and leaves out one it may not open.
+/// without end for a folder the server refuses. A server that answers for a folder it may
+/// not open as for an empty one is taken at its word: OpenDAL does not pass on what it said.
 #[cfg(feature = "opendal")]
 async fn walk_folders(
     dal: &opendal::Operator,
@@ -267,7 +294,7 @@ async fn walk_folders(
     while let Some(at) = folders.pop() {
         let entries = match dal.list(&at).await {
             // HDFS, and some FTP servers, answer for a missing folder as for an empty one.
-            Ok(entries) if entries.is_empty() && !at.is_empty() => {
+            Ok(entries) if entries.is_empty() && !at.is_empty() && at == folder => {
                 dal.stat(&at).await.map(|_| entries)
             }
             answer => answer,
@@ -287,6 +314,72 @@ async fn walk_folders(
         }
     }
     Ok(found)
+}
+
+/// Send `from` to `path` on an FTP server, making the folders above it. The bytes go to a
+/// name beside it that is then renamed, so nobody reading `path` finds half a file.
+///
+/// OpenDAL's own FTP writer sends to the server's root folder before it renames, which few
+/// users may write to, and reports success for an empty file without making one.
+#[cfg(feature = "opendal")]
+fn write_ftp(
+    login: &FtpLogin,
+    from: &std::path::Path,
+    path: &str,
+) -> std::result::Result<(), String> {
+    use suppaftp::{FtpError, FtpStream, types::FileType};
+
+    let mut from = std::fs::File::open(from).map_err(|e| e.to_string())?;
+    let said = |e: FtpError| e.to_string();
+    let mut server = FtpStream::connect(&login.server).map_err(said)?;
+    // A server that stops answering must not hold the run for ever.
+    let limit = Some(std::time::Duration::from_secs(120));
+    let control = server.get_ref();
+    control
+        .set_read_timeout(limit)
+        .and_then(|()| control.set_write_timeout(limit))
+        .map_err(|e| e.to_string())?;
+    server
+        .login(&login.username, &login.password)
+        .map_err(said)?;
+    server.transfer_type(FileType::Binary).map_err(said)?;
+
+    let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let mut above = String::new();
+    for part in folder.split('/').filter(|part| !part.is_empty()) {
+        above = format!("{above}/{part}");
+        // Refused when the folder is there already. One that cannot be made is left for
+        // the write to report.
+        match server.mkdir(&above) {
+            Ok(()) | Err(FtpError::UnexpectedResponse(_)) => {}
+            Err(e) => return Err(said(e)),
+        }
+    }
+    let part = format!("{above}/.{name}.{}.part", std::process::id());
+    let path = format!("/{path}");
+    let mut old_gone = false;
+    let sent = server.put_file(&part, &mut from).and_then(|_| {
+        match server.rename(&part, &path) {
+            // Some servers will not rename over a file, so there the old one goes first.
+            Err(FtpError::UnexpectedResponse(_)) => {
+                server.rm(&path)?;
+                old_gone = true;
+                server.rename(&part, &path)
+            }
+            answer => answer,
+        }
+    });
+    let sent = match sent {
+        // The only copy the server has left.
+        Err(e) if old_gone => Err(format!("{e}; the file is there as {part}")),
+        Err(e) => {
+            let _ = server.rm(&part);
+            Err(said(e))
+        }
+        Ok(()) => Ok(()),
+    };
+    let _ = server.quit();
+    sent
 }
 
 /// Send `from` to `path`: in parts where the store takes them, so a large file is never
