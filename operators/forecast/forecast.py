@@ -220,7 +220,8 @@ def option_problems(series: str | None, time: str, value: str, horizon: int, mod
         if n > 1:
             problems.append(f"level {level} is given more than once")
     for col in (series, time):
-        if col in output_columns(levels):
+        # DuckDB reads `Model` and `model` as one name, so case does not tell them apart.
+        if col is not None and col.lower() in output_columns(levels):
             problems.append(f"column {col!r} has the name of a column the step writes; "
                             "rename it in a SQL step first")
     return problems

@@ -118,6 +118,7 @@ class Options(unittest.TestCase):
             ({"levels": [100]}, "level 100"),
             ({"levels": [80, 80]}, "more than once"),
             ({"series": "model"}, "'model' has the name"),
+            ({"series": "Model"}, "'Model' has the name"),
             ({"time": "lower_80"}, "'lower_80' has the name"),
         ):
             self.assertIn(says, self.problems(**over), over)

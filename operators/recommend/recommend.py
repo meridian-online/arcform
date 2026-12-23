@@ -65,7 +65,8 @@ def option_problems(user: str, item: str, rating: str, algorithm: str, factors: 
         if n > 1 and col:
             problems.append(f"column {col!r} is named for more than one of user, item and rating")
     for col in (user, item):
-        if col in (RANK, PREDICTED):
+        # DuckDB reads `Rank` and `rank` as one name, so case does not tell them apart.
+        if col.lower() in (RANK, PREDICTED):
             problems.append(f"column {col!r} has the name of a column the step writes; "
                             "rename it in a SQL step first")
     if algorithm == "knn":
@@ -117,9 +118,10 @@ def table_problems(ratings: dict[str, str], pairs: dict[str, str] | None, user: 
         problems.append(f"the ratings table has no rating column {rating!r}")
     elif not _is_number(ratings[rating]):
         problems.append(f"rating {rating!r} is {ratings[rating]}; it must be a number")
-    if pairs is not None and PREDICTED in pairs:
-        problems.append(f"the pairs table already has a column {PREDICTED!r}; "
-                        "rename it in a SQL step first")
+    for col in pairs or {}:
+        if col.lower() == PREDICTED:
+            problems.append(f"the pairs table already has a column {col!r}; "
+                            "rename it in a SQL step first")
     return problems
 
 

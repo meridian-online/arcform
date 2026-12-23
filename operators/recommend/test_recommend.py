@@ -27,6 +27,7 @@ class Options(unittest.TestCase):
             ({"user": ""}, "user is empty"),
             ({"item": "person"}, "more than one of"),
             ({"item": "rank"}, "'rank' has the name"),
+            ({"item": "Rank"}, "'Rank' has the name"),
             ({"user": "predicted_rating"}, "'predicted_rating' has the name"),
             ({"algorithm": "knn", "factors": 5}, "factors is set"),
             ({"algorithm": "knn", "epochs": 5}, "epochs is set"),
@@ -68,6 +69,8 @@ class Tables(unittest.TestCase):
                       self.problems(pairs={"u": "string", "i": "int32"}))
         self.assertIn("already has a column", self.problems(
             pairs={"u": "string", "i": "int64", "predicted_rating": "double"}))
+        self.assertIn("already has a column 'Predicted_Rating'", self.problems(
+            pairs={"u": "string", "i": "int64", "Predicted_Rating": "double"}))
 
 
 if __name__ == "__main__":

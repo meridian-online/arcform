@@ -11004,7 +11004,8 @@ impl ForecastConfig {
         )?;
         for (key, column) in keys {
             if let Some(column) = column
-                && written.iter().any(|w| w == column)
+                // DuckDB reads `Model` and `model` as one name.
+                && written.iter().any(|w| w.eq_ignore_ascii_case(column))
             {
                 return refuse(format!(
                     "`{key}: {column}` has the name of a column the step writes — rename it in \
@@ -11177,7 +11178,11 @@ impl RecommendConfig {
             ],
         )?;
         for (key, column) in [("user", &self.user), ("item", &self.item)] {
-            if column == "rank" || column == "predicted_rating" {
+            // DuckDB reads `Rank` and `rank` as one name.
+            if ["rank", "predicted_rating"]
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(column))
+            {
                 return refuse(format!(
                     "`{key}: {column}` has the name of a column the step writes — rename it in \
                      a SQL step first"
@@ -14877,7 +14882,7 @@ mod tests {
             ),
             (
                 "forecast",
-                forecast_with("series: upper_95"),
+                forecast_with("series: Upper_95"),
                 "the step writes",
             ),
             ("forecast", forecast_with("seed: 1"), "unknown field"),
@@ -14911,7 +14916,7 @@ mod tests {
             serde_yaml::from_str("input: i\ntime: t\nvalue: v\nhorizon: 0\nout: o").unwrap();
         assert!(assets_for("forecast", Some(&no_horizon)).is_err());
         let written_name: Value =
-            serde_yaml::from_str("ratings: r\nuser: u\nitem: rank\nrating: s\nout: o").unwrap();
+            serde_yaml::from_str("ratings: r\nuser: u\nitem: Rank\nrating: s\nout: o").unwrap();
         assert!(assets_for("recommend", Some(&written_name)).is_err());
         // A level the step does not write frees its column's name.
         assert!(
