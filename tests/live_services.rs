@@ -511,7 +511,7 @@ fn a_store_takes_lists_and_gives_back(
     .concat();
     let mut p = Protocol::new(&manifest);
     for (key, value) in env {
-        p = p.env(*key, value);
+        p = p.env(key, value);
     }
     p.write(
         "listed.sql",
@@ -564,7 +564,7 @@ FROM read_parquet('all.parquet');\n",
         )
     ));
     for (key, value) in env {
-        missing = missing.env(*key, value);
+        missing = missing.env(key, value);
     }
     if base.starts_with("s3://") || base.starts_with("azblob://") {
         missing.arc(&["run", "--publish"]);
