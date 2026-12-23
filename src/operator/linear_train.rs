@@ -321,6 +321,54 @@ mod tests {
         }
     }
 
+    /// The model table is `train-linear-model`'s, column for column, from the parameters
+    /// the script writes.
+    #[test]
+    fn the_parameters_become_a_model_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = dir.path().join("params.parquet");
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE t AS SELECT 7::SMALLINT AS y, 1 AS a, 2 AS b;
+             COPY (SELECT * FROM (VALUES ('7', 2::BIGINT, 0.5::DOUBLE, '1.0'), ('7', 0, -3, '1.0'),
+                   ('7', 1, 2, '1.0')) v(class, position, value, library_version))
+             TO {} (FORMAT parquet);",
+            path_literal(&params)
+        ))
+        .unwrap();
+        let cfg = parse(&format!("{WITH}model: m")).unwrap();
+        conn.execute_batch(&cfg.model_sql(&params)).unwrap();
+        let text = |sql: &str| -> Vec<String> {
+            let mut statement = conn.prepare(sql).unwrap();
+            let rows = statement.query_map([], |r| r.get(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(
+            text("SELECT column_name || ' ' || column_type FROM (DESCRIBE m)"),
+            [
+                "algorithm VARCHAR",
+                "target VARCHAR",
+                "target_type VARCHAR",
+                "class VARCHAR",
+                "feature VARCHAR",
+                "parameter VARCHAR",
+                "value DOUBLE",
+                "library VARCHAR",
+                "library_version VARCHAR",
+            ]
+        );
+        assert_eq!(
+            text(
+                "SELECT concat_ws(' ', algorithm, target, target_type, class, coalesce(feature, '-'), parameter, value, library, library_version) FROM m"
+            ),
+            [
+                "linear_svm y SMALLINT 7 - intercept -3.0 scikit-learn 1.0",
+                "linear_svm y SMALLINT 7 a coefficient 2.0 scikit-learn 1.0",
+                "linear_svm y SMALLINT 7 b coefficient 0.5 scikit-learn 1.0",
+            ]
+        );
+    }
+
     /// Each refusal comes before `uv` starts, so this needs none, and leaves an earlier
     /// model as it was.
     #[test]
