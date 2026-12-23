@@ -979,11 +979,8 @@ fn stop_with_descendants(child: &mut std::process::Child) {
         signal(child.id(), libc::SIGTERM);
         signal(child.id(), libc::SIGCONT);
         let asked = Instant::now();
-        // Once `child` has exited and been reaped its id may be another program's, so
-        // nothing signals it again.
-        let mut exited = false;
         loop {
-            exited = exited || matches!(child.try_wait(), Ok(Some(_)));
+            let exited = matches!(child.try_wait(), Ok(Some(_)));
             // Signal 0 only asks whether the process is there.
             running.retain(|&pid| signal(pid, 0));
             if exited && running.is_empty() {
@@ -997,10 +994,9 @@ fn stop_with_descendants(child: &mut std::process::Child) {
         for &pid in &running {
             signal(pid, libc::SIGKILL);
         }
-        if !exited {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        // Sends nothing if `child` was reaped above: its id may be another program's by now.
+        let _ = child.kill();
+        let _ = child.wait();
         // A kill takes a moment to land.
         let killed = Instant::now();
         while running.iter().any(|&pid| signal(pid, 0)) && killed.elapsed() < STOP_GRACE {
@@ -1046,6 +1042,48 @@ mod descendants_tests {
         assert_eq!(descendants(listed, 10), [20, 30, 40]);
         assert_eq!(descendants(listed, 40), [0u32; 0]);
         assert_eq!(descendants("", 10), [0u32; 0]);
+    }
+
+    /// Start `script` in `sh`, and wait until it has printed a line to say it is ready.
+    #[cfg(unix)]
+    fn started(script: &str) -> std::process::Child {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", script])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "ready\n");
+        child
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_with_no_children_that_ignores_the_request_is_killed() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = started("trap '' TERM; echo ready; exec sleep 30");
+        super::stop_with_descendants(&mut child);
+        let status = child.try_wait().unwrap().expect("still running");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_heeds_the_request_is_left_to_finish() {
+        let mut child =
+            started("trap 'sleep 0.3; exit 7' TERM; echo ready; while :; do sleep 0.05; done");
+        let asked = std::time::Instant::now();
+        super::stop_with_descendants(&mut child);
+        assert!(
+            asked.elapsed() < super::STOP_GRACE,
+            "waited on after it exited"
+        );
+        let status = child.try_wait().unwrap().expect("still running");
+        assert_eq!(status.code(), Some(7));
     }
 }
 
