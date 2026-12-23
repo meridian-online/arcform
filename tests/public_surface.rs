@@ -250,7 +250,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 105] = [
+const MODULE_FILES: [&str; 108] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -353,6 +353,9 @@ const MODULE_FILES: [&str; 105] = [
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
     // Private to the crate: it exports nothing.
     "operator/lake_descriptor.rs",
+    // `model_store`, a trained model table kept as a folder of files. Private to the
+    // crate: it exports nothing.
+    "operator/model_store.rs",
     // `pack_probe`, a test-only operator that requires the packs its `with:` names.
     // Compiled into debug builds only; it exports nothing.
     "operator/pack_probe.rs",
@@ -362,6 +365,9 @@ const MODULE_FILES: [&str; 105] = [
     // `run_protocol`, subflow execution step in a file of its own. Private to the crate:
     // it exports nothing.
     "operator/run_protocol.rs",
+    // `ydf_apply`, scoring with a forest `ydf` saved. Private to the crate: it exports
+    // nothing.
+    "operator/ydf_apply.rs",
     "owned_folder.rs",
     "precondition.rs",
     "protocol_files.rs",
@@ -382,6 +388,7 @@ const MODULE_FILES: [&str; 105] = [
     "record.rs",
     "record/acquire_ddl_ops.rs",
     "record/extension_ops.rs",
+    "record/ml_ops.rs",
     "record/model_ops.rs",
     "record/sink_ops.rs",
     "record/table_ops.rs",

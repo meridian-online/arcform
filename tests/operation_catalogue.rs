@@ -96,6 +96,12 @@ const MANAGE_DDL: &str = "manage-ddl";
 const READ_COLUMNAR: &str = "read-columnar";
 const PARSE_XML: &str = "parse-xml";
 const TOKENISE_TEXT: &str = "tokenise-text";
+const TRAIN_LINEAR_MODEL: &str = "train-linear-model";
+const APPLY_MODEL: &str = "apply-model";
+const CLUSTER_ROWS: &str = "cluster-rows";
+const TEST_MEANS: &str = "test-means";
+const TEST_GROUPS: &str = "test-groups";
+const TEST_COUNTS: &str = "test-counts";
 const WRITE_FILE: &str = "write-file";
 const WRITE_DELIMITED: &str = "write-delimited";
 const WRITE_JSON: &str = "write-json";
@@ -104,7 +110,7 @@ const WRITE_COLUMNAR: &str = "write-columnar";
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
 /// `lake_descriptor` and `opendal_fetch`.
-const OPERATORS: [&str; 20] = [
+const OPERATORS: [&str; 22] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -112,6 +118,8 @@ const OPERATORS: [&str; 20] = [
     "frictionless_validate",
     "splink",
     "ydf",
+    "ydf_apply",
+    "model_store",
     "dlt",
     "umap_project",
     "text_embed",
@@ -133,7 +141,7 @@ const OPERATORS: [&str; 20] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 17] = [
+const EXPLORER_OPERATORS: [&str; 19] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
@@ -143,6 +151,8 @@ const EXPLORER_OPERATORS: [&str; 17] = [
     "frictionless_validate",
     "splink",
     "ydf",
+    "ydf_apply",
+    "model_store",
     "dlt",
     "umap_project",
     "text_embed",
@@ -437,6 +447,12 @@ fn list_prints_each_operation_with_a_sentence() {
         READ_COLUMNAR,
         PARSE_XML,
         TOKENISE_TEXT,
+        TRAIN_LINEAR_MODEL,
+        APPLY_MODEL,
+        CLUSTER_ROWS,
+        TEST_MEANS,
+        TEST_GROUPS,
+        TEST_COUNTS,
         WRITE_FILE,
         WRITE_DELIMITED,
         WRITE_JSON,
@@ -510,6 +526,12 @@ fn list_prints_each_operation_with_a_sentence() {
         READ_COLUMNAR,
         PARSE_XML,
         TOKENISE_TEXT,
+        TRAIN_LINEAR_MODEL,
+        APPLY_MODEL,
+        CLUSTER_ROWS,
+        TEST_MEANS,
+        TEST_GROUPS,
+        TEST_COUNTS,
         WRITE_FILE,
         WRITE_DELIMITED,
         WRITE_JSON,
@@ -762,6 +784,12 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         READ_COLUMNAR,
         PARSE_XML,
         TOKENISE_TEXT,
+        TRAIN_LINEAR_MODEL,
+        APPLY_MODEL,
+        CLUSTER_ROWS,
+        TEST_MEANS,
+        TEST_GROUPS,
+        TEST_COUNTS,
         WRITE_FILE,
         WRITE_DELIMITED,
         WRITE_JSON,
@@ -790,7 +818,14 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
             &EXPLORER_OPERATOR_DESCRIPTION_KEYS
         } else if matches!(
             op,
-            READ_COLUMNAR | PARSE_XML | TOKENISE_TEXT | WRITE_COLUMNAR
+            READ_COLUMNAR
+                | PARSE_XML
+                | TOKENISE_TEXT
+                | WRITE_COLUMNAR
+                | TRAIN_LINEAR_MODEL
+                | TEST_MEANS
+                | TEST_GROUPS
+                | TEST_COUNTS
         ) {
             &DESCRIPTION_KEYS_WITH_EXTENSIONS
         } else {
@@ -1190,6 +1225,12 @@ fn list_prints_operations_and_explorer_facing_operators_only() {
         READ_COLUMNAR,
         PARSE_XML,
         TOKENISE_TEXT,
+        TRAIN_LINEAR_MODEL,
+        APPLY_MODEL,
+        CLUSTER_ROWS,
+        TEST_MEANS,
+        TEST_GROUPS,
+        TEST_COUNTS,
         WRITE_FILE,
         WRITE_DELIMITED,
         WRITE_JSON,

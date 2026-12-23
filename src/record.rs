@@ -74,6 +74,7 @@ use crate::words::Stage;
 
 mod acquire_ddl_ops;
 mod extension_ops;
+mod ml_ops;
 mod model_ops;
 mod sink_ops;
 mod table_ops;
@@ -2546,6 +2547,12 @@ const CATALOGUE: &[Operation] = &[
     extension_ops::READ_COLUMNAR_OP,
     extension_ops::PARSE_XML_OP,
     extension_ops::TOKENISE_TEXT_OP,
+    ml_ops::TRAIN_LINEAR_MODEL_OP,
+    ml_ops::APPLY_MODEL_OP,
+    ml_ops::CLUSTER_ROWS_OP,
+    ml_ops::TEST_MEANS_OP,
+    ml_ops::TEST_GROUPS_OP,
+    ml_ops::TEST_COUNTS_OP,
     sink_ops::WRITE_FILE_OP,
     sink_ops::WRITE_DELIMITED_OP,
     sink_ops::WRITE_JSON_OP,
@@ -13874,7 +13881,7 @@ mod tests {
             }
         }
         assert_eq!(
-            seen, 129,
+            seen, 142,
             "the column arguments the catalogue holds changed"
         );
         let new_ones = |op: &str| -> Vec<String> {
@@ -13927,6 +13934,15 @@ mod tests {
             new_ones(extension_ops::TOKENISE_TEXT),
             ["into", "position_column", "token_column"]
         );
+        assert!(new_ones(ml_ops::TRAIN_LINEAR_MODEL).is_empty());
+        assert_eq!(
+            new_ones(ml_ops::APPLY_MODEL),
+            ["prediction_column", "probability_column"]
+        );
+        assert_eq!(new_ones(ml_ops::CLUSTER_ROWS), ["cluster_column"]);
+        assert!(new_ones(ml_ops::TEST_MEANS).is_empty());
+        assert!(new_ones(ml_ops::TEST_GROUPS).is_empty());
+        assert!(new_ones(ml_ops::TEST_COUNTS).is_empty());
         assert!(new_ones(HIDE_COLUMN).is_empty());
         assert!(new_ones(FILL_ROWS).is_empty());
         assert!(new_ones(PATCH_ROWS).is_empty());

@@ -11,6 +11,13 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **Six modelling and statistics operations join arc's operation catalogue (`train-linear-model`, `apply-model`, `cluster-rows`, `test-means`, `test-groups` and `test-counts`).** Each is checked against scikit-learn's or SciPy's answer on the same data.
+  - **`train-linear-model`** trains a linear, logistic or softmax regression, a naive Bayes classifier or a linear SVM, and writes the model as a table of its parameters. Softmax regression and the SVM train on at most 2,048 rows, a limit of DuckDB's `mlpack` extension, and the run fails with a message above that.
+  - **`apply-model`** scores a table of any size with such a model, without its training data or any extension, and adds the predicted class's probability when asked.
+  - **`cluster-rows`** groups similar rows with k-means, hierarchical clustering or DBSCAN.
+  - **`test-means`**, **`test-groups`** and **`test-counts`** run t-tests, one-way analysis of variance and chi-square tests.
+- **Two new operators keep and reuse models: `ydf_apply@1` and `model_store@1`.** `ydf_apply@1` scores a Parquet file with a decision forest `ydf@1` saved, without training. `model_store@1` saves a model table to a folder and loads it back, refusing one that another library or version trained, or whose files have changed.
+- **`mlpack` and `stats_duck` join the vetted extensions**, both for DuckDB v2.0.1.
 - **Four file-writing SQL operations join arc's operation catalogue (`write-file`, `write-delimited`, `write-json` and `write-columnar`).** Each writes a table with one `COPY … TO`, declares the file, folder or URL it writes, and gives its rows as a preview query that writes nothing.
   - **`write-file`** picks CSV, TSV, JSON, newline-delimited JSON or Parquet from the file's ending and refuses an ending it does not know.
   - **`write-delimited`** writes CSV, TSV, custom-delimited or fixed-width text, with delimiter, header, quoting, missing-value, date and compression options.

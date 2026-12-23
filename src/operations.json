@@ -5309,6 +5309,196 @@
   {
    "aliases": [
     {
+     "word": "Classification"
+    },
+    {
+     "source": "scikit-learn",
+     "word": "GaussianNB"
+    },
+    {
+     "source": "scikit-learn",
+     "word": "LinearSVC"
+    },
+    {
+     "word": "Logistic regression"
+    },
+    {
+     "source": "KNIME",
+     "word": "Logistic Regression Learner"
+    },
+    {
+     "source": "scikit-learn",
+     "word": "LogisticRegression"
+    },
+    {
+     "word": "Multiple regression"
+    },
+    {
+     "word": "Naive Bayes Classifier"
+    },
+    {
+     "source": "KNIME",
+     "word": "Naive Bayes Learner"
+    },
+    {
+     "word": "Softmax regression"
+    },
+    {
+     "word": "Support Vector Machine"
+    },
+    {
+     "source": "KNIME",
+     "word": "SVM Learner"
+    }
+   ],
+   "long_name": "train-linear-model",
+   "sentence": "Train a linear, logistic or softmax regression, a naive Bayes classifier or a linear SVM, and keep the model as a table to read or apply later.",
+   "title": "Train a linear model"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Batch scoring"
+    },
+    {
+     "source": "KNIME",
+     "word": "Logistic Regression Predictor"
+    },
+    {
+     "source": "KNIME",
+     "word": "Naive Bayes Predictor"
+    },
+    {
+     "word": "Predict"
+    },
+    {
+     "source": "scikit-learn",
+     "word": "predict_proba"
+    },
+    {
+     "word": "Score"
+    },
+    {
+     "source": "KNIME",
+     "word": "SVM Predictor"
+    }
+   ],
+   "long_name": "apply-model",
+   "sentence": "Score each row of a table with a model an earlier step trained, adding its prediction and, for most classifiers, how probable it is.",
+   "title": "Apply a model"
+  },
+  {
+   "aliases": [
+    {
+     "source": "scikit-learn",
+     "word": "AgglomerativeClustering"
+    },
+    {
+     "word": "Clustering"
+    },
+    {
+     "source": "KNIME",
+     "word": "DBSCAN"
+    },
+    {
+     "source": "KNIME",
+     "word": "Hierarchical Clustering"
+    },
+    {
+     "word": "K-Centroids Cluster Analysis"
+    },
+    {
+     "word": "k-means"
+    },
+    {
+     "source": "mlpack",
+     "word": "mlpack_dbscan"
+    },
+    {
+     "source": "mlpack",
+     "word": "mlpack_kmeans"
+    },
+    {
+     "word": "Segmentation"
+    }
+   ],
+   "long_name": "cluster-rows",
+   "sentence": "Group similar rows by their numeric columns with k-means, hierarchical clustering or DBSCAN, and number each row’s cluster.",
+   "title": "Group similar rows"
+  },
+  {
+   "aliases": [
+    {
+     "word": "A/B test"
+    },
+    {
+     "source": "KNIME",
+     "word": "Independent groups t-test"
+    },
+    {
+     "source": "KNIME",
+     "word": "Paired t-test"
+    },
+    {
+     "source": "KNIME",
+     "word": "Single sample t-test"
+    },
+    {
+     "word": "t-test"
+    },
+    {
+     "word": "Test of Means"
+    },
+    {
+     "word": "Welch’s t-test"
+    }
+   ],
+   "long_name": "test-means",
+   "sentence": "Test whether a mean differs between two groups, between paired columns or from a set value, with a t-test and a confidence interval.",
+   "title": "Compare two means"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Analysis of variance"
+    },
+    {
+     "word": "ANOVA"
+    },
+    {
+     "word": "F-test"
+    },
+    {
+     "source": "KNIME",
+     "word": "One-way ANOVA"
+    }
+   ],
+   "long_name": "test-groups",
+   "sentence": "Test whether the means of two or more groups differ, with a one-way analysis of variance.",
+   "title": "Compare the means of groups"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Chi-square test"
+    },
+    {
+     "word": "Contingency table"
+    },
+    {
+     "word": "Goodness of fit"
+    },
+    {
+     "word": "Test of independence"
+    }
+   ],
+   "long_name": "test-counts",
+   "sentence": "Test whether two categories are related, or whether one is evenly spread, with a chi-square test on row counts.",
+   "title": "Test category counts"
+  },
+  {
+   "aliases": [
+    {
      "source": "VisiData",
      "word": "commit-sheet"
     },
@@ -5915,6 +6105,57 @@
    "long_name": "ydf",
    "sentence": "Train a gradient boosted trees, random forest or CART model on a Parquet file with YDF and write its predictions, and the model when asked.",
    "title": "Train and apply a decision forest with YDF"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Batch prediction"
+    },
+    {
+     "source": "KNIME",
+     "word": "Gradient Boosted Trees Predictor"
+    },
+    {
+     "source": "YDF",
+     "word": "load_model"
+    },
+    {
+     "word": "Model scoring"
+    },
+    {
+     "source": "KNIME",
+     "word": "Random Forest Predictor"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "ydf_apply",
+   "sentence": "Score a Parquet file with a decision forest an earlier YDF step saved, without its training data.",
+   "title": "Apply a saved decision forest"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Load model"
+    },
+    {
+     "source": "KNIME",
+     "word": "Model Reader"
+    },
+    {
+     "word": "Model registry"
+    },
+    {
+     "source": "KNIME",
+     "word": "Model Writer"
+    },
+    {
+     "word": "Save model"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "model_store",
+   "sentence": "Save a trained model table to a folder, or load one back, refusing a model of another library or version.",
+   "title": "Save or load a model"
   },
   {
    "aliases": [

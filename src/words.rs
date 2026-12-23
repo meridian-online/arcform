@@ -659,7 +659,13 @@ mod tests {
                 | "fit-regression"
                 | "classify-neighbours"
                 | "resample-series"
-                | "tokenise-text" => Stage::Model,
+                | "tokenise-text"
+                | "train-linear-model"
+                | "apply-model"
+                | "cluster-rows"
+                | "test-means"
+                | "test-groups"
+                | "test-counts" => Stage::Model,
                 _ => Stage::Shape,
             };
             assert_eq!(stage(op.long_name), Some(expected), "{}", op.long_name);
@@ -976,6 +982,8 @@ mod tests {
             ("encrypt_column", Stage::Shape),
             ("splink", Stage::Model),
             ("ydf", Stage::Model),
+            ("ydf_apply", Stage::Model),
+            ("model_store", Stage::Model),
             ("umap_project", Stage::Model),
             ("text_embed", Stage::Model),
             ("parquet_export", Stage::Publish),
@@ -1033,6 +1041,7 @@ mod tests {
             "dbt",
             "dlt",
             "mlpack",
+            "scikit-learn",
             "subtoken",
             "umap-learn",
             "uv",
