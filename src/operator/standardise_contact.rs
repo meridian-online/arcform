@@ -300,12 +300,14 @@ fn with_lost_digits(raw: &str, number: phonenumber::PhoneNumber) -> phonenumber:
         Source::Number => code_digits.len(),
         _ => 0,
     };
-    let prefix = regions
-        .first()
-        .and_then(|region| region.national_prefix())
-        .map_or(0, str::len);
-    let longer = [lost.saturating_sub(prefix).max(after_code), after_code, 0]
-        .map(|start| &given[start.min(lost)..]);
+    let prefix = regions.first().and_then(|region| region.national_prefix());
+    // Digits before the number that are not the prefix, such as a carrier's code, go back
+    // whole or not at all.
+    let after_prefix = given[..lost]
+        .strip_suffix(prefix.unwrap_or_default())
+        .map_or(lost, str::len);
+    let longer =
+        [after_prefix.max(after_code), after_code, 0].map(|start| &given[start.min(lost)..]);
     let valid = |digits: &str| with_national(&number, digits, None).is_some_and(|n| n.is_valid());
     let possible = |digits: &str| {
         regions.iter().map(|region| region.descriptors()).any(|of| {
@@ -624,6 +626,9 @@ mod tests {
             ("AU", "02 9374 400", "+6129374400", "false"),
             ("GB", "44 20 7031 30", "+4420703130", "false"),
             ("BE", "32 234 56 78", "+322345678", "false"),
+            // Nor with part of a carrier's code: 017 in Bolivia, 0444 in Colombia.
+            ("BO", "017 1234567", "+5911234567", "false"),
+            ("CO", "0444 6123456", "+576123456", "false"),
             ("IN", "91 98765 4321", "+91987654321", "false"),
             ("RU", "7 495 123-45-6", "+7495123456", "false"),
             ("US", "1 650 253 000", "+1650253000", "false"),
