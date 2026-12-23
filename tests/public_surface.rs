@@ -253,7 +253,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 108] = [
+const MODULE_FILES: [&str; 109] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -356,6 +356,9 @@ const MODULE_FILES: [&str; 108] = [
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
     // Private to the crate: it exports nothing.
     "operator/lake_descriptor.rs",
+    // `linear_train`, a softmax regression or linear SVM trained with scikit-learn. Private
+    // to the crate: it exports nothing.
+    "operator/linear_train.rs",
     // `model_store`, a trained model table kept as a folder of files. Private to the
     // crate: it exports nothing.
     "operator/model_store.rs",

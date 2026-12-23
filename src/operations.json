@@ -5316,10 +5316,6 @@
      "word": "GaussianNB"
     },
     {
-     "source": "scikit-learn",
-     "word": "LinearSVC"
-    },
-    {
      "word": "Logistic regression"
     },
     {
@@ -5367,6 +5363,10 @@
     },
     {
      "word": "Score"
+    },
+    {
+     "source": "KNIME",
+     "word": "SVM Predictor"
     }
    ],
    "long_name": "apply-model",
@@ -6117,6 +6117,34 @@
    "long_name": "ydf_apply",
    "sentence": "Score a Parquet file with a decision forest an earlier YDF step saved, without its training data.",
    "title": "Apply a saved decision forest"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Classification"
+    },
+    {
+     "source": "scikit-learn",
+     "word": "LinearSVC"
+    },
+    {
+     "word": "Multinomial logistic regression"
+    },
+    {
+     "word": "Softmax regression"
+    },
+    {
+     "word": "Support Vector Machine"
+    },
+    {
+     "source": "KNIME",
+     "word": "SVM Learner"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "linear_train",
+   "sentence": "Train a softmax regression or a linear SVM with scikit-learn, and keep the model as a table to read or apply later.",
+   "title": "Train a softmax regression or linear SVM"
   },
   {
    "aliases": [

@@ -1,4 +1,5 @@
-"""Writes the tables and reference answers tests/ml_operations.rs compares arc with.
+"""Writes the tables and reference answers tests/ml_operations.rs and tests/linear_train.rs
+compare arc with.
 
     uv run --no-project --with scikit-learn==1.7.2 --with scipy==1.16.3 python tests/fixtures/ml/reference.py
 
@@ -17,6 +18,9 @@ from sklearn.cluster import DBSCAN, KMeans
 from sklearn.datasets import load_iris, make_moons
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.naive_bayes import GaussianNB
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import LinearSVC
 
 HERE = Path(__file__).parent
 SPECIES = ["setosa", "versicolor", "virginica"]
@@ -40,6 +44,8 @@ names = np.array(SPECIES)
 two = y > 0
 logit = LogisticRegression(C=np.inf, tol=1e-12, max_iter=100_000).fit(X[two], y[two])
 bayes = GaussianNB().fit(X, y)
+softmax = make_pipeline(StandardScaler(), LogisticRegression(tol=1e-10, max_iter=100_000)).fit(X, y)
+svm = make_pipeline(StandardScaler(), LinearSVC(tol=1e-10, max_iter=100_000)).fit(X, y)
 ols = LinearRegression().fit(X[:, 1:], X[:, 0])
 kmeans = KMeans(3, n_init=20, random_state=0).fit(X)
 a, b, c = (X[y == i, 0] for i in range(3))
@@ -57,6 +63,10 @@ reference = {
     "logistic_probability": logit.predict_proba(X[two]).max(1).tolist(),
     "naive_bayes": names[bayes.predict(X)].tolist(),
     "naive_bayes_probability": bayes.predict_proba(X).max(1).tolist(),
+    "softmax": names[softmax.predict(X)].tolist(),
+    "softmax_probability": softmax.predict_proba(X).max(1).tolist(),
+    "svm": names[svm.predict(X)].tolist(),
+    "svm_score": svm.decision_function(X).max(1).tolist(),
     "kmeans": kmeans.labels_.tolist(),
     "dbscan": DBSCAN(eps=0.5, min_samples=5).fit(X).labels_.tolist(),
     "moons_dbscan": DBSCAN(eps=0.3, min_samples=5).fit(moons).labels_.tolist(),

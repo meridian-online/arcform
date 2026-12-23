@@ -458,6 +458,12 @@ jobs:
       - name: ydf_apply end to end
         run: uv run operators/ydf_apply/test_ydf_apply_e2e.py
 
+      # `linear_train@1` through `arc run`: a softmax regression and a linear SVM trained by
+      # scikit-learn under `uv`, scored by `apply-model` and compared with scikit-learn's
+      # own answers on the iris data.
+      - name: linear_train through arc
+        run: cargo test --workspace --test linear_train -- --include-ignored
+
       # `dlt@1` end to end: the script pages a local three-page API through dlt under
       # `uv`, which the `operators` job has none of. It pins what the stdlib suite cannot
       # reach: that bracketed query keys reach the request unchanged, that following
