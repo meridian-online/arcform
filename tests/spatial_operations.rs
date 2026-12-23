@@ -924,13 +924,17 @@ fn addresses_are_found_in_a_supplied_table_and_back() {
              ('11', 'Downing Street', 'London', 'SW1A 2AB', 'POINT (-0.1278 51.5036)'), \
              ('12', 'Downing Street', 'London', 'SW1A 2AB', 'POINT (-0.128 51.5038)'), \
              ('221B', 'Baker Street', 'London', 'NW1 6XE', 'POINT (-0.1585 51.5237)'), \
-             ('1', 'Café Rd', 'Lyon', NULL, 'POINT (4.8 45.7)')) t(number, street, city, postcode, pt)",
+             ('1', 'Café Rd', 'Lyon', NULL, 'POINT (4.8 45.7)'), \
+             ('10', 'Damrak', 'Amsterdam', '1012 PL', 'POINT (4.8952 52.3752)'), \
+             ('12', 'Damrak', 'Amsterdam', '1012PL', 'POINT (4.8954 52.3754)')) t(number, street, city, postcode, pt)",
         ),
         (
             "asked",
             "SELECT * FROM (VALUES (1, '10 downing st, LONDON'), (2, '221b  Baker St., London NW1 6XE'), \
              (3, '99 Downing Street, London SW1A2AB'), (4, '1 Cafe Road Lyon'), (5, '7 Nowhere Lane'), (6, NULL), (7, 'SW1A 2AA'), \
-             (8, '11 Downing Street, London SW1A2AB'), (9, '11 Downing Street, London SW1A 2AB')) t(q, address)",
+             (8, '11 Downing Street, London SW1A2AB'), (9, '11 Downing Street, London SW1A 2AB'), \
+             (10, '10 Damrak, Amsterdam 1012PL'), (11, '10 Damrak, Amsterdam 1012 PL'), \
+             (12, '12 Damrak, Amsterdam 1012 PL'), (13, '99 Damrak, Amsterdam 1012 PL')) t(q, address)",
         ),
         (
             "spots",
@@ -979,6 +983,10 @@ fn addresses_are_found_in_a_supplied_table_and_back() {
             "7|-0.1276|51.5034|postcode|1",
             "8|-0.1278|51.5036|address|1",
             "9|-0.1278|51.5036|address|1",
+            "10|4.8952|52.3752|address|1",
+            "11|4.8952|52.3752|address|1",
+            "12|4.8954|52.3754|address|1",
+            "13|4.8953|52.3753|postcode|2",
         ]
     );
     assert_eq!(
@@ -1137,6 +1145,25 @@ fn a_route_is_the_cheapest_path_and_a_reach_every_place_within_a_cost() {
         &with(&ends, &["start=7", "end=2"]),
     );
     q.run_fails("the `start` of the route is on no link");
+
+    // A cost below zero would make the cheapest path meaningless, on any link.
+    let r = Protocol::live(&[(
+        "roads",
+        "SELECT * FROM (VALUES ('A', 'B', 5), ('A', 'C', 10), ('C', 'B', -7)) t(src, dst, mins)",
+    )]);
+    r.record(
+        "route-network",
+        "trip",
+        "table=roads",
+        &[
+            "from_column=src",
+            "to_column=dst",
+            "cost_column=mins",
+            "start='A'",
+            "end='B'",
+        ],
+    );
+    r.run_fails("nonnegative edge weights");
 }
 
 #[test]

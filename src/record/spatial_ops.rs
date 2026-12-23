@@ -1147,19 +1147,27 @@ fn geocode_address_reads_checks(reads: &Reads, _arguments: &Arguments) -> Result
     check_two_tables(GEOCODE_ADDRESS, reads, "addresses")
 }
 
-/// `text` as its words alone, for comparing two addresses: lower case, without
-/// accents, apostrophes or punctuation, one space between words, and the short
-/// forms in [`STREET_WORDS`] written out.
+/// `text` as its words alone: lower case, without accents, apostrophes or
+/// punctuation, and one space between words.
+fn plain_words(text: &str) -> String {
+    format!(
+        "trim(regexp_replace(regexp_replace(\
+         lower(strip_accents(CAST({text} AS VARCHAR))), '[''’]', '', 'g'), \
+         '[^\\p{{L}}\\p{{N}}]+', ' ', 'g'))"
+    )
+}
+
+/// The [`plain_words`] of `text` with the short forms in [`STREET_WORDS`] written
+/// out, for comparing two addresses.
 fn address_words(text: &str) -> String {
     let cases: String = STREET_WORDS
         .iter()
         .map(|(short, long)| format!(" WHEN '{short}' THEN '{long}'"))
         .collect();
     format!(
-        "array_to_string(list_transform(string_split(trim(regexp_replace(regexp_replace(\
-         lower(strip_accents(CAST({text} AS VARCHAR))), '[''’]', '', 'g'), \
-         '[^\\p{{L}}\\p{{N}}]+', ' ', 'g')), ' '), \
-         lambda __arc_word: CASE __arc_word{cases} ELSE __arc_word END), ' ')"
+        "array_to_string(list_transform(string_split({}, ' '), \
+         lambda __arc_word: CASE __arc_word{cases} ELSE __arc_word END), ' ')",
+        plain_words(text)
     )
 }
 
@@ -1187,10 +1195,16 @@ fn geocode_forward_sql(recording: &Recording) -> String {
         from_ident(recording.reads.one("addresses")),
     );
     let at = recording.column("address_geometry");
-    // A postcode is compared without its space, since it is often typed so.
+    // A postcode is compared without its space, since it is often typed so, and
+    // without writing out short forms: `1012 PL` is no `place`.
     let postcode = arguments.get("postcode_column").map_or_else(
         || "CAST(NULL AS VARCHAR)".to_string(),
-        |_| address_words(&recording.column("postcode_column")),
+        |_| {
+            format!(
+                "replace({}, ' ', '')",
+                plain_words(&recording.column("postcode_column"))
+            )
+        },
     );
     let query = format!(
         "WITH __arc_known AS (\n       \
@@ -1198,37 +1212,40 @@ fn geocode_forward_sql(recording: &Recording) -> String {
            FROM {known}\n       \
            WHERE {at} IS NOT NULL),\n     \
          __arc_by_address AS (\n       \
-           SELECT __arc_key, ST_Centroid(ST_Collect(list(__arc_at))) AS __arc_at, count(*) AS __arc_n\n       \
-           FROM (SELECT __arc_text AS __arc_key, __arc_at FROM __arc_known\n             \
+           SELECT __arc_key, bool_or(__arc_coded) AS __arc_coded, \
+         ST_Centroid(ST_Collect(list(__arc_at))) AS __arc_at, count(*) AS __arc_n\n       \
+           FROM (SELECT __arc_text AS __arc_key, false AS __arc_coded, __arc_at FROM __arc_known\n             \
                  UNION ALL\n             \
-                 SELECT __arc_text || ' ' || __arc_postcode, __arc_at FROM __arc_known WHERE __arc_postcode <> ''\n             \
-                 UNION ALL\n             \
-                 SELECT __arc_text || ' ' || replace(__arc_postcode, ' ', ''), __arc_at FROM __arc_known \
-         WHERE contains(__arc_postcode, ' '))\n       \
+                 SELECT __arc_text || ' ' || __arc_postcode, true, __arc_at FROM __arc_known WHERE __arc_postcode <> '')\n       \
            WHERE __arc_key <> ''\n       \
            GROUP BY __arc_key),\n     \
          __arc_by_postcode AS (\n       \
-           SELECT replace(__arc_postcode, ' ', '') AS __arc_key, \
+           SELECT __arc_postcode AS __arc_key, \
          ST_Centroid(ST_Collect(list(__arc_at))) AS __arc_at, count(*) AS __arc_n\n       \
            FROM __arc_known\n       \
            WHERE __arc_postcode <> ''\n       \
            GROUP BY __arc_key),\n     \
          __arc_asked AS (\n       \
-           SELECT *, {} AS __arc_text\n       \
+           SELECT *, {} AS __arc_text,\n              \
+             string_split({}, ' ')[-1] AS __arc_last,\n              \
+             array_to_string(string_split({}, ' ')[-2:], '') AS __arc_last_two\n       \
            FROM {t})\n\
-         SELECT __arc_asked.* EXCLUDE (__arc_text),\n       \
-           coalesce(__arc_a.__arc_at, __arc_p2.__arc_at, __arc_p1.__arc_at) AS __arc_new_0,\n       \
-           CASE WHEN __arc_a.__arc_key IS NOT NULL THEN 'address'\n            \
+         SELECT __arc_asked.* EXCLUDE (__arc_text, __arc_last, __arc_last_two),\n       \
+           coalesce(__arc_a2.__arc_at, __arc_a1.__arc_at, __arc_p2.__arc_at, __arc_p1.__arc_at) AS __arc_new_0,\n       \
+           CASE WHEN __arc_a2.__arc_key IS NOT NULL OR __arc_a1.__arc_key IS NOT NULL THEN 'address'\n            \
                 WHEN __arc_p2.__arc_key IS NOT NULL OR __arc_p1.__arc_key IS NOT NULL THEN 'postcode' END AS __arc_new_1,\n       \
-           coalesce(__arc_a.__arc_n, __arc_p2.__arc_n, __arc_p1.__arc_n) AS __arc_new_2\n\
+           coalesce(__arc_a2.__arc_n, __arc_a1.__arc_n, __arc_p2.__arc_n, __arc_p1.__arc_n) AS __arc_new_2\n\
          FROM __arc_asked\n\
-         LEFT JOIN __arc_by_address AS __arc_a ON __arc_a.__arc_key = __arc_asked.__arc_text\n\
-         LEFT JOIN __arc_by_postcode AS __arc_p2\n  \
-           ON __arc_p2.__arc_key = array_to_string(string_split(__arc_asked.__arc_text, ' ')[-2:], '')\n\
-         LEFT JOIN __arc_by_postcode AS __arc_p1\n  \
-           ON __arc_p1.__arc_key = string_split(__arc_asked.__arc_text, ' ')[-1]",
+         LEFT JOIN __arc_by_address AS __arc_a1 ON __arc_a1.__arc_key = __arc_asked.__arc_text\n\
+         LEFT JOIN __arc_by_address AS __arc_a2\n  \
+           ON __arc_a2.__arc_coded AND __arc_a2.__arc_key = \
+         array_to_string(string_split(__arc_asked.__arc_text, ' ')[:-3], ' ') || ' ' || __arc_asked.__arc_last_two\n\
+         LEFT JOIN __arc_by_postcode AS __arc_p2 ON __arc_p2.__arc_key = __arc_asked.__arc_last_two\n\
+         LEFT JOIN __arc_by_postcode AS __arc_p1 ON __arc_p1.__arc_key = __arc_asked.__arc_last",
         address_words(&written_address(recording)),
         address_words(&recording.column("address")),
+        plain_words(&recording.column("address")),
+        plain_words(&recording.column("address")),
     );
     makes_and_names(
         recording,
