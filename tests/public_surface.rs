@@ -1768,15 +1768,30 @@ fn cargo_toml_gates_the_binary_entry_point() {
     );
     assert!(
         manifest.contains(
-            "\ncli = [\"dep:clap\", \"http-fetch\", \"dep:brush-core\", \
+            "\ncli = [\"dep:clap\", \"http-fetch\", \"file-readers\", \"dep:brush-core\", \
              \"dep:brush-builtins\", \"dep:tokio\"]"
         ),
         "the `cli` feature must be declared and own `clap`; it also pulls in \
-         `http-fetch` so the CLI-driven engine always ships the ingress operators, and \
-         the shell `arc shell` runs a command line on. With the feature off, neither \
-         the argv parser, nor ureq, nor the shell and its runtime is in a library \
-         consumer's dependency graph"
+         `http-fetch` and `file-readers` so the CLI-driven engine always ships the \
+         ingress and file-reading operators, and the shell `arc shell` runs a command \
+         line on. With the feature off, neither the argv parser, nor ureq, nor the file \
+         parsers, nor the shell and its runtime is in a library consumer's dependency \
+         graph"
     );
+    let readers = ["polars-readstat-rs", "polars-core", "pdf-extract", "evtx"];
+    let owned = readers.map(|name| format!("\"dep:{name}\"")).join(", ");
+    assert!(
+        manifest.contains(&format!("\nfile-readers = [{owned}]")),
+        "`file-readers` must own the parsers of `statistics_read`, `pdf_read` and `evtx_read`"
+    );
+    for name in readers {
+        assert!(
+            manifest.lines().any(|line| {
+                line.starts_with(&format!("{name} = {{")) && line.contains("optional = true")
+            }),
+            "`{name}` must be optional, or turning `file-readers` off still builds it"
+        );
+    }
     assert!(
         manifest.contains("clap = { version = \"4\", features = [\"derive\"], optional = true }"),
         "`clap` must be optional, or turning `cli` off still builds it"
