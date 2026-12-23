@@ -48,7 +48,10 @@ fn run_slow(top: &str, on_step: &str, sql: &str) -> tempfile::TempDir {
 
 /// What `t` holds, read by a new process, so the stopped one left the file readable.
 fn t(dir: &Path) -> String {
-    let out = std::process::Command::new("duckdb")
+    let duckdb = std::env::var_os("ARC_DUCKDB_BIN").unwrap_or_else(|| "duckdb".into());
+    let out = std::process::Command::new(duckdb)
+        // DuckDB prints Markdown to a coding agent otherwise.
+        .env("DUCKDB_AGENT_MODE", "0")
         .args(["-noheader", "-list", "build/s.duckdb", "SELECT n FROM t"])
         .current_dir(dir)
         .output()
@@ -80,9 +83,9 @@ fn a_sql_step_past_its_own_limit_is_stopped_and_its_table_kept() {
     let told = std::fs::read_to_string(dir.path().join("told")).unwrap();
     assert_eq!(told.trim(), "slow timeout");
     let record = newest_record(dir.path());
-    let step = &record["steps"][0];
-    assert_eq!(step["state"], "failed", "{record}");
-    let error = step["error"].as_str().unwrap_or_default();
+    let status = &record["steps"][0]["status"];
+    assert_eq!(status["state"], "failed", "{record}");
+    let error = status["error"].as_str().unwrap_or_default();
     assert!(error.contains("step 'slow' timed out"), "{record}");
 }
 
