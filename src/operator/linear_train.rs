@@ -267,6 +267,7 @@ impl Operator for LinearTrain {
         let work = private_folder()?;
         let rows = work.path().join("rows.parquet");
         let params = work.path().join("params.parquet");
+        let args = invocation(&cfg, &rows, &params)?;
 
         let open = || {
             crate::scratch_duckdb::open(ctx.db_path)
@@ -279,8 +280,7 @@ impl Operator for LinearTrain {
             cfg.check_rows(&conn, &rows)?;
         }
         // The database is closed while the model trains, which can take minutes.
-        let output = invocation(&cfg, &rows, &params)
-            .and_then(|args| super::run_process("uv", &args, ctx, OutputMode::Inherit, NAME))?;
+        let output = super::run_process("uv", &args, ctx, OutputMode::Inherit, NAME)?;
 
         cfg.write_model(&open()?, &params).map(|()| output)
     }
