@@ -66,8 +66,15 @@ You need Rust (CI uses 1.94), Python 3, and both DuckDB's shared library and its
    ```
 
 5. If you changed `arc mcp` or a skill, also run `cargo test --workspace --features mcp`.
+6. If you changed how arc reaches a database, object store, file server or web address, also run the tests against real ones. They need Docker, `uv` and, once, `duckdb -c "INSTALL postgres; INSTALL mysql;"`:
 
-Some tests need `finetype` or its DuckDB extension, `uv`, or DuckDB's `excel` or `sqlite` extension. Most of those are skipped or marked as ignored on a machine without them, and [CI](.github/workflows/ci.yml) runs most of them on your pull request. Two groups run elsewhere, so a passing pull request does not cover them: the `text_embed` tests that need the `subtoken` extension run in [their own workflow](.github/workflows/text-embed-parity.yml), and the tests of the community build of FineType's extension run [at release](.github/workflows/release.yml). A few tests that need a live service run in no workflow, and the reason on each starts `not run by CI:`. If you change something these tests cover, say so in the pull request, and which of them you ran.
+   ```sh
+   scripts/test-services.sh up
+   cargo test --features opendal --test live_services -- --include-ignored
+   scripts/test-services.sh down
+   ```
+
+Some tests need `finetype` or its DuckDB extension, `uv`, or DuckDB's `excel` or `sqlite` extension. Most of those are skipped or marked as ignored on a machine without them, and [CI](.github/workflows/ci.yml) runs most of them on your pull request. Two groups run elsewhere, so a passing pull request does not cover them: the `text_embed` tests that need the `subtoken` extension run in [their own workflow](.github/workflows/text-embed-parity.yml), and the tests of the community build of FineType's extension run [at release](.github/workflows/release.yml). The tests in `tests/live_services.rs` are marked as ignored, each naming the service it needs, and CI runs them all. A few others run in no workflow, and the reason on each starts `not run by CI:`. If you change something these tests cover, say so in the pull request, and which of them you ran.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes how arc is put together. Read the section for the part you are changing.
 
