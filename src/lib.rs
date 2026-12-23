@@ -87,6 +87,7 @@ mod scratch_duckdb;
 mod secrets;
 mod shell;
 mod skills;
+mod sql_tree;
 mod state;
 #[cfg(feature = "cli")]
 mod step_describe;

@@ -290,6 +290,10 @@ impl Ask for Process {
 }
 
 fn read_step_with(ask: &mut dyn Ask, sql: &str) -> Result<StepReading, Refusal> {
+    crate::sql_tree::on_deep_stack(|| read_step_on_deep_stack(ask, sql))
+}
+
+fn read_step_on_deep_stack(ask: &mut dyn Ask, sql: &str) -> Result<StepReading, Refusal> {
     // The tokens are refused there unless they came from a DuckDB 2.x: the one rule on the
     // version, for the refusals and the reader both.
     let file = ask.tokens(sql.as_bytes())?;

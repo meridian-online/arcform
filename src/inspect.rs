@@ -1066,12 +1066,15 @@ fn connection_call(node: &Value) -> Option<String> {
 /// sends SQL to a connection is refused too: the connections are attached read-only,
 /// and such a call would reach their databases past that.
 fn gate(conn: &Connection, sql: &str, connections: bool) -> Result<Vec<String>> {
+    crate::sql_tree::on_deep_stack(|| gate_on_deep_stack(conn, sql, connections))
+}
+
+fn gate_on_deep_stack(conn: &Connection, sql: &str, connections: bool) -> Result<Vec<String>> {
     let serialised: String = conn
         .query_row("SELECT json_serialize_sql(?::VARCHAR)", [sql], |r| r.get(0))
         .map_err(db_error)?;
-    let parsed: Value = serde_json::from_str(&serialised)
-        .map_err(|e| refusal(format!("database: json_serialize_sql gave no JSON: {e}")))?;
     let refuse = |why: String| refusal(format!("{GATE_REFUSAL}: {why}"));
+    let parsed = crate::sql_tree::parse(&serialised).map_err(refuse)?;
     if parsed["error"] != Value::Bool(false) {
         let message = parsed["error_message"]
             .as_str()

@@ -57,7 +57,11 @@ dotenvy = "0.15"
 indexmap = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
-serde_json = "1"
+# `unbounded_depth`: DuckDB's parse trees nest past serde_json's 128 levels, and
+# src/sql_tree.rs, which holds them to a depth of its own, turns that limit off.
+serde_json = { version = "1", features = ["unbounded_depth"] }
+# The stack src/sql_tree.rs reads those trees on.
+stacker = "0.1"
 thiserror = "2"
 owo-colors = "4"
 # SQL introspection off DuckDB: a step whose manifest names another engine is read
