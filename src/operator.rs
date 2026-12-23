@@ -19253,15 +19253,19 @@ out: build/records.jsonl
         for link in ["given", "planted"] {
             symlink(&parts, dir.path().join(link)).unwrap();
         }
+        symlink(outside.path().join("gone"), dir.path().join("gone")).unwrap();
         let inputs = crate::manifest::Manifest::from_yaml_str(
             "name: p\ninputs:\n  given:\n    path: given/\n    kind: directory\n  \
-             planted:\n    path: planted/\n    kind: directory\nsteps:\n  - name: s\n    \
-             command: echo ok\n",
+             planted:\n    path: planted/\n    kind: directory\n  gone:\n    path: gone\n\
+             steps:\n  - name: s\n    command: echo ok\n",
         )
         .unwrap()
         .inputs;
-        let made = crate::subflow::record_staged_entry(&dir.path().join("given")).unwrap();
-        let made = std::collections::BTreeMap::from([("given".to_string(), made)]);
+        let made = ["given", "gone"].map(|link| {
+            let entry = crate::subflow::record_staged_entry(&dir.path().join(link)).unwrap();
+            (link.to_string(), entry)
+        });
+        let made = std::collections::BTreeMap::from(made);
         crate::subflow::write_staged_inputs(dir.path(), &made).unwrap();
 
         let env = HashMap::new();
@@ -19275,16 +19279,20 @@ out: build/records.jsonl
         assert_eq!(read("in/a.csv").unwrap(), "ours");
         assert_eq!(read("ours.csv").unwrap(), "ours");
         assert_eq!(read("given/a.csv").unwrap(), "given");
-        for path in [
-            "planted/a.csv",
-            "given/b.csv",
-            "given/c.csv",
-            "given",
-            "in",
-            "c.csv",
+        for (path, says) in [
+            ("planted/a.csv", "outside"),
+            ("given/b.csv", "outside"),
+            ("given/c.csv", "cannot be read"),
+            ("gone", "cannot be read"),
+            ("given", "is not a file"),
+            ("in", "is not a file"),
+            ("c.csv", "is not a file"),
         ] {
-            assert!(read(path).is_err(), "{path}");
+            let said = read(path).unwrap_err();
+            assert!(said.contains(says), "{path}: {said}");
         }
+        let nowhere = dir.path().join("nowhere");
+        assert!(crate::subflow::resolve_staged_input(&nowhere, &inputs, "given").is_err());
     }
 
     /// What a link names is outside the folder, so nothing is sent, and nothing written.

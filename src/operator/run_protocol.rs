@@ -2454,7 +2454,10 @@ steps:
             "protocol: ../sub_child\ninputs:\n  sub: data/parts/2024/\n  year: data/parts/missing.csv\n",
         ))
         .unwrap();
-        assert!(resolve_parent_inputs(&missing_nested_cfg, &sub_child_manifest, &ctx).is_err());
+        let said = resolve_parent_inputs(&missing_nested_cfg, &sub_child_manifest, &ctx)
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("cannot be read"), "{said}");
 
         // Internal symlink inside the staged directory pointing outside slot_target is refused
         // for both file and directory forwarding.
