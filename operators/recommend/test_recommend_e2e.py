@@ -150,6 +150,10 @@ class EndToEnd(unittest.TestCase):
             table([("a", 1, 5)]), pairs=pa.table({"person": ["a"], "place": ["1"]})))
         self.assertIn("pairs table have a NULL 'person'",
                       self.refused(table([("a", 1, 5)]), pairs=table([(None, 1, 0)])))
+        # Ratings this large make training diverge. Everybody has rated everything, so
+        # only the pairs' own predictions show it.
+        huge = table([(u, i, 10**6 * (n + i)) for n, u in enumerate("abc") for i in (1, 2, 3)])
+        self.assertIn("not numbers", self.refused(huge, pairs=huge))
         for algorithm in script.ALGORITHMS:  # one rating is the least there can be
             code, said = self.recommend(table([("a", 1, 0)]), "--algorithm", algorithm)
             self.assertIn(code, (0, 2), said)

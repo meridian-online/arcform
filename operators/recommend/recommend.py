@@ -310,12 +310,14 @@ def run(*, ratings_path, user, item, rating, algorithm, factors, epochs, neighbo
             })))
         elif pairs is not None:
             guesses = [
-                min(model.high, max(model.low, model.predict(u, i)))
+                model.predict(u, i)
                 for u, i in zip(pairs.column(user).to_pylist(), pairs.column(item).to_pylist())
             ]
+            # Checked before they are held to the scale, which would hide a NaN.
             if not all(map(math.isfinite, guesses)):
                 raise Refusal(f"{algorithm} gave ratings that are not numbers; try fewer "
                               "factors or another algorithm")
+            guesses = [min(model.high, max(model.low, g)) for g in guesses]
             writes.append((predictions_path,
                            pairs.append_column(PREDICTED, pa.array(guesses, pa.float64()))))
     except Refusal as e:
