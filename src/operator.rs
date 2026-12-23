@@ -412,6 +412,8 @@ fn catalog() -> Vec<&'static dyn Operator> {
 /// The JSON Schema of the `credential:` block the `opendal_*` operators take; `http` adds
 /// the type only `opendal_fetch` can use.
 fn store_credential_schema(http: bool) -> serde_json::Value {
+    use serde_json::json;
+
     let text = |names: &[&str]| -> serde_json::Map<String, serde_json::Value> {
         names
             .iter()

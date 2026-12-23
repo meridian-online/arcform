@@ -321,7 +321,7 @@ impl Sftp {
                 .await
                 .map_err(|e| format!("{at}: {}", sftp_said(e)))?
             {
-                let path = format!("{folder}/{}", entry.file_name().to_string_lossy());
+                let path = format!("{folder}/{}", entry.file_name());
                 let mut attributes = entry.metadata();
                 if attributes.is_symlink() {
                     match self.session.metadata(path.as_str()).await {
