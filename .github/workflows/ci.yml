@@ -220,7 +220,8 @@ jobs:
   # they share a job that provisions the library once.
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # 40 minutes with a warm cache; a change to Cargo.lock compiles the new crates too.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
