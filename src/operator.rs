@@ -337,6 +337,7 @@ static SPLINK: Splink = Splink;
 static YDF: Ydf = Ydf;
 static FORECAST: Forecast = Forecast;
 static RECOMMEND: Recommend = Recommend;
+static HMM: Hmm = Hmm;
 static DLT: Dlt = Dlt;
 static UMAP_PROJECT: UmapProject = UmapProject;
 static TEXT_EMBED: TextEmbed = TextEmbed;
@@ -372,6 +373,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &YDF,
         &FORECAST,
         &RECOMMEND,
+        &HMM,
         &DLT,
         &UMAP_PROJECT,
         &TEXT_EMBED,
@@ -513,7 +515,7 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
     match name {
         "http_fetch" | "opendal_fetch" | "html_link_discover" | "dlt" => Some("acquire"),
         "archive_extract" | "uv" | "convert_charset" | "encrypt_column" => Some("shape"),
-        "splink" | "ydf" | "forecast" | "recommend" | "umap_project" | "text_embed" => {
+        "splink" | "ydf" | "forecast" | "recommend" | "hmm" | "umap_project" | "text_embed" => {
             Some("model")
         }
         "parquet_export"
@@ -873,6 +875,24 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "predictions": { "type": "string", "description": "A Parquet file to write predicted ratings to: the rows and columns of `pairs` plus `predicted_rating`, or, without `pairs`, every user and item in the table that have no rating together, which is close to users times items rows." }
             }),
             &["ratings", "user", "item", "rating", "out"],
+        ),
+        "hmm" => object(
+            json!({
+                "input": { "type": "string", "description": "The Parquet file of observations, one row for each step of a sequence, relative to the protocol directory. A NULL in a column the step uses is refused: filter or fill it in a SQL step first." },
+                "sequence": { "type": "string", "description": "The column that says which sequence a row belongs to: text, an integer or another type that is not a floating-point number. Sequences may differ in length, and one model is fitted to them all. Leave it out when the whole table is one sequence." },
+                "order_by": { "type": "string", "description": "The column that orders the rows of a sequence: a number, a date or a time. Only the order counts, not the gap between two rows. Two rows of a sequence at the same place are refused." },
+                "values": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The observed columns: one or more numeric columns for `gaussian`, one or more columns of whole numbers of 0 or more for `poisson`, and exactly one column of text, integers or booleans for `categorical`. A column holding one value throughout is refused." },
+                "states": { "type": "integer", "minimum": 1, "description": "How many hidden states the model has." },
+                "emissions": { "type": "string", "enum": HMM_EMISSIONS, "default": "gaussian", "description": "What a state gives off. `gaussian`: numbers around a mean, with a covariance. `poisson`: counts at a rate. `categorical`: symbols, each with a probability." },
+                "covariance": { "type": "string", "enum": HMM_COVARIANCES, "description": "How `gaussian` columns vary together. `diag`, used when unset: each state has a variance for each column. `full`: each state has a whole covariance matrix. `tied`: every state shares one. Refused with other emissions." },
+                "restarts": { "type": "integer", "minimum": 1, "default": 10, "description": "How many starting points to fit from. Fitting finds the best model near where it starts, so the one with the highest log-likelihood of them all is kept." },
+                "iterations": { "type": "integer", "minimum": 1, "default": 1000, "description": "The most passes one fit makes. A fit stops sooner once a pass raises the log-likelihood by less than 0.0001; the step says so when the best fit never did." },
+                "seed": { "type": "integer", "minimum": 0, "exclusiveMaximum": 4294967296u64, "default": 123456, "description": "The random seed of the first restart; each later one takes the next number. The same seed and data write the same bytes, whatever order the rows are in." },
+                "out": { "type": "string", "description": "The Parquet file states are written to: every row and column of `input`, sorted by `sequence` and `order_by`, plus `state`, the row's state on the most likely path through its sequence. States count from 0, in order of the mean or rate of the first of `values`, or, for `categorical`, from the state likeliest to give the first symbol." },
+                "parameters": { "type": "string", "description": "A Parquet file to write the model to, one number to a row, as `parameter`, `state`, `to_state`, `value_column`, `other_column`, `symbol` and `value`. `parameter` is `initial` (the chance a sequence starts in the state), `transition` (the chance of moving on to `to_state`), and `mean` and `covariance`, `rate` or `emission` (the chance of `symbol`). A state no row was ever seen to follow has even odds of every next state." },
+                "log_likelihoods": { "type": "string", "description": "A Parquet file to write each sequence's log-likelihood under the model to: the sequence column, `rows` and `log_likelihood`. A sequence unlike the others has a low one for its length." }
+            }),
+            &["input", "order_by", "values", "states", "out"],
         ),
         "dlt" => object(
             json!({
@@ -2104,6 +2124,70 @@ const DESCRIBED: &[Described] = &[
         sources: &[],
     },
     Described {
+        name: "hmm",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Fits a hidden Markov model to the sequences in a Parquet file with hmmlearn and writes the most likely state of each row, and the model's parameters and each sequence's log-likelihood when asked.",
+        wraps: &[
+            Wraps {
+                id: "hmmlearn",
+                name: "hmmlearn",
+                url: "https://hmmlearn.readthedocs.io",
+                use_: "Fits the model, finds the most likely path of states and scores each sequence.",
+            },
+            Wraps {
+                id: "pyarrow",
+                name: "Apache Arrow (pyarrow)",
+                url: "https://arrow.apache.org/docs/python/",
+                use_: "Reads the Parquet input and writes the states, parameters and log-likelihoods.",
+            },
+        ],
+        example: r#"- name: find_machine_states
+  op: hmm@1
+  with:
+    input: build/readings.parquet
+    sequence: machine
+    order_by: read_at
+    values: [temperature, vibration]
+    states: 3
+    out: build/machine_states.parquet
+    parameters: build/machine_model.parquet
+    log_likelihoods: build/machine_fit.parquet
+"#,
+        reads: &[
+            role("input", "file", "The Parquet file of observations."),
+            column_of(
+                "sequence",
+                "input",
+                "The column that says which sequence a row belongs to.",
+            ),
+            column_of(
+                "order_by",
+                "input",
+                "The column that orders the rows of a sequence.",
+            ),
+            column_of("values", "input", "The observed columns."),
+        ],
+        writes: &[
+            role(
+                "out",
+                "file",
+                "The Parquet file of the input's rows, each with its state.",
+            ),
+            role(
+                "parameters",
+                "file",
+                "The Parquet file of the model's parameters.",
+            ),
+            role(
+                "log_likelihoods",
+                "file",
+                "The Parquet file of each sequence's log-likelihood.",
+            ),
+        ],
+        sources: &[],
+    },
+    Described {
         name: "dlt",
         stage: crate::words::Stage::Connect,
         explorer_facing: true,
@@ -3248,6 +3332,7 @@ mod with_schema_tests {
             "ydf" => configuration_fields::<YdfConfig>(),
             "forecast" => configuration_fields::<ForecastConfig>(),
             "recommend" => configuration_fields::<RecommendConfig>(),
+            "hmm" => configuration_fields::<HmmConfig>(),
             "dlt" => configuration_fields::<DltConfig>(),
             "umap_project" => configuration_fields::<UmapProjectConfig>(),
             "text_embed" => configuration_fields::<TextEmbedConfig>(),
@@ -4257,12 +4342,13 @@ mod with_schema_tests {
     }
 
     /// The operators that run a frozen Python script.
-    const SCRIPT_OPERATORS: [&str; 8] = [
+    const SCRIPT_OPERATORS: [&str; 9] = [
         "frictionless_validate",
         "splink",
         "ydf",
         "forecast",
         "recommend",
+        "hmm",
         "dlt",
         "umap_project",
         "text_embed",
@@ -4299,6 +4385,11 @@ mod with_schema_tests {
                 let cfg = RecommendConfig::parse(with)?;
                 cfg.validate()?;
                 recommend_invocation(&cfg, dir)
+            }
+            "hmm" => {
+                let cfg = HmmConfig::parse(with)?;
+                cfg.validate()?;
+                hmm_invocation(&cfg, dir)
             }
             "dlt" => {
                 let cfg = DltConfig::parse(with)?;
@@ -5820,6 +5911,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "ydf" => read_as::<YdfConfig>(with),
             "forecast" => read_as::<ForecastConfig>(with),
             "recommend" => read_as::<RecommendConfig>(with),
+            "hmm" => read_as::<HmmConfig>(with),
             "dlt" => read_as::<DltConfig>(with),
             "umap_project" => read_as::<UmapProjectConfig>(with),
             "text_embed" => read_as::<TextEmbedConfig>(with),
@@ -11272,6 +11364,214 @@ fn recommend_invocation(cfg: &RecommendConfig, dir: &Path) -> Result<Vec<String>
     Ok(uv_run_args(&script.to_string_lossy(), &extra))
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// hmm (model) — fit a hidden Markov model to sequences with hmmlearn. The table, its
+// sequence, order and value columns, the number of states and what a state gives off all
+// come from `with:`; the frozen script writes each row's most likely state to `out`, and
+// the model and each sequence's log-likelihood when asked. `op: hmm@1` addresses the
+// exact script bytes embedded below.
+//
+// Why a managed environment: none of the vetted DuckDB extensions fits a hidden Markov
+// model, and no Rust crate in wide use does.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The hidden Markov model script, pinned into the binary. `@1` == these exact bytes.
+const HMM_PY: &str = include_str!("../operators/hmm/hmm.py");
+
+/// The script cache directory `materialize_frozen_script` builds for this operator.
+/// Test-only, for the same reason [`UMAP_PROJECT_CACHE_DIR`] is.
+#[cfg(test)]
+const HMM_CACHE_DIR: &str = "arcform-op-hmm-1.0.0";
+
+/// What a state of `hmm@1` can give off, as the script names them.
+const HMM_EMISSIONS: &[&str] = &["categorical", "gaussian", "poisson"];
+
+/// The covariances Gaussian emissions can have, as the script names them.
+const HMM_COVARIANCES: &[&str] = &["diag", "full", "tied"];
+
+struct Hmm;
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug))]
+#[serde(deny_unknown_fields)]
+struct HmmConfig {
+    /// The Parquet of observations (a `reads` asset).
+    input: String,
+    /// The column naming each row's sequence; the whole table is one when unset.
+    sequence: Option<String>,
+    /// The number, date or time column that orders a sequence.
+    order_by: String,
+    /// The observed columns.
+    values: Vec<String>,
+    states: u64,
+    /// One of [`HMM_EMISSIONS`]; the script's default when unset.
+    emissions: Option<String>,
+    /// One of [`HMM_COVARIANCES`]; the script's default for Gaussian emissions when unset.
+    covariance: Option<String>,
+    restarts: Option<u64>,
+    iterations: Option<u64>,
+    seed: Option<u64>,
+    /// Every row with its state (a `produces` asset).
+    out: String,
+    /// The model (a `produces` asset); not written when unset.
+    parameters: Option<String>,
+    /// Each sequence's log-likelihood (a `produces` asset); not written when unset.
+    log_likelihoods: Option<String>,
+}
+
+impl HmmConfig {
+    fn parse(with: &Value) -> Result<Self> {
+        serde_yaml::from_value(with.clone())
+            .map_err(|e| Error::ManifestValidation(format!("hmm: invalid `with:` config: {}", e)))
+    }
+
+    /// Refuse, at manifest load, what is decidable without reading a file. The script
+    /// repeats each rule, so it refuses the same things when run outside arc.
+    fn validate(&self) -> Result<()> {
+        let refuse = |why: String| Err(Error::ManifestValidation(format!("hmm: {why}")));
+        let emissions = self.emissions.as_deref().unwrap_or("gaussian");
+        for (key, value, known) in [
+            ("emissions", Some(emissions), HMM_EMISSIONS),
+            ("covariance", self.covariance.as_deref(), HMM_COVARIANCES),
+        ] {
+            if let Some(value) = value
+                && !known.contains(&value)
+            {
+                return refuse(format!(
+                    "`{key}: {value}` is not one of {}",
+                    known.join(", ")
+                ));
+            }
+        }
+        if self.covariance.is_some() && emissions != "gaussian" {
+            return refuse(format!(
+                "`covariance` is set, but `{emissions}` emissions have none"
+            ));
+        }
+        if self.values.is_empty() {
+            return refuse("`values` names no column".to_string());
+        }
+        if emissions == "categorical" && self.values.len() > 1 {
+            return refuse(format!(
+                "`categorical` emissions take one column in `values`, not {}",
+                self.values.len()
+            ));
+        }
+        for (key, value) in [
+            ("states", Some(self.states)),
+            ("restarts", self.restarts),
+            ("iterations", self.iterations),
+        ] {
+            if value == Some(0) {
+                return refuse(format!("`{key}: 0` must be at least 1"));
+            }
+        }
+        if let Some(seed) = self.seed
+            && seed > u64::from(u32::MAX)
+        {
+            return refuse(format!("`seed: {seed}` must be at most {}", u32::MAX));
+        }
+        let mut columns = vec![
+            ("sequence", self.sequence.as_deref()),
+            ("order_by", Some(self.order_by.as_str())),
+        ];
+        columns.extend(self.values.iter().map(|v| ("values", Some(v.as_str()))));
+        refuse_column_names("hmm", &columns)?;
+        if let Some(sequence) = &self.sequence
+            // DuckDB reads `Rows` and `rows` as one name.
+            && ["rows", "log_likelihood"]
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(sequence))
+        {
+            return refuse(format!(
+                "`sequence: {sequence}` has the name of a column the step writes — rename it in \
+                 a SQL step first"
+            ));
+        }
+        let writes: Vec<&String> = self.writes().into_iter().map(|(_, path)| path).collect();
+        refuse_unsafe_writes("hmm", &[&self.input], &writes)
+    }
+
+    /// Each file the step writes, with the key that names it.
+    fn writes(&self) -> Vec<(&'static str, &String)> {
+        let mut writes = vec![("out", &self.out)];
+        writes.extend(self.parameters.as_ref().map(|p| ("parameters", p)));
+        writes.extend(
+            self.log_likelihoods
+                .as_ref()
+                .map(|p| ("log_likelihoods", p)),
+        );
+        writes
+    }
+}
+
+impl Operator for Hmm {
+    fn name(&self) -> &'static str {
+        "hmm"
+    }
+
+    fn version(&self) -> semver::Version {
+        semver::Version::new(1, 0, 0)
+    }
+
+    fn assets(&self, with: &Value) -> Result<OpAssets> {
+        let cfg = HmmConfig::parse(with)?;
+        cfg.validate()?;
+        let mut assets = OpAssets::default();
+        assets.record_reads(cfg.input.clone(), crate::asset_kind::AssetKind::File);
+        for (_, write) in cfg.writes() {
+            assets.record_produces(write.clone(), crate::asset_kind::AssetKind::File);
+        }
+        Ok(assets)
+    }
+
+    fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
+        let cfg = HmmConfig::parse(with)?;
+        cfg.validate()?;
+        let writes: Vec<(&str, &str)> = cfg
+            .writes()
+            .into_iter()
+            .map(|(key, path)| (key, path.as_str()))
+            .collect();
+        refuse_file_writes_outside("hmm", &writes, ctx.dir)?;
+        for (_, path) in writes {
+            if let Some(parent) = ctx.dir.join(path).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let args = hmm_invocation(&cfg, ctx.dir)?;
+        run_process("uv", &args, ctx, OutputMode::Inherit, "hmm")
+    }
+}
+
+/// The full argv `run` hands `uv`, built as [`forecast_invocation`] builds its own.
+fn hmm_invocation(cfg: &HmmConfig, dir: &Path) -> Result<Vec<String>> {
+    let script = materialize_frozen_script("hmm", "1.0.0", HMM_PY)?;
+    let mut extra = Vec::new();
+    let mut option = |flag: &str, value: Option<String>| {
+        extra.extend(value.map(|value| format!("{flag}={value}")));
+    };
+    option("--input", Some(path_in(dir, &cfg.input)));
+    option("--sequence", cfg.sequence.clone());
+    option("--order-by", Some(cfg.order_by.clone()));
+    for column in &cfg.values {
+        option("--value", Some(column.clone()));
+    }
+    option("--states", Some(cfg.states.to_string()));
+    option("--emissions", cfg.emissions.clone());
+    option("--covariance", cfg.covariance.clone());
+    option("--restarts", cfg.restarts.map(|n| n.to_string()));
+    option("--iterations", cfg.iterations.map(|n| n.to_string()));
+    option("--seed", cfg.seed.map(|n| n.to_string()));
+    for (key, path) in cfg.writes() {
+        option(
+            &format!("--{}", key.replace('_', "-")),
+            Some(path_in(dir, path)),
+        );
+    }
+    Ok(uv_run_args(&script.to_string_lossy(), &extra))
+}
+
 /// `path` joined to the Protocol's folder, as its normal spelling.
 fn path_in(dir: &Path, path: &str) -> String {
     dir.join(crate::manifest::normalize_declared_path(path))
@@ -15045,6 +15345,129 @@ mod tests {
         assert_eq!(argv(&recommend_with("")).len(), 5);
     }
 
+    // ── hmm ──────────────────────────────────────────────────────────────────
+
+    fn hmm_with(extra: &str) -> Value {
+        let mut with: serde_yaml::Mapping = serde_yaml::from_str(
+            "input: build/in.parquet\norder_by: step\nvalues: [x]\nstates: 2\nout: build/out.parquet",
+        )
+        .unwrap();
+        with.extend(serde_yaml::from_str::<serde_yaml::Mapping>(extra).unwrap());
+        with.into()
+    }
+
+    #[test]
+    fn hmm_declares_what_it_reads_and_writes() {
+        let a = assets_for("hmm@1", Some(&hmm_with("{}"))).unwrap();
+        assert_eq!(a.reads, vec!["build/in.parquet"]);
+        assert_eq!(a.produces, vec!["build/out.parquet"]);
+        let all = hmm_with("{parameters: p.parquet, log_likelihoods: l.parquet}");
+        let a = assets_for("hmm@1", Some(&all)).unwrap();
+        assert_eq!(
+            a.produces,
+            vec!["build/out.parquet", "p.parquet", "l.parquet"]
+        );
+        assert!(resolve("hmm@2").is_err());
+    }
+
+    #[test]
+    fn hmm_refuses_what_its_script_would_before_uv_starts() {
+        for (extra, says) in [
+            ("emissions: gamma", "`emissions: gamma` is not one of"),
+            ("covariance: spherical", "`covariance: spherical` is not"),
+            (
+                "{covariance: full, emissions: poisson}",
+                "`poisson` emissions have none",
+            ),
+            ("values: []", "names no column"),
+            (
+                "{values: [x, y], emissions: categorical}",
+                "one column in `values`, not 2",
+            ),
+            ("values: [x, x]", "both name column"),
+            ("values: [step]", "both name column"),
+            ("values: ['']", "`values` is empty"),
+            ("sequence: ''", "`sequence` is empty"),
+            ("sequence: Rows", "the step writes"),
+            ("states: 0", "`states: 0`"),
+            ("restarts: 0", "`restarts: 0`"),
+            ("iterations: 0", "`iterations: 0`"),
+            ("seed: 4294967296", "at most"),
+            ("tolerance: 1", "unknown field"),
+        ] {
+            let err = assets_for("hmm", Some(&hmm_with(extra)))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(says), "{extra}: {err}");
+        }
+    }
+
+    #[test]
+    fn hmm_writes_only_inside_the_protocol_and_never_over_what_it_reads_or_writes() {
+        for key in ["out", "parameters", "log_likelihoods"] {
+            for path in ["../o", "/tmp/o", "build/../..", "./build/in.parquet"] {
+                let with = hmm_with(&format!("{key}: {path}"));
+                assert!(assets_for("hmm", Some(&with)).is_err(), "{key}: {path}");
+            }
+        }
+        for key in ["parameters", "log_likelihoods"] {
+            let with = hmm_with(&format!("{key}: ./build/out.parquet"));
+            assert!(assets_for("hmm", Some(&with)).is_err(), "{key}");
+        }
+    }
+
+    /// As for `ydf`: refused before a folder is made or `uv` starts.
+    #[cfg(unix)]
+    #[test]
+    fn hmm_refuses_a_write_a_symbolic_link_carries_outside() {
+        let protocol = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), protocol.path().join("away")).unwrap();
+        let env = HashMap::new();
+        let ctx = test_ctx(protocol.path(), &env);
+        for key in ["out", "parameters", "log_likelihoods"] {
+            let with = hmm_with(&format!("{key}: away/new/o.parquet"));
+            let err = Hmm.run(&with, &ctx).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("`{key}: ")) && err.contains("outside the Protocol"),
+                "{err}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        assert!(!protocol.path().join("build").exists());
+    }
+
+    #[test]
+    fn hmm_argv_carries_only_the_keys_set() {
+        let argv = |with: &Value| {
+            hmm_invocation(&HmmConfig::parse(with).unwrap(), Path::new("proto")).unwrap()[3..]
+                .to_vec()
+        };
+        assert_eq!(
+            argv(&hmm_with(
+                "{sequence: -run, values: [x, y], states: 3, emissions: gaussian, covariance: full, \
+                 restarts: 4, iterations: 9, seed: 7, parameters: ./p, log_likelihoods: l}"
+            )),
+            [
+                "--input=proto/build/in.parquet",
+                "--sequence=-run",
+                "--order-by=step",
+                "--value=x",
+                "--value=y",
+                "--states=3",
+                "--emissions=gaussian",
+                "--covariance=full",
+                "--restarts=4",
+                "--iterations=9",
+                "--seed=7",
+                "--out=proto/build/out.parquet",
+                "--parameters=proto/p",
+                "--log-likelihoods=proto/l",
+            ]
+        );
+        assert_eq!(argv(&hmm_with("{}")).len(), 5);
+    }
+
     // ── dlt ──────────────────────────────────────────────────────────────────
 
     /// A step paging a cursor API whose query keys carry brackets and whose page size
@@ -16208,6 +16631,11 @@ out: build/records.jsonl
                         .expect_err("a script cache that cannot be written must stop the step"),
                     RECOMMEND_CACHE_DIR,
                 ),
+                "hmm" => (
+                    Hmm.run(&hmm_with("{}"), &ctx)
+                        .expect_err("a script cache that cannot be written must stop the step"),
+                    HMM_CACHE_DIR,
+                ),
                 "dlt" => {
                     let with: Value = serde_yaml::from_str(
                         "source: {client: {base_url: 'https://api.example.org/'}, resources: [r]}\nout: out.jsonl",
@@ -16258,6 +16686,7 @@ out: build/records.jsonl
             ("ydf", YDF_CACHE_DIR, YDF_SCRIPT_FILE),
             ("forecast", FORECAST_CACHE_DIR, "forecast.py"),
             ("recommend", RECOMMEND_CACHE_DIR, "recommend.py"),
+            ("hmm", HMM_CACHE_DIR, "hmm.py"),
             ("dlt", DLT_CACHE_DIR, DLT_SCRIPT_FILE),
             (
                 "frictionless_validate",
