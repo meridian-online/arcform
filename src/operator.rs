@@ -860,7 +860,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "store": { "type": "string", "description": "The folder the model is saved to, relative to the protocol directory. It is replaced on every run, so it must be absent, empty or a saved model already; the step refuses to replace any other folder." },
                 "from": { "type": "string", "description": "The folder of a saved model to load. Set it with `into`, `library` and `library_version`." },
                 "into": { "type": "string", "description": "The table the saved model is loaded into, which `apply-model` reads." },
-                "library": { "type": "string", "description": "The library the loaded model must have been trained with, as the model table's `library` column names it: `duckdb`, `mlpack` or `stats_duck`. The step refuses a model of another." },
+                "library": { "type": "string", "description": "The library the loaded model must have been trained with, as the model table's `library` column names it: `duckdb` or `stats_duck`. The step refuses a model of another." },
                 "library_version": { "type": "string", "description": "The version of `library` the loaded model must have been trained with, as the model table's `library_version` column holds it. The step refuses a model of another version." }
             }),
             &[],

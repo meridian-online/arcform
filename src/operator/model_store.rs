@@ -550,7 +550,7 @@ mod tests {
     fn a_model_of_another_library_or_version_is_not_loaded() {
         let bench = Bench::new();
         bench.run(SAVE).unwrap();
-        for (library, version) in [("mlpack", "v2.0.1"), ("duckdb", "v2.0.0")] {
+        for (library, version) in [("stats_duck", "v2.0.1"), ("duckdb", "v2.0.0")] {
             let err = bench.load(library, version).unwrap_err();
             assert!(
                 err.contains("was trained with duckdb v2.0.1")

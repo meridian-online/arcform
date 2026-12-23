@@ -46,7 +46,7 @@ Saves a trained model table to a folder, or loads one back, refusing a model of 
 
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `library` | string | no | none | The library the loaded model must have been trained with, as the model table's `library` column names it: `duckdb`, `mlpack` or `stats_duck`. The step refuses a model of another. |
+| `library` | string | no | none | The library the loaded model must have been trained with, as the model table's `library` column names it: `duckdb` or `stats_duck`. The step refuses a model of another. |
 | `library_version` | string | no | none | The version of `library` the loaded model must have been trained with, as the model table's `library_version` column holds it. The step refuses a model of another version. |
 
 ### Example step

@@ -5339,20 +5339,10 @@
     {
      "source": "KNIME",
      "word": "Naive Bayes Learner"
-    },
-    {
-     "word": "Softmax regression"
-    },
-    {
-     "word": "Support Vector Machine"
-    },
-    {
-     "source": "KNIME",
-     "word": "SVM Learner"
     }
    ],
    "long_name": "train-linear-model",
-   "sentence": "Train a linear, logistic or softmax regression, a naive Bayes classifier or a linear SVM, and keep the model as a table to read or apply later.",
+   "sentence": "Train a linear regression, a logistic regression or a naive Bayes classifier, and keep the model as a table to read or apply later.",
    "title": "Train a linear model"
   },
   {
@@ -5377,10 +5367,6 @@
     },
     {
      "word": "Score"
-    },
-    {
-     "source": "KNIME",
-     "word": "SVM Predictor"
     }
    ],
    "long_name": "apply-model",
