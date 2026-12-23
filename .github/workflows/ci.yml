@@ -95,6 +95,9 @@ jobs:
         run: python3 operators/forecast/test_forecast.py
       - name: recommend tests
         run: python3 operators/recommend/test_recommend.py
+      # optimise.py likewise imports HiGHS inside `run()`.
+      - name: optimise tests
+        run: python3 operators/optimise/test_optimise.py
       # rest_fetch.py, the dlt operator's script, likewise imports dlt inside `fetch()`,
       # so its refusals and its canonical, atomic write are tested here with the
       # standard library alone.
@@ -465,6 +468,12 @@ jobs:
       - name: recommend end to end
         run: uv run operators/recommend/test_recommend_e2e.py
 
+      # `optimise@1` end to end: a linear, a mixed-integer and two quadratic problems
+      # against their published answers, an infeasible and an unbounded problem of each
+      # kind, and that the order of the rows does not change a byte.
+      - name: optimise end to end
+        run: uv run operators/optimise/test_optimise_e2e.py
+
       # `dlt@1` end to end: the script pages a local three-page API through dlt under
       # `uv`, which the `operators` job has none of. It pins what the stdlib suite cannot
       # reach: that bracketed query keys reach the request unchanged, that following
@@ -487,6 +496,10 @@ jobs:
       # `forecast@1` and `recommend@1` driven through `arc run`, for the same reason.
       - name: forecast and recommend through arc
         run: cargo test --workspace --test forecast_recommend -- --include-ignored
+
+      # `optimise@1` driven through `arc run`, for the same reason.
+      - name: optimise through arc
+        run: cargo test --workspace --test optimise -- --include-ignored
 
       # `frictionless_validate@1` end to end: real Frictionless validation under `uv`
       # (both standalone and driven through `arc run`).

@@ -780,6 +780,29 @@ fn cases() -> Vec<Case> {
             ],
         },
         Case {
+            long_name: "simulate-rows",
+            on: None,
+            reads: json!({}),
+            name: "demand",
+            arguments: json!({
+                "count": 50,
+                "seed": 7,
+                "columns": [
+                    { "name": "orders", "distribution": "poisson", "mean": 4.5 },
+                    { "name": "price", "distribution": "normal", "mean": 20, "sd": 2 },
+                ],
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "count=50",
+                "--arg",
+                "seed=7",
+                "--arg",
+                r#"columns=[{"name":"orders","distribution":"poisson","mean":4.5},{"name":"price","distribution":"normal","mean":20,"sd":2}]"#,
+            ],
+        },
+        Case {
             long_name: "manage-ddl",
             on: None,
             reads: json!({}),

@@ -337,6 +337,7 @@ static SPLINK: Splink = Splink;
 static YDF: Ydf = Ydf;
 static FORECAST: Forecast = Forecast;
 static RECOMMEND: Recommend = Recommend;
+static OPTIMISE: Optimise = Optimise;
 static DLT: Dlt = Dlt;
 static UMAP_PROJECT: UmapProject = UmapProject;
 static TEXT_EMBED: TextEmbed = TextEmbed;
@@ -372,6 +373,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &YDF,
         &FORECAST,
         &RECOMMEND,
+        &OPTIMISE,
         &DLT,
         &UMAP_PROJECT,
         &TEXT_EMBED,
@@ -513,9 +515,8 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
     match name {
         "http_fetch" | "opendal_fetch" | "html_link_discover" | "dlt" => Some("acquire"),
         "archive_extract" | "uv" | "convert_charset" | "encrypt_column" => Some("shape"),
-        "splink" | "ydf" | "forecast" | "recommend" | "umap_project" | "text_embed" => {
-            Some("model")
-        }
+        "splink" | "ydf" | "forecast" | "recommend" | "optimise" | "umap_project"
+        | "text_embed" => Some("model"),
         "parquet_export"
         | "datapackage_describe"
         | "finetype_validate"
@@ -873,6 +874,30 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "predictions": { "type": "string", "description": "A Parquet file to write predicted ratings to: the rows and columns of `pairs` plus `predicted_rating`, or, without `pairs`, every user and item in the table that have no rating together, which is close to users times items rows." }
             }),
             &["ratings", "user", "item", "rating", "out"],
+        ),
+        "optimise" => object(
+            json!({
+                "variables": { "type": "string", "description": "The Parquet file of the problem's variables, the quantities to decide, one row for each, relative to the protocol directory." },
+                "variable": { "type": "string", "description": "The column that names a variable, text or an integer. `coefficients` and `quadratic` name variables in a column of the same name." },
+                "sense": { "type": "string", "enum": OPTIMISE_SENSES, "description": "Whether to `maximise` or `minimise` the objective." },
+                "objective": { "type": "string", "description": "The numeric column of `variables` holding what one unit of each variable adds to the objective. Left out, only `quadratic` counts, or, without it, any solution that meets the constraints will do." },
+                "lower": { "type": "string", "description": "The numeric column of `variables` holding each variable's least value, where NULL is no limit. Left out, no variable goes below 0." },
+                "upper": { "type": "string", "description": "The numeric column of `variables` holding each variable's greatest value, where NULL is no limit. Left out, there is none." },
+                "type": { "type": "string", "description": "The text column of `variables` holding each variable's type: `continuous`, `integer` or `binary` (0 or 1). Left out, every variable is continuous." },
+                "constraints": { "type": "string", "description": "A Parquet file of constraints, one row for each. Each holds the sum of its variables times their `coefficients` between two bounds. Needs `constraint`, `coefficients`, `coefficient`, and `constraint_lower` or `constraint_upper`." },
+                "constraint": { "type": "string", "description": "The column that names a constraint, text or an integer, in both `constraints` and `coefficients`." },
+                "constraint_lower": { "type": "string", "description": "The numeric column of `constraints` holding the least the sum may be, where NULL is no limit. The same number in both bounds makes the constraint an equality." },
+                "constraint_upper": { "type": "string", "description": "The numeric column of `constraints` holding the most the sum may be, where NULL is no limit." },
+                "coefficients": { "type": "string", "description": "The Parquet file of coefficients: a row for each constraint and variable that appear together. A pair with no row has a coefficient of 0." },
+                "coefficient": { "type": "string", "description": "The numeric column holding the coefficient, in `coefficients` and in `quadratic`." },
+                "quadratic": { "type": "string", "description": "A Parquet file of quadratic terms: each row adds its `coefficient` times its two variables to the objective, so a covariance matrix with both its halves gives a portfolio's variance. The terms must be convex to minimise and concave to maximise, and every variable continuous. Needs `other_variable` and `coefficient`." },
+                "other_variable": { "type": "string", "description": "The column of `quadratic` naming a term's second variable; the same variable as the first makes a square." },
+                "time_limit": { "type": "integer", "minimum": 1, "description": "Seconds after which to stop, writing the best solution found so far, if any, with the status `time_limit`. What is found by then can differ from run to run. Unset, the solver runs until it is done." },
+                "mip_gap": { "type": "number", "minimum": 0, "exclusiveMaximum": 1, "description": "How far from the best possible, as a fraction of the objective, a solution with integer or binary variables may be and still count as `optimal`. Unset, HiGHS's default of 0.0001." },
+                "out": { "type": "string", "description": "The Parquet file the solution is written to: a row for each variable, sorted, with its name and `value`. Every `value` is NULL when there is no solution." },
+                "summary": { "type": "string", "description": "The Parquet file of one row saying how it went: `status` (`optimal`, `infeasible`, `unbounded` or `time_limit`), `objective` (NULL when there is no solution), `sense`, `problem` (`linear`, `mixed_integer` or `quadratic`), the number of `variables` and `constraints`, and, for a mixed-integer problem, `mip_gap` and `best_bound`. An infeasible or unbounded problem does not fail the step, so check `status` in a later one." }
+            }),
+            &["variables", "variable", "sense", "out", "summary"],
         ),
         "dlt" => object(
             json!({
@@ -2104,6 +2129,106 @@ const DESCRIBED: &[Described] = &[
         sources: &[],
     },
     Described {
+        name: "optimise",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Solves a linear, mixed-integer or quadratic optimisation problem stated in Parquet files with HiGHS and writes the solution and the solver's status.",
+        wraps: &[
+            Wraps {
+                id: "highs",
+                name: "HiGHS",
+                url: "https://highs.dev",
+                use_: "Solves the problem and says whether it is optimal, infeasible or unbounded.",
+            },
+            Wraps {
+                id: "pyarrow",
+                name: "Apache Arrow (pyarrow)",
+                url: "https://arrow.apache.org/docs/python/",
+                use_: "Reads the Parquet inputs and writes the solution.",
+            },
+        ],
+        example: r#"- name: plan_production
+  op: optimise@1
+  with:
+    variables: build/products.parquet
+    variable: product
+    objective: profit_per_batch
+    sense: maximise
+    constraints: build/plants.parquet
+    constraint: plant
+    constraint_upper: hours_free
+    coefficients: build/hours_per_batch.parquet
+    coefficient: hours
+    out: build/plan.parquet
+    summary: build/plan_status.parquet
+"#,
+        reads: &[
+            role(
+                "variables",
+                "file",
+                "The Parquet file of variables to decide.",
+            ),
+            column_of("variable", "variables", "The column that names a variable."),
+            column_of(
+                "objective",
+                "variables",
+                "What one unit of each variable adds to the objective.",
+            ),
+            column_of("lower", "variables", "Each variable's least value."),
+            column_of("upper", "variables", "Each variable's greatest value."),
+            column_of("type", "variables", "Each variable's type."),
+            role("constraints", "file", "The Parquet file of constraints."),
+            column_of(
+                "constraint",
+                "constraints",
+                "The column that names a constraint.",
+            ),
+            column_of(
+                "constraint_lower",
+                "constraints",
+                "The least each constraint's sum may be.",
+            ),
+            column_of(
+                "constraint_upper",
+                "constraints",
+                "The most each constraint's sum may be.",
+            ),
+            role(
+                "coefficients",
+                "file",
+                "The Parquet file of each variable's coefficient in each constraint.",
+            ),
+            column_of(
+                "coefficient",
+                "coefficients",
+                "The column holding the coefficient.",
+            ),
+            role(
+                "quadratic",
+                "file",
+                "The Parquet file of the objective's quadratic terms.",
+            ),
+            column_of(
+                "other_variable",
+                "quadratic",
+                "The column naming a quadratic term's second variable.",
+            ),
+        ],
+        writes: &[
+            role(
+                "out",
+                "file",
+                "The Parquet file of each variable's value in the solution.",
+            ),
+            role(
+                "summary",
+                "file",
+                "The Parquet file of one row with the solver's status and the objective.",
+            ),
+        ],
+        sources: &[],
+    },
+    Described {
         name: "dlt",
         stage: crate::words::Stage::Connect,
         explorer_facing: true,
@@ -3248,6 +3373,7 @@ mod with_schema_tests {
             "ydf" => configuration_fields::<YdfConfig>(),
             "forecast" => configuration_fields::<ForecastConfig>(),
             "recommend" => configuration_fields::<RecommendConfig>(),
+            "optimise" => configuration_fields::<OptimiseConfig>(),
             "dlt" => configuration_fields::<DltConfig>(),
             "umap_project" => configuration_fields::<UmapProjectConfig>(),
             "text_embed" => configuration_fields::<TextEmbedConfig>(),
@@ -4257,12 +4383,13 @@ mod with_schema_tests {
     }
 
     /// The operators that run a frozen Python script.
-    const SCRIPT_OPERATORS: [&str; 8] = [
+    const SCRIPT_OPERATORS: [&str; 9] = [
         "frictionless_validate",
         "splink",
         "ydf",
         "forecast",
         "recommend",
+        "optimise",
         "dlt",
         "umap_project",
         "text_embed",
@@ -4299,6 +4426,11 @@ mod with_schema_tests {
                 let cfg = RecommendConfig::parse(with)?;
                 cfg.validate()?;
                 recommend_invocation(&cfg, dir)
+            }
+            "optimise" => {
+                let cfg = OptimiseConfig::parse(with)?;
+                cfg.validate()?;
+                optimise_invocation(&cfg, dir)
             }
             "dlt" => {
                 let cfg = DltConfig::parse(with)?;
@@ -5820,6 +5952,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "ydf" => read_as::<YdfConfig>(with),
             "forecast" => read_as::<ForecastConfig>(with),
             "recommend" => read_as::<RecommendConfig>(with),
+            "optimise" => read_as::<OptimiseConfig>(with),
             "dlt" => read_as::<DltConfig>(with),
             "umap_project" => read_as::<UmapProjectConfig>(with),
             "text_embed" => read_as::<TextEmbedConfig>(with),
@@ -11272,6 +11405,270 @@ fn recommend_invocation(cfg: &RecommendConfig, dir: &Path) -> Result<Vec<String>
     Ok(uv_run_args(&script.to_string_lossy(), &extra))
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// optimise (model) — solve a linear, mixed-integer or quadratic problem with HiGHS. The
+// tables that state the problem and the columns that hold its parts come from `with:`;
+// the frozen script writes each variable's value to `out` and the solver's status to
+// `summary`. `op: optimise@1` addresses the exact script bytes embedded below.
+//
+// Why a managed environment: no vetted DuckDB extension solves these problems, and the
+// Rust binding to HiGHS takes no quadratic objective.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The optimise script, pinned into the binary. `@1` == these exact bytes.
+const OPTIMISE_PY: &str = include_str!("../operators/optimise/optimise.py");
+
+/// The script cache directory `materialize_frozen_script` builds for this operator.
+/// Test-only, for the same reason [`UMAP_PROJECT_CACHE_DIR`] is.
+#[cfg(test)]
+const OPTIMISE_CACHE_DIR: &str = "arcform-op-optimise-1.0.0";
+
+/// What `optimise@1` may do to an objective, as the script names it.
+const OPTIMISE_SENSES: &[&str] = &["maximise", "minimise"];
+
+struct Optimise;
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug))]
+#[serde(deny_unknown_fields)]
+struct OptimiseConfig {
+    /// The Parquet of variables (a `reads` asset).
+    variables: String,
+    variable: String,
+    /// One of [`OPTIMISE_SENSES`].
+    sense: String,
+    objective: Option<String>,
+    lower: Option<String>,
+    upper: Option<String>,
+    r#type: Option<String>,
+    /// The Parquet of constraints (a `reads` asset), with the four keys after it.
+    constraints: Option<String>,
+    constraint: Option<String>,
+    constraint_lower: Option<String>,
+    constraint_upper: Option<String>,
+    /// The Parquet of the constraints' coefficients (a `reads` asset).
+    coefficients: Option<String>,
+    coefficient: Option<String>,
+    /// The Parquet of quadratic terms (a `reads` asset).
+    quadratic: Option<String>,
+    other_variable: Option<String>,
+    /// Seconds; the solver runs until it is done when unset.
+    time_limit: Option<u64>,
+    /// A fraction; HiGHS's default when unset.
+    mip_gap: Option<f64>,
+    /// Each variable's value (a `produces` asset).
+    out: String,
+    /// The solver's status and the objective (a `produces` asset).
+    summary: String,
+}
+
+impl OptimiseConfig {
+    fn parse(with: &Value) -> Result<Self> {
+        serde_yaml::from_value(with.clone()).map_err(|e| {
+            Error::ManifestValidation(format!("optimise: invalid `with:` config: {}", e))
+        })
+    }
+
+    /// The tables the step reads.
+    fn reads(&self) -> Vec<&String> {
+        std::iter::once(&self.variables)
+            .chain(&self.constraints)
+            .chain(&self.coefficients)
+            .chain(&self.quadratic)
+            .collect()
+    }
+
+    /// Refuse, at manifest load, what is decidable without reading a file. The script
+    /// repeats each rule, so it refuses the same things when run outside arc.
+    fn validate(&self) -> Result<()> {
+        let refuse = |why: String| Err(Error::ManifestValidation(format!("optimise: {why}")));
+        if !OPTIMISE_SENSES.contains(&self.sense.as_str()) {
+            return refuse(format!(
+                "`sense: {}` is not one of {}",
+                self.sense,
+                OPTIMISE_SENSES.join(", ")
+            ));
+        }
+        let limited = self.constraints.is_some();
+        let curved = self.quadratic.is_some();
+        // (key, set, the table it belongs to, that table set, needed with that table)
+        for (key, set, table, held, needed) in [
+            (
+                "constraint",
+                self.constraint.is_some(),
+                "constraints",
+                limited,
+                true,
+            ),
+            (
+                "constraint_lower",
+                self.constraint_lower.is_some(),
+                "constraints",
+                limited,
+                false,
+            ),
+            (
+                "constraint_upper",
+                self.constraint_upper.is_some(),
+                "constraints",
+                limited,
+                false,
+            ),
+            (
+                "coefficients",
+                self.coefficients.is_some(),
+                "constraints",
+                limited,
+                true,
+            ),
+            (
+                "other_variable",
+                self.other_variable.is_some(),
+                "quadratic",
+                curved,
+                true,
+            ),
+            (
+                "coefficient",
+                self.coefficient.is_some(),
+                "constraints` or `quadratic",
+                limited || curved,
+                true,
+            ),
+        ] {
+            if set && !held {
+                return refuse(format!("`{key}` is set without `{table}`"));
+            }
+            if held && needed && !set {
+                return refuse(format!("`{table}` is set without `{key}`"));
+            }
+        }
+        if limited && self.constraint_lower.is_none() && self.constraint_upper.is_none() {
+            return refuse(
+                "`constraints` is set without `constraint_lower` or `constraint_upper`, so it \
+                 would limit nothing"
+                    .to_string(),
+            );
+        }
+        let variable = ("variable", Some(self.variable.as_str()));
+        let constraint = ("constraint", self.constraint.as_deref());
+        let coefficient = ("coefficient", self.coefficient.as_deref());
+        // Checked a table at a time: one name may hold different things in two tables.
+        refuse_column_names(
+            "optimise",
+            &[
+                variable,
+                ("objective", self.objective.as_deref()),
+                ("lower", self.lower.as_deref()),
+                ("upper", self.upper.as_deref()),
+                ("type", self.r#type.as_deref()),
+            ],
+        )?;
+        refuse_column_names(
+            "optimise",
+            &[
+                constraint,
+                ("constraint_lower", self.constraint_lower.as_deref()),
+                ("constraint_upper", self.constraint_upper.as_deref()),
+            ],
+        )?;
+        if limited {
+            refuse_column_names("optimise", &[constraint, variable, coefficient])?;
+        }
+        if curved {
+            let other = ("other_variable", self.other_variable.as_deref());
+            refuse_column_names("optimise", &[variable, other, coefficient])?;
+        }
+        // DuckDB reads `Value` and `value` as one name.
+        if self.variable.eq_ignore_ascii_case("value") {
+            return refuse(format!(
+                "`variable: {}` has the name of a column the step writes — rename it in a SQL \
+                 step first",
+                self.variable
+            ));
+        }
+        if self.time_limit == Some(0) {
+            return refuse("`time_limit: 0` must be at least 1".to_string());
+        }
+        if let Some(gap) = self.mip_gap
+            && !(0.0..1.0).contains(&gap)
+        {
+            return refuse(format!(
+                "`mip_gap: {gap}` must be a fraction from 0 to below 1"
+            ));
+        }
+        refuse_unsafe_writes("optimise", &self.reads(), &[&self.out, &self.summary])
+    }
+}
+
+impl Operator for Optimise {
+    fn name(&self) -> &'static str {
+        "optimise"
+    }
+
+    fn version(&self) -> semver::Version {
+        semver::Version::new(1, 0, 0)
+    }
+
+    fn assets(&self, with: &Value) -> Result<OpAssets> {
+        let cfg = OptimiseConfig::parse(with)?;
+        cfg.validate()?;
+        let mut assets = OpAssets::default();
+        for read in cfg.reads() {
+            assets.record_reads(read.clone(), crate::asset_kind::AssetKind::File);
+        }
+        for write in [&cfg.out, &cfg.summary] {
+            assets.record_produces(write.clone(), crate::asset_kind::AssetKind::File);
+        }
+        Ok(assets)
+    }
+
+    fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
+        let cfg = OptimiseConfig::parse(with)?;
+        cfg.validate()?;
+        let writes = [("out", cfg.out.as_str()), ("summary", cfg.summary.as_str())];
+        refuse_file_writes_outside("optimise", &writes, ctx.dir)?;
+        for (_, path) in writes {
+            if let Some(parent) = ctx.dir.join(path).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let args = optimise_invocation(&cfg, ctx.dir)?;
+        run_process("uv", &args, ctx, OutputMode::Inherit, "optimise")
+    }
+}
+
+/// The full argv `run` hands `uv`, built as [`forecast_invocation`] builds its own.
+fn optimise_invocation(cfg: &OptimiseConfig, dir: &Path) -> Result<Vec<String>> {
+    let script = materialize_frozen_script("optimise", "1.0.0", OPTIMISE_PY)?;
+    let file = |path: &Option<String>| path.as_deref().map(|p| path_in(dir, p));
+    let extra: Vec<String> = [
+        ("--variables", Some(path_in(dir, &cfg.variables))),
+        ("--variable", Some(cfg.variable.clone())),
+        ("--sense", Some(cfg.sense.clone())),
+        ("--objective", cfg.objective.clone()),
+        ("--lower", cfg.lower.clone()),
+        ("--upper", cfg.upper.clone()),
+        ("--type", cfg.r#type.clone()),
+        ("--constraints", file(&cfg.constraints)),
+        ("--constraint", cfg.constraint.clone()),
+        ("--constraint-lower", cfg.constraint_lower.clone()),
+        ("--constraint-upper", cfg.constraint_upper.clone()),
+        ("--coefficients", file(&cfg.coefficients)),
+        ("--coefficient", cfg.coefficient.clone()),
+        ("--quadratic", file(&cfg.quadratic)),
+        ("--other-variable", cfg.other_variable.clone()),
+        ("--time-limit", cfg.time_limit.map(|n| n.to_string())),
+        ("--mip-gap", cfg.mip_gap.map(|n| n.to_string())),
+        ("--out", Some(path_in(dir, &cfg.out))),
+        ("--summary", Some(path_in(dir, &cfg.summary))),
+    ]
+    .into_iter()
+    .filter_map(|(flag, value)| value.map(|value| format!("{flag}={value}")))
+    .collect();
+    Ok(uv_run_args(&script.to_string_lossy(), &extra))
+}
+
 /// `path` joined to the Protocol's folder, as its normal spelling.
 fn path_in(dir: &Path, path: &str) -> String {
     dir.join(crate::manifest::normalize_declared_path(path))
@@ -15045,6 +15442,185 @@ mod tests {
         assert_eq!(argv(&recommend_with("")).len(), 5);
     }
 
+    // ── optimise ─────────────────────────────────────────────────────────────
+
+    fn optimise_with(extra: &str) -> Value {
+        serde_yaml::from_str(&format!(
+            "variables: build/v.parquet\nvariable: product\nsense: maximise\n\
+             out: build/out.parquet\nsummary: build/summary.parquet\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    const OPTIMISE_LIMITS: &str = "constraints: build/c.parquet\nconstraint: plant\n\
+        constraint_upper: hours\ncoefficients: build/a.parquet\ncoefficient: used\n";
+    const OPTIMISE_CURVE: &str = "quadratic: build/q.parquet\nother_variable: other\n";
+
+    #[test]
+    fn optimise_declares_what_it_reads_and_writes() {
+        let a = assets_for("optimise@1", Some(&optimise_with(""))).unwrap();
+        assert_eq!(a.reads, vec!["build/v.parquet"]);
+        assert_eq!(
+            a.produces,
+            vec!["build/out.parquet", "build/summary.parquet"]
+        );
+        let all = optimise_with(&format!("{OPTIMISE_LIMITS}{OPTIMISE_CURVE}"));
+        let a = assets_for("optimise@1", Some(&all)).unwrap();
+        assert_eq!(
+            a.reads,
+            vec![
+                "build/v.parquet",
+                "build/c.parquet",
+                "build/a.parquet",
+                "build/q.parquet"
+            ]
+        );
+        assert!(resolve("optimise@2").is_err());
+    }
+
+    #[test]
+    fn optimise_refuses_what_its_script_would_before_uv_starts() {
+        for (extra, says) in [
+            ("seed: 1", "unknown field"),
+            ("objective: ''", "`objective` is empty"),
+            ("lower: product", "both name column"),
+            ("time_limit: 0", "at least 1"),
+            ("mip_gap: 1.0", "from 0 to below 1"),
+            ("mip_gap: -0.5", "from 0 to below 1"),
+            ("mip_gap: .nan", "from 0 to below 1"),
+            (
+                "constraint: plant",
+                "`constraint` is set without `constraints`",
+            ),
+            (
+                "coefficients: a",
+                "`coefficients` is set without `constraints`",
+            ),
+            (
+                "coefficient: a",
+                "`coefficient` is set without `constraints` or `quadratic`",
+            ),
+            (
+                "other_variable: a",
+                "`other_variable` is set without `quadratic`",
+            ),
+            (OPTIMISE_CURVE, "is set without `coefficient`"),
+            (
+                "quadratic: q\ncoefficient: a",
+                "`quadratic` is set without `other_variable`",
+            ),
+            (
+                "quadratic: q\nother_variable: product\ncoefficient: a",
+                "both name column",
+            ),
+            (
+                "constraints: c\nconstraint: p\ncoefficients: a\ncoefficient: u",
+                "would limit nothing",
+            ),
+            (
+                "constraints: c\nconstraint: product\nconstraint_upper: h\ncoefficients: a\ncoefficient: u",
+                "both name column",
+            ),
+        ] {
+            let err = assets_for("optimise", Some(&optimise_with(extra)))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(says), "{extra}: {err}");
+        }
+        for (line, says) in [
+            ("variable: Value\nsense: maximise", "the step writes"),
+            ("variable: v\nsense: max", "`sense: max`"),
+        ] {
+            let with: Value =
+                serde_yaml::from_str(&format!("variables: i\nout: o\nsummary: s\n{line}")).unwrap();
+            let err = assets_for("optimise", Some(&with)).unwrap_err().to_string();
+            assert!(err.contains(says), "{line}: {err}");
+        }
+        // One name may hold different things in two tables.
+        let shared = optimise_with(&format!("objective: used\n{OPTIMISE_LIMITS}"));
+        assert!(assets_for("optimise", Some(&shared)).is_ok());
+    }
+
+    #[test]
+    fn optimise_writes_only_inside_the_protocol_and_never_over_what_it_reads() {
+        for path in ["../o", "/tmp/o", "build/../..", "./in", "in/x"] {
+            for writes in [
+                format!("out: {path}\nsummary: s"),
+                format!("out: o\nsummary: {path}"),
+            ] {
+                let with: Value = serde_yaml::from_str(&format!(
+                    "variables: in\nvariable: v\nsense: minimise\n{writes}"
+                ))
+                .unwrap();
+                assert!(assets_for("optimise", Some(&with)).is_err(), "{with:?}");
+            }
+        }
+        let same: Value = serde_yaml::from_str(
+            "variables: i\nvariable: v\nsense: minimise\nout: o\nsummary: ./o",
+        )
+        .unwrap();
+        assert!(assets_for("optimise", Some(&same)).is_err());
+    }
+
+    /// As for `ydf`: refused before a folder is made or `uv` starts.
+    #[cfg(unix)]
+    #[test]
+    fn optimise_refuses_a_write_a_symbolic_link_carries_outside() {
+        let protocol = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), protocol.path().join("away")).unwrap();
+        let env = HashMap::new();
+        let ctx = test_ctx(protocol.path(), &env);
+        let with: Value = serde_yaml::from_str(
+            "variables: i\nvariable: v\nsense: minimise\nout: new/o\nsummary: away/new/s",
+        )
+        .unwrap();
+        let err = Optimise.run(&with, &ctx).unwrap_err().to_string();
+        assert!(
+            err.contains("`summary: ") && err.contains("outside the Protocol"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        assert!(!protocol.path().join("new").exists());
+    }
+
+    #[test]
+    fn optimise_argv_carries_only_the_keys_set() {
+        let argv = |extra: &str| {
+            let cfg = OptimiseConfig::parse(&optimise_with(extra)).unwrap();
+            optimise_invocation(&cfg, Path::new("proto")).unwrap()[3..].to_vec()
+        };
+        assert_eq!(
+            argv(&format!(
+                "objective: -profit\nlower: least\nupper: most\ntype: kind\n\
+                 constraint_lower: min\ntime_limit: 9\nmip_gap: 0.25\n\
+                 {OPTIMISE_LIMITS}{OPTIMISE_CURVE}"
+            )),
+            [
+                "--variables=proto/build/v.parquet",
+                "--variable=product",
+                "--sense=maximise",
+                "--objective=-profit",
+                "--lower=least",
+                "--upper=most",
+                "--type=kind",
+                "--constraints=proto/build/c.parquet",
+                "--constraint=plant",
+                "--constraint-lower=min",
+                "--constraint-upper=hours",
+                "--coefficients=proto/build/a.parquet",
+                "--coefficient=used",
+                "--quadratic=proto/build/q.parquet",
+                "--other-variable=other",
+                "--time-limit=9",
+                "--mip-gap=0.25",
+                "--out=proto/build/out.parquet",
+                "--summary=proto/build/summary.parquet",
+            ]
+        );
+        assert_eq!(argv("").len(), 5);
+    }
+
     // ── dlt ──────────────────────────────────────────────────────────────────
 
     /// A step paging a cursor API whose query keys carry brackets and whose page size
@@ -16208,6 +16784,12 @@ out: build/records.jsonl
                         .expect_err("a script cache that cannot be written must stop the step"),
                     RECOMMEND_CACHE_DIR,
                 ),
+                "optimise" => (
+                    Optimise
+                        .run(&optimise_with(""), &ctx)
+                        .expect_err("a script cache that cannot be written must stop the step"),
+                    OPTIMISE_CACHE_DIR,
+                ),
                 "dlt" => {
                     let with: Value = serde_yaml::from_str(
                         "source: {client: {base_url: 'https://api.example.org/'}, resources: [r]}\nout: out.jsonl",
@@ -16258,6 +16840,7 @@ out: build/records.jsonl
             ("ydf", YDF_CACHE_DIR, YDF_SCRIPT_FILE),
             ("forecast", FORECAST_CACHE_DIR, "forecast.py"),
             ("recommend", RECOMMEND_CACHE_DIR, "recommend.py"),
+            ("optimise", OPTIMISE_CACHE_DIR, "optimise.py"),
             ("dlt", DLT_CACHE_DIR, DLT_SCRIPT_FILE),
             (
                 "frictionless_validate",

@@ -315,6 +315,7 @@ fn called_with_each_operator_and_operation_it_returns_what_arc_operation_describ
                 "write-delimited",
                 "write-json",
                 "write-columnar",
+                "simulate-rows",
             ]
             .map(String::from),
         )
@@ -359,6 +360,7 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "ydf",
         "forecast",
         "recommend",
+        "optimise",
         "dlt",
         "umap_project",
         "text_embed",
@@ -431,6 +433,7 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "write-delimited",
         "write-json",
         "write-columnar",
+        "simulate-rows",
     ]
     .into_iter()
     .chain(expected_operators)

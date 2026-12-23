@@ -75,6 +75,7 @@ use crate::words::Stage;
 mod acquire_ddl_ops;
 mod extension_ops;
 mod model_ops;
+mod simulate_ops;
 mod sink_ops;
 mod table_ops;
 
@@ -2550,6 +2551,7 @@ const CATALOGUE: &[Operation] = &[
     sink_ops::WRITE_DELIMITED_OP,
     sink_ops::WRITE_JSON_OP,
     sink_ops::WRITE_COLUMNAR_OP,
+    simulate_ops::SIMULATE_ROWS_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -13979,7 +13981,7 @@ mod tests {
             }
         }
         assert_eq!(
-            seen, 129,
+            seen, 130,
             "the column arguments the catalogue holds changed"
         );
         let new_ones = |op: &str| -> Vec<String> {
@@ -14032,6 +14034,7 @@ mod tests {
             new_ones(extension_ops::TOKENISE_TEXT),
             ["into", "position_column", "token_column"]
         );
+        assert!(new_ones(simulate_ops::SIMULATE_ROWS).is_empty());
         assert!(new_ones(HIDE_COLUMN).is_empty());
         assert!(new_ones(FILL_ROWS).is_empty());
         assert!(new_ones(PATCH_ROWS).is_empty());
