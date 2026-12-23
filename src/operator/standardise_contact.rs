@@ -227,8 +227,8 @@ fn read_phone(
     let number = phonenumber::parse(Some(region?), raw).ok()?;
     match number.code().source() {
         Source::Default | Source::Number => Some(number),
-        Source::Plus => None,
-        Source::Idd => phonenumber::parse(None, with_plus(raw, region?)?).ok(),
+        // `+` can stand before the international prefix too, as in `+0044 20 7031 3000`.
+        Source::Plus | Source::Idd => phonenumber::parse(None, with_plus(raw, region?)?).ok(),
     }
 }
 
@@ -420,6 +420,8 @@ mod tests {
             ("US", "+49 151 23456789", "+4915123456789"),
             ("AU", "+39 02 3661 8300", "+390236618300"),
             ("US", "011 86 138 1234 5678", "+8613812345678"),
+            ("AU", "+0011 86 138 1234 5678", "+8613812345678"),
+            ("GB", "+0044 20 7031 3000", "+442070313000"),
         ] {
             let parts = shown(phone_parts(Some(raw), region.parse().ok()));
             assert_eq!(parts[0], e164, "{raw} in {region}");

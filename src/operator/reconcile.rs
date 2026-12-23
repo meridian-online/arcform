@@ -55,6 +55,7 @@ fn default_batch_size() -> u32 {
 
 /// Typed `with:` configuration for `reconcile@1`.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReconcileConfig {
     /// Source table or view in the pipeline database.

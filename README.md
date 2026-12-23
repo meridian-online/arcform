@@ -13,7 +13,7 @@ curl -fsSL https://install.meridian.online/arc | bash
 This installs a release build for macOS (Apple silicon and Intel) or Linux (x86_64 and aarch64, glibc 2.35 or later) and links `arc` into `~/.local/bin`. When no `duckdb` is on `PATH`, or the one there cannot read SQL into tokens, it then installs DuckDB's v2.0.1 release build with DuckDB's own installer, into `~/.duckdb/cli/2.0.1`, and says what to put on `PATH` if another `duckdb` comes first. Set `ARC_SKIP_DUCKDB=1` (`curl -fsSL https://install.meridian.online/arc | ARC_SKIP_DUCKDB=1 bash`) to leave DuckDB alone. To build from source instead:
 
 ```sh
-cargo install arcform --locked --features mcp,bundled-duckdb,opendal,libpostal
+cargo install arcform --locked --features mcp,bundled-duckdb,opendal
 ```
 
 From a checkout of this repository, build the same binary into `target/release/arc`:
@@ -22,7 +22,7 @@ From a checkout of this repository, build the same binary into `target/release/a
 cargo build --release --locked --features mcp,bundled-duckdb,opendal,libpostal
 ```
 
-The `mcp`, `opendal` and `libpostal` features (which add `arc mcp`, `opendal_fetch`, `arc storage ls`, and `parse_international_address`) are off by default, `libpostal` needs `make` and a C compiler, and `bundled-duckdb` compiles DuckDB into `arc` so the build needs no DuckDB library.
+The `mcp`, `opendal` and `libpostal` features (which add `arc mcp`, `opendal_fetch`, `arc storage ls`, and `parse_international_address`) are off by default, and `bundled-duckdb` compiles DuckDB into `arc` so the build needs no DuckDB library. To run `parse_international_address` in an arc installed with `cargo install`, add `libpostal` to the features; it needs `make` and a C compiler, and with GCC 14 or later `CFLAGS=-Wno-incompatible-pointer-types` in the environment.
 
 What arc needs beside it:
 
