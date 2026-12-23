@@ -5919,6 +5919,63 @@
   {
    "aliases": [
     {
+     "word": "ARIMA"
+    },
+    {
+     "word": "Exponential smoothing"
+    },
+    {
+     "word": "Predict future values"
+    },
+    {
+     "word": "Prediction intervals"
+    },
+    {
+     "word": "Seasonal naive"
+    },
+    {
+     "word": "Theta method"
+    },
+    {
+     "source": "statsforecast",
+     "word": "statsforecast"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "forecast",
+   "sentence": "Forecast the next periods of each time series in a Parquet file with ARIMA, ETS, Theta or a baseline, with prediction intervals.",
+   "title": "Forecast a time series"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Collaborative filtering"
+    },
+    {
+     "word": "Matrix completion"
+    },
+    {
+     "word": "Matrix factorisation"
+    },
+    {
+     "word": "Predict ratings"
+    },
+    {
+     "word": "Recommender system"
+    },
+    {
+     "source": "Surprise",
+     "word": "Surprise"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "recommend",
+   "sentence": "Learn from users' ratings of items in a Parquet file and write the top items for each user, and predicted ratings when asked.",
+   "title": "Recommend items to users"
+  },
+  {
+   "aliases": [
+    {
      "word": "2D projection"
     },
     {

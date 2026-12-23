@@ -357,6 +357,8 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "frictionless_validate",
         "splink",
         "ydf",
+        "forecast",
+        "recommend",
         "dlt",
         "umap_project",
         "text_embed",

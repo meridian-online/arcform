@@ -104,7 +104,7 @@ const WRITE_COLUMNAR: &str = "write-columnar";
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
 /// `lake_descriptor` and `opendal_fetch`.
-const OPERATORS: [&str; 20] = [
+const OPERATORS: [&str; 22] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -112,6 +112,8 @@ const OPERATORS: [&str; 20] = [
     "frictionless_validate",
     "splink",
     "ydf",
+    "forecast",
+    "recommend",
     "dlt",
     "umap_project",
     "text_embed",
@@ -133,7 +135,7 @@ const OPERATORS: [&str; 20] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 17] = [
+const EXPLORER_OPERATORS: [&str; 19] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
@@ -143,6 +145,8 @@ const EXPLORER_OPERATORS: [&str; 17] = [
     "frictionless_validate",
     "splink",
     "ydf",
+    "forecast",
+    "recommend",
     "dlt",
     "umap_project",
     "text_embed",
