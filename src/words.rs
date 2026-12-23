@@ -983,6 +983,7 @@ mod tests {
             ("splink", Stage::Model),
             ("ydf", Stage::Model),
             ("ydf_apply", Stage::Model),
+            ("linear_train", Stage::Model),
             ("model_store", Stage::Model),
             ("umap_project", Stage::Model),
             ("text_embed", Stage::Model),

@@ -35,6 +35,7 @@ mod ducklake_publish;
 mod ducklake_write;
 mod encrypt_column;
 mod lake_descriptor;
+mod linear_train;
 mod model_store;
 #[cfg(debug_assertions)]
 mod pack_probe;
@@ -338,6 +339,7 @@ static FRICTIONLESS_VALIDATE: FrictionlessValidate = FrictionlessValidate;
 static SPLINK: Splink = Splink;
 static YDF: Ydf = Ydf;
 static YDF_APPLY: ydf_apply::YdfApply = ydf_apply::YdfApply;
+static LINEAR_TRAIN: linear_train::LinearTrain = linear_train::LinearTrain;
 static MODEL_STORE: model_store::ModelStore = model_store::ModelStore;
 static DLT: Dlt = Dlt;
 static UMAP_PROJECT: UmapProject = UmapProject;
@@ -373,6 +375,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &SPLINK,
         &YDF,
         &YDF_APPLY,
+        &LINEAR_TRAIN,
         &MODEL_STORE,
         &DLT,
         &UMAP_PROJECT,
@@ -515,9 +518,8 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
     match name {
         "http_fetch" | "opendal_fetch" | "html_link_discover" | "dlt" => Some("acquire"),
         "archive_extract" | "uv" | "convert_charset" | "encrypt_column" => Some("shape"),
-        "splink" | "ydf" | "ydf_apply" | "model_store" | "umap_project" | "text_embed" => {
-            Some("model")
-        }
+        "splink" | "ydf" | "ydf_apply" | "linear_train" | "model_store" | "umap_project"
+        | "text_embed" => Some("model"),
         "parquet_export"
         | "datapackage_describe"
         | "finetype_validate"
@@ -854,13 +856,24 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             }),
             &["model", "score", "out"],
         ),
+        "linear_train" => object(
+            json!({
+                "table": { "type": "string", "description": "The table of rows to learn from. A row missing the target or a feature is left out." },
+                "target_column": { "type": "string", "description": "The column holding the class the model learns to predict, of two or more." },
+                "features": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The numeric columns the model learns from. Turn a category into numbers with `encode-column` first. The step scales them for training itself." },
+                "algorithm": { "type": "string", "enum": linear_train::ALGORITHMS, "description": "`softmax_regression` gives each class a probability. `linear_svm` separates each class from the rest by the widest margin and gives no probability, so `apply-model` refuses `probability_column` for it." },
+                "regularisation": { "type": "number", "exclusiveMinimum": 0, "default": 1.0, "description": "How strongly large coefficients are held back: the inverse of scikit-learn's `C`. Raise it when the model does well on its own rows and badly on new ones." },
+                "model": { "type": "string", "description": "The table the model is written to, one row per parameter, as `train-linear-model` writes one. `apply-model` scores with it and `model_store` saves it." }
+            }),
+            &["table", "target_column", "features", "algorithm", "model"],
+        ),
         "model_store" => object(
             json!({
-                "table": { "type": "string", "description": "The model table to save, as `train-linear-model` made it. Set it with `store`." },
+                "table": { "type": "string", "description": "The model table to save, as `train-linear-model` or `linear_train` made it. Set it with `store`." },
                 "store": { "type": "string", "description": "The folder the model is saved to, relative to the protocol directory. It is replaced on every run, so it must be absent, empty or a saved model already; the step refuses to replace any other folder." },
                 "from": { "type": "string", "description": "The folder of a saved model to load. Set it with `into`, `library` and `library_version`." },
                 "into": { "type": "string", "description": "The table the saved model is loaded into, which `apply-model` reads." },
-                "library": { "type": "string", "description": "The library the loaded model must have been trained with, as the model table's `library` column names it: `duckdb`, `mlpack` or `stats_duck`. The step refuses a model of another." },
+                "library": { "type": "string", "description": "The library the loaded model must have been trained with, as the model table's `library` column names it: `duckdb`, `scikit-learn` or `stats_duck`. The step refuses a model of another." },
                 "library_version": { "type": "string", "description": "The version of `library` the loaded model must have been trained with, as the model table's `library_version` column holds it. The step refuses a model of another version." }
             }),
             &[],
@@ -1203,7 +1216,7 @@ use serde_json::Value as Json;
 /// operator schemas use and no others: `type` (`object`, `array`, `string`,
 /// `integer`, `number`), `enum`, `properties`, `required`, `additionalProperties`
 /// (`false` or a schema), `items`, `minItems`, `minProperties`, `minimum`,
-/// `exclusiveMaximum` and `pattern`. A keyword it does not read (`default`,
+/// `exclusiveMinimum`, `exclusiveMaximum` and `pattern`. A keyword it does not read (`default`,
 /// `description`, `x-at-most`) is not checked here; the operator's own typed
 /// parse at load stays the gate for those, as the schema's own doc says.
 /// `every_keyword_a_with_schema_uses_is_one_the_check_reads` fails when a schema
@@ -1330,6 +1343,7 @@ const READ_KEYWORDS: &[&str] = &[
     "minItems",
     "minProperties",
     "minimum",
+    "exclusiveMinimum",
     "exclusiveMaximum",
     "pattern",
     "oneOf",
@@ -1410,6 +1424,15 @@ fn check_against(
                 faults,
                 at.to_string(),
                 format!("`{at}` is {value}, below the least, {least}"),
+            );
+        }
+        if let Some(bound) = schema.get("exclusiveMinimum").and_then(Json::as_f64)
+            && number <= bound
+        {
+            push_fault(
+                faults,
+                at.to_string(),
+                format!("`{at}` is {value}, which must be above {bound}"),
             );
         }
         if let Some(bound) = schema.get("exclusiveMaximum").and_then(Json::as_f64)
@@ -2029,6 +2052,46 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The Parquet file of predictions: the scored rows plus the prediction column.",
         )],
+        sources: &[],
+    },
+    Described {
+        name: "linear_train",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Trains a softmax regression or a linear SVM on a table with scikit-learn, and keeps the model as a table.",
+        wraps: &[
+            Wraps {
+                id: "scikit-learn",
+                name: "scikit-learn",
+                url: "https://scikit-learn.org",
+                use_: "Scales the features and trains the model.",
+            },
+            Wraps {
+                id: "pyarrow",
+                name: "Apache Arrow (pyarrow)",
+                url: "https://arrow.apache.org/docs/python/",
+                use_: "Hands the rows to scikit-learn and the model's parameters back.",
+            },
+        ],
+        example: r#"- name: train_species_model
+  op: linear_train@1
+  with:
+    table: iris
+    target_column: species
+    features: [petal_length, petal_width]
+    algorithm: softmax_regression
+    model: species_model
+"#,
+        reads: &[
+            role("table", "table", "The table of rows to learn from."),
+            column_of(
+                "target_column",
+                "table",
+                "The column holding the class to predict.",
+            ),
+            column_of("features", "table", "The columns the model learns from."),
+        ],
+        writes: &[role("model", "table", "The model, one row per parameter.")],
         sources: &[],
     },
     Described {
@@ -2849,6 +2912,15 @@ mod with_schema_tests {
         );
         assert_eq!(bounded.len(), 3, "{bounded:?}");
 
+        let above = |regularisation: f64| {
+            faults(
+                "linear_train",
+                json!({"table": "t", "target_column": "y", "features": ["x"], "algorithm": "linear_svm", "model": "m", "regularisation": regularisation}),
+            )
+        };
+        assert!(above(0.1).is_empty());
+        assert!(above(0.0)[0].contains("must be above 0"));
+
         let pattern = faults(
             "uv",
             json!({"script": "s", "sha256": "xyz", "reads": ["a"], "produces": ["b"], "deps": ["numpy>=1"]}),
@@ -3204,6 +3276,7 @@ mod with_schema_tests {
             "splink" => configuration_fields::<SplinkConfig>(),
             "ydf" => configuration_fields::<YdfConfig>(),
             "ydf_apply" => configuration_fields::<ydf_apply::YdfApplyConfig>(),
+            "linear_train" => configuration_fields::<linear_train::LinearTrainConfig>(),
             "model_store" => configuration_fields::<model_store::ModelStoreConfig>(),
             "dlt" => configuration_fields::<DltConfig>(),
             "umap_project" => configuration_fields::<UmapProjectConfig>(),
@@ -4191,7 +4264,9 @@ mod with_schema_tests {
         );
     }
 
-    /// The operators that run a frozen Python script.
+    /// The operators that run a frozen Python script and hand it their keys as options.
+    /// `linear_train` runs one too, but gives most of its keys to DuckDB, so [`plan_of`]
+    /// builds its plan.
     const SCRIPT_OPERATORS: [&str; 7] = [
         "frictionless_validate",
         "splink",
@@ -5739,6 +5814,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "splink" => read_as::<SplinkConfig>(with),
             "ydf" => read_as::<YdfConfig>(with),
             "ydf_apply" => read_as::<ydf_apply::YdfApplyConfig>(with),
+            "linear_train" => read_as::<linear_train::LinearTrainConfig>(with),
             "model_store" => read_as::<model_store::ModelStoreConfig>(with),
             "dlt" => read_as::<DltConfig>(with),
             "umap_project" => read_as::<UmapProjectConfig>(with),
@@ -5974,6 +6050,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "run_protocol" => run_protocol::plan(&with, dir).map_err(refused)?,
             "convert_charset" => convert_charset::plan(&with).map_err(refused)?,
             "encrypt_column" => encrypt_column::plan(&with).map_err(refused)?,
+            "linear_train" => linear_train::plan(&with).map_err(refused)?,
             "model_store" => model_store::plan(&with).map_err(refused)?,
             other => panic!(
                 "operator `{other}` is in the catalogue, but plan_of does not build its plan \
@@ -15502,6 +15579,18 @@ out: build/records.jsonl
                         ydf_apply::CACHE_DIR,
                     )
                 }
+                "linear_train" => {
+                    let with: Value = serde_yaml::from_str(
+                        "table: t\ntarget_column: y\nfeatures: [x]\nalgorithm: linear_svm\nmodel: m",
+                    )
+                    .unwrap();
+                    (
+                        linear_train::LinearTrain
+                            .run(&with, &ctx)
+                            .expect_err("a script cache that cannot be written must stop the step"),
+                        linear_train::CACHE_DIR,
+                    )
+                }
                 "dlt" => {
                     let with: Value = serde_yaml::from_str(
                         "source: {client: {base_url: 'https://api.example.org/'}, resources: [r]}\nout: out.jsonl",
@@ -15551,6 +15640,7 @@ out: build/records.jsonl
             ("splink", SPLINK_CACHE_DIR, "splink.py"),
             ("ydf", YDF_CACHE_DIR, YDF_SCRIPT_FILE),
             ("ydf_apply", ydf_apply::CACHE_DIR, "ydf_apply.py"),
+            ("linear_train", linear_train::CACHE_DIR, "linear_train.py"),
             ("dlt", DLT_CACHE_DIR, DLT_SCRIPT_FILE),
             (
                 "frictionless_validate",

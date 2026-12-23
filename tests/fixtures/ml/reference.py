@@ -1,4 +1,5 @@
-"""Writes the tables and reference answers tests/ml_operations.rs compares arc with.
+"""Writes the tables and reference answers tests/ml_operations.rs and tests/linear_train.rs
+compare arc with.
 
     uv run --no-project --with scikit-learn==1.7.2 --with scipy==1.16.3 python tests/fixtures/ml/reference.py
 
@@ -17,6 +18,8 @@ from sklearn.cluster import DBSCAN, KMeans
 from sklearn.datasets import load_iris, make_moons
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.naive_bayes import GaussianNB
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 from sklearn.svm import LinearSVC
 
 HERE = Path(__file__).parent
@@ -40,15 +43,9 @@ write_csv("moons.csv", ["id", "a", "b"], [[i, *r] for i, r in enumerate(moons.to
 names = np.array(SPECIES)
 two = y > 0
 logit = LogisticRegression(C=np.inf, tol=1e-12, max_iter=100_000).fit(X[two], y[two])
-# mlpack's penalty is per row, scikit-learn's is over all rows.
-penalty = 1 / (len(X) * 1e-4)
-# mlpack holds back the softmax intercept with the other coefficients, so here it is the
-# coefficient of a column of ones.
-ones = np.column_stack([np.ones(len(X)), X])
-softmax = LogisticRegression(C=penalty, fit_intercept=False, tol=1e-12, max_iter=100_000).fit(ones, y)
 bayes = GaussianNB().fit(X, y)
-scaled = (X - X.mean(0)) / X.std(0, ddof=1)
-svm = LinearSVC(multi_class="crammer_singer", C=penalty, max_iter=1_000_000).fit(scaled, y)
+softmax = make_pipeline(StandardScaler(), LogisticRegression(tol=1e-10, max_iter=100_000)).fit(X, y)
+svm = make_pipeline(StandardScaler(), LinearSVC(tol=1e-10, max_iter=100_000)).fit(X, y)
 ols = LinearRegression().fit(X[:, 1:], X[:, 0])
 kmeans = KMeans(3, n_init=20, random_state=0).fit(X)
 a, b, c = (X[y == i, 0] for i in range(3))
@@ -64,11 +61,12 @@ reference = {
     "linear": [float(ols.intercept_), *ols.coef_.tolist()],
     "logistic": [float(logit.intercept_[0]), *logit.coef_[0].tolist()],
     "logistic_probability": logit.predict_proba(X[two]).max(1).tolist(),
-    "softmax": names[softmax.predict(ones)].tolist(),
-    "softmax_probability": softmax.predict_proba(ones).max(1).tolist(),
     "naive_bayes": names[bayes.predict(X)].tolist(),
     "naive_bayes_probability": bayes.predict_proba(X).max(1).tolist(),
-    "svm": names[svm.predict(scaled)].tolist(),
+    "softmax": names[softmax.predict(X)].tolist(),
+    "softmax_probability": softmax.predict_proba(X).max(1).tolist(),
+    "svm": names[svm.predict(X)].tolist(),
+    "svm_score": svm.decision_function(X).max(1).tolist(),
     "kmeans": kmeans.labels_.tolist(),
     "dbscan": DBSCAN(eps=0.5, min_samples=5).fit(X).labels_.tolist(),
     "moons_dbscan": DBSCAN(eps=0.3, min_samples=5).fit(moons).labels_.tolist(),

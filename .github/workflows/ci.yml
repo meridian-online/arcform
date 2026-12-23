@@ -219,7 +219,9 @@ jobs:
   # they share a job that provisions the library once.
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # About 40 minutes with every dependency cached; a pull request that adds one compiles
+    # it again for each set of features below.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -457,6 +459,12 @@ jobs:
       # gives the predictions the step that trained it gave.
       - name: ydf_apply end to end
         run: uv run operators/ydf_apply/test_ydf_apply_e2e.py
+
+      # `linear_train@1` through `arc run`: a softmax regression and a linear SVM trained by
+      # scikit-learn under `uv`, scored by `apply-model` and compared with scikit-learn's
+      # own answers on the iris data.
+      - name: linear_train through arc
+        run: cargo test --workspace --test linear_train -- --include-ignored
 
       # `dlt@1` end to end: the script pages a local three-page API through dlt under
       # `uv`, which the `operators` job has none of. It pins what the stdlib suite cannot

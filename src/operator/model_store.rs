@@ -1,5 +1,5 @@
-//! `model_store@1` (model): keep a model `train-linear-model` made as a folder of files,
-//! and load it back into a table, refusing one that another library or another version of
+//! `model_store@1` (model): keep a model `train-linear-model` or `linear_train` made as a
+//! folder of files, and load it back into a table, refusing one that another library or another version of
 //! it made.
 //!
 //! A store is a folder holding [`MODEL_FILE`], the model table, and [`RECORD_FILE`], which
@@ -229,7 +229,7 @@ impl Operator for ModelStore {
 fn trained_with(conn: &Connection, source: &str, called: &str) -> Result<Trained> {
     let not_a_model = |why: String| {
         failed(format!(
-            "{called} holds no model `train-linear-model` made: {why}"
+            "{called} holds no model `train-linear-model` or `linear_train` made: {why}"
         ))
     };
     let mut statement = conn
@@ -550,7 +550,7 @@ mod tests {
     fn a_model_of_another_library_or_version_is_not_loaded() {
         let bench = Bench::new();
         bench.run(SAVE).unwrap();
-        for (library, version) in [("mlpack", "v2.0.1"), ("duckdb", "v2.0.0")] {
+        for (library, version) in [("stats_duck", "v2.0.1"), ("duckdb", "v2.0.0")] {
             let err = bench.load(library, version).unwrap_err();
             assert!(
                 err.contains("was trained with duckdb v2.0.1")
