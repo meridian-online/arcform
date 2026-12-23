@@ -172,7 +172,8 @@ fn two_classes_train_on_a_table_of_awkward_columns() {
         "CREATE SCHEMA IF NOT EXISTS raw;\n\
          CREATE OR REPLACE TABLE raw.sales AS SELECT i AS id, (i * 37) % 100 AS \"the size\", \
          1000000 + i % 7 AS year, 5 AS same, (i * 37) % 100 >= 50 AS sold FROM range(5000) r(i)\n\
-         UNION ALL SELECT 5000, NULL, 1000000, 5, true;\n",
+         UNION ALL SELECT 5000, NULL, 1000000, 5, true;\n\
+         CREATE OR REPLACE TABLE to_score AS FROM raw.sales;\n",
         &[
             train(
                 "softmax_model",
@@ -185,8 +186,8 @@ fn two_classes_train_on_a_table_of_awkward_columns() {
         ]
         .concat(),
     );
-    p.apply("raw.sales", "softmax_model", "softmax", true);
-    p.apply("raw.sales", "svm_model", "svm", false);
+    p.apply("to_score", "softmax_model", "softmax", true);
+    p.apply("to_score", "svm_model", "svm", false);
     p.ok(&["run"]);
     for name in ["softmax", "svm"] {
         // The two classes meet at 49.5; the penalty lets the boundary sit a little off it.
