@@ -550,6 +550,29 @@ FROM read_parquet('all.parquet');\n",
     for secret in secrets {
         assert!(!logs.contains(secret), "a secret is in a run log");
     }
+
+    // A mistyped folder must not look like an empty one. A bucket has no folders to miss.
+    let mut missing = Protocol::new(&format!(
+        "name: live\nsteps:\n{}",
+        step(
+            "list_missing",
+            "opendal_list",
+            &format!("{folder}/nowhere/"),
+            "missing.parquet",
+            "",
+        )
+    ));
+    for (key, value) in env {
+        missing = missing.env(*key, value);
+    }
+    if base.starts_with("s3://") || base.starts_with("azblob://") {
+        missing.arc(&["run", "--publish"]);
+        assert!(missing.path("missing.parquet").exists());
+    } else {
+        let said = missing.run_fails();
+        assert!(said.contains("nowhere"), "{said}");
+        assert!(!missing.path("missing.parquet").exists());
+    }
 }
 
 #[test]

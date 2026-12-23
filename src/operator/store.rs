@@ -88,6 +88,7 @@ pub(super) struct Store {
     op: &'static str,
     /// `scheme://bucket` or `scheme://server`, for an error.
     at: String,
+    folders: bool,
     // Declared before the runtime, so it is dropped while that still runs.
     client: Client,
     rt: tokio::runtime::Runtime,
@@ -138,7 +139,13 @@ impl Store {
                 Client::Dal(dal.layer(opendal::layers::RetryLayer::new()))
             }
         };
-        Ok(Store { op, at, client, rt })
+        Ok(Store {
+            op,
+            at,
+            folders: has_folders(scheme),
+            client,
+            rt,
+        })
     }
 
     fn failed(&self, doing: &str, path: &str, e: impl std::fmt::Display) -> Error {
@@ -181,7 +188,8 @@ impl Store {
     }
 
     /// Every file whose path starts with `prefix`, in path order. Without `recursive`,
-    /// those in a folder below it are left out.
+    /// those in a folder below it are left out. A folder the store does not have is an
+    /// error; a bucket has no folders, so there the start of a key may match nothing.
     pub(super) fn list(&self, prefix: &str, recursive: bool) -> Result<Vec<Stored>> {
         let mut found: Vec<Stored> = match &self.client {
             Client::Dal(dal) => {
@@ -189,9 +197,18 @@ impl Store {
                     recursive,
                     ..Default::default()
                 };
-                self.rt
+                let entries = self
+                    .rt
                     .block_on(dal.list_options(prefix, options))
-                    .map_err(|e| self.failed("list", prefix, e))?
+                    .map_err(|e| self.failed("list", prefix, e))?;
+                // HDFS, and some FTP servers, answer for a missing folder as for an empty
+                // one.
+                if self.folders && !prefix.is_empty() && entries.is_empty() {
+                    self.rt
+                        .block_on(dal.stat(prefix))
+                        .map_err(|e| self.failed("list", prefix, e))?;
+                }
+                entries
                     .into_iter()
                     .filter(|entry| !entry.metadata().is_dir())
                     .map(|entry| {

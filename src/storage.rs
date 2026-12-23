@@ -1037,7 +1037,12 @@ pub(crate) fn parse_storage_uri(raw: &str) -> std::result::Result<ParsedStorageU
             ),
         ));
     }
-    parse_place(scheme, rest, false)
+    let mut place = parse_place(scheme, rest, false)?;
+    if !place.prefix.is_empty() && !place.prefix.ends_with('/') {
+        place.prefix.push('/');
+        place.canonical_uri.push('/');
+    }
+    Ok(place)
 }
 
 /// The schemes whose URL names a server, `host` or `host:port`, rather than a bucket.
@@ -1049,8 +1054,9 @@ pub(crate) const STORE_SCHEMES: [&str; 11] = [
     "s3", "r2", "gcs", "gs", "azblob", "az", "azure", "ftp", "sftp", "webhdfs", "swebhdfs",
 ];
 
-/// Parse the store URL a step gives, by the rules of [`parse_storage_uri`]. The path of a
-/// [`SERVER_SCHEMES`] URL is counted from the server's root folder.
+/// Parse the store URL a step gives, refusing what [`parse_storage_uri`] refuses. The path
+/// is kept as written: `raw/a.csv` is a file, `raw/` a folder and `raw/2026-` the start of
+/// a key. That of a [`SERVER_SCHEMES`] URL is counted from the server's root folder.
 pub(crate) fn parse_store_url(raw: &str) -> std::result::Result<ParsedStorageUri, StorageError> {
     let scheme = raw.split_once("://").map(|(scheme, _)| scheme);
     let Some(scheme) = scheme.filter(|s| STORE_SCHEMES.contains(s)) else {
@@ -1088,7 +1094,7 @@ fn is_server(authority: &str) -> bool {
 }
 
 /// The part of a storage URI after its scheme: the bucket, or the server when `server`,
-/// and the path below it.
+/// and the path below it, as written.
 fn parse_place(
     scheme: &str,
     rest: &str,
@@ -1133,9 +1139,7 @@ fn parse_place(
     }
 
     let trimmed = raw_prefix.strip_suffix('/').unwrap_or(raw_prefix);
-    let prefix = if trimmed.is_empty() {
-        String::new()
-    } else {
+    if !trimmed.is_empty() {
         for seg in trimmed.split('/') {
             if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
                 return Err(StorageError::new(
@@ -1144,14 +1148,13 @@ fn parse_place(
                 ));
             }
         }
-        format!("{trimmed}/")
-    };
+    }
 
-    let canonical_uri = format!("{scheme}://{bucket}/{prefix}");
+    let canonical_uri = format!("{scheme}://{bucket}/{raw_prefix}");
     Ok(ParsedStorageUri {
         scheme: scheme.to_string(),
         bucket: bucket.to_string(),
-        prefix,
+        prefix: raw_prefix.to_string(),
         canonical_uri,
     })
 }

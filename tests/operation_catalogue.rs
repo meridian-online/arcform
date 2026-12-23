@@ -988,8 +988,14 @@ fn describe_names_what_each_operators_step_reads_and_writes_by_role() {
 
 #[test]
 fn a_fetcher_reads_nothing_and_a_check_or_a_publish_writes_nothing() {
+    let http = arc_json(&["operation", "describe", "http_fetch"]);
+    assert_eq!(
+        roles(&http, "reads"),
+        [entry("body_file", "file", None)],
+        "`http_fetch` reads the file it sends as a request body, and nothing else:\n{http}"
+    );
+    assert_eq!(roles(&http, "writes"), [entry("out", "file", None)]);
     let fetchers = [
-        "http_fetch",
         "html_link_discover",
         "dlt",
         "lake_descriptor",

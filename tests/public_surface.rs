@@ -253,7 +253,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 108] = [
+const MODULE_FILES: [&str; 112] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -356,6 +356,8 @@ const MODULE_FILES: [&str; 108] = [
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
     // Private to the crate: it exports nothing.
     "operator/lake_descriptor.rs",
+    "operator/opendal_list.rs",
+    "operator/opendal_put.rs",
     // `pack_probe`, a test-only operator that requires the packs its `with:` names.
     // Compiled into debug builds only; it exports nothing.
     "operator/pack_probe.rs",
@@ -374,6 +376,7 @@ const MODULE_FILES: [&str; 108] = [
     // `standardise_contact`, names and phone numbers over `human_name` and `phonenumber`.
     // Private to the crate: it exports nothing.
     "operator/standardise_contact.rs",
+    "operator/store.rs",
     "owned_folder.rs",
     "precondition.rs",
     "protocol_files.rs",
@@ -419,6 +422,7 @@ const MODULE_FILES: [&str; 108] = [
     // Local secrets management: service secret declarations, discovery, and DuckDB
     // CREATE TEMP SECRET prelude builder. Private runtime helpers stay pub(crate).
     "secrets.rs",
+    "sftp.rs",
     // The shell every `command:` runs on (brush, pinned) and `arc shell`. Private to
     // the crate.
     "shell.rs",
@@ -433,10 +437,6 @@ const MODULE_FILES: [&str; 108] = [
     // Shared OpenDAL credential/operator builder and `arc storage ls` bridge. Private to
     // the crate.
     "storage.rs",
-    "sftp.rs",
-    "operator/store.rs",
-    "operator/opendal_list.rs",
-    "operator/opendal_put.rs",
     // Subflow protocol resolution, workspace mirroring, transitive hashing, and zero-copy file exchange.
     // Private to the crate.
     "subflow.rs",
