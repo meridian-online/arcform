@@ -9599,20 +9599,23 @@ pub(crate) fn catalogue_listing_text() -> Vec<(&'static str, &'static str)> {
 /// counted by [`duckdb_statement_count`]; and, from [`Statement::parse`], a
 /// DuckDB library that gives no tree.
 pub(crate) fn recognise(sql: &str) -> Result<serde_json::Value> {
-    Ok(match recognise_statement(sql, &|| false)? {
-        Some(read) => {
-            let mut answer = serde_json::json!({
-                "operation": read.long_name,
-                "on": read.on,
-                "arguments": read.arguments,
-            });
-            if !read.reads.is_empty() {
-                answer["reads"] = read.reads.into();
-            }
-            answer
-        }
-        None => serde_json::json!({ "operation": null }),
-    })
+    recognise_statement(sql, &|| false).map(recognised_json)
+}
+
+/// A reading as the JSON object [`recognise`] describes.
+fn recognised_json(read: Option<RecognisedOperation>) -> serde_json::Value {
+    let Some(read) = read else {
+        return serde_json::json!({ "operation": null });
+    };
+    let mut answer = serde_json::json!({
+        "operation": read.long_name,
+        "on": read.on,
+        "arguments": read.arguments,
+    });
+    if !read.reads.is_empty() {
+        answer["reads"] = read.reads.into();
+    }
+    answer
 }
 
 /// The operation a SQL statement is read as, as [`recognise_statement`] gives
@@ -12899,6 +12902,37 @@ pub(crate) fn refused(message: String) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No operation read from SQL today reads a table beside `on`, so the key
+    /// is held here and not through a statement.
+    #[test]
+    fn a_reading_as_json_names_the_other_reads_only_when_there_are_some() {
+        let object = |value: serde_json::Value| value.as_object().unwrap().clone();
+        let mut read = RecognisedOperation {
+            long_name: "join-tables",
+            on: "orders".to_string(),
+            reads: object(serde_json::json!({ "with": "returns" })),
+            arguments: object(serde_json::json!({ "keys": ["id"] })),
+        };
+        assert_eq!(
+            recognised_json(Some(read.clone())),
+            serde_json::json!({
+                "operation": "join-tables",
+                "on": "orders",
+                "reads": { "with": "returns" },
+                "arguments": { "keys": ["id"] },
+            })
+        );
+        read.reads.clear();
+        assert_eq!(
+            recognised_json(Some(read)),
+            serde_json::json!({
+                "operation": "join-tables",
+                "on": "orders",
+                "arguments": { "keys": ["id"] },
+            })
+        );
+    }
 
     /// A `models` that is a file and not a folder is refused when the folder is
     /// made, before any model is written, and the manifest and the file are left
