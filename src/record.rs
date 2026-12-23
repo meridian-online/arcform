@@ -2546,6 +2546,7 @@ const CATALOGUE: &[Operation] = &[
     extension_ops::READ_COLUMNAR_OP,
     extension_ops::PARSE_XML_OP,
     extension_ops::TOKENISE_TEXT_OP,
+    extension_ops::PARSE_ADDRESS_OP,
     sink_ops::WRITE_FILE_OP,
     sink_ops::WRITE_DELIMITED_OP,
     sink_ops::WRITE_JSON_OP,
@@ -13979,7 +13980,7 @@ mod tests {
             }
         }
         assert_eq!(
-            seen, 129,
+            seen, 130,
             "the column arguments the catalogue holds changed"
         );
         let new_ones = |op: &str| -> Vec<String> {
@@ -14032,6 +14033,7 @@ mod tests {
             new_ones(extension_ops::TOKENISE_TEXT),
             ["into", "position_column", "token_column"]
         );
+        assert!(new_ones(extension_ops::PARSE_ADDRESS).is_empty());
         assert!(new_ones(HIDE_COLUMN).is_empty());
         assert!(new_ones(FILL_ROWS).is_empty());
         assert!(new_ones(PATCH_ROWS).is_empty());
