@@ -8,7 +8,8 @@
 //! DuckDB step, which stages that extension. `arc test` against remote connections (an
 //! unfixtured step refused before anything is reached, table fixtures in each file type,
 //! a fixture's `break:` against its control run) is covered in `tests/arc_test.rs`; the
-//! one case added here is a `break:` under a top-level `engine: postgres`.
+//! one case added here is a `break:` under a top-level `engine: postgres`. A real
+//! PostgreSQL and MySQL are reached in `tests/live_services.rs`.
 
 #[allow(dead_code)]
 mod common;
@@ -785,93 +786,4 @@ fn arc_test_refuses_an_unfixtured_step_on_a_declared_connection() {
     );
     assert_untouched(&listener);
     assert!(!calls(&log).contains("ATTACH"), "{}", calls(&log));
-}
-
-// ---------------------------------------------------------------------------------------
-// A live Postgres, on demand
-// ---------------------------------------------------------------------------------------
-
-/// The parts of a `postgresql://user:password@host:port/database` address.
-struct Dsn {
-    user: String,
-    password: String,
-    host: String,
-    port: String,
-    database: String,
-}
-
-fn parse_dsn(dsn: &str) -> Dsn {
-    let usage = "ARC_TEST_PG_DSN must read postgresql://user:password@host:port/database";
-    let rest = dsn
-        .strip_prefix("postgresql://")
-        .or_else(|| dsn.strip_prefix("postgres://"))
-        .expect(usage);
-    let (auth, place) = rest.rsplit_once('@').expect(usage);
-    let (user, password) = auth.split_once(':').expect(usage);
-    let (address, database) = place.split_once('/').expect(usage);
-    let (host, port) = address.rsplit_once(':').expect(usage);
-    Dsn {
-        user: user.into(),
-        password: password.into(),
-        host: host.into(),
-        port: port.into(),
-        database: database.into(),
-    }
-}
-
-// Against a real Postgres: a DuckDB step reads the attached catalogue, and a step on the
-// connection sends its query there verbatim, quotes and all, landing its rows locally.
-// The password never reaches the run log.
-#[test]
-#[ignore = "not run by CI: needs a live Postgres named by ARC_TEST_PG_DSN and DuckDB's postgres extension"]
-fn a_live_postgres_attaches_and_passes_a_query_through() {
-    let dsn = std::env::var("ARC_TEST_PG_DSN")
-        .expect("set ARC_TEST_PG_DSN to postgresql://user:password@host:port/database");
-    let dsn = parse_dsn(&dsn);
-    let p = Protocol::new(&format!(
-        "name: live\ndotenv: [.env]\nconnections:\n  app_db:\n    type: postgres\n    \
-         host: {}\n    port: {}\n    database: {}\n    credentials:\n      \
-         user: ARC_LIVE_PG_USER\n      password: ARC_LIVE_PG_PASSWORD\nsteps:\n  \
-         - name: schemata\n    sql: schemata.sql\n  \
-         - name: greeting\n    sql: greeting.sql\n    connection: app_db\n",
-        dsn.host, dsn.port, dsn.database
-    ));
-    p.write(
-        ".env",
-        &format!(
-            "ARC_LIVE_PG_USER={}\nARC_LIVE_PG_PASSWORD={}\n",
-            dsn.user, dsn.password
-        ),
-    );
-    p.write(
-        "schemata.sql",
-        "CREATE OR REPLACE TABLE schemata AS SELECT count(*) AS n FROM app_db.information_schema.schemata;\n",
-    );
-    p.write(
-        "greeting.sql",
-        "SELECT 'O''Brien' AS name, $$dollar 'quoted'$$ AS note, 1::int4 AS one;\n",
-    );
-    p.run().ok();
-    let greeting = p
-        .arc(
-            &["sql", "query", "SELECT name, note, one FROM greeting"],
-            &[],
-        )
-        .ok();
-    assert_eq!(
-        rows(&greeting.json()),
-        &json!([["O'Brien", "dollar 'quoted'", 1]])
-    );
-    let record = std::fs::read_to_string(
-        std::fs::read_dir(p.dir().join("build/.arcform/runs"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|p| p.extension().is_some_and(|x| x == "json"))
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(
-        !record.contains(&dsn.password),
-        "the password is in the run log"
-    );
 }

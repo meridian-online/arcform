@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 157] = [
+const EXPORTED: [(&str, &str); 159] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -118,6 +118,9 @@ const EXPORTED: [(&str, &str); 157] = [
     ("OutputKind", "record.rs"),
     ("OperationModel", "record.rs"),
     ("operation_model", "record.rs"),
+    // What a SQL statement is read as, for an app that asks as a person types.
+    ("RecognisedOperation", "record.rs"),
+    ("recognise_statement", "record.rs"),
     // Local history: the middle tier between undo and version control, and
     // the checkpointed roads machine edits take through it.
     ("LocalHistory", "history.rs"),
@@ -455,7 +458,7 @@ const MODULE_FILES: [&str; 105] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 108] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 109] = [
     (
         "words.rs",
         "Alias",
@@ -784,6 +787,11 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 108] = [
         "record.rs",
         "RecordedStep",
         &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "record.rs",
+        "RecognisedOperation",
+        &["Debug", "Clone", "PartialEq"],
     ),
     // A request borrows its parts, so it is `Copy`; like a recorded step it is
     // NOT a serde type, since the JSON it holds is the caller's to send.
@@ -2214,6 +2222,9 @@ fn exported_modules_declare_only_contracted_items() {
             "OutputKind",
             "OperationModel",
             "operation_model",
+            // What a SQL statement is read as.
+            "RecognisedOperation",
+            "recognise_statement",
         ]),
         "a `pub` item in `record.rs` is public API once its type is re-exported; \
          use `pub(crate)` unless you mean to promise it"
