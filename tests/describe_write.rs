@@ -153,6 +153,37 @@ fn an_empty_table_has_a_dictionary_and_no_schema() {
     );
 }
 
+// A failure outside FineType's own command is still the step's failure: it is retried, and
+// the failure hook is told which step failed and with what code.
+#[test]
+fn a_schema_that_cannot_be_checked_fails_as_the_step() {
+    if !common::finetype_cli_present() {
+        return;
+    }
+    let dir = protocol("{input: contacts, schema: contacts.json}");
+    let mut spec = manifest("{input: contacts, schema: contacts.json}");
+    spec.push_str(
+        "    retry: {max_attempts: 2, backoff_sec: 0.01}\nhooks:\n  on_failure:\n    name: alert\n    \
+         command: echo \"$ARC_FAILED_STEP $ARC_EXIT_CODE\" > failed.txt\n",
+    );
+    std::fs::write(dir.path().join("arcform.yaml"), spec).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(dir.path())
+        .arg("run")
+        .env(
+            "FINETYPE_DUCKDB_EXT",
+            "/nonexistent/finetype.duckdb_extension",
+        )
+        .output()
+        .expect("spawn arc");
+    assert!(!out.status.success());
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(said.contains("describe_write: "), "{said}");
+    let told = std::fs::read_to_string(dir.path().join("failed.txt")).unwrap();
+    assert_eq!(told.trim(), "describe 1", "{said}");
+    assert!(!dir.path().join("contacts.json").exists());
+}
+
 #[test]
 fn a_description_of_no_column_is_refused() {
     if !common::finetype_cli_present() {

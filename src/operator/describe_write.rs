@@ -174,7 +174,7 @@ impl Operator for DescribeWrite {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = DescribeWriteConfig::parse(with)?;
         for (key, path) in cfg.outputs() {
-            if !resolves_inside_for_replace(ctx.dir, &ctx.dir.join(path))? {
+            if !resolves_inside_for_replace(ctx.dir, &ctx.dir.join(path)).map_err(failed)? {
                 return Err(failed(format!(
                     "`{key}` {path} resolves outside the Protocol folder"
                 )));
@@ -186,7 +186,7 @@ impl Operator for DescribeWrite {
         let mut files: Vec<(&str, String)> = Vec::new();
         let mut said = String::new();
         if let Some(path) = &cfg.lineage {
-            let reading = read_protocol(ctx.dir, &ReadOptions::default())?;
+            let reading = read_protocol(ctx.dir, &ReadOptions::default()).map_err(failed)?;
             files.push((path, json_text(&lineage(&reading))));
         }
         if let Some(input) = &cfg.input {
@@ -197,11 +197,11 @@ impl Operator for DescribeWrite {
             }
             if let Some(path) = &cfg.schema {
                 let (schema, dropped) = hold(table.schema, |candidate| {
-                    let scratch = ScratchDir::new()?;
+                    let scratch = ScratchDir::new().map_err(failed)?;
                     let file = scratch.path().join("schema.json");
-                    std::fs::write(&file, json_text(candidate))?;
+                    std::fs::write(&file, json_text(candidate)).map_err(failed)?;
                     let (schema, name) = &table.located;
-                    inspect::table_report(ctx.db_path, schema, name, &file)
+                    inspect::table_report(ctx.db_path, schema, name, &file).map_err(failed)
                 })?;
                 for line in dropped {
                     said.push_str(&format!("{NAME}: WARNING {input}: {line}\n"));
@@ -326,7 +326,7 @@ fn profile(input: &str, needs_schema: bool, ctx: &OpContext) -> Result<Table> {
         });
     }
 
-    let scratch = ScratchDir::new()?;
+    let scratch = ScratchDir::new().map_err(failed)?;
     let csv = scratch.path().join("table.csv");
     conn.execute_batch(&format!(
         "COPY (SELECT * FROM {quoted}) TO '{}' (FORMAT csv, HEADER)",
