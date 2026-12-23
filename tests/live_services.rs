@@ -237,18 +237,16 @@ fn mysql_is_written_joined_and_queried() {
     );
 }
 
-/// Inserts two documents into the collection named by its first argument, then writes what
-/// the server holds there, a nested field and a total it worked out, to the second.
+/// Inserts the documents in the file named by its first argument into the collection named
+/// by its second, then writes what the server holds there, a nested field and a total it
+/// worked out, to the third.
 const MONGO_SCRIPT: &str = r#"import json, os, sys
 from pymongo import MongoClient
 
-collection, out = sys.argv[1], sys.argv[2]
+source, collection, out = sys.argv[1:]
 client = MongoClient(os.environ["ARC_LIVE_MONGO_URL"], serverSelectionTimeoutMS=10000)
 orders = client["arc_test"][collection]
-orders.insert_many([
-    {"customer": {"name": "Ann"}, "amounts": [10]},
-    {"customer": {"name": "Bo"}, "amounts": [5, 7]},
-])
+orders.insert_many(json.load(open(source)))
 rows = orders.aggregate([
     {"$project": {"_id": 0, "name": "$customer.name", "total": {"$sum": "$amounts"}}},
     {"$sort": {"name": 1}},
@@ -272,8 +270,8 @@ steps:
       script: orders.py
       sha256: {}
       deps: [pymongo==4.20.3]
-      args: [{}, orders.jsonl]
-      reads: []
+      args: [new_orders.json, {}, orders.jsonl]
+      reads: [new_orders.json]
       produces: [orders.jsonl]
   - name: orders
     sql: orders.sql
@@ -286,6 +284,10 @@ steps:
         format!("mongodb://{}:{password}@{at}/", setting("ARC_TEST_USER")),
     );
     p.write("orders.py", MONGO_SCRIPT);
+    p.write(
+        "new_orders.json",
+        r#"[{"customer": {"name": "Ann"}, "amounts": [10]}, {"customer": {"name": "Bo"}, "amounts": [5, 7]}]"#,
+    );
     p.write(
         "orders.sql",
         "CREATE OR REPLACE TABLE orders AS SELECT * FROM read_json('orders.jsonl');\n",
@@ -415,19 +417,26 @@ steps:
 // ---------------------------------------------------------------------------------------
 
 /// A Protocol whose first step sends `sent.csv` to a file server and fetches it back as
-/// `fetched.csv` with `command`, and whose second loads what came back.
-fn a_file_goes_and_comes_back(command: &str, files: &[(&str, &str)], executable: Option<&str>) {
+/// `fetched.csv` with `command`, which calls `tool`, and whose second loads what came back.
+fn a_file_goes_and_comes_back(
+    tool: &str,
+    command: &str,
+    files: &[(&str, &str)],
+    executable: Option<&str>,
+) {
     let p = Protocol::new(&format!(
         "name: live
 steps:
   - name: exchange
-    command: {}
+    command: {command}
     depends_on: [sent.csv]
     produces: [fetched.csv]
+    preconditions:
+      - tool: {{ name: {tool}, contents: true }}
   - name: fetched
     sql: fetched.sql
 ",
-        json!(command)
+        command = json!(command)
     ))
     .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
     .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
@@ -459,6 +468,7 @@ fn ftp_takes_a_file_and_gives_it_back() {
     let url = format!("ftp://{}/{}.csv", address("FTP"), unique("people"));
     let curl = "curl --silent --show-error --fail --max-time 30 --user \"$ARC_LIVE_USER:$ARC_LIVE_PASSWORD\"";
     a_file_goes_and_comes_back(
+        "curl",
         &format!("{curl} --upload-file sent.csv {url} && {curl} --output fetched.csv {url}"),
         &[],
         None,
@@ -475,6 +485,7 @@ fn sftp_takes_a_file_and_gives_it_back() {
     let (host, port) = at.split_once(':').unwrap();
     let name = format!("{}.csv", unique("people"));
     a_file_goes_and_comes_back(
+        "sftp",
         &format!(
             "SSH_ASKPASS=./askpass.sh SSH_ASKPASS_REQUIRE=force sftp -q -F none -P {port} \
              -o BatchMode=no -o PreferredAuthentications=password -o NumberOfPasswordPrompts=1 \
