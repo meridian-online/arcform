@@ -27,6 +27,7 @@ use serde_yaml::Value;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 
+mod archive_create;
 pub(crate) mod bound;
 mod column_transform;
 mod convert_charset;
@@ -34,6 +35,7 @@ pub(crate) mod descriptor_check;
 mod ducklake_publish;
 mod ducklake_write;
 mod encrypt_column;
+mod google_sheets_write;
 mod lake_descriptor;
 #[cfg(debug_assertions)]
 mod pack_probe;
@@ -44,6 +46,8 @@ mod standardise_contact;
 #[cfg(test)]
 mod reference;
 mod run_protocol;
+mod stata_write;
+mod table_cells;
 pub(crate) use run_protocol::RunProtocolConfig;
 #[cfg(test)]
 pub(crate) use run_protocol::test_run_hook;
@@ -295,10 +299,27 @@ pub trait Operator: Sync {
         ExtraConfigHash::None
     }
 
+    /// One read-only `SELECT` giving what the step would write, for an operator that
+    /// writes a file or to another service, or `None` for one with no such query. It
+    /// reads only the step's own input tables, so it can run on a connection shut off
+    /// from files and the network; whatever it needs from the Protocol's folder `dir`
+    /// is read here and written into it.
+    fn preview_sql(&self, _with: &Value, _dir: &Path) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Whether the step publishes what it reads to somewhere other people read it, so a
     /// check on that data has to come before it. See `check::refuse_publish_before_error_check`.
     fn publishes(&self) -> bool {
         false
+    }
+
+    /// Whether asking for the headers of a URL the step writes says if that output has
+    /// changed since. `false` for an address in a web app, whose headers say nothing
+    /// of the data behind it: the step then runs again on its inputs alone, the URLs it
+    /// reads included.
+    fn outputs_have_validators(&self) -> bool {
+        true
     }
 
     /// Whether the step fetches data from the network, so `arc test` must give it a
@@ -354,16 +375,21 @@ static STANDARDISE_CONTACT: standardise_contact::StandardiseContact =
 static PARSE_INTERNATIONAL_ADDRESS: parse_international_address::ParseInternationalAddress =
     parse_international_address::ParseInternationalAddress;
 static RECONCILE: reconcile::Reconcile = reconcile::Reconcile;
+static ARCHIVE_CREATE: archive_create::ArchiveCreate = archive_create::ArchiveCreate;
+static STATA_WRITE: stata_write::StataWrite = stata_write::StataWrite;
+static GOOGLE_SHEETS_WRITE: google_sheets_write::GoogleSheetsWrite =
+    google_sheets_write::GoogleSheetsWrite;
 
 /// The built-in operator catalog: every operator, in every build.
 ///
 /// A transport feature gates only an operator's `run`, never its name, version,
 /// `with:` config or the assets it declares, so a build without the transport still
 /// validates and describes a manifest that names the operator. The ureq-backed ops
-/// (`http_fetch`, `html_link_discover`, and the lake's `ducklake_write` and
-/// `lake_descriptor`) run only under `http-fetch` (enabled via `cli`; a
+/// (`http_fetch`, `html_link_discover`, `google_sheets_write`, and the lake's
+/// `ducklake_write` and `lake_descriptor`) run only under `http-fetch` (enabled via `cli`; a
 /// `default-features = false` library consumer builds without ureq, see Cargo.toml),
-/// and `opendal_fetch` runs only under `opendal` (off by default to keep the single
+/// `stata_write` runs only under `file-writers` (enabled via `cli`), and
+/// `opendal_fetch` runs only under `opendal` (off by default to keep the single
 /// binary lean). Run without its feature, each fails naming the feature it needs:
 /// see [`transport_missing`].
 fn catalog() -> Vec<&'static dyn Operator> {
@@ -392,6 +418,9 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &STANDARDISE_CONTACT,
         &PARSE_INTERNATIONAL_ADDRESS,
         &RECONCILE,
+        &ARCHIVE_CREATE,
+        &STATA_WRITE,
+        &GOOGLE_SHEETS_WRITE,
     ];
     // A test-only operator that requires the packs its `with:` names, so the run's pack
     // handling can be tested end to end with small packs a test makes. Present only in a debug build, and only when the tests ask for it.
@@ -531,7 +560,10 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         | "frictionless_validate"
         | "ducklake_write"
         | "ducklake_publish"
-        | "lake_descriptor" => Some("publish"),
+        | "lake_descriptor"
+        | "archive_create"
+        | "stata_write"
+        | "google_sheets_write" => Some("publish"),
         _ => None,
     }
 }
@@ -1289,6 +1321,39 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             }),
             &["input", "output", "column", "service", "threshold"],
         ),
+        "archive_create" => object(
+            json!({
+                "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string" },
+                    "description": "Files to pack, each a path or a pattern (`*`, `?`, `[a-z]`, and `**` for any depth of folders), relative to the protocol dir. A pattern passes over hidden files and folders, whose names start with `.`, unless it names one itself, and one that matches no file fails the step."
+                },
+                "dest": { "type": "string", "x-kind": "output_path", "pattern": "\\.(zip|tar|tar\\.gz|tgz)$", "description": "Archive to write, relative to the protocol dir. Its ending picks the format: `.zip`, `.tar`, `.tar.gz` or `.tgz`." },
+                "relative_to": { "type": "string", "description": "Folder the names inside the archive start from, which every file must be under. Omit for the protocol dir, so `build/a.csv` is packed as `build/a.csv`." }
+            }),
+            &["files", "dest"],
+        ),
+        "stata_write" => object(
+            json!({
+                "input": { "type": "string", "description": "Table or view in the pipeline database (`table` or `schema.table`). Column names must be ones Stata allows: up to 32 letters, digits and `_`, not starting with a digit." },
+                "dest": { "type": "string", "x-kind": "output_path", "pattern": "\\.dta$", "description": "Stata file to write, ending in `.dta`, relative to the protocol dir." }
+            }),
+            &["input", "dest"],
+        ),
+        "google_sheets_write" => object(
+            json!({
+                "input": { "type": "string", "description": "Table or view in the pipeline database (`table` or `schema.table`)." },
+                "spreadsheet": { "type": "string", "description": "The spreadsheet's id, or its address in the browser. It must exist, and be shared with the service account when the credential is a service account's key." },
+                "sheet": { "type": "string", "description": "Name of the sheet (tab) to write. Everything it holds is replaced; its formatting is kept, apart from date columns, which are set to show dates. It is added when the spreadsheet has none of that name." },
+                "credentials_env": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                    "description": "Environment variable holding the credential, supplied through local secrets management and never stored in `arcform.yaml`: a Google service account's JSON key, or an OAuth access token for the Sheets API, which lasts about an hour."
+                }
+            }),
+            &["input", "spreadsheet", "sheet", "credentials_env"],
+        ),
         _ => return None,
     };
     // Name the schema after the operator so an authoring form can title it.
@@ -1420,6 +1485,17 @@ pub(crate) fn check_with_full(
             })
         }
     }
+}
+
+/// The query [`Operator::preview_sql`] gives for a step of `op_ref`, whose `with`
+/// must pass [`check_with_full`].
+pub(crate) fn preview_sql(op_ref: &str, with: &Json, dir: &Path) -> Result<Option<String>> {
+    let checked = check_with_full(op_ref, with)?;
+    if !checked.valid {
+        let faults: Vec<String> = checked.faults.into_iter().map(|f| f.message).collect();
+        return Err(Error::ManifestValidation(faults.join("; ")));
+    }
+    resolve(op_ref)?.preview_sql(&serde_yaml::to_value(with)?, dir)
 }
 
 /// The keywords [`check_against`] reads, and the ones a schema carries that
@@ -2693,6 +2769,133 @@ const DESCRIBED: &[Described] = &[
         ],
         sources: &["service"],
     },
+    Described {
+        name: "archive_create",
+        stage: crate::words::Stage::Publish,
+        explorer_facing: true,
+        summary: "Packs named or matched files into a zip, tar or gzipped tar archive.",
+        wraps: &[
+            Wraps {
+                id: "zip",
+                name: "zip",
+                url: "https://github.com/zip-rs/zip2",
+                use_: "Writes a zip archive, each file deflated.",
+            },
+            Wraps {
+                id: "tar",
+                name: "tar",
+                url: "https://github.com/alexcrichton/tar-rs",
+                use_: "Writes a tar archive.",
+            },
+            Wraps {
+                id: "flate2",
+                name: "flate2",
+                url: "https://github.com/rust-lang/flate2-rs",
+                use_: "Gzips a tar archive.",
+            },
+        ],
+        example: r#"- name: pack_extracts
+  op: archive_create@1
+  with:
+    files:
+      - build/extracts/*.csv
+      - README.md
+    dest: build/extracts.zip
+"#,
+        reads: &[role(
+            "files",
+            "file",
+            "The files to pack, each named or matched by a pattern, relative to the protocol directory.",
+        )],
+        writes: &[role(
+            "dest",
+            "file",
+            "The archive written, byte for byte the same whenever the files are.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "stata_write",
+        stage: crate::words::Stage::Publish,
+        explorer_facing: true,
+        summary: "Writes a table to a Stata data file.",
+        wraps: &[
+            Wraps {
+                id: "polars-readstat-rs",
+                name: "polars-readstat-rs",
+                url: "https://github.com/jrothbaum/polars_readstat",
+                use_: "Writes the file, in the format Stata 14 and later read.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Reads the table.",
+            },
+        ],
+        example: r#"- name: export_survey
+  op: stata_write@1
+  with:
+    input: survey_clean
+    dest: build/survey.dta
+"#,
+        reads: &[role(
+            "input",
+            "table",
+            "The table or view in the pipeline's database to write, each of whose columns must have a name and type Stata can hold.",
+        )],
+        writes: &[role(
+            "dest",
+            "file",
+            "The Stata file, where missing text becomes empty text, a boolean 0 or 1, and a timestamp is kept to the millisecond, in UTC when it has a time zone.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "google_sheets_write",
+        stage: crate::words::Stage::Publish,
+        explorer_facing: true,
+        summary: "Replaces what a sheet of a Google Sheets spreadsheet holds with a table.",
+        wraps: &[
+            Wraps {
+                id: "google-sheets",
+                name: "Google Sheets API",
+                url: "https://developers.google.com/workspace/sheets/api",
+                use_: "Holds the spreadsheet, and takes the table's cells.",
+            },
+            Wraps {
+                id: "ureq",
+                name: "ureq",
+                url: "https://github.com/algesten/ureq",
+                use_: "The HTTP client that sends the cells.",
+            },
+            Wraps {
+                id: "ring",
+                name: "ring",
+                url: "https://github.com/briansmith/ring",
+                use_: "Signs a service account's request for an access token.",
+            },
+        ],
+        example: r#"- name: share_totals
+  op: google_sheets_write@1
+  with:
+    input: monthly_totals
+    spreadsheet: https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/edit
+    sheet: Totals
+    credentials_env: GOOGLE_SHEETS_KEY
+"#,
+        reads: &[role(
+            "input",
+            "table",
+            "The table or view in the pipeline's database to write.",
+        )],
+        writes: &[role(
+            "spreadsheet",
+            "remote",
+            "The spreadsheet holding the sheet that is replaced, as its id or its address in the browser.",
+        )],
+        sources: &[],
+    },
 ];
 
 /// The summary and the roles of the operator called `op_name`, or `None` for a name
@@ -3414,6 +3617,11 @@ mod with_schema_tests {
                 parse_international_address::ParseInternationalAddressConfig,
             >(),
             "reconcile" => configuration_fields::<reconcile::ReconcileConfig>(),
+            "archive_create" => configuration_fields::<archive_create::ArchiveCreateConfig>(),
+            "stata_write" => configuration_fields::<stata_write::StataWriteConfig>(),
+            "google_sheets_write" => {
+                configuration_fields::<google_sheets_write::GoogleSheetsWriteConfig>()
+            }
             other => panic!(
                 "operator `{other}` is in the catalogue, but configuration_fields_of does \
                  not name its configuration struct — add it there"
@@ -3662,6 +3870,8 @@ mod with_schema_tests {
                     "https://probe.example/".to_string(),
                     format!("probe.{key}"),
                     format!("./probe_{key}"),
+                    format!("probe_{key}.zip"),
+                    format!("probe_{key}.dta"),
                 ];
                 let Some(pattern) = prop["pattern"].as_str() else {
                     return json!(candidates[0]);
@@ -4200,6 +4410,20 @@ mod with_schema_tests {
         assert!(faults.is_empty(), "{faults:?}");
     }
 
+    /// Without its output probed, a step passes over a change someone else made there, so
+    /// the one operator that goes without is named.
+    #[test]
+    fn only_a_google_sheet_is_an_address_whose_headers_say_nothing() {
+        for op in catalog() {
+            assert_eq!(
+                op.outputs_have_validators(),
+                op.name() != "google_sheets_write",
+                "{}",
+                op.name()
+            );
+        }
+    }
+
     /// Every name `assets()` records comes from a key the description lists in the
     /// same direction, with the kind the role states or any kind for `any`; and every
     /// role other than a column is one `assets()` records from when it is set. Read on
@@ -4207,7 +4431,8 @@ mod with_schema_tests {
     /// load admits, so each optional role is read set and unset, and `archive_extract`
     /// with `members` and with `pattern`. A file recorded under the directory a
     /// `directory` role names counts as that role: `archive_extract`'s `dest` with
-    /// `members` set.
+    /// `members` set. A sheet counts as the spreadsheet a `remote` role names:
+    /// `google_sheets_write`'s `spreadsheet`.
     #[test]
     fn every_operators_roles_are_the_keys_its_assets_record_from() {
         let mut faults = Vec::new();
@@ -4252,6 +4477,9 @@ mod with_schema_tests {
                                             "{}/",
                                             value.trim_end_matches('/')
                                         )))
+                                    || (role_kind == "remote"
+                                        && kind == "remote"
+                                        && name.contains(&format!("/{value}/edit#")))
                             }
                             Json::Array(values) => kind_holds && values.iter().any(|v| v == name),
                             Json::Object(map) => kind_holds && map.values().any(|v| v == name),
@@ -5950,6 +6178,9 @@ ap.add_argument("--nowhere", default=NOWHERE)
                 read_as::<parse_international_address::ParseInternationalAddressConfig>(with)
             }
             "reconcile" => read_as::<reconcile::ReconcileConfig>(with),
+            "archive_create" => read_as::<archive_create::ArchiveCreateConfig>(with),
+            "stata_write" => read_as::<stata_write::StataWriteConfig>(with),
+            "google_sheets_write" => read_as::<google_sheets_write::GoogleSheetsWriteConfig>(with),
             other => panic!(
                 "operator `{other}` is in the catalogue, but configured does not name its \
                  configuration struct — add it there"
@@ -6179,6 +6410,9 @@ ap.add_argument("--nowhere", default=NOWHERE)
                 parse_international_address::plan(&with).map_err(refused)?
             }
             "reconcile" => reconcile::plan(&with).map_err(refused)?,
+            "archive_create" => archive_create::plan(&with).map_err(refused)?,
+            "stata_write" => stata_write::plan(&with).map_err(refused)?,
+            "google_sheets_write" => google_sheets_write::plan(&with).map_err(refused)?,
             other => panic!(
                 "operator `{other}` is in the catalogue, but plan_of does not build its plan \
                  — add it there"
