@@ -77,7 +77,9 @@ fn below_folder<'p>(pattern: &'p [&'p str], folder: &[&str], rests: &mut Vec<&'p
         return;
     };
     let Some((name, below)) = folder.split_first() else {
-        rests.push(pattern);
+        if !rests.contains(&pattern) {
+            rests.push(pattern);
+        }
         return;
     };
     if *head == "**" {
@@ -367,6 +369,18 @@ impl Operator for ArchiveCreate {
         }
         assets.record_produces(cfg.dest, AssetKind::File);
         Ok(assets)
+    }
+
+    /// The engine does not see the files a wildcard misses either, so a step that ran
+    /// before an input was given would be skipped rather than refused.
+    fn stale_for_inputs(
+        &self,
+        with: &Value,
+        dir: &Path,
+        inputs: &IndexMap<String, InputSpec>,
+    ) -> bool {
+        ArchiveCreateConfig::parse(with)
+            .is_ok_and(|cfg| cfg.check_no_input_is_missed(dir, inputs).is_err())
     }
 
     /// The names the archive would hold and the size of each file, read from the folder.

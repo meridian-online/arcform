@@ -123,6 +123,42 @@ fn an_archive_holds_the_files_an_earlier_step_wrote() {
     assert_eq!(std::fs::read(dir.join("sent/all.zip")).unwrap(), last);
 }
 
+#[cfg(unix)]
+fn run_with_parts(dir: &Path, parts: &Path) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(dir)
+        .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+        .args(["run", "--input"])
+        .arg(format!("parts={}", parts.display()))
+        .output()
+        .unwrap()
+}
+
+/// A wildcard does not see the files behind the link, nor does the hash that lets the
+/// step be skipped, so a folder first given on a later run must still be refused.
+#[cfg(unix)]
+#[test]
+fn a_folder_given_after_the_archive_was_made_is_not_left_out_unsaid() {
+    let dir = protocol(
+        "  - name: pack\n    op: archive_create@1\n    with:\n      \
+         files: ['data/**']\n      dest: sent/all.zip\n\
+         inputs:\n  parts:\n    path: data/parts/\n    kind: directory\n    \
+         required: false\n",
+    );
+    let dir = dir.path();
+    std::fs::create_dir(dir.join("data")).unwrap();
+    std::fs::write(dir.join("data/notes.txt"), "as sent").unwrap();
+    assert_eq!(step_outcome(&arc_run(dir), "pack"), "ran");
+    assert_eq!(step_outcome(&arc_run(dir), "pack"), "skip: hash_clean");
+
+    let given = tempfile::tempdir().unwrap();
+    std::fs::write(given.path().join("a.csv"), "id\n1\n").unwrap();
+    let out = run_with_parts(dir, given.path());
+    assert!(!out.status.success(), "{out:?}");
+    let said = [out.stdout, out.stderr].map(|text| String::from_utf8(text).unwrap());
+    assert!(strip_ansi(&said.concat()).contains("add `data/parts/**` to `files`"));
+}
+
 /// A folder given with `--input` is a symbolic link arc made, so its files are outside
 /// the Protocol's folder. The same link made by anyone else is refused.
 #[cfg(unix)]
@@ -138,13 +174,7 @@ fn an_archive_holds_the_files_of_a_folder_given_to_the_run() {
     std::fs::write(given.path().join("a.csv"), "id\n1\n").unwrap();
     std::fs::write(given.path().join("b.txt"), "not matched").unwrap();
     let run = || {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
-            .current_dir(dir)
-            .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
-            .args(["run", "--input"])
-            .arg(format!("parts={}", given.path().display()))
-            .output()
-            .unwrap();
+        let out = run_with_parts(dir, given.path());
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };

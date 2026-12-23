@@ -297,6 +297,17 @@ pub trait Operator: Sync {
         self.always_runs()
     }
 
+    /// Whether a step whose hashes all match has to run again for what `inputs` arc linked
+    /// into the run's folder `dir`, which neither its `with:` nor its reads show.
+    fn stale_for_inputs(
+        &self,
+        _with: &Value,
+        _dir: &Path,
+        _inputs: &indexmap::IndexMap<String, crate::manifest::InputSpec>,
+    ) -> bool {
+        false
+    }
+
     /// Additional staleness digest beyond `op` and serialized `with:`, resolved against `source_dir`.
     fn extra_config_hash(&self, _with: &Value, _source_dir: &Path) -> ExtraConfigHash {
         ExtraConfigHash::None

@@ -4989,7 +4989,7 @@ fn is_hash_stale(
                 return Ok(HashCheck::Stale); // Previously failed.
             }
 
-            let config_stale = if step.op.is_some() {
+            let config_stale = if let Some(op) = step.op.as_deref() {
                 // Op step — config hash (operator ref + serialized `with:` + extra config hash).
                 // `None` (`AlwaysStale`) forces unconditional staleness.
                 let hash = op_config_hash(step, source_dir);
@@ -4997,7 +4997,10 @@ fn is_hash_stale(
                 if let Some(cache) = op_config_hashes {
                     cache.insert(step.name.clone(), hash);
                 }
+                let with = step.with.as_ref().unwrap_or(&serde_yaml::Value::Null);
                 stale
+                    || operator::resolve(op)
+                        .is_ok_and(|o| o.stale_for_inputs(with, dir, &manifest.inputs))
             } else if step.command.is_some() {
                 // Command step — the command line itself. See `command_config_hash`
                 // for why the first run after this landed re-runs each one once.
