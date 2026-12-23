@@ -1,0 +1,4 @@
+#!/bin/bash
+export DOCKER_HOST=unix:///work/native-ml/colima/mlproof/docker.sock
+n=$1; shift; docker rm -f $n >/dev/null 2>&1
+exec docker run --platform linux/amd64 -e QEMU_CPU=${CPU:-Nehalem} --name $n -v /work/native-ml:/w -v mlproof-build:/build debian:trixie bash -c "$*"

@@ -1,0 +1,5 @@
+#!/bin/bash
+# d NAME JOBS CMD: run CMD in a container
+export DOCKER_HOST=unix:///work/native-ml/colima/mlproof/docker.sock
+n=$1; shift; docker rm -f $n >/dev/null 2>&1
+exec docker run --name $n -v /work/native-ml:/w -v mlproof-build:/build -e ML_PROOF=/w -e CARGO_HOME=/build/cargo -e CARGO_TARGET_DIR=/build/target mlproof bash -c "$*"

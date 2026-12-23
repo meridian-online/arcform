@@ -1,0 +1,8 @@
+#!/bin/bash
+# clang from Xcode 27 lists SDKSettings.json as a dependency, which Bazel 7 refuses.
+/usr/bin/clang "$@" || exit $?
+prev=
+for a in "$@"; do
+  if [ "$prev" = "-MF" ] && [ -f "$a" ]; then /usr/bin/sed -i '' 's#[^ ]*/SDKSettings\.json##' "$a"; fi
+  prev=$a
+done
