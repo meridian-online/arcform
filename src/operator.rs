@@ -15405,6 +15405,23 @@ mod tests {
     }
 
     #[test]
+    fn hmm_accepts_the_values_at_each_limit() {
+        for extra in [
+            "{states: 1, restarts: 1, iterations: 1, seed: 4294967295}",
+            "seed: 0",
+            "emissions: categorical",
+            "{emissions: poisson, values: [x, y]}",
+            "{emissions: gaussian, covariance: tied, values: [x, y]}",
+            "covariance: diag",
+            "sequence: row",
+        ] {
+            if let Err(err) = assets_for("hmm", Some(&hmm_with(extra))) {
+                panic!("{extra}: {err}");
+            }
+        }
+    }
+
+    #[test]
     fn hmm_writes_only_inside_the_protocol_and_never_over_what_it_reads_or_writes() {
         for key in ["out", "parameters", "log_likelihoods"] {
             for path in ["../o", "/tmp/o", "build/../..", "./build/in.parquet"] {
@@ -15416,6 +15433,19 @@ mod tests {
             let with = hmm_with(&format!("{key}: ./build/out.parquet"));
             assert!(assets_for("hmm", Some(&with)).is_err(), "{key}");
         }
+    }
+
+    /// `run` checks the step itself, rather than trusting that loading the manifest did.
+    #[test]
+    fn hmm_run_refuses_a_bad_step_before_a_folder_is_made() {
+        let protocol = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let err = Hmm
+            .run(&hmm_with("states: 0"), &test_ctx(protocol.path(), &env))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`states: 0` must be at least 1"), "{err}");
+        assert!(!protocol.path().join("build").exists());
     }
 
     /// As for `ydf`: refused before a folder is made or `uv` starts.
