@@ -154,7 +154,7 @@ fn an_archive_holds_the_files_of_a_folder_given_to_the_run() {
     assert_eq!(step_outcome(&run(), "pack"), "ran");
     let mut zip =
         zip::ZipArchive::new(std::fs::File::open(dir.join("sent/all.zip")).unwrap()).unwrap();
-    assert_eq!(zip.file_names().collect::<Vec<_>>(), ["a.csv"]);
+    assert_eq!(zip.len(), 1);
     let packed = std::io::read_to_string(zip.by_name("a.csv").unwrap()).unwrap();
     assert_eq!(packed, "id\n2\n");
 
