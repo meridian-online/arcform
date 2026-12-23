@@ -166,7 +166,7 @@ fn name_parts(raw: Option<&str>) -> Vec<duckdb::types::Value> {
         return vec![duckdb::types::Value::Null; NAME_PARTS.len()];
     };
     vec![
-        text(name.honorific_prefix()),
+        text(name.honorific_prefix().map(one_case_title)),
         text(name.given_name()),
         text(name.middle_name()),
         text(Some(name.surname())),
@@ -179,6 +179,32 @@ fn name_parts(raw: Option<&str>) -> Vec<duckdb::types::Value> {
         ),
         text(Some(name.display_full())),
     ]
+}
+
+/// `title` with each abbreviation written in capitals or small letters, such as `DR.`, as
+/// `Dr.`. The crate does this for `DR` but keeps a title with a full stop as it was written.
+fn one_case_title(title: &str) -> String {
+    let word = |word: &str| match word.strip_suffix('.') {
+        Some(letters)
+            if letters.len() > 1
+                && letters.chars().all(|c| c.is_ascii_alphabetic())
+                && (letters == letters.to_ascii_uppercase()
+                    || letters == letters.to_ascii_lowercase()) =>
+        {
+            let (first, rest) = letters.split_at(1);
+            format!(
+                "{}{}.",
+                first.to_ascii_uppercase(),
+                rest.to_ascii_lowercase()
+            )
+        }
+        _ => word.to_string(),
+    };
+    title
+        .split_whitespace()
+        .map(word)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A phone number's parts in the order of [`PHONE_PARTS`]. A number that cannot be read is
@@ -410,6 +436,21 @@ mod tests {
                 .unwrap(),
             "false"
         );
+    }
+
+    #[test]
+    fn a_title_is_written_one_way_whatever_case_it_came_in() {
+        for (given, written) in [
+            ("DR.", "Dr."),
+            ("dr.", "Dr."),
+            ("Dr.", "Dr."),
+            ("LT. COL.", "Lt. Col."),
+            ("LtCol.", "LtCol."),
+            ("H.E.", "H.E."),
+            ("Miss", "Miss"),
+        ] {
+            assert_eq!(one_case_title(given), written);
+        }
     }
 
     /// Each number's first digits are the national prefix of the region the step names.

@@ -16,7 +16,7 @@ This installs a release build for macOS (Apple silicon and Intel) or Linux (x86_
 cargo install arcform --locked --features mcp,bundled-duckdb,opendal
 ```
 
-From a checkout of this repository, build the same binary into `target/release/arc`:
+From a checkout of this repository, with `make` and a C compiler installed, build what a release ships, `parse_international_address` included, into `target/release/arc`:
 
 ```sh
 cargo build --release --locked --features mcp,bundled-duckdb,opendal,libpostal
