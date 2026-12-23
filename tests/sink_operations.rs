@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
-use arcform::spec::{OperationRequest, OutputKind, operation_model};
+use arcform::spec::{OperationModel, OperationRequest, OutputKind, operation_model};
 use serde_json::{Value, json};
 
 mod common;
@@ -631,26 +631,28 @@ fn an_export_whose_step_was_removed_is_still_copied() {
     assert!(printed.contains("Passed rereads"), "{printed}");
 }
 
+/// What arc makes of `operation` on the table `orders`.
+fn model(operation: &str, arguments: Value) -> OperationModel {
+    operation_model(&OperationRequest {
+        long_name: operation,
+        on: Some("orders"),
+        reads: &serde_json::Map::new(),
+        name: "out",
+        arguments: arguments.as_object().unwrap(),
+        description: None,
+        stage: None,
+        group: None,
+        tags: &[],
+        secrets: &[],
+    })
+    .unwrap_or_else(|e| panic!("{operation} {arguments}: {e}"))
+}
+
 /// What each operation declares it writes, and that its preview gives the rows it
 /// writes and touches no disk.
 #[test]
 fn each_operation_declares_its_output_and_previews_its_rows() {
     let protocol = Protocol::new();
-    let model = |operation: &str, arguments: Value| {
-        operation_model(&OperationRequest {
-            long_name: operation,
-            on: Some("orders"),
-            reads: &serde_json::Map::new(),
-            name: "out",
-            arguments: arguments.as_object().unwrap(),
-            description: None,
-            stage: None,
-            group: None,
-            tags: &[],
-            secrets: &[],
-        })
-        .unwrap_or_else(|e| panic!("{operation} {arguments}: {e}"))
-    };
     for (operation, arguments, kind) in [
         ("write-file", json!({ "path": "p.csv" }), OutputKind::File),
         (
@@ -869,20 +871,20 @@ fn live_write_columnar_replaces_its_iceberg_and_delta_tables() {
     }
 }
 
-/// What an operation whose format an extension writes would write, read without writing:
-/// the preview runs with every file and the network shut off.
-fn preview(protocol: &Protocol, extension: &str, operation: &str, arguments: Value) -> String {
-    let sql = model(operation, arguments)
+/// What an operation whose format an extension writes would write, read
+/// without writing: the preview runs with every file and the network shut off, and
+/// leaves the Protocol's folder as it was.
+fn preview(protocol: &Protocol, extension: &str, operation: &str, arguments: &Value) -> String {
+    let before = partition_names(protocol, ".");
+    let table = protocol.text("models/01_orders.sql");
+    let sql = model(operation, arguments.clone())
         .preview_sql
         .expect("a preview query");
-    protocol.query(&format!(
-        "LOAD {extension}; {ORDERS} SET enable_external_access = false; {sql}"
-    ))
-}
-
-/// Everything in the Protocol's folder, which a preview leaves as it was.
-fn listing(protocol: &Protocol) -> Vec<String> {
-    partition_names(protocol, ".")
+    let rows = protocol.query(&format!(
+        "LOAD {extension}; {table} SET enable_external_access = false; {sql}"
+    ));
+    assert_eq!(partition_names(protocol, "."), before, "{operation}");
+    rows
 }
 
 #[test]
@@ -890,10 +892,8 @@ fn listing(protocol: &Protocol) -> Vec<String> {
 fn live_write_xlsx_writes_a_workbook_that_reads_back() {
     ensure_extensions();
     let protocol = Protocol::new();
-    let before = listing(&protocol);
     let arguments = json!({ "path": "out/a.xlsx", "sheet": "O'Brien & co" });
-    assert!(preview(&protocol, "excel", "write-xlsx", arguments.clone()).contains("café's"));
-    assert_eq!(listing(&protocol), before);
+    assert!(preview(&protocol, "excel", "write-xlsx", &arguments).contains("café's"));
 
     let recorded = protocol.record("write-xlsx", "book", arguments);
     assert_eq!(recorded["extensions"], json!(["excel"]));
@@ -932,10 +932,8 @@ fn live_write_xlsx_writes_a_workbook_that_reads_back() {
 fn live_write_xml_writes_rows_that_read_back() {
     ensure_extensions();
     let protocol = Protocol::new();
-    let before = listing(&protocol);
     let arguments = json!({ "path": "out/a.xml", "root": "orders", "row": "order" });
-    let previewed = preview(&protocol, "webbed", "write-xml", arguments.clone());
-    assert_eq!(listing(&protocol), before);
+    let previewed = preview(&protocol, "webbed", "write-xml", &arguments);
 
     let recorded = protocol.record("write-xml", "x", arguments);
     assert_eq!(recorded["extensions"], json!(["webbed"]));
@@ -967,11 +965,9 @@ fn live_write_html_table_writes_a_table_that_reads_back() {
         "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES \
          (1, 'a <b> & \"c\"'), (2, NULL), (3, 'd')) t(id, \"the <name>\");\n",
     );
-    protocol.record(
-        "write-html-table",
-        "page",
-        json!({ "path": "out/a.html", "title": "Q1 & Q2 'orders'" }),
-    );
+    let page = json!({ "path": "out/a.html", "title": "Q1 & Q2 'orders'" });
+    assert!(preview(&protocol, "webbed", "write-html-table", &page).contains("a &lt;b&gt;"));
+    protocol.record("write-html-table", "page", page);
     protocol.record(
         "write-html-table",
         "fragment",
@@ -1027,6 +1023,14 @@ fn live_write_feed_writes_rss_and_atom_items_that_read_back() {
         all.extend(more.as_object().unwrap().clone());
         Value::Object(all)
     };
+    for format in ["rss", "atom"] {
+        let arguments = with(json!({ "path": "out/feed.xml", "format": format }));
+        let previewed = preview(&protocol, "webbed", "write-feed", &arguments);
+        assert!(
+            previewed.contains("Fish &amp; &lt;chips&gt;"),
+            "{previewed}"
+        );
+    }
     let recorded = protocol.record("write-feed", "rss", with(json!({ "path": "out/rss.xml" })));
     assert_eq!(recorded["extensions"], json!(["webbed"]));
     protocol.record(
@@ -1103,6 +1107,8 @@ fn live_write_map_writes_each_format_that_reads_back() {
         if ending == "gdb" {
             arguments["geometry_type"] = json!("POINT");
         }
+        let previewed = preview(&protocol, "spatial", "write-map", &arguments);
+        assert!(previewed.contains("151.25"), "{ending}: {previewed}");
         let recorded = protocol.record("write-map", &format!("to_{ending}"), arguments);
         assert_eq!(recorded["extensions"], json!(["spatial"]));
         let kind = if ending == "gdb" { "directory" } else { "file" };
