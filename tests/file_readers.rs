@@ -566,6 +566,13 @@ fn evtx_read_refuses_a_damaged_log_and_skips_the_part_when_asked() {
             "names or templates loops",
             "0",
         ),
+        // The chunk's last event number, set to that of its first event.
+        (
+            "last number",
+            with(CHUNK + 32, &log[CHUNK + 512 + 8..][..8]),
+            "does not match its checksum",
+            "4",
+        ),
         // The time of the last event, which reads as another time.
         (
             "a value",
@@ -597,10 +604,10 @@ fn evtx_read_refuses_a_damaged_log_and_skips_the_part_when_asked() {
 
 /// The crate panics on a binary value longer than the chunk, which loses that event alone.
 #[test]
-fn evtx_read_keeps_the_events_before_one_that_stops_the_reader() {
+fn evtx_read_leaves_out_only_the_event_that_stops_the_reader() {
     let mut log = std::fs::read(fixtures().join("new-user-security.evtx")).unwrap();
-    // The last event's first value: its size, then its type, here binary.
-    log[4096 + 5528 + 42..][..3].copy_from_slice(&[0xff, 0xff, 0x0e]);
+    // The third event's first value: its size, then its type, here binary.
+    log[4096 + 5064 + 42..][..3].copy_from_slice(&[0xff, 0xff, 0x0e]);
     let protocol = Protocol::operator(
         "evtx_read",
         &json!({"path": "raw/log.evtx", "output": "events", "on_error": "skip"}),
