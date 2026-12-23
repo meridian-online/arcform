@@ -105,6 +105,14 @@ pub(crate) fn write_beside(
     let mut part = dest.as_os_str().to_os_string();
     part.push(".part");
     let part = PathBuf::from(part);
+    // A symbolic link left at this name would carry the write out of the Protocol's
+    // folder, so whatever is there goes, and the file is made new, which follows no link.
+    let _ = std::fs::remove_file(&part);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)
+        .map_err(|e| failed(op, format!("make {}: {e}", part.display())))?;
     let done = write(&part).and_then(|()| {
         std::fs::rename(&part, dest)
             .map_err(|e| failed(op, format!("write {}: {e}", dest.display())))
@@ -271,7 +279,9 @@ fn cell_sql(column: &Column) -> String {
         ),
         Kind::Timestamp => (
             format!("isfinite({c})"),
-            format!("CAST(floor(epoch_us({c}) / 1000) AS BIGINT)"),
+            // Whole-number division, rounded down by hand before 1970: `/` divides as
+            // doubles, which moves 9999-12-31 23:59:59.999999 into the next year.
+            format!("epoch_us({c}) // 1000 - CASE WHEN epoch_us({c}) % 1000 < 0 THEN 1 ELSE 0 END"),
             "holds an infinite timestamp",
         ),
     };
@@ -335,6 +345,13 @@ mod tests {
             ]
         );
         assert_eq!(rows[1], vec![Cell::Missing; 7]);
+    }
+
+    /// Past 2255 a timestamp's microseconds are more than a double counts one by one.
+    #[test]
+    fn the_last_moment_of_a_far_year_stays_in_it() {
+        let (_, rows) = read("SELECT TIMESTAMP '9999-12-31 23:59:59.999999' AS t").unwrap();
+        assert_eq!(rows[0], [Cell::Whole(253_402_300_799_999)]);
     }
 
     /// The scale is far past what a double can count in, though the digits are few.
@@ -421,5 +438,26 @@ mod tests {
         assert!(ready_dest("op", dir.path(), "out/a.zip").is_err());
         assert!(ready_dest("op", dir.path(), "made/here/a.zip").is_ok());
         assert!(dir.path().join("made/here").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_file_written_beside_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("kept.txt");
+        std::fs::write(&kept, "kept").unwrap();
+        let dest = dir.path().join("a.zip");
+        std::os::unix::fs::symlink(&kept, dir.path().join("a.zip.part")).unwrap();
+
+        write_beside("op", &dest, |part| {
+            std::fs::write(part, "new").map_err(|e| failed("op", e.to_string()))
+        })
+        .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "kept");
+        assert!(!dest.is_symlink());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+        assert!(!dir.path().join("a.zip.part").exists());
     }
 }
