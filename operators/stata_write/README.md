@@ -23,24 +23,24 @@ The table is held in memory while it is written.
 
 <!-- Generated from arc's operator catalogue (src/operator.rs). Edit it there, then run `ARC_UPDATE_READMES=1 cargo test --lib operator::reference`. -->
 
-Writes a table to a Stata data file (.dta).
+Writes a table to a Stata data file.
 
 ### What it wraps
 
-- [polars-readstat-rs](https://github.com/jrothbaum/polars_readstat): Writes the `.dta` file, in the format Stata 14 and later read.
+- [polars-readstat-rs](https://github.com/jrothbaum/polars_readstat): Writes the file, in the format Stata 14 and later read.
 - [DuckDB](https://duckdb.org): Reads the table.
 
 ### Reads
 
 | Key | Names | Required | Description |
 |---|---|---|---|
-| `input` | table | yes | The table or view in the pipeline's database to write. A column whose name or type Stata cannot hold fails the step, naming the column. |
+| `input` | table | yes | The table or view in the pipeline's database to write, each of whose columns must have a name and type Stata can hold. |
 
 ### Writes
 
 | Key | Names | Required | Description |
 |---|---|---|---|
-| `dest` | file | yes | The Stata file. Stata has no missing text, so a missing value in a text column is written as empty text; a boolean is written as 0 or 1, and a timestamp to the millisecond, in UTC when it has a time zone. |
+| `dest` | file | yes | The Stata file, where missing text becomes empty text, a boolean 0 or 1, and a timestamp is kept to the millisecond, in UTC when it has a time zone. |
 
 ### Example step
 

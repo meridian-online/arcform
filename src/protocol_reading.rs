@@ -123,7 +123,9 @@ pub struct OperatorRole {
     /// The `with:` key (or dotted path into a list or object, such as `inputs.path`
     /// or `tables.from`).
     pub name: String,
-    /// Asset kind: `"file"`, `"directory"`, `"pattern"`, `"table"`, `"column"`, or `"any"`.
+    /// Asset kind: `"file"`, `"directory"`, `"pattern"`, `"table"`, `"remote"`,
+    /// `"column"`, or `"any"`. A `"remote"` role's value may be a short form of the
+    /// asset's name, as a spreadsheet's id is: [`check_operator_with`] gives the name.
     pub kind: String,
     /// Whether the role takes a list rather than a single value.
     pub list: bool,

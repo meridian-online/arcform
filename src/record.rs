@@ -1113,8 +1113,8 @@ pub(crate) struct Role {
     /// The role's name, unique among what the step reads, and among what it
     /// writes. An operator's is the `with:` key it is set under.
     pub(crate) name: &'static str,
-    /// What kind of thing fills it: `table`, `file`, `directory` or `pattern`,
-    /// the kinds of asset arc records; `column`; or `any`, for a role whose kind
+    /// What kind of thing fills it: `table`, `file`, `directory`, `pattern` or
+    /// `remote`, the kinds of asset arc records; `column`; or `any`, for a role whose kind
     /// each value decides by how its name is written.
     pub(crate) kind: &'static str,
     /// Whether it is filled by a list of values rather than by one.

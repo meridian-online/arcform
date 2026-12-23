@@ -2518,13 +2518,13 @@ const DESCRIBED: &[Described] = &[
         name: "stata_write",
         stage: crate::words::Stage::Publish,
         explorer_facing: true,
-        summary: "Writes a table to a Stata data file (.dta).",
+        summary: "Writes a table to a Stata data file.",
         wraps: &[
             Wraps {
                 id: "polars-readstat-rs",
                 name: "polars-readstat-rs",
                 url: "https://github.com/jrothbaum/polars_readstat",
-                use_: "Writes the `.dta` file, in the format Stata 14 and later read.",
+                use_: "Writes the file, in the format Stata 14 and later read.",
             },
             Wraps {
                 id: "duckdb",
@@ -2542,12 +2542,12 @@ const DESCRIBED: &[Described] = &[
         reads: &[role(
             "input",
             "table",
-            "The table or view in the pipeline's database to write. A column whose name or type Stata cannot hold fails the step, naming the column.",
+            "The table or view in the pipeline's database to write, each of whose columns must have a name and type Stata can hold.",
         )],
         writes: &[role(
             "dest",
             "file",
-            "The Stata file. Stata has no missing text, so a missing value in a text column is written as empty text; a boolean is written as 0 or 1, and a timestamp to the millisecond, in UTC when it has a time zone.",
+            "The Stata file, where missing text becomes empty text, a boolean 0 or 1, and a timestamp is kept to the millisecond, in UTC when it has a time zone.",
         )],
         sources: &[],
     },
