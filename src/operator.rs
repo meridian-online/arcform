@@ -1121,7 +1121,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                     "type": "string",
                     "enum": ["fail", "skip"],
                     "default": "fail",
-                    "description": "What to do with an event that cannot be read: `fail` the step, or `skip` it, counting those left out in the step's output."
+                    "description": "What to do with a part of the log that cannot be read: `fail` the step, or `skip` it, counting the parts left out in the step's output."
                 }
             }),
             &["path", "output"],

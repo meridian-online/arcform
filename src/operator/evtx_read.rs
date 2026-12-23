@@ -22,7 +22,7 @@ pub(crate) struct EvtxReadConfig {
     pub(crate) path: String,
     /// Destination table created or replaced in the pipeline database.
     pub(crate) output: String,
-    /// What to do with an event that cannot be read. Default: `fail`.
+    /// What to do with a part of the log that cannot be read. Default: `fail`.
     #[serde(default)]
     pub(crate) on_error: OnError,
 }
@@ -74,6 +74,7 @@ impl Operator for EvtxRead {
 
 #[cfg(feature = "file-readers")]
 mod read {
+    use std::borrow::Cow;
     use std::collections::HashSet;
     use std::fs::File;
     use std::io::{BufReader, Read};
@@ -81,9 +82,11 @@ mod read {
     use std::sync::Arc;
 
     use duckdb::types::{TimeUnit, Value};
-    use evtx::{EvtxChunkData, ParserSettings};
-    use quick_xml::Reader;
-    use quick_xml::events::{BytesStart, Event};
+    use evtx::binxml::name::BinXmlName;
+    use evtx::binxml::value_variant::BinXmlValue;
+    use evtx::err::{SerializationError, SerializationResult};
+    use evtx::model::xml::{BinXmlPI, XmlElement};
+    use evtx::{BinXmlOutput, EvtxChunkData, ParserSettings};
     use serde_json::{Map, Value as Json};
 
     use super::super::table_load::{Column, Loader, OnError, failed, no_panic, step_output, text};
@@ -100,25 +103,17 @@ mod read {
     /// An event's marker, size, number and time, and its size again.
     const SMALLEST_EVENT: usize = 28;
 
-    /// Refuse a chunk whose events or tables do not lead on, which the crate would follow
-    /// for ever.
-    fn check_chunk(chunk: &[u8]) -> std::result::Result<(), String> {
+    /// Where a chunk's readable events end, and why if that is before the end the chunk
+    /// gives. A chunk is refused whole when its tables of names or templates loop. The crate
+    /// would follow either for ever.
+    fn check_chunk(chunk: &[u8]) -> std::result::Result<(usize, Option<String>), String> {
         let word = |at: usize| {
             let bytes = chunk.get(at..at + 4)?;
             Some(u32::from_le_bytes(bytes.try_into().ok()?) as usize)
         };
         let end = word(48).unwrap_or_default();
-        if end > chunk.len() {
-            return Err("a chunk's events run past its end".to_string());
-        }
-        let mut at = EVENTS_START;
-        // The crate stops at whatever is not an event, and says so.
-        while at < end && chunk[at..].starts_with(b"\x2a\x2a\0\0") {
-            let size = word(at + 4).unwrap_or_default();
-            if size < SMALLEST_EVENT || at + size > chunk.len() {
-                return Err(format!("an event gives its size as {size} bytes"));
-            }
-            at += size;
+        if !(EVENTS_START..=chunk.len()).contains(&end) {
+            return Err(format!("a chunk says its events end at byte {end}"));
         }
         // Chains of names and of templates, each entry starting with where the next is.
         for head in (128..EVENTS_START).step_by(4) {
@@ -131,7 +126,16 @@ mod read {
                 next = word(next).unwrap_or_default();
             }
         }
-        Ok(())
+        let mut at = EVENTS_START;
+        // The crate stops at whatever is not an event, and says so.
+        while at < end && chunk[at..].starts_with(b"\x2a\x2a\0\0") {
+            let size = word(at + 4).unwrap_or_default();
+            if size < SMALLEST_EVENT || at + size > end {
+                return Ok((at, Some(format!("an event gives its size as {size} bytes"))));
+            }
+            at += size;
+        }
+        Ok((end, None))
     }
 
     /// An open element of an event.
@@ -140,30 +144,12 @@ mod read {
         key: String,
         attributes: Map<String, Json>,
         text: String,
+        /// The parts of a value that is a list, as older event sources write their data.
+        list: Option<Vec<Json>>,
         children: Map<String, Json>,
     }
 
     impl Element {
-        fn open(tag: &BytesStart) -> std::result::Result<Self, String> {
-            let name = String::from_utf8_lossy(tag.name().as_ref()).into_owned();
-            let mut element = Element::default();
-            for attribute in tag.attributes() {
-                let attribute = attribute.map_err(|e| e.to_string())?;
-                let value = attribute.unescape_value().map_err(|e| e.to_string())?;
-                let key = String::from_utf8_lossy(attribute.key.as_ref()).into_owned();
-                // `<Data Name="TargetUserName">` is the field `TargetUserName`.
-                if name == "Data" && key == "Name" {
-                    element.key = value.into_owned();
-                } else {
-                    element.attributes.insert(key, value.into());
-                }
-            }
-            if element.key.is_empty() {
-                element.key = name;
-            }
-            Ok(element)
-        }
-
         /// Add this element, now closed, to those beside it, with its attributes under its
         /// key and `_attributes`. A key already taken is numbered: `Header`, `Header_1`.
         fn close(self, siblings: &mut Map<String, Json>) {
@@ -174,10 +160,10 @@ mod read {
                 n += 1;
                 key = format!("{}_{n}", self.key);
             }
-            let text = if self.text.is_empty() {
-                Json::Null
-            } else {
-                Json::String(self.text)
+            let text = match self.list {
+                Some(list) => Json::Array(list),
+                None if self.text.is_empty() => Json::Null,
+                None => Json::String(self.text),
             };
             let content = if self.children.is_empty() {
                 text
@@ -197,35 +183,113 @@ mod read {
         }
     }
 
-    /// An event's XML as JSON, keeping every element. The crate's own JSON joins the text
-    /// of repeated elements and keeps the attributes of the last alone.
-    fn event_json(xml: &str) -> std::result::Result<Json, String> {
-        let mut reader = Reader::from_str(xml);
-        let mut open: Vec<Element> = Vec::new();
-        let mut root = Map::new();
-        loop {
-            match reader.read_event().map_err(|e| e.to_string())? {
-                Event::Start(tag) => open.push(Element::open(&tag)?),
-                Event::End(_) => {
-                    let element = open.pop().ok_or("a closing tag with nothing open")?;
-                    element.close(match open.last_mut() {
-                        Some(parent) => &mut parent.children,
-                        None => &mut root,
-                    });
-                }
-                Event::Text(text) => {
-                    let text = text.unescape().map_err(|e| e.to_string())?;
-                    match open.last_mut() {
-                        Some(element) => element.text.push_str(&text),
-                        None if text.trim().is_empty() => {}
-                        None => return Err("text outside its elements".to_string()),
-                    }
-                }
-                Event::Eof if open.is_empty() => return Ok(Json::Object(root)),
-                Event::Eof => return Err("the event ends inside an element".to_string()),
-                // The crate writes a declaration and no empty tag, comment or CDATA section.
-                _ => {}
+    /// Builds an event's JSON, keeping every element. The crate's own builder joins the
+    /// text of repeated elements and keeps the attributes of the last alone.
+    #[derive(Default)]
+    struct EventJson {
+        open: Vec<Element>,
+        root: Map<String, Json>,
+    }
+
+    impl EventJson {
+        fn innermost(&mut self) -> SerializationResult<&mut Element> {
+            self.open
+                .last_mut()
+                .ok_or_else(|| malformed("text or a closing tag outside an element"))
+        }
+    }
+
+    fn malformed(what: &str) -> SerializationError {
+        SerializationError::JsonStructureError {
+            message: what.to_string(),
+        }
+    }
+
+    impl BinXmlOutput for EventJson {
+        fn visit_start_of_stream(&mut self) -> SerializationResult<()> {
+            Ok(())
+        }
+
+        fn visit_end_of_stream(&mut self) -> SerializationResult<()> {
+            if self.open.is_empty() {
+                Ok(())
+            } else {
+                Err(malformed("the event ends inside an element"))
             }
+        }
+
+        fn visit_open_start_element(&mut self, tag: &XmlElement) -> SerializationResult<()> {
+            let name = tag.name.as_str();
+            let mut element = Element::default();
+            for attribute in &tag.attributes {
+                let value = attribute.value.as_cow_str();
+                // `<Data Name="TargetUserName">` is the field `TargetUserName`.
+                if name == "Data" && attribute.name.as_str() == "Name" {
+                    element.key = value.into_owned();
+                } else if !value.is_empty() {
+                    let key = attribute.name.as_str().to_string();
+                    element.attributes.insert(key, value.into());
+                }
+            }
+            if element.key.is_empty() {
+                element.key = name.to_string();
+            }
+            self.open.push(element);
+            Ok(())
+        }
+
+        fn visit_close_element(&mut self, _: &XmlElement) -> SerializationResult<()> {
+            self.innermost()?;
+            if let Some(element) = self.open.pop() {
+                element.close(match self.open.last_mut() {
+                    Some(parent) => &mut parent.children,
+                    None => &mut self.root,
+                });
+            }
+            Ok(())
+        }
+
+        fn visit_characters(&mut self, value: Cow<BinXmlValue>) -> SerializationResult<()> {
+            let element = self.innermost()?;
+            // The crate has no JSON for a size, which is never a list.
+            if !matches!(*value, BinXmlValue::SizeTType(_))
+                && let Json::Array(items) = Json::from(value.as_ref().clone())
+            {
+                let items = items.into_iter().map(|item| match item {
+                    Json::Null | Json::String(_) => item,
+                    other => Json::String(other.to_string()),
+                });
+                element.list.get_or_insert_default().extend(items);
+            } else {
+                element.text.push_str(&value.as_cow_str());
+            }
+            Ok(())
+        }
+
+        fn visit_entity_reference(&mut self, entity: &BinXmlName) -> SerializationResult<()> {
+            let character = match entity.as_str() {
+                "amp" => '&',
+                "lt" => '<',
+                "gt" => '>',
+                "quot" => '"',
+                "apos" => '\'',
+                other => return Err(malformed(&format!("the entity &{other}; has no meaning"))),
+            };
+            self.innermost()?.text.push(character);
+            Ok(())
+        }
+
+        // The crate gives none of these: it refuses the first two while reading.
+        fn visit_cdata_section(&mut self) -> SerializationResult<()> {
+            Err(malformed("a CDATA section"))
+        }
+
+        fn visit_character_reference(&mut self, _: Cow<'_, str>) -> SerializationResult<()> {
+            Err(malformed("a character reference"))
+        }
+
+        fn visit_processing_instruction(&mut self, _: &BinXmlPI) -> SerializationResult<()> {
+            Err(malformed("a processing instruction"))
         }
     }
 
@@ -250,6 +314,9 @@ mod read {
         if !header.starts_with(b"ElfFile\0") {
             return Err(unopened(&"it is not a Windows event log"));
         }
+        let declared = u16::from_le_bytes([header[42], header[43]]);
+        // Windows had the log open when it was copied, so its checksums may be out of date.
+        let in_use = header[120] & 1 == 1;
         let columns = [
             Column::new("record_id", "BIGINT"),
             Column::new("logged_at", "TIMESTAMP"),
@@ -261,6 +328,7 @@ mod read {
             Column::new("event", "JSON"),
         ];
         let mut skipped = 0;
+        let mut altered = 0;
         let mut skip = |e: String| {
             if cfg.on_error == OnError::Skip {
                 skipped += 1;
@@ -274,17 +342,23 @@ mod read {
                 ),
             ))
         };
-        let settings = Arc::new(ParserSettings::new().indent(false));
+        let settings = Arc::new(ParserSettings::default());
         let loader = Loader::open(NAME, ctx.db_path)?;
         loader.table(&cfg.output, &columns, |push| {
-            loop {
+            for read_so_far in 0_u64.. {
                 let mut chunk = Vec::with_capacity(CHUNK_SIZE);
                 log.by_ref()
                     .take(CHUNK_SIZE as u64)
                     .read_to_end(&mut chunk)
                     .map_err(|e| failed(NAME, format!("read {}: {e}", path.display())))?;
                 if chunk.is_empty() {
-                    return Ok(());
+                    // A log still in use can hold more than its header says, never fewer.
+                    if read_so_far < u64::from(declared) {
+                        skip(format!(
+                            "the file ends after {read_so_far} of its {declared} chunks of events"
+                        ))?;
+                    }
+                    break;
                 }
                 // Space set aside for events not yet logged.
                 if chunk.iter().all(|byte| *byte == 0) {
@@ -294,41 +368,67 @@ mod read {
                     skip("the file is cut off inside a chunk of events".to_string())?;
                     continue;
                 }
-                let read = check_chunk(&chunk)
-                    .and_then(|()| EvtxChunkData::new(chunk, false).map_err(|e| e.to_string()));
-                let mut data = match read {
-                    Ok(data) => data,
+                let opened = check_chunk(&chunk).and_then(|(end, broken)| {
+                    let data = EvtxChunkData::new(chunk, false).map_err(|e| e.to_string())?;
+                    Ok((data, end, broken))
+                });
+                let (mut data, end, broken) = match opened {
+                    Ok(opened) => opened,
                     Err(e) => {
                         skip(e)?;
                         continue;
                     }
                 };
-                let mut events = match data.parse(Arc::clone(&settings)) {
+                if let Some(e) = broken {
+                    skip(e)?;
+                } else if !in_use && !data.validate_checksum() {
+                    if cfg.on_error == OnError::Fail {
+                        skip("a chunk of events does not match its checksum".to_string())?;
+                    }
+                    altered += 1;
+                }
+                data.header.free_space_offset = u32::try_from(end).unwrap_or_default();
+                let parsed = no_panic(NAME, path, || {
+                    data.parse(Arc::clone(&settings))
+                        .map_err(|e| failed(NAME, e))
+                });
+                let mut events = match parsed {
                     Ok(events) => events,
                     Err(e) => {
                         skip(e.to_string())?;
                         continue;
                     }
                 };
-                for record in events.iter() {
-                    let read = record
-                        .and_then(|record| record.into_xml())
-                        .map_err(|e| e.to_string())
-                        .and_then(|record| Ok((event_json(&record.data)?, record)));
-                    let (json, record) = match read {
+                let mut events = events.iter();
+                loop {
+                    let record = match no_panic(NAME, path, || Ok(events.next())) {
+                        Ok(None) => break,
+                        Ok(Some(record)) => record,
+                        // The crate does not move past an event it panics on.
+                        Err(e) => {
+                            skip(e.to_string())?;
+                            break;
+                        }
+                    };
+                    let read = no_panic(NAME, path, || {
+                        let record = record.map_err(|e| failed(NAME, e))?;
+                        let id = record.event_record_id;
+                        let logged_at = record.timestamp.timestamp_micros();
+                        let mut json = EventJson::default();
+                        record.into_output(&mut json).map_err(|e| failed(NAME, e))?;
+                        Ok((id, logged_at, Json::Object(json.root)))
+                    });
+                    let (id, logged_at, json) = match read {
                         Ok(read) => read,
                         Err(e) => {
-                            skip(e)?;
+                            skip(e.to_string())?;
                             continue;
                         }
                     };
                     let system = &json["Event"]["System"];
                     push(vec![
-                        i64::try_from(record.event_record_id).map_or(Value::Null, Value::BigInt),
-                        Value::Timestamp(
-                            TimeUnit::Microsecond,
-                            record.timestamp.timestamp_micros(),
-                        ),
+                        i64::try_from(id).map_or(Value::Null, Value::BigInt),
+                        Value::Timestamp(TimeUnit::Microsecond, logged_at),
                         number(&system["EventID"]),
                         number(&system["Level"]),
                         text(system["Provider_attributes"]["Name"].as_str()),
@@ -338,28 +438,85 @@ mod read {
                     ])?;
                 }
             }
+            Ok(())
         })?;
         loader.finish()?;
-        Ok(step_output(match skipped {
-            0 => String::new(),
-            n => format!(
-                "{NAME}: left out {n} part(s) of {} that cannot be read\n",
+        let mut notes = String::new();
+        if skipped > 0 {
+            notes = format!(
+                "{NAME}: left out {skipped} part(s) of {} that cannot be read\n",
                 path.display()
-            ),
-        }))
+            );
+        }
+        if altered > 0 {
+            notes.push_str(&format!(
+                "{NAME}: {altered} chunk(s) of {} do not match their checksum, so events \
+                 loaded from them may be wrong\n",
+                path.display()
+            ));
+        }
+        Ok(step_output(notes))
     }
 
     #[cfg(test)]
     mod tests {
+        use std::io::Cursor;
+
+        use evtx::model::xml::XmlAttribute;
+
         use super::*;
 
+        fn name(text: &str) -> Cow<'static, BinXmlName> {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let mut bytes = u16::try_from(units.len()).unwrap().to_le_bytes().to_vec();
+            bytes.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+            bytes.extend([0, 0]);
+            Cow::Owned(BinXmlName::from_stream(&mut Cursor::new(&bytes[..])).unwrap())
+        }
+
+        fn string(text: &str) -> BinXmlValue<'static> {
+            BinXmlValue::AnsiStringType(Cow::Owned(text.to_string()))
+        }
+
+        fn tag(tag: &str, attributes: &[(&str, &str)]) -> XmlElement<'static> {
+            XmlElement {
+                name: name(tag),
+                attributes: attributes
+                    .iter()
+                    .map(|(key, value)| XmlAttribute {
+                        name: name(key),
+                        value: Cow::Owned(string(value)),
+                    })
+                    .collect(),
+            }
+        }
+
         #[test]
-        fn every_repeated_element_is_kept_with_its_own_attributes() {
-            let json = event_json(
-                r#"<?xml version="1.0" encoding="utf-8"?><Event><Usage oid="A"></Usage><Usage oid="B"></Usage><X n="1">a</X><X n="2">b</X><Data>c</Data><Data>d &amp; e</Data><Data Name="User">ada</Data><Empty></Empty></Event>"#,
-            );
+        fn every_part_of_an_event_is_kept() {
+            let list = ["10.00.", "", "Free, retail"].map(String::from).to_vec();
+            let mut json = EventJson::default();
+            let event = tag("Event", &[]);
+            json.visit_open_start_element(&event).unwrap();
+            for (tag, value) in [
+                (tag("Usage", &[("oid", "A")]), None),
+                (tag("Usage", &[("oid", "B")]), None),
+                (tag("X", &[("n", "1")]), Some(string("a"))),
+                (tag("X", &[("n", "2")]), Some(string("b"))),
+                (tag("Data", &[]), Some(BinXmlValue::StringArrayType(list))),
+                (tag("Data", &[]), Some(BinXmlValue::UInt32Type(7))),
+                (tag("Data", &[("Name", "User")]), Some(string("ada"))),
+                (tag("Empty", &[]), None),
+            ] {
+                json.visit_open_start_element(&tag).unwrap();
+                if let Some(value) = value {
+                    json.visit_characters(Cow::Owned(value)).unwrap();
+                }
+                json.visit_close_element(&tag).unwrap();
+            }
+            json.visit_close_element(&event).unwrap();
+            json.visit_end_of_stream().unwrap();
             assert_eq!(
-                json.unwrap(),
+                Json::Object(json.root),
                 serde_json::json!({"Event": {
                     "Usage_attributes": {"oid": "A"},
                     "Usage_1_attributes": {"oid": "B"},
@@ -367,13 +524,12 @@ mod read {
                     "X_attributes": {"n": "1"},
                     "X_1": "b",
                     "X_1_attributes": {"n": "2"},
-                    "Data": "c",
-                    "Data_1": "d & e",
+                    "Data": ["10.00.", "", "Free, retail"],
+                    "Data_1": "7",
                     "User": "ada",
                     "Empty": null,
                 }})
             );
-            assert!(event_json("<Event><Data>").is_err());
         }
     }
 }

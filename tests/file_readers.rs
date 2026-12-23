@@ -518,47 +518,96 @@ fn evtx_read_gives_a_row_for_each_event() {
     );
 }
 
-/// Damage done to the one chunk of the fixture log, each of which arc must report and
-/// not read past or follow for ever.
+/// Damage to the fixture log, each kind of which arc must report, not follow for ever, and
+/// under `skip` read around. Its one chunk holds four events, the last at byte 5528.
 #[test]
 fn evtx_read_refuses_a_damaged_log_and_skips_the_part_when_asked() {
+    const CHUNK: usize = 4096;
+    const LAST: usize = CHUNK + 5528;
     let log = std::fs::read(fixtures().join("new-user-security.evtx")).unwrap();
-    let chunk = 4096;
-    let cut = log[..log.len() - 1000].to_vec();
-    let mut no_size = log.clone();
-    no_size[chunk + 512 + 4..][..4].fill(0);
-    let mut looped = log.clone();
-    let head = (chunk + 128..chunk + 384)
+    let with = |at: usize, bytes: &[u8]| {
+        let mut log = log.clone();
+        log[at..at + bytes.len()].copy_from_slice(bytes);
+        log
+    };
+    let first_name = (CHUNK + 128..CHUNK + 384)
         .step_by(4)
-        .find(|at| looped[*at..][..4] != [0; 4])
+        .map(|at| <[u8; 4]>::try_from(&log[at..at + 4]).unwrap())
+        .find(|name| *name != [0; 4])
         .expect("the chunk has names");
-    let first: [u8; 4] = looped[head..][..4].try_into().unwrap();
-    let at = chunk + u32::from_le_bytes(first) as usize;
-    looped[at..][..4].copy_from_slice(&first);
-    for (damaged, why) in [
-        (cut, "cut off inside a chunk"),
-        (no_size, "gives its size as 0 bytes"),
-        (looped, "names or templates loops"),
+    for (damage, damaged, why, left) in [
+        (
+            "cut",
+            log[..log.len() - 1000].to_vec(),
+            "cut off inside a chunk",
+            "0",
+        ),
+        (
+            "a chunk missing",
+            with(42, &[2, 0]),
+            "ends after 1 of its 2 chunks",
+            "4",
+        ),
+        (
+            "first size",
+            with(CHUNK + 512 + 4, &[0; 4]),
+            "gives its size as 0 bytes",
+            "0",
+        ),
+        (
+            "last size",
+            with(LAST + 4, &[0; 4]),
+            "gives its size as 0 bytes",
+            "3",
+        ),
+        (
+            "a looping name",
+            with(CHUNK + u32::from_le_bytes(first_name) as usize, &first_name),
+            "names or templates loops",
+            "0",
+        ),
+        // The time of the last event, which reads as another time.
+        (
+            "a value",
+            with(LAST + 16, &[0xff]),
+            "does not match its checksum",
+            "4",
+        ),
     ] {
-        for on_error in ["fail", "skip"] {
-            let protocol = Protocol::operator(
-                "evtx_read",
-                &json!({"path": "raw/log.evtx", "output": "events", "on_error": on_error}),
-            );
-            std::fs::write(protocol.dir().join("raw/log.evtx"), &damaged).unwrap();
-            if on_error == "fail" {
-                let said = protocol.failing_run();
-                assert!(said.contains(why), "{why}: {said}");
-            } else {
-                protocol.run();
-                assert_eq!(
-                    protocol.query("SELECT count(*) FROM events"),
-                    ["0"],
-                    "{why}"
-                );
-            }
-        }
+        let protocol = Protocol::operator(
+            "evtx_read",
+            &json!({"path": "raw/log.evtx", "output": "events"}),
+        );
+        std::fs::write(protocol.dir().join("raw/log.evtx"), &damaged).unwrap();
+        let said = protocol.failing_run();
+        assert!(said.contains(why), "{damage}: {said}");
+        let protocol = Protocol::operator(
+            "evtx_read",
+            &json!({"path": "raw/log.evtx", "output": "events", "on_error": "skip"}),
+        );
+        std::fs::write(protocol.dir().join("raw/log.evtx"), &damaged).unwrap();
+        protocol.run();
+        assert_eq!(
+            protocol.query("SELECT count(*) FROM events"),
+            [left],
+            "{damage}"
+        );
     }
+}
+
+/// The crate panics on a binary value longer than the chunk, which loses that event alone.
+#[test]
+fn evtx_read_keeps_the_events_before_one_that_stops_the_reader() {
+    let mut log = std::fs::read(fixtures().join("new-user-security.evtx")).unwrap();
+    // The last event's first value: its size, then its type, here binary.
+    log[4096 + 5528 + 42..][..3].copy_from_slice(&[0xff, 0xff, 0x0e]);
+    let protocol = Protocol::operator(
+        "evtx_read",
+        &json!({"path": "raw/log.evtx", "output": "events", "on_error": "skip"}),
+    );
+    std::fs::write(protocol.dir().join("raw/log.evtx"), &log).unwrap();
+    protocol.run();
+    assert_eq!(protocol.query("SELECT count(*) FROM events"), ["3"]);
 }
 
 // ---------------------------------------------------------------- read-log
