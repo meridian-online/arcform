@@ -11,6 +11,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **An app that links arc can ask what a SQL statement is read as, without starting `arc`.** `arcform::spec` exports `recognise_statement`, which gives the answer `arc sql recognise` prints as a `RecognisedOperation` (the operation's long name, its table, its other reads and its arguments). The caller can stop a reading it no longer needs.
 - **Four file-writing SQL operations join arc's operation catalogue (`write-file`, `write-delimited`, `write-json` and `write-columnar`).** Each writes a table with one `COPY … TO`, declares the file, folder or URL it writes, and gives its rows as a preview query that writes nothing.
   - **`write-file`** picks CSV, TSV, JSON, newline-delimited JSON or Parquet from the file's ending and refuses an ending it does not know.
   - **`write-delimited`** writes CSV, TSV, custom-delimited or fixed-width text, with delimiter, header, quoting, missing-value, date and compression options.

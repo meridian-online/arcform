@@ -126,6 +126,8 @@
 //!   SQL and typed non-table outputs a sink operation declares, with the record
 //!   path's refusals, writing nothing and reading no Protocol: a preview runs
 //!   what will be recorded
+//! - [`recognise_statement`], [`RecognisedOperation`]: the operation arc reads one SQL
+//!   statement as, the answer `arc sql recognise` prints, binding and running nothing
 //!
 //! Local history (the `history` module's docs carry the full
 //! discussion — the middle tier between editor undo and version control, its
@@ -410,8 +412,9 @@ pub use crate::protocol_reading::{
     operator_catalog_names, operator_preview_sql, operator_roles, read_protocol,
 };
 pub use crate::record::{
-    DeclaredOutput, GENERATED_MARKER, OperationModel, OperationRequest, OutputKind, RecordedStep,
-    amend_step_sql, operation_model, record_step, sql_is_generated,
+    DeclaredOutput, GENERATED_MARKER, OperationModel, OperationRequest, OutputKind,
+    RecognisedOperation, RecordedStep, amend_step_sql, operation_model, recognise_statement,
+    record_step, sql_is_generated,
 };
 pub use crate::report_parse::{
     ChartEmbed, DEFAULT_REPORT_FILENAME, LookupLiteral, ParsedReport, ReportDependencies,

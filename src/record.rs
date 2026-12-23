@@ -2649,6 +2649,7 @@ fn filter_rows_recognised(statement: &Statement) -> Option<Reading> {
     from["table_name"].as_str().and_then(|on| {
         let from = from_ident_on(&statement.con, on);
         conditions(&statement.text)
+            .take_while(|_| !(statement.stopped)())
             .find(|condition| {
                 let enclosed = format!("(\n{condition}\n)");
                 statement.reads_as(&filter_rows_query(&from, &enclosed))
@@ -9605,20 +9606,70 @@ pub(crate) fn catalogue_listing_text() -> Vec<(&'static str, &'static str)> {
 /// counted by [`duckdb_statement_count`]; and, from [`Statement::parse`], a
 /// DuckDB library that gives no tree.
 pub(crate) fn recognise(sql: &str) -> Result<serde_json::Value> {
-    Ok(match read_as_operation(sql)? {
-        Some((operation, (on, reads, arguments))) => {
-            let mut answer = serde_json::json!({
-                "operation": operation,
-                "on": on,
-                "arguments": arguments,
-            });
-            if !reads.is_empty() {
-                answer["reads"] = reads.into();
-            }
-            answer
-        }
-        None => serde_json::json!({ "operation": null }),
-    })
+    recognise_statement(sql, &|| false).map(recognised_json)
+}
+
+/// A reading as the JSON object [`recognise`] describes.
+fn recognised_json(read: Option<RecognisedOperation>) -> serde_json::Value {
+    let Some(read) = read else {
+        return serde_json::json!({ "operation": null });
+    };
+    let mut answer = serde_json::json!({
+        "operation": read.long_name,
+        "on": read.on,
+        "arguments": read.arguments,
+    });
+    if !read.reads.is_empty() {
+        answer["reads"] = read.reads.into();
+    }
+    answer
+}
+
+/// The operation a SQL statement is read as, as [`recognise_statement`] gives
+/// it: the values an [`OperationRequest`] for the same step takes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecognisedOperation {
+    /// The operation's long name, as `arc operation list` lists it.
+    pub long_name: &'static str,
+    /// The table the operation is applied to.
+    pub on: String,
+    /// The tables it reads in its other roles, by role; empty when it reads
+    /// none beside `on`.
+    pub reads: serde_json::Map<String, serde_json::Value>,
+    /// Its arguments, each as typed in the statement.
+    pub arguments: serde_json::Map<String, serde_json::Value>,
+}
+
+/// **The operation arc reads `sql` as**, or `None` when arc reads it as none:
+/// the answer `arc sql recognise` prints, for a caller that asks often and
+/// would otherwise start `arc` for each statement.
+///
+/// The statement is parsed on in-memory DuckDB databases opened for the call
+/// and closed before it returns. Nothing in it is bound or run, and no file is
+/// read or written.
+///
+/// `stopped` is asked between parses, of which a long statement can take many,
+/// so a caller whose text has moved on can end the call early. Once it answers
+/// `true` it must go on doing so.
+///
+/// # Errors
+///
+/// Text DuckDB cannot parse as a statement, an empty text and a comment alone
+/// among it; text holding more than one statement; a linked DuckDB that gives
+/// no parse tree; and a call `stopped` ended.
+pub fn recognise_statement(
+    sql: &str,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Option<RecognisedOperation>> {
+    let read = read_as_operation_until(sql, CATALOGUE, stopped)?;
+    Ok(
+        read.map(|(long_name, (on, reads, arguments))| RecognisedOperation {
+            long_name,
+            on,
+            reads,
+            arguments,
+        }),
+    )
 }
 
 /// The operation `sql` is read as, by its long name, with the [`Reading`] —
@@ -9633,6 +9684,20 @@ fn read_as_operation_with_catalogue(
     sql: &str,
     catalogue: &[Operation],
 ) -> Result<Option<(&'static str, Reading)>> {
+    read_as_operation_until(sql, catalogue, &|| false)
+}
+
+/// [`read_as_operation_with_catalogue`], ended with an error once `stopped`
+/// answers `true`.
+fn read_as_operation_until(
+    sql: &str,
+    catalogue: &[Operation],
+    stopped: &dyn Fn() -> bool,
+) -> Result<Option<(&'static str, Reading)>> {
+    let ended = || refused("the reading of the statement was stopped".to_string());
+    if stopped() {
+        return Err(ended());
+    }
     match duckdb_statement_count(sql) {
         1 => {}
         0 => {
@@ -9648,7 +9713,7 @@ fn read_as_operation_with_catalogue(
             )));
         }
     }
-    let statement = Statement::parse(sql)?;
+    let statement = Statement::parse(sql, stopped)?;
     for op in catalogue {
         let Some(recognised) = op.recognised else {
             continue;
@@ -9656,6 +9721,11 @@ fn read_as_operation_with_catalogue(
         if let Some(reading) = recognised(&statement) {
             return Ok(Some((op.long_name, reading)));
         }
+    }
+    // A reader that stopped part way found nothing, which is not the answer
+    // that the statement is no operation.
+    if stopped() {
+        return Err(ended());
     }
     Ok(None)
 }
@@ -9670,7 +9740,7 @@ fn read_as_operation_with_catalogue(
 /// serialize — each that is not a `SELECT` — gives an error in its place, and so
 /// does text it cannot parse; a tree with no node is read as no operation, so
 /// a reader needs no arm for either.
-struct Statement {
+struct Statement<'a> {
     /// The statement as typed.
     text: String,
     /// DuckDB's tree of `text`.
@@ -9679,13 +9749,16 @@ struct Statement {
     shape: serde_json::Value,
     /// The in-memory database `tree` was asked on.
     con: duckdb::Connection,
+    /// Whether the caller has stopped waiting for the reading. A reader that
+    /// tries several texts asks before each, and tries no more once it is true.
+    stopped: &'a dyn Fn() -> bool,
 }
 
-impl Statement {
+impl<'a> Statement<'a> {
     /// `text` and DuckDB's tree of it. Refused when the library gives no tree,
     /// as one with no `json_serialize_sql` does: reading no tree as no operation
     /// would read each filter as a statement arc holds none of.
-    fn parse(text: &str) -> Result<Statement> {
+    fn parse(text: &str, stopped: &'a dyn Fn() -> bool) -> Result<Statement<'a>> {
         let refused_by = |reason: String| {
             Error::Io(std::io::Error::other(format!(
                 "the DuckDB library arc is linked with {reason}, so arc cannot read the statement"
@@ -9703,6 +9776,7 @@ impl Statement {
             shape: unlocated(&tree),
             tree,
             con,
+            stopped,
         })
     }
 
@@ -12843,6 +12917,37 @@ pub(crate) fn refused(message: String) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No operation read from SQL today reads a table beside `on`, so the key
+    /// is held here and not through a statement.
+    #[test]
+    fn a_reading_as_json_names_the_other_reads_only_when_there_are_some() {
+        let object = |value: serde_json::Value| value.as_object().unwrap().clone();
+        let mut read = RecognisedOperation {
+            long_name: "join-tables",
+            on: "orders".to_string(),
+            reads: object(serde_json::json!({ "with": "returns" })),
+            arguments: object(serde_json::json!({ "keys": ["id"] })),
+        };
+        assert_eq!(
+            recognised_json(Some(read.clone())),
+            serde_json::json!({
+                "operation": "join-tables",
+                "on": "orders",
+                "reads": { "with": "returns" },
+                "arguments": { "keys": ["id"] },
+            })
+        );
+        read.reads.clear();
+        assert_eq!(
+            recognised_json(Some(read)),
+            serde_json::json!({
+                "operation": "join-tables",
+                "on": "orders",
+                "arguments": { "keys": ["id"] },
+            })
+        );
+    }
 
     /// A `models` that is a file and not a folder is refused when the folder is
     /// made, before any model is written, and the manifest and the file are left
