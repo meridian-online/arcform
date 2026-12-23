@@ -79,6 +79,9 @@ const STREET_WORDS: [(&str, &str); 14] = [
     ("hwy", "highway"),
 ];
 
+/// The most words a postcode is typed as: `1012PL` is one, `SE-111 22` three.
+const POSTCODE_WORDS: usize = 4;
+
 type Arguments = serde_json::Map<String, serde_json::Value>;
 
 // ------------------------------------------------------------ roles
@@ -1206,46 +1209,59 @@ fn geocode_forward_sql(recording: &Recording) -> String {
             )
         },
     );
+    // An asked address may end with its postcode, typed as one word or as several, so
+    // each of its last few words, run together, is tried as one: the fewest first.
+    let (mut found, mut by_postcode) = (vec!["__arc_a".to_string()], Vec::new());
+    let mut joins = String::new();
+    for n in 1..=POSTCODE_WORDS {
+        joins.push_str(&format!(
+            "\nLEFT JOIN __arc_by_full AS __arc_f{n}\n  \
+               ON __arc_f{n}.__arc_text = array_to_string(string_split(__arc_asked.__arc_text, ' ')[:-{}], ' ')\n \
+               AND __arc_f{n}.__arc_postcode = array_to_string(__arc_asked.__arc_words[-{n}:], '')\n\
+             LEFT JOIN __arc_by_postcode AS __arc_p{n}\n  \
+               ON __arc_p{n}.__arc_postcode = array_to_string(__arc_asked.__arc_words[-{n}:], '')",
+            n + 1
+        ));
+        found.push(format!("__arc_f{n}"));
+        by_postcode.push(format!("__arc_p{n}"));
+    }
+    let first = |matches: &[String], column: &str| {
+        let columns: Vec<String> = matches.iter().map(|m| format!("{m}.{column}")).collect();
+        format!("coalesce({})", columns.join(", "))
+    };
+    let every = [&found[..], &by_postcode[..]].concat();
+    let middle = "ST_Centroid(ST_Collect(list(__arc_at))) AS __arc_at, count(*) AS __arc_n";
     let query = format!(
         "WITH __arc_known AS (\n       \
            SELECT {} AS __arc_text, {postcode} AS __arc_postcode, {at} AS __arc_at\n       \
            FROM {known}\n       \
            WHERE {at} IS NOT NULL),\n     \
          __arc_by_address AS (\n       \
-           SELECT __arc_key, bool_or(__arc_coded) AS __arc_coded, \
-         ST_Centroid(ST_Collect(list(__arc_at))) AS __arc_at, count(*) AS __arc_n\n       \
-           FROM (SELECT __arc_text AS __arc_key, false AS __arc_coded, __arc_at FROM __arc_known\n             \
-                 UNION ALL\n             \
-                 SELECT __arc_text || ' ' || __arc_postcode, true, __arc_at FROM __arc_known WHERE __arc_postcode <> '')\n       \
-           WHERE __arc_key <> ''\n       \
-           GROUP BY __arc_key),\n     \
+           SELECT __arc_text, {middle}\n       \
+           FROM __arc_known WHERE __arc_text <> '' GROUP BY __arc_text),\n     \
+         __arc_by_full AS (\n       \
+           SELECT __arc_text, __arc_postcode, {middle}\n       \
+           FROM __arc_known WHERE __arc_text <> '' AND __arc_postcode <> '' GROUP BY __arc_text, __arc_postcode),\n     \
          __arc_by_postcode AS (\n       \
-           SELECT __arc_postcode AS __arc_key, \
-         ST_Centroid(ST_Collect(list(__arc_at))) AS __arc_at, count(*) AS __arc_n\n       \
-           FROM __arc_known\n       \
-           WHERE __arc_postcode <> ''\n       \
-           GROUP BY __arc_key),\n     \
+           SELECT __arc_postcode, {middle}\n       \
+           FROM __arc_known WHERE __arc_postcode <> '' GROUP BY __arc_postcode),\n     \
          __arc_asked AS (\n       \
-           SELECT *, {} AS __arc_text,\n              \
-             string_split({}, ' ')[-1] AS __arc_last,\n              \
-             array_to_string(string_split({}, ' ')[-2:], '') AS __arc_last_two\n       \
+           SELECT *, {} AS __arc_text, string_split({}, ' ') AS __arc_words\n       \
            FROM {t})\n\
-         SELECT __arc_asked.* EXCLUDE (__arc_text, __arc_last, __arc_last_two),\n       \
-           coalesce(__arc_a2.__arc_at, __arc_a1.__arc_at, __arc_p2.__arc_at, __arc_p1.__arc_at) AS __arc_new_0,\n       \
-           CASE WHEN __arc_a2.__arc_key IS NOT NULL OR __arc_a1.__arc_key IS NOT NULL THEN 'address'\n            \
-                WHEN __arc_p2.__arc_key IS NOT NULL OR __arc_p1.__arc_key IS NOT NULL THEN 'postcode' END AS __arc_new_1,\n       \
-           coalesce(__arc_a2.__arc_n, __arc_a1.__arc_n, __arc_p2.__arc_n, __arc_p1.__arc_n) AS __arc_new_2\n\
+         SELECT __arc_asked.* EXCLUDE (__arc_text, __arc_words),\n       \
+           {} AS __arc_new_0,\n       \
+           CASE WHEN {} IS NOT NULL THEN 'address'\n            \
+                WHEN {} IS NOT NULL THEN 'postcode' END AS __arc_new_1,\n       \
+           {} AS __arc_new_2\n\
          FROM __arc_asked\n\
-         LEFT JOIN __arc_by_address AS __arc_a1 ON __arc_a1.__arc_key = __arc_asked.__arc_text\n\
-         LEFT JOIN __arc_by_address AS __arc_a2\n  \
-           ON __arc_a2.__arc_coded AND __arc_a2.__arc_key = \
-         array_to_string(string_split(__arc_asked.__arc_text, ' ')[:-3], ' ') || ' ' || __arc_asked.__arc_last_two\n\
-         LEFT JOIN __arc_by_postcode AS __arc_p2 ON __arc_p2.__arc_key = __arc_asked.__arc_last_two\n\
-         LEFT JOIN __arc_by_postcode AS __arc_p1 ON __arc_p1.__arc_key = __arc_asked.__arc_last",
+         LEFT JOIN __arc_by_address AS __arc_a ON __arc_a.__arc_text = __arc_asked.__arc_text{joins}",
         address_words(&written_address(recording)),
         address_words(&recording.column("address")),
         plain_words(&recording.column("address")),
-        plain_words(&recording.column("address")),
+        first(&every, "__arc_at"),
+        first(&found, "__arc_n"),
+        first(&by_postcode, "__arc_n"),
+        first(&every, "__arc_n"),
     );
     makes_and_names(
         recording,
@@ -1269,7 +1285,8 @@ fn geocode_reverse_sql(recording: &Recording) -> String {
     let query = format!(
         "WITH __arc_known AS (\n       \
            SELECT {} AS __arc_text, {} AS __arc_at\n       \
-           FROM {known}),\n     \
+           FROM {known}\n       \
+           WHERE __arc_text <> ''),\n     \
          __arc_asked AS (\n       \
            SELECT *, {} AS __arc_at, row_number() OVER () AS __arc_row\n       \
            FROM {t}),\n     \
