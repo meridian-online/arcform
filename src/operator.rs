@@ -1342,6 +1342,7 @@ const READ_KEYWORDS: &[&str] = &[
     "minItems",
     "minProperties",
     "minimum",
+    "exclusiveMinimum",
     "exclusiveMaximum",
     "pattern",
     "oneOf",
@@ -1422,6 +1423,15 @@ fn check_against(
                 faults,
                 at.to_string(),
                 format!("`{at}` is {value}, below the least, {least}"),
+            );
+        }
+        if let Some(bound) = schema.get("exclusiveMinimum").and_then(Json::as_f64)
+            && number <= bound
+        {
+            push_fault(
+                faults,
+                at.to_string(),
+                format!("`{at}` is {value}, which must be above {bound}"),
             );
         }
         if let Some(bound) = schema.get("exclusiveMaximum").and_then(Json::as_f64)
@@ -2908,6 +2918,16 @@ mod with_schema_tests {
             json!({"input": "i", "columns": [], "out": "o", "neighbors": 1, "min_dist": 1}),
         );
         assert_eq!(bounded.len(), 3, "{bounded:?}");
+
+        let fraction = |value: serde_json::Value| {
+            faults(
+                "mlp_train",
+                json!({"train": "t", "label": "l", "model": "m", "validation_fraction": value}),
+            )
+        };
+        assert!(fraction(json!(0.1)).is_empty());
+        assert!(fraction(json!(0))[0].contains("must be above 0"));
+        assert!(fraction(json!(1))[0].contains("must be below 1"));
 
         let pattern = faults(
             "uv",
