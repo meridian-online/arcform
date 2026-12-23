@@ -1,0 +1,507 @@
+//! `statistics_read@1`: a SAS, SPSS or Stata data file as a table, over the
+//! `polars-readstat-rs` crate, with what the file says of its variables as a second
+//! table when the step asks for one. No DuckDB extension under a permissive licence
+//! reads these formats.
+
+use serde::Deserialize;
+use serde_yaml::Value;
+
+use super::column_transform::{validate_distinct_tables, validate_table_ref};
+use super::{OpAssets, OpContext, Operator, table_load};
+use crate::asset_kind::AssetKind;
+use crate::engine::StepOutput;
+use crate::error::{Error, Result};
+
+const NAME: &str = "statistics_read";
+
+/// What a coded value is loaded as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CodedValues {
+    /// The value as stored, so a column keeps its type.
+    #[default]
+    Codes,
+    /// The label the file gives the value, which makes the column text.
+    Labels,
+}
+
+impl CodedValues {
+    #[cfg(test)]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Codes => "codes",
+            Self::Labels => "labels",
+        }
+    }
+}
+
+/// Typed `with:` configuration for `statistics_read@1`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StatisticsReadConfig {
+    /// The data file, relative to the manifest dir. Its extension names its format.
+    pub(crate) path: String,
+    /// Destination table created or replaced in the pipeline database.
+    pub(crate) output: String,
+    /// Optional second table: a row for each variable, with its label, format and
+    /// value labels.
+    #[serde(default)]
+    pub(crate) variables: Option<String>,
+    /// What a value with a label is loaded as. Default: `codes`.
+    #[serde(default)]
+    pub(crate) values: CodedValues,
+}
+
+impl StatisticsReadConfig {
+    fn parse(with: &Value) -> Result<Self> {
+        let cfg: Self = serde_yaml::from_value(with.clone()).map_err(|e| {
+            Error::ManifestValidation(format!("{NAME}: invalid `with:` config: {e}"))
+        })?;
+        table_load::validate(NAME, &cfg.path, &cfg.output)?;
+        if let Some(variables) = &cfg.variables {
+            validate_table_ref(NAME, "variables", variables)?;
+            if validate_distinct_tables(NAME, &cfg.output, variables).is_err() {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: `variables` and `output` must name different tables, and both name \
+                     '{variables}'"
+                )));
+            }
+        }
+        Ok(cfg)
+    }
+}
+
+pub(crate) struct StatisticsRead;
+
+impl Operator for StatisticsRead {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn version(&self) -> semver::Version {
+        semver::Version::new(1, 0, 0)
+    }
+
+    fn assets(&self, with: &Value) -> Result<OpAssets> {
+        let cfg = StatisticsReadConfig::parse(with)?;
+        let mut assets = OpAssets::default();
+        assets.record_reads(cfg.path, AssetKind::File);
+        assets.record_produces(cfg.output, AssetKind::Table);
+        if let Some(variables) = cfg.variables {
+            assets.record_produces(variables, AssetKind::Table);
+        }
+        Ok(assets)
+    }
+
+    #[cfg(not(feature = "file-readers"))]
+    fn missing_feature(&self) -> Option<&'static str> {
+        Some("file-readers")
+    }
+
+    #[cfg(not(feature = "file-readers"))]
+    fn run(&self, _with: &Value, _ctx: &OpContext) -> Result<StepOutput> {
+        Err(super::transport_missing(NAME, NAME, "file-readers"))
+    }
+
+    #[cfg(feature = "file-readers")]
+    fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
+        read::run(&StatisticsReadConfig::parse(with)?, ctx)
+    }
+}
+
+#[cfg(feature = "file-readers")]
+mod read {
+    use std::io::Read;
+    use std::path::Path;
+
+    use duckdb::types::{TimeUnit, Value};
+    use polars_core::prelude::{AnyValue, DataFrame, DataType, TimeUnit as FrameUnit};
+    use polars_readstat_rs::{
+        ReadStatFormat, ScanOptions, metadata_json_por, read_por, readstat_batch_iter,
+        readstat_metadata_json, readstat_schema,
+    };
+
+    use super::super::table_load::{
+        Column, Loader, failed, no_panic, number_repeated_names, step_output, text,
+    };
+    use super::{CodedValues, NAME, StatisticsReadConfig};
+    use crate::engine::StepOutput;
+    use crate::error::Result;
+    use crate::operator::OpContext;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FileFormat {
+        Sas,
+        SasTransport,
+        Spss,
+        SpssPortable,
+        Stata,
+    }
+
+    impl FileFormat {
+        fn of(path: &Path) -> Option<Self> {
+            let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+            Some(match extension.as_str() {
+                "sas7bdat" => Self::Sas,
+                "xpt" => Self::SasTransport,
+                "sav" | "zsav" => Self::Spss,
+                "por" => Self::SpssPortable,
+                "dta" => Self::Stata,
+                _ => return None,
+            })
+        }
+
+        /// The crate's name for the format, or `None` for the portable one, which it
+        /// reads through functions of its own.
+        fn stream(self) -> Option<ReadStatFormat> {
+            match self {
+                Self::Sas => Some(ReadStatFormat::Sas),
+                Self::SasTransport => Some(ReadStatFormat::SasXpt),
+                Self::Spss => Some(ReadStatFormat::Spss),
+                Self::Stata => Some(ReadStatFormat::Stata),
+                Self::SpssPortable => None,
+            }
+        }
+
+        fn has_value_labels(self) -> bool {
+            matches!(self, Self::Spss | Self::Stata)
+        }
+    }
+
+    /// Refuse a SAS transport file of several datasets, of which the crate would read
+    /// the first and take the others' bytes for its rows.
+    fn check_one_dataset(path: &Path) -> Result<()> {
+        let unreadable = |e: std::io::Error| failed(NAME, format!("read {}: {e}", path.display()));
+        let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(unreadable)?);
+        let mut record = [0u8; 80];
+        let mut datasets = 0;
+        loop {
+            match file.read_exact(&mut record) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(unreadable(e)),
+            }
+            if [
+                b"MEMBER  HEADER RECORD".as_slice(),
+                b"MEMBV8  HEADER RECORD",
+            ]
+            .iter()
+            .any(|name| record[20..].starts_with(name))
+                && record.starts_with(b"HEADER RECORD*******")
+            {
+                datasets += 1;
+            }
+        }
+        if datasets > 1 {
+            return Err(failed(
+                NAME,
+                format!(
+                    "{} holds {datasets} datasets, and only a transport file of one can be read",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn sql_type(data_type: &DataType) -> &'static str {
+        match data_type {
+            DataType::Boolean => "BOOLEAN",
+            DataType::Int8 => "TINYINT",
+            DataType::Int16 => "SMALLINT",
+            DataType::Int32 => "INTEGER",
+            DataType::Int64 => "BIGINT",
+            DataType::Float32 => "FLOAT",
+            DataType::Float64 => "DOUBLE",
+            DataType::Date => "DATE",
+            DataType::Datetime(..) => "TIMESTAMP",
+            DataType::Time => "TIME",
+            _ => "VARCHAR",
+        }
+    }
+
+    fn value(cell: AnyValue) -> Value {
+        let at = |t: i64, unit: FrameUnit| {
+            // DuckDB's TIMESTAMP is in microseconds, whatever unit the frame uses.
+            let micros = match unit {
+                FrameUnit::Nanoseconds => t.div_euclid(1_000),
+                FrameUnit::Microseconds => t,
+                FrameUnit::Milliseconds => t.saturating_mul(1_000),
+            };
+            Value::Timestamp(TimeUnit::Microsecond, micros)
+        };
+        match cell {
+            AnyValue::Null => Value::Null,
+            AnyValue::Boolean(v) => Value::Boolean(v),
+            AnyValue::Int8(v) => Value::TinyInt(v),
+            AnyValue::Int16(v) => Value::SmallInt(v),
+            AnyValue::Int32(v) => Value::Int(v),
+            AnyValue::Int64(v) => Value::BigInt(v),
+            AnyValue::Float32(v) => Value::Float(v),
+            AnyValue::Float64(v) => Value::Double(v),
+            AnyValue::Date(days) => Value::Date32(days),
+            AnyValue::Datetime(t, unit, _) => at(t, unit),
+            AnyValue::DatetimeOwned(t, unit, _) => at(t, unit),
+            AnyValue::Time(nanos) => Value::Time64(TimeUnit::Microsecond, nanos / 1_000),
+            AnyValue::String(v) => Value::Text(v.to_string()),
+            AnyValue::StringOwned(v) => Value::Text(v.to_string()),
+            other => Value::Text(other.to_string()),
+        }
+    }
+
+    fn append(frame: &DataFrame, push: &mut dyn FnMut(Vec<Value>) -> Result<()>) -> Result<()> {
+        let series: Vec<_> = frame
+            .columns()
+            .iter()
+            .map(|c| c.as_materialized_series().rechunk())
+            .collect();
+        let mut cells: Vec<_> = series.iter().map(|s| s.iter()).collect();
+        for _ in 0..frame.height() {
+            push(
+                cells
+                    .iter_mut()
+                    .map(|column| column.next().map_or(Value::Null, value))
+                    .collect(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn columns_of<'a>(
+        fields: impl Iterator<Item = (impl std::fmt::Display + 'a, &'a DataType)>,
+    ) -> Vec<Column> {
+        fields
+            .map(|(name, ty)| Column::new(name.to_string(), sql_type(ty)))
+            .collect()
+    }
+
+    /// SPSS's name for a print format's numeric code.
+    fn spss_format(code: i64) -> Option<&'static str> {
+        Some(match code {
+            1 => "A",
+            2 => "AHEX",
+            3 => "COMMA",
+            4 => "DOLLAR",
+            5 => "F",
+            6 => "IB",
+            7 => "PIBHEX",
+            8 => "P",
+            9 => "PIB",
+            10 => "PK",
+            11 => "RB",
+            12 => "RBHEX",
+            15 => "Z",
+            16 => "N",
+            17 => "E",
+            20 => "DATE",
+            21 => "TIME",
+            22 => "DATETIME",
+            23 => "ADATE",
+            24 => "JDATE",
+            25 => "DTIME",
+            26 => "WKDAY",
+            27 => "MONTH",
+            28 => "MOYR",
+            29 => "QYR",
+            30 => "WKYR",
+            31 => "PCT",
+            32 => "DOT",
+            33 => "CCA",
+            34 => "CCB",
+            35 => "CCC",
+            36 => "CCD",
+            37 => "CCE",
+            38 => "EDATE",
+            39 => "SDATE",
+            40 => "MTIME",
+            41 => "YMDHMS",
+            _ => return None,
+        })
+    }
+
+    /// A variable's display format as its own program writes it, such as `F8.2`.
+    fn format_of(variable: &serde_json::Value) -> Option<String> {
+        if let Some(format) = variable["format"].as_str() {
+            return Some(format.to_string()).filter(|f| !f.is_empty());
+        }
+        let name = spss_format(variable["format_type"].as_i64()?)?;
+        let width = variable["format_width"].as_i64().unwrap_or(0);
+        Some(match variable["format_decimals"].as_i64() {
+            Some(decimals) if decimals > 0 => format!("{name}{width}.{decimals}"),
+            _ if width > 0 => format!("{name}{width}"),
+            _ => name.to_string(),
+        })
+    }
+
+    pub(super) fn run(cfg: &StatisticsReadConfig, ctx: &OpContext) -> Result<StepOutput> {
+        let path = ctx.dir.join(&cfg.path);
+        let format = FileFormat::of(&path).ok_or_else(|| {
+            failed(
+                NAME,
+                format!(
+                    "{} is not a file it reads: `path` ends in .sas7bdat or .xpt (SAS), .sav, \
+                     .zsav or .por (SPSS), or .dta (Stata)",
+                    path.display()
+                ),
+            )
+        })?;
+        if cfg.values == CodedValues::Labels && !format.has_value_labels() {
+            return Err(failed(
+                NAME,
+                format!(
+                    "`values: labels` needs value labels, and they can be read only from .sav, \
+                     .zsav and .dta files, not from {}",
+                    path.display()
+                ),
+            ));
+        }
+        std::fs::File::open(&path)
+            .map_err(|e| failed(NAME, format!("open {}: {e}", path.display())))?;
+        if format == FileFormat::SasTransport {
+            check_one_dataset(&path)?;
+        }
+        no_panic(NAME, &path, || load(cfg, ctx, &path, format))
+    }
+
+    fn load(
+        cfg: &StatisticsReadConfig,
+        ctx: &OpContext,
+        path: &Path,
+        format: FileFormat,
+    ) -> Result<StepOutput> {
+        let unreadable =
+            |e: &dyn std::fmt::Display| failed(NAME, format!("read {}: {e}", path.display()));
+        let loader = Loader::open(NAME, ctx.db_path)?;
+        let mut columns;
+        let names: Vec<String>;
+        let renames;
+        if let Some(stream) = format.stream() {
+            let options = || ScanOptions {
+                preserve_order: Some(true),
+                value_labels_as_strings: Some(cfg.values == CodedValues::Labels),
+                ..ScanOptions::default()
+            };
+            let schema =
+                readstat_schema(path, Some(options()), Some(stream)).map_err(|e| unreadable(&e))?;
+            columns = columns_of(schema.iter());
+            names = columns.iter().map(|c| c.name.clone()).collect();
+            renames = number_repeated_names(&mut columns);
+            let batches =
+                readstat_batch_iter(path, Some(options()), Some(stream), None, None, None)
+                    .map_err(|e| unreadable(&e))?;
+            loader.table(&cfg.output, &columns, |push| {
+                for batch in batches {
+                    append(&batch.map_err(|e| unreadable(&e))?, push)?;
+                }
+                Ok(())
+            })?;
+        } else {
+            let (_, frame) = read_por(path).map_err(|e| unreadable(&e))?;
+            columns = columns_of(frame.schema().iter());
+            names = columns.iter().map(|c| c.name.clone()).collect();
+            renames = number_repeated_names(&mut columns);
+            loader.table(&cfg.output, &columns, |push| append(&frame, push))?;
+        }
+
+        if let Some(table) = &cfg.variables {
+            let json = match format.stream() {
+                Some(stream) => {
+                    readstat_metadata_json(path, Some(stream)).map_err(|e| unreadable(&e))?
+                }
+                None => metadata_json_por(path).map_err(|e| unreadable(&e))?,
+            };
+            let metadata: serde_json::Value =
+                serde_json::from_str(&json).map_err(|e| unreadable(&e))?;
+            let variables = metadata["variables"]
+                .as_array()
+                .or_else(|| metadata["columns"].as_array())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let layout = [
+                Column::new("position", "INTEGER"),
+                Column::new("column_name", "VARCHAR"),
+                Column::new("label", "VARCHAR"),
+                Column::new("format", "VARCHAR"),
+                Column::new("value_labels", "JSON"),
+            ];
+            loader.table(table, &layout, |push| {
+                for (position, (name, column)) in (1..).zip(names.iter().zip(&columns)) {
+                    let none = serde_json::Value::Null;
+                    let variable = variables
+                        .iter()
+                        .find(|v| v["name"].as_str() == Some(name))
+                        .unwrap_or(&none);
+                    push(vec![
+                        Value::Int(position),
+                        Value::Text(column.name.clone()),
+                        text(variable["label"].as_str().filter(|l| !l.is_empty())),
+                        text(format_of(variable)),
+                        text(variable.get("value_labels").map(|l| l.to_string())),
+                    ])?;
+                }
+                Ok(())
+            })?;
+        }
+        loader.finish()?;
+        Ok(step_output(
+            renames
+                .iter()
+                .map(|(was, now)| {
+                    format!(
+                        "{NAME}: column '{was}' is loaded as '{now}', since another differs from it \
+                         only in case\n"
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_format_is_written_as_its_own_program_writes_it() {
+            for (variable, want) in [
+                (serde_json::json!({"format": "%9.0g"}), Some("%9.0g")),
+                (
+                    serde_json::json!({"format_type": 5, "format_width": 8, "format_decimals": 2}),
+                    Some("F8.2"),
+                ),
+                (
+                    serde_json::json!({"format_type": 20, "format_width": 11, "format_decimals": 0}),
+                    Some("DATE11"),
+                ),
+                (serde_json::json!({"format": null}), None),
+                (serde_json::json!({"format_type": 99}), None),
+            ] {
+                assert_eq!(format_of(&variable).as_deref(), want, "{variable}");
+            }
+        }
+
+        #[test]
+        fn a_transport_file_of_two_datasets_is_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            let one = std::fs::read("tests/fixtures/readers/survey.xpt").unwrap();
+            let path = dir.path().join("two.xpt");
+            std::fs::write(&path, &one).unwrap();
+            check_one_dataset(&path).unwrap();
+            // The library header takes three records; what follows is a dataset.
+            std::fs::write(&path, [&one[..], &one[240..]].concat()).unwrap();
+            let error = check_one_dataset(&path).unwrap_err().to_string();
+            assert!(error.contains("holds 2 datasets"), "{error}");
+        }
+    }
+}
+
+/// What the step does, for the described-examples test.
+#[cfg(test)]
+pub(crate) fn plan(with: &Value) -> Result<serde_json::Value> {
+    let cfg = StatisticsReadConfig::parse(with)?;
+    Ok(serde_json::json!({
+        "path": cfg.path,
+        "output": cfg.output,
+        "variables": cfg.variables,
+        "values": cfg.values.as_str(),
+    }))
+}

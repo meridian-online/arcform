@@ -250,7 +250,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 105] = [
+const MODULE_FILES: [&str; 111] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -329,6 +329,8 @@ const MODULE_FILES: [&str; 105] = [
     // crate: it exports nothing.
     "object.rs",
     "operator.rs",
+    // The tar and gzip half of `archive_extract`. Private to the crate: it exports nothing.
+    "operator/archive_stream.rs",
     // Works out a parameter's `x-at-most` bound on the data a step reads, for the run's
     // refusal and for a description. Private to the crate: it exports nothing.
     "operator/bound.rs",
@@ -350,18 +352,29 @@ const MODULE_FILES: [&str; 105] = [
     // `encrypt_column`, deterministic AES-256-SIV column encryption over `aes-siv`.
     // Private to the crate: it exports nothing.
     "operator/encrypt_column.rs",
+    // `evtx_read`, a Windows event log as a table. Private to the crate: it exports nothing.
+    "operator/evtx_read.rs",
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
     // Private to the crate: it exports nothing.
     "operator/lake_descriptor.rs",
     // `pack_probe`, a test-only operator that requires the packs its `with:` names.
     // Compiled into debug builds only; it exports nothing.
     "operator/pack_probe.rs",
+    // `pdf_read`, a PDF's text and metadata as a table. Private to the crate: it exports
+    // nothing.
+    "operator/pdf_read.rs",
     // The generated Reference section of each operator's README, and the test that
     // holds the READMEs to it. Compiled only for tests; it exports nothing.
     "operator/reference.rs",
     // `run_protocol`, subflow execution step in a file of its own. Private to the crate:
     // it exports nothing.
     "operator/run_protocol.rs",
+    // `statistics_read`, a SAS, SPSS or Stata file as a table. Private to the crate: it
+    // exports nothing.
+    "operator/statistics_read.rs",
+    // Loads the rows of a file-reading operator into tables in one transaction. Private to
+    // the crate: it exports nothing.
+    "operator/table_load.rs",
     "owned_folder.rs",
     "precondition.rs",
     "protocol_files.rs",
@@ -383,6 +396,7 @@ const MODULE_FILES: [&str; 105] = [
     "record/acquire_ddl_ops.rs",
     "record/extension_ops.rs",
     "record/model_ops.rs",
+    "record/reader_ops.rs",
     "record/sink_ops.rs",
     "record/table_ops.rs",
     "registry/cache.rs",

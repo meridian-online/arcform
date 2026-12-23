@@ -11,6 +11,14 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **`archive_extract` reads tar, gzipped tar and gzip archives beside zip.** The archive's content says how it is packed, not its name. A single gzipped file is extracted under the archive's name without `.gz`. Dates from a tar or gzip are in UTC.
+- **Three operators read files DuckDB cannot (`statistics_read`, `pdf_read` and `evtx_read`).** Each loads a table in one transaction, so a damaged file leaves the earlier table in place.
+  - **`statistics_read`** reads SAS (`.sas7bdat`, `.xpt`), SPSS (`.sav`, `.zsav`, `.por`) and Stata (`.dta`) files, with value labels in place of codes and a second table of the variables' labels and formats when asked.
+  - **`pdf_read`** gives a row for each page of a PDF: its text, and the document's title, author, dates and other metadata.
+  - **`evtx_read`** gives a row for each event of a Windows event log, with the whole event as JSON.
+- **Six SQL operations read further formats (`read-yaml`, `read-log`, `read-ods`, `read-google-sheet`, `read-xml` and `read-html-table`).** `read-log` takes web-server access logs and syslog, and keeps a line it cannot parse. `read-google-sheet` reads a private sheet with a declared bearer secret, and fails when Google answers with its sign-in page.
+- **`yaml` and `rusty_sheet` join the vetted extensions**, for DuckDB v2.0.1.
+- **A `file-readers` feature, part of `cli`,** holds the crates behind the three operators, so a library build without `cli` does not compile them.
 - **Four file-writing SQL operations join arc's operation catalogue (`write-file`, `write-delimited`, `write-json` and `write-columnar`).** Each writes a table with one `COPY … TO`, declares the file, folder or URL it writes, and gives its rows as a preview query that writes nothing.
   - **`write-file`** picks CSV, TSV, JSON, newline-delimited JSON or Parquet from the file's ending and refuses an ending it does not know.
   - **`write-delimited`** writes CSV, TSV, custom-delimited or fixed-width text, with delimiter, header, quoting, missing-value, date and compression options.

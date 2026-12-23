@@ -75,6 +75,7 @@ use crate::words::Stage;
 mod acquire_ddl_ops;
 mod extension_ops;
 mod model_ops;
+mod reader_ops;
 mod sink_ops;
 mod table_ops;
 
@@ -2550,6 +2551,12 @@ const CATALOGUE: &[Operation] = &[
     sink_ops::WRITE_DELIMITED_OP,
     sink_ops::WRITE_JSON_OP,
     sink_ops::WRITE_COLUMNAR_OP,
+    reader_ops::READ_YAML_OP,
+    reader_ops::READ_LOG_OP,
+    reader_ops::READ_ODS_OP,
+    reader_ops::READ_GOOGLE_SHEET_OP,
+    reader_ops::READ_XML_OP,
+    reader_ops::READ_HTML_TABLE_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -13922,6 +13929,7 @@ mod tests {
         assert!(new_ones(acquire_ddl_ops::LIST_FILES).is_empty());
         assert!(new_ones(acquire_ddl_ops::MANAGE_DDL).is_empty());
         assert!(new_ones(extension_ops::READ_COLUMNAR).is_empty());
+        assert!(new_ones(reader_ops::READ_XML).is_empty());
         assert_eq!(new_ones(extension_ops::PARSE_XML), ["into"]);
         assert_eq!(
             new_ones(extension_ops::TOKENISE_TEXT),

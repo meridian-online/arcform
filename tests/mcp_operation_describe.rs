@@ -315,6 +315,12 @@ fn called_with_each_operator_and_operation_it_returns_what_arc_operation_describ
                 "write-delimited",
                 "write-json",
                 "write-columnar",
+                "read-yaml",
+                "read-log",
+                "read-ods",
+                "read-google-sheet",
+                "read-xml",
+                "read-html-table",
             ]
             .map(String::from),
         )
@@ -365,6 +371,9 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "run_protocol",
         "convert_charset",
         "encrypt_column",
+        "statistics_read",
+        "pdf_read",
+        "evtx_read",
     ];
     let expected: Vec<&str> = [
         "filter-rows",
@@ -429,6 +438,12 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "write-delimited",
         "write-json",
         "write-columnar",
+        "read-yaml",
+        "read-log",
+        "read-ods",
+        "read-google-sheet",
+        "read-xml",
+        "read-html-table",
     ]
     .into_iter()
     .chain(expected_operators)

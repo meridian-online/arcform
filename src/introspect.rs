@@ -2162,7 +2162,7 @@ fn object_name_to_string(name: &ObjectName) -> String {
 /// is a path (or list of paths). Matched case-insensitively against the fn name that
 /// [`object_name_to_string`] already lowercased.
 fn is_file_reader(fn_name: &str) -> bool {
-    const READERS: [&str; 22] = [
+    const READERS: [&str; 24] = [
         "read_parquet",
         "parquet_scan",
         "read_csv",
@@ -2176,7 +2176,9 @@ fn is_file_reader(fn_name: &str) -> bool {
         "read_text",
         "read_blob",
         "read_xlsx",
+        "read_sheet",
         "read_xml",
+        "read_yaml",
         "read_dta",
         "read_stat",
         "st_read",

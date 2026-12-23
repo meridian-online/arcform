@@ -53,13 +53,14 @@ Use an operator for work that is not a query over tables already in the database
 
 | Purpose | Operators |
 | --- | --- |
-| Fetching | `http_fetch` (one file at an address; use `headers_env:` for secret headers), `html_link_discover` (the links on an index page; use `headers_env:` for secret headers), `archive_extract` (members of a zip; `remove_stale: true` deletes what the current archive does not hold from `dest`, for a member renamed on each publish), `dlt` (one resource of a paginated REST API, configured by dlt's `rest_api` source in `with: source:` and optional env-backed `with: auth:`) |
+| Fetching | `http_fetch` (one file at an address; use `headers_env:` for secret headers), `html_link_discover` (the links on an index page; use `headers_env:` for secret headers), `archive_extract` (members of a zip, tar or gzip archive; `remove_stale: true` deletes what the current archive does not hold from `dest`, for a member renamed on each publish), `dlt` (one resource of a paginated REST API, configured by dlt's `rest_api` source in `with: source:` and optional env-backed `with: auth:`) |
 | Entity resolution | `splink` (scores record pairs with a Splink model the Protocol supplies, for any dataset) |
 | Prediction | `ydf` (trains a gradient boosted trees, random forest or CART model on a Parquet file and writes its predictions for that file or another, and the model when asked) |
 | Embedding and projection | `text_embed`, `umap_project` |
 | Export and description | `parquet_export`, `datapackage_describe`, `finetype_validate`, `frictionless_validate`, `lake_descriptor` (a table's finished descriptor, or every table's, from a lake, for `parquet_export`'s `carry_created_from`; a table the lake lacks is a first publish) |
 | Publishing | `ducklake_write` (tables into a DuckLake on object storage, upserted on their keys as one snapshot; without the write credential it publishes into a local lake and the run stays green, and `arc run --publish` makes the live publish required), `ducklake_publish` (one Parquet file into a DuckLake catalog whose data path is local) |
 | A pinned Python script | `uv` (a script pinned by its digest, run with uv) |
+| Reading files | `statistics_read` (a SAS, SPSS or Stata file; `variables:` adds a table of labels and formats, `values: labels` loads labels in place of codes), `pdf_read` (a PDF's text, a row for each page, with its metadata), `evtx_read` (a Windows event log). YAML, log, OpenDocument, Google Sheets, XML and HTML-table files are read by operations instead: `arc operation search read` |
 | Column transforms | `convert_charset` (transcodes a table column between named character sets), `encrypt_column` (deterministically encrypts or decrypts a table column with AES-256-SIV using a key supplied through `key_env:`) |
 | Nested Protocols | `run_protocol` (runs another Protocol in an isolated workspace, passing parameters, input files and named secrets, and bringing back its declared outputs and check outcomes) |
 
