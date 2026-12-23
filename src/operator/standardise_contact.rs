@@ -267,13 +267,13 @@ fn read_phone(
 /// The crate takes off a national prefix, or the region's own country code, wherever the
 /// digits start with one, though they can be part of the number: `+7 812 326-00-00` would
 /// lose its 8. Its check that enough digits are left never fails, because its metadata
-/// gives no lengths for a country as a whole. So the fewest digits are given back that make
-/// the number valid or, when none do, that make it a length its country uses.
+/// gives no lengths for a country as a whole. So a number that came out not valid is given
+/// back what was taken off, a whole prefix or country code at a time, until it is valid or,
+/// when it never is, until it starts and is as long as its country's numbers can be.
 fn with_lost_digits(raw: &str, number: phonenumber::PhoneNumber) -> phonenumber::PhoneNumber {
     use phonenumber::Type;
     use phonenumber::country::Source;
-    let source = number.code().source();
-    if number.is_valid() && source != Source::Number {
+    if number.is_valid() {
         return number;
     }
     let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
@@ -282,30 +282,48 @@ fn with_lost_digits(raw: &str, number: phonenumber::PhoneNumber) -> phonenumber:
         .strip_suffix(extension.as_deref().unwrap_or_default())
         .unwrap_or(&digits);
     let code = number.code().value();
-    if source == Source::Plus {
-        given = given.strip_prefix(&code.to_string()).unwrap_or(given);
+    let code_digits = code.to_string();
+    if number.code().source() == Source::Plus {
+        given = given.strip_prefix(&code_digits).unwrap_or(given);
     }
     let kept = number.national().to_string();
     let Some(lost) = given.strip_suffix(&kept).map(str::len) else {
         return number;
     };
+    let regions = phonenumber::metadata::DATABASE
+        .by_code(&code)
+        .unwrap_or_default();
+    // What was taken off is a country code, where the number was read as holding one, then
+    // the national prefix, which the crate can take off twice.
+    let after_code = match number.code().source() {
+        Source::Number => code_digits.len(),
+        _ => 0,
+    };
+    let prefix = regions
+        .first()
+        .and_then(|region| region.national_prefix())
+        .map_or(0, str::len);
+    let longer: Vec<&str> = [lost.saturating_sub(prefix).max(after_code), after_code, 0]
+        .into_iter()
+        .filter(|start| *start < lost)
+        .map(|start| &given[start..])
+        .collect();
     let valid = |digits: &str| with_national(&number, digits).is_some_and(|n| n.is_valid());
-    let a_length_in_use = |digits: &str| {
-        let regions = phonenumber::metadata::DATABASE.by_code(&code);
-        regions.into_iter().flatten().any(|region| {
-            [Type::FixedLine, Type::Mobile, Type::TollFree]
-                .into_iter()
-                .filter_map(|kind| region.descriptors().get(kind))
-                .any(|kind| kind.possible_length().contains(&(digits.len() as u16)))
+    let possible = |digits: &str| {
+        regions.iter().map(|region| region.descriptors()).any(|of| {
+            of.general().is_match(digits)
+                && [Type::FixedLine, Type::Mobile, Type::TollFree]
+                    .into_iter()
+                    .filter_map(|kind| of.get(kind))
+                    .any(|kind| kind.possible_length().contains(&(digits.len() as u16)))
         })
     };
-    let longer = || (0..=lost).rev().map(|start| &given[start..]);
-    // Digits that are valid as they stand did not start with a country code.
-    let whole = Some(given).filter(|given| source == Source::Number && valid(given));
-    whole
-        .or_else(|| longer().find(|digits| valid(digits)))
-        .or_else(|| longer().find(|digits| a_length_in_use(digits)))
-        .filter(|digits| *digits != kept)
+    // A number already as long as its country's can be has lost nothing.
+    let restored = longer.iter().find(|digits| valid(digits)).or_else(|| {
+        let mut longer = longer.iter();
+        longer.find(|digits| !possible(&kept) && possible(digits))
+    });
+    restored
         .and_then(|digits| {
             let mut restored = serde_json::to_value(with_national(&number, digits)?).ok()?;
             restored["extension"] = serde_json::to_value(number.extension()).ok()?;
@@ -596,6 +614,17 @@ mod tests {
             ("GB", "020 7031 3000", "+442070313000", "true"),
             ("GB", "44 20 7031 3000", "+442070313000", "true"),
             ("US", "1 650 253 0000", "+16502530000", "true"),
+            // Digits that could also be a longer number are read as holding a country code.
+            ("DE", "49 30 12345678", "+493012345678", "true"),
+            ("DE", "49 151 23456789", "+4915123456789", "true"),
+            ("ID", "62 21 5551234", "+62215551234", "true"),
+            // A number cut short is not made valid with part of a country code, nor longer
+            // with a prefix no number in its country starts with.
+            ("FR", "33 2 34 56 78 9", "+3323456789", "false"),
+            ("FR", "01 23 45 67 8", "+3312345678", "false"),
+            ("AU", "02 9374 400", "+6129374400", "false"),
+            ("GB", "44 20 7031 30", "+4420703130", "false"),
+            ("US", "1 650 253 000", "+1650253000", "false"),
         ] {
             let parts = shown(phone_parts(Some(raw), region.parse().ok()));
             assert_eq!(parts[0], e164, "{raw} in {region:?}");
