@@ -524,13 +524,14 @@ jobs:
         run: cargo test --workspace --features mcp
 
       # `opendal` is off by default, so run the OpenDAL S3 remote freshness tests,
-      # `arc storage ls` tests, and the opendal_fetch operator tests here (the opendal
+      # `arc storage ls` tests, and the opendal_* operator tests here (the opendal
       # dependency graph is already built by the clippy step above).
       - name: test (opendal)
         run: |
           cargo test --workspace --features opendal --lib remote_freshness
           cargo test --workspace --features opendal --lib storage::
-          cargo test --workspace --features opendal --lib operator::tests::opendal_fetch
+          cargo test --workspace --features opendal --lib opendal
+          cargo test --workspace --features opendal --lib sftp::
           cargo test --workspace --features opendal --test remote_reads
           cargo test --workspace --features opendal --test operator_secrets
           cargo test --workspace --features opendal --test storage_ls
@@ -570,6 +571,7 @@ jobs:
           key: services
       - name: The service scripts are POSIX sh
         run: shellcheck -x --shell=sh scripts/test-services.sh tests/services/files/entrypoint.sh
+          && shellcheck tests/services/hdfs/start.sh
       - name: Install DuckDB (C library + CLI)
         run: |
           set -euo pipefail
@@ -588,12 +590,12 @@ jobs:
           echo "$HOME/duckdb" >> "$GITHUB_PATH"
       # arc installs these itself; staged first so a registry that serves nothing is a red
       # step here, and the tests do not each download one at once.
-      - name: Stage the postgres, mysql, ducklake and httpfs DuckDB extensions
+      - name: Stage the postgres, mysql, ducklake, httpfs and webbed DuckDB extensions
         run: |
           set -euo pipefail
-          "$HOME/duckdb/duckdb" -c "INSTALL postgres; INSTALL mysql; INSTALL ducklake; INSTALL httpfs;"
+          "$HOME/duckdb/duckdb" -c "INSTALL postgres; INSTALL mysql; INSTALL ducklake; INSTALL httpfs; INSTALL webbed FROM community;"
           dir="$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64"
-          for name in postgres_scanner mysql_scanner ducklake httpfs; do
+          for name in postgres_scanner mysql_scanner ducklake httpfs webbed; do
             test -f "$dir/$name.duckdb_extension"
           done
       - name: Install uv

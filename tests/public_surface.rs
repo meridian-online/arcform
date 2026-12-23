@@ -254,7 +254,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 113] = [
+const MODULE_FILES: [&str; 117] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -362,6 +362,8 @@ const MODULE_FILES: [&str; 113] = [
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
     // Private to the crate: it exports nothing.
     "operator/lake_descriptor.rs",
+    "operator/opendal_list.rs",
+    "operator/opendal_put.rs",
     // `pack_probe`, a test-only operator that requires the packs its `with:` names.
     // Compiled into debug builds only; it exports nothing.
     "operator/pack_probe.rs",
@@ -382,6 +384,7 @@ const MODULE_FILES: [&str; 113] = [
     "operator/standardise_contact.rs",
     // `stata_write`, over `polars-readstat-rs`. Private to the crate: it exports nothing.
     "operator/stata_write.rs",
+    "operator/store.rs",
     // The rows of a table as the values `stata_write` and `google_sheets_write` can hold.
     // Private to the crate: it exports nothing.
     "operator/table_cells.rs",
@@ -431,6 +434,7 @@ const MODULE_FILES: [&str; 113] = [
     // Local secrets management: service secret declarations, discovery, and DuckDB
     // CREATE TEMP SECRET prelude builder. Private runtime helpers stay pub(crate).
     "secrets.rs",
+    "sftp.rs",
     // The shell every `command:` runs on (brush, pinned) and `arc shell`. Private to
     // the crate.
     "shell.rs",

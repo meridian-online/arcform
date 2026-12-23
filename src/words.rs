@@ -635,8 +635,8 @@ mod tests {
     fn each_operation_declares_its_stage() {
         for op in crate::record::operations() {
             let expected = match op.long_name {
-                "read-file" | "read-delimited" | "read-columnar" | "list-files"
-                | "generate-rows" => Stage::Connect,
+                "read-file" | "read-delimited" | "read-columnar" | "read-elements"
+                | "list-files" | "generate-rows" => Stage::Connect,
                 "write-file" | "write-delimited" | "write-json" | "write-columnar"
                 | "write-xlsx" | "write-xml" | "write-html-table" | "write-feed" | "write-map" => {
                     Stage::Publish
@@ -967,6 +967,8 @@ mod tests {
         let expected_operators = [
             ("http_fetch", Stage::Connect),
             ("opendal_fetch", Stage::Connect),
+            ("opendal_list", Stage::Connect),
+            ("opendal_put", Stage::Publish),
             ("dlt", Stage::Connect),
             ("archive_extract", Stage::Connect),
             ("uv", Stage::Shape),

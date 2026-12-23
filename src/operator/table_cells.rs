@@ -83,21 +83,42 @@ pub(crate) fn check_relative_path(op: &str, field: &str, path: &str) -> Result<(
     Ok(())
 }
 
+/// The file at `path` below `dir`, which the setting `field` names and the operator is
+/// about to send somewhere. A symbolic link is followed only to a file in the folder, or
+/// where arc itself linked one of the Protocol's `inputs`.
+#[cfg(any(feature = "http-fetch", feature = "opendal", test))]
+pub(crate) fn ready_source(
+    op: &str,
+    field: &str,
+    ctx: &crate::operator::OpContext,
+    path: &str,
+) -> Result<PathBuf> {
+    let file = crate::subflow::canonicalize_inside(ctx.dir, &ctx.dir.join(path))
+        .or_else(|outside| {
+            crate::subflow::resolve_staged_input(ctx.dir, ctx.parent_inputs, path)?.ok_or(outside)
+        })
+        .map_err(|e| failed(op, format!("`{field}`: {e}")))?;
+    if !file.is_file() {
+        return Err(failed(op, format!("`{field}`: {path} is not a file")));
+    }
+    Ok(file)
+}
+
 /// `dest` in the Protocol's folder `dir`, its parent made. Refused when a symbolic link
 /// carries its folder out, or when `dest` is itself a link or a folder: the file is
 /// written beside `dest` and renamed over it, so it has to be a name in a folder that is
 /// inside, not wherever that name points. `dest` has passed [`check_relative_path`].
-pub(crate) fn ready_dest(op: &str, dir: &Path, dest: &str) -> Result<PathBuf> {
+pub(crate) fn ready_dest(op: &str, field: &str, dir: &Path, dest: &str) -> Result<PathBuf> {
     let (folder, name) = dest.rsplit_once('/').unwrap_or((".", dest));
     let folder = crate::subflow::canonicalize_inside(dir, &dir.join(folder))
-        .map_err(|e| failed(op, format!("`dest`: {e}")))?;
+        .map_err(|e| failed(op, format!("`{field}`: {e}")))?;
     std::fs::create_dir_all(&folder)
         .map_err(|e| failed(op, format!("make {}: {e}", folder.display())))?;
     let path = folder.join(name);
     if std::fs::symlink_metadata(&path).is_ok_and(|there| !there.is_file()) {
         return Err(failed(
             op,
-            format!("`dest`: `{dest}` is a symbolic link or a folder, not a file to replace"),
+            format!("`{field}`: `{dest}` is a symbolic link or a folder, not a file to replace"),
         ));
     }
     Ok(path)
@@ -443,8 +464,8 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("out")).unwrap();
-        assert!(ready_dest("op", dir.path(), "out/a.zip").is_err());
-        assert!(ready_dest("op", dir.path(), "made/here/a.zip").is_ok());
+        assert!(ready_dest("op", "dest", dir.path(), "out/a.zip").is_err());
+        assert!(ready_dest("op", "dest", dir.path(), "made/here/a.zip").is_ok());
         assert!(dir.path().join("made/here").is_dir());
     }
 
@@ -458,12 +479,15 @@ mod tests {
         std::fs::write(dir.path().join("kept.zip"), "kept").unwrap();
         for (link, to) in [("up.zip", "."), ("to.zip", "kept.zip"), ("gone.zip", "no")] {
             std::os::unix::fs::symlink(to, dir.path().join(link)).unwrap();
-            assert!(ready_dest("op", dir.path(), link).is_err(), "{link}");
+            assert!(
+                ready_dest("op", "dest", dir.path(), link).is_err(),
+                "{link}"
+            );
         }
-        assert!(ready_dest("op", dir.path(), "folder.zip").is_err());
+        assert!(ready_dest("op", "dest", dir.path(), "folder.zip").is_err());
 
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        let ready = ready_dest("op", dir.path(), "kept.zip").unwrap();
+        let ready = ready_dest("op", "dest", dir.path(), "kept.zip").unwrap();
         assert_eq!(ready, root.join("kept.zip"));
     }
 
