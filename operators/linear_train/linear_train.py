@@ -70,7 +70,9 @@ def main() -> int:
         warnings.simplefilter("always")
         scaler = StandardScaler()
         scaled = scaler.fit_transform(x)
-        if not np.isfinite(scaled).all():
+        # The variance too: where it overflows, scikit-learn can take a feature for a constant
+        # one and leave it as it is.
+        if not (np.isfinite(scaler.var_).all() and np.isfinite(scaled).all()):
             return refuse("a feature's values are too large to scale; divide them first")
         try:
             model.fit(scaled, y)
