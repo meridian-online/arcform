@@ -390,23 +390,34 @@ fn rename_over(
     part: &str,
     path: &str,
 ) -> std::result::Result<(), String> {
-    let Err(refused) = server.rename(part, path) else {
-        return Ok(());
+    use suppaftp::FtpError::UnexpectedResponse;
+
+    let refused = match server.rename(part, path) {
+        Ok(()) => return Ok(()),
+        Err(e @ UnexpectedResponse(_)) => e,
+        Err(e) => return Err(e.to_string()),
     };
-    let aside = format!("{part}.old");
-    if !matches!(refused, suppaftp::FtpError::UnexpectedResponse(_))
-        || server.rename(path, &aside).is_err()
-    {
-        return Err(refused.to_string());
+    // A folder would move aside as readily as a file, with all it holds.
+    match server.cwd(path) {
+        Ok(()) => return Err(format!("{path} is a folder")),
+        Err(UnexpectedResponse(_)) => {}
+        Err(e) => return Err(e.to_string()),
     }
-    let Err(refused) = server.rename(part, path) else {
-        let _ = server.rm(&aside);
-        return Ok(());
-    };
-    Err(match server.rename(&aside, path) {
-        Ok(()) => refused.to_string(),
-        Err(_) => format!("{refused}; the file that was there is now {aside}"),
-    })
+    let aside = format!("{part}.old");
+    match server.rename(path, &aside) {
+        Ok(()) => {}
+        Err(UnexpectedResponse(_)) => return Err(refused.to_string()),
+        Err(e) => return Err(format!("{e}; the file that was there may now be {aside}")),
+    }
+    if let Err(refused) = server.rename(part, path) {
+        return Err(match server.rename(&aside, path) {
+            Ok(()) => refused.to_string(),
+            Err(_) => format!("{refused}; the file that was there is now {aside}"),
+        });
+    }
+    server
+        .rm(&aside)
+        .map_err(|e| format!("the file was sent, but the one it replaces is left as {aside}: {e}"))
 }
 
 /// Send `from` to `path`: in parts where the store takes them, so a large file is never
@@ -511,7 +522,16 @@ mod tests {
             let answer = match command {
                 "USER" => "331 password".to_string(),
                 "PASS" => "230 in".to_string(),
-                "CWD" => "250 there".to_string(),
+                // It holds the folders its files are in.
+                "CWD" => {
+                    let within = format!("{}/", about.trim_end_matches('/'));
+                    let files = files.lock().unwrap();
+                    if within == "/" || files.keys().any(|path| path.starts_with(&within)) {
+                        "250 there".to_string()
+                    } else {
+                        "550 no such folder".to_string()
+                    }
+                }
                 "PASV" => {
                     let listener = TcpListener::bind("127.0.0.1:0")?;
                     let port = listener.local_addr()?.port();
@@ -560,7 +580,11 @@ mod tests {
                     let mut files = files.lock().unwrap();
                     let refuses = match manner {
                         Manner::RenamesNothing => true,
-                        Manner::RenamesOnlyToFreeNames => files.contains_key(about),
+                        Manner::RenamesOnlyToFreeNames => {
+                            let within = format!("{about}/");
+                            let taken = |path: &String| path == about || path.starts_with(&within);
+                            files.keys().any(taken)
+                        }
                         Manner::KeepsPartsAsTheyAre => renamed.ends_with(".part"),
                         Manner::Obliging | Manner::ReadsNothing => false,
                     };
@@ -621,6 +645,13 @@ mod tests {
                 assert!(said.contains("rename refused"), "{said}");
             }
         }
+
+        // The destination is a folder: `/out/a.csv/`.
+        let inside = BTreeMap::from([("/out/a.csv/b.csv".to_string(), b"old".to_vec())]);
+        let files: Files = Arc::new(Mutex::new(inside.clone()));
+        let said = send(ftp_server(Manner::RenamesOnlyToFreeNames, &files), b"new").unwrap_err();
+        assert!(said.contains("is a folder"), "{said}");
+        assert_eq!(*files.lock().unwrap(), inside);
 
         let files = Files::default();
         send(ftp_server(Manner::RenamesOnlyToFreeNames, &files), b"").unwrap();

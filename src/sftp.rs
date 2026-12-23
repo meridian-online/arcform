@@ -254,17 +254,12 @@ impl Sftp {
         let part = format!("{folder}/.{name}.{}.part", std::process::id());
         let sent = match self.send(from, &part).await {
             Ok(()) => self.replace(&part, path).await,
-            Err(e) => Err((e, false)),
+            Err(e) => Err(e),
         };
-        match sent {
-            Ok(()) => Ok(()),
-            // The only copy the server has left.
-            Err((e, true)) => Err(format!("{e}; the file is there as {part}")),
-            Err((e, false)) => {
-                let _ = self.session.remove_file(part.as_str()).await;
-                Err(e)
-            }
+        if sent.is_err() {
+            let _ = self.session.remove_file(part.as_str()).await;
         }
+        sent
     }
 
     async fn send(&self, from: &Path, part: &str) -> Said<()> {
@@ -284,19 +279,49 @@ impl Sftp {
     }
 
     /// Rename `part` over `path`. A server without OpenSSH's replacing rename will not
-    /// rename over a file, so there the old one is removed first. A failure says whether
-    /// that had happened.
-    async fn replace(&self, part: &str, path: &str) -> Result<(), (String, bool)> {
-        let kept = |e| (sftp_said(e), false);
-        if self.session.posix_rename(part, path).await.map_err(kept)? {
+    /// rename over a file, so there the old one is moved aside first, and put back if the
+    /// new one cannot take its name.
+    async fn replace(&self, part: &str, path: &str) -> Said<()> {
+        if self
+            .session
+            .posix_rename(part, path)
+            .await
+            .map_err(sftp_said)?
+        {
             return Ok(());
         }
-        let old = self.session.try_exists(path).await.map_err(kept)?;
-        if old {
-            self.session.remove_file(path).await.map_err(kept)?;
+        match self.session.metadata(path).await {
+            Ok(there) if there.is_dir() => return Err(format!("{path} is a folder")),
+            Ok(_) => {}
+            Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
+                return self.session.rename(part, path).await.map_err(sftp_said);
+            }
+            Err(e) => return Err(sftp_said(e)),
         }
-        let renamed = self.session.rename(part, path).await;
-        renamed.map_err(|e| (sftp_said(e), old))
+        let aside = format!("{part}.old");
+        if let Err(e) = self.session.rename(path, aside.as_str()).await {
+            return Err(match e {
+                SftpError::Status(_) => sftp_said(e),
+                // No answer, so it may have been done.
+                _ => format!(
+                    "{}; the file that was there may now be {aside}",
+                    sftp_said(e)
+                ),
+            });
+        }
+        if let Err(e) = self.session.rename(part, path).await {
+            let e = sftp_said(e);
+            return Err(match self.session.rename(aside.as_str(), path).await {
+                Ok(()) => e,
+                Err(_) => format!("{e}; the file that was there is now {aside}"),
+            });
+        }
+        self.session.remove_file(aside.as_str()).await.map_err(|e| {
+            format!(
+                "the file was sent, but the one it replaces is left as {aside}: {}",
+                sftp_said(e)
+            )
+        })
     }
 
     /// Make `folder` and those above it that are missing. A folder that cannot be made is
