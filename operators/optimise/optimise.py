@@ -207,10 +207,15 @@ def _refuse_non_convex(np, hessian: dict, sense: str) -> None:
         elif r == c and sign * a < 0:
             raise wrong
     if coupled:
-        # A covariance matrix is often singular, so rounding may leave it a hair below zero.
-        largest = np.abs(dense).max()
+        # Each variable is judged at its own size, as a correlation matrix does, so that
+        # small ones are not lost beside large ones.
+        squares = dense.diagonal()
+        if (squares <= 0).any():
+            raise wrong
+        own = np.sqrt(squares)
         try:
-            np.linalg.cholesky(dense / largest + 1e-9 * np.eye(len(coupled)))
+            # A covariance matrix is often singular, and rounding may leave it a hair below 0.
+            np.linalg.cholesky(dense / own / own[:, None] + 1e-9 * np.eye(len(coupled)))
         except np.linalg.LinAlgError:
             raise wrong from None
 

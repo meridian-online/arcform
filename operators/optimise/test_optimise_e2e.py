@@ -208,6 +208,14 @@ class EndToEnd(unittest.TestCase):
                 curve(("x", "x", 1.0), ("a", "a", size), ("b", "b", 3 * size)))
             self.near(plan, {"x": 0.75 * size / (1 + 0.75 * size),
                              "a": 0.75 / (1 + 0.75 * size), "b": 0.25 / (1 + 0.75 * size)})
+        # Three assets whose covariance matrix is singular, one far more variable: a and b
+        # move as one, so any split of them is as good and only their total is settled.
+        plan, _ = self.solve(
+            "minimise", variables(x=(0, *REAL), a=(0, *REAL), b=(0, *REAL)),
+            limits(all=(1, {"x": 1, "a": 1, "b": 1}, 1)),
+            curve(("x", "x", 1.0), ("a", "a", 1e-10), ("b", "b", 1e-10), ("a", "b", 2e-10),
+                  ("x", "a", 1e-12)))
+        self.assertAlmostEqual(plan["a"] + plan["b"], 1, places=5)
         for problem in (WYNDOR, FACTORIES):
             held, rows = problem
             best, whole = self.solve("maximise", held, rows)
@@ -287,6 +295,10 @@ class EndToEnd(unittest.TestCase):
             ("not convex", ("minimise", real, None, curve(("x", "x", -1.0)))),
             ("not convex", ("minimise", real, None, curve(("x", "x", 1.0), ("x", "y", 3.0),
                                                           ("y", "y", 1.0)))),
+            # The two small variables curve the wrong way, beside a third a long way above them.
+            ("not convex", ("minimise", variables(x=(1, *REAL), y=(1, *REAL), z=(1, *REAL)), None,
+                            curve(("x", "x", 1.0), ("y", "y", 1e-10), ("z", "z", 1e-10),
+                                  ("y", "z", 3e-10), ("x", "y", 1e-12)))),
             ("not concave", ("maximise", real, None, curve(("x", "y", 1.0)))),
             ("mixed-integer quadratic", ("minimise", variables(x=(1, 0, 5, "integer")), None,
                                          curve(("x", "x", 1.0)))),
