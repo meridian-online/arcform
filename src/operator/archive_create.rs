@@ -549,17 +549,23 @@ mod tests {
         std::fs::write(more.join("m.json"), "{}").unwrap();
         std::fs::write(parts.join("p.json"), "{}").unwrap();
         symlink(&more, dir.path().join("data/more")).unwrap();
+        symlink(&more, dir.path().join(".in")).unwrap();
         let inputs = Manifest::from_yaml_str(
             "name: p\ninputs:\n  given:\n    path: data/given/\n    kind: directory\n  \
              more:\n    path: data/more/\n    kind: directory\n  \
+             hidden:\n    path: .in/\n    kind: directory\n  \
              planted:\n    path: data/planted/\n    kind: directory\nsteps:\n  - name: s\n    \
              command: echo ok\n",
         )
         .unwrap()
         .inputs;
-        let made = ["given", "more"].map(|slot| {
-            let link = dir.path().join("data").join(slot);
-            let made = crate::subflow::record_staged_entry(&link).unwrap();
+        let made = [
+            ("given", "data/given"),
+            ("more", "data/more"),
+            ("hidden", ".in"),
+        ]
+        .map(|(slot, link)| {
+            let made = crate::subflow::record_staged_entry(&dir.path().join(link)).unwrap();
             (slot.to_string(), made)
         });
         let made = BTreeMap::from(made);
@@ -604,6 +610,14 @@ mod tests {
                 "'**/*.csv', '**/*.json', 'data/given/*.csv'",
                 "put `data/given/**/*.json` and `data/more/**/*.json` in its place",
             ),
+            // Each way to reach a folder is named once, and a hidden one only to a
+            // pattern that names what is hidden.
+            (
+                "'**/**/*.json'",
+                "put `data/given/**/*.json` and `data/given/**/**/*.json` and \
+                 `data/more/**/*.json` and `data/more/**/**/*.json` in its place",
+            ),
+            ("'.*/*.json'", "put `.in/*.json` in its place"),
             (
                 "'data/*/*.json'",
                 "put `data/given/*.json` and `data/more/*.json` in its place",
