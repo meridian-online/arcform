@@ -516,6 +516,7 @@ Rulings behind it:
 - **HiGHS's "unbounded or infeasible" is settled.** Its presolve can stop knowing only that there is no best answer. The script then solves the same constraints with no objective: feasible means unbounded.
 - **Each quadratic row counts once, as written:** `coefficient` times its two variables, with no factor of a half. A covariance matrix with both halves is then the portfolio's variance.
 - **The script tests that quadratic terms are convex itself.** HiGHS needs it, does not promise to notice every problem that is not, and reports only a solver error when it does. Mixed-integer quadratic problems, which HiGHS does not solve, are refused by name.
+- **Small numbers are not lost.** HiGHS's tolerances are fixed sizes and it reads a coefficient of 1e-9 or less as 0. The script scales an objective of small numbers up by a power of two, without which a covariance matrix of daily returns gives a wrong answer called `optimal`, and refuses a constraint's coefficient that HiGHS would drop.
 - **Reproducible unless stopped.** Variables and constraints are sorted by name before the solver sees them, and it runs on one thread with a fixed seed, so a problem with several best answers gives the same one each time. `time_limit` is the exception, and its description says so.
 - **Why a managed environment.** The `highs` DuckDB extension has no build for the DuckDB arc carries, and the `highs` crate takes no quadratic objective.
 

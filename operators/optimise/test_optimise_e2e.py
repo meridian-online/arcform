@@ -191,6 +191,26 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual((summary["status"], summary["objective"], summary["mip_gap"],
                               summary["best_bound"]), ("unbounded", None, None, None))
 
+    def test_an_objective_of_small_numbers_is_solved_as_closely(self):
+        # The least variance with weights adding up to 1 is at 3/4 and 1/4 at any scale.
+        for size in (1.0, 1e-4, 1e-6, 1e-12):
+            plan, summary = self.solve(
+                "minimise", variables(a=(0, *REAL), b=(0, *REAL)),
+                limits(all=(1, {"a": 1, "b": 1}, 1)),
+                curve(("a", "a", size), ("b", "b", 3 * size)))
+            self.near(plan, {"a": 0.75, "b": 0.25})
+            self.assertAlmostEqual(summary["objective"] / size, 0.75, places=5)
+        for problem in (WYNDOR, FACTORIES):
+            held, rows = problem
+            best, whole = self.solve("maximise", held, rows)
+            small = held.set_column(1, "cost", pa.array(
+                [c * 1e-9 for c in held.column("cost").to_pylist()]))
+            plan, summary = self.solve("maximise", small, rows)
+            self.near(plan, best)
+            self.assertAlmostEqual(summary["objective"] * 1e9, whole["objective"], places=5)
+            if whole["best_bound"] is not None:
+                self.assertAlmostEqual(summary["best_bound"] * 1e9, whole["best_bound"], places=5)
+
     def test_the_order_of_the_rows_does_not_change_a_byte(self):
         # Every split of the 10 between the ten variables is as good, so the solver's path
         # decides which it returns.
@@ -252,6 +272,10 @@ class EndToEnd(unittest.TestCase):
              ("maximise", held, {**rows, "constraints": rows["constraints"].slice(1)})),
             ("names variable 'windows'", ("maximise", held.slice(0, 1), rows)),
             ("coefficient of 1e15", ("minimise", real, limits(r=(None, {"x": 1e16}, 1)))),
+            ("5e-10 of variable 'x' in constraint 'r'",
+             ("minimise", real, limits(r=(1, {"x": 5e-10}, None)))),
+            ("too far apart in size", ("minimise", real, None, curve(("x", "x", 1.0),
+                                                                     ("y", "y", 1e-10)))),
             ("not convex", ("minimise", real, None, curve(("x", "x", -1.0)))),
             ("not convex", ("minimise", real, None, curve(("x", "x", 1.0), ("x", "y", 3.0),
                                                           ("y", "y", 1.0)))),

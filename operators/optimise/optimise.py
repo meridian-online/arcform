@@ -41,6 +41,8 @@ import tempfile
 SENSES = ("maximise", "minimise")
 TYPES = ("binary", "continuous", "integer")
 VALUE = "value"
+# HiGHS reads a coefficient this small or smaller as 0 (its `small_matrix_value`).
+NEGLIGIBLE = 1e-9
 
 
 class Refusal(Exception):
@@ -314,6 +316,11 @@ def run(o: argparse.Namespace) -> int:
             matrix = _terms(values("coefficients", "constraint"), values("coefficients", "variable"),
                             values("coefficients", "coefficient"), constraints, variables,
                             "coefficients", "constraint")
+            for r, c, a in matrix:
+                if 0 < abs(a) <= NEGLIGIBLE:
+                    raise Refusal(f"the coefficient {a:g} of variable {ids[c]!r} in constraint "
+                                  f"{list(constraints)[r]!r} is so small that HiGHS would read it "
+                                  "as 0; state the variable or the constraint in other units")
 
         quadratic: list = []
         if o.quadratic is not None:
@@ -377,6 +384,16 @@ def _solve(np, o, cost, lower, upper, whole, row_lower, row_upper, matrix, hessi
         return np.concatenate([[0], np.cumsum(counts)]).astype(np.int32)
 
     n = len(cost)
+    # HiGHS stops within fixed tolerances of the best objective, so one whose numbers are
+    # all small, such as a covariance matrix of daily returns, would count any solution as
+    # best. Doubling it until its largest number is near 1 moves no solution.
+    largest = max((abs(a) for a in (hessian.values() if hessian else cost)), default=0.0)
+    scale = 2.0 ** -min(0, math.frexp(largest)[1]) if largest else 1.0
+    cost = [a * scale for a in cost]
+    hessian = {at: a * scale for at, a in hessian.items()}
+    if any(r == c and abs(a) <= NEGLIGIBLE for (r, c), a in hessian.items()):
+        raise Refusal("the quadratic terms are too far apart in size for HiGHS, which would read "
+                      "the smallest as 0; state the variables in other units")
 
     def solver(cost):
         h = highspy.Highs()
@@ -444,7 +461,7 @@ def _solve(np, o, cost, lower, upper, whole, row_lower, row_upper, matrix, hessi
     def finite(x):
         return float(x) + 0.0 if math.isfinite(x) else None
 
-    return status, solution, finite(info.mip_gap) if found else None, finite(info.mip_dual_bound)
+    return status, solution, finite(info.mip_gap) if found else None, finite(info.mip_dual_bound / scale)
 
 
 def _write(pq, writes: list[tuple]) -> None:
