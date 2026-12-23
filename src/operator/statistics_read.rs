@@ -553,6 +553,18 @@ mod read {
         }
     }
 
+    /// A value of a portable file without the spaces that pad a text, which the crate takes
+    /// off for every other format. A text of nothing else is missing.
+    fn unpadded(value: Value) -> Value {
+        match value {
+            Value::Text(text) => match text.trim_end_matches(' ') {
+                "" => Value::Null,
+                kept => Value::Text(kept.to_string()),
+            },
+            other => other,
+        }
+    }
+
     /// A time column's values as intervals.
     ///
     /// The crate gives elapsed seconds as a time of day, and the frame marks one outside
@@ -781,14 +793,8 @@ mod read {
             names = columns.iter().map(|c| c.name.clone()).collect();
             renames = number_repeated_names(&mut columns);
             loader.table(&cfg.output, &columns, |push| {
-                append(&frame, &conversions, Vec::new(), &mut |mut row| {
-                    for cell in &mut row {
-                        // The format cannot store an empty text, which SPSS writes as a space.
-                        if matches!(cell, Value::Text(text) if text == " ") {
-                            *cell = Value::Null;
-                        }
-                    }
-                    push(row)
+                append(&frame, &conversions, Vec::new(), &mut |row| {
+                    push(row.into_iter().map(unpadded).collect())
                 })
             })?;
         }
@@ -833,22 +839,44 @@ mod read {
             })?;
         }
         loader.finish()?;
-        Ok(step_output(
-            renames
-                .iter()
-                .map(|(was, now)| {
-                    format!(
-                        "{NAME}: column '{was}' is loaded as '{now}', since another differs from it \
-                         only in case\n"
-                    )
-                })
-                .collect(),
-        ))
+        let mut notes: String = renames
+            .iter()
+            .map(|(was, now)| {
+                format!(
+                    "{NAME}: column '{was}' is loaded as '{now}', since another differs from it \
+                     only in case\n"
+                )
+            })
+            .collect();
+        if format == FileFormat::SpssPortable {
+            notes.push_str(&format!(
+                "{NAME}: missing values declared in a .por file are not read, so any are loaded \
+                 as stored\n"
+            ));
+        }
+        Ok(step_output(notes))
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_portable_text_loses_its_padding_and_nothing_else() {
+            for (stored, want) in [
+                ("", None),
+                ("   ", None),
+                ("Bo ", Some("Bo")),
+                (" a b", Some(" a b")),
+            ] {
+                assert_eq!(
+                    unpadded(Value::Text(stored.to_string())),
+                    text(want),
+                    "{stored:?}"
+                );
+            }
+            assert_eq!(unpadded(Value::Int(1)), Value::Int(1));
+        }
 
         #[test]
         fn a_format_is_written_as_its_own_program_writes_it() {
