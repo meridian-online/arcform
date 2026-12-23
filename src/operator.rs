@@ -1213,9 +1213,10 @@ use serde_json::Value as Json;
 ///
 /// This is not a general JSON Schema validator. It reads the keywords the
 /// operator schemas use and no others: `type` (`object`, `array`, `string`,
-/// `integer`, `number`), `enum`, `properties`, `required`, `additionalProperties`
-/// (`false` or a schema), `items`, `minItems`, `minProperties`, `minimum`,
-/// `exclusiveMaximum` and `pattern`. A keyword it does not read (`default`,
+/// `integer`, `number`, `boolean`), `enum`, `properties`, `required`,
+/// `additionalProperties` (`false` or a schema), `items`, `minItems`,
+/// `minProperties`, `minimum`, `exclusiveMinimum`, `exclusiveMaximum`, `pattern`
+/// and `oneOf`. A keyword it does not read (`default`,
 /// `description`, `x-at-most`) is not checked here; the operator's own typed
 /// parse at load stays the gate for those, as the schema's own doc says.
 /// `every_keyword_a_with_schema_uses_is_one_the_check_reads` fails when a schema
