@@ -121,8 +121,8 @@ mod read {
     use polars_core::prelude::{AnyValue, DataFrame, DataType, Series, TimeUnit as FrameUnit};
     use polars_readstat_rs::stata::{Endian, NumericType, StataReader, VarType};
     use polars_readstat_rs::{
-        ReadStatFormat, ScanOptions, metadata_json_por, read_por, readstat_batch_iter,
-        readstat_metadata_json, readstat_schema,
+        ReadStatFormat, ReadstatBatchIter, ScanOptions, metadata_json_por, read_por,
+        readstat_batch_iter, readstat_metadata_json, readstat_schema,
     };
 
     use super::super::table_load::{
@@ -285,6 +285,10 @@ mod read {
 
     /// A number of a Stata row, decoded from its bytes.
     struct StataNumber {
+        /// Its variable's place in the file.
+        variable: usize,
+        /// Its value labels are loaded in its place, so only its missing values are used.
+        labelled: bool,
         /// Where its bytes start in the row.
         at: usize,
         stored_as: NumericType,
@@ -354,25 +358,25 @@ mod read {
         }
     }
 
-    /// The numbers a Stata file shows as dates, read from its rows by arc.
+    /// The numbers of a Stata file that arc reads from its rows: the dates, and what the
+    /// crate gives as text that is not a label.
     ///
     /// The crate converts them itself with no way to turn that off, taking weeks, months,
     /// quarters and years for days, and dropping a time whose display format shows a date.
+    /// Of a labelled variable it gives an extended missing value as the text `NaN`, and it
+    /// takes a variable naming a label set the file does not define for a labelled one.
     struct StataDates {
         rows: BufReader<File>,
         row: Vec<u8>,
         big: bool,
         version: u16,
-        /// By the variable's place in the file, in that order.
-        numbers: Vec<(usize, StataNumber)>,
+        /// In the order of their variables.
+        numbers: Vec<StataNumber>,
     }
 
     impl StataDates {
-        /// `labelled` says whether a variable is loaded as its value labels instead.
-        fn open(
-            path: &Path,
-            labelled: impl Fn(usize) -> bool,
-        ) -> std::result::Result<Self, String> {
+        /// `labels` says whether value labels are loaded in place of the numbers they label.
+        fn open(path: &Path, labels: bool) -> std::result::Result<Self, String> {
             let reader = StataReader::open(path).map_err(|e| e.to_string())?;
             let (header, metadata) = (reader.header(), reader.metadata());
             let mut numbers = Vec::new();
@@ -389,19 +393,19 @@ mod read {
                     .trim_start_matches('%')
                     .trim_start_matches('-')
                     .starts_with(|c: char| c.is_ascii_alphabetic());
+                let label_set = variable.value_label_name.as_ref().filter(|_| labels);
+                let labelled = label_set
+                    .is_some_and(|name| metadata.value_labels.iter().any(|set| set.name == *name));
                 if let VarType::Numeric(stored_as) = variable.var_type
-                    && dated
-                    && !labelled(i)
+                    && (dated || label_set.is_some())
                 {
-                    let period = StataPeriod::of(format);
-                    numbers.push((
-                        i,
-                        StataNumber {
-                            at,
-                            stored_as,
-                            period,
-                        },
-                    ));
+                    numbers.push(StataNumber {
+                        variable: i,
+                        labelled,
+                        at,
+                        stored_as,
+                        period: StataPeriod::of(format).filter(|_| !labelled),
+                    });
                 }
                 at += usize::from(*width);
             }
@@ -433,15 +437,36 @@ mod read {
                 self.rows
                     .read_exact(&mut self.row)
                     .map_err(|e| e.to_string())?;
-                for (column, (i, number)) in columns.iter_mut().zip(&self.numbers) {
+                for (column, number) in columns.iter_mut().zip(&self.numbers) {
                     column.push(number.read(&self.row, self.big, self.version).map_err(
                         |count| {
-                            format!("variable {} holds {count}, too far off to be a date", i + 1)
+                            format!(
+                                "variable {} holds {count}, too far off to be a date",
+                                number.variable + 1
+                            )
                         },
                     )?);
                 }
             }
             Ok(columns)
+        }
+    }
+
+    /// The crate's batches of rows.
+    ///
+    /// Dropped with rows still to come, as on an error, its iterators for every format but
+    /// `.sas7bdat` wait for threads that are themselves waiting to hand over a batch.
+    /// Taking what is left first lets those finish.
+    struct Batches {
+        rows: ReadstatBatchIter,
+        waits_when_dropped: bool,
+    }
+
+    impl Drop for Batches {
+        fn drop(&mut self) {
+            if self.waits_when_dropped {
+                self.rows.by_ref().for_each(drop);
+            }
         }
     }
 
@@ -451,8 +476,10 @@ mod read {
         AsRead,
         /// SPSS and SAS times: seconds elapsed, which may pass a day or be negative.
         Elapsed,
-        /// A Stata date, read by [`StataDates`], and its DuckDB type.
+        /// A Stata number read by [`StataDates`], and its DuckDB type.
         Stored(&'static str),
+        /// A Stata variable's labels, `NULL` where [`StataDates`] finds a missing value.
+        Labelled,
     }
 
     impl Conversion {
@@ -460,6 +487,7 @@ mod read {
             match self {
                 Self::Elapsed => return "INTERVAL",
                 Self::Stored(sql_type) => return sql_type,
+                Self::Labelled => return "VARCHAR",
                 Self::AsRead => {}
             }
             match data_type {
@@ -536,7 +564,7 @@ mod read {
         Ok(values)
     }
 
-    /// Push a frame's rows. `stored` holds the [`Conversion::Stored`] columns, in order.
+    /// Push a frame's rows. `stored` holds the numbers [`StataDates`] read, in order.
     fn append(
         frame: &DataFrame,
         conversions: &[Conversion],
@@ -551,6 +579,15 @@ mod read {
                 Conversion::AsRead => series.rechunk().iter().map(value).collect(),
                 Conversion::Elapsed => elapsed(series).map_err(|e| failed(NAME, e))?,
                 Conversion::Stored(_) => stored.next().unwrap_or_default(),
+                Conversion::Labelled => series
+                    .rechunk()
+                    .iter()
+                    .zip(stored.next().unwrap_or_default())
+                    .map(|(label, number)| match number {
+                        Value::Null => Value::Null,
+                        _ => value(label),
+                    })
+                    .collect(),
             };
             columns.push(cells.into_iter());
         }
@@ -573,10 +610,10 @@ mod read {
         fields
             .enumerate()
             .map(|(i, (name, data_type))| {
-                let date =
-                    dates.and_then(|d| d.numbers.iter().find(|(variable, _)| *variable == i));
-                let conversion = match (date, data_type) {
-                    (Some((_, number)), _) => Conversion::Stored(number.sql_type()),
+                let number = dates.and_then(|d| d.numbers.iter().find(|n| n.variable == i));
+                let conversion = match (number, data_type) {
+                    (Some(number), _) if number.labelled => Conversion::Labelled,
+                    (Some(number), _) => Conversion::Stored(number.sql_type()),
                     (None, DataType::Time) => Conversion::Elapsed,
                     _ => Conversion::AsRead,
                 };
@@ -697,23 +734,21 @@ mod read {
             };
             let schema =
                 readstat_schema(path, Some(options()), Some(stream)).map_err(|e| unreadable(&e))?;
-            let mut dates = None;
-            if format == FileFormat::Stata {
-                let labelled = |i: usize| {
-                    schema
-                        .get_at_index(i)
-                        .is_some_and(|(_, data_type)| *data_type == DataType::String)
-                };
-                dates = Some(StataDates::open(path, labelled).map_err(|e| unreadable(&e))?);
-            }
+            let mut dates = if format == FileFormat::Stata {
+                Some(StataDates::open(path, labels).map_err(|e| unreadable(&e))?)
+            } else {
+                None
+            };
             (columns, conversions) = layout(schema.iter(), dates.as_ref());
             names = columns.iter().map(|c| c.name.clone()).collect();
             renames = number_repeated_names(&mut columns);
-            let batches =
-                readstat_batch_iter(path, Some(options()), Some(stream), None, None, None)
-                    .map_err(|e| unreadable(&e))?;
+            let mut batches = Batches {
+                rows: readstat_batch_iter(path, Some(options()), Some(stream), None, None, None)
+                    .map_err(|e| unreadable(&e))?,
+                waits_when_dropped: format != FileFormat::Sas,
+            };
             loader.table(&cfg.output, &columns, |push| {
-                for batch in batches {
+                for batch in batches.rows.by_ref() {
                     let batch = batch.map_err(|e| unreadable(&e))?;
                     let stored = match &mut dates {
                         Some(dates) => dates.next(batch.height()).map_err(|e| unreadable(&e))?,
@@ -846,6 +881,8 @@ mod read {
         fn a_stata_number_is_read_in_either_byte_order_with_its_missing_values() {
             let read = |stored_as, bytes: &[u8], big, version| {
                 let number = StataNumber {
+                    variable: 0,
+                    labelled: false,
                     at: 1,
                     stored_as,
                     period: None,

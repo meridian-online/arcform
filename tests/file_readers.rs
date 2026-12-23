@@ -12,6 +12,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -65,15 +66,19 @@ impl Protocol {
     }
 
     fn arc(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_arc"))
+        self.command(args).output().expect("spawn arc")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_arc"));
+        command
             .current_dir(self.dir())
             .env("ARCFORM_HISTORY_DIR", self.dir().join(".history"))
             .env("SHEET_TOKEN", "a-test-token")
             // A time zone that is not UTC, so a time converted by mistake shows.
             .env("TZ", "Australia/Sydney")
-            .args(args)
-            .output()
-            .expect("spawn arc")
+            .args(args);
+        command
     }
 
     fn try_record(&self, operation: &str, step: &str, arguments: &Value) -> Output {
@@ -288,6 +293,91 @@ fn statistics_read_keeps_the_columns_of_a_stata_file_of_no_rows() {
     assert_eq!(protocol.columns("empty"), ["id DOUBLE", "month DATE"]);
     assert_eq!(protocol.query("SELECT count(*) FROM empty"), ["0"]);
     assert_eq!(protocol.query("SELECT count(*) FROM described"), ["2"]);
+}
+
+#[test]
+fn statistics_read_loads_only_real_labels_and_no_missing_value_as_text() {
+    let protocol = Protocol::operator(
+        "statistics_read",
+        &json!({"path": "raw/labels.dta", "output": "graded", "values": "labels"}),
+    );
+    protocol.run();
+    assert_eq!(protocol.columns("graded"), ["grade VARCHAR", "month DATE"]);
+    assert_eq!(
+        protocol.query("SELECT * FROM graded ORDER BY rowid"),
+        ["Low,2026-01-01", "NULL,NULL", "NULL,NULL", "2,NULL"]
+    );
+}
+
+/// A Stata file (format 114) of a `%td` variable whose first value is no date and 999
+/// others, long enough that its readers have batches waiting when the first one fails.
+fn a_long_file_with_a_bad_date() -> Vec<u8> {
+    let columns: u16 = 1000;
+    let threads = std::thread::available_parallelism().map_or(8, usize::from);
+    let rows = 1000 * (4 * threads + 4);
+    let padded = |text: &str, width: usize| {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.resize(width, 0);
+        bytes
+    };
+    let mut file = vec![114, 2, 1, 0];
+    file.extend(columns.to_le_bytes());
+    file.extend(u32::try_from(rows).unwrap().to_le_bytes());
+    file.extend(padded("", 81 + 18));
+    // A double, then bytes.
+    file.push(0xff);
+    file.extend(vec![0xfb; 999]);
+    for i in 0..columns {
+        file.extend(padded(&format!("v{i}"), 33));
+    }
+    file.extend(padded("", 2 * 1001));
+    for i in 0..columns {
+        file.extend(padded(if i == 0 { "%td" } else { "%8.0g" }, 49));
+    }
+    // Label sets, variable labels, and the end of the expansion fields.
+    file.extend(padded("", 1000 * (33 + 81) + 5));
+    for row in 0..rows {
+        let day: f64 = if row == 0 { 2e12 } else { 24108.0 };
+        file.extend(day.to_le_bytes());
+        file.extend([1; 999]);
+    }
+    file
+}
+
+#[test]
+fn statistics_read_fails_at_once_on_a_bad_value_early_in_a_long_file() {
+    let protocol = Protocol::operator(
+        "statistics_read",
+        &json!({"path": "raw/long.dta", "output": "long"}),
+    );
+    std::fs::write(
+        protocol.dir().join("raw/long.dta"),
+        a_long_file_with_a_bad_date(),
+    )
+    .unwrap();
+    let log = protocol.dir().join("said.txt");
+    let out = std::fs::File::create(&log).unwrap();
+    let mut arc = protocol
+        .command(&["run"])
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .spawn()
+        .expect("spawn arc");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = arc.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            arc.kill().unwrap();
+            arc.wait().unwrap();
+            panic!("the run is still waiting after two minutes");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let said = std::fs::read_to_string(&log).unwrap();
+    assert!(!status.success(), "{said}");
+    assert!(said.contains("too far off to be a date"), "{said}");
 }
 
 #[test]
