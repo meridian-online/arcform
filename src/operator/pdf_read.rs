@@ -114,18 +114,23 @@ mod read {
             Some(b'-') => -1,
             Some(_) => return None,
         };
-        // `+10'00'`, and the forms other writers leave: `+10'00`, `+1000` and `+10`.
-        let zone: String = zone.chars().skip(1).filter(|c| *c != '\'').collect();
-        if !zone.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let offset = match (sign, zone.len()) {
-            (0, _) | (_, 0) => 0,
-            (_, 2) => zone.parse::<i64>().ok()? * 3600,
-            (_, 4) => zone[..2].parse::<i64>().ok()? * 3600 + zone[2..].parse::<i64>().ok()? * 60,
-            _ => return None,
+        // `+10'00'`, and the forms other writers leave: `+9'00'`, `+10'00`, `+1000`, `+10`.
+        let zone = zone.get(1..).unwrap_or_default();
+        let (hours, minutes) = match zone.split_once('\'') {
+            Some((hours, minutes)) => (hours, minutes.trim_end_matches('\'')),
+            None if zone.is_ascii() && zone.len() == 4 => zone.split_at(2),
+            None if matches!(zone.len(), 0 | 2) => (zone, ""),
+            None => return None,
         };
-        Some((seconds - sign * offset) * 1_000_000)
+        let number = |digits: &str| {
+            if digits.bytes().all(|b| b.is_ascii_digit()) {
+                format!("0{digits}").parse::<i64>().ok()
+            } else {
+                None
+            }
+        };
+        let offset = number(hours)?.checked_mul(3600)? + number(minutes)?.checked_mul(60)?;
+        (seconds - sign * offset).checked_mul(1_000_000)
     }
 
     pub(super) fn run(cfg: &PdfReadConfig, ctx: &OpContext) -> Result<StepOutput> {
@@ -253,6 +258,7 @@ mod read {
             for (date, want) in [
                 ("D:20260102030405+10'00'", Some("2026-01-01T17:04:05Z")),
                 ("D:20260102030405-0330", Some("2026-01-02T06:34:05Z")),
+                ("D:20260102030405+9'00'", Some("2026-01-01T18:04:05Z")),
                 ("D:20260102030405+10", Some("2026-01-01T17:04:05Z")),
                 ("D:20260102030405+330", None),
                 ("D:20260102030405+AEST", None),

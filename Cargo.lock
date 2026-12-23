@@ -200,6 +200,7 @@ dependencies = [
  "pdf-extract",
  "polars-core",
  "polars-readstat-rs",
+ "quick-xml 0.31.0",
  "regex",
  "reqwest 0.13.4",
  "rusty-s3",

@@ -509,6 +509,56 @@ fn evtx_read_gives_a_row_for_each_event() {
         ),
         ["4,4,4,true"]
     );
+    assert_eq!(
+        protocol.query(
+            "SELECT DISTINCT channel, provider = event->>'$.Event.System.Provider_attributes.Name', \
+             event_id::VARCHAR = event->>'$.Event.System.EventID', computer IS NOT NULL FROM events"
+        ),
+        ["Security,true,true,true"]
+    );
+}
+
+/// Damage done to the one chunk of the fixture log, each of which arc must report and
+/// not read past or follow for ever.
+#[test]
+fn evtx_read_refuses_a_damaged_log_and_skips_the_part_when_asked() {
+    let log = std::fs::read(fixtures().join("new-user-security.evtx")).unwrap();
+    let chunk = 4096;
+    let cut = log[..log.len() - 1000].to_vec();
+    let mut no_size = log.clone();
+    no_size[chunk + 512 + 4..][..4].fill(0);
+    let mut looped = log.clone();
+    let head = (chunk + 128..chunk + 384)
+        .step_by(4)
+        .find(|at| looped[*at..][..4] != [0; 4])
+        .expect("the chunk has names");
+    let first: [u8; 4] = looped[head..][..4].try_into().unwrap();
+    let at = chunk + u32::from_le_bytes(first) as usize;
+    looped[at..][..4].copy_from_slice(&first);
+    for (damaged, why) in [
+        (cut, "cut off inside a chunk"),
+        (no_size, "gives its size as 0 bytes"),
+        (looped, "names or templates loops"),
+    ] {
+        for on_error in ["fail", "skip"] {
+            let protocol = Protocol::operator(
+                "evtx_read",
+                &json!({"path": "raw/log.evtx", "output": "events", "on_error": on_error}),
+            );
+            std::fs::write(protocol.dir().join("raw/log.evtx"), &damaged).unwrap();
+            if on_error == "fail" {
+                let said = protocol.failing_run();
+                assert!(said.contains(why), "{why}: {said}");
+            } else {
+                protocol.run();
+                assert_eq!(
+                    protocol.query("SELECT count(*) FROM events"),
+                    ["0"],
+                    "{why}"
+                );
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- read-log

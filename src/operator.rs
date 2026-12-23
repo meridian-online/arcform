@@ -2567,7 +2567,7 @@ const DESCRIBED: &[Described] = &[
                 id: "evtx",
                 name: "evtx",
                 url: "https://github.com/omerbenamram/evtx",
-                use_: "Parses the log's binary records into JSON.",
+                use_: "Parses the log's binary records.",
             },
             Wraps {
                 id: "duckdb",

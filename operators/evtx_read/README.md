@@ -4,8 +4,10 @@ Loads a Windows event log into a DuckDB table, a row for each event. Its code li
 
 ## What is loaded
 
-- `event` holds the whole event as JSON. An element's attributes sit beside it under its name with `_attributes`, such as `Provider_attributes`, so a field keeps one type in every event. Read a field with DuckDB's JSON functions, such as `event->>'$.Event.EventData.TargetUserName'`.
+- `event` holds the whole event as JSON, each value as text. An element's attributes sit beside it under its name with `_attributes`, such as `Provider_attributes`, so a field keeps one type in every event. Read a field with DuckDB's JSON functions, such as `event->>'$.Event.EventData.TargetUserName'`.
+- An element repeated beside itself is numbered, so every one is kept: `Header`, `Header_1`, `Header_2`.
 - `logged_at` is in UTC.
+- A log cut off part-way or damaged fails the step. Under `on_error: skip` the parts that can be read are loaded, and the step's output counts those left out.
 
 <!-- arc:reference:start -->
 
@@ -17,7 +19,7 @@ Reads a Windows event log into a table, a row for each event.
 
 ### What it wraps
 
-- [evtx](https://github.com/omerbenamram/evtx): Parses the log's binary records into JSON.
+- [evtx](https://github.com/omerbenamram/evtx): Parses the log's binary records.
 - [DuckDB](https://duckdb.org): Holds the table written, replaced in one transaction.
 
 ### Reads
