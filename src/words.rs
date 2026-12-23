@@ -659,7 +659,8 @@ mod tests {
                 | "fit-regression"
                 | "classify-neighbours"
                 | "resample-series"
-                | "tokenise-text" => Stage::Model,
+                | "tokenise-text"
+                | "simulate-rows" => Stage::Model,
                 _ => Stage::Shape,
             };
             assert_eq!(stage(op.long_name), Some(expected), "{}", op.long_name);
@@ -979,6 +980,9 @@ mod tests {
             ("reconcile", Stage::Model),
             ("splink", Stage::Model),
             ("ydf", Stage::Model),
+            ("forecast", Stage::Model),
+            ("recommend", Stage::Model),
+            ("optimise", Stage::Model),
             ("umap_project", Stage::Model),
             ("text_embed", Stage::Model),
             ("parquet_export", Stage::Publish),
@@ -1021,6 +1025,7 @@ mod tests {
             "FineType",
             "Frictionless",
             "HTTP",
+            "HiGHS",
             "Ibis",
             "KNIME",
             "OpenRefine",
@@ -1029,6 +1034,7 @@ mod tests {
             "SQL",
             "SQLMesh",
             "Splink",
+            "Surprise",
             "VisiData",
             "WHATWG",
             "YDF",
@@ -1036,6 +1042,7 @@ mod tests {
             "dbt",
             "dlt",
             "mlpack",
+            "statsforecast",
             "subtoken",
             "umap-learn",
             "uv",

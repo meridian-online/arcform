@@ -5643,6 +5643,25 @@
   {
    "aliases": [
     {
+     "word": "Monte Carlo"
+    },
+    {
+     "word": "Random numbers"
+    },
+    {
+     "word": "Random samples"
+    },
+    {
+     "word": "Simulation"
+    }
+   ],
+   "long_name": "simulate-rows",
+   "sentence": "Draw random samples from named distributions such as normal, triangular or Poisson, with a seed that repeats, to simulate uncertain outcomes.",
+   "title": "Simulate random samples"
+  },
+  {
+   "aliases": [
+    {
      "source": "curl",
      "word": "curl"
     },
@@ -6035,6 +6054,93 @@
    "long_name": "ydf",
    "sentence": "Train a gradient boosted trees, random forest or CART model on a Parquet file with YDF and write its predictions, and the model when asked.",
    "title": "Train and apply a decision forest with YDF"
+  },
+  {
+   "aliases": [
+    {
+     "word": "ARIMA"
+    },
+    {
+     "word": "Exponential smoothing"
+    },
+    {
+     "word": "Predict future values"
+    },
+    {
+     "word": "Prediction intervals"
+    },
+    {
+     "word": "Seasonal naive"
+    },
+    {
+     "word": "Theta method"
+    },
+    {
+     "source": "statsforecast",
+     "word": "statsforecast"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "forecast",
+   "sentence": "Forecast the next periods of each time series in a Parquet file with ARIMA, ETS, Theta or a baseline, with prediction intervals.",
+   "title": "Forecast a time series"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Collaborative filtering"
+    },
+    {
+     "word": "Matrix completion"
+    },
+    {
+     "word": "Matrix factorisation"
+    },
+    {
+     "word": "Predict ratings"
+    },
+    {
+     "word": "Recommender system"
+    },
+    {
+     "source": "Surprise",
+     "word": "Surprise"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "recommend",
+   "sentence": "Learn from users' ratings of items in a Parquet file and write the top items for each user, and predicted ratings when asked.",
+   "title": "Recommend items to users"
+  },
+  {
+   "aliases": [
+    {
+     "source": "HiGHS",
+     "word": "HiGHS"
+    },
+    {
+     "word": "Integer programming"
+    },
+    {
+     "word": "Linear programming"
+    },
+    {
+     "word": "Operations research"
+    },
+    {
+     "word": "Optimizer"
+    },
+    {
+     "word": "Quadratic programming"
+    },
+    {
+     "word": "Solver"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "optimise",
+   "sentence": "Find the best values for a set of decisions under limits, as a linear, mixed-integer or quadratic problem held in Parquet files, with HiGHS.",
+   "title": "Solve an optimisation problem"
   },
   {
    "aliases": [

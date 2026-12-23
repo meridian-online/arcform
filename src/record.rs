@@ -75,6 +75,7 @@ use crate::words::Stage;
 mod acquire_ddl_ops;
 mod extension_ops;
 mod model_ops;
+mod simulate_ops;
 mod sink_ops;
 mod table_ops;
 
@@ -2551,6 +2552,7 @@ const CATALOGUE: &[Operation] = &[
     sink_ops::WRITE_DELIMITED_OP,
     sink_ops::WRITE_JSON_OP,
     sink_ops::WRITE_COLUMNAR_OP,
+    simulate_ops::SIMULATE_ROWS_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -12234,6 +12236,16 @@ impl Operation {
                     )));
                 }
             }
+            for (bound, within, limit) in [
+                ("greater", Ordering::Greater, &shape["exclusiveMinimum"]),
+                ("less", Ordering::Less, &shape["exclusiveMaximum"]),
+            ] {
+                if compare_numbers(item, limit).is_some_and(|side| side != within) {
+                    return Err(refused(format!(
+                        "each item of the argument `{key}` of `{long_name}` must be {bound} than {limit}, not {item}"
+                    )));
+                }
+            }
             if let Some(ty) = shape["type"].as_str()
                 && !is_of_type(item, ty)
             {
@@ -13980,7 +13992,7 @@ mod tests {
             }
         }
         assert_eq!(
-            seen, 130,
+            seen, 131,
             "the column arguments the catalogue holds changed"
         );
         let new_ones = |op: &str| -> Vec<String> {
@@ -14033,6 +14045,7 @@ mod tests {
             new_ones(extension_ops::TOKENISE_TEXT),
             ["into", "position_column", "token_column"]
         );
+        assert!(new_ones(simulate_ops::SIMULATE_ROWS).is_empty());
         assert!(new_ones(extension_ops::PARSE_ADDRESS).is_empty());
         assert!(new_ones(HIDE_COLUMN).is_empty());
         assert!(new_ones(FILL_ROWS).is_empty());

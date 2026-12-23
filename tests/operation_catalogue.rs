@@ -101,12 +101,13 @@ const WRITE_FILE: &str = "write-file";
 const WRITE_DELIMITED: &str = "write-delimited";
 const WRITE_JSON: &str = "write-json";
 const WRITE_COLUMNAR: &str = "write-columnar";
+const SIMULATE_ROWS: &str = "simulate-rows";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
 /// `lake_descriptor`, `reconcile` and `opendal_fetch`, and `libpostal` only running
 /// `parse_international_address`.
-const OPERATORS: [&str; 23] = [
+const OPERATORS: [&str; 26] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -114,6 +115,9 @@ const OPERATORS: [&str; 23] = [
     "frictionless_validate",
     "splink",
     "ydf",
+    "forecast",
+    "recommend",
+    "optimise",
     "dlt",
     "umap_project",
     "text_embed",
@@ -138,7 +142,7 @@ const OPERATORS: [&str; 23] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 20] = [
+const EXPLORER_OPERATORS: [&str; 23] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
@@ -148,6 +152,9 @@ const EXPLORER_OPERATORS: [&str; 20] = [
     "frictionless_validate",
     "splink",
     "ydf",
+    "forecast",
+    "recommend",
+    "optimise",
     "dlt",
     "umap_project",
     "text_embed",
@@ -450,6 +457,7 @@ fn list_prints_each_operation_with_a_sentence() {
         WRITE_DELIMITED,
         WRITE_JSON,
         WRITE_COLUMNAR,
+        SIMULATE_ROWS,
     ] {
         let line = line_opening_with(&text, op);
         assert!(
@@ -524,6 +532,7 @@ fn list_prints_each_operation_with_a_sentence() {
         WRITE_DELIMITED,
         WRITE_JSON,
         WRITE_COLUMNAR,
+        SIMULATE_ROWS,
     ] {
         let entry = entries
             .iter()
@@ -777,6 +786,7 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         WRITE_DELIMITED,
         WRITE_JSON,
         WRITE_COLUMNAR,
+        SIMULATE_ROWS,
     ]) {
         let out = arc(&["operation", "describe", op]);
         assert_eq!(
@@ -1206,6 +1216,7 @@ fn list_prints_operations_and_explorer_facing_operators_only() {
         WRITE_DELIMITED,
         WRITE_JSON,
         WRITE_COLUMNAR,
+        SIMULATE_ROWS,
     ]
     .into_iter()
     .chain(EXPLORER_OPERATORS)
