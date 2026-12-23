@@ -484,8 +484,8 @@ fn copy_tree(from: &Path, to: &Path, relative: &Path, skip: &[PathBuf]) -> std::
 /// would be a database outside the copy, the user's own or one in arc's data folder.
 ///
 /// A step a table fixture stands in for keeps its place, with its `sql:` swapped for
-/// `.arc-test/steps/<step>.sql`, which loads the placed fixture into its table, and its
-/// `connection:` taken out. The remote connections `plan` names are taken out of
+/// `.arc-test/steps/<step>.sql`, which loads each placed fixture into its table, and its
+/// `connection:`, or its `op:` and `with:`, taken out. The remote connections `plan` names are taken out of
 /// `connections:` (the key goes when none is left), and `engine:` becomes `duckdb` when
 /// `plan` says so. A manifest with neither table fixtures nor connections is written as
 /// it was before either existed.
@@ -527,6 +527,7 @@ fn rewrite_manifest(
         let name = step.get("name").and_then(Value::as_str);
         !name.is_some_and(|name| plan.removed_steps.iter().any(|r| r == name))
     });
+    let mut loads: IndexMap<&str, String> = IndexMap::new();
     for placement in &plan.placements {
         let Some(target) = &placement.table_target else {
             continue;
@@ -539,8 +540,14 @@ fn rewrite_manifest(
             ));
         }
         std::fs::create_dir_all(copy.join(STEPS_DIR)).map_err(|e| cannot(e.to_string()))?;
-        let sql = table_fixture_sql(&placement.table_schema, target, &placement.dest);
-        std::fs::write(copy.join(&file), sql).map_err(|e| cannot(e.to_string()))?;
+        // A step that makes several tables has a fixture for each, loaded by the one file.
+        let sql = loads.entry(&placement.step_name).or_default();
+        sql.push_str(&table_fixture_sql(
+            &placement.table_schema,
+            target,
+            &placement.dest,
+        ));
+        std::fs::write(copy.join(&file), &*sql).map_err(|e| cannot(e.to_string()))?;
         let Some(step) = steps.iter_mut().find_map(|step| {
             step.as_mapping_mut()
                 .filter(|m| m.get("name").and_then(Value::as_str) == Some(&placement.step_name))
@@ -548,7 +555,9 @@ fn rewrite_manifest(
             return Err(cannot(format!("it has no step '{}'", placement.step_name)));
         };
         step.insert("sql".into(), file.into());
-        step.remove("connection");
+        for key in ["connection", "op", "with"] {
+            step.remove(key);
+        }
     }
     if !test.checks.is_empty() {
         std::fs::create_dir_all(copy.join(CHECKS_DIR)).map_err(|e| cannot(e.to_string()))?;

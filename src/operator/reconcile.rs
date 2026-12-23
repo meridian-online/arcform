@@ -461,7 +461,8 @@ impl Operator for Reconcile {
 
         // Every answer is in hand before anything is written, so a service that fails part
         // way leaves the last run's tables as they were.
-        let values = distinct_values(NAME, ctx.db_path, &cfg.input, &cfg.column)?;
+        let added = cfg.added();
+        let values = distinct_values(NAME, ctx.db_path, &cfg.input, &cfg.column, &added)?;
         let agent = ureq::builder().redirects(0).build();
         let mut found: BTreeMap<&str, Vec<Candidate>> = BTreeMap::new();
         for batch in values.chunks(cfg.batch_size as usize) {
@@ -485,7 +486,6 @@ impl Operator for Reconcile {
                 (*value, row)
             })
             .collect();
-        let added = cfg.added();
         derive_columns(
             NAME,
             ctx.db_path,

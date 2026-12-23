@@ -439,8 +439,32 @@ pub(crate) struct NewColumn {
     pub(crate) sql_type: &'static str,
 }
 
+/// Refuse `added` when one of its names is already in `columns`, those of `input`, or is
+/// given twice.
+fn refuse_taken(
+    columns: &[(String, String)],
+    added: &[NewColumn],
+    input: &str,
+) -> std::result::Result<(), String> {
+    for (i, new) in added.iter().enumerate() {
+        let taken = columns.iter().map(|(name, _)| name);
+        let earlier = added[..i].iter().map(|c| &c.name);
+        if taken
+            .chain(earlier)
+            .any(|n| n.eq_ignore_ascii_case(&new.name))
+        {
+            return Err(format!(
+                "output column '{}' already exists in '{input}'; choose another prefix",
+                new.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Each distinct value of `column` in `input` once trimmed, sorted, leaving out NULL
-/// and blank ones. The connection is closed on return, so a caller can go to the
+/// and blank ones. Refuses names in `added` that `input` already has, so a step finds
+/// that out before it sends the values anywhere. The connection is closed on return, so a caller can go to the
 /// network without holding the database.
 #[cfg_attr(not(feature = "http-fetch"), allow(dead_code))]
 pub(crate) fn distinct_values(
@@ -448,11 +472,13 @@ pub(crate) fn distinct_values(
     db_path: &Path,
     input: &str,
     column: &str,
+    added: &[NewColumn],
 ) -> Result<Vec<String>> {
     let read = || -> std::result::Result<Vec<String>, String> {
         let conn = crate::scratch_duckdb::open(db_path)
             .map_err(|e| format!("open db {}: {e}", db_path.display()))?;
         let columns = describe(&conn, input)?;
+        refuse_taken(&columns, added, input)?;
         let source = quote_ident(matched_column(&columns, column, input)?);
         let fault = |e: duckdb::Error| format!("read column '{column}' from '{input}': {e}");
         let mut stmt = conn
@@ -537,19 +563,7 @@ where
 
     let outcome = (|| -> std::result::Result<(), String> {
         let columns = describe(&conn, input)?;
-        for (i, new) in added.iter().enumerate() {
-            let taken = columns.iter().map(|(name, _)| name);
-            let earlier = added[..i].iter().map(|c| &c.name);
-            if taken
-                .chain(earlier)
-                .any(|n| n.eq_ignore_ascii_case(&new.name))
-            {
-                return Err(format!(
-                    "output column '{}' already exists in '{input}'; choose another prefix",
-                    new.name
-                ));
-            }
-        }
+        refuse_taken(&columns, added, input)?;
         let texts: Vec<String> = sources
             .iter()
             .map(|source| {
@@ -761,7 +775,10 @@ mod tests {
                  INSERT INTO src VALUES ('b'), (' a '), ('a'), (NULL), ('  '), ('b');",
             )
             .unwrap();
-        assert_eq!(distinct_values("t", &db, "src", "V").unwrap(), ["a", "b"]);
+        assert_eq!(
+            distinct_values("t", &db, "src", "V", &[]).unwrap(),
+            ["a", "b"]
+        );
     }
 
     #[test]

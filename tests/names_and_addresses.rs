@@ -326,6 +326,60 @@ fn reconcile_refuses_a_redirect_and_sends_nothing_to_where_it_points() {
     assert!(elsewhere.asked.lock().unwrap().is_empty());
 }
 
+#[test]
+fn reconcile_refuses_a_column_the_input_already_has_before_it_asks_the_service() {
+    let service = Service::start(|_, queries| (200, vec![], known(queries)));
+    let seed =
+        "CREATE OR REPLACE TABLE banks AS SELECT 'Bundesbank' AS bank, 'old' AS MATCH_STATUS;";
+    let dir = protocol(seed, &service.step(""));
+    let out = arc(dir.path(), &["run"], &[]);
+    assert!(!out.status.success());
+    assert!(
+        said(&out).contains("'match_status' already exists in 'banks'"),
+        "{}",
+        said(&out)
+    );
+    assert!(service.asked.lock().unwrap().is_empty());
+}
+
+/// `arc test` loads the matches and the candidates from files, and asks no service.
+#[test]
+fn a_protocol_that_matches_names_is_tested_from_fixtures_without_its_service() {
+    let service = Service::start(|_, queries| (200, vec![], known(queries)));
+    let key = "      headers_env: { X-Api-Key: BANK_KEY_NOT_SET }\n";
+    for (more, fixtures) in [
+        ("", "    match: matched.csv\n"),
+        (
+            "      candidates: lookup.candidates\n",
+            "    matched: matched.csv\n    lookup.candidates: candidates.csv\n",
+        ),
+    ] {
+        let dir = protocol(BANKS, &service.step(&format!("{more}{key}")));
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        write(
+            "matched.csv",
+            "id,bank,match_status\n1,Bundesbank,matched\n",
+        );
+        write("candidates.csv", "value,rank,id\nBundesbank,1,Q1\n");
+        let second = if more.is_empty() {
+            ""
+        } else {
+            "    - SELECT 1 WHERE (SELECT id FROM lookup.candidates) IS DISTINCT FROM 'Q1'\n"
+        };
+        write(
+            "tests.yaml",
+            &format!(
+                "- name: matches load\n  risk: a bank publishes unmatched\n  \
+                 fixtures:\n{fixtures}  checks:\n    \
+                 - SELECT 1 WHERE (SELECT match_status FROM matched) IS DISTINCT FROM 'matched'\n\
+                 {second}"
+            ),
+        );
+        runs(dir.path(), &["test"], &[]);
+    }
+    assert!(service.asked.lock().unwrap().is_empty());
+}
+
 /// Reads addresses from ten countries with libpostal's own model, which the test installs
 /// from its release (753 MB) into `ARCFORM_ASSETS_DIR`, or this machine's store.
 #[cfg(feature = "libpostal")]
