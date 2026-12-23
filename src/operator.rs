@@ -11383,8 +11383,10 @@ const HMM_PY: &str = include_str!("../operators/hmm/hmm.py");
 #[cfg(test)]
 const HMM_CACHE_DIR: &str = "arcform-op-hmm-1.0.0";
 
-/// What a state of `hmm@1` can give off, as the script names them.
-const HMM_EMISSIONS: &[&str] = &["categorical", "gaussian", "poisson"];
+/// What a state of `hmm@1` can give off, as the script names them. `gaussian` is last
+/// because the schema tests set every key at once, each to its last choice, and only
+/// `gaussian` takes a `covariance`.
+const HMM_EMISSIONS: &[&str] = &["categorical", "poisson", "gaussian"];
 
 /// The covariances Gaussian emissions can have, as the script names them.
 const HMM_COVARIANCES: &[&str] = &["diag", "full", "tied"];

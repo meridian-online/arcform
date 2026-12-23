@@ -40,7 +40,7 @@ import sys
 import tempfile
 from collections import Counter
 
-EMISSIONS = ("categorical", "gaussian", "poisson")
+EMISSIONS = ("categorical", "poisson", "gaussian")
 DEFAULT_EMISSIONS = "gaussian"
 COVARIANCES = ("diag", "full", "tied")
 DEFAULT_COVARIANCE = "diag"

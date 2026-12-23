@@ -55,7 +55,7 @@ Fits a hidden Markov model to the sequences in a Parquet file with hmmlearn and 
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `covariance` | one of `diag`, `full`, `tied` | no | none | How `gaussian` columns vary together. `diag`, used when unset: each state has a variance for each column. `full`: each state has a whole covariance matrix. `tied`: every state shares one. Refused with other emissions. |
-| `emissions` | one of `categorical`, `gaussian`, `poisson` | no | `gaussian` | What a state gives off. `gaussian`: numbers around a mean, with a covariance. `poisson`: counts at a rate. `categorical`: symbols, each with a probability. |
+| `emissions` | one of `categorical`, `poisson`, `gaussian` | no | `gaussian` | What a state gives off. `gaussian`: numbers around a mean, with a covariance. `poisson`: counts at a rate. `categorical`: symbols, each with a probability. |
 | `iterations` | integer | no | `1000` | The most passes one fit makes. A fit stops sooner once a pass raises the log-likelihood by less than 0.0001; the step says so when the best fit never did. |
 | `restarts` | integer | no | `10` | How many starting points to fit from. Fitting finds the best model near where it starts, so the one with the highest log-likelihood of them all is kept. |
 | `seed` | integer | no | `123456` | The random seed of the first restart; each later one takes the next number. The same seed and data write the same bytes, whatever order the rows are in. |
