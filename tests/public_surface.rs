@@ -458,7 +458,7 @@ const MODULE_FILES: [&str; 105] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 108] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 109] = [
     (
         "words.rs",
         "Alias",
@@ -788,6 +788,11 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 108] = [
         "RecordedStep",
         &["Debug", "Clone", "PartialEq", "Eq"],
     ),
+    (
+        "record.rs",
+        "RecognisedOperation",
+        &["Debug", "Clone", "PartialEq"],
+    ),
     // A request borrows its parts, so it is `Copy`; like a recorded step it is
     // NOT a serde type, since the JSON it holds is the caller's to send.
     ("record.rs", "OperationRequest", &["Debug", "Clone", "Copy"]),
@@ -820,11 +825,6 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 108] = [
         "record.rs",
         "OperationModel",
         &["Debug", "Clone", "PartialEq", "Eq"],
-    ),
-    (
-        "record.rs",
-        "RecognisedOperation",
-        &["Debug", "Clone", "PartialEq"],
     ),
     // The history values are plain data like the edit values, and NOT serde
     // types for the same reason; the store handle is a root path, cloneable
