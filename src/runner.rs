@@ -187,8 +187,8 @@ fn random_unit() -> f64 {
 }
 
 /// Whether `step` receives its `step.secrets` as child-process environment variables
-/// (`command:` steps and `op: uv@1` steps — not SQL steps, whose `step.secrets` name
-/// top-level `manifest.secrets` entries).
+/// (`command:` steps, and `uv@1`, `bun@1` and `uvr@1` steps — not SQL steps, whose
+/// `step.secrets` name top-level `manifest.secrets` entries).
 fn step_uses_env_secrets(step: &crate::manifest::Step) -> bool {
     if step.secrets.is_empty() {
         return false;
@@ -196,13 +196,14 @@ fn step_uses_env_secrets(step: &crate::manifest::Step) -> bool {
     if step.command.is_some() {
         return true;
     }
-    step.op
-        .as_deref()
-        .is_some_and(|op_ref| operator::resolve(op_ref).is_ok_and(|op| op.name() == "uv"))
+    step.op.as_deref().is_some_and(|op_ref| {
+        operator::resolve(op_ref)
+            .is_ok_and(|op| operator::pinned_script::runs_a_carried_script(op.name()))
+    })
 }
 
 /// Build `base` extended with only the secret environment variables explicitly declared on
-/// a `command:` step, command hook, or `op: uv@1` step.
+/// a `command:` step, command hook, or `uv@1`, `bun@1` or `uvr@1` step.
 fn env_with_step_secrets(
     base: &HashMap<String, String>,
     step_secrets: &[String],
@@ -2321,30 +2322,31 @@ pub(crate) fn run_with_overrides_and_scrubber(
                         .and_then(|op| Ok((op, pack_plan.resolved_for_step(&step.name)?)))
                         .and_then(|(op, packs)| {
                             let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
-                            let (step_env_owned, step_secrets) = if op.name() == "uv" {
-                                (
-                                    Some(env_with_step_secrets(
-                                        &env_map,
-                                        &step.secrets,
-                                        &secret_resolver,
-                                    )),
-                                    secret_resolver.resolve_step_secrets(
-                                        step.secrets.iter().map(String::as_str),
-                                    ),
-                                )
-                            } else {
-                                let reqs = op.required_secrets(&with)?;
-                                (
-                                    None,
-                                    secret_resolver.resolve_step_secrets(
-                                        reqs.iter().map(|r| r.env_var.as_str()),
-                                    ),
-                                )
-                            };
+                            let (step_env_owned, step_secrets) =
+                                if operator::pinned_script::runs_a_carried_script(op.name()) {
+                                    (
+                                        Some(env_with_step_secrets(
+                                            &env_map,
+                                            &step.secrets,
+                                            &secret_resolver,
+                                        )),
+                                        secret_resolver.resolve_step_secrets(
+                                            step.secrets.iter().map(String::as_str),
+                                        ),
+                                    )
+                                } else {
+                                    let reqs = op.required_secrets(&with)?;
+                                    (
+                                        None,
+                                        secret_resolver.resolve_step_secrets(
+                                            reqs.iter().map(|r| r.env_var.as_str()),
+                                        ),
+                                    )
+                                };
                             let op_env = step_env_owned.as_ref().unwrap_or(&env_map);
                             // The dotenv variables ride separately, for an operator
                             // that asks for a credential by name; `env` is the run's
-                            // own (plus declared `step.secrets` for `uv@1`), and
+                            // own (plus declared `step.secrets` for a carried script), and
                             // `strip_env` clears every other declared secret from child
                             // processes.
                             let ctx = operator::OpContext {
@@ -3981,8 +3983,8 @@ fn compute_staleness(
             }
         } else if let Some(env) = env {
             // AND: hash AND preconditions must both be fresh to skip.
-            // Pass a `command:` / `uv@1` step's own declared secrets into its preconditions
-            // while `strip_env` keeps every other declared secret stripped.
+            // Pass a `command:` or carried-script step's own declared secrets into its
+            // preconditions while `strip_env` keeps every other declared secret stripped.
             let step_env_owned = match secret_resolver {
                 Some(resolver) if step_uses_env_secrets(step) => {
                     Some(env_with_step_secrets(env, &step.secrets, resolver))
@@ -4341,8 +4343,8 @@ fn contains_ident(haystack: &str, needle: &str) -> bool {
 /// (consistent with [`command_config_hash`], a parameter read only inside an external
 /// script a precondition-gated command invokes is not detected unless named on the command
 /// line), and the serialised `with:` block for every `op:` step plus `with.script` for
-/// `op: uv@1` steps. Returns `None` if a source file (`sql:` file, or `op: uv@1`'s
-/// `with.script`) cannot be read, so callers fail closed toward staleness rather than
+/// `uv@1`, `bun@1` and `uvr@1` steps. Returns `None` if a source file (`sql:` file, or such a
+/// step's `with.script`) cannot be read, so callers fail closed toward staleness rather than
 /// treating an unreadable source as referencing no parameters.
 fn step_referenced_params(
     step: &crate::manifest::Step,
@@ -4366,7 +4368,10 @@ fn step_referenced_params(
         if let Ok(yaml) = serde_yaml::to_string(with) {
             texts.push(yaml);
         }
-        if op.split('@').next() == Some("uv")
+        if op
+            .split('@')
+            .next()
+            .is_some_and(operator::pinned_script::runs_a_carried_script)
             && let Some(script) = with.get("script").and_then(serde_yaml::Value::as_str)
         {
             let bytes = std::fs::read(dir.join(script.trim())).ok()?;

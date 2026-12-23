@@ -951,6 +951,67 @@ fn stream_stderr_scrubbed(
 /// How long a timed-out process has to stop after it is asked before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 
+/// Stop a timed-out `child` and every program it started, found with `ps`. For a program
+/// such as uvr that starts the real work as a child of its own and, asked to stop, leaves
+/// it running. Where `ps` is missing only `child` is stopped.
+fn stop_with_descendants(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let listed = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=,ppid="])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
+        let found = descendants(&listed, child.id());
+        // Before their parent: asking it first could let it start another.
+        for pid in found {
+            if let Ok(pid) = libc::pid_t::try_from(pid) {
+                // SAFETY: `kill` takes no pointers.
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+        }
+    }
+    stop(child);
+}
+
+/// The processes `root` started, and those they started, in a `ps` listing of each
+/// process's id and its parent's.
+#[cfg(unix)]
+fn descendants(listed: &str, root: u32) -> Vec<u32> {
+    let pairs: Vec<(u32, u32)> = listed
+        .lines()
+        .filter_map(|line| {
+            let mut ids = line.split_whitespace().map(str::parse::<u32>);
+            Some((ids.next()?.ok()?, ids.next()?.ok()?))
+        })
+        .collect();
+    let mut found = vec![root];
+    let mut at = 0;
+    while let Some(&parent) = found.get(at) {
+        for &(pid, ppid) in &pairs {
+            if ppid == parent && !found.contains(&pid) {
+                found.push(pid);
+            }
+        }
+        at += 1;
+    }
+    found.split_off(1)
+}
+
+#[cfg(all(test, unix))]
+mod descendants_tests {
+    use super::descendants;
+
+    #[test]
+    fn a_process_and_all_it_started_are_found_and_no_other() {
+        // 30 is listed before its parent, 20; 50 is another program's; 10 is its own parent.
+        let listed = "  30 20\n10 10\n 20 10\n50 1\n40 30\nnot a line\n60 5\n";
+        assert_eq!(descendants(listed, 10), [20, 30, 40]);
+        assert_eq!(descendants(listed, 40), [0u32; 0]);
+        assert_eq!(descendants("", 10), [0u32; 0]);
+    }
+}
+
 /// Stop a timed-out `child` and reap it. It is asked first (SIGTERM), so `arc shell` can
 /// stop the programs its line started, which a kill of the shell alone would leave
 /// running; whatever has not exited after [`STOP_GRACE`] is killed.
@@ -980,6 +1041,24 @@ pub(crate) fn wait_with_timeout(
     child: &mut std::process::Child,
     timeout: Option<Duration>,
     step_name: &str,
+) -> Result<std::process::ExitStatus> {
+    wait_or_stop(child, timeout, step_name, stop)
+}
+
+/// [`wait_with_timeout`], stopping whatever the child started as well.
+pub(crate) fn wait_with_timeout_on_all(
+    child: &mut std::process::Child,
+    timeout: Option<Duration>,
+    step_name: &str,
+) -> Result<std::process::ExitStatus> {
+    wait_or_stop(child, timeout, step_name, stop_with_descendants)
+}
+
+fn wait_or_stop(
+    child: &mut std::process::Child,
+    timeout: Option<Duration>,
+    step_name: &str,
+    stop: fn(&mut std::process::Child),
 ) -> Result<std::process::ExitStatus> {
     let Some(deadline_duration) = timeout else {
         // No timeout — wait normally.

@@ -5750,6 +5750,46 @@
   {
    "aliases": [
     {
+     "word": "JavaScript"
+    },
+    {
+     "word": "Node.js"
+    },
+    {
+     "word": "TypeScript"
+    },
+    {
+     "source": "bun",
+     "word": "bun run"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "bun",
+   "sentence": "Execute a digest-pinned JavaScript or TypeScript file with Bun, its npm packages pinned and its assets declared.",
+   "title": "Run a JavaScript or TypeScript script"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "R Snippet"
+    },
+    {
+     "word": "Rscript"
+    },
+    {
+     "source": "uvr",
+     "word": "uvr run"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "uvr",
+   "sentence": "Execute a digest-pinned R script with uvr, its R version and CRAN packages pinned and its assets declared.",
+   "title": "Run an R script"
+  },
+  {
+   "aliases": [
+    {
      "word": "Contract check"
     },
     {

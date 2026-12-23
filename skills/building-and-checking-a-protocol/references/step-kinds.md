@@ -59,7 +59,7 @@ Use an operator for work that is not a query over tables already in the database
 | Embedding and projection | `text_embed`, `umap_project` |
 | Export and description | `parquet_export`, `datapackage_describe`, `finetype_validate`, `frictionless_validate`, `lake_descriptor` (a table's finished descriptor, or every table's, from a lake, for `parquet_export`'s `carry_created_from`; a table the lake lacks is a first publish) |
 | Publishing | `ducklake_write` (tables into a DuckLake on object storage, upserted on their keys as one snapshot; without the write credential it publishes into a local lake and the run stays green, and `arc run --publish` makes the live publish required), `ducklake_publish` (one Parquet file into a DuckLake catalog whose data path is local) |
-| A pinned Python script | `uv` (a script pinned by its digest, run with uv) |
+| A pinned script | `uv` (Python), `bun` (JavaScript or TypeScript), `uvr` (R): a script in the Protocol pinned by its digest, with its packages pinned by version |
 | Column transforms | `convert_charset` (transcodes a table column between named character sets), `encrypt_column` (deterministically encrypts or decrypts a table column with AES-256-SIV using a key supplied through `key_env:`) |
 | Nested Protocols | `run_protocol` (runs another Protocol in an isolated workspace, passing parameters, input files and named secrets, and bringing back its declared outputs and check outcomes) |
 

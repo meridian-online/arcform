@@ -361,6 +361,8 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "umap_project",
         "text_embed",
         "uv",
+        "bun",
+        "uvr",
         "ducklake_publish",
         "run_protocol",
         "convert_charset",
