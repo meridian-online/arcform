@@ -101,6 +101,8 @@ struct FtpLogin {
     server: String,
     username: String,
     password: String,
+    /// How long the server may go without answering or taking a byte.
+    patience: std::time::Duration,
 }
 
 /// How much of a file is sent at a time to a store that takes one in parts.
@@ -133,6 +135,7 @@ impl Store {
                 server: crate::storage::with_port(authority, 21),
                 username,
                 password,
+                patience: std::time::Duration::from_secs(120),
             })
         } else {
             None
@@ -327,18 +330,29 @@ fn write_ftp(
     from: &std::path::Path,
     path: &str,
 ) -> std::result::Result<(), String> {
+    use std::net::ToSocketAddrs;
     use suppaftp::{FtpError, FtpStream, types::FileType};
 
     let mut from = std::fs::File::open(from).map_err(|e| e.to_string())?;
     let said = |e: FtpError| e.to_string();
-    let mut server = FtpStream::connect(&login.server).map_err(said)?;
-    // A server that stops answering must not hold the run for ever.
-    let limit = Some(std::time::Duration::from_secs(120));
-    let control = server.get_ref();
-    control
-        .set_read_timeout(limit)
-        .and_then(|()| control.set_write_timeout(limit))
-        .map_err(|e| e.to_string())?;
+    let patience = login.patience;
+    let connect = move |at: std::net::SocketAddr| -> std::io::Result<std::net::TcpStream> {
+        let socket = std::net::TcpStream::connect_timeout(&at, patience)?;
+        socket.set_read_timeout(Some(patience))?;
+        socket.set_write_timeout(Some(patience))?;
+        Ok(socket)
+    };
+    let mut control = Err(std::io::Error::other("the server's name has no address"));
+    for at in login.server.to_socket_addrs().map_err(|e| e.to_string())? {
+        control = connect(at);
+        if control.is_ok() {
+            break;
+        }
+    }
+    let mut server = FtpStream::connect_with_stream(control.map_err(|e| e.to_string())?)
+        .map_err(said)?
+        // Each transfer has a connection of its own.
+        .passive_stream_builder(move |at| connect(at).map_err(FtpError::ConnectionError));
     server
         .login(&login.username, &login.password)
         .map_err(said)?;
@@ -357,29 +371,42 @@ fn write_ftp(
     }
     let part = format!("{above}/.{name}.{}.part", std::process::id());
     let path = format!("/{path}");
-    let mut old_gone = false;
-    let sent = server.put_file(&part, &mut from).and_then(|_| {
-        match server.rename(&part, &path) {
-            // Some servers will not rename over a file, so there the old one goes first.
-            Err(FtpError::UnexpectedResponse(_)) => {
-                server.rm(&path)?;
-                old_gone = true;
-                server.rename(&part, &path)
-            }
-            answer => answer,
-        }
-    });
-    let sent = match sent {
-        // The only copy the server has left.
-        Err(e) if old_gone => Err(format!("{e}; the file is there as {part}")),
-        Err(e) => {
-            let _ = server.rm(&part);
-            Err(said(e))
-        }
-        Ok(()) => Ok(()),
+    let sent = match server.put_file(&part, &mut from) {
+        Ok(_) => rename_over(&mut server, &part, &path),
+        Err(e) => Err(said(e)),
     };
+    if sent.is_err() {
+        let _ = server.rm(&part);
+    }
     let _ = server.quit();
     sent
+}
+
+/// Rename `part` to `path`, over any file there. Some servers will not rename over a file,
+/// so there the old one is moved aside first, and put back if that does not help.
+#[cfg(feature = "opendal")]
+fn rename_over(
+    server: &mut suppaftp::FtpStream,
+    part: &str,
+    path: &str,
+) -> std::result::Result<(), String> {
+    let Err(refused) = server.rename(part, path) else {
+        return Ok(());
+    };
+    let aside = format!("{part}.old");
+    if !matches!(refused, suppaftp::FtpError::UnexpectedResponse(_))
+        || server.rename(path, &aside).is_err()
+    {
+        return Err(refused.to_string());
+    }
+    let Err(refused) = server.rename(part, path) else {
+        let _ = server.rm(&aside);
+        return Ok(());
+    };
+    Err(match server.rename(&aside, path) {
+        Ok(()) => refused.to_string(),
+        Err(_) => format!("{refused}; the file that was there is now {aside}"),
+    })
 }
 
 /// Send `from` to `path`: in parts where the store takes them, so a large file is never
@@ -436,72 +463,199 @@ async fn write_dal(
 #[cfg(all(test, feature = "opendal"))]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
-    /// An FTP server that holds the folder `raw`, with a file, a folder it will not open
-    /// and an empty one. It refuses to list any folder it does not hold.
-    fn ftp_server() -> String {
+    /// What the scripted server does that a real one may.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Manner {
+        Obliging,
+        /// Will not rename a file over another.
+        RenamesOnlyToFreeNames,
+        /// Will not rename the file just sent, but will rename others.
+        KeepsPartsAsTheyAre,
+        RenamesNothing,
+        /// Takes a transfer's connection and never reads from it.
+        ReadsNothing,
+    }
+
+    type Files = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+
+    /// An FTP server that holds `files`, and lists the folder `raw`: a file, a folder it
+    /// will not open and an empty one. It refuses to list any folder it does not hold.
+    fn ftp_server(manner: Manner, files: &Files) -> String {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = server.local_addr().unwrap().to_string();
-        let serve = |control: std::net::TcpStream| -> std::io::Result<()> {
-            let mut say = control.try_clone()?;
-            let mut data = None;
-            say.write_all(b"220 ready\r\n")?;
-            for line in BufReader::new(control).lines() {
-                let line = line?;
-                let (command, about) = line.split_once(' ').unwrap_or((&line, ""));
-                let answer = match command {
-                    "USER" => "331 password".to_string(),
-                    "PASS" => "230 in".to_string(),
-                    "CWD" => "250 there".to_string(),
-                    "PASV" => {
-                        let listener = TcpListener::bind("127.0.0.1:0")?;
-                        let port = listener.local_addr()?.port();
-                        data = Some(listener);
-                        format!("227 ok (127,0,0,1,{},{})", port / 256, port % 256)
-                    }
-                    "LIST" => {
-                        let (mut to, _) = data.take().expect("PASV comes first").accept()?;
-                        let holds = match about.trim_end_matches('/') {
-                            "" => "drwxr-xr-x 2 a a 0 Jan 01 2024 raw\r\n",
-                            "raw" => {
-                                "drwxr-xr-x 2 a a 0 Jan 01 2024 .\r\n\
-                                 drwxr-xr-x 2 a a 0 Jan 01 2024 ..\r\n\
-                                 -rw-r--r-- 1 a a 3 Jan 01 2024 a.csv\r\n\
-                                 drwxr-xr-x 2 a a 0 Jan 01 2024 empty\r\n\
-                                 d--------- 2 a a 0 Jan 01 2024 shut\r\n"
-                            }
-                            "raw/empty" => "",
-                            _ => {
-                                say.write_all(b"550 no such folder\r\n")?;
-                                continue;
-                            }
-                        };
-                        say.write_all(b"150 coming\r\n")?;
-                        to.write_all(holds.as_bytes())?;
-                        drop(to);
-                        "226 done".to_string()
-                    }
-                    _ => "200 ok".to_string(),
-                };
-                say.write_all(format!("{answer}\r\n").as_bytes())?;
-            }
-            Ok(())
-        };
+        let files = Arc::clone(files);
         std::thread::spawn(move || {
             for control in server.incoming().flatten() {
-                std::thread::spawn(move || serve(control));
+                let files = Arc::clone(&files);
+                std::thread::spawn(move || serve(control, manner, &files));
             }
         });
         at
     }
 
+    fn serve(control: TcpStream, manner: Manner, files: &Files) -> std::io::Result<()> {
+        let mut say = control.try_clone()?;
+        let mut data: Option<TcpListener> = None;
+        let mut unread = Vec::new();
+        let mut renamed = String::new();
+        say.write_all(b"220 ready\r\n")?;
+        for line in BufReader::new(control).lines() {
+            let line = line?;
+            let (command, about) = line.split_once(' ').unwrap_or((&line, ""));
+            let answer = match command {
+                "USER" => "331 password".to_string(),
+                "PASS" => "230 in".to_string(),
+                "CWD" => "250 there".to_string(),
+                "PASV" => {
+                    let listener = TcpListener::bind("127.0.0.1:0")?;
+                    let port = listener.local_addr()?.port();
+                    data = Some(listener);
+                    format!("227 ok (127,0,0,1,{},{})", port / 256, port % 256)
+                }
+                "LIST" => {
+                    let (mut to, _) = data.take().expect("PASV comes first").accept()?;
+                    let holds = match about.trim_end_matches('/') {
+                        "" => "drwxr-xr-x 2 a a 0 Jan 01 2024 raw\r\n",
+                        "raw" => {
+                            "drwxr-xr-x 2 a a 0 Jan 01 2024 .\r\n\
+                             drwxr-xr-x 2 a a 0 Jan 01 2024 ..\r\n\
+                             -rw-r--r-- 1 a a 3 Jan 01 2024 a.csv\r\n\
+                             drwxr-xr-x 2 a a 0 Jan 01 2024 empty\r\n\
+                             d--------- 2 a a 0 Jan 01 2024 shut\r\n"
+                        }
+                        "raw/empty" => "",
+                        _ => {
+                            say.write_all(b"550 no such folder\r\n")?;
+                            continue;
+                        }
+                    };
+                    say.write_all(b"150 coming\r\n")?;
+                    to.write_all(holds.as_bytes())?;
+                    drop(to);
+                    "226 done".to_string()
+                }
+                "STOR" => {
+                    let (mut sent, _) = data.take().expect("PASV comes first").accept()?;
+                    say.write_all(b"150 send it\r\n")?;
+                    if manner == Manner::ReadsNothing {
+                        unread.push(sent);
+                        continue;
+                    }
+                    let mut bytes = Vec::new();
+                    sent.read_to_end(&mut bytes)?;
+                    files.lock().unwrap().insert(about.to_string(), bytes);
+                    "226 done".to_string()
+                }
+                "RNFR" => {
+                    renamed = about.to_string();
+                    "350 to what?".to_string()
+                }
+                "RNTO" => {
+                    let mut files = files.lock().unwrap();
+                    let refuses = match manner {
+                        Manner::RenamesNothing => true,
+                        Manner::RenamesOnlyToFreeNames => files.contains_key(about),
+                        Manner::KeepsPartsAsTheyAre => renamed.ends_with(".part"),
+                        Manner::Obliging | Manner::ReadsNothing => false,
+                    };
+                    match files.remove(&renamed) {
+                        Some(bytes) if !refuses => {
+                            files.insert(about.to_string(), bytes);
+                            "250 renamed".to_string()
+                        }
+                        Some(bytes) => {
+                            files.insert(renamed.clone(), bytes);
+                            "553 rename refused".to_string()
+                        }
+                        None => "550 no such file".to_string(),
+                    }
+                }
+                "DELE" => match files.lock().unwrap().remove(about) {
+                    Some(_) => "250 gone".to_string(),
+                    None => "550 no such file".to_string(),
+                },
+                "MKD" => "550 there already".to_string(),
+                _ => "200 ok".to_string(),
+            };
+            say.write_all(format!("{answer}\r\n").as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Sends `new` to `/out/a.csv` on `server`.
+    fn send(server: String, new: &[u8]) -> std::result::Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("a.csv");
+        std::fs::write(&from, new).unwrap();
+        let login = FtpLogin {
+            server,
+            username: "anonymous".to_string(),
+            password: "anonymous".to_string(),
+            patience: Duration::from_millis(500),
+        };
+        write_ftp(&login, &from, "out/a.csv")
+    }
+
+    #[test]
+    fn opendal_ftp_put_replaces_a_file_or_leaves_it_alone() {
+        let held = |bytes: &[u8]| BTreeMap::from([("/out/a.csv".to_string(), bytes.to_vec())]);
+        for (manner, replaces) in [
+            (Manner::Obliging, true),
+            (Manner::RenamesOnlyToFreeNames, true),
+            (Manner::KeepsPartsAsTheyAre, false),
+            (Manner::RenamesNothing, false),
+        ] {
+            let files: Files = Arc::new(Mutex::new(held(b"old")));
+            let sent = send(ftp_server(manner, &files), b"new");
+            assert_eq!(sent.is_ok(), replaces, "{sent:?}");
+            // Nothing is left beside the file either way.
+            let expected = held(if replaces { b"new" } else { b"old" });
+            assert_eq!(*files.lock().unwrap(), expected);
+            if let Err(said) = sent {
+                assert!(said.contains("rename refused"), "{said}");
+            }
+        }
+
+        let files = Files::default();
+        send(ftp_server(Manner::RenamesOnlyToFreeNames, &files), b"").unwrap();
+        assert_eq!(*files.lock().unwrap(), held(b""));
+
+        let files = Files::default();
+        let said = send(ftp_server(Manner::RenamesNothing, &files), b"new").unwrap_err();
+        assert!(said.contains("rename refused"), "{said}");
+        assert!(files.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn opendal_ftp_put_gives_up_on_a_silent_server() {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Connections to it succeed, and nothing ever answers.
+            let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = silent.local_addr().unwrap().to_string();
+            done.send(send(at, b"new").is_err()).unwrap();
+            // More than the sockets between the two will hold.
+            let server = ftp_server(Manner::ReadsNothing, &Files::default());
+            done.send(send(server, &vec![0; 64 << 20]).is_err())
+                .unwrap();
+        });
+        for _ in 0..2 {
+            assert_eq!(wait.recv_timeout(Duration::from_secs(30)), Ok(true));
+        }
+    }
+
     #[test]
     fn opendal_walk_ends_at_a_folder_the_server_refuses() {
+        let server = ftp_server(Manner::Obliging, &Files::default());
         let dal = opendal::Operator::new(
             opendal::services::Ftp::default()
-                .endpoint(&format!("ftp://{}", ftp_server()))
+                .endpoint(&format!("ftp://{server}"))
                 .user("anonymous")
                 .password("anonymous"),
         )
@@ -513,7 +667,7 @@ mod tests {
             .unwrap();
         let walk = |folder: &str, recursive: bool| {
             rt.block_on(async {
-                let limit = std::time::Duration::from_secs(20);
+                let limit = Duration::from_secs(20);
                 tokio::time::timeout(limit, walk_folders(&dal, folder, recursive))
                     .await
                     .expect("the listing never ended")
