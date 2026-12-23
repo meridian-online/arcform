@@ -603,7 +603,7 @@ mod tests {
         for (files, why) in [
             ("'data/planted/*.csv'", "outside the Protocol's folder"),
             ("data/planted/a.csv", "outside the Protocol's folder"),
-            ("'data/given/*.txt'", "outside"),
+            ("'data/given/*.txt'", "b.txt' resolves to"),
             ("data/given", "data/given/**"),
             ("'*/*/*.csv'", "add `data/given/*.csv`"),
             (
