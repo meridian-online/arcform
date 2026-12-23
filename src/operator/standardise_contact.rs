@@ -224,12 +224,9 @@ fn phone_parts(
     let Some(number) = read_phone(raw, region) else {
         return vec![Null, Null, Null, Null, Boolean(false)];
     };
-    // E.164 carries no extension, so reading it back gives the number without one, and the
-    // national form is written from that. The extension has its own column.
     let e164 = written(&number, phonenumber::Mode::E164);
-    let national = e164
-        .as_deref()
-        .and_then(|e164| phonenumber::parse(None, e164).ok())
+    // The extension has its own column, so the national form is written without it.
+    let national = with_national(&number, &number.national().to_string())
         .and_then(|bare| written(&bare, phonenumber::Mode::National));
     vec![
         text(e164),
@@ -252,17 +249,85 @@ fn read_phone(
 ) -> Option<phonenumber::PhoneNumber> {
     use phonenumber::country::Source;
     if let Ok(number) = phonenumber::parse(None, raw) {
-        return Some(number);
+        return Some(with_lost_digits(raw, number));
     }
     let number = phonenumber::parse(Some(region?), raw).ok()?;
     match number.code().source() {
-        Source::Default | Source::Number => Some(number),
+        Source::Default | Source::Number => Some(with_lost_digits(raw, number)),
         // `+` can stand before the international prefix too, as in `+0044 20 7031 3000`.
         Source::Plus | Source::Idd => {
             let raw = with_plus(raw, region?);
-            raw.and_then(|raw| phonenumber::parse(None, raw).ok())
+            raw.and_then(|raw| Some(with_lost_digits(&raw, phonenumber::parse(None, &raw).ok()?)))
         }
     }
+}
+
+/// `number`, read from `raw`, with any leading digits the crate should not have taken off.
+///
+/// The crate takes off a national prefix, or the region's own country code, wherever the
+/// digits start with one, though they can be part of the number: `+7 812 326-00-00` would
+/// lose its 8. Its check that enough digits are left never fails, because its metadata
+/// gives no lengths for a country as a whole. So the fewest digits are given back that make
+/// the number valid or, when none do, that make it a length its country uses.
+fn with_lost_digits(raw: &str, number: phonenumber::PhoneNumber) -> phonenumber::PhoneNumber {
+    use phonenumber::Type;
+    use phonenumber::country::Source;
+    let source = number.code().source();
+    if number.is_valid() && source != Source::Number {
+        return number;
+    }
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    let extension = number.extension().map(|e| e.to_string());
+    let mut given = digits
+        .strip_suffix(extension.as_deref().unwrap_or_default())
+        .unwrap_or(&digits);
+    let code = number.code().value();
+    if source == Source::Plus {
+        given = given.strip_prefix(&code.to_string()).unwrap_or(given);
+    }
+    let kept = number.national().to_string();
+    let Some(lost) = given.strip_suffix(&kept).map(str::len) else {
+        return number;
+    };
+    let valid = |digits: &str| with_national(&number, digits).is_some_and(|n| n.is_valid());
+    let a_length_in_use = |digits: &str| {
+        let regions = phonenumber::metadata::DATABASE.by_code(&code);
+        regions.into_iter().flatten().any(|region| {
+            [Type::FixedLine, Type::Mobile, Type::TollFree]
+                .into_iter()
+                .filter_map(|kind| region.descriptors().get(kind))
+                .any(|kind| kind.possible_length().contains(&(digits.len() as u16)))
+        })
+    };
+    let longer = || (0..=lost).rev().map(|start| &given[start..]);
+    // Digits that are valid as they stand did not start with a country code.
+    let whole = Some(given).filter(|given| source == Source::Number && valid(given));
+    whole
+        .or_else(|| longer().find(|digits| valid(digits)))
+        .or_else(|| longer().find(|digits| a_length_in_use(digits)))
+        .filter(|digits| *digits != kept)
+        .and_then(|digits| {
+            let mut restored = serde_json::to_value(with_national(&number, digits)?).ok()?;
+            restored["extension"] = serde_json::to_value(number.extension()).ok()?;
+            serde_json::from_value(restored).ok()
+        })
+        .unwrap_or(number)
+}
+
+/// `number` with `national` as its national digits, and no extension or carrier. The crate
+/// makes a number only by parsing, which takes digits off, or from its serialised form.
+fn with_national(
+    number: &phonenumber::PhoneNumber,
+    national: &str,
+) -> Option<phonenumber::PhoneNumber> {
+    let national: phonenumber::NationalNumber = national.parse().ok()?;
+    serde_json::from_value(serde_json::json!({
+        "code": number.code(),
+        "national": national,
+        "extension": null,
+        "carrier": null,
+    }))
+    .ok()
 }
 
 /// `raw`, dialled from `region`, with its international prefix written as `+`.
@@ -508,6 +573,38 @@ mod tests {
             assert_eq!(parts[0], e164, "{raw} in {region}");
             assert_eq!(parts[4], "true", "{raw} in {region}");
         }
+    }
+
+    /// Each number's own first digits are its country's national prefix or country code.
+    #[test]
+    fn a_number_starting_with_its_own_countrys_prefix_keeps_every_digit() {
+        for (region, raw, e164, valid) in [
+            ("", "+7 812 326-00-00", "+78123260000", "true"),
+            ("", "+7 800 555-35-35", "+78005553535", "true"),
+            ("AU", "0011 7 812 326-00-00", "+78123260000", "true"),
+            ("RU", "8 (812) 326-00-00", "+78123260000", "true"),
+            ("RU", "8 800 555-35-35", "+78005553535", "true"),
+            ("RU", "812 326-00-00", "+78123260000", "true"),
+            ("RU", "8 (495) 123-45-67", "+74951234567", "true"),
+            ("", "+370 800 12345", "+37080012345", "true"),
+            ("KZ", "8 (712) 234-56-78", "+77122345678", "true"),
+            ("IN", "91234 56789", "+919123456789", "true"),
+            // No area code starts 899, but the number still has the right length.
+            ("", "+7 899 999-99-99", "+78999999999", "false"),
+            // Here the prefix is not part of the number.
+            ("", "+44 (0)20 7031 3000", "+442070313000", "true"),
+            ("GB", "020 7031 3000", "+442070313000", "true"),
+            ("GB", "44 20 7031 3000", "+442070313000", "true"),
+            ("US", "1 650 253 0000", "+16502530000", "true"),
+        ] {
+            let parts = shown(phone_parts(Some(raw), region.parse().ok()));
+            assert_eq!(parts[0], e164, "{raw} in {region:?}");
+            assert_eq!(parts[4], valid, "{raw} in {region:?}");
+        }
+        assert_eq!(
+            shown(phone_parts(Some("+7 812 326-00-00 ext. 12"), None)),
+            ["+78123260000", "8 (812) 326-00-00", "12", "RU", "true"]
+        );
     }
 
     #[test]

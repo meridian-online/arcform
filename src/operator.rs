@@ -1303,7 +1303,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                     "type": "integer",
                     "minimum": 1,
                     "default": 5,
-                    "description": "Most candidates asked for each value."
+                    "description": "Most candidates kept for each value. At least two are asked for, so that a tie for the best is seen."
                 },
                 "batch_size": {
                     "type": "integer",

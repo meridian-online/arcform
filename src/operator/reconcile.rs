@@ -73,7 +73,7 @@ pub(crate) struct ReconcileConfig {
     /// Id of the entity type candidates are limited to, as the service names it.
     #[serde(rename = "type")]
     entity_type: Option<String>,
-    /// Most candidates asked for each value. Default: 5.
+    /// Most candidates kept for each value. Default: 5.
     #[serde(default = "default_limit")]
     limit: u32,
     /// Values sent in one request. Default: 10.
@@ -134,13 +134,14 @@ impl ReconcileConfig {
     }
 
     /// The `queries` form field for one batch: `q0`, `q1` and so on, each a value with the
-    /// limit and the type the step gives.
+    /// limit and the type the step gives. One candidate alone cannot show a tie, so at
+    /// least two are asked for.
     fn queries(&self, batch: &[String]) -> serde_json::Value {
         batch
             .iter()
             .enumerate()
             .map(|(i, value)| {
-                let mut query = serde_json::json!({ "query": value, "limit": self.limit });
+                let mut query = serde_json::json!({ "query": value, "limit": self.limit.max(2) });
                 if let Some(entity_type) = &self.entity_type {
                     query["type"] = entity_type.as_str().into();
                 }
@@ -357,12 +358,14 @@ fn send(
     }
 }
 
-/// Write every candidate to `table`, one row each, ranked from 1 within its value.
+/// Write the best `limit` candidates to `table`, one row each, ranked from 1 within its
+/// value.
 #[cfg(feature = "http-fetch")]
 fn write_candidates(
     conn: &duckdb::Connection,
     table: &str,
     found: &BTreeMap<&str, Vec<Candidate>>,
+    limit: u32,
 ) -> std::result::Result<(), String> {
     use crate::operator::column_transform::{quote_table_ref, split_table_ref};
     use duckdb::types::Value as Cell;
@@ -376,18 +379,22 @@ fn write_candidates(
     let rows = found
         .iter()
         .flat_map(|(value, candidates)| {
-            candidates.iter().zip(1..).map(|(c, rank)| {
-                vec![
-                    text(Some(*value)),
-                    Cell::Int(rank),
-                    text(Some(c.id.as_str())),
-                    text(Some(c.name.as_str())),
-                    text(c.description.as_deref()),
-                    text(c.types.as_deref()),
-                    c.score.map_or(Cell::Null, Cell::Double),
-                    Cell::Boolean(c.confident),
-                ]
-            })
+            candidates
+                .iter()
+                .take(limit as usize)
+                .zip(1..)
+                .map(|(c, rank)| {
+                    vec![
+                        text(Some(*value)),
+                        Cell::Int(rank),
+                        text(Some(c.id.as_str())),
+                        text(Some(c.name.as_str())),
+                        text(c.description.as_deref()),
+                        text(c.types.as_deref()),
+                        c.score.map_or(Cell::Null, Cell::Double),
+                        Cell::Boolean(c.confident),
+                    ]
+                })
         })
         .collect();
     append(conn, staged, rows)?;
@@ -500,7 +507,7 @@ impl Operator for Reconcile {
                 }),
             },
             |conn| match &cfg.candidates {
-                Some(table) => write_candidates(conn, table, &found),
+                Some(table) => write_candidates(conn, table, &found, cfg.limit),
                 None => Ok(()),
             },
         )?;

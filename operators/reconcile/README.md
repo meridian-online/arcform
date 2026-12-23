@@ -55,7 +55,7 @@ Matches a column's values to entities held by a reference service, keeping the b
 | `batch_size` | integer | no | `10` | Values sent in one request. Lower it for a service that refuses large batches. |
 | `headers` | mapping | no | none | Extra non-secret request headers (a default User-Agent is set unless overridden). Literal Authorization and Cookie headers are refused; use `headers_env` instead. |
 | `headers_env` | mapping | no | none | Secret-backed request headers, for a service that needs a key. Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`. |
-| `limit` | integer | no | `5` | Most candidates asked for each value. |
+| `limit` | integer | no | `5` | Most candidates kept for each value. At least two are asked for, so that a tie for the best is seen. |
 | `prefix` | string | no | `match_` | Text put before the columns `status`, `id`, `name` and `score`. A name already in `input` is refused. |
 | `service` | string | yes | none | Address of a service that answers the reconciliation API, such as `https://wikidata-reconciliation.wmcloud.org/en/api`. It receives the column's values. A redirect is refused, not followed. |
 | `threshold` | number | yes | none | Lowest score at which the best candidate counts as `matched`. Each service sets its own scale, often 0 to 100, so this has no default. |
