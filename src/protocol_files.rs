@@ -163,7 +163,8 @@ fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
     use crate::subflow::{follow, same_place};
 
     let named = |p: &Path| {
-        let name = Path::new(p.file_name()?);
+        // A path with no file name gives an empty one, which is none of these.
+        let name = Path::new(p.file_name().unwrap_or_default());
         PROTECTED
             .into_iter()
             .find(|own| same_place(name, Path::new(own)))
