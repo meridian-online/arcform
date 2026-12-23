@@ -118,14 +118,17 @@ impl Protocol {
         answer["results"][0]["rows"].clone()
     }
 
-    /// Every run log the Protocol has, as text.
+    /// Every run log the Protocol has, as text. There must be one, or a test that a secret
+    /// is in none of them would check nothing.
     fn run_logs(&self) -> String {
-        std::fs::read_dir(self.path("build/.arcform/runs"))
+        let logs: String = std::fs::read_dir(self.path("build/.arcform/runs"))
             .unwrap()
             .map(|e| e.unwrap().path())
             .filter(|p| p.extension().is_some_and(|x| x == "json"))
             .map(|p| std::fs::read_to_string(p).unwrap())
-            .collect()
+            .collect();
+        assert!(!logs.is_empty(), "the run left no run log");
+        logs
     }
 }
 
