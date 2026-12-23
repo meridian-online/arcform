@@ -472,6 +472,7 @@ mod tests {
             ("MRs.", "Mrs."),
             ("dR.", "Dr."),
             ("H.E.", "H.E."),
+            ("h.", "h."),
             ("Miss", "Miss"),
         ] {
             assert_eq!(one_way_title(given), written);
