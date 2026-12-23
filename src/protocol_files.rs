@@ -184,7 +184,8 @@ fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
     let leads_here = |link: &Path| {
         let trail = follow(link);
         let ends = trail.end.as_ref().zip(end.as_ref());
-        trail.links.iter().any(|link| same_place(link, &entry))
+        let mut places = trail.links.iter().chain(&trail.end);
+        places.any(|place| same_place(place, &entry))
             || ends.is_some_and(|(theirs, ours)| same_place(theirs, ours))
     };
     // `path` has none of the names, so only a link by one of them can lead to it. A
