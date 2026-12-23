@@ -76,6 +76,19 @@ pub(crate) fn no_panic<T>(op: &str, path: &Path, read: impl FnOnce() -> Result<T
     })
 }
 
+/// What went wrong, from an error [`failed`] or [`no_panic`] made for `op`, to say as part
+/// of a longer message.
+#[cfg(feature = "file-readers")]
+pub(crate) fn cause(op: &str, error: Error) -> String {
+    match error {
+        Error::StepFailed { stderr, .. } => match stderr.strip_prefix(&format!("{op}: ")) {
+            Some(cause) => cause.to_string(),
+            None => stderr,
+        },
+        other => other.to_string(),
+    }
+}
+
 /// The output of a step that has only `notes` to report.
 #[cfg(feature = "file-readers")]
 pub(crate) fn step_output(notes: String) -> crate::engine::StepOutput {

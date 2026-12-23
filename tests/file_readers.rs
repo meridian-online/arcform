@@ -485,6 +485,33 @@ fn pdf_read_gives_a_row_for_each_page_with_the_metadata() {
     );
 }
 
+/// A page whose font is not a font stops the reader, and costs that page alone when asked.
+#[test]
+fn pdf_read_fails_on_a_damaged_page_or_leaves_its_text_null() {
+    let mut report = std::fs::read(fixtures().join("report.pdf")).unwrap();
+    let font = b"/F1 3 0 R";
+    let last = report.windows(font.len()).rposition(|w| w == font).unwrap();
+    report[last..last + font.len()].copy_from_slice(b"/F1 1 0 R");
+    let run = |on_error: &str| {
+        let protocol = Protocol::operator(
+            "pdf_read",
+            &json!({"path": "raw/report.pdf", "output": "pages", "on_error": on_error}),
+        );
+        std::fs::write(protocol.dir().join("raw/report.pdf"), &report).unwrap();
+        protocol
+    };
+    let said = run("fail").failing_run();
+    assert!(said.contains("page 3 of"), "{said}");
+    assert!(!said.contains("step ''"), "{said}");
+    let protocol = run("skip");
+    let said = protocol.run();
+    assert!(said.contains("the text of page(s) 3 of"), "{said}");
+    assert_eq!(
+        protocol.query("SELECT page FROM pages WHERE text IS NULL"),
+        ["3"]
+    );
+}
+
 // ---------------------------------------------------------------- evtx_read
 
 #[test]
@@ -546,6 +573,12 @@ fn evtx_read_refuses_a_damaged_log_and_skips_the_part_when_asked() {
             log[..log.len() - 1000].to_vec(),
             "cut off inside a chunk",
             "0",
+        ),
+        (
+            "cut in unused space",
+            [&log[..], &[0; 1000]].concat(),
+            "cut off inside a chunk",
+            "4",
         ),
         (
             "a chunk missing",
@@ -801,7 +834,21 @@ fn read_yaml_gives_a_row_for_each_item_or_document() {
                     {"name": "opened", "type": "DATE"}]}),
     );
     protocol.record("read-yaml", "config", json!({"path": "raw/config.yaml"}));
+    std::fs::write(
+        protocol.dir().join("raw/services.yaml"),
+        "spec:\n  services:\n    - {name: web, port: 80}\n    - {name: db, port: 5432}\n",
+    )
+    .unwrap();
+    protocol.record(
+        "read-yaml",
+        "services",
+        json!({"path": "raw/services.yaml", "records": "spec.services"}),
+    );
     protocol.run();
+    assert_eq!(
+        protocol.query("SELECT name, port FROM services ORDER BY port"),
+        ["web,80", "db,5432"]
+    );
     assert_eq!(
         protocol.query("SELECT id, name, opened FROM stores ORDER BY id"),
         ["1,\"Ada's Books\",2021-03-04", "2,Bay Cycles,2022-11-30"]
@@ -817,26 +864,27 @@ fn read_yaml_gives_a_row_for_each_item_or_document() {
 fn read_ods_reads_the_sheet_named() {
     ensure_extensions();
     let protocol = Protocol::new("");
+    protocol.record("read-ods", "stock", json!({"path": "raw/stock.ods"}));
     protocol.record(
         "read-ods",
-        "stock",
-        json!({"path": "raw/stock.ods",
+        "sites",
+        json!({"path": "raw/stock.ods", "sheet": "Sites",
         "columns": [{"name": "code", "type": "VARCHAR"}]}),
     );
     protocol.record(
         "read-ods",
-        "sites",
-        json!({"path": "raw/stock.ods", "sheet": "Sites"}),
+        "corner",
+        json!({"path": "raw/stock.ods", "range": "A2:B3", "header": false}),
     );
     protocol.run();
     assert_eq!(
-        protocol.query("SELECT code FROM stock WHERE code LIKE '0%'"),
-        ["007"]
+        protocol.query("SELECT item, qty, price FROM stock ORDER BY item"),
+        ["lamp,4,12.5", "rug,2,80.25"]
     );
-    let sites = protocol.columns("sites");
-    assert!(
-        !sites.is_empty() && sites != protocol.columns("stock"),
-        "{sites:?}"
+    assert_eq!(protocol.query("FROM sites"), ["Hobart,007", "Perth,012"]);
+    assert_eq!(
+        protocol.query("SELECT A, B FROM corner"),
+        ["lamp,4", "rug,2"]
     );
 
     let protocol = Protocol::new("");
@@ -896,9 +944,30 @@ fn read_html_table_reads_the_table_numbered() {
         "named_by_row",
         json!({"path": "raw/tables.html", "table_number": 2, "header_row": true}),
     );
+    std::fs::write(
+        protocol.dir().join("raw/totals.html"),
+        "<table><tr><th>Total</th><th>Total_2</th><th>Total</th><th>total</th></tr>\
+         <tr><td>1</td><td>2</td><td>3</td><td>4</td></tr></table>",
+    )
+    .unwrap();
+    protocol.record(
+        "read-html-table",
+        "totals",
+        json!({"path": "raw/totals.html"}),
+    );
     let said = protocol.run();
     assert!(!said.contains("Warning"), "{said}");
     assert_eq!(protocol.query("FROM sites"), ["Hobart,yes"]);
+    assert_eq!(
+        protocol.columns("totals"),
+        [
+            "Total VARCHAR",
+            "Total_2 VARCHAR",
+            "Total_3 VARCHAR",
+            "total_4 VARCHAR"
+        ]
+    );
+    assert_eq!(protocol.query("FROM totals"), ["1,2,3,4"]);
     assert_eq!(
         protocol.columns("items"),
         ["Item VARCHAR", "Count VARCHAR", "column_3 VARCHAR"]

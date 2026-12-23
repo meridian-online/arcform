@@ -74,12 +74,15 @@ impl Operator for PdfRead {
 
 #[cfg(feature = "file-readers")]
 mod read {
+    use std::path::Path;
     use std::time::UNIX_EPOCH;
 
     use duckdb::types::{TimeUnit, Value};
     use pdf_extract::{Document, PlainTextOutput, decode_text_string, output_doc_page};
 
-    use super::super::table_load::{Column, Loader, OnError, failed, no_panic, step_output, text};
+    use super::super::table_load::{
+        Column, Loader, OnError, cause, failed, no_panic, step_output, text,
+    };
     use super::{NAME, PdfReadConfig};
     use crate::engine::StepOutput;
     use crate::error::Result;
@@ -135,8 +138,12 @@ mod read {
 
     pub(super) fn run(cfg: &PdfReadConfig, ctx: &OpContext) -> Result<StepOutput> {
         let path = ctx.dir.join(&cfg.path);
-        let document = no_panic(NAME, &path, || {
-            let mut document = Document::load(&path)
+        no_panic(NAME, &path, || load(cfg, ctx, &path))
+    }
+
+    fn load(cfg: &PdfReadConfig, ctx: &OpContext, path: &Path) -> Result<StepOutput> {
+        let document = {
+            let mut document = Document::load(path)
                 .map_err(|e| failed(NAME, format!("read {}: {e}", path.display())))?;
             // A PDF that only restricts printing or copying opens with an empty password.
             if document.is_encrypted() {
@@ -147,8 +154,8 @@ mod read {
                     )
                 })?;
             }
-            Ok(document)
-        })?;
+            document
+        };
         let info = document
             .trailer
             .get(b"Info")
@@ -204,7 +211,7 @@ mod read {
             // Page by page: reading them together stops, with no error, at the first
             // page that fails.
             for page in pages.into_keys() {
-                let read = no_panic(NAME, &path, || {
+                let read = no_panic(NAME, path, || {
                     let mut content = String::new();
                     output_doc_page(&document, &mut PlainTextOutput::new(&mut content), page)
                         .map_err(|e| failed(NAME, e))?;
@@ -220,9 +227,10 @@ mod read {
                         return Err(failed(
                             NAME,
                             format!(
-                                "page {page} of {} cannot be read: {e}. Set `on_error: skip` to \
+                                "page {page} of {} cannot be read: {}. Set `on_error: skip` to \
                                  load the others",
-                                path.display()
+                                path.display(),
+                                cause(NAME, e)
                             ),
                         ));
                     }

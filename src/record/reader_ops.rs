@@ -673,7 +673,7 @@ fn read_html_table_parameters() -> serde_json::Value {
                 "maximum": 1_000_000,
                 "default": 1,
                 "description": "Which of the page's tables to read, counting from 1 in the \
-                    order they open.",
+                    order they open and passing over any with no cells.",
             },
             "header_row": {
                 "type": "boolean",
@@ -711,24 +711,23 @@ fn read_html_table_sql(recording: &Recording) -> String {
     // variable and `from_json` takes the table's shape from it. The page is read once.
     format!(
         "{}SET VARIABLE __arc_html = (\n    \
-             WITH picked AS (\n        \
+             WITH RECURSIVE picked AS (\n        \
                  SELECT coalesce({headers}, []) AS headers, {body} AS body\n        \
                  FROM (SELECT unnest(html_extract_tables_json(content)) AS t FROM read_text('{path}'))\n        \
                  WHERE t.table_index = {index}\n    \
              ),\n    \
-             cells AS (\n        \
-                 SELECT i, coalesce(nullif(trim(headers[i]), ''), 'column_' || i) AS name\n        \
+             __arc_named AS (\n        \
+                 SELECT i AS column_index, headers[i] AS column_name, coalesce(nullif(trim(headers[i]), ''), 'column_' || i) AS base_name\n        \
                  FROM (\n            \
                      SELECT headers, unnest(generate_series(1, greatest(len(headers), coalesce(list_max([len(r) FOR r IN body]), 0)))) AS i\n            \
                      FROM picked\n        \
                  )\n    \
              ),\n    \
-             named AS (\n        \
-                 SELECT i, name || CASE WHEN k > 1 THEN '_' || k ELSE '' END AS name\n        \
-                 FROM (SELECT i, name, row_number() OVER (PARTITION BY lower(name) ORDER BY i) AS k FROM cells)\n    \
-             )\n    \
+             {HEADER_DEDUPE_CTE}\n    \
              SELECT CASE (SELECT count(*) FROM picked)\n        \
-                 WHEN 1 THEN {{'names': (SELECT list(name ORDER BY i) FROM named), 'body': (SELECT body FROM picked)}}\n        \
+                 WHEN 1 THEN CASE WHEN EXISTS (FROM __arc_named)\n            \
+                     THEN {{'names': (SELECT list(final_name ORDER BY column_index) FROM __arc_deduped), 'body': (SELECT body FROM picked)}}\n            \
+                     ELSE error('{READ_HTML_TABLE}: table {number} of the page has no cells') END\n        \
                  WHEN 0 THEN error('{READ_HTML_TABLE}: the page has no table {number}')\n        \
                  ELSE error('{READ_HTML_TABLE}: `path` names more than one page') END\n\
          );\n\

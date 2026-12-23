@@ -88,10 +88,12 @@ mod read {
     use evtx::{EvtxChunk, EvtxChunkData, EvtxRecordHeader, ParserSettings};
     use serde_json::{Map, Value as Json};
 
-    use super::super::table_load::{Column, Loader, OnError, failed, no_panic, step_output, text};
+    use super::super::table_load::{
+        Column, Loader, OnError, cause, failed, no_panic, step_output, text,
+    };
     use super::{EvtxReadConfig, NAME};
     use crate::engine::StepOutput;
-    use crate::error::{Error, Result};
+    use crate::error::Result;
     use crate::operator::OpContext;
 
     /// A log is a header, then chunks that each hold their own events and strings.
@@ -208,12 +210,7 @@ mod read {
         path: &Path,
         read: impl FnOnce() -> std::result::Result<T, String>,
     ) -> std::result::Result<T, String> {
-        no_panic(NAME, path, || Ok(read())).unwrap_or_else(|e| {
-            Err(match e {
-                Error::StepFailed { stderr, .. } => stderr.replacen("evtx_read: ", "", 1),
-                other => other.to_string(),
-            })
-        })
+        no_panic(NAME, path, || Ok(read())).unwrap_or_else(|e| Err(cause(NAME, e)))
     }
 
     /// An open element of an event.
@@ -542,12 +539,12 @@ mod read {
                     }
                     break;
                 }
-                // Space set aside for events not yet logged.
-                if chunk.iter().all(|byte| *byte == 0) {
-                    continue;
-                }
                 if chunk.len() < CHUNK_SIZE {
                     skip("the file is cut off inside a chunk of events".to_string())?;
+                    continue;
+                }
+                // Space set aside for events not yet logged.
+                if chunk.iter().all(|byte| *byte == 0) {
                     continue;
                 }
                 let opened = check_chunk(&chunk).and_then(|(events, broken)| {
