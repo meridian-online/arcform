@@ -104,6 +104,7 @@ fn rows_added_later_are_placed_in_the_space_the_first_run_kept() {
     write_protocol(root, PCA);
     let said = runs(root);
     assert!(said.contains("pca placed 60 rows, keeping"), "{said}");
+    assert!(said.contains("of the variance in 3 components"), "{said}");
 
     let names = columns(root);
     let names: Vec<(&str, &str)> = names
@@ -192,6 +193,66 @@ fn pca_and_svd_take_no_notice_of_the_seed_and_tsne_repeats_with_one() {
     let once = output(&format!("{with} 1"));
     assert_eq!(once, output(&format!("{with} 1")));
     assert_ne!(once, output(&format!("{with} 2")));
+}
+
+/// A step that fails says why and leaves the last good output as it was, whichever part
+/// of the work it fails in.
+#[test]
+fn a_step_that_fails_part_way_leaves_the_output_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    let write = |rows: &str| {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "COPY (SELECT i::DOUBLE AS a, i::DOUBLE AS b FROM range(1, 21) t(i) {rows}) TO '{}' \
+             (FORMAT parquet)",
+            root.join("data/in.parquet").display()
+        ))
+        .unwrap();
+    };
+    let out = root.join("build/out.parquet");
+    write("");
+    write_protocol(
+        root,
+        "columns: [a, b]\nmethod: svd\ncomponents: 1\nfit: build/fit.json",
+    );
+    let said = runs(root);
+    assert!(
+        said.contains("of the sum of squares in 1 component\n"),
+        "{said}"
+    );
+    let before = std::fs::read(&out).unwrap();
+    let refuses = |why: &str| {
+        let (ok, said) = run(root);
+        assert!(!ok && said.contains(why), "{why}\n{said}");
+        assert_eq!(std::fs::read(&out).unwrap(), before, "{why}");
+    };
+
+    // The added row's two numbers fit in a DOUBLE and their sum does not.
+    write("UNION ALL SELECT 1.7e308::DOUBLE, 1.7e308::DOUBLE");
+    refuses("the values are too large to work with");
+
+    write("");
+    write_protocol(root, "columns: [a, b]\nmethod: tsne\nperplexity: 7");
+    refuses("it can be at most 6.3");
+
+    std::fs::write(root.join("data/in.parquet"), "not Parquet").unwrap();
+    refuses("read data/in.parquet:");
+
+    // A folder stands where the file goes: the write fails, and clears up after itself.
+    write("");
+    write_protocol(root, "columns: [a, b]\nmethod: pca");
+    std::fs::remove_file(&out).unwrap();
+    std::fs::create_dir_all(out.join("held")).unwrap();
+    let (ok, said) = run(root);
+    assert!(!ok, "{said}");
+    let left: Vec<_> = std::fs::read_dir(root.join("build"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]

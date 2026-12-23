@@ -985,6 +985,29 @@ mod tests {
     }
 
     #[test]
+    fn a_tsne_id_changes_with_anything_the_layout_was_made_from() {
+        let x = groups();
+        let id =
+            |x: &Array2<f64>, k, perplexity, seed| tsne_id(&table(x.clone()), k, perplexity, seed);
+        let first = id(&x, 2, 10.0, 1);
+        assert_eq!(first.len(), 64);
+        assert_eq!(first, id(&x, 2, 10.0, 1));
+        let mut moved = x.clone();
+        moved[[119, 5]] += 1e-9;
+        let mut renamed = table(x.clone());
+        renamed.columns[5] = "renamed".into();
+        for other in [
+            id(&x, 3, 10.0, 1),
+            id(&x, 2, 10.5, 1),
+            id(&x, 2, 10.0, 2),
+            id(&moved, 2, 10.0, 1),
+            tsne_id(&renamed, 2, 10.0, 1),
+        ] {
+            assert_ne!(other, first);
+        }
+    }
+
+    #[test]
     fn perplexity_is_held_to_a_third_of_the_other_rows() {
         assert_eq!(perplexity_for(None, 1000), Ok(30.0));
         assert_eq!(perplexity_for(None, 31), Ok(10.0));
