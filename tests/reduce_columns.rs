@@ -246,7 +246,7 @@ fn a_step_that_fails_part_way_leaves_the_output_alone() {
     std::fs::remove_file(&out).unwrap();
     std::fs::create_dir_all(out.join("held")).unwrap();
     let (ok, said) = run(root);
-    assert!(!ok, "{said}");
+    assert!(!ok && said.contains("write build/out.parquet:"), "{said}");
     let left: Vec<_> = std::fs::read_dir(root.join("build"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
