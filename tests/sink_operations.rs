@@ -1,6 +1,6 @@
-//! The four file-writing operations, `write-file`, `write-delimited`, `write-json`
-//! and `write-columnar`, through the real `arc` binary: each is recorded, run, and
-//! what it wrote is read back and compared with the table it was written from.
+//! The file-writing operations, `write-file` to `write-map`, through the real `arc`
+//! binary: each is recorded, run, and what it wrote is read back and compared with the
+//! table it was written from.
 //!
 //! The tests of the formats DuckDB carries itself need a DuckDB 2.x CLI on PATH, as
 //! any `arc run` does. Those of the formats an extension writes carry `#[ignore]`,
@@ -400,6 +400,63 @@ fn what_cannot_be_written_as_asked_is_refused() {
             json!({ "path": "t.parquet", "format": "parquet" }),
             "avro",
         ),
+        ("write-xlsx", json!({ "path": "a.xls" }), "end in `.xlsx`"),
+        (
+            "write-xlsx",
+            json!({ "path": "https://x/a.xlsx" }),
+            "writes a local file",
+        ),
+        (
+            "write-xlsx",
+            json!({ "path": "a.xlsx", "sheet": "a/b" }),
+            "as a sheet name",
+        ),
+        (
+            "write-xlsx",
+            json!({ "path": "a.xlsx", "sheet": "x".repeat(32) }),
+            "as a sheet name",
+        ),
+        (
+            "write-xml",
+            json!({ "path": "a.xml", "root": "two words" }),
+            "not an element name",
+        ),
+        (
+            "write-xml",
+            json!({ "path": "a.xml", "row": "1st" }),
+            "not an element name",
+        ),
+        (
+            "write-feed",
+            json!({ "path": "a.xml", "title": "T", "link": "example.com", "item_title": "region" }),
+            "must start with `http://`",
+        ),
+        (
+            "write-feed",
+            json!({ "path": "a.xml", "title": "T", "link": "https://x", "item_title": "region", "author": "A" }),
+            "takes no `author`",
+        ),
+        (
+            "write-feed",
+            json!({ "path": "a.xml", "format": "atom", "title": "T", "link": "https://x", "item_title": "region",
+                "author": "A", "item_date": "day" }),
+            "needs the argument `item_link`",
+        ),
+        (
+            "write-map",
+            json!({ "path": "a.tab", "geometry": "geom" }),
+            "`.geojson` (GeoJSON)",
+        ),
+        (
+            "write-map",
+            json!({ "path": "s3://b/a.gpkg", "geometry": "geom" }),
+            "local",
+        ),
+        (
+            "write-map",
+            json!({ "path": "a.gdb", "geometry": "geom" }),
+            "needs the argument `geometry_type`",
+        ),
     ] {
         let printed = protocol.refusal(operation, arguments.clone());
         assert!(printed.contains(why), "{operation} {arguments}: {printed}");
@@ -647,6 +704,17 @@ fn each_operation_declares_its_output_and_previews_its_rows() {
             json!({ "path": "p", "format": "delta" }),
             OutputKind::Directory,
         ),
+        ("write-xlsx", json!({ "path": "p.xlsx" }), OutputKind::File),
+        (
+            "write-map",
+            json!({ "path": "p.gpkg", "geometry": "id" }),
+            OutputKind::File,
+        ),
+        (
+            "write-map",
+            json!({ "path": "p.gdb", "geometry": "id", "geometry_type": "POINT" }),
+            OutputKind::Directory,
+        ),
     ] {
         let model = model(operation, arguments.clone());
         assert_eq!(model.outputs.len(), 1, "{operation} {arguments}");
@@ -697,6 +765,12 @@ fn ensure_extensions() {
                 "iceberg",
                 "--ext",
                 "delta",
+                "--ext",
+                "excel",
+                "--ext",
+                "webbed",
+                "--ext",
+                "spatial",
             ])
             .output()
             .expect("spawn arc extensions ensure");
@@ -793,4 +867,298 @@ fn live_write_columnar_replaces_its_iceberg_and_delta_tables() {
         let count = protocol.query(&format!("{load} SELECT count(*) FROM {}", reader.display()));
         assert_eq!(count, "2", "{step} holds the new rows alone");
     }
+}
+
+/// What an operation whose format an extension writes would write, read without writing:
+/// the preview runs with every file and the network shut off.
+fn preview(protocol: &Protocol, extension: &str, operation: &str, arguments: Value) -> String {
+    let sql = model(operation, arguments)
+        .preview_sql
+        .expect("a preview query");
+    protocol.query(&format!(
+        "LOAD {extension}; {ORDERS} SET enable_external_access = false; {sql}"
+    ))
+}
+
+/// Everything in the Protocol's folder, which a preview leaves as it was.
+fn listing(protocol: &Protocol) -> Vec<String> {
+    partition_names(protocol, ".")
+}
+
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+fn live_write_xlsx_writes_a_workbook_that_reads_back() {
+    ensure_extensions();
+    let protocol = Protocol::new();
+    let before = listing(&protocol);
+    let arguments = json!({ "path": "out/a.xlsx", "sheet": "O'Brien & co" });
+    assert!(preview(&protocol, "excel", "write-xlsx", arguments.clone()).contains("café's"));
+    assert_eq!(listing(&protocol), before);
+
+    let recorded = protocol.record("write-xlsx", "book", arguments);
+    assert_eq!(recorded["extensions"], json!(["excel"]));
+    protocol.record(
+        "write-xlsx",
+        "bare",
+        json!({ "path": "out/bare.xlsx", "header": false }),
+    );
+    protocol.run();
+    protocol.assert_reads_back(
+        "LOAD excel;",
+        "read_xlsx('out/a.xlsx', sheet = 'O''Brien & co', header = true)",
+        NAMES,
+    );
+    assert_eq!(
+        protocol.query("LOAD excel; SELECT count(*) FROM read_xlsx('out/bare.xlsx', header = false, all_varchar = true)"),
+        "3"
+    );
+    assert_eq!(step_outcome(&protocol.run(), "book"), "skip: hash_clean");
+
+    protocol.write(
+        "models/01_orders.sql",
+        &ORDERS.replace("(3, 'café'", "(4, 'café'"),
+    );
+    assert_eq!(step_outcome(&protocol.run(), "book"), "ran");
+    assert_eq!(
+        protocol.query(
+            "LOAD excel; SELECT max(id) FROM read_xlsx('out/a.xlsx', sheet = 'O''Brien & co')"
+        ),
+        "4.0"
+    );
+}
+
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+fn live_write_xml_writes_rows_that_read_back() {
+    ensure_extensions();
+    let protocol = Protocol::new();
+    let before = listing(&protocol);
+    let arguments = json!({ "path": "out/a.xml", "root": "orders", "row": "order" });
+    let previewed = preview(&protocol, "webbed", "write-xml", arguments.clone());
+    assert_eq!(listing(&protocol), before);
+
+    let recorded = protocol.record("write-xml", "x", arguments);
+    assert_eq!(recorded["extensions"], json!(["webbed"]));
+    protocol.run();
+    protocol.assert_reads_back(
+        "LOAD webbed;",
+        "read_xml('out/a.xml', record_element = 'order')",
+        "id::BIGINT, region, amount::DOUBLE, day::DATE, seen::TIMESTAMP, paid::BOOLEAN",
+    );
+    let written = protocol.text("out/a.xml");
+    assert!(
+        written
+            .starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<orders>\n<order><id>1</id>"),
+        "{written}"
+    );
+    assert!(written.ends_with("</order>\n</orders>\n"), "{written}");
+    assert_eq!(written.matches("<?xml").count(), 1);
+    // The preview is the file's own lines, as DuckDB's CSV output quotes them.
+    assert!(previewed.contains("<region>café's</region>"), "{previewed}");
+}
+
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+fn live_write_html_table_writes_a_table_that_reads_back() {
+    ensure_extensions();
+    let protocol = Protocol::new();
+    protocol.write(
+        "models/01_orders.sql",
+        "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES \
+         (1, 'a <b> & \"c\"'), (2, NULL), (3, 'd')) t(id, \"the <name>\");\n",
+    );
+    protocol.record(
+        "write-html-table",
+        "page",
+        json!({ "path": "out/a.html", "title": "Q1 & Q2 'orders'" }),
+    );
+    protocol.record(
+        "write-html-table",
+        "fragment",
+        json!({ "path": "out/part.html", "page": false }),
+    );
+    protocol.run();
+    let page = protocol.text("out/a.html");
+    assert!(page.starts_with("<!DOCTYPE html>\n"), "{page}");
+    assert!(
+        page.contains("<title>Q1 &amp; Q2 'orders'</title>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("<caption>Q1 &amp; Q2 'orders'</caption>"),
+        "{page}"
+    );
+    assert_eq!(
+        protocol.text("out/part.html"),
+        "<table><thead><tr><th>id</th><th>the &lt;name&gt;</th></tr></thead><tbody>\n\
+         <tr><td>1</td><td>a &lt;b&gt; &amp; &quot;c&quot;</td></tr>\n\
+         <tr><td>2</td><td></td></tr>\n\
+         <tr><td>3</td><td>d</td></tr>\n\
+         </tbody></table>\n"
+    );
+    for file in ["out/a.html", "out/part.html"] {
+        let back = protocol.query(&format!(
+            "LOAD webbed; SELECT to_json(list(columns ORDER BY row_index)) \
+             FROM (SELECT content FROM read_text('{file}')) t, \
+             LATERAL html_extract_table_rows(t.content::HTML)"
+        ));
+        assert!(back.contains("a <b> &"), "{file}: {back}");
+    }
+}
+
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+fn live_write_feed_writes_rss_and_atom_items_that_read_back() {
+    ensure_extensions();
+    let protocol = Protocol::new();
+    protocol.write(
+        "models/01_orders.sql",
+        "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES \
+         ('Fish & <chips>', 'https://x.example/?a=1&b=2', TIMESTAMPTZ '2026-01-02 13:04:05+10', 'One'), \
+         ('Second', 'https://x.example/2', TIMESTAMPTZ '2025-12-31 00:00:00+00', NULL)) \
+         t(headline, url, at, story);\n",
+    );
+    let common = json!({
+        "title": "News & views", "link": "https://x.example/",
+        "item_title": "headline", "item_link": "url", "item_date": "at", "item_description": "story",
+    });
+    let with = |more: Value| {
+        let mut all = common.as_object().unwrap().clone();
+        all.extend(more.as_object().unwrap().clone());
+        Value::Object(all)
+    };
+    let recorded = protocol.record("write-feed", "rss", with(json!({ "path": "out/rss.xml" })));
+    assert_eq!(recorded["extensions"], json!(["webbed"]));
+    protocol.record(
+        "write-feed",
+        "atom",
+        with(json!({ "path": "out/atom.xml", "format": "atom", "author": "The desk" })),
+    );
+    protocol.run();
+    assert_eq!(
+        protocol.query(
+            "LOAD webbed; SELECT string_agg(concat_ws('|', title, link, \"pubDate\", description), ';') \
+             FROM read_xml('out/rss.xml', record_element = 'item', all_varchar = true)"
+        ),
+        "\"Fish & <chips>|https://x.example/?a=1&b=2|Fri, 02 Jan 2026 03:04:05 +0000|One;\
+         Second|https://x.example/2|Wed, 31 Dec 2025 00:00:00 +0000\""
+    );
+    let atom = protocol.text("out/atom.xml");
+    assert_eq!(
+        atom,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <feed xmlns=\"http://www.w3.org/2005/Atom\">\n\
+         <title>News &amp; views</title><id>https://x.example/</id><link href=\"https://x.example/\"/>\
+         <updated>2026-01-02T03:04:05Z</updated><author><name>The desk</name></author>\
+         <subtitle>News &amp; views</subtitle>\n\
+         <entry><title>Fish &amp; &lt;chips&gt;</title><id>https://x.example/?a=1&amp;b=2</id>\
+         <link href=\"https://x.example/?a=1&amp;b=2\"/><updated>2026-01-02T03:04:05Z</updated>\
+         <summary>One</summary></entry>\n\
+         <entry><title>Second</title><id>https://x.example/2</id><link href=\"https://x.example/2\"/>\
+         <updated>2025-12-31T00:00:00Z</updated></entry>\n\
+         </feed>\n"
+    );
+    assert_eq!(
+        protocol.query(
+            "LOAD webbed; SELECT count(*), min(updated) \
+             FROM read_xml('out/atom.xml', record_element = 'entry', all_varchar = true)"
+        ),
+        "2,2025-12-31T00:00:00Z"
+    );
+
+    // An Atom item without a date has no place in a feed; an RSS one does.
+    protocol.write(
+        "models/01_orders.sql",
+        "CREATE OR REPLACE TABLE orders AS \
+         SELECT 'a' AS headline, 'https://x.example/' AS url, NULL::DATE AS at, '' AS story;\n",
+    );
+    let failed = protocol.failing_run();
+    assert!(failed.contains("no value in the column \"at\""), "{failed}");
+    assert!(!protocol.text("out/rss.xml").contains("pubDate"));
+    assert_eq!(
+        protocol.text("out/atom.xml"),
+        atom,
+        "the last good feed is kept"
+    );
+}
+
+const PLACES: &str = "LOAD spatial;\nCREATE OR REPLACE TABLE orders AS \
+    SELECT 1 AS id, 'here' AS name, DATE '2026-01-02' AS day, ST_Point(151.25, -33.5) AS spot \
+    UNION ALL SELECT 2, NULL, NULL, ST_Point(0, 51.5);\n";
+
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+fn live_write_map_writes_each_format_that_reads_back() {
+    ensure_extensions();
+    let protocol = Protocol::new();
+    protocol.write("models/01_orders.sql", PLACES);
+    let kept = "SELECT id, name, day::DATE, ST_AsText(COLUMNS('^(geom|spot|geometry|SHAPE)$'))";
+    let rows = "1,here,2026-01-02,POINT (151.25 -33.5)\n2,,,POINT (0 51.5)";
+    let endings = [
+        "geojson", "geojsonl", "gpkg", "shp", "fgb", "gml", "kml", "gdb",
+    ];
+    for ending in endings {
+        let mut arguments = json!({ "path": format!("out/{ending}/a.{ending}"), "geometry": "spot", "crs": "EPSG:4326" });
+        if ending == "gdb" {
+            arguments["geometry_type"] = json!("POINT");
+        }
+        let recorded = protocol.record("write-map", &format!("to_{ending}"), arguments);
+        assert_eq!(recorded["extensions"], json!(["spatial"]));
+        let kind = if ending == "gdb" { "directory" } else { "file" };
+        assert_eq!(recorded["outputs"][0]["kind"], kind, "{recorded}");
+    }
+    protocol.run();
+    let read_back = |ending: &str| {
+        let read = format!("ST_Read('out/{ending}/a.{ending}')");
+        // ST_Read gives KML's own fields alone, not the ones a file adds, so its rows
+        // are matched by place.
+        let sql = if ending == "kml" {
+            format!("SELECT ST_AsText(ST_Force2D(geom)) FROM {read}")
+        } else {
+            format!("{kept} FROM {read} ORDER BY id")
+        };
+        protocol
+            .query(&format!("LOAD spatial; {sql}"))
+            .replace('"', "")
+    };
+    for ending in endings {
+        let expected = if ending == "kml" {
+            "POINT (151.25 -33.5)\nPOINT (0 51.5)"
+        } else {
+            rows
+        };
+        assert_eq!(read_back(ending), expected, "{ending}");
+    }
+    assert!(protocol.text("out/kml/a.kml").contains("here"));
+    assert_eq!(partition_names(&protocol, "out/gml"), ["a.gml", "a.xsd"]);
+    let again = protocol.run();
+    for ending in endings {
+        assert_eq!(
+            step_outcome(&again, &format!("to_{ending}")),
+            "skip: hash_clean"
+        );
+    }
+
+    // Each format writes over its last file, the geodatabase folder included.
+    protocol.write("models/01_orders.sql", &PLACES.replace("'here'", "'there'"));
+    protocol.run();
+    for ending in endings.into_iter().filter(|e| *e != "kml") {
+        assert_eq!(read_back(ending), rows.replace("here", "there"), "{ending}");
+    }
+}
+
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+fn live_write_map_refuses_a_column_that_is_not_a_geometry() {
+    ensure_extensions();
+    let protocol = Protocol::new();
+    protocol.write("models/01_orders.sql", PLACES);
+    protocol.record(
+        "write-map",
+        "map",
+        json!({ "path": "out/a.gpkg", "geometry": "name" }),
+    );
+    let failed = protocol.failing_run();
+    assert!(failed.contains("\"name\" is not a GEOMETRY"), "{failed}");
+    assert!(!protocol.dir().join("out/a.gpkg").exists());
 }

@@ -1,0 +1,351 @@
+//! Reading a table's rows as the few kinds of value the operators that write a table
+//! outside DuckDB can hold (`stata_write` and `google_sheets_write`), and the checks
+//! those operators share.
+//!
+//! Both formats keep every number as a double and have no list, struct or time of day,
+//! so a value either would change is refused, naming the column and the cast that
+//! settles it, rather than written as something else.
+
+use std::path::{Path, PathBuf};
+
+use crate::error::{Error, Result};
+use crate::operator::column_transform::quote_table_ref;
+
+/// The largest whole number a double holds with every smaller one: 2^53.
+#[cfg(any(feature = "file-writers", feature = "http-fetch"))]
+const EXACT_WHOLE: i64 = 9_007_199_254_740_992;
+
+/// What a column's values are read as.
+#[cfg(any(feature = "file-writers", feature = "http-fetch"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Whole,
+    Number,
+    Text,
+    Boolean,
+    /// Whole days since 1970-01-01.
+    Date,
+    /// Milliseconds since 1970-01-01, in UTC.
+    Timestamp,
+}
+
+#[cfg(any(feature = "file-writers", feature = "http-fetch"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Column {
+    pub(crate) name: String,
+    pub(crate) kind: Kind,
+}
+
+/// One value: `Whole` carries a [`Kind::Whole`], [`Kind::Date`] or [`Kind::Timestamp`].
+#[cfg(any(feature = "file-writers", feature = "http-fetch"))]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Cell {
+    Missing,
+    Whole(i64),
+    Number(f64),
+    Text(String),
+    Boolean(bool),
+}
+
+/// The failure of a running step of the operator `op`.
+pub(crate) fn failed(op: &str, message: impl std::fmt::Display) -> Error {
+    Error::StepFailed {
+        step: String::new(), // the runner puts the step's name here
+        code: 1,
+        stderr: format!("{op}: {message}"),
+    }
+}
+
+/// The one read-only query that gives the rows of `table`, as a preview shows them.
+pub(crate) fn preview_table(table: &str) -> String {
+    format!("SELECT * FROM {}", quote_table_ref(table))
+}
+
+/// Refuse a `field` that is not a path to a file inside the Protocol's folder.
+pub(crate) fn check_relative_path(op: &str, field: &str, path: &str) -> Result<()> {
+    let refuse = |why: &str| {
+        Err(Error::ManifestValidation(format!(
+            "{op}: `{field}` {why}, not `{path}`"
+        )))
+    };
+    if crate::asset_kind::is_remote(path) {
+        return refuse("is a file on this machine");
+    }
+    let drive = path.as_bytes().get(1) == Some(&b':');
+    if drive || path.contains('\\') || path.split('/').any(|p| matches!(p, "" | "." | "..")) {
+        return refuse(
+            "is a path inside the Protocol's folder, written from that folder with `/` between \
+             its names and no `.` or `..`",
+        );
+    }
+    Ok(())
+}
+
+/// `dest` in the Protocol's folder `dir`, its parent made, refused when a symbolic link
+/// carries it out.
+pub(crate) fn ready_dest(op: &str, dir: &Path, dest: &str) -> Result<PathBuf> {
+    let path = crate::subflow::canonicalize_inside(dir, &dir.join(dest))
+        .map_err(|e| failed(op, format!("`dest`: {e}")))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| failed(op, format!("make {}: {e}", parent.display())))?;
+    }
+    Ok(path)
+}
+
+/// Write `dest` with `write`, through a file beside it, so a step that fails leaves the
+/// last good file.
+pub(crate) fn write_beside(
+    op: &str,
+    dest: &Path,
+    write: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let mut part = dest.as_os_str().to_os_string();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let done = write(&part).and_then(|()| {
+        std::fs::rename(&part, dest)
+            .map_err(|e| failed(op, format!("write {}: {e}", dest.display())))
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    done
+}
+
+/// The kind `duckdb_type`, as `DESCRIBE` names it, is read as, or `None` for one
+/// neither format can hold.
+#[cfg(any(feature = "file-writers", feature = "http-fetch"))]
+fn kind_of(duckdb_type: &str) -> Option<Kind> {
+    if duckdb_type.ends_with(']') {
+        return None;
+    }
+    Some(match duckdb_type.split('(').next().unwrap_or_default() {
+        "TINYINT" | "SMALLINT" | "INTEGER" | "BIGINT" | "HUGEINT" | "UTINYINT" | "USMALLINT"
+        | "UINTEGER" | "UBIGINT" | "UHUGEINT" => Kind::Whole,
+        "FLOAT" | "DOUBLE" | "DECIMAL" => Kind::Number,
+        "VARCHAR" | "ENUM" | "UUID" => Kind::Text,
+        "BOOLEAN" => Kind::Boolean,
+        "DATE" => Kind::Date,
+        "TIMESTAMP"
+        | "TIMESTAMP_S"
+        | "TIMESTAMP_MS"
+        | "TIMESTAMP_NS"
+        | "TIMESTAMP WITH TIME ZONE" => Kind::Timestamp,
+        _ => return None,
+    })
+}
+
+/// The columns of `table`, refusing one of a type neither format can hold.
+#[cfg(any(feature = "file-writers", feature = "http-fetch"))]
+pub(crate) fn columns(op: &str, conn: &duckdb::Connection, table: &str) -> Result<Vec<Column>> {
+    let described = conn
+        .prepare(&format!(
+            "DESCRIBE SELECT * FROM {}",
+            quote_table_ref(table)
+        ))
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<duckdb::Result<Vec<_>>>()
+        })
+        .map_err(|e| failed(op, format!("read `{table}`: {e}")))?;
+    described
+        .into_iter()
+        .map(|(name, duckdb_type)| match kind_of(&duckdb_type) {
+            Some(kind) => Ok(Column { name, kind }),
+            None => Err(failed(
+                op,
+                format!(
+                    "column \"{name}\" is of type {duckdb_type}, which has no counterpart here; \
+                     cast it to VARCHAR first"
+                ),
+            )),
+        })
+        .collect()
+}
+
+/// Give each row of `table` to `each`, in the table's order.
+#[cfg(any(feature = "file-writers", feature = "http-fetch"))]
+pub(crate) fn for_each_row(
+    op: &str,
+    conn: &duckdb::Connection,
+    table: &str,
+    columns: &[Column],
+    mut each: impl FnMut(Vec<Cell>) -> Result<()>,
+) -> Result<()> {
+    let read = |e: duckdb::Error| failed(op, format!("read `{table}`: {e}"));
+    let selected: Vec<String> = columns.iter().map(cell_sql).collect();
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {} FROM {}",
+            selected.join(", "),
+            quote_table_ref(table)
+        ))
+        .map_err(read)?;
+    let mut rows = stmt.query([]).map_err(read)?;
+    while let Some(row) = rows.next().map_err(read)? {
+        let cells = columns
+            .iter()
+            .enumerate()
+            .map(|(i, column)| {
+                Ok(match column.kind {
+                    Kind::Whole | Kind::Date | Kind::Timestamp => {
+                        row.get::<_, Option<i64>>(i)?.map(Cell::Whole)
+                    }
+                    Kind::Number => row.get::<_, Option<f64>>(i)?.map(Cell::Number),
+                    Kind::Text => row.get::<_, Option<String>>(i)?.map(Cell::Text),
+                    Kind::Boolean => row.get::<_, Option<bool>>(i)?.map(Cell::Boolean),
+                }
+                .unwrap_or(Cell::Missing))
+            })
+            .collect::<duckdb::Result<Vec<_>>>()
+            .map_err(read)?;
+        each(cells)?;
+    }
+    Ok(())
+}
+
+/// The SQL that reads `column` as its kind, failing on a value a double or a calendar
+/// date cannot stand for.
+#[cfg(any(feature = "file-writers", feature = "http-fetch"))]
+fn cell_sql(column: &Column) -> String {
+    let c = crate::contract::quote_ident(&column.name);
+    let (holds, value, why) = match column.kind {
+        Kind::Text => return format!("CAST({c} AS VARCHAR)"),
+        Kind::Boolean => return c,
+        Kind::Whole => (
+            format!("{c} BETWEEN -{EXACT_WHOLE} AND {EXACT_WHOLE}"),
+            format!("CAST({c} AS BIGINT)"),
+            "holds a whole number past 2^53, which would lose its last digits",
+        ),
+        Kind::Number => (
+            format!("isfinite(CAST({c} AS DOUBLE))"),
+            format!("CAST({c} AS DOUBLE)"),
+            "holds NaN or an infinity",
+        ),
+        Kind::Date => (
+            format!("isfinite({c})"),
+            format!("CAST({c} - DATE '1970-01-01' AS BIGINT)"),
+            "holds an infinite date",
+        ),
+        Kind::Timestamp => (
+            format!("isfinite({c})"),
+            format!("CAST(floor(epoch_us({c}) / 1000) AS BIGINT)"),
+            "holds an infinite timestamp",
+        ),
+    };
+    format!(
+        "CASE WHEN ({holds}) IS NOT FALSE THEN {value} ELSE error({}) END",
+        crate::operator::sql_string_literal(&format!(
+            "column \"{}\" {why}; cast it to VARCHAR first, or make those values NULL",
+            column.name
+        ))
+    )
+}
+
+#[cfg(all(test, any(feature = "file-writers", feature = "http-fetch")))]
+mod tests {
+    use super::*;
+
+    fn read(select: &str) -> Result<(Vec<Column>, Vec<Vec<Cell>>)> {
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        conn.execute_batch(&format!("CREATE TABLE t AS {select}"))
+            .unwrap();
+        let columns = columns("op", &conn, "t")?;
+        let mut rows = Vec::new();
+        for_each_row("op", &conn, "t", &columns, |row| {
+            rows.push(row);
+            Ok(())
+        })?;
+        Ok((columns, rows))
+    }
+
+    #[test]
+    fn every_kind_is_read_with_its_missing_values() {
+        let (columns, rows) = read(
+            "SELECT * FROM (VALUES
+             (1::UTINYINT, 1.25::DECIMAL(9,2), 'x', true, DATE '1969-12-31', TIMESTAMP '1969-12-31 23:59:59.9995', TIMESTAMPTZ '1970-01-01 10:00:00+10'),
+             (NULL, NULL, NULL, NULL, NULL, NULL, NULL)) v(w, \"n \"\"q\", t, b, d, ts, tz)",
+        )
+        .unwrap();
+        let kinds: Vec<Kind> = columns.iter().map(|c| c.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                Kind::Whole,
+                Kind::Number,
+                Kind::Text,
+                Kind::Boolean,
+                Kind::Date,
+                Kind::Timestamp,
+                Kind::Timestamp
+            ]
+        );
+        assert_eq!(
+            rows[0],
+            [
+                Cell::Whole(1),
+                Cell::Number(1.25),
+                Cell::Text("x".into()),
+                Cell::Boolean(true),
+                Cell::Whole(-1),
+                Cell::Whole(-1),
+                Cell::Whole(0),
+            ]
+        );
+        assert_eq!(rows[1], vec![Cell::Missing; 7]);
+    }
+
+    #[test]
+    fn a_value_that_would_change_is_refused_naming_its_column() {
+        for (select, why) in [
+            ("SELECT 9007199254740993 AS big", "\"big\" holds a whole"),
+            ("SELECT 'nan'::DOUBLE AS n", "\"n\" holds NaN"),
+            (
+                "SELECT 'infinity'::DATE AS d",
+                "\"d\" holds an infinite date",
+            ),
+            (
+                "SELECT '-infinity'::TIMESTAMP AS s",
+                "\"s\" holds an infinite timestamp",
+            ),
+            ("SELECT [1] AS l", "\"l\" is of type INTEGER[]"),
+            ("SELECT TIME '01:02:03' AS t", "\"t\" is of type TIME"),
+            ("SELECT {'a': 1} AS s", "\"s\" is of type STRUCT"),
+        ] {
+            let refused = read(select).unwrap_err().to_string();
+            assert!(refused.contains(why), "{select}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_path_outside_the_protocol_is_refused() {
+        for path in [
+            "",
+            "/a.zip",
+            "../a.zip",
+            "a/../b.zip",
+            "./a.zip",
+            "a//b.zip",
+            "a\\b.zip",
+            "C:/a.zip",
+            "s3://b/a.zip",
+        ] {
+            assert!(check_relative_path("op", "dest", path).is_err(), "{path}");
+        }
+        check_relative_path("op", "dest", "out/a b.zip").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dest_a_link_carries_outside_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("out")).unwrap();
+        assert!(ready_dest("op", dir.path(), "out/a.zip").is_err());
+        assert!(ready_dest("op", dir.path(), "made/here/a.zip").is_ok());
+        assert!(dir.path().join("made/here").is_dir());
+    }
+}

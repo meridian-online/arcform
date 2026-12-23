@@ -5614,6 +5614,142 @@
   {
    "aliases": [
     {
+     "word": "Excel"
+    },
+    {
+     "word": "Excel Output"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Excel writer"
+    },
+    {
+     "source": "KNIME",
+     "word": "Excel Writer (XLSX)"
+    },
+    {
+     "word": "tFileOutputExcel"
+    },
+    {
+     "word": "Write Excel"
+    },
+    {
+     "source": "Polars",
+     "word": "write_excel"
+    },
+    {
+     "word": "xlsx"
+    }
+   ],
+   "long_name": "write-xlsx",
+   "sentence": "Write a table to one sheet of a new Excel workbook.",
+   "title": "Write an Excel workbook"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Export to XML"
+    },
+    {
+     "word": "tFileOutputXML"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "XML Output"
+    },
+    {
+     "source": "KNIME",
+     "word": "XML Writer"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "XMLRecordSetWriter"
+    }
+   ],
+   "long_name": "write-xml",
+   "sentence": "Write a table to an XML file, one element for each row.",
+   "title": "Write an XML file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Export to HTML"
+    },
+    {
+     "word": "HTML"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "HTML-formatted table"
+    },
+    {
+     "word": "Web page"
+    }
+   ],
+   "long_name": "write-html-table",
+   "sentence": "Write a table as an HTML table, in a web page of its own or as a fragment.",
+   "title": "Write an HTML table"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Atom"
+    },
+    {
+     "word": "News feed"
+    },
+    {
+     "word": "RSS"
+    },
+    {
+     "word": "RSS Output"
+    },
+    {
+     "word": "tRSSOutput"
+    }
+   ],
+   "long_name": "write-feed",
+   "sentence": "Write a table as an RSS or Atom feed, one item for each row.",
+   "title": "Write an RSS or Atom feed"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Esri file geodatabase"
+    },
+    {
+     "word": "FlatGeobuf"
+    },
+    {
+     "word": "GeoJSON"
+    },
+    {
+     "word": "GeoPackage"
+    },
+    {
+     "word": "Geospatial"
+    },
+    {
+     "word": "GML"
+    },
+    {
+     "word": "KML"
+    },
+    {
+     "word": "Shapefile"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_Write"
+    }
+   ],
+   "long_name": "write-map",
+   "sentence": "Write a table with a geometry column to a map file, such as GeoJSON, GeoPackage or Shapefile.",
+   "title": "Write a map file"
+  },
+  {
+   "aliases": [
+    {
      "source": "curl",
      "word": "curl"
     },
@@ -6024,6 +6160,83 @@
    "long_name": "datapackage_describe",
    "sentence": "Generate a Frictionless Data Package descriptor for a Parquet file using FineType profiling and curated overrides.",
    "title": "Describe a Data Package"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Compress files"
+    },
+    {
+     "word": "Create Archive File"
+    },
+    {
+     "word": "Tar"
+    },
+    {
+     "word": "tFileArchive"
+    },
+    {
+     "word": "Zip"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Zip File"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "archive_create",
+   "sentence": "Pack named or matched files into a zip, tar or gzipped tar archive.",
+   "title": "Pack files into an archive"
+  },
+  {
+   "aliases": [
+    {
+     "word": "dta"
+    },
+    {
+     "word": "Export to Stata"
+    },
+    {
+     "word": "Stata"
+    },
+    {
+     "source": "pandas",
+     "word": "to_stata"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "stata_write",
+   "sentence": "Write a table to a Stata data file.",
+   "title": "Write a Stata file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Google Sheets"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Google Sheets output"
+    },
+    {
+     "source": "KNIME",
+     "word": "Google Sheets Updater"
+    },
+    {
+     "source": "KNIME",
+     "word": "Google Sheets Writer"
+    },
+    {
+     "word": "Upload to Google Sheets"
+    },
+    {
+     "word": "Write Google Sheets"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "google_sheets_write",
+   "sentence": "Replace what a sheet of a Google Sheets spreadsheet holds with a table.",
+   "title": "Write to Google Sheets"
   }
  ],
  "version": 1

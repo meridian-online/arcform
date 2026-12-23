@@ -180,6 +180,7 @@ const EXPORTED: [(&str, &str); 157] = [
     ("CheckWithResult", "protocol_reading.rs"),
     ("check_operator_with", "protocol_reading.rs"),
     ("operator_catalog_names", "protocol_reading.rs"),
+    ("operator_preview_sql", "protocol_reading.rs"),
     ("default_stage_for_operator", "protocol_reading.rs"),
     ("StatementReading", "protocol_reading.rs"),
     ("Declared", "protocol_reading.rs"),
@@ -329,6 +330,9 @@ const MODULE_FILES: [&str; 105] = [
     // crate: it exports nothing.
     "object.rs",
     "operator.rs",
+    // `archive_create`, over `zip`, `tar` and `flate2`. Private to the crate: it exports
+    // nothing.
+    "operator/archive_create.rs",
     // Works out a parameter's `x-at-most` bound on the data a step reads, for the run's
     // refusal and for a description. Private to the crate: it exports nothing.
     "operator/bound.rs",
@@ -350,6 +354,8 @@ const MODULE_FILES: [&str; 105] = [
     // `encrypt_column`, deterministic AES-256-SIV column encryption over `aes-siv`.
     // Private to the crate: it exports nothing.
     "operator/encrypt_column.rs",
+    // `google_sheets_write`, over the Sheets API. Private to the crate: it exports nothing.
+    "operator/google_sheets_write.rs",
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
     // Private to the crate: it exports nothing.
     "operator/lake_descriptor.rs",
@@ -362,6 +368,11 @@ const MODULE_FILES: [&str; 105] = [
     // `run_protocol`, subflow execution step in a file of its own. Private to the crate:
     // it exports nothing.
     "operator/run_protocol.rs",
+    // `stata_write`, over `polars-readstat-rs`. Private to the crate: it exports nothing.
+    "operator/stata_write.rs",
+    // The rows of a table as the values `stata_write` and `google_sheets_write` can hold.
+    // Private to the crate: it exports nothing.
+    "operator/table_cells.rs",
     "owned_folder.rs",
     "precondition.rs",
     "protocol_files.rs",
@@ -382,6 +393,7 @@ const MODULE_FILES: [&str; 105] = [
     "record.rs",
     "record/acquire_ddl_ops.rs",
     "record/extension_ops.rs",
+    "record/format_ops.rs",
     "record/model_ops.rs",
     "record/sink_ops.rs",
     "record/table_ops.rs",
@@ -2186,6 +2198,7 @@ fn exported_modules_declare_only_contracted_items() {
             "CheckWithResult",
             "check_operator_with",
             "operator_catalog_names",
+            "operator_preview_sql",
             "default_stage_for_operator",
             "StatementReading",
             "Declared",

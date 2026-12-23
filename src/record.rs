@@ -74,6 +74,7 @@ use crate::words::Stage;
 
 mod acquire_ddl_ops;
 mod extension_ops;
+mod format_ops;
 mod model_ops;
 mod sink_ops;
 mod table_ops;
@@ -2550,6 +2551,11 @@ const CATALOGUE: &[Operation] = &[
     sink_ops::WRITE_DELIMITED_OP,
     sink_ops::WRITE_JSON_OP,
     sink_ops::WRITE_COLUMNAR_OP,
+    format_ops::WRITE_XLSX_OP,
+    format_ops::WRITE_XML_OP,
+    format_ops::WRITE_HTML_TABLE_OP,
+    format_ops::WRITE_FEED_OP,
+    format_ops::WRITE_MAP_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -13874,7 +13880,7 @@ mod tests {
             }
         }
         assert_eq!(
-            seen, 129,
+            seen, 135,
             "the column arguments the catalogue holds changed"
         );
         let new_ones = |op: &str| -> Vec<String> {

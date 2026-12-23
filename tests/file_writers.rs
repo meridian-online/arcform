@@ -1,0 +1,224 @@
+//! `archive_create@1` and `stata_write@1` through the real `arc` binary: each writes a
+//! file that reads back as what it was written from, shows what it would write first,
+//! and leaves the last good file when it fails. `google_sheets_write@1`'s own tests,
+//! against a local server standing in for Google, are beside it in
+//! `src/operator/google_sheets_write.rs`.
+
+use std::path::Path;
+
+use arcform::spec::{check_operator_with, operator_preview_sql};
+use serde_json::{Value, json};
+
+mod common;
+use common::{arc_run, arc_run_raw, step_outcome, strip_ansi};
+
+const TABLE: &str = "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES \
+    (1::BIGINT, 'north', 1.5::DOUBLE, DATE '2026-01-02'), (2, NULL, NULL, NULL)) \
+    t(id, region, amount, day);\n";
+
+fn protocol(steps: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("models")).unwrap();
+    std::fs::write(dir.path().join("models/orders.sql"), TABLE).unwrap();
+    std::fs::write(
+        dir.path().join("models/files.sql"),
+        "COPY orders TO 'out/a.csv' (FORMAT csv, HEADER true);\n\
+         COPY orders TO 'out/b.json' (FORMAT json);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        format!(
+            "name: writers\nengine: duckdb\ndb: writers.duckdb\nsteps:\n  \
+             - name: orders\n    sql: models/orders.sql\n{steps}"
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn failing_run(dir: &Path) -> String {
+    let (code, stdout, stderr) = arc_run_raw(dir);
+    assert_ne!(code, Some(0), "the run succeeded");
+    strip_ansi(&format!("{stdout}{stderr}"))
+}
+
+#[test]
+fn an_archive_holds_the_files_an_earlier_step_wrote() {
+    let step = |ending: &str| {
+        format!(
+            "  - name: pack_{}\n    op: archive_create@1\n    with:\n      files: ['out/*', notes.txt]\n      \
+             dest: sent/all.{ending}\n",
+            ending.replace('.', "_")
+        )
+    };
+    let dir = protocol(&format!(
+        "  - name: files\n    sql: models/files.sql\n{}{}{}  \
+         - name: unpack\n    op: archive_extract@1\n    with:\n      archive: sent/all.zip\n      \
+         pattern: '.*'\n      dest: back\n",
+        step("zip"),
+        step("tar"),
+        step("tar.gz")
+    ));
+    let dir = dir.path();
+    std::fs::write(dir.join("notes.txt"), "as sent").unwrap();
+    let first = arc_run(dir);
+    assert_eq!(step_outcome(&first, "pack_zip"), "ran");
+    assert_eq!(
+        names(&dir.join("sent")),
+        ["all.tar", "all.tar.gz", "all.zip"]
+    );
+
+    let sent = ["notes.txt", "out/a.csv", "out/b.json"];
+    let same = |back: &Path| {
+        for file in sent {
+            assert_eq!(
+                std::fs::read(back.join(file)).unwrap(),
+                std::fs::read(dir.join(file)).unwrap(),
+                "{file}"
+            );
+        }
+    };
+    same(&dir.join("back"));
+    for (archive, flags) in [("all.tar", "-xf"), ("all.tar.gz", "-xzf")] {
+        let back = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new("tar")
+            .arg(flags)
+            .arg(dir.join("sent").join(archive))
+            .arg("-C")
+            .arg(back.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{archive}: {out:?}");
+        same(back.path());
+    }
+
+    let again = arc_run(dir);
+    for ending in ["zip", "tar", "tar_gz"] {
+        assert_eq!(
+            step_outcome(&again, &format!("pack_{ending}")),
+            "skip: hash_clean"
+        );
+    }
+    std::fs::write(dir.join("notes.txt"), "changed").unwrap();
+    assert_eq!(step_outcome(&arc_run(dir), "pack_zip"), "ran");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("back/notes.txt")).unwrap(),
+        "changed"
+    );
+
+    // A file gone from the list's own names leaves the last archive as it was.
+    let last = std::fs::read(dir.join("sent/all.zip")).unwrap();
+    std::fs::remove_file(dir.join("notes.txt")).unwrap();
+    assert!(failing_run(dir).contains("notes.txt"));
+    assert_eq!(std::fs::read(dir.join("sent/all.zip")).unwrap(), last);
+}
+
+#[test]
+fn a_stata_file_is_written_replaced_and_kept_when_a_run_fails() {
+    let dir = protocol(
+        "  - name: stata\n    op: stata_write@1\n    with:\n      input: orders\n      \
+         dest: out/orders.dta\n",
+    );
+    let dir = dir.path();
+    let first = arc_run(dir);
+    assert_eq!(step_outcome(&first, "stata"), "ran");
+    let written = std::fs::read(dir.join("out/orders.dta")).unwrap();
+    assert!(written.starts_with(b"<stata_dta><header><release>118<"));
+    assert_eq!(step_outcome(&arc_run(dir), "stata"), "skip: hash_clean");
+
+    std::fs::write(
+        dir.join("models/orders.sql"),
+        "CREATE OR REPLACE TABLE orders AS SELECT 1 AS \"unit price\";\n",
+    )
+    .unwrap();
+    let failed = failing_run(dir);
+    assert!(failed.contains("\"unit price\""), "{failed}");
+    assert_eq!(std::fs::read(dir.join("out/orders.dta")).unwrap(), written);
+    assert_eq!(names(&dir.join("out")), ["orders.dta"]);
+}
+
+#[test]
+fn each_operator_shows_what_it_would_write_and_writes_nothing() {
+    let dir = protocol("");
+    let dir = dir.path();
+    std::fs::write(dir.join("notes.txt"), "as sent").unwrap();
+    let before = names(dir);
+    let sheets = json!({
+        "input": "main.orders", "spreadsheet": "abc", "sheet": "S", "credentials_env": "KEY",
+    });
+    let cases: [(&str, Value, i64); 3] = [
+        (
+            "archive_create@1",
+            json!({ "files": ["models/*.sql", "notes.txt"], "dest": "out/a.zip" }),
+            3,
+        ),
+        (
+            "stata_write",
+            json!({ "input": "orders", "dest": "out/a.dta" }),
+            2,
+        ),
+        ("google_sheets_write", sheets.clone(), 2),
+    ];
+    let conn = duckdb::Connection::open_in_memory().unwrap();
+    conn.execute_batch(&format!("{TABLE} SET enable_external_access = false;"))
+        .unwrap();
+    for (op, with, rows) in &cases {
+        let sql = operator_preview_sql(dir, op, with)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{op} has no preview"));
+        let counted: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM ({sql})"), [], |row| {
+                row.get(0)
+            })
+            .unwrap_or_else(|e| panic!("{op}: {sql}: {e}"));
+        assert_eq!(counted, *rows, "{op}: {sql}");
+        assert_eq!(names(dir), before, "{op} wrote something");
+    }
+
+    let checked = check_operator_with("google_sheets_write", &sheets).unwrap();
+    let produces = &checked.assets.unwrap().produces[0];
+    assert_eq!(produces.kind, "remote");
+    assert_eq!(
+        produces.name,
+        "https://docs.google.com/spreadsheets/d/abc/edit#S"
+    );
+    let input = json!({ "input": "t", "output": "u", "column": "c", "from": "utf-8" });
+    assert_eq!(
+        operator_preview_sql(dir, "convert_charset", &input).unwrap(),
+        None
+    );
+    assert!(operator_preview_sql(dir, "stata_write", &json!({ "input": "t" })).is_err());
+    assert!(operator_preview_sql(dir, "no_such_operator", &json!({})).is_err());
+}
+
+/// The credential reaches Google only when the run gets that far: a run without it, or
+/// one told not to publish, sends nothing.
+#[test]
+fn a_google_sheet_needs_its_credential_and_a_run_that_publishes() {
+    let dir = protocol(
+        "  - name: sheet\n    op: google_sheets_write@1\n    with:\n      input: orders\n      \
+         spreadsheet: abc\n      sheet: S\n      credentials_env: ARC_TEST_NO_SUCH_KEY\n",
+    );
+    let failed = failing_run(dir.path());
+    assert!(failed.contains("ARC_TEST_NO_SUCH_KEY"), "{failed}");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(dir.path())
+        .args(["run", "--no-publish"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

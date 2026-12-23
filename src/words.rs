@@ -637,7 +637,8 @@ mod tests {
             let expected = match op.long_name {
                 "read-file" | "read-delimited" | "read-columnar" | "list-files"
                 | "generate-rows" => Stage::Connect,
-                "write-file" | "write-delimited" | "write-json" | "write-columnar" => {
+                "write-file" | "write-delimited" | "write-json" | "write-columnar"
+                | "write-xlsx" | "write-xml" | "write-html-table" | "write-feed" | "write-map" => {
                     Stage::Publish
                 }
                 "join-tables"
@@ -981,6 +982,9 @@ mod tests {
             ("parquet_export", Stage::Publish),
             ("ducklake_publish", Stage::Publish),
             ("datapackage_describe", Stage::Publish),
+            ("archive_create", Stage::Publish),
+            ("stata_write", Stage::Publish),
+            ("google_sheets_write", Stage::Publish),
         ];
         for (name, expected_stage) in expected_operators {
             let entry = of(name).unwrap_or_else(|| panic!("{name} missing from operations.json"));
