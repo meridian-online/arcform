@@ -230,6 +230,15 @@ mod tests {
         assert_eq!(renames.len(), 2, "{renames:?}");
     }
 
+    #[cfg(feature = "file-readers")]
+    #[test]
+    fn a_cause_is_the_message_without_the_operator_or_the_step() {
+        assert_eq!(cause("probe", failed("probe", "no font")), "no font");
+        assert_eq!(cause("probe", failed("other", "no font")), "other: no font");
+        let other = Error::ManifestValidation("no path".to_string());
+        assert!(cause("probe", other).contains("no path"));
+    }
+
     #[test]
     fn a_load_that_fails_leaves_the_earlier_table() {
         let dir = tempfile::tempdir().unwrap();

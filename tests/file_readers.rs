@@ -640,6 +640,20 @@ fn evtx_read_refuses_a_damaged_log_and_skips_the_part_when_asked() {
     }
 }
 
+/// Windows sets space aside in a log for events it has not yet written, which is no damage.
+#[test]
+fn evtx_read_passes_over_space_set_aside_for_later_events() {
+    let mut log = std::fs::read(fixtures().join("new-user-security.evtx")).unwrap();
+    log.extend([0; 65_536]);
+    let protocol = Protocol::operator(
+        "evtx_read",
+        &json!({"path": "raw/log.evtx", "output": "events", "on_error": "fail"}),
+    );
+    std::fs::write(protocol.dir().join("raw/log.evtx"), &log).unwrap();
+    protocol.run();
+    assert_eq!(protocol.query("SELECT count(*) FROM events"), ["4"]);
+}
+
 /// Windows leaves a template out of the chunk's table when it stops without closing the log.
 #[test]
 fn evtx_read_finds_a_template_its_chunk_does_not_list() {
