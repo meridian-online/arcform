@@ -40,9 +40,10 @@ pub(crate) struct Placed {
     /// The file to put there, or why there is none.
     pub file: std::result::Result<PathBuf, String>,
     /// The published table it is the data or the descriptor of. `None` for a file that only
-    /// says what the lake holds, which makes no step downstream of the published tables.
+    /// says what the lake holds, or is another table's data, which makes no step downstream
+    /// of the published tables.
     pub table: Option<String>,
-    /// Whether it describes tables other than the ones this Protocol publishes.
+    /// Whether it describes or holds tables other than the ones this Protocol publishes.
     pub others: bool,
 }
 
