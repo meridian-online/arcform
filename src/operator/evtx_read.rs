@@ -674,6 +674,63 @@ mod read {
             assert!(nest(DEEPEST + 1).unwrap_err().contains("without end"));
         }
 
+        /// `Event` open, with nothing in it yet.
+        fn event() -> EventJson {
+            let mut json = EventJson::default();
+            json.start("Event".to_string()).unwrap();
+            json.opened().unwrap();
+            json
+        }
+
+        #[test]
+        fn an_event_whose_parts_do_not_pair_up_is_refused() {
+            let mut json = EventJson::default();
+            let said = json.opened().unwrap_err();
+            assert!(said.contains("a tag ends that did not start"), "{said}");
+            let said = json.close().unwrap_err();
+            assert!(
+                said.contains("an element ends that did not start"),
+                "{said}"
+            );
+            let said = json.value(&string("a")).unwrap_err();
+            assert!(said.contains("text outside its elements"), "{said}");
+            json.start("Event".to_string()).unwrap();
+            let said = json.finish().unwrap_err();
+            assert!(said.contains("ends inside an element"), "{said}");
+
+            let mut json = event();
+            json.start("Data".to_string()).unwrap();
+            let said = json.start("Data".to_string()).unwrap_err();
+            assert!(said.contains("inside another's tag"), "{said}");
+            let list = BinXmlValue::UInt16ArrayType(vec![1, 2]);
+            for value in [string("a"), list] {
+                let said = json.value(&value).unwrap_err();
+                assert!(said.contains("text inside a tag"), "{said}");
+            }
+        }
+
+        #[test]
+        fn text_beside_elements_and_each_entity_is_kept() {
+            let mut json = event();
+            for name in ["lt", "amp", "gt", "quot", "apos"] {
+                json.entity(name).unwrap();
+            }
+            element(&mut json, "Data", &[("Name", ""), ("Type", "")], &[]);
+            let floats = BinXmlValue::Real64ArrayType(vec![0.5, f64::NAN]);
+            element(&mut json, "Floats", &[], &[floats]);
+            element(&mut json, "Size", &[], &[BinXmlValue::SizeTType(9)]);
+            json.close().unwrap();
+            assert_eq!(
+                json.finish().unwrap(),
+                serde_json::json!({"Event": {
+                    "#text": "<&>\"'",
+                    "Data": null,
+                    "Floats": ["0.5", "NaN"],
+                    "Size": "9",
+                }})
+            );
+        }
+
         #[test]
         fn every_part_of_an_event_is_kept() {
             let list = ["10.00.", "", "Free, retail"].map(String::from).to_vec();
