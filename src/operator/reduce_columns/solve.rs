@@ -109,7 +109,7 @@ pub(super) fn run(cfg: &ReduceColumnsConfig, dir: &Path) -> Outcome<String> {
             },
             if k == 1 { "" } else { "s" },
         );
-        (fit.project(&table.matrix), fit.fit_id, said)
+        (fit.project(&table.matrix)?, fit.fit_id, said)
     };
 
     table
@@ -515,15 +515,19 @@ impl Fit {
 
     /// Each row's components. A row's answer depends on that row alone, added up in one
     /// order, so it is the same number whatever other rows are beside it.
-    fn project(&self, x: &Array2<f64>) -> Array2<f64> {
-        Array2::from_shape_fn((x.nrows(), self.directions.len()), |(row, at)| {
+    fn project(&self, x: &Array2<f64>) -> Outcome<Array2<f64>> {
+        let parts = Array2::from_shape_fn((x.nrows(), self.directions.len()), |(row, at)| {
             x.row(row)
                 .iter()
                 .zip(&self.mean)
                 .zip(&self.directions[at])
                 .map(|((value, mean), weight)| (value - mean.0) * weight.0)
                 .sum()
-        })
+        });
+        if parts.iter().any(|v| !v.is_finite()) {
+            return Err(TOO_LARGE.into());
+        }
+        Ok(parts)
     }
 }
 
@@ -548,6 +552,8 @@ struct Decomposition {
     share: Vec<f64>,
 }
 
+const TOO_LARGE: &str = "the values are too large to work with";
+
 /// The largest power of two no greater than the largest magnitude in `x`: dividing by it
 /// loses no digits, and leaves numbers whose squares neither overflow nor vanish.
 fn magnitude(x: &Array2<f64>) -> Option<f64> {
@@ -557,7 +563,7 @@ fn magnitude(x: &Array2<f64>) -> Option<f64> {
 
 fn decompose(mut x: Array2<f64>, k: usize) -> Outcome<Decomposition> {
     if x.iter().any(|v| !v.is_finite()) {
-        return Err("the values are too large to work with".into());
+        return Err(TOO_LARGE.into());
     }
     let Some(scale) = magnitude(&x) else {
         return Err("every row holds the same values, so there is no direction to find".into());
@@ -585,10 +591,15 @@ fn decompose(mut x: Array2<f64>, k: usize) -> Outcome<Decomposition> {
         settle_sign(direction);
     }
     let kept = values.iter().take(k);
+    let singular_values: Vec<f64> = kept.clone().map(|v| v * scale).collect();
+    // Only scaling back up can overflow: the work was done on numbers near 1.
+    if singular_values.iter().any(|v| !v.is_finite()) {
+        return Err(TOO_LARGE.into());
+    }
     Ok(Decomposition {
         directions,
-        share: kept.clone().map(|v| v * v / total).collect(),
-        singular_values: kept.map(|v| v * scale).collect(),
+        share: kept.map(|v| v * v / total).collect(),
+        singular_values,
     })
 }
 
@@ -787,7 +798,7 @@ mod tests {
                 let expected = &case[method.as_str()];
                 let what = format!("{} {}", case["name"], method.as_str());
                 let fit = Fit::make(method, &given, k).unwrap();
-                let ours = fit.project(&given.matrix);
+                let ours = fit.project(&given.matrix).unwrap();
                 let theirs = matrix(&expected["scores"]);
                 assert_eq!(ours.dim(), theirs.dim(), "{what}");
                 for at in 0..k {
@@ -856,9 +867,19 @@ mod tests {
         let one = table(Array2::from(vec![[1.0], [2.0], [6.0]]));
         let fit = Fit::make(Method::Pca, &one, 1).unwrap();
         assert_eq!(
-            fit.project(&one.matrix).into_raw_vec_and_offset().0,
+            fit.project(&one.matrix)
+                .unwrap()
+                .into_raw_vec_and_offset()
+                .0,
             [-2.0, -1.0, 3.0]
         );
+
+        // A sum past the largest number is refused, by the fit and by a row added to one.
+        let edge = Array2::from_shape_fn((4, 4), |(r, _)| if r < 2 { 1e308 } else { -1e308 });
+        let over = Fit::make(Method::Svd, &table(edge.clone()), 1).unwrap_err();
+        assert_eq!(over, TOO_LARGE);
+        let small = Fit::make(Method::Svd, &table(edge.clone() / 1e308), 1).unwrap();
+        assert_eq!(small.project(&edge).unwrap_err(), TOO_LARGE);
 
         let flat = Fit::make(Method::Pca, &table(Array2::ones((5, 2))), 1).unwrap_err();
         assert!(flat.contains("same values"), "{flat}");
