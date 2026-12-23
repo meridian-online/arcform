@@ -711,25 +711,26 @@ fn read_html_table_sql(recording: &Recording) -> String {
     // variable and `from_json` takes the table's shape from it. The page is read once.
     format!(
         "{}SET VARIABLE __arc_html = (\n    \
-             WITH RECURSIVE picked AS (\n        \
+             WITH RECURSIVE pages AS MATERIALIZED (SELECT content FROM read_text('{path}')),\n    \
+             picked AS (\n        \
                  SELECT coalesce({headers}, []) AS headers, {body} AS body\n        \
-                 FROM (SELECT unnest(html_extract_tables_json(content)) AS t FROM read_text('{path}'))\n        \
+                 FROM (SELECT unnest(html_extract_tables_json(content)) AS t FROM pages)\n        \
                  WHERE t.table_index = {index}\n    \
              ),\n    \
              __arc_named AS (\n        \
                  SELECT i AS column_index, headers[i] AS column_name, coalesce(nullif(trim(headers[i]), ''), 'column_' || i) AS base_name\n        \
                  FROM (\n            \
                      SELECT headers, unnest(generate_series(1, greatest(len(headers), coalesce(list_max([len(r) FOR r IN body]), 0)))) AS i\n            \
-                     FROM picked WHERE (SELECT count(*) FROM picked) = 1\n        \
+                     FROM picked WHERE (SELECT count(*) FROM pages) = 1\n        \
                  )\n    \
              ),\n    \
              {HEADER_DEDUPE_CTE}\n    \
-             SELECT CASE (SELECT count(*) FROM picked)\n        \
-                 WHEN 1 THEN CASE WHEN EXISTS (FROM __arc_named)\n            \
-                     THEN {{'names': (SELECT list(final_name ORDER BY column_index) FROM __arc_deduped), 'body': (SELECT any_value(body) FROM picked)}}\n            \
-                     ELSE error('{READ_HTML_TABLE}: table {number} of the page has no row to read, only headings if any') END\n        \
-                 WHEN 0 THEN error('{READ_HTML_TABLE}: the page has no table {number}')\n        \
-                 ELSE error('{READ_HTML_TABLE}: `path` names more than one page') END\n\
+             SELECT CASE\n        \
+                 WHEN (SELECT count(*) FROM pages) > 1 THEN error('{READ_HTML_TABLE}: `path` names more than one page')\n        \
+                 WHEN NOT EXISTS (FROM pages) THEN error('{READ_HTML_TABLE}: `path` names no page')\n        \
+                 WHEN NOT EXISTS (FROM picked) THEN error('{READ_HTML_TABLE}: the page has no table {number}')\n        \
+                 WHEN NOT EXISTS (FROM __arc_named) THEN error('{READ_HTML_TABLE}: table {number} of the page has no row to read, only headings if any')\n        \
+                 ELSE {{'names': (SELECT list(final_name ORDER BY column_index) FROM __arc_deduped), 'body': (SELECT any_value(body) FROM picked)}} END\n\
          );\n\
          CREATE OR REPLACE TABLE {table} AS\n\
          SELECT unnest(from_json(\n    \

@@ -1019,13 +1019,13 @@ fn read_html_table_reads_the_table_numbered() {
     assert!(said.contains("table 1 of the page has no row"), "{said}");
 
     let protocol = Protocol::new("");
-    for page in ["north", "south"] {
-        std::fs::copy(
-            fixtures().join("tables.html"),
-            protocol.dir().join(format!("raw/site-{page}.html")),
-        )
-        .unwrap();
-    }
+    // Only one of the two pages has the table asked for.
+    std::fs::copy(
+        fixtures().join("tables.html"),
+        protocol.dir().join("raw/site-north.html"),
+    )
+    .unwrap();
+    std::fs::write(protocol.dir().join("raw/site-south.html"), "<p>Closed</p>").unwrap();
     protocol.record(
         "read-html-table",
         "both",
