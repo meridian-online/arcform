@@ -110,6 +110,11 @@ fn arranged(parts: &[(String, String)]) -> Vec<duckdb::types::Value> {
         .collect()
 }
 
+/// Set once a load has failed. The library frees a half-loaded parser but keeps the pointer
+/// to it, so freeing it again, or loading again, would touch freed memory.
+#[cfg(feature = "libpostal")]
+static LOAD_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// libpostal's parser with its data loaded.
 ///
 /// The library keeps its model in process-wide state and is not thread-safe, so a `Parser`
@@ -123,6 +128,13 @@ struct Parser {
 #[cfg(feature = "libpostal")]
 impl Parser {
     fn load(data_dir: &std::path::Path) -> std::result::Result<Self, String> {
+        use std::sync::atomic::Ordering;
+        let failed = || {
+            format!(
+                "libpostal could not load its data from {}; run `arc assets verify {PACK}`",
+                data_dir.display()
+            )
+        };
         let dir = data_dir
             .to_str()
             .and_then(|dir| std::ffi::CString::new(dir).ok())
@@ -130,22 +142,21 @@ impl Parser {
         let lock = libpostal_sys::GLOBAL_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Made before the calls, so a load that fails part way is freed by `drop`.
-        let parser = Parser { _lock: lock };
-        // SAFETY: the lock is held, `dir` is NUL-terminated and outlives both calls, and
-        // the library only reads it.
+        if LOAD_FAILED.load(Ordering::SeqCst) {
+            return Err(failed());
+        }
+        // SAFETY: the lock is held, no load has failed in this process, `dir` is
+        // NUL-terminated and outlives both calls, and the library only reads it.
         let loaded = unsafe {
             libpostal_sys::libpostal_setup_datadir(dir.as_ptr().cast_mut())
                 && libpostal_sys::libpostal_setup_parser_datadir(dir.as_ptr().cast_mut())
         };
-        if loaded {
-            Ok(parser)
-        } else {
-            Err(format!(
-                "libpostal could not load its data from {}; run `arc assets verify {PACK}`",
-                data_dir.display()
-            ))
+        if !loaded {
+            // Whatever did load is left in memory: see `LOAD_FAILED`.
+            LOAD_FAILED.store(true, Ordering::SeqCst);
+            return Err(failed());
         }
+        Ok(Parser { _lock: lock })
     }
 
     /// The parts of `address` as (label, text), in the order they come in it.
@@ -188,7 +199,8 @@ impl Parser {
 #[cfg(feature = "libpostal")]
 impl Drop for Parser {
     fn drop(&mut self) {
-        // SAFETY: the lock is still held, and each teardown frees only what was loaded.
+        // SAFETY: a `Parser` exists only after both loads succeeded, the lock is still held,
+        // and each teardown clears the pointers it frees.
         unsafe {
             libpostal_sys::libpostal_teardown_parser();
             libpostal_sys::libpostal_teardown();

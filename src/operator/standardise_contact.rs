@@ -191,7 +191,7 @@ fn phone_parts(
     let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
         return vec![Null; PHONE_PARTS.len()];
     };
-    let Ok(number) = phonenumber::parse(region, raw) else {
+    let Some(number) = read_phone(raw, region) else {
         return vec![Null, Null, Null, Null, Boolean(false)];
     };
     // E.164 carries no extension, so reading it back gives the number without one, and the
@@ -208,6 +208,44 @@ fn phone_parts(
         text(number.country().id().map(|id| id.as_ref().to_string())),
         Boolean(number.is_valid()),
     ]
+}
+
+/// The number `raw` holds, read in `region` when it does not carry a country code.
+///
+/// The crate strips the national prefix of the region it is given even from a number of
+/// another country: in the US, `+86 138 1234 5678` would lose its leading 1. So a number
+/// with a country code, after `+` or the region's own international prefix, is read with
+/// no region at all.
+fn read_phone(
+    raw: &str,
+    region: Option<phonenumber::country::Id>,
+) -> Option<phonenumber::PhoneNumber> {
+    use phonenumber::country::Source;
+    if let Ok(number) = phonenumber::parse(None, raw) {
+        return Some(number);
+    }
+    let number = phonenumber::parse(Some(region?), raw).ok()?;
+    match number.code().source() {
+        Source::Default | Source::Number => Some(number),
+        Source::Plus => None,
+        Source::Idd => phonenumber::parse(None, with_plus(raw, region?)?).ok(),
+    }
+}
+
+/// `raw`, dialled from `region`, with its international prefix written as `+`.
+fn with_plus(raw: &str, region: phonenumber::country::Id) -> Option<String> {
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    let prefix = phonenumber::metadata::DATABASE
+        .by_id(region.as_ref())?
+        .international_prefix()?
+        .find(&digits)
+        .filter(|found| found.start() == 0)?
+        .end();
+    let (rest, _) = raw
+        .char_indices()
+        .filter(|(_, c)| c.is_ascii_digit())
+        .nth(prefix)?;
+    Some(format!("+{}", &raw[rest..]))
 }
 
 /// `number` in one written form, or `None` where its country code has no numbering plan:
@@ -358,6 +396,12 @@ mod tests {
             ["+16502530000", "(650) 253-0000", "123", "US", "true"]
         );
         assert_eq!(parts("not a number"), ["-", "-", "-", "-", "false"]);
+        // Dialled from Australia, with its international prefix.
+        assert_eq!(parts("0011 86 138 1234 5678")[0], "+8613812345678");
+        assert_eq!(
+            parts("0011 44 20 7031 3000 ext. 9")[..3],
+            ["+442070313000", "020 7031 3000", "9"]
+        );
         assert_eq!(parts("  "), ["-"; 5]);
         // With no region, only a number in international form can be read.
         assert_eq!(
@@ -366,6 +410,21 @@ mod tests {
                 .unwrap(),
             "false"
         );
+    }
+
+    /// Each number's first digits are the national prefix of the region the step names.
+    #[test]
+    fn a_number_with_its_own_country_code_keeps_every_digit_whatever_the_region() {
+        for (region, raw, e164) in [
+            ("US", "+86 138 1234 5678", "+8613812345678"),
+            ("US", "+49 151 23456789", "+4915123456789"),
+            ("AU", "+39 02 3661 8300", "+390236618300"),
+            ("US", "011 86 138 1234 5678", "+8613812345678"),
+        ] {
+            let parts = shown(phone_parts(Some(raw), region.parse().ok()));
+            assert_eq!(parts[0], e164, "{raw} in {region}");
+            assert_eq!(parts[4], "true", "{raw} in {region}");
+        }
     }
 
     #[test]
