@@ -386,6 +386,7 @@ const MODULE_FILES: [&str; 105] = [
     "record/acquire_ddl_ops.rs",
     "record/extension_ops.rs",
     "record/model_ops.rs",
+    "record/simulate_ops.rs",
     "record/sink_ops.rs",
     "record/table_ops.rs",
     "registry/cache.rs",
