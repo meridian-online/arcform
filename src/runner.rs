@@ -7189,9 +7189,6 @@ mod tests {
             .count()
     }
 
-    // A step reading a table on another database never skips: arc cannot ask that database
-    // whether its data changed. Pointing a connection somewhere else changes the hash of
-    // each step that reaches it, and a step that reaches none keeps its file's own hash.
     /// A spreadsheet's address answers a sign-in page to anyone else, so asking it would
     /// write an unchanged table again on every run.
     #[test]
@@ -7227,6 +7224,9 @@ mod tests {
         );
     }
 
+    // A step reading a table on another database never skips: arc cannot ask that database
+    // whether its data changed. Pointing a connection somewhere else changes the hash of
+    // each step that reaches it, and a step that reaches none keeps its file's own hash.
     #[test]
     fn remote_connection_step_is_always_stale_and_descriptor_change_invalidates() {
         let dir = tempfile::tempdir().unwrap();
