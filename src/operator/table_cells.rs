@@ -83,14 +83,22 @@ pub(crate) fn check_relative_path(op: &str, field: &str, path: &str) -> Result<(
     Ok(())
 }
 
-/// `dest` in the Protocol's folder `dir`, its parent made, refused when a symbolic link
-/// carries it out.
+/// `dest` in the Protocol's folder `dir`, its parent made. Refused when a symbolic link
+/// carries its folder out, or when `dest` is itself a link or a folder: the file is
+/// written beside `dest` and renamed over it, so it has to be a name in a folder that is
+/// inside, not wherever that name points. `dest` has passed [`check_relative_path`].
 pub(crate) fn ready_dest(op: &str, dir: &Path, dest: &str) -> Result<PathBuf> {
-    let path = crate::subflow::canonicalize_inside(dir, &dir.join(dest))
+    let (folder, name) = dest.rsplit_once('/').unwrap_or((".", dest));
+    let folder = crate::subflow::canonicalize_inside(dir, &dir.join(folder))
         .map_err(|e| failed(op, format!("`dest`: {e}")))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| failed(op, format!("make {}: {e}", parent.display())))?;
+    std::fs::create_dir_all(&folder)
+        .map_err(|e| failed(op, format!("make {}: {e}", folder.display())))?;
+    let path = folder.join(name);
+    if std::fs::symlink_metadata(&path).is_ok_and(|there| !there.is_file()) {
+        return Err(failed(
+            op,
+            format!("`dest`: `{dest}` is a symbolic link or a folder, not a file to replace"),
+        ));
     }
     Ok(path)
 }
@@ -438,6 +446,25 @@ mod tests {
         assert!(ready_dest("op", dir.path(), "out/a.zip").is_err());
         assert!(ready_dest("op", dir.path(), "made/here/a.zip").is_ok());
         assert!(dir.path().join("made/here").is_dir());
+    }
+
+    /// A link to the Protocol's own folder resolves inside it, but the file beside it
+    /// would be one folder up.
+    #[cfg(unix)]
+    #[test]
+    fn a_dest_that_is_a_link_or_a_folder_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("folder.zip")).unwrap();
+        std::fs::write(dir.path().join("kept.zip"), "kept").unwrap();
+        for (link, to) in [("up.zip", "."), ("to.zip", "kept.zip"), ("gone.zip", "no")] {
+            std::os::unix::fs::symlink(to, dir.path().join(link)).unwrap();
+            assert!(ready_dest("op", dir.path(), link).is_err(), "{link}");
+        }
+        assert!(ready_dest("op", dir.path(), "folder.zip").is_err());
+
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let ready = ready_dest("op", dir.path(), "kept.zip").unwrap();
+        assert_eq!(ready, root.join("kept.zip"));
     }
 
     #[cfg(unix)]
