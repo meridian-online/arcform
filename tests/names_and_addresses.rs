@@ -342,6 +342,23 @@ fn reconcile_refuses_a_column_the_input_already_has_before_it_asks_the_service()
     assert!(service.asked.lock().unwrap().is_empty());
 }
 
+/// A view that fails part way through its rows: the step names the column it could not read.
+#[test]
+fn reconcile_says_which_column_it_could_not_read_and_asks_the_service_nothing() {
+    let service = Service::start(|_, queries| (200, vec![], known(queries)));
+    let seed = "CREATE OR REPLACE VIEW banks AS
+                SELECT CAST(v AS INTEGER) AS bank FROM (VALUES ('1'), ('x')) t(v);";
+    let dir = protocol(seed, &service.step(""));
+    let out = arc(dir.path(), &["run"], &[]);
+    assert!(!out.status.success());
+    assert!(
+        said(&out).contains("read column 'bank' from 'banks'"),
+        "{}",
+        said(&out)
+    );
+    assert!(service.asked.lock().unwrap().is_empty());
+}
+
 /// `arc test` loads the matches and the candidates from files, and asks no service.
 #[test]
 fn a_protocol_that_matches_names_is_tested_from_fixtures_without_its_service() {

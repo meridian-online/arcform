@@ -1219,6 +1219,35 @@ LINE 1: SELECT error('x')\n         ^\n";
     }
 
     #[test]
+    fn a_table_fixtures_load_that_cannot_be_written_stops_the_test() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MANIFEST_FILENAME),
+            "name: t\nsteps:\n  - name: match\n    sql: match.sql\n",
+        )
+        .unwrap();
+        // A folder where the file would go.
+        std::fs::create_dir_all(dir.path().join(STEPS_DIR).join("match.sql")).unwrap();
+        let plan = TestPlan {
+            removed_steps: Vec::new(),
+            placements: vec![Placement {
+                key: "match".into(),
+                fixture: "testdata/m.csv".into(),
+                dest: ".arc-test/fixtures/match.csv".into(),
+                statements: None,
+                step_name: "match".into(),
+                table_target: Some("matched".into()),
+                table_schema: Vec::new(),
+            }],
+            writes: Vec::new(),
+            removed_connections: Vec::new(),
+            engine_to_duckdb: false,
+        };
+        let err = rewrite_manifest(dir.path(), &plain_test(Vec::new()), &plan).unwrap_err();
+        assert!(err.contains("could not be rewritten"), "{err}");
+    }
+
+    #[test]
     fn a_table_fixtures_load_quotes_its_table_and_path() {
         assert_eq!(
             table_fixture_sql(&[], "we\"ird", ".arc-test/fixtures/it's.json"),
