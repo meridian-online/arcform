@@ -84,6 +84,10 @@ impl Operator for GoogleSheetsWrite {
         true
     }
 
+    fn outputs_have_validators(&self) -> bool {
+        false
+    }
+
     fn assets(&self, with: &Value) -> Result<OpAssets> {
         let cfg = GoogleSheetsWriteConfig::parse(with)?;
         let id = cfg.id().expect("parse checked the spreadsheet");
@@ -277,9 +281,10 @@ mod api {
             let id_of = |sheet: &Json| sheet["sheetId"].as_i64().unwrap_or(0);
             let Some(sheet) = sheets.iter().find(|sheet| sheet["title"] == title) else {
                 let new = sheets.iter().map(|sheet| id_of(sheet)).max().unwrap_or(0);
-                // Google's ids are 31-bit, and it picks them at random.
-                let new = (1..=i64::from(i32::MAX))
-                    .map(|step| (new + step) % i64::from(i32::MAX))
+                // Google's ids are 31-bit, and it picks them at random. An id of 0 asks
+                // it to pick, so the requests after this one would name no sheet.
+                let new = (0..i64::from(i32::MAX))
+                    .map(|step| (new + step) % i64::from(i32::MAX) + 1)
                     .find(|new| sheets.iter().all(|sheet| id_of(sheet) != *new))
                     .unwrap_or_default();
                 let add = json!({ "addSheet": { "properties": {
@@ -552,6 +557,9 @@ mod api {
                     match name.as_str() {
                         "addSheet" => {
                             let new = &request["properties"];
+                            if new["sheetId"] == 0 {
+                                return refused("an id for Google to pick");
+                            }
                             self.tabs.insert(
                                 new["sheetId"].as_i64().unwrap(),
                                 Tab {
@@ -684,7 +692,7 @@ mod api {
             let mut kept = BTreeMap::new();
             kept.insert((0, 0), json!({ "stringValue": "keep" }));
             fake.tabs.insert(
-                i64::from(i32::MAX) - 1,
+                i64::from(i32::MAX),
                 Tab {
                     title: "Notes".into(),
                     rows: 1,

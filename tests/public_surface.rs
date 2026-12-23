@@ -1766,12 +1766,12 @@ fn cargo_toml_gates_the_binary_entry_point() {
     );
     assert!(
         manifest.contains(
-            "\ncli = [\"dep:clap\", \"http-fetch\", \"dep:brush-core\", \
-             \"dep:brush-builtins\", \"dep:tokio\"]"
+            "\ncli = [\"dep:clap\", \"http-fetch\", \"file-writers\", \
+             \"dep:brush-core\", \"dep:brush-builtins\", \"dep:tokio\"]"
         ),
         "the `cli` feature must be declared and own `clap`; it also pulls in \
-         `http-fetch` so the CLI-driven engine always ships the ingress operators, and \
-         the shell `arc shell` runs a command line on. With the feature off, neither \
+         `http-fetch` so the CLI-driven engine always ships the ingress operators, \
+         `file-writers` for `stata_write`, and the shell `arc shell` runs a command line on. With the feature off, neither \
          the argv parser, nor ureq, nor the shell and its runtime is in a library \
          consumer's dependency graph"
     );
@@ -1784,11 +1784,24 @@ fn cargo_toml_gates_the_binary_entry_point() {
     // ureq and, as its sole runtime consumer, the whole rustls/ring TLS stack. See
     // src/operator.rs (http_fetch) for the reachability rationale.
     assert!(
-        manifest.contains("\nhttp-fetch = [\"dep:ureq\", \"dep:rusty-s3\"]"),
+        manifest.contains("\nhttp-fetch = [\"dep:ureq\", \"dep:rusty-s3\", \"dep:ring\"]"),
         "`http-fetch` must be declared and own `ureq`, so turning it off (which \
          `default-features = false` does) drops the HTTP client and its TLS stack. \
-         It also owns `rusty-s3`, the request signer the lake publish object store uses"
+         It also owns `rusty-s3`, the request signer the lake publish object store uses, \
+         and `ring`, which signs a Google service account's request for a token"
     );
+    assert!(
+        manifest.contains("\nfile-writers = [\"dep:polars-readstat-rs\", \"dep:polars-core\"]"),
+        "`file-writers` must own the data-frame crates `stata_write` runs on, so a \
+         library consumer does not build them"
+    );
+    for owned in ["ring", "polars-readstat-rs", "polars-core"] {
+        let line = manifest
+            .lines()
+            .find(|line| line.starts_with(&format!("{owned} = ")))
+            .unwrap_or_else(|| panic!("Cargo.toml has no `{owned}`"));
+        assert!(line.contains("optional = true"), "{line}");
+    }
     assert!(
         manifest.contains(
             "ureq = { version = \"2\", default-features = false, features = [\"tls\"], optional = true }"

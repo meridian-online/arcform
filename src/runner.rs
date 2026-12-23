@@ -2099,10 +2099,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                 // is accounted for in the pipeline budget). Re-probed per retry attempt
                 // so a retry never reuses an earlier attempt's validator.
                 let step_remote = if step_can_skip(step) {
-                    remote_freshness::step_remote_assets(
-                        asset_graph.steps.get(&step.name),
-                        &all_produced,
-                    )
+                    step_remote_assets(step, &asset_graph, &all_produced)
                 } else {
                     remote_freshness::StepRemoteAssets::None
                 };
@@ -5052,10 +5049,7 @@ fn is_hash_stale(
 
             // Config and local artifacts hold — now check any remote assets this step
             // reads or produces against their recorded validators.
-            let remote = remote_freshness::step_remote_assets(
-                asset_graph.steps.get(&step.name),
-                all_produced,
-            );
+            let remote = step_remote_assets(step, asset_graph, all_produced);
             match remote_freshness::check_step_remote_freshness(
                 &remote,
                 &prior_state.remote_state,
@@ -5097,6 +5091,32 @@ fn always_runs(step: &crate::manifest::Step) -> bool {
     step.op
         .as_deref()
         .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.always_runs_for(with)))
+}
+
+/// The remote assets that decide whether `step` is up to date, without the outputs of
+/// an operator whose addresses say nothing of what they hold
+/// (`Operator::outputs_have_validators`).
+fn step_remote_assets(
+    step: &crate::manifest::Step,
+    asset_graph: &AssetGraph,
+    all_produced: &std::collections::HashSet<String>,
+) -> remote_freshness::StepRemoteAssets {
+    use remote_freshness::StepRemoteAssets;
+
+    let remote =
+        remote_freshness::step_remote_assets(asset_graph.steps.get(&step.name), all_produced);
+    let blind = step
+        .op
+        .as_deref()
+        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| !o.outputs_have_validators()));
+    match remote {
+        StepRemoteAssets::Urls { reads, .. } if blind && reads.is_empty() => StepRemoteAssets::None,
+        StepRemoteAssets::Urls { reads, .. } if blind => StepRemoteAssets::Urls {
+            reads,
+            produces: Vec::new(),
+        },
+        remote => remote,
+    }
 }
 
 /// Whether `step` is a publishing operator (`Operator::publishes`).
@@ -7172,6 +7192,41 @@ mod tests {
     // A step reading a table on another database never skips: arc cannot ask that database
     // whether its data changed. Pointing a connection somewhere else changes the hash of
     // each step that reaches it, and a step that reaches none keeps its file's own hash.
+    /// A spreadsheet's address answers a sign-in page to anyone else, so asking it would
+    /// write an unchanged table again on every run.
+    #[test]
+    fn a_google_sheet_is_not_probed_for_changes_and_a_written_url_is() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nsteps:\n  - name: sheet\n    op: google_sheets_write@1\n    with:\n      \
+             input: totals\n      spreadsheet: abc\n      sheet: S\n      credentials_env: KEY\n  \
+             - name: copy\n    sql: copy.sql\n",
+            &[(
+                "copy.sql",
+                "COPY totals TO 'https://files.example.com/a.csv';",
+            )],
+        );
+        let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let produced = all_produced_assets(&graph);
+        let urls = |i: usize| {
+            step_remote_assets(&manifest.steps[i], &graph, &produced)
+                .all_urls()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert!(step_can_skip(&manifest.steps[0]));
+        assert!(urls(0).is_empty(), "{:?}", urls(0));
+        assert_eq!(urls(1), ["https://files.example.com/a.csv"]);
+        assert!(
+            produced
+                .iter()
+                .any(|name| name.contains("spreadsheets/d/abc")),
+            "the sheet stays in the graph: {produced:?}"
+        );
+    }
+
     #[test]
     fn remote_connection_step_is_always_stale_and_descriptor_change_invalidates() {
         let dir = tempfile::tempdir().unwrap();

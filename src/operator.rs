@@ -311,6 +311,13 @@ pub trait Operator: Sync {
         false
     }
 
+    /// Whether asking for the headers of a URL the step writes says if that output has
+    /// changed since. `false` for an address in a web app, whose headers say nothing
+    /// of the data behind it: the step then runs again on its own inputs alone.
+    fn outputs_have_validators(&self) -> bool {
+        true
+    }
+
     /// Whether the step fetches data from the network, so `arc test` must give it a
     /// fixture in its place. See `protocol_test::plan_test`.
     fn ingress(&self) -> bool {

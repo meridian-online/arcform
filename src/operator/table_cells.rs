@@ -221,6 +221,9 @@ pub(crate) fn for_each_row(
     Ok(())
 }
 
+#[cfg(any(feature = "file-writers", feature = "http-fetch"))]
+const PAST_EXACT: &str = "holds a whole number past 2^53, which would lose its last digits";
+
 /// The SQL that reads `column` as its kind, failing on a value a double or a calendar
 /// date cannot stand for.
 #[cfg(any(feature = "file-writers", feature = "http-fetch"))]
@@ -229,10 +232,17 @@ fn cell_sql(column: &Column) -> String {
     let (holds, value, why) = match column.kind {
         Kind::Text => return format!("CAST({c} AS VARCHAR)"),
         Kind::Boolean => return c,
+        // DuckDB compares the widest unsigned type with a negative number by a cast that
+        // its largest values fail.
+        Kind::Whole if column.duckdb_type.starts_with('U') => (
+            format!("{c} <= {EXACT_WHOLE}"),
+            format!("CAST({c} AS BIGINT)"),
+            PAST_EXACT,
+        ),
         Kind::Whole => (
             format!("{c} BETWEEN -{EXACT_WHOLE} AND {EXACT_WHOLE}"),
             format!("CAST({c} AS BIGINT)"),
-            "holds a whole number past 2^53, which would lose its last digits",
+            PAST_EXACT,
         ),
         // Compared by its digits: cast straight back, a double is multiplied up to the
         // column's scale, which alone changes 16400.1 in a DECIMAL(36,12). At the widest
@@ -350,6 +360,10 @@ mod tests {
     fn a_value_that_would_change_is_refused_naming_its_column() {
         for (select, why) in [
             ("SELECT 9007199254740993 AS big", "\"big\" holds a whole"),
+            (
+                "SELECT 340282366920938463463374607431768211455::UHUGEINT AS huge",
+                "\"huge\" holds a whole",
+            ),
             (
                 "SELECT 9007199254740993::DECIMAL(18,0) AS dec",
                 "\"dec\" holds a decimal with more digits",

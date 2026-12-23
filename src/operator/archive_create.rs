@@ -160,6 +160,12 @@ impl ArchiveCreateConfig {
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(|| failed(NAME, format!("{shown} has a name that is not UTF-8")))?
                     .join("/");
+                if name.is_empty() {
+                    return Err(failed(
+                        NAME,
+                        format!("`relative_to` must be a folder, and {shown} is a file"),
+                    ));
+                }
                 members.insert(name, real);
             }
         }
@@ -385,6 +391,10 @@ mod tests {
             (
                 "{files: [README.md], dest: a.zip, relative_to: out}",
                 "not under `relative_to`",
+            ),
+            (
+                "{files: [README.md], dest: a.zip, relative_to: README.md}",
+                "must be a folder",
             ),
         ] {
             let refused = parse(yaml)
