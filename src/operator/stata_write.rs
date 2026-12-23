@@ -290,6 +290,7 @@ mod tests {
         let back = polars_readstat_rs::stata::StataReader::open(&path)
             .unwrap()
             .read()
+            .missing_string_as_null(false)
             .finish()
             .unwrap();
         assert_eq!(back.get_column_names(), written.get_column_names());
@@ -310,7 +311,8 @@ mod tests {
         let third = shown(2);
         assert_eq!(third[4].len(), 3002);
         assert!(third[7].starts_with("1900-01-01 00:00:00"), "{third:?}");
-        // Stata has no missing text: it reads back as an empty one.
+        // Stata has no missing text: the file holds an empty one, which the reader gives
+        // back as missing unless told not to, as it is above.
         let second = shown(1);
         assert_eq!(second[4], "\"\"");
         assert!(
