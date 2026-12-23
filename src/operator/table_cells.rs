@@ -34,6 +34,8 @@ pub(crate) enum Kind {
 pub(crate) struct Column {
     pub(crate) name: String,
     pub(crate) kind: Kind,
+    /// The type as `DESCRIBE` names it, such as `DECIMAL(18,2)`.
+    duckdb_type: String,
 }
 
 /// One value: `Whole` carries a [`Kind::Whole`], [`Kind::Date`] or [`Kind::Timestamp`].
@@ -154,7 +156,11 @@ pub(crate) fn columns(op: &str, conn: &duckdb::Connection, table: &str) -> Resul
     described
         .into_iter()
         .map(|(name, duckdb_type)| match kind_of(&duckdb_type) {
-            Some(kind) => Ok(Column { name, kind }),
+            Some(kind) => Ok(Column {
+                name,
+                kind,
+                duckdb_type,
+            }),
             None => Err(failed(
                 op,
                 format!(
@@ -219,6 +225,15 @@ fn cell_sql(column: &Column) -> String {
             format!("{c} BETWEEN -{EXACT_WHOLE} AND {EXACT_WHOLE}"),
             format!("CAST({c} AS BIGINT)"),
             "holds a whole number past 2^53, which would lose its last digits",
+        ),
+        // Both sides of a missing value are missing, and count as the same.
+        Kind::Number if column.duckdb_type.starts_with("DECIMAL") => (
+            format!(
+                "TRY_CAST(CAST({c} AS DOUBLE) AS {}) IS NOT DISTINCT FROM {c}",
+                column.duckdb_type
+            ),
+            format!("CAST({c} AS DOUBLE)"),
+            "holds a decimal with more digits than a double keeps",
         ),
         Kind::Number => (
             format!("isfinite(CAST({c} AS DOUBLE))"),
@@ -302,6 +317,14 @@ mod tests {
     fn a_value_that_would_change_is_refused_naming_its_column() {
         for (select, why) in [
             ("SELECT 9007199254740993 AS big", "\"big\" holds a whole"),
+            (
+                "SELECT 9007199254740993::DECIMAL(18,0) AS dec",
+                "\"dec\" holds a decimal with more digits",
+            ),
+            (
+                "SELECT 123456789012345678901.25::DECIMAL(38,2) AS wide",
+                "\"wide\" holds a decimal with more digits",
+            ),
             ("SELECT 'nan'::DOUBLE AS n", "\"n\" holds NaN"),
             (
                 "SELECT 'infinity'::DATE AS d",

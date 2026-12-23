@@ -108,7 +108,7 @@ const WRITE_MAP: &str = "write-map";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
-/// `lake_descriptor` and `opendal_fetch`.
+/// `lake_descriptor`, `google_sheets_write`, `stata_write` and `opendal_fetch`.
 const OPERATORS: [&str; 23] = [
     "parquet_export",
     "archive_extract",

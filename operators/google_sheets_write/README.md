@@ -15,7 +15,7 @@ Replaces what one sheet of a Google Sheets spreadsheet holds with a table, over 
 - Formatting is kept, apart from date and timestamp columns, which are set to show dates.
 - Text stays text: a value that starts with `=` does not become a formula.
 - A table of up to 100,000 cells is replaced in one request, which Google applies whole or not at all. A larger one takes several, so a run that fails part-way leaves the sheet part-written until the next run.
-- A whole number past 2^53, NaN, an infinity, a list, a struct or a time of day fails the step, naming the column. Cast it to `VARCHAR` first.
+- A whole number past 2^53, a decimal with more digits than a double keeps (about 15), NaN, an infinity, a list, a struct or a time of day fails the step, naming the column. Cast it to `VARCHAR` first.
 
 The step publishes: `arc run --no-publish` skips it, and a failing error check stops it. It runs again when its table changes, not when someone edits the sheet.
 

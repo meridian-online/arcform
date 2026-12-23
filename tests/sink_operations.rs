@@ -998,11 +998,11 @@ fn live_write_html_table_writes_a_table_that_reads_back() {
     );
     for file in ["out/a.html", "out/part.html"] {
         let back = protocol.query(&format!(
-            "LOAD webbed; SELECT to_json(list(columns ORDER BY row_index)) \
-             FROM (SELECT content FROM read_text('{file}')) t, \
-             LATERAL html_extract_table_rows(t.content::HTML)"
+            "LOAD webbed; SELECT string_agg(array_to_string(list_transform(coalesce(th, td), \
+             lambda c: coalesce(replace(c, '\"', '~'), '-')), '|'), ';') \
+             FROM read_html('{file}', record_element = 'tr', all_varchar = true)"
         ));
-        assert!(back.contains("a <b> &"), "{file}: {back}");
+        assert_eq!(back, "id|the <name>;1|a <b> & ~c~;2|-;3|d", "{file}");
     }
 }
 
@@ -1092,8 +1092,9 @@ fn live_write_map_writes_each_format_that_reads_back() {
     ensure_extensions();
     let protocol = Protocol::new();
     protocol.write("models/01_orders.sql", PLACES);
-    let kept = "SELECT id, name, day::DATE, ST_AsText(COLUMNS('^(geom|spot|geometry|SHAPE)$'))";
-    let rows = "1,here,2026-01-02,POINT (151.25 -33.5)\n2,,,POINT (0 51.5)";
+    let kept = "SELECT id, coalesce(name, '-'), coalesce(day::DATE::VARCHAR, '-'), \
+                ST_AsText(COLUMNS('^(geom|geometryProperty|SHAPE)$'))";
+    let rows = "1,here,2026-01-02,POINT (151.25 -33.5)\n2,-,-,POINT (0 51.5)";
     let endings = [
         "geojson", "geojsonl", "gpkg", "shp", "fgb", "gml", "kml", "gdb",
     ];

@@ -331,8 +331,10 @@ mod api {
                     |row| row.get(0),
                 )
                 .map_err(|e| failed(NAME, format!("count `{}`: {e}", cfg.input)))?;
+            // A row below the column names even for an empty table: the date formats
+            // start there, and must start inside the sheet.
             let (mut requests, sheet) =
-                self.make_room(id, &cfg.sheet, rows + 1, columns.len() as u64)?;
+                self.make_room(id, &cfg.sheet, rows.max(1) + 1, columns.len() as u64)?;
             requests.extend(date_formats(sheet, &columns));
 
             let header = columns
@@ -428,7 +430,7 @@ mod api {
         sent: std::result::Result<ureq::Response, ureq::Error>,
     ) -> Result<Json> {
         let refused = |status: u16, response: ureq::Response| {
-            let body: Json = response.into_json().unwrap_or_default();
+            let body: Json = serde_json::from_reader(response.into_reader()).unwrap_or_default();
             let reason = body["error"]["message"]
                 .as_str()
                 .or(body["error_description"].as_str())
@@ -437,9 +439,10 @@ mod api {
             failed(NAME, format!("{doing}: {status}: {reason}"))
         };
         match sent {
-            Ok(response) if (200..300).contains(&response.status()) => response
-                .into_json()
-                .map_err(|e| failed(NAME, format!("{doing}: read the answer: {e}"))),
+            Ok(response) if (200..300).contains(&response.status()) => {
+                serde_json::from_reader(response.into_reader())
+                    .map_err(|e| failed(NAME, format!("{doing}: read the answer: {e}")))
+            }
             Ok(response) => Err(refused(response.status(), response)),
             Err(ureq::Error::Status(status, response)) => Err(refused(status, response)),
             Err(ureq::Error::Transport(e)) => Err(failed(NAME, format!("{doing}: {e}"))),
@@ -568,7 +571,14 @@ mod api {
                             tab.rows = new["gridProperties"]["rowCount"].as_u64().unwrap();
                             tab.width = new["gridProperties"]["columnCount"].as_u64().unwrap();
                         }
-                        "repeatCell" => self.formats.push(request.clone()),
+                        "repeatCell" => {
+                            let range = &request["range"];
+                            let tab = &self.tabs[&range["sheetId"].as_i64().unwrap()];
+                            if range["startRowIndex"].as_u64().unwrap() >= tab.rows {
+                                return refused("a format outside the grid");
+                            }
+                            self.formats.push(request.clone());
+                        }
                         "updateCells" => {
                             assert_eq!(request["fields"], "userEnteredValue");
                             let whole = request.get("range").is_some();
@@ -733,8 +743,13 @@ mod api {
             google
                 .replace(&table("SELECT 9 AS id WHERE false"), &config("Data"))
                 .unwrap();
+            let held = Arc::clone(&fake);
             let fake = fake.lock().unwrap();
             assert_eq!(grid(&fake).len(), 1, "the last run's rows are gone");
+            drop(fake);
+            let empty = table("SELECT DATE '2026-01-02' AS day WHERE false");
+            assert_eq!(google.replace(&empty, &config("Empty")).unwrap(), 0);
+            let fake = held.lock().unwrap();
             let notes = fake.tabs.values().find(|t| t.title == "Notes").unwrap();
             assert_eq!(notes.cells, kept, "no other sheet is touched");
         }

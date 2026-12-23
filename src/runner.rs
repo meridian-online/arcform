@@ -5485,7 +5485,11 @@ fn hash_pattern_matches_with_home(
 ///
 /// `None` propagates the one thing that is not an answer: a directory that had to be
 /// enumerated and could not be read.
-fn expand_pattern(current: &Path, components: &[&str], out: &mut Vec<PathBuf>) -> Option<()> {
+pub(crate) fn expand_pattern(
+    current: &Path,
+    components: &[&str],
+    out: &mut Vec<PathBuf>,
+) -> Option<()> {
     let Some((head, rest)) = components.split_first() else {
         // Every component consumed. A directory is not a match: what is hashed is
         // files, and a directory that a pattern lands on is covered by whichever

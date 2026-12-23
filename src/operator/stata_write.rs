@@ -90,7 +90,8 @@ impl Operator for StataWrite {
         write_beside(NAME, &dest, |part| {
             polars_readstat_rs::stata::writer::StataWriter::new(part)
                 .write_df(&frame)
-                .map_err(|e| failed(NAME, format!("write {}: {e}", cfg.dest)))
+                .map_err(|e| failed(NAME, format!("write {}: {e}", cfg.dest)))?;
+            writer::check_complete(part)
         })?;
         Ok(StepOutput {
             stderr: format!("{NAME}: wrote {} row(s) to {}\n", frame.height(), cfg.dest),
@@ -130,6 +131,30 @@ mod writer {
             .collect::<polars_core::prelude::PolarsResult<Vec<FrameColumn>>>()
             .and_then(DataFrame::new_infer_height);
         frame.map_err(|e| failed(NAME, e))
+    }
+
+    /// Fail when the file at `path` lacks the tag the writer ends with. The crate drops
+    /// its buffer without reporting a failed last write, so a full disk would otherwise
+    /// pass as a finished file.
+    pub(super) fn check_complete(path: &std::path::Path) -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        const END: &[u8] = b"</stata_dta>";
+        let unfinished = |e: std::io::Error| {
+            failed(
+                NAME,
+                format!("the file was not written in full, as on a full disk: {e}"),
+            )
+        };
+        let mut file = std::fs::File::open(path).map_err(unfinished)?;
+        let mut tail = [0; END.len()];
+        file.seek(SeekFrom::End(-(END.len() as i64)))
+            .and_then(|_| file.read_exact(&mut tail))
+            .map_err(unfinished)?;
+        if tail != END {
+            return Err(unfinished(std::io::ErrorKind::UnexpectedEof.into()));
+        }
+        Ok(())
     }
 
     fn check_names(columns: &[Column]) -> Result<()> {
@@ -226,6 +251,23 @@ mod tests {
         conn.execute_batch(&format!("CREATE TABLE t AS {select}"))
             .unwrap();
         writer::frame(&conn, "t")
+    }
+
+    #[test]
+    fn a_file_cut_short_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.dta");
+        let frame = frame("SELECT 1 AS id").unwrap();
+        polars_readstat_rs::stata::writer::StataWriter::new(&file)
+            .write_df(&frame)
+            .unwrap();
+        writer::check_complete(&file).unwrap();
+        let whole = std::fs::read(&file).unwrap();
+        for kept in [0, whole.len() - 1] {
+            std::fs::write(&file, &whole[..kept]).unwrap();
+            let refused = writer::check_complete(&file).unwrap_err().to_string();
+            assert!(refused.contains("not written in full"), "{refused}");
+        }
     }
 
     /// Read back by the crate's own reader: what each value is in the file, not what

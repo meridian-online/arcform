@@ -13,7 +13,7 @@ Writes a table or view to a Stata data file (`.dta`). Its code lives in arc itse
 | `DATE` | a date (`%td`) |
 | `TIMESTAMP` | a date and time (`%tc`), to the millisecond, in UTC when it has a time zone |
 
-The step fails, naming the column, on what Stata would lose: a whole number past 2^53, NaN or an infinity, any other type such as a list or a time of day, and a column name that is not up to 32 letters, digits and `_`. Rename or cast the column in an earlier step.
+The step fails, naming the column, on what Stata would lose: a whole number past 2^53, a decimal with more digits than a double keeps (about 15), NaN or an infinity, any other type such as a list or a time of day, and a column name that is not up to 32 letters, digits and `_`. Rename or cast the column in an earlier step.
 
 The table is held in memory while it is written.
 
