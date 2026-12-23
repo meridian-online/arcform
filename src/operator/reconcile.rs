@@ -4,7 +4,7 @@
 //! Each distinct value is sent once, `batch_size` to a request, as the `queries` form
 //! field of a POST. The best candidate's id, name and score go beside every row holding
 //! the value, with a status against the step's `threshold`; `candidates` names a second
-//! table for everything the service offered.
+//! table for the best `limit` of them.
 //!
 //! The threshold has no default because the API leaves a score's scale to the service.
 

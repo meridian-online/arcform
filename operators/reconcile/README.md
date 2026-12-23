@@ -13,7 +13,7 @@ Looks up each value of a column in a reference service, over the [Reconciliation
 | `match_status` | `matched`, `review` or `none`; NULL for a NULL or blank value, which is not sent |
 | `match_id`, `match_name`, `match_score` | The best candidate, whatever its status |
 
-A value is `matched` when its best candidate scores `threshold` or more and no other candidate ties with it. One with candidates that fall short, or that tie, is for `review`. With `candidates`, a second table holds everything the service offered, ranked within each value, for that review.
+A value is `matched` when its best candidate scores `threshold` or more and no other candidate ties with it. One with candidates that fall short, or that tie, is for `review`. With `candidates`, a second table holds the best `limit` candidates for each value, ranked, for that review.
 
 ## How it asks
 
