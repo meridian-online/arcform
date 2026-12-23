@@ -316,6 +316,11 @@ fn called_with_each_operator_and_operation_it_returns_what_arc_operation_describ
                 "write-delimited",
                 "write-json",
                 "write-columnar",
+                "write-xlsx",
+                "write-xml",
+                "write-html-table",
+                "write-feed",
+                "write-map",
             ]
             .map(String::from),
         )
@@ -369,6 +374,9 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "standardise_contact",
         "parse_international_address",
         "reconcile",
+        "archive_create",
+        "stata_write",
+        "google_sheets_write",
     ];
     let expected: Vec<&str> = [
         "filter-rows",
@@ -434,6 +442,11 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "write-delimited",
         "write-json",
         "write-columnar",
+        "write-xlsx",
+        "write-xml",
+        "write-html-table",
+        "write-feed",
+        "write-map",
     ]
     .into_iter()
     .chain(expected_operators)

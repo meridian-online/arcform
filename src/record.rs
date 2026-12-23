@@ -74,6 +74,7 @@ use crate::words::Stage;
 
 mod acquire_ddl_ops;
 mod extension_ops;
+mod format_ops;
 mod model_ops;
 mod sink_ops;
 mod table_ops;
@@ -1112,8 +1113,8 @@ pub(crate) struct Role {
     /// The role's name, unique among what the step reads, and among what it
     /// writes. An operator's is the `with:` key it is set under.
     pub(crate) name: &'static str,
-    /// What kind of thing fills it: `table`, `file`, `directory` or `pattern`,
-    /// the kinds of asset arc records; `column`; or `any`, for a role whose kind
+    /// What kind of thing fills it: `table`, `file`, `directory`, `pattern` or
+    /// `remote`, the kinds of asset arc records; `column`; or `any`, for a role whose kind
     /// each value decides by how its name is written.
     pub(crate) kind: &'static str,
     /// Whether it is filled by a list of values rather than by one.
@@ -2551,6 +2552,11 @@ const CATALOGUE: &[Operation] = &[
     sink_ops::WRITE_DELIMITED_OP,
     sink_ops::WRITE_JSON_OP,
     sink_ops::WRITE_COLUMNAR_OP,
+    format_ops::WRITE_XLSX_OP,
+    format_ops::WRITE_XML_OP,
+    format_ops::WRITE_HTML_TABLE_OP,
+    format_ops::WRITE_FEED_OP,
+    format_ops::WRITE_MAP_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -13980,7 +13986,7 @@ mod tests {
             }
         }
         assert_eq!(
-            seen, 130,
+            seen, 136,
             "the column arguments the catalogue holds changed"
         );
         let new_ones = |op: &str| -> Vec<String> {
