@@ -17540,7 +17540,7 @@ out: build/records.jsonl
     }
 
     /// Each operator a transport feature carries, with a `with:` block it accepts.
-    const TRANSPORT_OPERATORS: [(&str, &str, bool, &str); 5] = [
+    const TRANSPORT_OPERATORS: [(&str, &str, bool, &str); 7] = [
         (
             "http_fetch",
             "http-fetch",

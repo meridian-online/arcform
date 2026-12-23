@@ -27,6 +27,8 @@ pub(super) struct OpendalListConfig {
     from: String,
     /// The Parquet file to write, relative to the manifest directory.
     to: String,
+    // Read only by `run`, which a build without the feature leaves out.
+    #[cfg_attr(not(feature = "opendal"), allow(dead_code))]
     #[serde(default = "default_recursive")]
     pub(super) recursive: bool,
     #[serde(default)]
