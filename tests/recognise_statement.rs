@@ -74,7 +74,8 @@ fn the_library_answers_as_the_command_does() {
 fn a_stopped_reading_is_an_error_and_not_an_answer() {
     // Each `-` is a place the condition could end, so there are many to try,
     // and the one that reads as the statement is the last.
-    let sql = format!("select * from orders where amount > 1{}", " - 1".repeat(50));
+    // They are inside a string, so the statement is long and not deeply nested.
+    let sql = format!("select * from orders where note <> '{}'", "-".repeat(50));
     assert!(read(&sql).is_some(), "read to the end, it is a filter");
 
     let asked = Cell::new(0);
