@@ -260,7 +260,8 @@ fn the_edges_of_each_parameter_still_draw() {
               {"name":"wide","distribution":"uniform_integer","low":-4503599627370495,"high":4503599627370495},
               {"name":"rare","distribution":"poisson","mean":1e-7},
               {"name":"most","distribution":"binomial","trials":1000000,"probability":0.999999},
-              {"name":"single","distribution":"categorical","values":[true]}
+              {"name":"single","distribution":"categorical","values":[true]},
+              {"name":"__arc_n","distribution":"uniform","low":0,"high":1}
             ]"#,
         ],
     );
@@ -274,6 +275,15 @@ fn the_edges_of_each_parameter_still_draw() {
              AND most BETWEEN 999980 AND 1000000 AND single"
         ),
         1000.0
+    );
+    assert_eq!(
+        number(
+            &db,
+            "SELECT count(*) FROM (SELECT sample, row_number() OVER () AS n FROM edges) \
+             WHERE sample = n"
+        ),
+        1000.0,
+        "a column named as the query's own row number leaves the samples in order"
     );
     assert!(number(&db, "SELECT avg(rising) FROM edges") > 0.25);
     assert!(number(&db, "SELECT avg(falling) FROM edges") < -0.25);
@@ -345,6 +355,10 @@ fn arguments_a_distribution_cannot_take_are_refused_and_nothing_is_written() {
         (
             r#""distribution":"weibull","shape":0,"scale":1"#,
             "greater than 0",
+        ),
+        (
+            r#""distribution":"weibull","shape":1e-309,"scale":1"#,
+            "too close to 0",
         ),
         (
             r#""distribution":"bernoulli","probability":1.1"#,

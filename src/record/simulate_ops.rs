@@ -294,6 +294,12 @@ fn simulate_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) 
                     ));
                 }
             }
+            "weibull" if !(1.0 / number(column, "shape")).is_finite() => {
+                return refuse(format!(
+                    "has a `shape` too close to 0: {}",
+                    number(column, "shape")
+                ));
+            }
             "exponential" if number(column, "mean") <= 0.0 => {
                 return refuse("needs a `mean` above 0".to_string());
             }
@@ -493,7 +499,7 @@ fn simulate_rows_sql(recording: &Recording) -> String {
          ){tables}\n\
          SELECT\n    __arc_n AS sample,\n{}\n\
          FROM __arc_u{joins}\n\
-         ORDER BY __arc_n;\n",
+         ORDER BY __arc_u.__arc_n;\n",
         draws.join(",\n"),
         count + 1,
         projections.join(",\n"),
