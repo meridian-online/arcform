@@ -9655,7 +9655,7 @@ pub fn recognise_statement(
     sql: &str,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Option<RecognisedOperation>> {
-    let read = read_as_operation_with_catalogue(sql, CATALOGUE, stopped)?;
+    let read = read_as_operation_until(sql, CATALOGUE, stopped)?;
     Ok(
         read.map(|(long_name, (on, reads, arguments))| RecognisedOperation {
             long_name,
@@ -9671,10 +9671,19 @@ pub fn recognise_statement(
 /// none. The one reading [`recognise`] answers from and [`record_sql`] records
 /// on, refused as [`recognise`] describes.
 fn read_as_operation(sql: &str) -> Result<Option<(&'static str, Reading)>> {
-    read_as_operation_with_catalogue(sql, CATALOGUE, &|| false)
+    read_as_operation_with_catalogue(sql, CATALOGUE)
 }
 
 fn read_as_operation_with_catalogue(
+    sql: &str,
+    catalogue: &[Operation],
+) -> Result<Option<(&'static str, Reading)>> {
+    read_as_operation_until(sql, catalogue, &|| false)
+}
+
+/// [`read_as_operation_with_catalogue`], ended with an error once `stopped`
+/// answers `true`.
+fn read_as_operation_until(
     sql: &str,
     catalogue: &[Operation],
     stopped: &dyn Fn() -> bool,
@@ -11809,7 +11818,7 @@ fn rewritten_contents_with_catalogue(
     };
     if let Some(candidate) = candidate
         && let Some((long_name, (on, reads, arguments))) =
-            read_as_operation_with_catalogue(candidate, catalogue, &|| false)?
+            read_as_operation_with_catalogue(candidate, catalogue)?
     {
         let op = catalogue
             .iter()

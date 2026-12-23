@@ -2,7 +2,6 @@
 //! arc asks it, and held to what `arc sql recognise` prints.
 
 use std::cell::Cell;
-use std::process::Command;
 
 use arcform::spec::{RecognisedOperation, recognise_statement};
 
@@ -48,7 +47,7 @@ fn the_library_answers_as_the_command_does() {
         "select * from \"order\" where note = 'a;b'",
         "select * from orders order by amount",
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
             .args(["sql", "recognise", sql])
             .output()
             .expect("arc runs");
