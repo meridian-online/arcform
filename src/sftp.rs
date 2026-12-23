@@ -257,12 +257,16 @@ impl Sftp {
     }
 
     async fn sign_in(address: &Address) -> Said<Self> {
-        let known: Vec<Algorithm> =
-            russh::keys::known_hosts::known_host_keys(&address.host, address.port)
+        // A `host_key` alone decides, so what this machine has recorded must not change
+        // which of its keys the server offers.
+        let known: Vec<Algorithm> = match address.host_key {
+            Some(_) => Vec::new(),
+            None => russh::keys::known_hosts::known_host_keys(&address.host, address.port)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(_, key)| key.algorithm())
-                .collect();
+                .collect(),
+        };
         let config = client::Config {
             preferred: Preferred {
                 key: host_key_algorithms(&known).into(),

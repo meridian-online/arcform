@@ -1690,22 +1690,9 @@ pub(crate) fn run_with_overrides_and_scrubber(
     )
     .map_err(|e| scrubber.scrub_error(e))?;
 
-    // Refuse before step 1 (and before downloading packs or running hooks) if any required
-    // secret for runnable steps, lifecycle hooks, or active connections is missing or empty.
-    if let Err(e) = crate::secrets::check_missing_secrets(
-        &manifest,
-        &staleness.stale,
-        publish,
-        &secret_resolver,
-    ) {
-        let _ = state.finish_run(&run_id, 0, "error", 0);
-        return Err(scrubber.scrub_error(e));
-    }
-
-    // Every pack a step that will run needs, present and checked before the first step:
-    // downloaded where the run may, refused by name where it may not. A step that is
-    // skipped needs none of its packs.
-    let pack_stale: std::collections::HashSet<String> = if overrides.no_publish {
+    // The steps this run will start: a stale step that publishes is left out of a run
+    // that may not publish, so it needs neither its secrets nor its packs.
+    let will_run: std::collections::HashSet<String> = if overrides.no_publish {
         manifest
             .steps
             .iter()
@@ -1715,7 +1702,20 @@ pub(crate) fn run_with_overrides_and_scrubber(
     } else {
         staleness.stale.clone()
     };
-    if let Err(e) = pack_plan.ensure(&pack_stale, assets) {
+
+    // Refuse before step 1 (and before downloading packs or running hooks) if any required
+    // secret for runnable steps, lifecycle hooks, or active connections is missing or empty.
+    if let Err(e) =
+        crate::secrets::check_missing_secrets(&manifest, &will_run, publish, &secret_resolver)
+    {
+        let _ = state.finish_run(&run_id, 0, "error", 0);
+        return Err(scrubber.scrub_error(e));
+    }
+
+    // Every pack a step that will run needs, present and checked before the first step:
+    // downloaded where the run may, refused by name where it may not. A step that is
+    // skipped needs none of its packs.
+    if let Err(e) = pack_plan.ensure(&will_run, assets) {
         let _ = state.finish_run(&run_id, 0, "error", 0);
         return Err(scrubber.scrub_error(e));
     }

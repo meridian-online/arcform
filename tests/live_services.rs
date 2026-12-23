@@ -760,6 +760,16 @@ fn sftp_refuses_a_server_it_does_not_know() {
         said.contains(&fingerprint) && said.contains(&other),
         "{said}"
     );
+
+    // The key a step pins is the one asked for, whichever this machine has recorded.
+    let rsa: String = sftp_host_keys()
+        .lines()
+        .filter(|l| l.contains("ssh-rsa"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(!rsa.is_empty(), "the server has no RSA key to record");
+    let pinned = SFTP_PASSWORD.replace("sftp,", &format!("sftp, host_key: \"{fingerprint}\","));
+    sends_by_sftp(&to, &pinned, &rsa).arc(&["run", "--publish"]);
 }
 
 // ---------------------------------------------------------------------------------------

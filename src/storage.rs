@@ -794,9 +794,7 @@ where
         }
         "webhdfs" | "swebhdfs" => {
             // OpenDAL writes both into the query of each request as they are.
-            let encoded = |value: String| {
-                url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>()
-            };
+            let encoded = |value: String| in_a_query(&value);
             let https = scheme == "swebhdfs";
             let mut builder = services::Webhdfs::default().endpoint(&format!(
                 "{}://{}",
@@ -1184,6 +1182,12 @@ pub(crate) fn parse_cursor(raw: &str) -> std::result::Result<usize, StorageError
             format!("invalid pagination cursor '{raw}'"),
         )
     })
+}
+
+/// `value` as a URL's query holds it. A request that fails can be quoted with its URL, so
+/// a run scrubs a token in this form too.
+pub(crate) fn in_a_query(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
 /// Extract sensitive values embedded inside an Azure Storage connection string
