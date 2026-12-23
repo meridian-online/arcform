@@ -154,7 +154,7 @@ mod read {
     /// `check_chunk` has found it, so one that cannot be read costs none of the others.
     fn read_event(chunk: &EvtxChunk, at: usize) -> std::result::Result<(u64, i64, Json), String> {
         let mut cursor = Cursor::new(&chunk.data[at..]);
-        let header = EvtxRecordHeader::from_reader(&mut cursor).map_err(|e| e.to_string())?;
+        let header = EvtxRecordHeader::from_reader(&mut cursor).map_err(|e| reason(&e))?;
         let start = at + usize::try_from(cursor.position()).unwrap_or_default();
         let tokens = tokens(chunk, start, header.record_data_size())
             .map_err(|e| format!("event {}: {e}", header.event_record_id))?;
@@ -333,7 +333,7 @@ mod read {
                     Token::EntityRef(entity) => self.entity(&name(chunk, entity.name.offset)?)?,
                     Token::OpenStartElement(tag) => self.start(name(chunk, tag.name.offset)?)?,
                     Token::Attribute(attribute) => {
-                        self.attribute(name(chunk, attribute.name.offset)?);
+                        self.attribute(name(chunk, attribute.name.offset)?)?;
                     }
                     Token::CloseStartElement => self.opened()?,
                     Token::CloseEmptyElement => {
@@ -365,9 +365,13 @@ mod read {
         }
 
         /// Start an attribute of the tag being read, storing the one before it.
-        fn attribute(&mut self, name: String) {
+        fn attribute(&mut self, name: String) -> std::result::Result<(), String> {
+            if self.tag.is_none() {
+                return Err("it has an attribute outside a tag".to_string());
+            }
             self.store_attribute();
             self.attribute = Some((name, String::new()));
+            Ok(())
         }
 
         fn store_attribute(&mut self) {
@@ -409,6 +413,9 @@ mod read {
         }
 
         fn innermost(&mut self) -> std::result::Result<&mut Element, String> {
+            if self.tag.is_some() {
+                return Err("it has text inside a tag".to_string());
+            }
             let element = self.open.last_mut();
             element.ok_or_else(|| "it has text outside its elements".to_string())
         }
@@ -544,7 +551,7 @@ mod read {
                     continue;
                 }
                 let opened = check_chunk(&chunk).and_then(|(events, broken)| {
-                    let data = EvtxChunkData::new(chunk, false).map_err(|e| e.to_string())?;
+                    let data = EvtxChunkData::new(chunk, false).map_err(|e| reason(&e))?;
                     Ok((data, events, broken))
                 });
                 let (mut data, events, broken) = match opened {
@@ -632,7 +639,7 @@ mod read {
         ) {
             json.start(name.to_string()).unwrap();
             for (key, value) in attributes {
-                json.attribute((*key).to_string());
+                json.attribute((*key).to_string()).unwrap();
                 json.value(&string(value)).unwrap();
             }
             json.opened().unwrap();
@@ -652,6 +659,22 @@ mod read {
             let said = reason(&error);
             assert!(said.contains("record number 5"), "{said}");
             assert!(said.contains("no name"), "{said}");
+        }
+
+        #[test]
+        fn an_event_nested_without_end_is_refused() {
+            let log = include_bytes!("../../tests/fixtures/readers/new-user-security.evtx");
+            let mut data = EvtxChunkData::new(log[HEADER_SIZE..].to_vec(), false).unwrap();
+            let chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
+            let nest = |depth| {
+                let mut token = Token::StartOfStream;
+                for _ in 0..depth {
+                    token = Token::Value(BinXmlValue::BinXmlType(vec![token]));
+                }
+                EventJson::default().add(&chunk, &[token], &[], 0)
+            };
+            nest(DEEPEST).unwrap();
+            assert!(nest(DEEPEST + 1).unwrap_err().contains("without end"));
         }
 
         #[test]
@@ -688,6 +711,7 @@ mod read {
             json.entity("amp").unwrap();
             json.value(&string(" b")).unwrap();
             assert!(json.entity("x").unwrap_err().contains("&x;"));
+            assert!(json.attribute("late".to_string()).is_err());
             json.close().unwrap();
             assert!(json.finish().is_err());
             json.close().unwrap();

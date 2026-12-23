@@ -205,10 +205,10 @@ fn statistics_read_gives_the_same_rows_from_each_format() {
             protocol.query("SELECT position, lower(column_name), label FROM about ORDER BY 1"),
             [
                 "1,id,Respondent",
-                "2,name,\"Given name\"",
-                "3,region,\"Home region\"",
-                "4,score,\"Test score\"",
-                "5,seen,\"Interview date\"",
+                "2,name,Given name",
+                "3,region,Home region",
+                "4,score,Test score",
+                "5,seen,Interview date",
             ],
             "{file}"
         );
@@ -476,7 +476,7 @@ fn pdf_read_gives_a_row_for_each_page_with_the_metadata() {
     assert_eq!(
         protocol
             .query("SELECT DISTINCT title, author, subject, created_at, modified_at FROM pages"),
-        ["\"Rainfall 2026\",Åsa,NULL,2026-01-01 17:04:05,2026-01-01 00:00:00"]
+        ["Rainfall 2026,\"Åsa\",NULL,2026-01-01 17:04:05,2026-01-01 00:00:00"]
     );
 }
 
@@ -602,6 +602,27 @@ fn evtx_read_refuses_a_damaged_log_and_skips_the_part_when_asked() {
     }
 }
 
+/// Windows leaves a template out of the chunk's table when it stops without closing the log.
+#[test]
+fn evtx_read_finds_a_template_its_chunk_does_not_list() {
+    let rows = |listed: bool| {
+        let mut log = std::fs::read(fixtures().join("new-user-security.evtx")).unwrap();
+        if !listed {
+            log[4096 + 384..4096 + 512].fill(0);
+        }
+        let protocol = Protocol::operator(
+            "evtx_read",
+            &json!({"path": "raw/log.evtx", "output": "events", "on_error": "skip"}),
+        );
+        std::fs::write(protocol.dir().join("raw/log.evtx"), &log).unwrap();
+        protocol.run();
+        protocol.query("SELECT event FROM events ORDER BY record_id")
+    };
+    let listed = rows(true);
+    assert_eq!(listed.len(), 4);
+    assert_eq!(rows(false), listed);
+}
+
 /// The crate panics on a binary value longer than the chunk, which loses that event alone.
 #[test]
 fn evtx_read_leaves_out_only_the_event_that_stops_the_reader() {
@@ -639,14 +660,14 @@ fn read_log_parses_each_access_line_and_keeps_the_one_it_cannot() {
              protocol, status, bytes, referrer, user_agent, parsed FROM requests"
         ),
         [
-            "raw/access.log,1,203.0.113.7,NULL,2026-10-10 03:55:36+00,GET,/index.html,HTTP/1.1,200,2326,https://example.com/start,\"Mozilla/5.0 (X11; Linux)\",true",
+            "raw/access.log,1,203.0.113.7,NULL,2026-10-10 03:55:36+00,GET,/index.html,HTTP/1.1,200,2326,https://example.com/start,Mozilla/5.0 (X11; Linux),true",
             "raw/access.log,2,198.51.100.4,ada,2026-10-10 03:55:40+00,POST,/orders,HTTP/1.1,500,NULL,NULL,curl/8.4.0,true",
             "raw/access.log,3,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,false",
         ]
     );
     assert_eq!(
         protocol.query("SELECT line FROM requests WHERE NOT parsed"),
-        ["\"this line is not a request\""]
+        ["this line is not a request"]
     );
     assert_eq!(
         protocol.query("SELECT status, bytes, user_agent, parsed FROM plain"),
@@ -670,14 +691,13 @@ fn read_log_parses_both_forms_of_syslog() {
              parsed FROM messages"
         ),
         [
-            "1,4,2,2026-10-11 22:14:15.003+00,web1,su,842,'su root' failed on /dev/pts/8,true",
+            "1,4,2,2026-10-11 22:14:15.003+00,web1,su,842,\"'su root' failed on /dev/pts/8\",true",
             "2,20,5,2026-10-11 22:14:16+00,web2,app,NULL,started,true",
             "3,NULL,NULL,NULL,web1,sshd,2211,Accepted publickey for ada,true",
             "5,1,5,NULL,web1,cron,NULL,job done,true",
             "6,NULL,NULL,2026-10-11 22:00:00.12+00,web3,systemd,1,Started backup.service,true",
             "7,NULL,NULL,NULL,NULL,NULL,NULL,NULL,false",
         ]
-        .map(quote_spaces)
     );
     assert_eq!(
         protocol.query(
@@ -686,25 +706,9 @@ fn read_log_parses_both_forms_of_syslog() {
         ),
         [
             "2026-10-11T22:14:16Z,NULL,\"[ex@32473 iut=\"\"3\"\" src=\"\"a]b\"\"]\"",
-            "\"Oct  1 22:14:15\",NULL,NULL",
+            "Oct  1 22:14:15,NULL,NULL",
         ]
     );
-}
-
-/// A CSV line as DuckDB prints it: a text field holding a space or a quote is quoted,
-/// a time is not.
-fn quote_spaces(line: &str) -> String {
-    line.split(',')
-        .map(|field| {
-            let text = !field.starts_with(|c: char| c.is_ascii_digit());
-            if text && field.contains([' ', '\'']) {
-                format!("\"{field}\"")
-            } else {
-                field.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 // ---------------------------------------------------------------- refusals
@@ -726,6 +730,11 @@ fn what_a_reader_cannot_read_as_asked_is_refused_when_recorded() {
         (
             "read-ods",
             json!({"path": "raw/stock.ods", "range": "all of it"}),
+            "range",
+        ),
+        (
+            "read-ods",
+            json!({"path": "raw/stock.ods", "range": "A2:E1:F9"}),
             "range",
         ),
         (
@@ -790,10 +799,7 @@ fn read_yaml_gives_a_row_for_each_item_or_document() {
     protocol.run();
     assert_eq!(
         protocol.query("SELECT id, name, opened FROM stores ORDER BY id"),
-        [
-            "1,\"Ada's Books\",2021-03-04",
-            "2,\"Bay Cycles\",2022-11-30"
-        ]
+        ["1,\"Ada's Books\",2021-03-04", "2,Bay Cycles,2022-11-30"]
     );
     assert_eq!(
         protocol.query("SELECT server, port, limits.retries FROM config ORDER BY port"),
@@ -857,7 +863,7 @@ fn read_xml_gives_a_row_for_each_record() {
     protocol.run();
     assert_eq!(
         protocol.query("SELECT id, title, price FROM books ORDER BY id"),
-        ["b1,\"Tides & Time\",12.50", "b2,Salt,8.00"]
+        ["b1,Tides & Time,12.50", "b2,Salt,8.00"]
     );
     assert_eq!(
         protocol.query("SELECT count(*), any_value(filename) FROM detected"),
@@ -894,7 +900,7 @@ fn read_html_table_reads_the_table_numbered() {
     );
     assert_eq!(
         protocol.query("FROM items"),
-        ["\"Lamp & shade\",4,a", "Rug,NULL,b", "Chair,12,NULL"]
+        ["Lamp & shade,4,a", "Rug,NULL,b", "Chair,12,NULL"]
     );
     assert_eq!(
         protocol.query("FROM named_by_row"),

@@ -450,7 +450,27 @@ fn read_ods_parameters() -> serde_json::Value {
 
 fn read_ods_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
     check_optional_texts(READ_ODS, arguments, &["sheet"])?;
+    if let Some(range) = arg_str(arguments, "range")
+        && !is_cell_range(range)
+    {
+        return Err(refused(format!(
+            "the `range` of `{READ_ODS}` is `{range}`, which is not a range of cells such as \
+             `A2:E100`"
+        )));
+    }
     check_columns(READ_ODS, arguments)
+}
+
+/// Whether `range` is two cells with a colon between them. Either may leave out its column
+/// or its row, as in `A:E` or `A2:E`.
+fn is_cell_range(range: &str) -> bool {
+    let is_cell = |cell: &str| {
+        let row = cell.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        cell.len() - row.len() <= 3 && row.bytes().all(|b| b.is_ascii_digit())
+    };
+    range
+        .split_once(':')
+        .is_some_and(|(from, to)| range.len() > 1 && is_cell(from) && is_cell(to))
 }
 
 fn read_ods_sql(recording: &Recording) -> String {
