@@ -1033,6 +1033,15 @@ fn read_html_table_reads_the_table_numbered() {
     );
     let said = protocol.failing_run();
     assert!(said.contains("names more than one page"), "{said}");
+
+    let protocol = Protocol::new("");
+    protocol.record(
+        "read-html-table",
+        "none",
+        json!({"path": "raw/none-*.html"}),
+    );
+    let said = protocol.failing_run();
+    assert!(said.contains("names no page"), "{said}");
 }
 
 /// A server that answers every request with `body` and keeps each request's path and

@@ -7,7 +7,7 @@ Loads a SAS, SPSS or Stata data file into a DuckDB table. Its code lives in arc 
 - A column keeps the type the file gives it. A value the file declares missing becomes `NULL`. So does empty text, which these formats use for missing text.
 - Missing values declared in a `.por` file are not read. A code such as 99 for "no answer" loads as the number 99, and the step's output says so. Save the file as `.sav` to have them loaded as `NULL`.
 - A date or a date with a time becomes `DATE` or `TIMESTAMP`. A Stata week, month, quarter or half-year (`%tw`, `%tm`, `%tq`, `%th`) becomes the `DATE` it starts on. A Stata year (`%ty`), a time counting leap seconds (`%tC`) and a business-calendar date (`%tb`) are loaded as the numbers stored.
-- An SPSS or SAS time is a length of time in seconds, which may pass a day or be negative, so it becomes an `INTERVAL`. Cast it with `::TIME` where it is a time of day. SPSS times and dates with a time are loaded to the whole second.
+- An SPSS or SAS time is a length of time in seconds, which may pass a day or be negative, so it becomes an `INTERVAL`. Where it is a time of day, `TIME '00:00:00' + <column>` gives it as a `TIME`. SPSS times and dates with a time are loaded to the whole second.
 - `values: codes`, the default, loads a coded value as stored. `values: labels` loads its label instead, which makes the column text. Labels can be read from `.sav`, `.zsav` and `.dta` files only: SAS keeps them in a separate catalogue file, which is not read, and the labels in a `.por` file are not read either.
 - Two columns whose names differ only in case, which Stata allows and DuckDB does not, are told apart by a number, and the step's output says so.
 - A SAS transport file (`.xpt`) holding several datasets is refused.
