@@ -158,14 +158,15 @@ const PROTECTED: [&str; 3] = [
 /// name, by the name it resolves to, or by being a place that a spec or version log
 /// under `dir` links to or through. A file not yet there counts, since writing it would
 /// give a dangling link its file, and so does a link that leads nowhere, since the write
-/// replaces it with a file.
+/// replaces it with a file. Names are compared without regard to case.
 fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
-    use crate::subflow::follow;
+    use crate::subflow::{follow, same_place};
 
     let named = |p: &Path| {
+        let name = Path::new(p.file_name()?);
         PROTECTED
             .into_iter()
-            .find(|own| p.file_name() == Some(OsStr::new(own)))
+            .find(|own| same_place(name, Path::new(own)))
     };
     if let Some(own) = named(path) {
         return Some(own);
@@ -182,7 +183,9 @@ fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
     let entry = folder.join(name);
     let leads_here = |link: &Path| {
         let trail = follow(link);
-        trail.links.contains(&entry) || (trail.end.is_some() && trail.end == end)
+        let ends = trail.end.as_ref().zip(end.as_ref());
+        trail.links.iter().any(|link| same_place(link, &entry))
+            || ends.is_some_and(|(theirs, ours)| same_place(theirs, ours))
     };
     // `path` has none of the names, so only a link by one of them can lead to it. A
     // folder that cannot be listed holds no spec arc could read, and is passed over.
@@ -783,22 +786,58 @@ mod tests {
         }
     }
 
-    /// Where the file system ignores case, a spec's link may spell a folder otherwise.
-    #[cfg(unix)]
+    /// Where the file system ignores case, a name spelt in another case is the same file,
+    /// one not yet written included, so it is refused everywhere.
     #[test]
-    fn a_link_a_spec_passes_through_in_another_case_is_not_replaced() {
+    fn a_protected_name_in_another_case_is_not_written() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("p");
         fs::create_dir_all(dir.join("child")).unwrap();
-        fs::create_dir_all(dir.join("checks")).unwrap();
-        fs::write(dir.join(MANIFEST_FILENAME), SPEC).unwrap();
-        let path = dir.join("checks/q.sql");
-        std::os::unix::fs::symlink("q.sql", &path).unwrap();
-        let spec = dir.join("child").join(MANIFEST_FILENAME);
-        std::os::unix::fs::symlink("../CHECKS/q.sql", spec).unwrap();
-        // Where case counts, `CHECKS` is another folder and the file is free.
-        let ignores_case = dir.join("CHECKS").exists();
-        assert_eq!(replace_fault(&dir, &path).is_some(), ignores_case);
+        for (name, own) in [
+            ("child/ARCFORM.YAML", MANIFEST_FILENAME),
+            ("PROTOCOL-VERSIONS.JSONL", crate::history::VERSIONS_FILENAME),
+            ("Arcform-Log.txt", crate::history::OLD_VERSIONS_FILENAME),
+        ] {
+            let path = dir.join(name);
+            assert_eq!(
+                replace_fault(&dir, &path),
+                Some(ReplaceFault::Protected(own)),
+                "{name}"
+            );
+            assert!(replace_file(&dir, &path, b"x").is_err());
+            assert!(!path.exists());
+        }
+    }
+
+    /// A spec's link may spell a folder, a file not yet written or another link in
+    /// another case than the path a writer is given.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_a_spec_links_to_in_another_case_is_not_replaced() {
+        // `at_path` is what stands at `checks/q.sql`: a link that loops, or nothing.
+        for (at_path, spelt) in [
+            (Some("q.sql"), "../CHECKS/q.sql"),
+            (Some("q.sql"), "../checks/Q.sql"),
+            (None, "../checks/Q.sql"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("p");
+            fs::create_dir_all(dir.join("child")).unwrap();
+            fs::create_dir_all(dir.join("checks")).unwrap();
+            fs::write(dir.join(MANIFEST_FILENAME), SPEC).unwrap();
+            let path = dir.join("checks/q.sql");
+            if let Some(target) = at_path {
+                std::os::unix::fs::symlink(target, &path).unwrap();
+            }
+            let spec = dir.join("child").join(MANIFEST_FILENAME);
+            std::os::unix::fs::symlink(spelt, spec).unwrap();
+            assert_eq!(
+                replace_fault(&dir, &path),
+                Some(ReplaceFault::Protected(MANIFEST_FILENAME)),
+                "{at_path:?} {spelt}"
+            );
+            assert_eq!(replace_fault(&dir, &dir.join("checks/other.sql")), None);
+        }
     }
 
     #[test]

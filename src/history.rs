@@ -295,10 +295,13 @@ fn is_plain_file(path: &Path) -> bool {
 }
 
 /// Whether both paths lead to one place, whether or not a file is there yet: a link
-/// to a file not yet written is that file once something writes it.
+/// to a file not yet written is that file once something writes it. Names that differ
+/// only in case count as one, as [`crate::subflow::same_place`] has it.
 pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
-    let place = |path: &Path| crate::subflow::follow(path).end;
-    place(a).is_some_and(|a| place(b) == Some(a))
+    use crate::subflow::{follow, same_place};
+
+    let ends = follow(a).end.zip(follow(b).end);
+    ends.is_some_and(|(a, b)| same_place(&a, &b))
 }
 
 /// The lines of the version history of `folder`: those of the file under its name,
@@ -1964,6 +1967,21 @@ mod tests {
             );
             assert!(manifest.is_symlink(), "{name}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_log_is_made_where_a_dangling_spec_link_leads_in_another_case() {
+        let (tmp, history) = store();
+        let dir = tmp.path().join("p");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join(MANIFEST_FILENAME);
+        std::os::unix::fs::symlink("PROTOCOL-VERSIONS.JSONL", &manifest).unwrap();
+        history
+            .record_save_for_file(&manifest, "name: p\n")
+            .unwrap();
+        assert!(!dir.join(VERSIONS_FILENAME).exists());
+        assert!(!manifest.exists());
     }
 
     /// The spec is a link to a log not yet written: making the log would make it the

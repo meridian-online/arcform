@@ -365,6 +365,15 @@ pub(crate) fn follow(path: &Path) -> Trail {
     Trail { links, end }
 }
 
+/// Whether two places [`follow`] gives are one. Names that differ only in case count as
+/// the same, since they are where the file system ignores case, and no name not yet on
+/// disk says whether it does. Where case counts, two files are taken for one, so a
+/// caller asks this only to leave a file alone.
+pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
+    let folded = |path: &Path| path.to_string_lossy().to_lowercase();
+    folded(a) == folded(b)
+}
+
 /// Canonicalise `path` (up to its deepest existing ancestor) and verify it remains inside `root`.
 pub(crate) fn canonicalize_inside(root: &Path, path: &Path) -> Result<PathBuf> {
     if path.as_os_str().is_empty() {
