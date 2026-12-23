@@ -206,51 +206,66 @@ impl ArchiveCreateConfig {
         Ok(members)
     }
 
-    /// Refuse a wildcard that would match files in a folder arc linked for an input. The
-    /// engine's matching does not follow a link a wildcard lands on, so those files would
-    /// be left out unsaid. An entry of `files` that names the folder settles which to pack.
+    /// Refuse a wildcard that would match files in a folder arc linked for an input, when
+    /// no entry of `files` packs them. The engine's matching does not follow a link a
+    /// wildcard lands on, so those files would be left out unsaid. An entry that names the
+    /// folder settles which to pack.
     fn check_no_input_is_missed(
         &self,
         dir: &Path,
         inputs: &IndexMap<String, InputSpec>,
     ) -> Result<()> {
+        let hidden = |path: &str| path.split('/').any(|name| name.starts_with('.'));
         for spec in inputs.values().filter(|s| s.kind == InputKind::Directory) {
             let folder = normalize_declared_path(&spec.path);
             let named = format!("{folder}/");
+            let link = dir.join(&folder);
+            // A link whose folder has gone has no files to miss.
             if self.files.iter().any(|file| file.starts_with(&named))
-                || !std::fs::symlink_metadata(dir.join(&folder)).is_ok_and(|m| m.is_symlink())
-                || resolve_staged_input(dir, inputs, &folder)
-                    .map_err(|e| failed(NAME, e))?
-                    .is_none()
+                || !std::fs::symlink_metadata(&link).is_ok_and(|m| m.is_symlink())
+                || !link.is_dir()
             {
                 continue;
             }
             let components: Vec<&str> = folder.split('/').collect();
             for file in self.files.iter().filter(|file| is_pattern(file)) {
+                if hidden(&folder) && !hidden(file) {
+                    continue;
+                }
                 let pattern: Vec<&str> = file.split('/').collect();
                 let mut rests = Vec::new();
                 below_folder(&pattern, &components, &mut rests);
-                if rests.is_empty() {
-                    continue;
-                }
-                // A name after the wildcard, as in `**/parts/*.csv`, does follow the link.
-                let reached: BTreeSet<PathBuf> = self.matched(dir, file)?.into_iter().collect();
                 for rest in rests {
                     let missed = format!("{folder}/{}", rest.join("/"));
-                    let hidden = |path: &str| path.split('/').any(|name| name.starts_with('.'));
-                    if hidden(&folder) && !hidden(file) {
+                    let there = self.matched(dir, &missed)?;
+                    if there.is_empty()
+                        || resolve_staged_input(dir, inputs, &folder)
+                            .map_err(|e| failed(NAME, e))?
+                            .is_none()
+                    {
                         continue;
                     }
-                    let there = self.matched(dir, &missed)?;
-                    if there.iter().any(|path| !reached.contains(path)) {
-                        return Err(failed(
-                            NAME,
-                            format!(
-                                "`{file}` does not reach every file it matches in {folder}, an \
-                                 input given to the run as a link; add `{missed}` to `files`"
-                            ),
-                        ));
+                    // A name after a wildcard, as in `**/parts/*.csv`, does follow the link.
+                    let mut packed = BTreeSet::new();
+                    for entry in self.files.iter().filter(|entry| is_pattern(entry)) {
+                        packed.extend(self.matched(dir, entry)?);
                     }
+                    if there.iter().all(|path| packed.contains(path)) {
+                        continue;
+                    }
+                    // Left in, a pattern that matches nothing else fails the step itself.
+                    let instead = if self.matched(dir, file)?.is_empty() {
+                        format!("put `{missed}` in its place")
+                    } else {
+                        format!("add `{missed}` to `files`")
+                    };
+                    return Err(failed(
+                        NAME,
+                        format!(
+                            "`{file}` does not reach every file it matches in {folder}, an input \
+                             given to the run as a link; {instead}"
+                        ),
+                    ));
                 }
             }
         }
@@ -507,49 +522,61 @@ mod tests {
         std::fs::write(outside.path().join("private.txt"), "private").unwrap();
         symlink(outside.path().join("private.txt"), parts.join("b.txt")).unwrap();
         let dir = folder();
-        for link in ["given", "planted"] {
+        std::fs::create_dir(dir.path().join("data")).unwrap();
+        for link in ["data/given", "data/planted"] {
             symlink(&parts, dir.path().join(link)).unwrap();
         }
-        let inputs = crate::manifest::Manifest::from_yaml_str(
-            "name: p\ninputs:\n  given:\n    path: given/\n    kind: directory\n  \
-             planted:\n    path: planted/\n    kind: directory\nsteps:\n  - name: s\n    \
+        let inputs = Manifest::from_yaml_str(
+            "name: p\ninputs:\n  given:\n    path: data/given/\n    kind: directory\n  \
+             planted:\n    path: data/planted/\n    kind: directory\nsteps:\n  - name: s\n    \
              command: echo ok\n",
         )
         .unwrap()
         .inputs;
-        let made = crate::subflow::record_staged_entry(&dir.path().join("given")).unwrap();
+        let made = crate::subflow::record_staged_entry(&dir.path().join("data/given")).unwrap();
         let made = BTreeMap::from([("given".to_string(), made)]);
         crate::subflow::write_staged_inputs(dir.path(), &made).unwrap();
 
         let members = |files: &str| {
-            parse(&format!("{{files: [{files}], dest: a.zip}}"))
+            parse(&format!("{{files: [{files}], dest: sent/a.zip}}"))
                 .unwrap()
                 .members(dir.path(), &inputs)
                 .map(|members| members.into_keys().collect::<Vec<_>>())
                 .map_err(|e| e.to_string())
         };
-        assert_eq!(members("'given/*.csv'").unwrap(), ["given/a.csv"]);
-        assert_eq!(members("given/a.csv").unwrap(), ["given/a.csv"]);
+        for (files, expected) in [
+            ("'data/given/*.csv'", vec!["data/given/a.csv"]),
+            ("data/given/a.csv", vec!["data/given/a.csv"]),
+            // A name after the wildcard follows the link, and either entry may pack a file.
+            ("'**/given/*.csv'", vec!["data/given/a.csv"]),
+            (
+                "'*/*/*.csv', '**/given/*.csv'",
+                vec!["data/given/a.csv", "out/deep/c.csv"],
+            ),
+            (
+                "'*/*/*.csv', data/given/a.csv",
+                vec!["data/given/a.csv", "out/deep/c.csv"],
+            ),
+            // Nothing in the input would match, so nothing is missed.
+            ("'**/*.md'", vec!["README.md"]),
+        ] {
+            assert_eq!(members(files).unwrap(), expected, "{files}");
+        }
         for (files, why) in [
-            ("'planted/*.csv'", "outside the Protocol's folder"),
-            ("planted/a.csv", "outside the Protocol's folder"),
-            ("'given/*.txt'", "outside"),
-            // A wildcard is not followed through the link, so it may not miss files there.
-            ("'**'", "add `given/**`"),
-            ("'**/*.csv'", "add `given/**/*.csv`"),
-            ("'*/a.csv'", "add `given/a.csv`"),
+            ("'data/planted/*.csv'", "outside the Protocol's folder"),
+            ("data/planted/a.csv", "outside the Protocol's folder"),
+            ("'data/given/*.txt'", "outside"),
+            ("data/given", "data/given/**"),
+            ("'*/*/*.csv'", "add `data/given/*.csv`"),
+            ("'data/**'", "put `data/given/**` in its place"),
         ] {
             let refused = members(files).unwrap_err();
             assert!(refused.contains(why), "{files}: {refused}");
         }
-        assert_eq!(
-            members("'*/a.csv', given/a.csv").unwrap(),
-            ["given/a.csv", "out/a.csv"]
-        );
-        assert_eq!(members("'**/given/*.csv'").unwrap(), ["given/a.csv"]);
-        // Nothing there would match, so nothing is missed.
-        assert_eq!(members("'**/*.md', '*'").unwrap(), ["README.md"]);
-        assert!(members("given").unwrap_err().contains("given/**"));
+
+        std::fs::remove_dir_all(&parts).unwrap();
+        assert_eq!(members("'*/*/*.csv'").unwrap(), ["out/deep/c.csv"]);
+        assert_eq!(members("README.md").unwrap(), ["README.md"]);
     }
 
     #[cfg(unix)]
