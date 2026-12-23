@@ -95,6 +95,9 @@ jobs:
         run: python3 operators/forecast/test_forecast.py
       - name: recommend tests
         run: python3 operators/recommend/test_recommend.py
+      # hmm.py imports hmmlearn inside `run()`, so its refusals are tested here too.
+      - name: hmm tests
+        run: python3 operators/hmm/test_hmm.py
       # rest_fetch.py, the dlt operator's script, likewise imports dlt inside `fetch()`,
       # so its refusals and its canonical, atomic write are tested here with the
       # standard library alone.
@@ -222,7 +225,7 @@ jobs:
   # they share a job that provisions the library once.
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -465,6 +468,12 @@ jobs:
       - name: recommend end to end
         run: uv run operators/recommend/test_recommend_e2e.py
 
+      # `hmm@1` end to end. It pins that the fit matches a published one and hmmlearn's
+      # own, that the written parameters alone give each sequence's log-likelihood, and
+      # that two runs write the same bytes whatever order the rows are in.
+      - name: hmm end to end
+        run: uv run operators/hmm/test_hmm_e2e.py
+
       # `dlt@1` end to end: the script pages a local three-page API through dlt under
       # `uv`, which the `operators` job has none of. It pins what the stdlib suite cannot
       # reach: that bracketed query keys reach the request unchanged, that following
@@ -487,6 +496,10 @@ jobs:
       # `forecast@1` and `recommend@1` driven through `arc run`, for the same reason.
       - name: forecast and recommend through arc
         run: cargo test --workspace --test forecast_recommend -- --include-ignored
+
+      # `hmm@1` driven through `arc run`, for the same reason.
+      - name: hmm through arc
+        run: cargo test --workspace --test hmm -- --include-ignored
 
       # `frictionless_validate@1` end to end: real Frictionless validation under `uv`
       # (both standalone and driven through `arc run`).
