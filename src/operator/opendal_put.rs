@@ -8,6 +8,7 @@
 use serde::Deserialize;
 use serde_yaml::Value;
 
+use super::table_cells::check_relative_path;
 use super::{OpAssets, OpContext, Operator, store};
 use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
@@ -33,6 +34,7 @@ impl OpendalPutConfig {
         let cfg: Self = serde_yaml::from_value(with.clone()).map_err(|e| {
             Error::ManifestValidation(format!("{NAME}: invalid `with:` config: {e}"))
         })?;
+        check_relative_path(NAME, "from", &cfg.from)?;
         let place = store::parse_place(NAME, "to", &cfg.to, cfg.credential.as_ref())?;
         store::require_file(NAME, "to", &place)?;
         Ok((cfg, place))
@@ -83,14 +85,8 @@ impl Operator for OpendalPut {
     #[cfg(feature = "opendal")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let (cfg, place) = OpendalPutConfig::parse(with)?;
-        let from = ctx.dir.join(&cfg.from);
         // Before the store is opened, so a missing file is not blamed on the network.
-        if !from.is_file() {
-            return Err(super::fetch_failed(format!(
-                "{NAME}: `from`: {} is not a file",
-                cfg.from
-            )));
-        }
+        let from = super::table_cells::ready_source(NAME, "from", ctx.dir, &cfg.from)?;
         store::Store::open(
             NAME,
             &place.scheme,
@@ -131,6 +127,20 @@ mod tests {
         ] {
             let said = refusal(&format!("from: a.csv\nto: {to}"));
             assert!(said.contains(says), "{to}: {said}");
+        }
+    }
+
+    #[test]
+    fn the_file_beside_the_address_is_inside_the_protocols_folder() {
+        for path in ["/etc/hosts", "../.env", "s3://bucket/a.csv"] {
+            let said = refusal(&format!("from: {path}\nto: ftp://files.example/a.csv"));
+            assert!(said.contains("`from` is a"), "{said}");
+            let with = format!("from: ftp://files.example/\nto: {path}");
+            let with = serde_yaml::from_str(&with).unwrap();
+            let said = crate::operator::opendal_list::OpendalListConfig::parse(&with)
+                .unwrap_err()
+                .to_string();
+            assert!(said.contains("`to` is a"), "{said}");
         }
     }
 

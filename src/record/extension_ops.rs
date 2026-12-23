@@ -1021,11 +1021,19 @@ fn read_elements_sql(recording: &Recording) -> String {
     let xml = recording.text("format") == "xml";
 
     // DuckDB hands the text over as UTF-8 whatever the file was, so an XML declaration
-    // naming another encoding would have it decoded twice.
+    // naming another encoding would have it refused, or decoded twice. Only that name is
+    // taken out, so a declaration that is itself malformed still fails.
+    let mut source = format!("read_text('{path}')");
+    if xml {
+        source = format!(
+            "(SELECT filename, regexp_replace(content, \
+             '^\\x{{FEFF}}?(<\\?xml[^>]*?)\\s+encoding\\s*=\\s*(\"[^\"]*\"|''[^'']*'')', '\\1') \
+             AS content FROM {source})"
+        );
+    }
     let (text, found) = if xml {
         (
-            "CASE WHEN xml_valid(content) \
-             THEN regexp_replace(content, '^\\x{FEFF}?\\s*<\\?xml[^>]*\\?>', '') \
+            "CASE WHEN xml_valid(content) THEN content \
              ELSE error(filename || ' is not well-formed XML') END"
                 .to_string(),
             format!(
@@ -1065,7 +1073,7 @@ fn read_elements_sql(recording: &Recording) -> String {
         .collect();
     format!(
         "{prelude}CREATE OR REPLACE TABLE {table} AS\n\
-         WITH files AS (\n  SELECT filename AS file, {text} AS text\n  FROM read_text('{path}')\n), \
+         WITH files AS (\n  SELECT filename AS file, {text} AS text\n  FROM {source}\n), \
          found AS (\n  {found}\n)\n\
          SELECT\n  {}\nFROM found\nORDER BY found.file, found.position;\n",
         columns.join(",\n  ")

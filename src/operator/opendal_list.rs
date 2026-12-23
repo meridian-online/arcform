@@ -7,6 +7,7 @@
 use serde::Deserialize;
 use serde_yaml::Value;
 
+use super::table_cells::check_relative_path;
 use super::{OpAssets, OpContext, Operator, store};
 use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
@@ -40,6 +41,7 @@ impl OpendalListConfig {
         let cfg: Self = serde_yaml::from_value(with.clone()).map_err(|e| {
             Error::ManifestValidation(format!("{NAME}: invalid `with:` config: {e}"))
         })?;
+        check_relative_path(NAME, "to", &cfg.to)?;
         let mut place = store::parse_place(NAME, "from", &cfg.from, cfg.credential.as_ref())?;
         // A server lists a folder, never the start of a name.
         if store::has_folders(&place.scheme)
@@ -96,10 +98,7 @@ impl Operator for OpendalList {
     #[cfg(feature = "opendal")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let (cfg, place) = OpendalListConfig::parse(with)?;
-        let out = ctx.dir.join(&cfg.to);
-        if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let out = super::table_cells::ready_dest(NAME, "to", ctx.dir, &cfg.to)?;
         let store = store::Store::open(
             NAME,
             &place.scheme,
@@ -111,10 +110,10 @@ impl Operator for OpendalList {
         let files = store.list(&place.prefix, cfg.recursive)?;
         let at = format!("{}://{}", place.scheme, place.bucket);
 
-        let part = out.with_extension("part");
-        write_parquet(&at, &files, &part)
-            .map_err(|e| super::fetch_failed(format!("{NAME}: write {}: {e}", cfg.to)))?;
-        std::fs::rename(&part, &out)?;
+        super::table_cells::write_beside(NAME, &out, |part| {
+            write_parquet(&at, &files, part)
+                .map_err(|e| super::fetch_failed(format!("{NAME}: write {}: {e}", cfg.to)))
+        })?;
         Ok(StepOutput {
             stderr: format!("listed {} file(s)\n", files.len()),
             stdout: None,

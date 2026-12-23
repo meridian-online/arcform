@@ -2313,6 +2313,13 @@ fn live_read_elements_reads_pages_and_documents_in_order() {
         "docs/b.xml",
         "<list xmlns=\"urn:x\"><item id=\"12\"/></list>".as_bytes(),
     );
+    // The text is not what these declarations say it is, in ways a parser would refuse.
+    for (id, encoding) in [(13, "US-ASCII"), (14, "UTF-16")] {
+        p.write_file(
+            &format!("docs/c{id}.xml"),
+            format!("<?xml version=\"1.0\" encoding=\"{encoding}\"?>\n<list xmlns=\"urn:x\"><item id=\"{id}\"><name>caf\u{e9} {id}</name></item></list>").as_bytes(),
+        );
+    }
     p.write_file("bad.xml", b"<list><item>");
     let record = |name: &str, args: &[&str]| {
         let mut all = vec!["operation", "record", "read-elements", "--name", name];
@@ -2368,6 +2375,7 @@ fn live_read_elements_reads_pages_and_documents_in_order() {
         .map(|n| (n, Some(format!("caf\u{e9} {n}"))))
         .collect();
     expected.push((12, None));
+    expected.extend([13, 14].map(|n| (n, Some(format!("caf\u{e9} {n}")))));
     assert_eq!(items, expected);
     drop(db);
 
@@ -2380,11 +2388,17 @@ fn live_read_elements_reads_pages_and_documents_in_order() {
             r#"fields=[{"name":"a","path":"."}]"#,
         ],
     );
-    let out = p.arc(&["run"]);
-    assert!(!out.status.success());
-    let said =
-        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-    assert!(said.contains("is not well-formed XML"), "{said}");
+    for bad in [
+        "<list><item>",
+        "<?xml versoin=\"1.0\" encoding=\"UTF-8\"?><list><item>a</item></list>",
+    ] {
+        p.write_file("bad.xml", bad.as_bytes());
+        let out = p.arc(&["run"]);
+        assert!(!out.status.success(), "{bad}");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("is not well-formed XML"), "{said}");
+    }
 }
 
 #[test]

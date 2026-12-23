@@ -83,21 +83,33 @@ pub(crate) fn check_relative_path(op: &str, field: &str, path: &str) -> Result<(
     Ok(())
 }
 
+/// The file at `path` below `dir`, which the setting `field` names and the operator is
+/// about to send somewhere. A symbolic link is followed only to a file in `dir`.
+#[cfg(any(feature = "http-fetch", feature = "opendal", test))]
+pub(crate) fn ready_source(op: &str, field: &str, dir: &Path, path: &str) -> Result<PathBuf> {
+    let file = crate::subflow::canonicalize_inside(dir, &dir.join(path))
+        .map_err(|e| failed(op, format!("`{field}`: {e}")))?;
+    if !file.is_file() {
+        return Err(failed(op, format!("`{field}`: {path} is not a file")));
+    }
+    Ok(file)
+}
+
 /// `dest` in the Protocol's folder `dir`, its parent made. Refused when a symbolic link
 /// carries its folder out, or when `dest` is itself a link or a folder: the file is
 /// written beside `dest` and renamed over it, so it has to be a name in a folder that is
 /// inside, not wherever that name points. `dest` has passed [`check_relative_path`].
-pub(crate) fn ready_dest(op: &str, dir: &Path, dest: &str) -> Result<PathBuf> {
+pub(crate) fn ready_dest(op: &str, field: &str, dir: &Path, dest: &str) -> Result<PathBuf> {
     let (folder, name) = dest.rsplit_once('/').unwrap_or((".", dest));
     let folder = crate::subflow::canonicalize_inside(dir, &dir.join(folder))
-        .map_err(|e| failed(op, format!("`dest`: {e}")))?;
+        .map_err(|e| failed(op, format!("`{field}`: {e}")))?;
     std::fs::create_dir_all(&folder)
         .map_err(|e| failed(op, format!("make {}: {e}", folder.display())))?;
     let path = folder.join(name);
     if std::fs::symlink_metadata(&path).is_ok_and(|there| !there.is_file()) {
         return Err(failed(
             op,
-            format!("`dest`: `{dest}` is a symbolic link or a folder, not a file to replace"),
+            format!("`{field}`: `{dest}` is a symbolic link or a folder, not a file to replace"),
         ));
     }
     Ok(path)
@@ -443,9 +455,33 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("out")).unwrap();
-        assert!(ready_dest("op", dir.path(), "out/a.zip").is_err());
-        assert!(ready_dest("op", dir.path(), "made/here/a.zip").is_ok());
+        assert!(ready_dest("op", "dest", dir.path(), "out/a.zip").is_err());
+        assert!(ready_dest("op", "dest", dir.path(), "made/here/a.zip").is_ok());
         assert!(dir.path().join("made/here").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_is_a_file_in_the_folder_wherever_its_links_lead() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("a.csv"), "private").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("in")).unwrap();
+        std::fs::write(dir.path().join("in/a.csv"), "ours").unwrap();
+        for (to, link) in [
+            (outside.path().join("a.csv"), "file.csv"),
+            (outside.path().to_path_buf(), "out"),
+            (dir.path().join("in/a.csv"), "ours.csv"),
+        ] {
+            std::os::unix::fs::symlink(to, dir.path().join(link)).unwrap();
+        }
+        let ready = |path: &str| ready_source("op", "from", dir.path(), path);
+        for path in ["file.csv", "out/a.csv", "in", "missing.csv"] {
+            assert!(ready(path).is_err(), "{path}");
+        }
+        for path in ["in/a.csv", "ours.csv"] {
+            assert_eq!(std::fs::read(ready(path).unwrap()).unwrap(), b"ours");
+        }
     }
 
     /// A link to the Protocol's own folder resolves inside it, but the file beside it
@@ -458,12 +494,15 @@ mod tests {
         std::fs::write(dir.path().join("kept.zip"), "kept").unwrap();
         for (link, to) in [("up.zip", "."), ("to.zip", "kept.zip"), ("gone.zip", "no")] {
             std::os::unix::fs::symlink(to, dir.path().join(link)).unwrap();
-            assert!(ready_dest("op", dir.path(), link).is_err(), "{link}");
+            assert!(
+                ready_dest("op", "dest", dir.path(), link).is_err(),
+                "{link}"
+            );
         }
-        assert!(ready_dest("op", dir.path(), "folder.zip").is_err());
+        assert!(ready_dest("op", "dest", dir.path(), "folder.zip").is_err());
 
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        let ready = ready_dest("op", dir.path(), "kept.zip").unwrap();
+        let ready = ready_dest("op", "dest", dir.path(), "kept.zip").unwrap();
         assert_eq!(ready, root.join("kept.zip"));
     }
 

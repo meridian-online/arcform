@@ -7972,6 +7972,9 @@ impl HttpFetchConfig {
         if cfg.method == HttpMethod::Get && (cfg.body.is_some() || cfg.body_file.is_some()) {
             return refused("a GET request carries no body; set `method: POST` to send one");
         }
+        if let Some(file) = &cfg.body_file {
+            table_cells::check_relative_path("http_fetch", "body_file", file)?;
+        }
         Ok(cfg)
     }
 
@@ -7980,8 +7983,11 @@ impl HttpFetchConfig {
     fn body_bytes(&self, dir: &Path) -> Result<Vec<u8>> {
         match (&self.body, &self.body_file) {
             (Some(text), _) => Ok(text.clone().into_bytes()),
-            (None, Some(file)) => std::fs::read(dir.join(file))
-                .map_err(|e| fetch_failed(format!("http_fetch: read `body_file` {file}: {e}"))),
+            (None, Some(file)) => {
+                let from = table_cells::ready_source("http_fetch", "body_file", dir, file)?;
+                std::fs::read(from)
+                    .map_err(|e| fetch_failed(format!("http_fetch: read `body_file` {file}: {e}")))
+            }
             (None, None) => Ok(Vec::new()),
         }
     }
@@ -8827,10 +8833,16 @@ impl Operator for OpendalFetch {
         let tmp = out.with_extension("part");
         let mut file = std::fs::File::create(&tmp)
             .map_err(|e| fetch_failed(format!("opendal_fetch: write {}: {}", tmp.display(), e)))?;
-        store.read(path, &mut file)?;
+        let read = store.read(path, &mut file);
         drop(file);
-        std::fs::rename(&tmp, &out)
-            .map_err(|e| fetch_failed(format!("opendal_fetch: rename {}: {}", out.display(), e)))?;
+        read.and_then(|()| {
+            std::fs::rename(&tmp, &out).map_err(|e| {
+                fetch_failed(format!("opendal_fetch: rename {}: {}", out.display(), e))
+            })
+        })
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
 
         Ok(StepOutput {
             stderr: String::new(),
@@ -19224,6 +19236,65 @@ out: build/records.jsonl
         }
     }
 
+    /// What a link names is outside the folder, so nothing is sent, and nothing written.
+    #[cfg(all(unix, feature = "http-fetch"))]
+    #[test]
+    fn a_step_sends_and_writes_only_inside_the_protocols_folder() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("a.csv"), "private").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("out")).unwrap();
+
+        let (url, requests) = answering(&reply("200 OK", "sent"));
+        let said = fetch_with(dir.path(), &url, None, "method: POST\nbody_file: out/a.csv")
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("body_file"), "{said}");
+        assert!(requests.lock().unwrap().is_empty());
+
+        #[cfg(feature = "opendal")]
+        {
+            let env = HashMap::new();
+            let run = |op: &dyn Operator, with: &str| {
+                op.run(
+                    &serde_yaml::from_str(with).unwrap(),
+                    &test_ctx(dir.path(), &env),
+                )
+                .unwrap_err()
+                .to_string()
+            };
+            let said = run(
+                &opendal_put::OpendalPut,
+                "from: out/a.csv\nto: ftp://127.0.0.1:1/a.csv",
+            );
+            assert!(said.contains("`from`"), "{said}");
+            let said = run(
+                &opendal_list::OpendalList,
+                "from: ftp://127.0.0.1:1/\nto: out/made/files.parquet",
+            );
+            assert!(said.contains("`to`"), "{said}");
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[cfg(feature = "opendal")]
+    #[test]
+    fn an_opendal_fetch_that_fails_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let with = "from: ftp://127.0.0.1:1/a.csv\nout: build/a.csv";
+        let said = OpendalFetch
+            .run(
+                &serde_yaml::from_str(with).unwrap(),
+                &test_ctx(dir.path(), &env),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("a.csv"), "{said}");
+        let left = std::fs::read_dir(dir.path().join("build")).unwrap();
+        assert_eq!(left.count(), 0);
+    }
+
     #[test]
     fn a_get_carries_no_body_and_a_request_has_one_body() {
         for (with, says) in [
@@ -19231,6 +19302,14 @@ out: build/records.jsonl
             ("body_file: a.xml", "a GET request carries no body"),
             ("method: POST\nbody: a\nbody_file: a.xml", "not both"),
             ("method: DELETE", "unknown variant"),
+            (
+                "method: POST\nbody_file: /etc/hosts",
+                "inside the Protocol's folder",
+            ),
+            (
+                "method: POST\nbody_file: ../.env",
+                "inside the Protocol's folder",
+            ),
         ] {
             let with = serde_yaml::from_str(&format!("url: https://x.invalid/\nout: a\n{with}"));
             let said = HttpFetchConfig::parse(&with.unwrap())
