@@ -1012,11 +1012,11 @@ fn live_write_feed_writes_rss_and_atom_items_that_read_back() {
         "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES \
          ('Fish & <chips>', 'https://x.example/?a=1&b=2', TIMESTAMPTZ '2026-01-02 13:04:05+10', 'One'), \
          ('Second', 'https://x.example/2', TIMESTAMPTZ '2025-12-31 00:00:00+00', NULL)) \
-         t(headline, url, at, story);\n",
+         t(headline, url, dated, story);\n",
     );
     let common = json!({
         "title": "News & views", "link": "https://x.example/",
-        "item_title": "headline", "item_link": "url", "item_date": "at", "item_description": "story",
+        "item_title": "headline", "item_link": "url", "item_date": "dated", "item_description": "story",
     });
     let with = |more: Value| {
         let mut all = common.as_object().unwrap().clone();
@@ -1076,10 +1076,13 @@ fn live_write_feed_writes_rss_and_atom_items_that_read_back() {
     protocol.write(
         "models/01_orders.sql",
         "CREATE OR REPLACE TABLE orders AS \
-         SELECT 'a' AS headline, 'https://x.example/' AS url, NULL::DATE AS at, '' AS story;\n",
+         SELECT 'a' AS headline, 'https://x.example/' AS url, NULL::DATE AS dated, '' AS story;\n",
     );
     let failed = protocol.failing_run();
-    assert!(failed.contains("no value in the column \"at\""), "{failed}");
+    assert!(
+        failed.contains("no value in the column \"dated\""),
+        "{failed}"
+    );
     assert!(!protocol.text("out/rss.xml").contains("pubDate"));
     assert_eq!(
         protocol.text("out/atom.xml"),
@@ -1111,10 +1114,15 @@ fn live_write_map_writes_each_format_that_reads_back() {
         }
         let previewed = preview(&protocol, "spatial", "write-map", &arguments);
         assert!(previewed.contains("151.25"), "{ending}: {previewed}");
+        let written = model("write-map", arguments.clone());
+        let kind = if ending == "gdb" {
+            OutputKind::Directory
+        } else {
+            OutputKind::File
+        };
+        assert_eq!(written.outputs[0].kind, kind, "{ending}");
         let recorded = protocol.record("write-map", &format!("to_{ending}"), arguments);
         assert_eq!(recorded["extensions"], json!(["spatial"]));
-        let kind = if ending == "gdb" { "directory" } else { "file" };
-        assert_eq!(recorded["outputs"][0]["kind"], kind, "{recorded}");
     }
     protocol.run();
     let read_back = |ending: &str| {
