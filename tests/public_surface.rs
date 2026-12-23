@@ -254,7 +254,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 110] = [
+const MODULE_FILES: [&str; 113] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -365,12 +365,21 @@ const MODULE_FILES: [&str; 110] = [
     // `pack_probe`, a test-only operator that requires the packs its `with:` names.
     // Compiled into debug builds only; it exports nothing.
     "operator/pack_probe.rs",
+    // `parse_international_address`, address parsing over libpostal. Private to the crate:
+    // it exports nothing.
+    "operator/parse_international_address.rs",
+    // `reconcile`, matching against a reconciliation service over ureq. Private to the
+    // crate: it exports nothing.
+    "operator/reconcile.rs",
     // The generated Reference section of each operator's README, and the test that
     // holds the READMEs to it. Compiled only for tests; it exports nothing.
     "operator/reference.rs",
     // `run_protocol`, subflow execution step in a file of its own. Private to the crate:
     // it exports nothing.
     "operator/run_protocol.rs",
+    // `standardise_contact`, names and phone numbers over `human_name` and `phonenumber`.
+    // Private to the crate: it exports nothing.
+    "operator/standardise_contact.rs",
     // `stata_write`, over `polars-readstat-rs`. Private to the crate: it exports nothing.
     "operator/stata_write.rs",
     // The rows of a table as the values `stata_write` and `google_sheets_write` can hold.

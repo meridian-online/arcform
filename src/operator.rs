@@ -39,6 +39,9 @@ mod google_sheets_write;
 mod lake_descriptor;
 #[cfg(debug_assertions)]
 mod pack_probe;
+mod parse_international_address;
+mod reconcile;
+mod standardise_contact;
 // Only its test reads it: the generated README sections are checked, not built.
 #[cfg(test)]
 mod reference;
@@ -367,6 +370,11 @@ static OPENDAL_FETCH: OpendalFetch = OpendalFetch;
 static RUN_PROTOCOL: run_protocol::RunProtocol = run_protocol::RunProtocol;
 static CONVERT_CHARSET: convert_charset::ConvertCharset = convert_charset::ConvertCharset;
 static ENCRYPT_COLUMN: encrypt_column::EncryptColumn = encrypt_column::EncryptColumn;
+static STANDARDISE_CONTACT: standardise_contact::StandardiseContact =
+    standardise_contact::StandardiseContact;
+static PARSE_INTERNATIONAL_ADDRESS: parse_international_address::ParseInternationalAddress =
+    parse_international_address::ParseInternationalAddress;
+static RECONCILE: reconcile::Reconcile = reconcile::Reconcile;
 static ARCHIVE_CREATE: archive_create::ArchiveCreate = archive_create::ArchiveCreate;
 static STATA_WRITE: stata_write::StataWrite = stata_write::StataWrite;
 static GOOGLE_SHEETS_WRITE: google_sheets_write::GoogleSheetsWrite =
@@ -407,13 +415,15 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &RUN_PROTOCOL,
         &CONVERT_CHARSET,
         &ENCRYPT_COLUMN,
+        &STANDARDISE_CONTACT,
+        &PARSE_INTERNATIONAL_ADDRESS,
+        &RECONCILE,
         &ARCHIVE_CREATE,
         &STATA_WRITE,
         &GOOGLE_SHEETS_WRITE,
     ];
     // A test-only operator that requires the packs its `with:` names, so the run's pack
-    // handling can be tested end to end before a shipped operator needs a pack. Present
-    // only in a debug build, and only when the tests ask for it.
+    // handling can be tested end to end with small packs a test makes. Present only in a debug build, and only when the tests ask for it.
     #[cfg(debug_assertions)]
     if pack_probe::enabled() {
         ops.push(&pack_probe::PACK_PROBE);
@@ -537,8 +547,13 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         .trim();
     match name {
         "http_fetch" | "opendal_fetch" | "html_link_discover" | "dlt" => Some("acquire"),
-        "archive_extract" | "uv" | "convert_charset" | "encrypt_column" => Some("shape"),
-        "splink" | "ydf" | "umap_project" | "text_embed" => Some("model"),
+        "archive_extract"
+        | "uv"
+        | "convert_charset"
+        | "encrypt_column"
+        | "standardise_contact"
+        | "parse_international_address" => Some("shape"),
+        "splink" | "ydf" | "umap_project" | "text_embed" | "reconcile" => Some("model"),
         "parquet_export"
         | "datapackage_describe"
         | "finetype_validate"
@@ -596,6 +611,13 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
     let header_env_secrets_discover = json!({
         "type": "object",
         "description": "Secret-backed request headers. Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`. Resolved values are stripped on HTTP redirects.",
+        "additionalProperties": {
+            "description": "An environment-variable name string or an object `{ env, prefix?, suffix? }`."
+        }
+    });
+    let header_env_secrets_reconcile = json!({
+        "type": "object",
+        "description": "Secret-backed request headers, for a service that needs a key. Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`.",
         "additionalProperties": {
             "description": "An environment-variable name string or an object `{ env, prefix?, suffix? }`."
         }
@@ -1187,6 +1209,117 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 }
             }),
             &["input", "output", "column", "key_env"],
+        ),
+        "standardise_contact" => object(
+            json!({
+                "input": {
+                    "type": "string",
+                    "description": "Source table or view in the pipeline database (`table` or `schema.table`)."
+                },
+                "output": {
+                    "type": "string",
+                    "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`; must name a different table from `input`)."
+                },
+                "name_column": {
+                    "type": "string",
+                    "description": "Column of `input` holding people's names. Give this, `phone_column` or both."
+                },
+                "phone_column": {
+                    "type": "string",
+                    "description": "Column of `input` holding phone numbers. Give this, `name_column` or both."
+                },
+                "phone_region": {
+                    "type": "string",
+                    "enum": standardise_contact::PHONE_REGIONS,
+                    "description": "Country a phone number written without `+` and a country code is read in, as a two-letter ISO 3166-1 code such as `AU`. Omitted, only numbers in international form can be read, and any other is marked not valid."
+                },
+                "name_prefix": {
+                    "type": "string",
+                    "default": "name_",
+                    "description": "Text put before the name columns `title`, `given`, `middle`, `family`, `suffix` and `full`. A name already in `input` is refused."
+                },
+                "phone_prefix": {
+                    "type": "string",
+                    "default": "phone_",
+                    "description": "Text put before the phone columns `e164`, `national`, `extension`, `region` and `valid`. A name already in `input` is refused."
+                }
+            }),
+            &["input", "output"],
+        ),
+        "parse_international_address" => object(
+            json!({
+                "input": {
+                    "type": "string",
+                    "description": "Source table or view in the pipeline database (`table` or `schema.table`)."
+                },
+                "output": {
+                    "type": "string",
+                    "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`; must name a different table from `input`)."
+                },
+                "column": {
+                    "type": "string",
+                    "description": "Column of `input` holding addresses, each written on one line."
+                },
+                "prefix": {
+                    "type": "string",
+                    "default": "address_",
+                    "description": "Text put before each new column's name: `house`, `category`, `near`, `house_number`, `road`, `unit`, `level`, `staircase`, `entrance`, `po_box`, `postcode`, `suburb`, `city_district`, `city`, `island`, `state_district`, `state`, `country_region`, `country` and `world_region`. A name already in `input` is refused."
+                }
+            }),
+            &["input", "output", "column"],
+        ),
+        "reconcile" => object(
+            json!({
+                "input": {
+                    "type": "string",
+                    "description": "Source table or view in the pipeline database (`table` or `schema.table`)."
+                },
+                "output": {
+                    "type": "string",
+                    "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`; must name a different table from `input`)."
+                },
+                "column": {
+                    "type": "string",
+                    "description": "Column of `input` whose values are matched. Each distinct value is sent to `service` once, with the spaces around it removed."
+                },
+                "service": {
+                    "type": "string",
+                    "pattern": "^https?://",
+                    "description": "Address of a service that answers the reconciliation API, such as `https://wikidata-reconciliation.wmcloud.org/en/api`. It receives the column's values. A redirect is refused, not followed."
+                },
+                "threshold": {
+                    "type": "number",
+                    "description": "Lowest score at which the best candidate counts as `matched`. Each service sets its own scale, often 0 to 100, so this has no default."
+                },
+                "candidates": {
+                    "type": "string",
+                    "description": "Optional table (`table` or `schema.table`) every candidate is written to: `value`, `rank`, `id`, `name`, `description`, `types`, `score` and `service_match`."
+                },
+                "type": {
+                    "type": "string",
+                    "description": "Optional id of the entity type to limit candidates to, as the service names it (`Q43229` is an organisation in Wikidata)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 5,
+                    "description": "Most candidates asked for each value."
+                },
+                "batch_size": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 10,
+                    "description": "Values sent in one request. Lower it for a service that refuses large batches."
+                },
+                "prefix": {
+                    "type": "string",
+                    "default": "match_",
+                    "description": "Text put before the columns `status`, `id`, `name` and `score`. A name already in `input` is refused."
+                },
+                "headers": str_headers,
+                "headers_env": header_env_secrets_reconcile
+            }),
+            &["input", "output", "column", "service", "threshold"],
         ),
         "archive_create" => object(
             json!({
@@ -2478,6 +2611,165 @@ const DESCRIBED: &[Described] = &[
         sources: &[],
     },
     Described {
+        name: "standardise_contact",
+        stage: crate::words::Stage::Shape,
+        explorer_facing: true,
+        summary: "Splits people's names into their parts and writes phone numbers in one form, marking each number valid or not.",
+        wraps: &[
+            Wraps {
+                id: "human-name",
+                name: "human_name",
+                url: "https://github.com/djudd/human-name",
+                use_: "Splits a person's name into its parts, whatever its order and capitals.",
+            },
+            Wraps {
+                id: "phonenumber",
+                name: "phonenumber",
+                url: "https://github.com/whisperfish/rust-phonenumber",
+                use_: "Reads and writes phone numbers by each country's numbering plan, from libphonenumber's data.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Reads the source table and writes it with the new columns inside a single transaction.",
+            },
+        ],
+        example: r#"- name: tidy_contacts
+  op: standardise_contact@1
+  with:
+    input: contacts
+    output: contacts_tidy
+    name_column: full_name
+    phone_column: phone
+    phone_region: AU
+"#,
+        reads: &[
+            role(
+                "input",
+                "table",
+                "The table or view in the pipeline's database holding names, phone numbers or both.",
+            ),
+            column_of(
+                "name_column",
+                "input",
+                "The column of `input` holding people's names.",
+            ),
+            column_of(
+                "phone_column",
+                "input",
+                "The column of `input` holding phone numbers.",
+            ),
+        ],
+        writes: &[role(
+            "output",
+            "table",
+            "The table written in the pipeline's database: every column of `input`, then the parts of each name and phone number.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "parse_international_address",
+        stage: crate::words::Stage::Shape,
+        explorer_facing: true,
+        summary: "Splits addresses from any country into house number, road, city, postcode and other parts with libpostal.",
+        wraps: &[
+            Wraps {
+                id: "libpostal",
+                name: "libpostal",
+                url: "https://github.com/openvenues/libpostal",
+                use_: "Labels each part of an address with a model trained on OpenStreetMap and OpenAddresses data, downloaded once for the machine.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Reads the source table and writes it with the new columns inside a single transaction.",
+            },
+        ],
+        example: r#"- name: split_addresses
+  op: parse_international_address@1
+  with:
+    input: suppliers
+    output: suppliers_addressed
+    column: address
+"#,
+        reads: &[
+            role(
+                "input",
+                "table",
+                "The table or view in the pipeline's database holding the addresses.",
+            ),
+            column_of(
+                "column",
+                "input",
+                "The column of `input` holding addresses, each written on one line.",
+            ),
+        ],
+        writes: &[role(
+            "output",
+            "table",
+            "The table written in the pipeline's database: every column of `input`, then one column for each part of an address.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "reconcile",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Matches a column's values to entities held by a reference service, keeping the best match, its score and whether it needs review.",
+        wraps: &[
+            Wraps {
+                id: "reconciliation-api",
+                name: "Reconciliation Service API",
+                url: "https://www.w3.org/community/reports/reconciliation/CG-FINAL-specs-0.2-20230410/",
+                use_: "The interface each batch of values is sent to, which OpenRefine, Wikidata and other services share.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Reads the source table and writes it with the new columns inside a single transaction.",
+            },
+        ],
+        example: r#"- name: match_banks
+  op: reconcile@1
+  with:
+    input: banks
+    output: banks_matched
+    candidates: bank_candidates
+    column: bank_name
+    service: https://wikidata-reconciliation.wmcloud.org/en/api
+    type: Q43229
+    threshold: 90
+"#,
+        reads: &[
+            role(
+                "input",
+                "table",
+                "The table or view in the pipeline's database holding the values to match.",
+            ),
+            column_of(
+                "column",
+                "input",
+                "The column of `input` whose values are matched.",
+            ),
+        ],
+        writes: &[
+            role(
+                "output",
+                "table",
+                "The table written in the pipeline's database: every column of `input`, then the best match's id, name and score, and its status: `matched`, `review` or `none`.",
+            ),
+            role(
+                "candidates",
+                "table",
+                "The table every candidate is written to, ranked within its value.",
+            ),
+        ],
+        sources: &["service"],
+    },
+    Described {
         name: "archive_create",
         stage: crate::words::Stage::Publish,
         explorer_facing: true,
@@ -3318,6 +3610,13 @@ mod with_schema_tests {
             "run_protocol" => configuration_fields::<run_protocol::RunProtocolConfig>(),
             "convert_charset" => configuration_fields::<convert_charset::ConvertCharsetConfig>(),
             "encrypt_column" => configuration_fields::<encrypt_column::EncryptColumnConfig>(),
+            "standardise_contact" => {
+                configuration_fields::<standardise_contact::StandardiseContactConfig>()
+            }
+            "parse_international_address" => configuration_fields::<
+                parse_international_address::ParseInternationalAddressConfig,
+            >(),
+            "reconcile" => configuration_fields::<reconcile::ReconcileConfig>(),
             "archive_create" => configuration_fields::<archive_create::ArchiveCreateConfig>(),
             "stata_write" => configuration_fields::<stata_write::StataWriteConfig>(),
             "google_sheets_write" => {
@@ -5874,6 +6173,11 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "run_protocol" => read_as::<run_protocol::RunProtocolConfig>(with),
             "convert_charset" => read_as::<convert_charset::ConvertCharsetConfig>(with),
             "encrypt_column" => read_as::<encrypt_column::EncryptColumnConfig>(with),
+            "standardise_contact" => read_as::<standardise_contact::StandardiseContactConfig>(with),
+            "parse_international_address" => {
+                read_as::<parse_international_address::ParseInternationalAddressConfig>(with)
+            }
+            "reconcile" => read_as::<reconcile::ReconcileConfig>(with),
             "archive_create" => read_as::<archive_create::ArchiveCreateConfig>(with),
             "stata_write" => read_as::<stata_write::StataWriteConfig>(with),
             "google_sheets_write" => read_as::<google_sheets_write::GoogleSheetsWriteConfig>(with),
@@ -6101,6 +6405,11 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "run_protocol" => run_protocol::plan(&with, dir).map_err(refused)?,
             "convert_charset" => convert_charset::plan(&with).map_err(refused)?,
             "encrypt_column" => encrypt_column::plan(&with).map_err(refused)?,
+            "standardise_contact" => standardise_contact::plan(&with).map_err(refused)?,
+            "parse_international_address" => {
+                parse_international_address::plan(&with).map_err(refused)?
+            }
+            "reconcile" => reconcile::plan(&with).map_err(refused)?,
             "archive_create" => archive_create::plan(&with).map_err(refused)?,
             "stata_write" => stata_write::plan(&with).map_err(refused)?,
             "google_sheets_write" => google_sheets_write::plan(&with).map_err(refused)?,
