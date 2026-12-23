@@ -19300,6 +19300,27 @@ out: build/records.jsonl
         planted.assert_not_followed("links.txt");
     }
 
+    // A folder at the `.part` name cannot be written, and renaming it would make it the output.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn html_link_discover_fails_when_its_part_file_cannot_be_written() {
+        let server = origin::Origin::start(origin::Spec::default());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("links.txt.part")).unwrap();
+        let env = HashMap::new();
+        let with: Value = serde_yaml::from_str(&format!(
+            "url: {}\npattern: x\nout: links.txt",
+            server.url("/blob")
+        ))
+        .unwrap();
+        let err = HtmlLinkDiscover
+            .run(&with, &test_ctx(dir.path(), &env))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("html_link_discover: write"), "{err}");
+        assert!(!dir.path().join("links.txt").exists());
+    }
+
     #[cfg(all(unix, feature = "http-fetch", feature = "opendal"))]
     #[test]
     fn opendal_fetch_follows_no_link_left_beside_its_output() {

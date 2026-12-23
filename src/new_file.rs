@@ -44,7 +44,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.part");
         std::fs::create_dir(&path).unwrap();
-        assert!(create_new_file(&path).is_err());
+        let refused = create_new_file(&path).unwrap_err();
+        // The error says why the folder could not be removed, not that it is there.
+        assert_ne!(refused.kind(), ErrorKind::AlreadyExists, "{refused}");
         assert!(path.is_dir());
     }
 
