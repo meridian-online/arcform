@@ -753,6 +753,8 @@ fn sets_the_logs_merge(attributes: &[u8]) -> bool {
 /// line, unless a line of it already sets the log's `merge` attribute, in which case it
 /// is left as it is. A name that is a link or a directory is left as it is too: a link
 /// may lead to a file other folders share, and appending through it would edit theirs.
+/// So is a file with a second hard link, or one `arcform.yaml` links to, since the rule
+/// would land in that other file, which may be the spec.
 /// Like the ignore list this looks for no repository and runs no `git`: the rule is
 /// written in a folder that is no repository, which may become one.
 pub(crate) fn write_merge_rule(dir: &Path) -> Result<MergeRule> {
@@ -785,7 +787,15 @@ pub(crate) fn write_merge_rule(dir: &Path) -> Result<MergeRule> {
     if !std::fs::symlink_metadata(&path).map_err(named)?.is_file() {
         return Ok(MergeRule::Kept);
     }
-    let existing = std::fs::read(&path).map_err(named)?;
+    if crate::history::same_file(&dir.join(MANIFEST_FILENAME), &path) {
+        return Ok(MergeRule::Kept);
+    }
+    let mut existing = Vec::new();
+    let mut reading = std::fs::OpenOptions::new();
+    let Some(mut file) = open_unshared(reading.read(true), &path).map_err(named)? else {
+        return Ok(MergeRule::Kept);
+    };
+    std::io::Read::read_to_end(&mut file, &mut existing).map_err(named)?;
     if sets_the_logs_merge(&existing) {
         return Ok(MergeRule::Kept);
     }
@@ -795,12 +805,33 @@ pub(crate) fn write_merge_rule(dir: &Path) -> Result<MergeRule> {
         added.push(b'\n');
     }
     added.extend_from_slice(merge_rule_line().as_bytes());
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .and_then(|mut file| file.write_all(&added))
-        .map_err(named)?;
+    let mut appending = std::fs::OpenOptions::new();
+    let Some(mut file) = open_unshared(appending.append(true), &path).map_err(named)? else {
+        return Ok(MergeRule::Kept);
+    };
+    file.write_all(&added).map_err(named)?;
     Ok(MergeRule::Added)
+}
+
+/// Open `path` as `options` say, without following a link or blocking, or `None` when
+/// it is not a regular file with one name: a write through a file with a second hard
+/// link would land in the other file too.
+fn open_unshared(
+    options: &mut std::fs::OpenOptions,
+    path: &Path,
+) -> std::io::Result<Option<std::fs::File>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    let one_name = std::os::unix::fs::MetadataExt::nlink(&meta) == 1;
+    #[cfg(not(unix))]
+    let one_name = true;
+    Ok((meta.is_file() && one_name).then_some(file))
 }
 
 // ------------------------------------------------------------------- splicing
@@ -2626,39 +2657,78 @@ fn write_atomic_observed(
     bytes: &[u8],
     before_rename: impl FnOnce(&Path),
 ) -> Result<()> {
-    use std::io::Write;
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
     let name = path
         .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(MANIFEST_FILENAME);
-    let tmp = dir.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-
-    let write = || -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    };
-    if let Err(e) = write() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    before_rename(&tmp);
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
+        .unwrap_or(std::ffi::OsStr::new(MANIFEST_FILENAME));
+    write_through_temp(
+        name,
+        bytes,
+        |tmp| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(tmp))
+        },
+        |tmp| before_rename(&dir.join(tmp)),
+        |tmp| std::fs::rename(dir.join(tmp), path),
+        |tmp| {
+            let _ = std::fs::remove_file(dir.join(tmp));
+        },
+    )?;
     Ok(())
+}
+
+/// Counts the temp files this process has named.
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The steps of an atomic replacement of the file `name`: `create` a temp file beside
+/// it, write and flush `bytes`, then `rename` the temp file over it. Each closure is
+/// given the temp file's name in the target's folder, so a caller may work by path or
+/// relative to a folder it holds open.
+///
+/// `create` must refuse a name that is taken, by a link too: the names can be guessed,
+/// and opening one placed there beforehand would truncate whatever it leads to. A taken
+/// name is passed over for the next, and only a temp file made here is ever removed.
+pub(crate) fn write_through_temp(
+    name: &std::ffi::OsStr,
+    bytes: &[u8],
+    create: impl Fn(&str) -> std::io::Result<std::fs::File>,
+    before_rename: impl FnOnce(&str),
+    rename: impl FnOnce(&str) -> std::io::Result<()>,
+    remove: impl Fn(&str),
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    const MAX_TRIES: usize = 100;
+    let name = name.to_str().unwrap_or(MANIFEST_FILENAME);
+    let mut tries = 0;
+    let (tmp, mut file) = loop {
+        let tmp = format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        tries += 1;
+        match create(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < MAX_TRIES => {}
+            Err(e) => return Err(e),
+        }
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let landed = written.and_then(|()| {
+        before_rename(&tmp);
+        rename(&tmp)
+    });
+    if landed.is_err() {
+        remove(&tmp);
+    }
+    landed
 }
 
 // --------------------------------------------------------------------- tests
@@ -3569,6 +3639,83 @@ steps:
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, [MANIFEST_FILENAME], "no temp files left behind");
+    }
+
+    /// A link waiting at the temp file's name is neither written through nor removed.
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_passes_over_links_placed_at_its_temp_names() {
+        let root = tempfile::tempdir().unwrap();
+        let theirs = root.path().join("theirs");
+        std::fs::write(&theirs, "kept").unwrap();
+        let dir = root.path().join("p");
+        std::fs::create_dir(&dir).unwrap();
+        // The next names this process would take. Other tests draw on the same counter,
+        // so the write may start a few names in, or past them all.
+        let next = TEMP_SEQ.load(Ordering::Relaxed);
+        let placed: Vec<_> = (next..next + 50)
+            .map(|seq| dir.join(format!(".a.yaml.{}.{seq}.tmp", std::process::id())))
+            .collect();
+        for link in &placed {
+            std::os::unix::fs::symlink(&theirs, link).unwrap();
+        }
+        write_atomic(&dir.join("a.yaml"), b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.yaml")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "kept");
+        for link in &placed {
+            assert!(link.is_symlink(), "{} is left", link.display());
+        }
+    }
+
+    #[test]
+    fn a_failed_write_removes_only_a_temp_file_it_made() {
+        let removed = std::cell::RefCell::new(Vec::new());
+        let taken = write_through_temp(
+            std::ffi::OsStr::new("a"),
+            b"x",
+            |_| Err(std::io::ErrorKind::AlreadyExists.into()),
+            |_| {},
+            |_| Ok(()),
+            |tmp| removed.borrow_mut().push(tmp.to_string()),
+        );
+        assert_eq!(taken.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(removed.borrow().is_empty());
+
+        // A temp file that was made is removed when it cannot land, and only then.
+        let dir = tempfile::tempdir().unwrap();
+        let write = |lands: bool| {
+            write_through_temp(
+                std::ffi::OsStr::new("a"),
+                b"x",
+                |tmp| std::fs::File::create_new(dir.path().join(tmp)),
+                |_| {},
+                |_| lands.then_some(()).ok_or(std::io::ErrorKind::Other.into()),
+                |tmp| removed.borrow_mut().push(tmp.to_string()),
+            )
+        };
+        assert!(write(true).is_ok());
+        assert!(removed.borrow().is_empty());
+        assert!(write(false).is_err());
+        assert_eq!(removed.borrow().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_attributes_file_that_is_also_the_spec_gains_no_rule() {
+        let spec = "name: p\nsteps: []\n";
+        for hard in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let attributes = dir.path().join(ATTRIBUTES_FILENAME);
+            let manifest = dir.path().join(MANIFEST_FILENAME);
+            std::fs::write(&attributes, spec).unwrap();
+            if hard {
+                std::fs::hard_link(&attributes, &manifest).unwrap();
+            } else {
+                std::os::unix::fs::symlink(ATTRIBUTES_FILENAME, &manifest).unwrap();
+            }
+            assert_eq!(write_merge_rule(dir.path()).unwrap(), MergeRule::Kept);
+            assert_eq!(std::fs::read_to_string(&manifest).unwrap(), spec);
+        }
     }
 
     /// The temp file is made in the target's own directory, so the rename

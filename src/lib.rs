@@ -39,6 +39,7 @@
 mod asset;
 mod asset_kind;
 mod author;
+mod bound_dir;
 mod bridge;
 mod chart_check;
 mod chart_render;

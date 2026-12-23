@@ -309,6 +309,71 @@ pub(crate) fn deepest_existing_canonical(path: &Path) -> Option<(PathBuf, PathBu
     None
 }
 
+/// Where a path leads, whether or not a file is there.
+pub(crate) struct Trail {
+    /// The place of every symbolic link followed on the way, in order: folders' links
+    /// and the file's own.
+    pub(crate) links: Vec<PathBuf>,
+    /// The canonical place the path ends at, a dangling link's being where its file
+    /// would be. `None` when the links loop.
+    pub(crate) end: Option<PathBuf>,
+}
+
+/// Follow `path` one component at a time, reading each link met, so a part that does
+/// not exist hides no link before or after it.
+pub(crate) fn follow(path: &Path) -> Trail {
+    /// As many links as Linux follows before it calls them a loop.
+    const MAX_LINKS: usize = 40;
+
+    // Where a relative path starts. An absolute one's root replaces it when pushed, as
+    // an absolute link target's does below.
+    let mut place = std::fs::canonicalize(".").unwrap_or_default();
+    let mut links = Vec::new();
+    // What is left to walk, the next component last.
+    let mut left: Vec<std::ffi::OsString> = Vec::new();
+    let walk = |left: &mut Vec<std::ffi::OsString>, path: &Path| {
+        left.extend(path.iter().rev().map(|part| part.to_os_string()));
+    };
+    walk(&mut left, path);
+    while let Some(part) = left.pop() {
+        if part == ".." {
+            place.pop();
+            continue;
+        }
+        place.push(&part);
+        if let Ok(target) = std::fs::read_link(&place) {
+            if links.len() == MAX_LINKS {
+                return Trail { links, end: None };
+            }
+            place.pop();
+            // The folder in its canonical form, as `end` has it, so the two compare.
+            let folder = std::fs::canonicalize(&place).unwrap_or_else(|_| place.clone());
+            links.push(folder.join(&part));
+            walk(&mut left, &target);
+        }
+    }
+    // No link is left in `place`. Canonicalising what exists of it gives names the case
+    // they have on disk, where the file system ignores case.
+    let end = deepest_existing_canonical(&place).map(|(canon, missing)| {
+        // Joining an empty tail would end a file's path in a separator.
+        if missing.as_os_str().is_empty() {
+            canon
+        } else {
+            canon.join(missing)
+        }
+    });
+    Trail { links, end }
+}
+
+/// Whether two places [`follow`] gives are one. Names that differ only in case count as
+/// the same, since they are where the file system ignores case, and no name not yet on
+/// disk says whether it does. Where case counts, two files are taken for one, so a
+/// caller asks this only to leave a file alone.
+pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
+    let folded = |path: &Path| path.to_string_lossy().to_lowercase();
+    folded(a) == folded(b)
+}
+
 /// Canonicalise `path` (up to its deepest existing ancestor) and verify it remains inside `root`.
 pub(crate) fn canonicalize_inside(root: &Path, path: &Path) -> Result<PathBuf> {
     if path.as_os_str().is_empty() {
@@ -1590,6 +1655,38 @@ pub(crate) fn check_cycle_and_depth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_path_is_followed_from_the_current_folder() {
+        let here = std::fs::canonicalize(".").unwrap();
+        let trail = follow(Path::new("src/../../no-such-file"));
+        assert_eq!(trail.end, Some(here.parent().unwrap().join("no-such-file")));
+        assert!(follow(Path::new("src/lib.rs")).end.unwrap().is_file());
+    }
+
+    #[test]
+    fn a_step_back_out_of_a_missing_folder_leaves_it() {
+        let here = std::fs::canonicalize(".").unwrap();
+        let trail = follow(Path::new("no-such-folder/../src/lib.rs"));
+        assert_eq!(trail.end, Some(here.join("src").join("lib.rs")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_is_followed_through_as_many_links_as_linux_allows_and_no_more() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        for n in 1..=41 {
+            let target = format!("l{}", n - 1);
+            std::os::unix::fs::symlink(target, dir.join(format!("l{n}"))).unwrap();
+        }
+        // `l0` does not exist, and is where the chain ends all the same.
+        let trail = follow(&dir.join("l40"));
+        assert_eq!(trail.end, Some(dir.join("l0")));
+        assert_eq!(trail.links.len(), 40);
+        assert_eq!(trail.links[0], dir.join("l40"));
+        assert_eq!(follow(&dir.join("l41")).end, None);
+    }
     use std::fs;
     use tempfile::tempdir;
 
