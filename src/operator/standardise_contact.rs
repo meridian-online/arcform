@@ -166,7 +166,7 @@ fn name_parts(raw: Option<&str>) -> Vec<duckdb::types::Value> {
         return vec![duckdb::types::Value::Null; NAME_PARTS.len()];
     };
     vec![
-        text(name.honorific_prefix().map(one_case_title)),
+        text(name.honorific_prefix().map(one_way_title)),
         text(name.given_name()),
         text(name.middle_name()),
         text(Some(name.surname())),
@@ -181,21 +181,26 @@ fn name_parts(raw: Option<&str>) -> Vec<duckdb::types::Value> {
     ]
 }
 
-/// `title` with each abbreviation in capitals or small letters, such as `DR.` or `PFC.`,
-/// written as the crate writes it without the full stop: `Dr.` and `PFC`. The crate keeps
-/// a title with a full stop as it came, which would give one title two spellings.
-fn one_case_title(title: &str) -> String {
+/// `title` with each abbreviation ending in a full stop, such as `DR.`, `Pfc.` or `revd.`,
+/// written as the crate writes it without one: `Dr.`, `PFC` and `Rev.`. The crate keeps a
+/// title with a full stop as it came, which would give one title several spellings. A word
+/// with capitals inside it, such as `LtCol.` or `H.E.`, stays as it is.
+fn one_way_title(title: &str) -> String {
     let word = |word: &str| match word.strip_suffix('.') {
         Some(letters)
             if letters.len() > 1
                 && letters.chars().all(|c| c.is_ascii_alphabetic())
-                && (letters == letters.to_ascii_uppercase()
-                    || letters == letters.to_ascii_lowercase()) =>
+                && (letters[1..] == letters[1..].to_ascii_uppercase()
+                    || letters[1..] == letters[1..].to_ascii_lowercase()) =>
         {
-            let bare = letters.to_ascii_uppercase();
+            let bare = format!(
+                "{}{}",
+                letters[..1].to_ascii_uppercase(),
+                letters[1..].to_ascii_lowercase()
+            );
             human_name::Name::parse(&format!("{bare} Jane Smith"))
                 .and_then(|name| name.honorific_prefix().map(str::to_string))
-                .unwrap_or_else(|| format!("{}{}.", &bare[..1], bare[1..].to_ascii_lowercase()))
+                .unwrap_or_else(|| format!("{bare}."))
         }
         _ => word.to_string(),
     };
@@ -456,12 +461,17 @@ mod tests {
             ("H.E.", "H.E."),
             ("Miss", "Miss"),
         ] {
-            assert_eq!(one_case_title(given), written);
+            assert_eq!(one_way_title(given), written);
         }
         for (dotted, bare) in [
             ("PFC. JOHN SMITH", "PFC JOHN SMITH"),
             ("DR. JOHN SMITH", "DR JOHN SMITH"),
             ("COL. JOHN SMITH", "COL JOHN SMITH"),
+            ("Pfc. John Smith", "Pfc John Smith"),
+            ("PFC. John Smith", "Pfc John Smith"),
+            ("Revd. John Smith", "Revd John Smith"),
+            ("CPT. JOHN SMITH", "Cpt John Smith"),
+            ("MAJGEN. JOHN SMITH", "MAJGEN JOHN SMITH"),
         ] {
             assert_eq!(
                 shown(name_parts(Some(dotted))),
