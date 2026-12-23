@@ -81,6 +81,11 @@ encoding_rs = "0.8"
 # encryption (AES-256-SIV) for DuckDB table columns (Apache-2.0 OR MIT). Pure Rust;
 # deterministic so repeated runs produce identical bytes.
 aes-siv = { version = "0.8", default-features = false, features = ["alloc"] }
+# `standardise_contact@1`: people's names split into their parts (Apache-2.0), and phone
+# numbers read and written by each country's numbering plan, whose metadata the crate
+# carries (Apache-2.0). Both pure Rust.
+human_name = "2"
+phonenumber = "0.3"
 humantime = "2"
 # The ureq-backed HTTP ingress path: the `http_fetch` + `html_link_discover`
 # operators and the `fresh` precondition's remote HEAD probe (blocking, http/https,
@@ -129,6 +134,10 @@ opendal = { version = "0.58", features = ["services-http", "services-s3", "servi
 opendal-http-transport-reqwest = { version = "0.58", optional = true }
 reqwest = { version = "0.13", default-features = false, optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal"], optional = true }
+# `parse_international_address@1`: libpostal's C source and its bindings, linked
+# statically (MIT, bindings Apache-2.0 OR MIT). Pinned exact because the model the
+# `libpostal` asset pack downloads is read by this version of the library.
+libpostal-sys = { version = "=0.1.1", optional = true }
 # The spec write path's span source: format-preserving YAML feature extraction on
 # tree-sitter node byte-spans (`src/edit.rs` splices raw bytes at those spans and
 # never re-serialises, which is how a hand-authored spec survives a machine edit).
@@ -182,11 +191,15 @@ opendal = ["dep:opendal", "dep:opendal-http-transport-reqwest", "dep:reqwest", "
 # because the entry point is an `arc mcp` subcommand. Deliberately dependency-free —
 # it speaks JSON-RPC 2.0 over stdio with the `serde_json` already in the graph.
 mcp = ["cli"]
+# Running `parse_international_address@1`. Off by default because it compiles libpostal's C
+# source, which needs `make` and a C compiler; release binaries turn it on. Without it the
+# operator is still validated and described, as above.
+libpostal = ["dep:libpostal-sys"]
 # Compile DuckDB into the binary instead of linking the system libduckdb, with the
 # parquet, json and ICU extensions the official library carries: arc reads parquet
 # in-process, and the plain `bundled` build leaves all three out. ICU gives time-zone
 # functions such as `AT TIME ZONE` without an `INSTALL icu`.
-# Release binaries are built with `--features mcp,bundled-duckdb,opendal`. Off by default: a
+# Release binaries are built with `--features mcp,bundled-duckdb,opendal,libpostal`. Off by default: a
 # cold build compiles DuckDB's C++ and takes tens of minutes, so everyday development
 # links the system library through `DUCKDB_LIB_DIR`.
 bundled-duckdb = ["duckdb/bundled", "duckdb/parquet", "duckdb/json", "duckdb/bundled-icu"]
