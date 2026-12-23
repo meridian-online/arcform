@@ -138,6 +138,26 @@ mod tests {
     fn a_password_in_the_address_is_refused_and_not_repeated() {
         let said = refusal("from: a.csv\nto: ftp://sam:hunter2@files.example/a.csv");
         assert!(!said.contains("hunter2"), "{said}");
+
+        // The same by the check a step goes through when it is recorded, which reads the
+        // schema first.
+        for (op, key, address) in [
+            ("opendal_put", "to", "ftp://sam:hunter2@files.example/out/"),
+            (
+                "opendal_put",
+                "to",
+                "https://sam:hunter2@files.example/a.csv",
+            ),
+            ("opendal_list", "from", "https://sam:hunter2@files.example/"),
+        ] {
+            let mut with = serde_json::json!({ "from": "a.csv", "to": "b.csv" });
+            with[key] = address.into();
+            let checked = crate::operator::check_with_full(op, &with).unwrap();
+            assert!(!checked.valid, "{op} admits {address}");
+            for fault in checked.faults {
+                assert!(!fault.message.contains("hunter2"), "{}", fault.message);
+            }
+        }
         assert!(said.contains("credential"), "{said}");
     }
 

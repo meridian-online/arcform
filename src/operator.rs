@@ -715,11 +715,6 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         }
     });
 
-    // What `store::parse_place` admits, as far as a pattern can say it.
-    let schemes = crate::storage::STORE_SCHEMES.join("|");
-    let store_url = format!("^({schemes})://.");
-    let store_file_url = format!("^({schemes})://[^/]+/(.*[^/])$");
-
     let schema = match op_name {
         "parquet_export" => object(
             json!({
@@ -769,7 +764,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         ),
         "opendal_list" => object(
             json!({
-                "from": { "type": "string", "pattern": store_url, "description": "Where to look, as `opendal_fetch` addresses a store. In a bucket, the path is the start of a key: `s3://bucket/raw/2026-` lists every key starting so, and a folder ends in `/`. On a file server or HDFS it is a folder. `http://` and `https://` have no listing." },
+                "from": { "type": "string", "examples": ["s3://example-bucket/raw/2026-"], "description": "Where to look, as `opendal_fetch` addresses a store. In a bucket, the path is the start of a key: `s3://bucket/raw/2026-` lists every key starting so, and a folder ends in `/`. On a file server or HDFS it is a folder. `http://` and `https://` have no listing." },
                 "to": { "type": "string", "description": "The Parquet file to write, relative to the protocol directory: one row per file, with its `uri`, `path`, `name`, `size` in bytes, `last_modified` and `etag`. A column the store does not report is null." },
                 "recursive": { "type": "boolean", "default": true, "description": "Whether to list the files in the folders below too." },
                 "credential": store_credential_schema(false)
@@ -779,7 +774,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         "opendal_put" => object(
             json!({
                 "from": { "type": "string", "description": "The file to copy, relative to the protocol directory. It is sent byte for byte." },
-                "to": { "type": "string", "pattern": store_file_url, "description": "Where to put it, as `opendal_fetch` addresses a store: a file, not a folder. A file already there is replaced, and missing folders are made. `http://` and `https://` cannot be written to." },
+                "to": { "type": "string", "examples": ["s3://example-bucket/published/breweries.parquet"], "description": "Where to put it, as `opendal_fetch` addresses a store: a file, not a folder. A file already there is replaced, and missing folders are made. `http://` and `https://` cannot be written to." },
                 "credential": store_credential_schema(false)
             }),
             &["from", "to"],
@@ -1481,6 +1476,7 @@ const IGNORED_KEYWORDS: &[&str] = &[
     "title",
     "description",
     "default",
+    "examples",
     "x-at-most",
     "x-at-most-one-of",
     "x-ends",
@@ -3749,6 +3745,12 @@ mod with_schema_tests {
                 .cloned()
                 .expect("an empty enum admits nothing");
         }
+        // An address whose rules only the operator's own configuration states. A pattern
+        // would have the schema check refuse a bad one first, and quote it back with any
+        // password it holds.
+        if let Some(example) = prop["examples"].get(0) {
+            return example.clone();
+        }
         match prop["type"].as_str() {
             Some("string") => {
                 let candidates = [
@@ -3759,7 +3761,6 @@ mod with_schema_tests {
                     "https://probe.example/".to_string(),
                     format!("probe.{key}"),
                     format!("./probe_{key}"),
-                    format!("s3://probe-bucket/probe_{key}"),
                 ];
                 let Some(pattern) = prop["pattern"].as_str() else {
                     return json!(candidates[0]);
