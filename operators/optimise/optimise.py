@@ -43,6 +43,8 @@ TYPES = ("binary", "continuous", "integer")
 VALUE = "value"
 # HiGHS reads a coefficient this small or smaller as 0 (its `small_matrix_value`).
 NEGLIGIBLE = 1e-9
+# How many times the smallest quadratic square the largest may be.
+WIDEST = 1e12
 
 
 class Refusal(Exception):
@@ -384,16 +386,19 @@ def _solve(np, o, cost, lower, upper, whole, row_lower, row_upper, matrix, hessi
         return np.concatenate([[0], np.cumsum(counts)]).astype(np.int32)
 
     n = len(cost)
-    # HiGHS stops within fixed tolerances of the best objective, so one whose numbers are
-    # all small, such as a covariance matrix of daily returns, would count any solution as
-    # best. Doubling it until its largest number is near 1 moves no solution.
-    largest = max((abs(a) for a in (hessian.values() if hessian else cost)), default=0.0)
-    scale = 2.0 ** -min(0, math.frexp(largest)[1]) if largest else 1.0
+    # HiGHS stops within fixed tolerances of the best objective, so numbers much below 1,
+    # such as a covariance matrix of daily returns, are lost in them. Doubling the whole
+    # objective until they are not moves no solution. In a quadratic one it is the smallest
+    # square that must stand clear, or the variables of the small ones are split wrongly.
+    squares = [abs(a) for (r, c), a in hessian.items() if r == c]
+    if squares and max(squares) > WIDEST * min(squares):
+        raise Refusal(f"the quadratic terms of a variable with itself run from {min(squares) / 2:g} "
+                      f"to {max(squares) / 2:g}, too far apart to solve closely; state the "
+                      "variables in other units")
+    size = min(squares) if squares else max(map(abs, cost), default=0.0)
+    scale = 2.0 ** -min(0, math.frexp(size)[1]) if size else 1.0
     cost = [a * scale for a in cost]
     hessian = {at: a * scale for at, a in hessian.items()}
-    if any(r == c and abs(a) <= NEGLIGIBLE for (r, c), a in hessian.items()):
-        raise Refusal("the quadratic terms are too far apart in size for HiGHS, which would read "
-                      "the smallest as 0; state the variables in other units")
 
     def solver(cost):
         h = highspy.Highs()

@@ -200,6 +200,14 @@ class EndToEnd(unittest.TestCase):
                 curve(("a", "a", size), ("b", "b", 3 * size)))
             self.near(plan, {"a": 0.75, "b": 0.25})
             self.assertAlmostEqual(summary["objective"] / size, 0.75, places=5)
+        # Nor does a third variable that varies far more pull that split off.
+        for size in (1e-3, 1e-6, 1e-7, 1e-8, 1e-11):
+            plan, _ = self.solve(
+                "minimise", variables(x=(0, *REAL), a=(0, *REAL), b=(0, *REAL)),
+                limits(all=(1, {"x": 1, "a": 1, "b": 1}, 1)),
+                curve(("x", "x", 1.0), ("a", "a", size), ("b", "b", 3 * size)))
+            self.near(plan, {"x": 0.75 * size / (1 + 0.75 * size),
+                             "a": 0.75 / (1 + 0.75 * size), "b": 0.25 / (1 + 0.75 * size)})
         for problem in (WYNDOR, FACTORIES):
             held, rows = problem
             best, whole = self.solve("maximise", held, rows)
@@ -274,8 +282,8 @@ class EndToEnd(unittest.TestCase):
             ("coefficient of 1e15", ("minimise", real, limits(r=(None, {"x": 1e16}, 1)))),
             ("5e-10 of variable 'x' in constraint 'r'",
              ("minimise", real, limits(r=(1, {"x": 5e-10}, None)))),
-            ("too far apart in size", ("minimise", real, None, curve(("x", "x", 1.0),
-                                                                     ("y", "y", 1e-10)))),
+            ("from 1e-13 to 1, too far apart", ("minimise", real, None, curve(
+                ("x", "x", 1.0), ("y", "y", 1e-13)))),
             ("not convex", ("minimise", real, None, curve(("x", "x", -1.0)))),
             ("not convex", ("minimise", real, None, curve(("x", "x", 1.0), ("x", "y", 3.0),
                                                           ("y", "y", 1.0)))),
