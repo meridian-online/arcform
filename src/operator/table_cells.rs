@@ -115,6 +115,14 @@ pub(crate) fn write_beside(
     done
 }
 
+/// The scale in a `DECIMAL(18,2)`, as `DESCRIBE` names it.
+#[cfg(any(feature = "file-writers", feature = "http-fetch"))]
+fn scale_of(duckdb_type: &str) -> &str {
+    duckdb_type
+        .rsplit_once(',')
+        .map_or("0", |(_, scale)| scale.trim_end_matches(')').trim())
+}
+
 /// The kind `duckdb_type`, as `DESCRIBE` names it, is read as, or `None` for one
 /// neither format can hold.
 #[cfg(any(feature = "file-writers", feature = "http-fetch"))]
@@ -227,12 +235,13 @@ fn cell_sql(column: &Column) -> String {
             "holds a whole number past 2^53, which would lose its last digits",
         ),
         // Compared by its digits: cast straight back, a double is multiplied up to the
-        // column's scale, which alone changes 16400.1 in a DECIMAL(36,12). Both sides of
-        // a missing value are missing, and count as the same.
+        // column's scale, which alone changes 16400.1 in a DECIMAL(36,12). At the widest
+        // precision, since DuckDB reads `1e-05` into no type without whole digits. Both
+        // sides of a missing value are missing, and count as the same.
         Kind::Number if column.duckdb_type.starts_with("DECIMAL") => (
             format!(
-                "TRY_CAST(CAST(CAST({c} AS DOUBLE) AS VARCHAR) AS {}) IS NOT DISTINCT FROM {c}",
-                column.duckdb_type
+                "TRY_CAST(CAST(CAST({c} AS DOUBLE) AS VARCHAR) AS DECIMAL(38,{})) IS NOT DISTINCT FROM {c}",
+                scale_of(&column.duckdb_type)
             ),
             format!("CAST({c} AS DOUBLE)"),
             "holds a decimal with more digits than a double keeps",
@@ -320,7 +329,8 @@ mod tests {
     fn a_short_decimal_is_read_at_any_scale() {
         let (_, rows) = read(
             "SELECT 16400.1::DECIMAL(36,12) AS a, 0.7::DECIMAL(38,20) AS b, \
-             100000000000000000000::DECIMAL(38,2) AS c, NULL::DECIMAL(38,20) AS d",
+             100000000000000000000::DECIMAL(38,2) AS c, NULL::DECIMAL(38,20) AS d, \
+             0.00001::DECIMAL(5,5) AS e, 1.61::DECIMAL(36,20) AS f",
         )
         .unwrap();
         assert_eq!(
@@ -329,7 +339,9 @@ mod tests {
                 Cell::Number(16400.1),
                 Cell::Number(0.7),
                 Cell::Number(1e20),
-                Cell::Missing
+                Cell::Missing,
+                Cell::Number(0.00001),
+                Cell::Number(1.61)
             ]
         );
     }
