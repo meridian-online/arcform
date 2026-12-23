@@ -280,13 +280,7 @@ mod api {
                 .collect();
             let id_of = |sheet: &Json| sheet["sheetId"].as_i64().unwrap_or(0);
             let Some(sheet) = sheets.iter().find(|sheet| sheet["title"] == title) else {
-                let new = sheets.iter().map(|sheet| id_of(sheet)).max().unwrap_or(0);
-                // Google's ids are 31-bit, and it picks them at random. An id of 0 asks
-                // it to pick, so the requests after this one would name no sheet.
-                let new = (0..i64::from(i32::MAX))
-                    .map(|step| (new + step) % i64::from(i32::MAX) + 1)
-                    .find(|new| sheets.iter().all(|sheet| id_of(sheet) != *new))
-                    .unwrap_or_default();
+                let new = free_sheet_id(|new| sheets.iter().any(|sheet| id_of(sheet) == new))?;
                 let add = json!({ "addSheet": { "properties": {
                     "sheetId": new,
                     "title": title,
@@ -376,6 +370,23 @@ mod api {
             })?;
             send(&mut pending)?;
             Ok(rows)
+        }
+    }
+
+    /// An id for a new sheet, picked at random from the 31 bits Google's ids have, as
+    /// Google picks its own, so that runs adding sheets at once do not pick the same one.
+    fn free_sheet_id(taken: impl Fn(i64) -> bool) -> Result<i64> {
+        let random = ring::rand::SystemRandom::new();
+        loop {
+            let bytes: [u8; 4] = ring::rand::generate(&random)
+                .map_err(|_| failed(NAME, "no random number for the new sheet's id"))?
+                .expose();
+            let new = i64::from(u32::from_le_bytes(bytes) >> 1);
+            // An id of 0 asks Google to pick, so the requests after this one would
+            // name no sheet.
+            if new != 0 && !taken(new) {
+                return Ok(new);
+            }
         }
     }
 
