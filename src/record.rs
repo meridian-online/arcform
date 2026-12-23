@@ -9599,15 +9599,15 @@ pub(crate) fn catalogue_listing_text() -> Vec<(&'static str, &'static str)> {
 /// counted by [`duckdb_statement_count`]; and, from [`Statement::parse`], a
 /// DuckDB library that gives no tree.
 pub(crate) fn recognise(sql: &str) -> Result<serde_json::Value> {
-    Ok(match read_as_operation(sql)? {
-        Some((operation, (on, reads, arguments))) => {
+    Ok(match recognise_statement(sql, &|| false)? {
+        Some(read) => {
             let mut answer = serde_json::json!({
-                "operation": operation,
-                "on": on,
-                "arguments": arguments,
+                "operation": read.long_name,
+                "on": read.on,
+                "arguments": read.arguments,
             });
-            if !reads.is_empty() {
-                answer["reads"] = reads.into();
+            if !read.reads.is_empty() {
+                answer["reads"] = read.reads.into();
             }
             answer
         }
@@ -9615,18 +9615,70 @@ pub(crate) fn recognise(sql: &str) -> Result<serde_json::Value> {
     })
 }
 
+/// The operation a SQL statement is read as, as [`recognise_statement`] gives
+/// it: the values an [`OperationRequest`] for the same step takes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecognisedOperation {
+    /// The operation's long name, as `arc operation list` lists it.
+    pub long_name: &'static str,
+    /// The table the operation is applied to.
+    pub on: String,
+    /// The tables it reads in its other roles, by role; empty when it reads
+    /// none beside `on`.
+    pub reads: serde_json::Map<String, serde_json::Value>,
+    /// Its arguments, each as typed in the statement.
+    pub arguments: serde_json::Map<String, serde_json::Value>,
+}
+
+/// **The operation arc reads `sql` as**, or `None` when arc reads it as none:
+/// the answer `arc sql recognise` prints, for a caller that asks often and
+/// would otherwise start `arc` for each statement.
+///
+/// The statement is parsed on in-memory DuckDB databases opened for the call
+/// and closed before it returns. Nothing in it is bound or run, and no file is
+/// read or written.
+///
+/// `stopped` is asked between parses, of which a long statement can take many,
+/// so a caller whose text has moved on can end the call early. Once it answers
+/// `true` it must go on doing so.
+///
+/// # Errors
+///
+/// Text DuckDB cannot parse as a statement, an empty text and a comment alone
+/// among it; text holding more than one statement; a linked DuckDB that gives
+/// no parse tree; and a call `stopped` ended.
+pub fn recognise_statement(
+    sql: &str,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Option<RecognisedOperation>> {
+    let read = read_as_operation_with_catalogue(sql, CATALOGUE, stopped)?;
+    Ok(
+        read.map(|(long_name, (on, reads, arguments))| RecognisedOperation {
+            long_name,
+            on,
+            reads,
+            arguments,
+        }),
+    )
+}
+
 /// The operation `sql` is read as, by its long name, with the [`Reading`] —
 /// the table, the other reads and the arguments — or `None` when it is read as
 /// none. The one reading [`recognise`] answers from and [`record_sql`] records
 /// on, refused as [`recognise`] describes.
 fn read_as_operation(sql: &str) -> Result<Option<(&'static str, Reading)>> {
-    read_as_operation_with_catalogue(sql, CATALOGUE)
+    read_as_operation_with_catalogue(sql, CATALOGUE, &|| false)
 }
 
 fn read_as_operation_with_catalogue(
     sql: &str,
     catalogue: &[Operation],
+    stopped: &dyn Fn() -> bool,
 ) -> Result<Option<(&'static str, Reading)>> {
+    let ended = || refused("the reading of the statement was stopped".to_string());
+    if stopped() {
+        return Err(ended());
+    }
     match duckdb_statement_count(sql) {
         1 => {}
         0 => {
@@ -9642,7 +9694,7 @@ fn read_as_operation_with_catalogue(
             )));
         }
     }
-    let statement = Statement::parse(sql)?;
+    let statement = Statement::parse(sql, stopped)?;
     for op in catalogue {
         let Some(recognised) = op.recognised else {
             continue;
@@ -9650,6 +9702,11 @@ fn read_as_operation_with_catalogue(
         if let Some(reading) = recognised(&statement) {
             return Ok(Some((op.long_name, reading)));
         }
+    }
+    // A stopped statement reads as nothing (`Statement::reads_as`), which is
+    // not the answer that it is no operation.
+    if stopped() {
+        return Err(ended());
     }
     Ok(None)
 }
@@ -9664,7 +9721,7 @@ fn read_as_operation_with_catalogue(
 /// serialize — each that is not a `SELECT` — gives an error in its place, and so
 /// does text it cannot parse; a tree with no node is read as no operation, so
 /// a reader needs no arm for either.
-struct Statement {
+struct Statement<'a> {
     /// The statement as typed.
     text: String,
     /// DuckDB's tree of `text`.
@@ -9673,13 +9730,15 @@ struct Statement {
     shape: serde_json::Value,
     /// The in-memory database `tree` was asked on.
     con: duckdb::Connection,
+    /// Whether the caller has stopped waiting for the reading.
+    stopped: &'a dyn Fn() -> bool,
 }
 
-impl Statement {
+impl<'a> Statement<'a> {
     /// `text` and DuckDB's tree of it. Refused when the library gives no tree,
     /// as one with no `json_serialize_sql` does: reading no tree as no operation
     /// would read each filter as a statement arc holds none of.
-    fn parse(text: &str) -> Result<Statement> {
+    fn parse(text: &str, stopped: &'a dyn Fn() -> bool) -> Result<Statement<'a>> {
         let refused_by = |reason: String| {
             Error::Io(std::io::Error::other(format!(
                 "the DuckDB library arc is linked with {reason}, so arc cannot read the statement"
@@ -9697,6 +9756,7 @@ impl Statement {
             shape: unlocated(&tree),
             tree,
             con,
+            stopped,
         })
     }
 
@@ -9704,9 +9764,11 @@ impl Statement {
     /// this one with each node's location left out ([`unlocated`]), since a
     /// location says where a node is written and not what it is. A text DuckDB cannot
     /// parse, or does not serialize, gives an error in place of a tree, which
-    /// is not this statement's.
+    /// is not this statement's. Once the caller has stopped the reading, no text
+    /// is parsed and none reads as it.
     fn reads_as(&self, text: &str) -> bool {
-        tree(&self.con, text).is_some_and(|tree| unlocated(&tree) == self.shape)
+        !(self.stopped)()
+            && tree(&self.con, text).is_some_and(|tree| unlocated(&tree) == self.shape)
     }
 }
 
@@ -11744,7 +11806,7 @@ fn rewritten_contents_with_catalogue(
     };
     if let Some(candidate) = candidate
         && let Some((long_name, (on, reads, arguments))) =
-            read_as_operation_with_catalogue(candidate, catalogue)?
+            read_as_operation_with_catalogue(candidate, catalogue, &|| false)?
     {
         let op = catalogue
             .iter()
