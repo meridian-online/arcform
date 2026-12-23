@@ -105,7 +105,7 @@ Over MCP:
 
 ## 4. A shell command, last
 
-Only when no operation, SQL step or operator can do the work: a tool arc has no operator for, such as zipping the exported files, or printing a file to the terminal (almanac's `show`). No record verb writes a command step; append it to the spec as YAML, with its own `- ` line indented to match the other steps.
+Only when no operation, SQL step or operator can do the work: a tool arc has no operator for, such as making a Word document from Markdown, or printing a file to the terminal (almanac's `show`). No record verb writes a command step; append it to the spec as YAML, with its own `- ` line indented to match the other steps.
 
 | Step | CLI | MCP |
 | --- | --- | --- |
@@ -114,5 +114,5 @@ Only when no operation, SQL step or operator can do the work: a tool arc has no 
 Give it a `description:`, and declare what it reads (`depends_on:`) and writes (`produces:`), because arc cannot see either. Keep the command to one short line. It runs on arc's own shell, a bash-compatible shell built into arc, not the machine's `sh`, so it behaves the same wherever the Protocol runs. Before step 1, `arc run` refuses any line that does not parse or that calls a program outside the core set (allowed shell builtins, `arc run`, and the 11 file/path utilities `basename`, `cat`, `cp`, `dirname`, `head`, `ln`, `mkdir`, `mv`, `rm`, `tail`, `touch`) unless the step declares that binary in a `tool:` precondition; lifecycle hooks may call only the core set. Without a precondition a command step runs on every run; adding a `tool:` precondition lets the step skip when its command, outputs and tool identity are unchanged, so pair it with `- command: "false"` when the step must run on every run. Try the line first with `arc shell -c '<line>'`, which runs it on the same shell without manifest restrictions.
 
 ```json tool=protocol_edit
-{"edit": "append", "path": "steps", "item": "  - name: bundle_outputs\n    description: Zip the exported file for the user to send\n    command: zip -qj build/outputs.zip build/sales.parquet\n    depends_on: [build/sales.parquet]\n    produces: [build/outputs.zip]\n    preconditions:\n      - tool: { name: zip, contents: true }\n", "dir": "/Users/me/work/monthly_sales"}
+{"edit": "append", "path": "steps", "item": "  - name: readme_as_word\n    description: Make a Word copy of the README for the user to send\n    command: pandoc -o build/readme.docx README.md\n    depends_on: [README.md]\n    produces: [build/readme.docx]\n    preconditions:\n      - tool: { name: pandoc, contents: true }\n", "dir": "/Users/me/work/monthly_sales"}
 ```
