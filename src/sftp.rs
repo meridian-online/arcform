@@ -16,7 +16,7 @@ use russh::keys::{
     Algorithm, EcdsaCurve, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
 };
 use russh_sftp::client::SftpSession;
-use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::client::error;
 use russh_sftp::protocol::StatusCode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -210,9 +210,9 @@ pub(crate) async fn rename_over(server: &mut impl FileNames, part: &str, path: &
     })
 }
 
-fn sftp_undone(e: SftpError) -> Undone {
+fn sftp_undone(e: error::Error) -> Undone {
     match e {
-        SftpError::Status(_) => Undone::Refused(sftp_said(e)),
+        error::Error::Status(_) => Undone::Refused(sftp_said(e)),
         _ => Undone::Unknown(sftp_said(e)),
     }
 }
@@ -227,7 +227,7 @@ impl FileNames for &SftpSession {
     async fn is_folder(&mut self, path: &str) -> Result<bool, Undone> {
         match self.metadata(path).await {
             Ok(there) => Ok(there.is_dir()),
-            Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => Ok(false),
+            Err(error::Error::Status(s)) if s.status_code == StatusCode::NoSuchFile => Ok(false),
             Err(e) => Err(sftp_undone(e)),
         }
     }
@@ -237,9 +237,9 @@ impl FileNames for &SftpSession {
     }
 }
 
-fn sftp_said(e: SftpError) -> String {
+fn sftp_said(e: error::Error) -> String {
     match e {
-        SftpError::Status(s) if s.error_message.is_empty() => s.status_code.to_string(),
+        error::Error::Status(s) if s.error_message.is_empty() => s.status_code.to_string(),
         other => other.to_string(),
     }
 }
@@ -419,7 +419,7 @@ impl Sftp {
                         Ok(target) if !target.is_dir() => attributes = target,
                         Ok(_) => continue,
                         // A link to nothing holds nothing to fetch.
-                        Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
+                        Err(error::Error::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
                             continue;
                         }
                         Err(e) => return Err(format!("{path}: {}", sftp_said(e))),
