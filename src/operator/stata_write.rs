@@ -86,7 +86,7 @@ impl Operator for StataWrite {
         let conn = crate::scratch_duckdb::open(ctx.db_path)
             .map_err(|e| failed(NAME, format!("open db {}: {e}", ctx.db_path.display())))?;
         let frame = writer::frame(&conn, &cfg.input)?;
-        let dest = ready_dest(NAME, ctx.dir, &cfg.dest)?;
+        let dest = ready_dest(NAME, "dest", ctx.dir, &cfg.dest)?;
         write_beside(NAME, &dest, |part| {
             polars_readstat_rs::stata::writer::StataWriter::new(part)
                 .write_df(&frame)

@@ -22,7 +22,7 @@ From a checkout of this repository, with `make` and C and C++ compilers installe
 cargo build --release --locked --features mcp,bundled-duckdb,opendal,libpostal
 ```
 
-The `mcp`, `opendal` and `libpostal` features (which add `arc mcp`, `opendal_fetch`, `arc storage ls`, and `parse_international_address`) are off by default, and `bundled-duckdb` compiles DuckDB into `arc` so the build needs no DuckDB library. To run `parse_international_address` in an arc installed with `cargo install`, add `libpostal` to the features; it needs `make` and a C compiler, and with GCC 14 or later `CFLAGS=-Wno-incompatible-pointer-types` in the environment.
+The `mcp`, `opendal` and `libpostal` features (which add `arc mcp`, the `opendal_fetch`, `opendal_list` and `opendal_put` operators, `arc storage ls`, and `parse_international_address`) are off by default, and `bundled-duckdb` compiles DuckDB into `arc` so the build needs no DuckDB library. To run `parse_international_address` in an arc installed with `cargo install`, add `libpostal` to the features; it needs `make` and a C compiler, and with GCC 14 or later `CFLAGS=-Wno-incompatible-pointer-types` in the environment.
 
 What arc needs beside it:
 
