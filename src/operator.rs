@@ -10952,7 +10952,6 @@ struct ForecastConfig {
     /// The Parquet of known values (a `reads` asset).
     input: String,
     /// The column naming each row's series; the whole table is one series when unset.
-    #[serde(default)]
     series: Option<String>,
     /// The date, timestamp or integer column that orders a series.
     time: String,
@@ -10961,13 +10960,10 @@ struct ForecastConfig {
     /// How many periods to forecast.
     horizon: u64,
     /// One of [`FORECAST_MODELS`]; the script's default when unset.
-    #[serde(default)]
     model: Option<String>,
     /// Periods in a season; read from the time step by the script when unset.
-    #[serde(default)]
     season_length: Option<u64>,
     /// Prediction interval percentages; [`FORECAST_LEVELS`] when unset.
-    #[serde(default)]
     levels: Option<Vec<u64>>,
     /// The forecasts Parquet (a `produces` asset).
     out: String,
@@ -11131,23 +11127,16 @@ struct RecommendConfig {
     item: String,
     rating: String,
     /// One of [`RECOMMEND_ALGORITHMS`]; the script's default when unset.
-    #[serde(default)]
     algorithm: Option<String>,
-    #[serde(default)]
     factors: Option<u64>,
-    #[serde(default)]
     epochs: Option<u64>,
-    #[serde(default)]
     seed: Option<u64>,
-    #[serde(default)]
     top_n: Option<u64>,
     /// The top items for each user (a `produces` asset).
     out: String,
     /// The pairs to predict a rating for (a `reads` asset); every unrated pair when unset.
-    #[serde(default)]
     pairs: Option<String>,
     /// The predicted ratings (a `produces` asset); not written when unset.
-    #[serde(default)]
     predictions: Option<String>,
 }
 
