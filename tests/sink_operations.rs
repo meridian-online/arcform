@@ -1023,9 +1023,11 @@ fn live_write_feed_writes_rss_and_atom_items_that_read_back() {
         all.extend(more.as_object().unwrap().clone());
         Value::Object(all)
     };
-    for format in ["rss", "atom"] {
-        let arguments = with(json!({ "path": "out/feed.xml", "format": format }));
-        let previewed = preview(&protocol, "webbed", "write-feed", &arguments);
+    for format in [
+        json!({ "path": "out/feed.xml", "format": "rss" }),
+        json!({ "path": "out/feed.xml", "format": "atom", "author": "The desk" }),
+    ] {
+        let previewed = preview(&protocol, "webbed", "write-feed", &with(format));
         assert!(
             previewed.contains("Fish &amp; &lt;chips&gt;"),
             "{previewed}"
