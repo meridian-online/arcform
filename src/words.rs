@@ -966,6 +966,8 @@ mod tests {
         let expected_operators = [
             ("http_fetch", Stage::Connect),
             ("opendal_fetch", Stage::Connect),
+            ("opendal_list", Stage::Connect),
+            ("opendal_put", Stage::Publish),
             ("dlt", Stage::Connect),
             ("archive_extract", Stage::Connect),
             ("uv", Stage::Shape),

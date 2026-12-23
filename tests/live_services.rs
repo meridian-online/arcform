@@ -1,6 +1,6 @@
 //! Protocols run against real services, through the real `arc` binary: PostgreSQL, MySQL,
-//! MongoDB, an S3-compatible store, FTP and SFTP servers, and an HTTP server that echoes
-//! what it is sent.
+//! MongoDB, an S3-compatible store, an Azure Blob emulator, HDFS, FTP and SFTP servers, and
+//! an HTTP server that echoes what it is sent.
 //!
 //! `scripts/test-services.sh up` starts them in Docker at the addresses in
 //! `tests/services/services.env`, which these tests read too. Each test is `#[ignore]`d with
@@ -8,9 +8,8 @@
 //! `services` job starts them and runs every one. Asked to run with its service missing, a
 //! test fails rather than returning early.
 //!
-//! arc attaches PostgreSQL and MySQL, and reads and writes S3 and HTTP, itself. It has no
-//! operator for MongoDB, FTP or SFTP, so those tests reach the service the way a Protocol
-//! can today, from a `uv@1` step or a `command:`.
+//! arc reaches each of them itself save MongoDB, which it has no operator for, so that test
+//! goes through a `uv@1` step. FTP and SFTP are reached from a `command:` as well.
 //!
 //! The services outlive a test run, so every test names what it writes with [`unique`].
 
@@ -94,15 +93,28 @@ impl Protocol {
         std::fs::read_to_string(self.path(path)).unwrap()
     }
 
-    /// `arc <args>` in the Protocol's folder, which must succeed; its standard output.
-    fn arc(&self, args: &[&str]) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+    fn spawn(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_arc"))
             .current_dir(self.path(""))
             .args(args)
             .env("ARCFORM_DB_DIR", self.root.path().join("arc-db"))
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .output()
-            .expect("spawn arc");
+            .expect("spawn arc")
+    }
+
+    /// `arc run --publish`, which must fail; everything it printed.
+    fn run_fails(&self) -> String {
+        let out = self.spawn(&["run", "--publish"]);
+        let said = common::strip_ansi(&String::from_utf8_lossy(&out.stdout))
+            + &common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success(), "the run succeeded:\n{said}");
+        said
+    }
+
+    /// `arc <args>` in the Protocol's folder, which must succeed; its standard output.
+    fn arc(&self, args: &[&str]) -> String {
+        let out = self.spawn(args);
         let stdout = common::strip_ansi(&String::from_utf8_lossy(&out.stdout));
         assert!(
             out.status.success(),
@@ -416,7 +428,318 @@ steps:
 }
 
 // ---------------------------------------------------------------------------------------
-// File servers
+// Every store: put, list and fetch
+// ---------------------------------------------------------------------------------------
+
+/// Sends three files to `base` with `opendal_put@1`, lists them with `opendal_list@1` and
+/// takes them back with `opendal_fetch@1`: a small one, an empty one in a folder of its
+/// own, and one large enough to go in parts. A second run sends a changed small file over
+/// the first. `credential` is the YAML of the steps' `credential:` block, and `env` what
+/// its variables hold; none of the values in `secrets` may reach a run log.
+fn a_store_takes_lists_and_gives_back(
+    base: &str,
+    credential: &str,
+    env: &[(&'static str, String)],
+    secrets: &[String],
+) {
+    let folder = format!("{base}/{}", unique("put"));
+    let step = |name: &str, op: &str, from: &str, to: &str, more: &str| {
+        format!(
+            "  - name: {name}\n    op: {op}@1\n    with:\n      from: {from}\n      to: {to}\n{more}      credential:\n        {credential}\n"
+        )
+    };
+    let manifest = [
+        "name: live\nsteps:\n".to_string(),
+        step(
+            "put_people",
+            "opendal_put",
+            "people.csv",
+            &format!("{folder}/people.csv"),
+            "",
+        ),
+        step(
+            "put_empty",
+            "opendal_put",
+            "empty.txt",
+            &format!("{folder}/deep/er/empty.txt"),
+            "",
+        ),
+        step(
+            "put_big",
+            "opendal_put",
+            "big.bin",
+            &format!("{folder}/big.bin"),
+            "",
+        ),
+        step(
+            "list_all",
+            "opendal_list",
+            &format!("{folder}/"),
+            "all.parquet",
+            "",
+        ),
+        step(
+            "list_top",
+            "opendal_list",
+            &format!("{folder}/"),
+            "top.parquet",
+            "      recursive: false\n",
+        ),
+        step(
+            "get_people",
+            "opendal_fetch",
+            &format!("{folder}/people.csv"),
+            "back/people.csv",
+            "",
+        ),
+        step(
+            "get_empty",
+            "opendal_fetch",
+            &format!("{folder}/deep/er/empty.txt"),
+            "back/empty.txt",
+            "",
+        ),
+        step(
+            "get_big",
+            "opendal_fetch",
+            &format!("{folder}/big.bin"),
+            "back/big.bin",
+            "",
+        ),
+        "  - name: listed\n    sql: listed.sql\n".to_string(),
+    ]
+    .concat();
+    let mut p = Protocol::new(&manifest);
+    for (key, value) in env {
+        p = p.env(*key, value);
+    }
+    p.write(
+        "listed.sql",
+        "CREATE OR REPLACE TABLE listed AS
+SELECT *, uri IN (SELECT uri FROM read_parquet('top.parquet')) AS top,
+  abs(epoch(last_modified) - epoch(now())) < 86400 AS recent
+FROM read_parquet('all.parquet');\n",
+    );
+    p.write("empty.txt", "");
+    // Every eight bytes differ, so a part lost, repeated or out of order shows.
+    let big: Vec<u8> = (0..2_500_000u64).flat_map(u64::to_le_bytes).collect();
+    std::fs::write(p.path("big.bin"), &big).unwrap();
+
+    for people in ["id,name\n1,Ann\n", "id,name\n1,Ann\n2,Bo\n"] {
+        p.write("people.csv", people);
+        p.arc(&["run", "--publish"]);
+        assert_eq!(p.read("back/people.csv"), people);
+        assert_eq!(p.read("back/empty.txt"), "");
+        assert!(
+            std::fs::read(p.path("back/big.bin")).unwrap() == big,
+            "big.bin came back changed"
+        );
+        let row = |path: &str, name: &str, size: usize, top: bool| {
+            json!([format!("{folder}/{path}"), name, size, top, true])
+        };
+        assert_eq!(
+            p.rows("SELECT uri, name, size, top, recent FROM listed ORDER BY uri"),
+            json!([
+                row("big.bin", "big.bin", big.len(), true),
+                row("deep/er/empty.txt", "empty.txt", 0, false),
+                row("people.csv", "people.csv", people.len(), true),
+            ])
+        );
+    }
+    let logs = p.run_logs();
+    for secret in secrets {
+        assert!(!logs.contains(secret), "a secret is in a run log");
+    }
+}
+
+#[test]
+#[ignore = "needs an S3-compatible store and --features opendal: scripts/test-services.sh up"]
+fn s3_takes_lists_and_gives_back() {
+    let password = setting("ARC_TEST_PASSWORD");
+    a_store_takes_lists_and_gives_back(
+        &format!("s3://{}", setting("ARC_TEST_S3_BUCKET")),
+        "{ type: s3, env: { key_id: ARC_LIVE_ID, secret: ARC_LIVE_SECRET, region: ARC_LIVE_REGION, endpoint: ARC_LIVE_ENDPOINT } }",
+        &[
+            ("ARC_LIVE_ID", setting("ARC_TEST_USER")),
+            ("ARC_LIVE_SECRET", password.clone()),
+            ("ARC_LIVE_REGION", "us-east-1".to_string()),
+            ("ARC_LIVE_ENDPOINT", format!("http://{}", address("S3"))),
+        ],
+        &[password],
+    );
+}
+
+#[test]
+#[ignore = "needs Azurite and --features opendal: scripts/test-services.sh up"]
+fn azure_takes_lists_and_gives_back() {
+    let key = setting("ARC_TEST_AZURE_KEY");
+    let account = setting("ARC_TEST_USER");
+    a_store_takes_lists_and_gives_back(
+        &format!("azblob://{}", setting("ARC_TEST_AZURE_CONTAINER")),
+        "{ type: azure, env: { account_name: ARC_LIVE_ACCOUNT, account_key: ARC_LIVE_KEY, endpoint: ARC_LIVE_ENDPOINT } }",
+        &[
+            (
+                "ARC_LIVE_ENDPOINT",
+                format!("http://{}/{account}", address("AZURE")),
+            ),
+            ("ARC_LIVE_ACCOUNT", account),
+            ("ARC_LIVE_KEY", key.clone()),
+        ],
+        &[key],
+    );
+}
+
+#[test]
+#[ignore = "needs HDFS and --features opendal: scripts/test-services.sh up"]
+fn hdfs_takes_lists_and_gives_back() {
+    a_store_takes_lists_and_gives_back(
+        &format!("webhdfs://{}", address("HDFS")),
+        "{ type: webhdfs, env: { username: ARC_LIVE_USER } }",
+        &[("ARC_LIVE_USER", setting("ARC_TEST_USER"))],
+        &[],
+    );
+}
+
+#[test]
+#[ignore = "needs an FTP server and --features opendal: scripts/test-services.sh up"]
+fn ftp_takes_lists_and_gives_back() {
+    let (user, password) = (setting("ARC_TEST_USER"), setting("ARC_TEST_PASSWORD"));
+    a_store_takes_lists_and_gives_back(
+        &format!("ftp://{}/home/{user}", address("FTP")),
+        "{ type: ftp, env: { username: ARC_LIVE_USER, password: ARC_LIVE_PASSWORD } }",
+        &[
+            ("ARC_LIVE_USER", user),
+            ("ARC_LIVE_PASSWORD", password.clone()),
+        ],
+        &[password],
+    );
+}
+
+/// The SFTP server's keys, as lines of `known_hosts`.
+fn sftp_host_keys() -> String {
+    let at = address("SFTP");
+    let (host, port) = at.split_once(':').unwrap();
+    let out = Command::new("ssh-keyscan")
+        .args(["-p", port, host])
+        .output()
+        .expect("spawn ssh-keyscan");
+    let keys = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        keys.contains("ssh-ed25519"),
+        "ssh-keyscan found no key: {keys}"
+    );
+    keys
+}
+
+/// The fingerprint `ssh-keygen` gives the server's ed25519 key, the one arc prefers.
+fn sftp_fingerprint() -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    let keys = sftp_host_keys();
+    let line = keys.lines().find(|l| l.contains("ssh-ed25519")).unwrap();
+    std::fs::write(&key, format!("{line}\n")).unwrap();
+    let out = Command::new("ssh-keygen")
+        .arg("-lf")
+        .arg(&key)
+        .output()
+        .unwrap();
+    let said = String::from_utf8(out.stdout).unwrap();
+    said.split(' ')
+        .nth(1)
+        .unwrap_or_else(|| panic!("{said}"))
+        .to_string()
+}
+
+#[test]
+#[ignore = "needs an SFTP server and --features opendal: scripts/test-services.sh up"]
+fn sftp_takes_lists_and_gives_back() {
+    let (user, password) = (setting("ARC_TEST_USER"), setting("ARC_TEST_PASSWORD"));
+    a_store_takes_lists_and_gives_back(
+        &format!("sftp://{}/home/{user}", address("SFTP")),
+        &format!(
+            "{{ type: sftp, host_key: \"{}\", env: {{ username: ARC_LIVE_USER, password: ARC_LIVE_PASSWORD }} }}",
+            sftp_fingerprint()
+        ),
+        &[
+            ("ARC_LIVE_USER", user),
+            ("ARC_LIVE_PASSWORD", password.clone()),
+        ],
+        &[password],
+    );
+}
+
+/// A Protocol of one step, which sends `a.txt` to `to` on the SFTP server, with a home
+/// folder of its own to hold `known_hosts`.
+fn sends_by_sftp(to: &str, credential: &str, known_hosts: &str) -> Protocol {
+    let p = Protocol::new(&format!(
+        "name: live\nsteps:\n  - name: send\n    op: opendal_put@1\n    with:\n      from: a.txt\n      to: sftp://{}/home/{}/{to}\n      credential: {credential}\n",
+        address("SFTP"),
+        setting("ARC_TEST_USER"),
+    ));
+    p.write("a.txt", "hello");
+    p.write("home/.ssh/known_hosts", known_hosts);
+    let home = p.path("home").display().to_string();
+    p.env("HOME", home)
+        .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+        .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"))
+}
+
+const SFTP_PASSWORD: &str =
+    "{ type: sftp, env: { username: ARC_LIVE_USER, password: ARC_LIVE_PASSWORD } }";
+
+/// A server is trusted by its line in `known_hosts`, and a private key signs in: the first
+/// step's password installs the public key, and the second Protocol uses the private one.
+#[test]
+#[ignore = "needs an SFTP server and --features opendal: scripts/test-services.sh up"]
+fn sftp_signs_in_with_a_key_to_a_known_host() {
+    let known = sftp_host_keys();
+    let install = sends_by_sftp(".ssh/authorized_keys", SFTP_PASSWORD, &known);
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "open sesame", "-f"])
+        .arg(install.path("key"))
+        .status()
+        .expect("spawn ssh-keygen");
+    assert!(made.success());
+    install.write("a.txt", &install.read("key.pub"));
+    install.arc(&["run", "--publish"]);
+
+    let with_key = |passphrase: &str| {
+        sends_by_sftp(
+            &unique("by_key"),
+            "{ type: sftp, env: { username: ARC_LIVE_USER, private_key_path: ARC_LIVE_KEY, passphrase: ARC_LIVE_PASSPHRASE } }",
+            &known,
+        )
+        .env("ARC_LIVE_KEY", install.path("key").display().to_string())
+        .env("ARC_LIVE_PASSPHRASE", passphrase)
+    };
+    with_key("open sesame").arc(&["run", "--publish"]);
+    let said = with_key("open barley").run_fails();
+    assert!(said.contains("passphrase is wrong"), "{said}");
+    assert!(!said.contains("open barley"), "{said}");
+}
+
+/// Nothing is sent, a password least of all, to a server that is not the one meant. The
+/// refusal gives the fingerprint offered, as `ssh-keygen` writes it, to check and set.
+#[test]
+#[ignore = "needs an SFTP server and --features opendal: scripts/test-services.sh up"]
+fn sftp_refuses_a_server_it_does_not_know() {
+    let to = unique("refused");
+    let fingerprint = sftp_fingerprint();
+    let said = sends_by_sftp(&to, SFTP_PASSWORD, "").run_fails();
+    assert!(said.contains("not in ~/.ssh/known_hosts"), "{said}");
+    assert!(said.contains(&fingerprint), "{said}");
+
+    let other = format!("SHA256:{}", "A".repeat(43));
+    let pinned = SFTP_PASSWORD.replace("sftp,", &format!("sftp, host_key: \"{other}\","));
+    let said = sends_by_sftp(&to, &pinned, &sftp_host_keys()).run_fails();
+    assert!(
+        said.contains(&fingerprint) && said.contains(&other),
+        "{said}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// File servers, from a command
 // ---------------------------------------------------------------------------------------
 
 /// A Protocol whose first step sends `sent.csv` to a file server and fetches it back as
@@ -546,5 +869,107 @@ steps:
     assert!(
         !p.run_logs().contains(secret),
         "the token is in the run log"
+    );
+}
+
+/// The echo server returns the method, headers and body a `POST` arrived with.
+#[test]
+#[ignore = "needs an HTTP echo server: scripts/test-services.sh up"]
+fn http_fetch_posts_a_body_and_keeps_the_reply() {
+    let envelope = "<Envelope><Body><GetPrice item=\"ale\"/></Body></Envelope>";
+    let at = address("HTTP");
+    let p = Protocol::new(&format!(
+        "name: live
+steps:
+  - name: inline
+    op: http_fetch@1
+    with:
+      url: http://{at}/post
+      out: inline.json
+      method: POST
+      headers: {{ Content-Type: text/xml, SOAPAction: GetPrice }}
+      body: '{envelope}'
+  - name: from_file
+    op: http_fetch@1
+    with:
+      url: http://{at}/put
+      out: from_file.json
+      method: PUT
+      headers: {{ Content-Type: application/json }}
+      body_file: ask.json
+"
+    ));
+    p.write("ask.json", r#"{"page": 2}"#);
+    p.arc(&["run"]);
+
+    let reply = |file: &str| -> Value { serde_json::from_str(&p.read(file)).unwrap() };
+    let inline = reply("inline.json");
+    assert_eq!(inline["method"], "POST", "{inline}");
+    assert_eq!(
+        inline["headers"]["Soapaction"],
+        json!(["GetPrice"]),
+        "{inline}"
+    );
+    assert_eq!(inline["data"], envelope, "{inline}");
+    let from_file = reply("from_file.json");
+    assert_eq!(from_file["method"], "PUT", "{from_file}");
+    assert_eq!(from_file["json"], json!({"page": 2}), "{from_file}");
+}
+
+/// A page and an XML document are fetched, and `read-elements` makes a table of each.
+#[test]
+#[ignore = "needs an HTTP echo server and DuckDB's webbed extension: scripts/test-services.sh up"]
+fn elements_are_read_from_a_fetched_page_and_document() {
+    let at = address("HTTP");
+    let p = Protocol::new(&format!(
+        "name: live
+steps:
+  - name: page
+    op: http_fetch@1
+    with: {{ url: \"http://{at}/html\", out: page.html }}
+  - name: slideshow
+    op: http_fetch@1
+    with: {{ url: \"http://{at}/xml\", out: slideshow.xml }}
+"
+    ));
+    let record = |name: &str, path: &str, format: &str, rows: &str, fields: Value| {
+        p.arc(&[
+            "operation",
+            "record",
+            "read-elements",
+            "--name",
+            name,
+            "--arg",
+            &format!("path={path}"),
+            "--arg",
+            &format!("format={format}"),
+            "--arg",
+            &format!("rows={rows}"),
+            "--arg",
+            &format!("fields={fields}"),
+        ]);
+    };
+    record(
+        "headings",
+        "page.html",
+        "html",
+        "//h1",
+        json!([{"name": "heading", "path": "."}]),
+    );
+    record(
+        "slides",
+        "slideshow.xml",
+        "xml",
+        "//slide",
+        json!([{"name": "title", "path": "title"}, {"name": "kind", "path": "@type"}]),
+    );
+    p.arc(&["run"]);
+    assert_eq!(
+        p.rows("SELECT heading FROM headings"),
+        json!([["Herman Melville - Moby-Dick"]])
+    );
+    assert_eq!(
+        p.rows("SELECT title, kind FROM slides"),
+        json!([["Wake up to WonderWidgets!", "all"], ["Overview", "all"]])
     );
 }

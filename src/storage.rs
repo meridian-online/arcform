@@ -66,6 +66,9 @@ pub(crate) enum OpendalCredentialKind {
     Gcs,
     Azure,
     Http,
+    Ftp,
+    Sftp,
+    Webhdfs,
 }
 
 impl OpendalCredentialKind {
@@ -76,6 +79,9 @@ impl OpendalCredentialKind {
             OpendalCredentialKind::Gcs => "gcs",
             OpendalCredentialKind::Azure => "azure",
             OpendalCredentialKind::Http => "http",
+            OpendalCredentialKind::Ftp => "ftp",
+            OpendalCredentialKind::Sftp => "sftp",
+            OpendalCredentialKind::Webhdfs => "webhdfs",
         }
     }
 }
@@ -99,6 +105,9 @@ pub(crate) struct OpendalCredential {
     /// Optional non-secret Azure Storage account name (`azure`).
     #[serde(default)]
     pub(crate) account_name: Option<String>,
+    /// Optional non-secret fingerprint of the server's key, `SHA256:…` (`sftp`).
+    #[serde(default)]
+    pub(crate) host_key: Option<String>,
     /// Logical credential slot -> environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`).
     #[serde(default)]
     pub(crate) env: BTreeMap<String, String>,
@@ -139,7 +148,38 @@ impl OpendalCredential {
             Self::check_non_secret(context, "region", region)?;
         }
         if let Some(ref endpoint) = self.endpoint {
+            if matches!(
+                self.kind,
+                OpendalCredentialKind::Ftp
+                    | OpendalCredentialKind::Sftp
+                    | OpendalCredentialKind::Webhdfs
+            ) {
+                return Err(Error::ManifestValidation(format!(
+                    "{context}: `credential.endpoint` is not supported for type `{}`; the URL \
+                     names the server",
+                    self.kind.as_str()
+                )));
+            }
             Self::check_non_secret(context, "endpoint", endpoint)?;
+        }
+        if let Some(ref host_key) = self.host_key {
+            if self.kind != OpendalCredentialKind::Sftp {
+                return Err(Error::ManifestValidation(format!(
+                    "{context}: `credential.host_key` is only supported for type `sftp`, not `{}`",
+                    self.kind.as_str()
+                )));
+            }
+            let digest = host_key.strip_prefix("SHA256:").unwrap_or_default();
+            if digest.len() != 43
+                || !digest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+            {
+                return Err(Error::ManifestValidation(format!(
+                    "{context}: `credential.host_key` must be a fingerprint as `ssh-keygen -l` \
+                     prints it: `SHA256:` and 43 characters"
+                )));
+            }
         }
         if let Some(ref account_id) = self.account_id {
             if self.kind != OpendalCredentialKind::R2 {
@@ -181,6 +221,15 @@ impl OpendalCredential {
                 "endpoint",
             ],
             OpendalCredentialKind::Http => &["token", "username", "password"],
+            OpendalCredentialKind::Ftp => &["username", "password"],
+            OpendalCredentialKind::Sftp => &[
+                "username",
+                "password",
+                "private_key",
+                "private_key_path",
+                "passphrase",
+            ],
+            OpendalCredentialKind::Webhdfs => &["username", "token"],
         };
         for (slot, env_var) in &self.env {
             if !allowed.contains(&slot.as_str()) {
@@ -275,6 +324,40 @@ impl OpendalCredential {
                     )));
                 }
             }
+            OpendalCredentialKind::Ftp => {
+                if !self.env.contains_key("username") || !self.env.contains_key("password") {
+                    return Err(Error::ManifestValidation(format!(
+                        "{context}: `credential` of type `ftp` requires `env.username` and \
+                         `env.password`; leave `credential` out to sign in as `anonymous`"
+                    )));
+                }
+            }
+            OpendalCredentialKind::Sftp => {
+                let ways = ["password", "private_key", "private_key_path"]
+                    .iter()
+                    .filter(|slot| self.env.contains_key(**slot))
+                    .count();
+                if !self.env.contains_key("username") || ways != 1 {
+                    return Err(Error::ManifestValidation(format!(
+                        "{context}: `credential` of type `sftp` requires `env.username` and one \
+                         of `env.password`, `env.private_key` or `env.private_key_path`"
+                    )));
+                }
+                if self.env.contains_key("passphrase") && self.env.contains_key("password") {
+                    return Err(Error::ManifestValidation(format!(
+                        "{context}: `credential.env.passphrase` opens a private key, and this \
+                         `credential` signs in with a password"
+                    )));
+                }
+            }
+            OpendalCredentialKind::Webhdfs => {
+                if self.env.contains_key("username") == self.env.contains_key("token") {
+                    return Err(Error::ManifestValidation(format!(
+                        "{context}: `credential` of type `webhdfs` requires `env.username` or \
+                         `env.token` (a delegation token), not both"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -296,6 +379,9 @@ impl OpendalCredential {
             OpendalCredentialKind::Gcs => matches!(scheme, "gcs" | "gs"),
             OpendalCredentialKind::Azure => matches!(scheme, "azblob" | "az" | "azure"),
             OpendalCredentialKind::Http => matches!(scheme, "http" | "https"),
+            OpendalCredentialKind::Ftp => scheme == "ftp",
+            OpendalCredentialKind::Sftp => scheme == "sftp",
+            OpendalCredentialKind::Webhdfs => matches!(scheme, "webhdfs" | "swebhdfs"),
         }
     }
 
@@ -311,6 +397,9 @@ impl OpendalCredential {
                     "single"
                 }
             }
+            OpendalCredentialKind::Ftp => "ftp",
+            OpendalCredentialKind::Sftp => "sftp",
+            OpendalCredentialKind::Webhdfs => "webhdfs",
         }
     }
 
@@ -330,6 +419,8 @@ impl OpendalCredential {
                         | "account_key"
                         | "sas_token"
                         | "password"
+                        | "private_key"
+                        | "passphrase"
                 );
                 let required = match self.kind {
                     OpendalCredentialKind::S3 => match slot.as_str() {
@@ -362,6 +453,10 @@ impl OpendalCredential {
                     OpendalCredentialKind::Http => {
                         matches!(slot.as_str(), "token" | "username" | "password")
                     }
+                    // Every slot these admit is one the step was written to use.
+                    OpendalCredentialKind::Ftp
+                    | OpendalCredentialKind::Sftp
+                    | OpendalCredentialKind::Webhdfs => true,
                 };
                 SecretRequirement {
                     env_var: env_var.clone(),
@@ -373,6 +468,50 @@ impl OpendalCredential {
             })
             .collect()
     }
+}
+
+/// `authority` with `port` added when it names none. An authority here is a host with an
+/// optional port, never an IPv6 address: [`parse_store_url`] admits no brackets.
+#[cfg(feature = "opendal")]
+fn with_port(authority: &str, port: u16) -> String {
+    if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:{port}")
+    }
+}
+
+/// The server and sign-in an `sftp://` step names, for [`crate::sftp::Sftp::connect`].
+#[cfg(feature = "opendal")]
+pub(crate) fn sftp_address(
+    authority: &str,
+    credential: &OpendalCredential,
+    secret: impl Fn(&str) -> Result<String>,
+) -> Result<crate::sftp::Address> {
+    use crate::sftp::Login;
+
+    let slot = |name: &str| credential.env.get(name).map(|var| secret(var)).transpose();
+    let with_port = with_port(authority, 22);
+    let (host, port) = with_port.rsplit_once(':').expect("with_port adds one");
+    let key = match slot("private_key_path")? {
+        Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| {
+            Error::ManifestValidation(format!("read the private key at {path}: {e}"))
+        })?),
+        None => slot("private_key")?,
+    };
+    Ok(crate::sftp::Address {
+        host: host.to_string(),
+        port: port.parse().expect("parse_store_url checks the port"),
+        username: secret(&credential.env["username"])?,
+        login: match key {
+            Some(key) => Login::Key {
+                key,
+                passphrase: slot("passphrase")?,
+            },
+            None => Login::Password(secret(&credential.env["password"])?),
+        },
+        host_key: credential.host_key.clone(),
+    })
 }
 
 /// Optional HTTP client configuration for `http://` / `https://` operators.
@@ -443,7 +582,11 @@ where
                     dal,
                     context,
                     http_opts.map(|o| o.headers).unwrap_or_default(),
-                    credentialed,
+                    if credentialed {
+                        Redirects::Refuse
+                    } else {
+                        Redirects::Follow
+                    },
                     timeout,
                     &build_err,
                 )?;
@@ -503,7 +646,14 @@ where
                 .map_err(|e| build_err(format!("{context}: s3 backend: {e}")))?;
             // Object-store calls may carry explicit or ambient credentials (including
             // `x-amz-security-token`), so always refuse HTTP redirects.
-            attach_http_transport(dal, context, Vec::new(), true, timeout, &build_err)
+            attach_http_transport(
+                dal,
+                context,
+                Vec::new(),
+                Redirects::Refuse,
+                timeout,
+                &build_err,
+            )
         }
         "gcs" | "gs" => {
             if let Some(cred) = credential
@@ -527,7 +677,14 @@ where
                     .endpoint(&endpoint);
                 let dal = DalOperator::new(builder)
                     .map_err(|e| build_err(format!("{context}: gcs s3-interop backend: {e}")))?;
-                return attach_http_transport(dal, context, Vec::new(), true, timeout, &build_err);
+                return attach_http_transport(
+                    dal,
+                    context,
+                    Vec::new(),
+                    Redirects::Refuse,
+                    timeout,
+                    &build_err,
+                );
             }
 
             let mut builder = services::Gcs::default().bucket(authority);
@@ -555,7 +712,14 @@ where
             }
             let dal = DalOperator::new(builder)
                 .map_err(|e| build_err(format!("{context}: gcs backend: {e}")))?;
-            attach_http_transport(dal, context, Vec::new(), true, timeout, &build_err)
+            attach_http_transport(
+                dal,
+                context,
+                Vec::new(),
+                Redirects::Refuse,
+                timeout,
+                &build_err,
+            )
         }
         "azblob" | "az" | "azure" => {
             let mut builder = if let Some(cred) = credential
@@ -609,12 +773,73 @@ where
             }
             let dal = DalOperator::new(builder)
                 .map_err(|e| build_err(format!("{context}: azure backend: {e}")))?;
-            attach_http_transport(dal, context, Vec::new(), true, timeout, &build_err)
+            attach_http_transport(
+                dal,
+                context,
+                Vec::new(),
+                Redirects::Refuse,
+                timeout,
+                &build_err,
+            )
+        }
+        "ftp" => {
+            let mut builder = services::Ftp::default().endpoint(&format!("ftp://{authority}"));
+            builder = match credential {
+                Some(cred) => builder
+                    .user(&req_secret(&cred.env["username"])?)
+                    .password(&req_secret(&cred.env["password"])?),
+                None => builder.user("anonymous").password("anonymous"),
+            };
+            DalOperator::new(builder).map_err(|e| build_err(format!("{context}: ftp backend: {e}")))
+        }
+        "webhdfs" | "swebhdfs" => {
+            // OpenDAL writes both into the query of each request as they are.
+            let encoded = |value: String| {
+                url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>()
+            };
+            let https = scheme == "swebhdfs";
+            let mut builder = services::Webhdfs::default().endpoint(&format!(
+                "{}://{}",
+                if https { "https" } else { "http" },
+                with_port(authority, if https { 9871 } else { 9870 })
+            ));
+            if let Some(cred) = credential {
+                if let Some(var) = cred.env.get("username") {
+                    builder = builder.user_name(&encoded(req_secret(var)?));
+                }
+                if let Some(var) = cred.env.get("token") {
+                    builder = builder.delegation(&encoded(req_secret(var)?));
+                }
+            }
+            let dal = DalOperator::new(builder)
+                .map_err(|e| build_err(format!("{context}: webhdfs backend: {e}")))?;
+            attach_http_transport(
+                dal,
+                context,
+                Vec::new(),
+                Redirects::HdfsDataNode { https },
+                timeout,
+                &build_err,
+            )
         }
         other => Err(Error::ManifestValidation(format!(
-            "{context}: unsupported scheme '{other}' (http, https, s3, r2, gcs, azblob)"
+            "{context}: unsupported scheme '{other}' (http, https, s3, r2, gcs, azblob, ftp, sftp, webhdfs, swebhdfs)"
         ))),
     }
+}
+
+/// What a store's HTTP client does with a redirect.
+#[cfg(feature = "opendal")]
+enum Redirects {
+    Follow,
+    Refuse,
+    /// WebHDFS answers a read with one redirect, from the name node to the data node that
+    /// holds the bytes. The name node writes whatever sign-in the data node needs into
+    /// that address itself, and no header carries one, so the hop is followed: once, and
+    /// never from HTTPS to HTTP.
+    HdfsDataNode {
+        https: bool,
+    },
 }
 
 #[cfg(feature = "opendal")]
@@ -622,7 +847,7 @@ fn attach_http_transport<FErr>(
     dal: opendal::Operator,
     context: &str,
     headers: Vec<(String, String)>,
-    credentialed: bool,
+    redirects: Redirects,
     timeout: Option<Duration>,
     make_err: &FErr,
 ) -> Result<opendal::Operator>
@@ -645,9 +870,17 @@ where
         }
         client_builder = client_builder.default_headers(hm);
     }
-    if credentialed {
+    match redirects {
+        Redirects::Follow => {}
         // Never follow redirects while carrying credentials or secret headers.
-        client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
+        Redirects::Refuse => {
+            client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
+        }
+        Redirects::HdfsDataNode { https } => {
+            client_builder = client_builder
+                .redirect(reqwest::redirect::Policy::limited(1))
+                .https_only(https);
+        }
     }
     if let Some(t) = timeout {
         client_builder = client_builder.connect_timeout(t).timeout(t);
@@ -761,8 +994,8 @@ pub(crate) struct StorageLsRequest {
     pub(crate) cursor: Option<String>,
 }
 
-/// Validated object-store URI for `arc storage ls`.
-#[cfg(any(feature = "opendal", test))]
+/// Validated object-store URI for `arc storage ls` and the `opendal_*` operators.
+#[cfg_attr(not(any(feature = "opendal", test)), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedStorageUri {
     pub(crate) scheme: String,
@@ -804,6 +1037,63 @@ pub(crate) fn parse_storage_uri(raw: &str) -> std::result::Result<ParsedStorageU
             ),
         ));
     }
+    parse_place(scheme, rest, false)
+}
+
+/// The schemes whose URL names a server, `host` or `host:port`, rather than a bucket.
+pub(crate) const SERVER_SCHEMES: [&str; 4] = ["ftp", "sftp", "webhdfs", "swebhdfs"];
+
+/// The schemes `opendal_list` and `opendal_put` reach: every store `opendal_fetch` does,
+/// less plain HTTP, which has no listing and no agreed way to store a file.
+pub(crate) const STORE_SCHEMES: [&str; 11] = [
+    "s3", "r2", "gcs", "gs", "azblob", "az", "azure", "ftp", "sftp", "webhdfs", "swebhdfs",
+];
+
+/// Parse the store URL a step gives, by the rules of [`parse_storage_uri`]. The path of a
+/// [`SERVER_SCHEMES`] URL is counted from the server's root folder.
+pub(crate) fn parse_store_url(raw: &str) -> std::result::Result<ParsedStorageUri, StorageError> {
+    let scheme = raw.split_once("://").map(|(scheme, _)| scheme);
+    let Some(scheme) = scheme.filter(|s| STORE_SCHEMES.contains(s)) else {
+        return Err(StorageError::new(
+            StorageErrorCode::InvalidUri,
+            format!(
+                "the URL must start with one of {}://",
+                STORE_SCHEMES.join("://, ")
+            ),
+        ));
+    };
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(StorageError::new(
+            StorageErrorCode::InvalidUri,
+            "storage URI cannot contain control characters",
+        ));
+    }
+    let rest = &raw[scheme.len() + "://".len()..];
+    parse_place(scheme, rest, SERVER_SCHEMES.contains(&scheme))
+}
+
+/// Whether `authority` is a host name or IPv4 address, with a port or without.
+fn is_server(authority: &str) -> bool {
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && port.is_none_or(|p| {
+            p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|p| p > 0)
+        })
+}
+
+/// The part of a storage URI after its scheme: the bucket, or the server when `server`,
+/// and the path below it.
+fn parse_place(
+    scheme: &str,
+    rest: &str,
+    server: bool,
+) -> std::result::Result<ParsedStorageUri, StorageError> {
     if rest.contains('?') || rest.contains('#') {
         return Err(StorageError::new(
             StorageErrorCode::InvalidUri,
@@ -814,7 +1104,16 @@ pub(crate) fn parse_storage_uri(raw: &str) -> std::result::Result<ParsedStorageU
         Some((b, p)) => (b, p),
         None => (rest, ""),
     };
-    if bucket.is_empty()
+    if server {
+        if !is_server(bucket) {
+            // Not quoted: a password is what an address refused here most often holds.
+            return Err(StorageError::new(
+                StorageErrorCode::InvalidUri,
+                "storage URI must name a server as `host` or `host:port`, with any username \
+                 and password under `credential`",
+            ));
+        }
+    } else if bucket.is_empty()
         || bucket == "."
         || bucket == ".."
         || !bucket
@@ -1773,6 +2072,79 @@ mod tests {
         for (code, want) in codes {
             assert_eq!(code.as_str(), want);
             assert_eq!(serde_json::to_value(code).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn a_store_url_names_a_server_and_never_a_password() {
+        for (url, bucket, prefix) in [
+            (
+                "ftp://files.example/raw/a.csv",
+                "files.example",
+                "raw/a.csv",
+            ),
+            ("sftp://10.0.0.1:2222/raw/", "10.0.0.1:2222", "raw/"),
+            ("webhdfs://node_1:9870", "node_1:9870", ""),
+            ("s3://bucket/raw/2026-", "bucket", "raw/2026-"),
+        ] {
+            let place = parse_store_url(url).unwrap();
+            assert_eq!(
+                (place.bucket.as_str(), place.prefix.as_str()),
+                (bucket, prefix)
+            );
+        }
+        for url in [
+            "ftp://sam:hunter2@files.example/a.csv",
+            "ftp://sam:hunter2/a.csv",
+            "ftp://files.example:0/a.csv",
+            "ftp://files.example:99999/a.csv",
+            "sftp://[::1]/a.csv",
+            "sftp:///a.csv",
+            "ftp://files.example//etc/passwd",
+            "ftp://files.example/raw/../a.csv",
+            "ftp://files.example/a.csv?x=1",
+            "FTP://files.example/a.csv",
+            "https://files.example/a.csv",
+            "files.example/a.csv",
+        ] {
+            let refused = parse_store_url(url).expect_err(url);
+            assert!(!refused.message.contains("hunter2"), "{}", refused.message);
+        }
+    }
+
+    #[test]
+    fn server_credentials_take_one_way_to_sign_in() {
+        let check = |yaml: &str| {
+            serde_yaml::from_str::<OpendalCredential>(yaml)
+                .unwrap()
+                .validate("test")
+        };
+        let host_key = format!("SHA256:{}", "a".repeat(43));
+        for good in [
+            "{ type: ftp, env: { username: U, password: P } }".to_string(),
+            "{ type: sftp, env: { username: U, password: P } }".to_string(),
+            "{ type: sftp, env: { username: U, private_key: K, passphrase: P } }".to_string(),
+            format!(
+                "{{ type: sftp, host_key: \"{host_key}\", env: {{ username: U, private_key_path: K }} }}"
+            ),
+            "{ type: webhdfs, env: { username: U } }".to_string(),
+            "{ type: webhdfs, env: { token: T } }".to_string(),
+        ] {
+            check(&good).unwrap_or_else(|e| panic!("{good}: {e}"));
+        }
+        for bad in [
+            "{ type: ftp, env: { username: U } }",
+            "{ type: ftp, endpoint: \"https://x.example\", env: { username: U, password: P } }",
+            "{ type: ftp, host_key: \"SHA256:a\", env: { username: U, password: P } }",
+            "{ type: sftp, env: { username: U } }",
+            "{ type: sftp, env: { password: P } }",
+            "{ type: sftp, env: { username: U, password: P, private_key: K } }",
+            "{ type: sftp, env: { username: U, password: P, passphrase: Q } }",
+            "{ type: sftp, host_key: \"MD5:a\", env: { username: U, password: P } }",
+            "{ type: webhdfs, env: {} }",
+            "{ type: webhdfs, env: { username: U, token: T } }",
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
         }
     }
 }

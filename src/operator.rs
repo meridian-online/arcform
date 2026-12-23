@@ -35,6 +35,8 @@ mod ducklake_publish;
 mod ducklake_write;
 mod encrypt_column;
 mod lake_descriptor;
+mod opendal_list;
+mod opendal_put;
 #[cfg(debug_assertions)]
 mod pack_probe;
 mod parse_international_address;
@@ -44,6 +46,7 @@ mod standardise_contact;
 #[cfg(test)]
 mod reference;
 mod run_protocol;
+mod store;
 pub(crate) use run_protocol::RunProtocolConfig;
 #[cfg(test)]
 pub(crate) use run_protocol::test_run_hook;
@@ -346,6 +349,8 @@ static DUCKLAKE_PUBLISH: ducklake_publish::DucklakePublish = ducklake_publish::D
 static DUCKLAKE_WRITE: ducklake_write::DucklakeWrite = ducklake_write::DucklakeWrite;
 static LAKE_DESCRIPTOR: lake_descriptor::LakeDescriptor = lake_descriptor::LakeDescriptor;
 static OPENDAL_FETCH: OpendalFetch = OpendalFetch;
+static OPENDAL_LIST: opendal_list::OpendalList = opendal_list::OpendalList;
+static OPENDAL_PUT: opendal_put::OpendalPut = opendal_put::OpendalPut;
 static RUN_PROTOCOL: run_protocol::RunProtocol = run_protocol::RunProtocol;
 static CONVERT_CHARSET: convert_charset::ConvertCharset = convert_charset::ConvertCharset;
 static ENCRYPT_COLUMN: encrypt_column::EncryptColumn = encrypt_column::EncryptColumn;
@@ -363,7 +368,7 @@ static RECONCILE: reconcile::Reconcile = reconcile::Reconcile;
 /// (`http_fetch`, `html_link_discover`, and the lake's `ducklake_write` and
 /// `lake_descriptor`) run only under `http-fetch` (enabled via `cli`; a
 /// `default-features = false` library consumer builds without ureq, see Cargo.toml),
-/// and `opendal_fetch` runs only under `opendal` (off by default to keep the single
+/// and `opendal_fetch`, `opendal_list` and `opendal_put` run only under `opendal` (off by default to keep the single
 /// binary lean). Run without its feature, each fails naming the feature it needs:
 /// see [`transport_missing`].
 fn catalog() -> Vec<&'static dyn Operator> {
@@ -386,6 +391,8 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &DUCKLAKE_WRITE,
         &LAKE_DESCRIPTOR,
         &OPENDAL_FETCH,
+        &OPENDAL_LIST,
+        &OPENDAL_PUT,
         &RUN_PROTOCOL,
         &CONVERT_CHARSET,
         &ENCRYPT_COLUMN,
@@ -400,6 +407,111 @@ fn catalog() -> Vec<&'static dyn Operator> {
         ops.push(&pack_probe::PACK_PROBE);
     }
     ops
+}
+
+/// The JSON Schema of the `credential:` block the `opendal_*` operators take; `http` adds
+/// the type only `opendal_fetch` can use.
+fn store_credential_schema(http: bool) -> serde_json::Value {
+    let text = |names: &[&str]| -> serde_json::Map<String, serde_json::Value> {
+        names
+            .iter()
+            .map(|name| (name.to_string(), json!({ "type": "string" })))
+            .collect()
+    };
+    let kind = |name: &str, settings: &[&str], env: &[&str], required: &[&str]| {
+        let mut properties = text(settings);
+        properties.insert(
+            "type".to_string(),
+            json!({ "type": "string", "enum": [name] }),
+        );
+        let mut slots = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": text(env)
+        });
+        if !required.is_empty() {
+            slots["required"] = json!(required);
+        }
+        properties.insert("env".to_string(), slots);
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": properties,
+            "required": ["type", "env"]
+        })
+    };
+    let keys = ["key_id", "secret"];
+    let mut kinds = vec![
+        kind(
+            "s3",
+            &["region", "endpoint"],
+            &["key_id", "secret", "session_token", "region", "endpoint"],
+            &keys,
+        ),
+        kind(
+            "r2",
+            &["region", "endpoint", "account_id"],
+            &["key_id", "secret", "account_id", "endpoint", "region"],
+            &keys,
+        ),
+        kind(
+            "gcs",
+            &["endpoint"],
+            &[
+                "key_id",
+                "secret",
+                "credential",
+                "credential_path",
+                "token",
+                "endpoint",
+            ],
+            &[],
+        ),
+        kind(
+            "azure",
+            &["endpoint", "account_name"],
+            &[
+                "connection_string",
+                "account_name",
+                "account_key",
+                "sas_token",
+                "endpoint",
+            ],
+            &[],
+        ),
+        kind(
+            "ftp",
+            &[],
+            &["username", "password"],
+            &["username", "password"],
+        ),
+        kind(
+            "sftp",
+            &["host_key"],
+            &[
+                "username",
+                "password",
+                "private_key",
+                "private_key_path",
+                "passphrase",
+            ],
+            &["username"],
+        ),
+        kind("webhdfs", &[], &["username", "token"], &[]),
+    ];
+    let mut description = "Explicit credential, naming the environment variables that hold it. Required for `r2://`, `azblob://` / `az://` / `azure://` and `sftp://` URLs. Optional elsewhere: `s3://` then uses the ambient AWS environment, and `ftp://` signs in as `anonymous`. Type `sftp` needs a username and one of a password, a private key's text (`private_key`) or the path of its file (`private_key_path`), and trusts a server whose key is in `~/.ssh/known_hosts` or is the `host_key` given, a fingerprint as `ssh-keygen -l` prints it (`SHA256:…`). Type `webhdfs` takes a username or a delegation `token`. FTP and `webhdfs://` send what they carry unencrypted.".to_string();
+    if http {
+        kinds.push(kind(
+            "http",
+            &["endpoint"],
+            &["token", "username", "password"],
+            &[],
+        ));
+        description.push_str(
+            " Credentialed http/https fetches refuse redirects and fail on 3xx responses.",
+        );
+    }
+    json!({ "type": "object", "description": description, "oneOf": kinds })
 }
 
 /// The error for an operator step this build cannot run, because it leaves out
@@ -517,7 +629,9 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         .map_or(op_ref, |(name, _)| name)
         .trim();
     match name {
-        "http_fetch" | "opendal_fetch" | "html_link_discover" | "dlt" => Some("acquire"),
+        "http_fetch" | "opendal_fetch" | "opendal_list" | "html_link_discover" | "dlt" => {
+            Some("acquire")
+        }
         "archive_extract"
         | "uv"
         | "convert_charset"
@@ -531,6 +645,7 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         | "frictionless_validate"
         | "ducklake_write"
         | "ducklake_publish"
+        | "opendal_put"
         | "lake_descriptor" => Some("publish"),
         _ => None,
     }
@@ -618,133 +733,47 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             }),
             &["input", "dest"],
         ),
-        "http_fetch" => object(
-            json!({
-                "url": { "type": "string", "description": "Source URL (http/https)." },
-                "out": { "type": "string", "description": "Destination path, relative to the protocol directory. Written atomically." },
-                "headers": str_headers,
-                "headers_env": header_env_secrets_http_fetch,
-                "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$", "description": "Pin the artifact's SHA-256. Pinned bytes are taken from the shared fetch cache without asking the origin, and a transfer that does not match is refused." }
-            }),
-            &["url", "out"],
-        ),
+        "http_fetch" => {
+            let mut schema = object(
+                json!({
+                    "url": { "type": "string", "description": "Source URL (http/https)." },
+                    "out": { "type": "string", "description": "Destination path, relative to the protocol directory. Written atomically." },
+                    "headers": str_headers,
+                    "headers_env": header_env_secrets_http_fetch,
+                    "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$", "description": "Pin the artifact's SHA-256. Pinned bytes are taken from the shared fetch cache without asking the origin, and a transfer that does not match is refused. The reply to any other method is checked against it too, but the request is always sent." },
+                    "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH"], "default": "GET", "description": "The request method. Any but `GET` sends the body, keeps the reply in `out` without the shared fetch cache, and fails if it is redirected." },
+                    "body": { "type": "string", "description": "The request body, sent as written: a JSON document, a form, or a SOAP or XML-RPC envelope. Say what it is with a `Content-Type` in `headers`. It is part of the Protocol, so keep secrets out of it; send them with `headers_env`. Not with `GET` or `body_file`." },
+                    "body_file": { "type": "string", "description": "A file whose bytes are the request body, relative to the protocol directory. Not with `GET` or `body`." }
+                }),
+                &["url", "out"],
+            );
+            schema["x-at-most-one-of"] = json!(["body", "body_file"]);
+            schema
+        }
         "opendal_fetch" => object(
             json!({
-                "from": { "type": "string", "description": "Scheme-dispatched source: https://host/key, s3://bucket/key, r2://bucket/key, gcs://bucket/key, azblob://container/key." },
+                "from": { "type": "string", "description": "Scheme-dispatched source: https://host/key, s3://bucket/key, r2://bucket/key, gcs://bucket/key, azblob://container/key, ftp://host/path, sftp://host/path, webhdfs://host/path (HDFS over HTTP) or swebhdfs://host/path (over HTTPS). A host may give a port. The path on a file server or HDFS is from its root folder, not the folder the user signs in to." },
                 "to": { "type": "string", "description": "Destination path, relative to the protocol directory. Written atomically." },
                 "headers": str_headers,
                 "headers_env": header_env_secrets_opendal,
-                "credential": {
-                    "type": "object",
-                    "description": "Explicit storage or HTTP credential referencing environment-variable names. Required at manifest load for `r2://` and `azblob://` / `az://` / `azure://` URLs; optional on `s3://` (keeps the ambient AWS environment fallback), `gcs://` / `gs://`, and `http://` / `https://`. Credentialed http/https fetches refuse redirects and fail on 3xx responses.",
-                    "oneOf": [
-                        {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": {
-                                "type": { "type": "string", "enum": ["s3"] },
-                                "region": { "type": "string" },
-                                "endpoint": { "type": "string" },
-                                "env": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "properties": {
-                                        "key_id": { "type": "string" },
-                                        "secret": { "type": "string" },
-                                        "session_token": { "type": "string" },
-                                        "region": { "type": "string" },
-                                        "endpoint": { "type": "string" }
-                                    },
-                                    "required": ["key_id", "secret"]
-                                }
-                            },
-                            "required": ["type", "env"]
-                        },
-                        {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": {
-                                "type": { "type": "string", "enum": ["r2"] },
-                                "region": { "type": "string" },
-                                "endpoint": { "type": "string" },
-                                "account_id": { "type": "string" },
-                                "env": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "properties": {
-                                        "key_id": { "type": "string" },
-                                        "secret": { "type": "string" },
-                                        "account_id": { "type": "string" },
-                                        "endpoint": { "type": "string" },
-                                        "region": { "type": "string" }
-                                    },
-                                    "required": ["key_id", "secret"]
-                                }
-                            },
-                            "required": ["type", "env"]
-                        },
-                        {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": {
-                                "type": { "type": "string", "enum": ["gcs"] },
-                                "endpoint": { "type": "string" },
-                                "env": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "properties": {
-                                        "key_id": { "type": "string" },
-                                        "secret": { "type": "string" },
-                                        "credential": { "type": "string" },
-                                        "credential_path": { "type": "string" },
-                                        "token": { "type": "string" },
-                                        "endpoint": { "type": "string" }
-                                    }
-                                }
-                            },
-                            "required": ["type", "env"]
-                        },
-                        {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": {
-                                "type": { "type": "string", "enum": ["azure"] },
-                                "endpoint": { "type": "string" },
-                                "account_name": { "type": "string" },
-                                "env": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "properties": {
-                                        "connection_string": { "type": "string" },
-                                        "account_name": { "type": "string" },
-                                        "account_key": { "type": "string" },
-                                        "sas_token": { "type": "string" },
-                                        "endpoint": { "type": "string" }
-                                    }
-                                }
-                            },
-                            "required": ["type", "env"]
-                        },
-                        {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": {
-                                "type": { "type": "string", "enum": ["http"] },
-                                "endpoint": { "type": "string" },
-                                "env": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "properties": {
-                                        "token": { "type": "string" },
-                                        "username": { "type": "string" },
-                                        "password": { "type": "string" }
-                                    }
-                                }
-                            },
-                            "required": ["type", "env"]
-                        }
-                    ]
-                }
+                "credential": store_credential_schema(true),
+            }),
+            &["from", "to"],
+        ),
+        "opendal_list" => object(
+            json!({
+                "from": { "type": "string", "description": "Where to look, as `opendal_fetch` addresses a store. In a bucket, the path is the start of a key: `s3://bucket/raw/2026-` lists every key starting so, and a folder ends in `/`. On a file server or HDFS it is a folder. `http://` and `https://` have no listing." },
+                "to": { "type": "string", "description": "The Parquet file to write, relative to the protocol directory: one row per file, with its `uri`, `path`, `name`, `size` in bytes, `last_modified` and `etag`. A column the store does not report is null." },
+                "recursive": { "type": "boolean", "default": true, "description": "Whether to list the files in the folders below too." },
+                "credential": store_credential_schema(false)
+            }),
+            &["from", "to"],
+        ),
+        "opendal_put" => object(
+            json!({
+                "from": { "type": "string", "description": "The file to copy, relative to the protocol directory. It is sent byte for byte." },
+                "to": { "type": "string", "description": "Where to put it, as `opendal_fetch` addresses a store: a file, not a folder. A file already there is replaced, and missing folders are made. `http://` and `https://` cannot be written to." },
+                "credential": store_credential_schema(false)
             }),
             &["from", "to"],
         ),
@@ -1659,6 +1688,20 @@ pub(crate) struct Wraps {
     pub(crate) use_: &'static str,
 }
 
+/// What the `opendal_*` operators reach a store through.
+const OPENDAL: Wraps = Wraps {
+    id: "opendal",
+    name: "Apache OpenDAL",
+    url: "https://opendal.apache.org",
+    use_: "Reaches the storage service its address names, such as S3, FTP or HTTP: every one but SFTP.",
+};
+const RUSSH: Wraps = Wraps {
+    id: "russh",
+    name: "russh",
+    url: "https://github.com/Eugeny/russh",
+    use_: "The SSH client that carries SFTP.",
+};
+
 /// What an operator's description says beyond its `with:` schema: one sentence
 /// saying what it does, the projects it stands on (none when arc does the work
 /// itself), an example step as manifest YAML, and the keys its step reads and
@@ -1761,7 +1804,7 @@ const DESCRIBED: &[Described] = &[
         name: "http_fetch",
         stage: crate::words::Stage::Connect,
         explorer_facing: true,
-        summary: "Downloads the file at one HTTP or HTTPS address.",
+        summary: "Downloads the file at one HTTP or HTTPS address, or sends a request with a body and keeps the reply.",
         wraps: &[Wraps {
             id: "ureq",
             name: "ureq",
@@ -1774,7 +1817,11 @@ const DESCRIBED: &[Described] = &[
     url: https://openlake.meridian.online/sec/company_tickers_exchange.parquet
     out: raw/company_tickers_exchange.parquet
 "#,
-        reads: &[],
+        reads: &[role(
+            "body_file",
+            "file",
+            "The file sent as the request body, relative to the protocol directory.",
+        )],
         writes: &[role(
             "out",
             "file",
@@ -1786,13 +1833,8 @@ const DESCRIBED: &[Described] = &[
         name: "opendal_fetch",
         stage: crate::words::Stage::Connect,
         explorer_facing: true,
-        summary: "Copies one object from a storage backend, such as S3 or HTTPS, to a file.",
-        wraps: &[Wraps {
-            id: "opendal",
-            name: "Apache OpenDAL",
-            url: "https://opendal.apache.org",
-            use_: "Reads the object through the storage service its address names, such as S3 or HTTP.",
-        }],
+        summary: "Copies one file from a storage service, a file server, HDFS or an HTTPS address.",
+        wraps: &[OPENDAL, RUSSH],
         example: r#"- name: fetch_breweries
   op: opendal_fetch@1
   with:
@@ -1806,6 +1848,46 @@ const DESCRIBED: &[Described] = &[
             "The file the object is written to, relative to the protocol directory.",
         )],
         sources: &["from"],
+    },
+    Described {
+        name: "opendal_list",
+        stage: crate::words::Stage::Connect,
+        explorer_facing: true,
+        summary: "Lists the files a storage service, file server or HDFS holds, one row each, with their size and date.",
+        wraps: &[OPENDAL, RUSSH],
+        example: r#"- name: list_deliveries
+  op: opendal_list@1
+  with:
+    from: s3://example-bucket/raw/
+    to: raw/deliveries.parquet
+"#,
+        reads: &[],
+        writes: &[role(
+            "to",
+            "file",
+            "The Parquet file holding a row per stored file, relative to the protocol directory.",
+        )],
+        sources: &["from"],
+    },
+    Described {
+        name: "opendal_put",
+        stage: crate::words::Stage::Publish,
+        explorer_facing: true,
+        summary: "Copies a file, as it is, to a storage service, a file server or HDFS.",
+        wraps: &[OPENDAL, RUSSH],
+        example: r#"- name: send_breweries
+  op: opendal_put@1
+  with:
+    from: build/breweries.parquet
+    to: s3://example-bucket/published/breweries.parquet
+"#,
+        reads: &[role(
+            "from",
+            "file",
+            "The file to copy, relative to the protocol directory.",
+        )],
+        writes: &[],
+        sources: &[],
     },
     Described {
         name: "html_link_discover",
@@ -3390,6 +3472,8 @@ mod with_schema_tests {
             "parquet_export" => configuration_fields::<ParquetExportConfig>(),
             "http_fetch" => configuration_fields::<HttpFetchConfig>(),
             "opendal_fetch" => configuration_fields::<OpendalFetchConfig>(),
+            "opendal_list" => configuration_fields::<opendal_list::OpendalListConfig>(),
+            "opendal_put" => configuration_fields::<opendal_put::OpendalPutConfig>(),
             "html_link_discover" => configuration_fields::<HtmlLinkDiscoverConfig>(),
             "archive_extract" => configuration_fields::<ArchiveExtractConfig>(),
             "datapackage_describe" => configuration_fields::<DatapackageDescribeConfig>(),
@@ -5928,6 +6012,8 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "parquet_export" => read_as::<ParquetExportConfig>(with),
             "http_fetch" => read_as::<HttpFetchConfig>(with),
             "opendal_fetch" => read_as::<OpendalFetchConfig>(with),
+            "opendal_list" => read_as::<opendal_list::OpendalListConfig>(with),
+            "opendal_put" => read_as::<opendal_put::OpendalPutConfig>(with),
             "html_link_discover" => read_as::<HtmlLinkDiscoverConfig>(with),
             "archive_extract" => read_as::<ArchiveExtractConfig>(with),
             "datapackage_describe" => read_as::<DatapackageDescribeConfig>(with),
@@ -6050,6 +6136,18 @@ ap.add_argument("--nowhere", default=NOWHERE)
         );
     }
 
+    fn credential_plan(c: &OpendalCredential) -> Json {
+        json!({
+            "type": c.kind.as_str(),
+            "region": c.region,
+            "endpoint": c.endpoint,
+            "account_id": c.account_id,
+            "account_name": c.account_name,
+            "host_key": c.host_key,
+            "env": c.env,
+        })
+    }
+
     /// What a step from `with` acts on for each of its keys, built by the functions
     /// its `run` builds it with: the SQL it runs, the argv it spawns, the headers it
     /// sends, and the paths it reads and writes. `Err` when the operator refuses
@@ -6090,6 +6188,9 @@ ap.add_argument("--nowhere", default=NOWHERE)
                     "headers_env": secret_headers,
                     "headers_after_a_redirect": request_headers(&cfg.headers, &secret_headers, false),
                     "pin": cfg.pinned_digest().map_err(refused)?,
+                    "method": cfg.method.as_str(),
+                    "body": cfg.body,
+                    "body_file": cfg.body_file,
                 })
             }
             "opendal_fetch" => {
@@ -6099,20 +6200,27 @@ ap.add_argument("--nowhere", default=NOWHERE)
                     .iter()
                     .map(|(k, s)| (k.clone(), s.format_value(s.env_var())))
                     .collect();
-                let credential = cfg.credential.as_ref().map(|c| {
-                    json!({
-                        "type": c.kind.as_str(),
-                        "region": c.region,
-                        "endpoint": c.endpoint,
-                        "account_id": c.account_id,
-                        "account_name": c.account_name,
-                        "env": c.env,
-                    })
-                });
+                let credential = cfg.credential.as_ref().map(credential_plan);
                 json!({
                     "headers": cfg.request_headers(),
                     "headers_env": secret_headers,
                     "credential": credential,
+                })
+            }
+            "opendal_list" => {
+                let (cfg, place) =
+                    opendal_list::OpendalListConfig::parse(&with).map_err(refused)?;
+                json!({
+                    "from": place.canonical_uri,
+                    "recursive": cfg.recursive,
+                    "credential": cfg.credential.as_ref().map(credential_plan),
+                })
+            }
+            "opendal_put" => {
+                let (cfg, place) = opendal_put::OpendalPutConfig::parse(&with).map_err(refused)?;
+                json!({
+                    "to": place.canonical_uri,
+                    "credential": cfg.credential.as_ref().map(credential_plan),
                 })
             }
             "html_link_discover" => {
@@ -6410,7 +6518,18 @@ ap.add_argument("--nowhere", default=NOWHERE)
                     }
                     let name = joined(&path, key);
                     let value = marked(key, prop);
-                    let set_full = with_key_at(&full, &path, key, value.clone());
+                    // A key the probe leaves out for another it may not be set with
+                    // gets a manifest without that other.
+                    let rivals = object["x-at-most-one-of"]
+                        .as_array()
+                        .filter(|keys| keys.iter().any(|k| k == key.as_str()));
+                    let set_full = rivals
+                        .into_iter()
+                        .flatten()
+                        .filter(|k| *k != key.as_str())
+                        .fold(with_key_at(&full, &path, key, value.clone()), |m, k| {
+                            without_key_at(&m, &path, k.as_str().expect("a key's name"))
+                        });
                     if let Err(e) = plan_of(op, &set_full, dir) {
                         faults.push(format!(
                             "{op}: a manifest setting `{name}` to {value} is refused: {e}"
@@ -7537,6 +7656,30 @@ fn resolve_headers_env(
 
 struct HttpFetch;
 
+/// The request `http_fetch` makes. `GET` downloads a file under the freshness contract;
+/// every other method sends a body to be answered, and its reply is kept as it comes.
+#[derive(Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+#[serde(rename_all = "UPPERCASE")]
+enum HttpMethod {
+    #[default]
+    Get,
+    Post,
+    Put,
+    Patch,
+}
+
+impl HttpMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            HttpMethod::Get => "GET",
+            HttpMethod::Post => "POST",
+            HttpMethod::Put => "PUT",
+            HttpMethod::Patch => "PATCH",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Debug))]
 #[serde(deny_unknown_fields)]
@@ -7556,6 +7699,15 @@ struct HttpFetchConfig {
     /// origin it never asks, and the manifest has said which bytes it wants.
     #[serde(default)]
     sha256: Option<String>,
+    /// The request method.
+    #[serde(default)]
+    method: HttpMethod,
+    /// The request body, sent as written.
+    #[serde(default)]
+    body: Option<String>,
+    /// A file whose bytes are the request body, relative to the manifest directory.
+    #[serde(default)]
+    body_file: Option<String>,
 }
 
 impl HttpFetchConfig {
@@ -7564,7 +7716,25 @@ impl HttpFetchConfig {
             Error::ManifestValidation(format!("http_fetch: invalid `with:` config: {}", e))
         })?;
         validate_headers_and_env("http_fetch", &cfg.headers, &cfg.headers_env)?;
+        let refused = |why: &str| Err(Error::ManifestValidation(format!("http_fetch: {why}")));
+        if cfg.body.is_some() && cfg.body_file.is_some() {
+            return refused("give the request `body` or `body_file`, not both");
+        }
+        if cfg.method == HttpMethod::Get && (cfg.body.is_some() || cfg.body_file.is_some()) {
+            return refused("a GET request carries no body; set `method: POST` to send one");
+        }
         Ok(cfg)
+    }
+
+    /// The bytes sent as the request body, read from `body_file` when it names them.
+    #[cfg(any(feature = "http-fetch", test))]
+    fn body_bytes(&self, dir: &Path) -> Result<Vec<u8>> {
+        match (&self.body, &self.body_file) {
+            (Some(text), _) => Ok(text.clone().into_bytes()),
+            (None, Some(file)) => std::fs::read(dir.join(file))
+                .map_err(|e| fetch_failed(format!("http_fetch: read `body_file` {file}: {e}"))),
+            (None, None) => Ok(Vec::new()),
+        }
     }
 
     /// The pinned digest, normalised, or a manifest error naming the bad value — a
@@ -7786,6 +7956,107 @@ fn serve_from_cache(
     Ok(unchanged())
 }
 
+/// Stream a response to a `.part` file beside `out`, hashing as it goes. The caller
+/// renames it, so a killed run never leaves a truncated artifact that looks complete.
+#[cfg(feature = "http-fetch")]
+fn stream_to_part(resp: ureq::Response, url: &str, out: &Path) -> Result<(PathBuf, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+
+    let tmp = out.with_extension("part");
+    let mut reader = resp.into_reader();
+    let mut file = std::fs::File::create(&tmp)
+        .map_err(|e| fetch_failed(format!("http_fetch: create {}: {}", tmp.display(), e)))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| fetch_failed(format!("http_fetch: read body {url}: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| fetch_failed(format!("http_fetch: write {}: {}", tmp.display(), e)))?;
+        hasher.update(&buf[..n]);
+    }
+    let _ = file.sync_all();
+    Ok((tmp, format!("{:x}", hasher.finalize())))
+}
+
+/// How much of a refusal's body an error quotes: a SOAP fault or a JSON API's message
+/// arrives with the 4xx or 5xx, and says what the status alone does not.
+#[cfg(feature = "http-fetch")]
+const ERROR_BODY_BYTES: u64 = 2048;
+
+/// Make a request that sends a body, and keep its reply in `out`.
+///
+/// None of a GET's shortcuts apply, because the reply answers the body and not the URL
+/// alone: the shared cache is neither read nor written, no validator is sent, and any
+/// sidecar an earlier GET left beside `out` goes, so no later run revalidates this reply
+/// against that address. A redirect is refused rather than followed: it would send the
+/// body, and whatever it holds, to a host the Protocol does not name.
+#[cfg(feature = "http-fetch")]
+fn send_request(
+    cfg: &HttpFetchConfig,
+    secret_headers: &[(String, String)],
+    pin: Option<&str>,
+    dir: &Path,
+    out: &Path,
+) -> Result<StepOutput> {
+    use std::io::Read;
+
+    let verb = cfg.method.as_str();
+    let body = cfg.body_bytes(dir)?;
+    let mut req = ureq::builder().redirects(0).build().request(verb, &cfg.url);
+    for (k, v) in request_headers(&cfg.headers, secret_headers, true) {
+        req = req.set(&k, &v);
+    }
+    let resp = match req.send_bytes(&body) {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(code, resp)) => {
+            let mut said = Vec::new();
+            let _ = resp
+                .into_reader()
+                .take(ERROR_BODY_BYTES)
+                .read_to_end(&mut said);
+            let said = String::from_utf8_lossy(&said);
+            return Err(fetch_failed(format!(
+                "http_fetch: {verb} {}: status code {code}: {}",
+                cfg.url,
+                said.trim()
+            )));
+        }
+        Err(e) => {
+            return Err(fetch_failed(format!("http_fetch: {verb} {}: {e}", cfg.url)));
+        }
+    };
+    if (300..400).contains(&resp.status()) {
+        return Err(Error::StepExecution {
+            step: "http_fetch".to_string(),
+            source: std::io::Error::other(format!(
+                "{verb} {} was redirected ({}) to {}, and a request with a body is not sent on; \
+                 set `url` to the address that answers it",
+                cfg.url,
+                resp.status(),
+                resp.header("Location")
+                    .unwrap_or("an address it does not name"),
+            )),
+        });
+    }
+    let (tmp, digest) = stream_to_part(resp, &cfg.url, out)?;
+    if let Some(want) = pin
+        && !digest.eq_ignore_ascii_case(want)
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(pin_mismatch(&cfg.url, &digest, want));
+    }
+    crate::ingress_meta::remove(out)
+        .and_then(|()| std::fs::rename(&tmp, out))
+        .map_err(|e| fetch_failed(format!("http_fetch: rename {}: {}", out.display(), e)))?;
+    Ok(unchanged())
+}
+
 /// Non-retryable refusal when the bytes a fetch would land, keep or materialise
 /// do not match the Protocol's `sha256:` pin.
 #[cfg(feature = "http-fetch")]
@@ -7860,6 +8131,9 @@ impl Operator for HttpFetch {
         cfg.pinned_digest()?;
         // The network source is not a graph node; only the local artifact is.
         let mut assets = OpAssets::default();
+        if let Some(ref file) = cfg.body_file {
+            assets.record_reads(file.clone(), crate::asset_kind::AssetKind::File);
+        }
         assets.record_produces(cfg.out.clone(), crate::asset_kind::AssetKind::File);
         Ok(assets)
     }
@@ -7881,10 +8155,6 @@ impl Operator for HttpFetch {
 
     #[cfg(feature = "http-fetch")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
-        use std::io::{Read, Write};
-
-        use sha2::{Digest, Sha256};
-
         use crate::ingress_meta::{self, FetchMeta};
 
         let cfg = HttpFetchConfig::parse(with)?;
@@ -7893,6 +8163,10 @@ impl Operator for HttpFetch {
         let out = ctx.dir.join(&cfg.out);
         if let Some(parent) = out.parent() {
             let _ = std::fs::create_dir_all(parent);
+        }
+
+        if cfg.method != HttpMethod::Get {
+            return send_request(&cfg, &secret_headers, pin.as_deref(), ctx.dir, &out);
         }
 
         // The shared cache, unless this fetch carries a credential — see
@@ -8087,28 +8361,7 @@ impl Operator for HttpFetch {
             identity = RemoteIdentity::read(&resp);
         }
 
-        // Stream to a sibling `.part` file, hashing as we go, then atomically rename —
-        // a killed run never leaves a truncated artifact that looks complete.
-        let tmp = out.with_extension("part");
-        let mut reader = resp.into_reader();
-        let mut file = std::fs::File::create(&tmp)
-            .map_err(|e| fetch_failed(format!("http_fetch: create {}: {}", tmp.display(), e)))?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 65536];
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| fetch_failed(format!("http_fetch: read body {}: {}", cfg.url, e)))?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n])
-                .map_err(|e| fetch_failed(format!("http_fetch: write {}: {}", tmp.display(), e)))?;
-            hasher.update(&buf[..n]);
-        }
-        let _ = file.sync_all();
-        drop(file);
-        let digest = format!("{:x}", hasher.finalize());
+        let (tmp, digest) = stream_to_part(resp, &cfg.url, &out)?;
 
         // A pin the transfer does not satisfy is refused before the bytes land: the
         // manifest said which artifact it wanted and this is not it. Non-retryable —
@@ -8182,7 +8435,8 @@ use crate::storage::OpendalCredentialKind;
 #[cfg_attr(not(feature = "opendal"), allow(dead_code))]
 #[serde(deny_unknown_fields)]
 struct OpendalFetchConfig {
-    /// Scheme-dispatched source: `https://host/key`, `s3://bucket/key`, `r2://…`, `gcs://…`, `azblob://…`
+    /// Scheme-dispatched source: `https://host/key`, `s3://bucket/key`, `r2://…`, `gcs://…`, `azblob://…`,
+    /// `ftp://…`, `sftp://…`, `webhdfs://…`, `swebhdfs://…`
     from: String,
     /// Destination path, relative to the manifest directory. Written atomically.
     to: String,
@@ -8203,31 +8457,25 @@ impl OpendalFetchConfig {
             Error::ManifestValidation(format!("opendal_fetch: invalid `with:` config: {}", e))
         })?;
         validate_headers_and_env("opendal_fetch", &cfg.headers, &cfg.headers_env)?;
-        if let Some(ref cred) = cfg.credential {
-            cred.validate("opendal_fetch")?;
-        }
         if let Some((scheme, _)) = cfg.from.split_once("://") {
             if !cfg.headers_env.is_empty() && !matches!(scheme, "http" | "https") {
                 return Err(Error::ManifestValidation(format!(
                     "opendal_fetch: `headers_env` is only supported for http/https URLs, not '{scheme}://'"
                 )));
             }
-            if let Some(ref cred) = cfg.credential {
-                if !cred.scheme_matches(scheme) {
-                    return Err(Error::ManifestValidation(format!(
-                        "opendal_fetch: `credential.type: {}` does not match URL scheme '{scheme}://'",
-                        cred.kind.as_str()
-                    )));
-                }
-            } else if scheme == "r2" {
-                return Err(Error::ManifestValidation(
-                    "opendal_fetch: `r2://` URLs require a `credential:` block".to_string(),
-                ));
-            } else if matches!(scheme, "azblob" | "az" | "azure") {
-                return Err(Error::ManifestValidation(format!(
-                    "opendal_fetch: `{scheme}://` URLs require a `credential:` block (type `azure`)"
-                )));
+            if store::has_folders(scheme) {
+                let place = store::parse_place(
+                    "opendal_fetch",
+                    "from",
+                    &cfg.from,
+                    cfg.credential.as_ref(),
+                )?;
+                store::require_file("opendal_fetch", "from", &place)?;
+            } else {
+                store::check_credential("opendal_fetch", scheme, cfg.credential.as_ref())?;
             }
+        } else if let Some(ref cred) = cfg.credential {
+            cred.validate("opendal_fetch")?;
         }
         Ok(cfg)
     }
@@ -8288,8 +8536,6 @@ impl Operator for OpendalFetch {
 
     #[cfg(feature = "opendal")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
-        use opendal::layers::RetryLayer;
-
         let cfg = OpendalFetchConfig::parse(with)?;
         let out = ctx.dir.join(&cfg.to);
         if let Some(parent) = out.parent() {
@@ -8298,7 +8544,7 @@ impl Operator for OpendalFetch {
 
         let (scheme, rest) = cfg.from.split_once("://").ok_or_else(|| {
             Error::ManifestValidation(format!(
-                "opendal_fetch: `from` must be a scheme URL (https://…, s3://…, r2://…, gcs://…, azblob://…), got '{}'",
+                "opendal_fetch: `from` must be a scheme URL (https://…, s3://…, r2://…, gcs://…, azblob://…, ftp://…, sftp://…, webhdfs://…, swebhdfs://…), got '{}'",
                 cfg.from
             ))
         })?;
@@ -8321,35 +8567,19 @@ impl Operator for OpendalFetch {
             None
         };
 
-        let op = crate::storage::build_operator(
+        let store = store::Store::open(
             "opendal_fetch",
             scheme,
             authority,
             cfg.credential.as_ref(),
             http_opts,
-            None,
-            |var| ctx.secret(var).map(str::to_string),
-            |var| ctx.optional_secret(var).map(str::to_string),
-            fetch_failed,
+            ctx,
         )?;
-        let op = op.layer(RetryLayer::new());
-
-        // OpenDAL's blocking bridge requires an entered tokio runtime.
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|e| fetch_failed(format!("opendal_fetch: tokio runtime: {}", e)))?;
-        let _guard = rt.enter();
-        let bop = opendal::blocking::Operator::new(op)
-            .map_err(|e| fetch_failed(format!("opendal_fetch: blocking bridge: {}", e)))?;
-        let buf = bop
-            .read(path)
-            .map_err(|e| fetch_failed(format!("opendal_fetch: read {}: {}", cfg.from, e)))?;
-
         let tmp = out.with_extension("part");
-        std::fs::write(&tmp, buf.to_vec())
+        let mut file = std::fs::File::create(&tmp)
             .map_err(|e| fetch_failed(format!("opendal_fetch: write {}: {}", tmp.display(), e)))?;
+        store.read(path, &mut file)?;
+        drop(file);
         std::fs::rename(&tmp, &out)
             .map_err(|e| fetch_failed(format!("opendal_fetch: rename {}: {}", out.display(), e)))?;
 
@@ -17336,6 +17566,18 @@ out: build/records.jsonl
             cfg!(feature = "opendal"),
             "from: s3://bucket/a.parquet\nto: build/a.parquet",
         ),
+        (
+            "opendal_list",
+            "opendal",
+            cfg!(feature = "opendal"),
+            "from: s3://bucket/raw/\nto: build/files.parquet",
+        ),
+        (
+            "opendal_put",
+            "opendal",
+            cfg!(feature = "opendal"),
+            "from: build/a.parquet\nto: s3://bucket/a.parquet",
+        ),
     ];
 
     // A build without a transport still knows the operators it carries: each is in the
@@ -18481,6 +18723,141 @@ out: build/records.jsonl
         let with: Value =
             serde_yaml::from_str(&format!("url: {}\nout: build/artifact.bin", url)).unwrap();
         HttpFetch.run(&with, &test_ctx(dir, &env))
+    }
+
+    /// An origin that gives every request `answer`, and what each one sent, body and all.
+    #[cfg(feature = "http-fetch")]
+    fn answering(answer: &str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/rpc", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (heard, answer) = (requests.clone(), answer.to_string());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                while reader.read_line(&mut request).is_ok_and(|n| n > 2) {}
+                let length = request
+                    .lines()
+                    .find_map(|l| {
+                        l.to_lowercase()
+                            .strip_prefix("content-length: ")?
+                            .parse()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                request.push_str(std::str::from_utf8(&body).unwrap());
+                heard.lock().unwrap().push(request);
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        (url, requests)
+    }
+
+    /// `HTTP/1.1 <status>` with `body`, as [`answering`] takes it.
+    #[cfg(feature = "http-fetch")]
+    fn reply(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    // The reply answers the body, so neither the copy on disk, its sidecar nor a matching
+    // pin may stand in for asking.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_post_is_sent_every_time_and_leaves_no_sidecar() {
+        let (url, requests) = answering(&reply("200 OK", "the price is 3"));
+        let dir = tempfile::tempdir().unwrap();
+        let out = artifact(dir.path());
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::fs::write(dir.path().join("ask.xml"), "<ask/>").unwrap();
+        let earlier = crate::ingress_meta::FetchMeta {
+            url: url.clone(),
+            ..Default::default()
+        };
+        crate::ingress_meta::write(&out, &earlier).unwrap();
+
+        let pin = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest("the price is 3"))
+        };
+        for body in ["body: '{\"item\": 1}'", "body_file: ask.xml"] {
+            fetch_with(
+                dir.path(),
+                &url,
+                None,
+                &format!("method: POST\n{body}\nsha256: {pin}"),
+            )
+            .unwrap();
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), "the price is 3");
+            assert!(crate::ingress_meta::read(&out).is_none());
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("POST /rpc ") && requests[0].ends_with("{\"item\": 1}"));
+        assert!(requests[1].ends_with("<ask/>"));
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_post_that_is_refused_or_answers_the_wrong_bytes_writes_nothing() {
+        let wrong_pin = format!("sha256: {}", "0".repeat(64));
+        let moved = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://elsewhere.invalid/\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n";
+        for (answer, more, says) in [
+            (
+                reply("500 Internal Server Error", "<Fault>no such item</Fault>"),
+                "",
+                "no such item",
+            ),
+            (
+                moved.to_string(),
+                "",
+                "redirected (307) to http://elsewhere.invalid/",
+            ),
+            (reply("200 OK", "other bytes"), wrong_pin.as_str(), "0000"),
+        ] {
+            let (url, requests) = answering(&answer);
+            let dir = tempfile::tempdir().unwrap();
+            let said = fetch_with(
+                dir.path(),
+                &url,
+                None,
+                &format!("method: POST\nbody: ask\n{more}"),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(said.contains(says), "{said}");
+            assert!(!artifact(dir.path()).exists(), "{says}");
+            assert_eq!(requests.lock().unwrap().len(), 1, "{says}");
+        }
+    }
+
+    #[test]
+    fn a_get_carries_no_body_and_a_request_has_one_body() {
+        for (with, says) in [
+            ("body: a", "a GET request carries no body"),
+            ("body_file: a.xml", "a GET request carries no body"),
+            ("method: POST\nbody: a\nbody_file: a.xml", "not both"),
+            ("method: DELETE", "unknown variant"),
+        ] {
+            let with = serde_yaml::from_str(&format!("url: https://x.invalid/\nout: a\n{with}"));
+            let said = HttpFetchConfig::parse(&with.unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(said.contains(says), "{said}");
+        }
+        let with = "url: https://x.invalid/\nout: a\nmethod: POST\nbody_file: ask.xml";
+        let assets = HttpFetch
+            .assets(&serde_yaml::from_str(with).unwrap())
+            .unwrap();
+        assert_eq!(assets.reads, ["ask.xml"]);
     }
 
     // The sidecar records the validator the REDIRECT offered, not the one
@@ -20025,6 +20402,9 @@ out: build/records.jsonl
             headers: BTreeMap::new(),
             headers_env: BTreeMap::new(),
             sha256: Some(want.clone()),
+            method: HttpMethod::Get,
+            body: None,
+            body_file: None,
         };
         let prior = crate::ingress_meta::FetchMeta {
             url: cfg.url.clone(),

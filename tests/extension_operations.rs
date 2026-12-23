@@ -2,7 +2,7 @@
 //! operations:
 //!
 //!   1. `read-columnar` (Parquet, Avro, ORC, Arrow IPC, Delta Lake, Iceberg)
-//!   2. `parse-xml` (extract, extract_all, extract_elements, attributes,
+//!   2. `read-elements` over HTML and XML files, and `parse-xml` (extract, extract_all, extract_elements, attributes,
 //!      to_json, validate via `webbed`)
 //!   3. `tokenise-text` (tokens, stem, ngrams, tfidf via core SQL and `fts`)
 //!   4. `parse-address` (United States addresses via `us_address_standardizer`)
@@ -2287,6 +2287,104 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
             fs::copy(&path, &target).unwrap();
         }
     }
+}
+
+/// `read-elements` over a page a browser would mend, over namespaced XML whose declaration
+/// names an encoding, and over a file that is not XML, which must fail.
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+fn live_read_elements_reads_pages_and_documents_in_order() {
+    let p = Protocol::live();
+    p.write_file(
+        "page.html",
+        "<table><tr><th>Beer<tr class=r><td>Ale &amp; co<td><a href='/ale'>3</a>\
+         <tr class=r><td>Stout<td></table><p>unclosed"
+            .as_bytes(),
+    );
+    // More than nine rows, so an order kept as text would show.
+    let items: String = (1..=11)
+        .map(|n| format!("<item id=\"{n}\"><name>caf\u{e9} {n}</name></item>"))
+        .collect();
+    p.write_file(
+        "docs/a.xml",
+        &format!("\u{feff}<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n<list xmlns=\"urn:x\">{items}</list>").as_bytes(),
+    );
+    p.write_file(
+        "docs/b.xml",
+        "<list xmlns=\"urn:x\"><item id=\"12\"/></list>".as_bytes(),
+    );
+    p.write_file("bad.xml", b"<list><item>");
+    let record = |name: &str, args: &[&str]| {
+        let mut all = vec!["operation", "record", "read-elements", "--name", name];
+        for arg in args {
+            all.extend(["--arg", arg]);
+        }
+        p.ok(&all);
+    };
+    record(
+        "beers",
+        &[
+            "path=page.html",
+            "format=html",
+            "rows=//tr[@class=\"r\"]",
+            r#"fields=[{"name":"it's","path":"td[1]"},{"name":"link","path":"td[2]/a/@href"},{"name":"price","path":"td[2]","type":"INTEGER"}]"#,
+        ],
+    );
+    record(
+        "items",
+        &[
+            "path=docs/*.xml",
+            "format=xml",
+            "rows=//x:item",
+            r#"fields=[{"name":"id","path":"@id","type":"INTEGER"},{"name":"name","path":"x:name"}]"#,
+            r#"namespaces=[{"prefix":"x","uri":"urn:x"}]"#,
+        ],
+    );
+    p.ok(&["run"]);
+
+    let db = p.db();
+    let beers: Vec<(String, Option<String>, Option<i32>)> = db
+        .prepare("SELECT * FROM beers")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        beers,
+        [
+            ("Ale & co".to_string(), Some("/ale".to_string()), Some(3)),
+            ("Stout".to_string(), None, None),
+        ]
+    );
+    let items: Vec<(i32, Option<String>)> = db
+        .prepare("SELECT * FROM items")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut expected: Vec<(i32, Option<String>)> = (1..=11)
+        .map(|n| (n, Some(format!("caf\u{e9} {n}"))))
+        .collect();
+    expected.push((12, None));
+    assert_eq!(items, expected);
+    drop(db);
+
+    record(
+        "broken",
+        &[
+            "path=bad.xml",
+            "format=xml",
+            "rows=//item",
+            r#"fields=[{"name":"a","path":"."}]"#,
+        ],
+    );
+    let out = p.arc(&["run"]);
+    assert!(!out.status.success());
+    let said =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("is not well-formed XML"), "{said}");
 }
 
 #[test]

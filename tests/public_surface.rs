@@ -433,6 +433,10 @@ const MODULE_FILES: [&str; 108] = [
     // Shared OpenDAL credential/operator builder and `arc storage ls` bridge. Private to
     // the crate.
     "storage.rs",
+    "sftp.rs",
+    "operator/store.rs",
+    "operator/opendal_list.rs",
+    "operator/opendal_put.rs",
     // Subflow protocol resolution, workspace mirroring, transitive hashing, and zero-copy file exchange.
     // Private to the crate.
     "subflow.rs",

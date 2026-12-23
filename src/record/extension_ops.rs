@@ -11,6 +11,7 @@ use super::*;
 
 pub(super) const READ_COLUMNAR: &str = "read-columnar";
 pub(super) const PARSE_XML: &str = "parse-xml";
+pub(super) const READ_ELEMENTS: &str = "read-elements";
 pub(super) const TOKENISE_TEXT: &str = "tokenise-text";
 pub(super) const PARSE_ADDRESS: &str = "parse-address";
 
@@ -111,6 +112,24 @@ pub(super) const READ_COLUMNAR_OP: Operation = Operation {
         "nanoarrow",
         "orc",
     ])),
+    preview_sql: None,
+    outputs: None,
+};
+
+pub(super) const READ_ELEMENTS_OP: Operation = Operation {
+    long_name: READ_ELEMENTS,
+    stage: Stage::Connect,
+    summary: "Reads the elements an XPath picks out of an HTML or XML file into a table, one row each.",
+    reads: &[],
+    writes: &[STEP_TABLE],
+    parameters: read_elements_parameters,
+    sql: read_elements_sql,
+    recognised: None,
+    checks: Some(read_elements_checks),
+    reads_checks: None,
+    notes: Some(super::read_file_notes),
+    extensions: Some(parse_xml_extensions),
+    extension_hint: Some(ExtensionHint::Fixed(&["webbed"])),
     preview_sql: None,
     outputs: None,
 };
@@ -721,6 +740,13 @@ fn parse_xml_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> R
         _ => unreachable!("admitted parse-xml mode enum"),
     }
 
+    check_namespaces(PARSE_XML, arguments)
+}
+
+fn check_namespaces(
+    long_name: &str,
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
     if let Some(namespaces) = arguments
         .get("namespaces")
         .and_then(serde_json::Value::as_array)
@@ -735,17 +761,16 @@ fn parse_xml_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> R
                 .get("uri")
                 .and_then(serde_json::Value::as_str)
                 .expect("admitted namespace uri");
-            check_non_empty_text(PARSE_XML, &format!("namespaces[{idx}].prefix"), prefix)?;
-            check_non_empty_text(PARSE_XML, &format!("namespaces[{idx}].uri"), uri)?;
+            check_non_empty_text(long_name, &format!("namespaces[{idx}].prefix"), prefix)?;
+            check_non_empty_text(long_name, &format!("namespaces[{idx}].uri"), uri)?;
             if !seen_prefixes.insert(prefix) {
                 return Err(refused(format!(
-                    "the namespace prefix `{prefix}` is in `namespaces` of `{PARSE_XML}` twice; \
+                    "the namespace prefix `{prefix}` is in `namespaces` of `{long_name}` twice; \
                      bind each prefix once"
                 )));
             }
         }
     }
-
     Ok(())
 }
 
@@ -879,6 +904,171 @@ fn parse_xml_sql(recording: &Recording) -> String {
     format!(
         "{prelude}BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\nSELECT {base}, {}\nFROM {from};\n{renames}COMMIT;\n",
         projections.join(", ")
+    )
+}
+
+// ------------------------------------------------------------ read-elements
+
+const MARKUP_FORMATS: [&str; 2] = ["html", "xml"];
+
+fn read_elements_parameters() -> serde_json::Value {
+    let mut namespaces = parse_xml_parameters()["properties"]["namespaces"].take();
+    namespaces["description"] = "The prefixes the paths use for XML namespaces (`xml` only). An \
+        element in a default namespace needs one too."
+        .into();
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "format", "rows", "fields"],
+        "properties": {
+            "path": {
+                "type": "string",
+                "x-kind": "path",
+                "description": "The file to read, or a glob of files. A page or a reply is \
+                    fetched to a file first, with `http_fetch`.",
+            },
+            "format": {
+                "type": "string",
+                "enum": MARKUP_FORMATS,
+                "description": "`html` reads a page as a browser would, mending what is \
+                    malformed. `xml` fails on a file that is not well-formed.",
+            },
+            "rows": {
+                "type": "string",
+                "description": "XPath of the elements that each make a row, such as \
+                    `//table[@id='prices']//tr`.",
+            },
+            "fields": {
+                "type": "array",
+                "minItems": 1,
+                "description": "The columns, in order.",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "path"],
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "x-kind": "column",
+                            "x-new": true,
+                            "description": "The column's name.",
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "XPath from the row's element down to the value: \
+                                `td[2]`, `a/@href`, or `.` for the element's own text. The first \
+                                match is taken; the column is null where there is none.",
+                        },
+                        "type": {
+                            "type": "string",
+                            "x-kind": "type",
+                            "description": "DuckDB type to cast the text to, an empty text \
+                                becoming null. Left out, the column is text.",
+                        },
+                    },
+                },
+            },
+            "namespaces": namespaces,
+        },
+    })
+}
+
+fn read_elements_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    if arg_str(arguments, "format") == Some("html") {
+        forbid_args(
+            READ_ELEMENTS,
+            "with `format: html`",
+            arguments,
+            &["namespaces"],
+        )?;
+    }
+    check_namespaces(READ_ELEMENTS, arguments)?;
+    for key in ["path", "rows"] {
+        let text = arg_str(arguments, key).expect("admitted text");
+        check_non_empty_text(READ_ELEMENTS, key, text)?;
+    }
+    let mut names = Vec::new();
+    for (idx, field) in element_fields(arguments).iter().enumerate() {
+        let key = format!("fields[{idx}].path");
+        let path = field["path"].as_str().expect("admitted field path");
+        check_non_empty_text(READ_ELEMENTS, &key, path)?;
+        // An XML row is cut out of its file before its fields are read, and an HTML one is
+        // not, so a path that leaves the row would find different things in the two.
+        if path.starts_with('/') || path.contains("..") || path.contains('|') {
+            return Err(refused(format!(
+                "the argument `{key}` of `{READ_ELEMENTS}` must lead down from the row's \
+                 element: it cannot start with `/`, climb with `..` or join paths with `|`"
+            )));
+        }
+        names.push(field["name"].as_str().expect("admitted field name"));
+    }
+    check_unique_names(READ_ELEMENTS, "fields", &names)
+}
+
+fn element_fields(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> &Vec<serde_json::Value> {
+    arguments["fields"].as_array().expect("admitted fields")
+}
+
+fn read_elements_sql(recording: &Recording) -> String {
+    let prelude = load_extensions_sql(&parse_xml_extensions(recording));
+    let table = quote_ident(recording.name);
+    let path = sql_escape(recording.text("path"));
+    let rows = sql_escape(recording.text("rows"));
+    let ns = xml_namespace_arg(recording.arguments);
+    let xml = recording.text("format") == "xml";
+
+    // DuckDB hands the text over as UTF-8 whatever the file was, so an XML declaration
+    // naming another encoding would have it decoded twice.
+    let (text, found) = if xml {
+        (
+            "CASE WHEN xml_valid(content) \
+             THEN regexp_replace(content, '^\\x{FEFF}?\\s*<\\?xml[^>]*\\?>', '') \
+             ELSE error(filename || ' is not well-formed XML') END"
+                .to_string(),
+            format!(
+                "SELECT file, generate_subscripts(elements, 1) AS position, \
+                 unnest(elements) AS element\n  \
+                 FROM (SELECT file, xml_extract_elements(text, '{rows}'{ns}) AS elements FROM files)"
+            ),
+        )
+    } else {
+        (
+            "content".to_string(),
+            format!(
+                "SELECT file, text, \
+                 unnest(range(1, html_extract_text(text, 'count({rows})')[1]::BIGINT + 1)) AS position\n  \
+                 FROM files"
+            ),
+        )
+    };
+    let columns: Vec<String> = element_fields(recording.arguments)
+        .iter()
+        .map(|field| {
+            let path = sql_escape(field["path"].as_str().expect("admitted field path"));
+            let value = if xml {
+                format!("xml_extract_text(found.element, '/*/{path}'{ns})[1]")
+            } else {
+                format!(
+                    "html_extract_text(found.text, '({rows})[' || found.position || ']/{path}')[1]"
+                )
+            };
+            let value = match field.get("type").and_then(serde_json::Value::as_str) {
+                Some(ty) => format!("CAST(nullif({value}, '') AS {ty})"),
+                None => value,
+            };
+            let name = column_ident(field["name"].as_str().expect("admitted field name"));
+            format!("{value} AS {name}")
+        })
+        .collect();
+    format!(
+        "{prelude}CREATE OR REPLACE TABLE {table} AS\n\
+         WITH files AS (\n  SELECT filename AS file, {text} AS text\n  FROM read_text('{path}')\n), \
+         found AS (\n  {found}\n)\n\
+         SELECT\n  {}\nFROM found\nORDER BY found.file, found.position;\n",
+        columns.join(",\n  ")
     )
 }
 
@@ -1834,6 +2024,36 @@ mod tests {
         assert!(validate.contains(
             "CASE WHEN payload IS NULL THEN NULL ELSE xml_valid(payload) END AS __arc_xml"
         ));
+    }
+
+    #[test]
+    fn read_elements_refuses_paths_that_leave_the_row() {
+        let with = |path: &str| {
+            render_model(
+                READ_ELEMENTS,
+                None,
+                serde_json::json!({
+                    "path": "page.html",
+                    "format": "html",
+                    "rows": "//tr",
+                    "fields": [{ "name": "a", "path": path }],
+                }),
+            )
+        };
+        for good in ["td[2]", ".", "a/@href", ".//span"] {
+            with(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+        }
+        for bad in ["/html/body", "//td", "../th", "td | th", " "] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        let html_with_namespaces = serde_json::json!({
+            "path": "page.html",
+            "format": "html",
+            "rows": "//tr",
+            "fields": [{ "name": "a", "path": "." }],
+            "namespaces": [{ "prefix": "n", "uri": "urn:n" }],
+        });
+        assert!(render_model(READ_ELEMENTS, None, html_with_namespaces).is_err());
     }
 
     #[test]

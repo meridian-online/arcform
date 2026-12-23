@@ -1158,6 +1158,7 @@ mod tests {
             "http_fetch",
             "lake_descriptor",
             "opendal_fetch",
+            "opendal_list",
             "reconcile",
         ];
         let mut ingress = ingress;

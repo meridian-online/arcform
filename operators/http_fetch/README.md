@@ -1,6 +1,6 @@
 # http_fetch
 
-Downloads one file over HTTP or HTTPS into the Protocol directory. Pin the file's SHA-256 and a run takes it from arc's shared fetch cache without asking the origin again. Its code lives in arc itself (`src/operator.rs`).
+Downloads one file over HTTP or HTTPS into the Protocol directory. Or sends a request with a body, such as a `POST` or a SOAP call, and keeps the reply. Pin a download's SHA-256 and a run takes it from arc's shared fetch cache without asking the origin again. Its code lives in arc itself (`src/operator.rs`).
 
 <!-- arc:reference:start -->
 
