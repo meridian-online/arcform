@@ -12,9 +12,12 @@ use duckdb::Connection;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 
-use super::column_transform::{quote_table_ref, validate_distinct_tables, validate_table_ref};
+use super::column_transform::{
+    quote_table_ref, split_table_ref, validate_distinct_tables, validate_table_ref,
+};
 use super::{OpAssets, OpContext, Operator, measure_file, sql_string_literal};
 use crate::asset_kind::AssetKind;
+use crate::contract::quote_ident;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 use crate::manifest::{
@@ -419,6 +422,13 @@ impl Load<'_> {
                 self.library, self.library_version
             )));
         }
+        if let (Some(schema), _) = split_table_ref(self.into) {
+            conn.execute_batch(&format!(
+                "CREATE SCHEMA IF NOT EXISTS {}",
+                quote_ident(schema)
+            ))
+            .map_err(|e| failed(format!("create schema `{schema}`: {e}")))?;
+        }
         conn.execute_batch(&format!(
             "CREATE OR REPLACE TABLE {} AS SELECT * FROM {source}",
             quote_table_ref(self.into)
@@ -528,6 +538,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(differing, 0);
+
+        // A schema the database does not hold yet is made, as other operators make one.
+        bench
+            .run("from: models/m\ninto: kept.models\nlibrary: duckdb\nlibrary_version: v2.0.1")
+            .unwrap();
+        assert!(bench.has_table("models"));
     }
 
     #[test]
