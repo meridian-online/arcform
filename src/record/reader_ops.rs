@@ -727,7 +727,7 @@ fn read_html_table_sql(recording: &Recording) -> String {
              SELECT CASE (SELECT count(*) FROM picked)\n        \
                  WHEN 1 THEN CASE WHEN EXISTS (FROM __arc_named)\n            \
                      THEN {{'names': (SELECT list(final_name ORDER BY column_index) FROM __arc_deduped), 'body': (SELECT body FROM picked)}}\n            \
-                     ELSE error('{READ_HTML_TABLE}: table {number} of the page has no cells') END\n        \
+                     ELSE error('{READ_HTML_TABLE}: table {number} of the page has no row to read, only headings if any') END\n        \
                  WHEN 0 THEN error('{READ_HTML_TABLE}: the page has no table {number}')\n        \
                  ELSE error('{READ_HTML_TABLE}: `path` names more than one page') END\n\
          );\n\

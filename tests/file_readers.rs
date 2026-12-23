@@ -989,6 +989,20 @@ fn read_html_table_reads_the_table_numbered() {
     );
     let said = protocol.failing_run();
     assert!(said.contains("the page has no table 9"), "{said}");
+
+    let protocol = Protocol::new("");
+    std::fs::write(
+        protocol.dir().join("raw/headings.html"),
+        "<table><tr><th>Site</th><th>Open</th></tr></table>",
+    )
+    .unwrap();
+    protocol.record(
+        "read-html-table",
+        "headings",
+        json!({"path": "raw/headings.html", "header_row": true}),
+    );
+    let said = protocol.failing_run();
+    assert!(said.contains("table 1 of the page has no row"), "{said}");
 }
 
 /// A server that answers every request with `body` and keeps each request's path and
