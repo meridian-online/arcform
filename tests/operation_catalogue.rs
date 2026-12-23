@@ -96,6 +96,7 @@ const MANAGE_DDL: &str = "manage-ddl";
 const READ_COLUMNAR: &str = "read-columnar";
 const PARSE_XML: &str = "parse-xml";
 const TOKENISE_TEXT: &str = "tokenise-text";
+const PARSE_ADDRESS: &str = "parse-address";
 const WRITE_FILE: &str = "write-file";
 const WRITE_DELIMITED: &str = "write-delimited";
 const WRITE_JSON: &str = "write-json";
@@ -103,8 +104,9 @@ const WRITE_COLUMNAR: &str = "write-columnar";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
-/// `lake_descriptor` and `opendal_fetch`.
-const OPERATORS: [&str; 21] = [
+/// `lake_descriptor`, `reconcile` and `opendal_fetch`, and `libpostal` only running
+/// `parse_international_address`.
+const OPERATORS: [&str; 24] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -126,6 +128,9 @@ const OPERATORS: [&str; 21] = [
     "convert_charset",
     "encrypt_column",
     "describe_write",
+    "standardise_contact",
+    "parse_international_address",
+    "reconcile",
 ];
 
 /// Internal publishing/discovery operators that remain resolvable by exact name
@@ -134,7 +139,7 @@ const OPERATORS: [&str; 21] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 18] = [
+const EXPLORER_OPERATORS: [&str; 21] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
@@ -153,6 +158,9 @@ const EXPLORER_OPERATORS: [&str; 18] = [
     "convert_charset",
     "encrypt_column",
     "describe_write",
+    "standardise_contact",
+    "parse_international_address",
+    "reconcile",
 ];
 
 /// Every operator this build holds: [`OPERATORS`].
@@ -439,6 +447,7 @@ fn list_prints_each_operation_with_a_sentence() {
         READ_COLUMNAR,
         PARSE_XML,
         TOKENISE_TEXT,
+        PARSE_ADDRESS,
         WRITE_FILE,
         WRITE_DELIMITED,
         WRITE_JSON,
@@ -512,6 +521,7 @@ fn list_prints_each_operation_with_a_sentence() {
         READ_COLUMNAR,
         PARSE_XML,
         TOKENISE_TEXT,
+        PARSE_ADDRESS,
         WRITE_FILE,
         WRITE_DELIMITED,
         WRITE_JSON,
@@ -764,6 +774,7 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         READ_COLUMNAR,
         PARSE_XML,
         TOKENISE_TEXT,
+        PARSE_ADDRESS,
         WRITE_FILE,
         WRITE_DELIMITED,
         WRITE_JSON,
@@ -792,7 +803,7 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
             &EXPLORER_OPERATOR_DESCRIPTION_KEYS
         } else if matches!(
             op,
-            READ_COLUMNAR | PARSE_XML | TOKENISE_TEXT | WRITE_COLUMNAR
+            READ_COLUMNAR | PARSE_XML | TOKENISE_TEXT | PARSE_ADDRESS | WRITE_COLUMNAR
         ) {
             &DESCRIPTION_KEYS_WITH_EXTENSIONS
         } else {
@@ -1192,6 +1203,7 @@ fn list_prints_operations_and_explorer_facing_operators_only() {
         READ_COLUMNAR,
         PARSE_XML,
         TOKENISE_TEXT,
+        PARSE_ADDRESS,
         WRITE_FILE,
         WRITE_DELIMITED,
         WRITE_JSON,

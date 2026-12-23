@@ -311,6 +311,7 @@ fn called_with_each_operator_and_operation_it_returns_what_arc_operation_describ
                 "read-columnar",
                 "parse-xml",
                 "tokenise-text",
+                "parse-address",
                 "write-file",
                 "write-delimited",
                 "write-json",
@@ -366,6 +367,9 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "convert_charset",
         "encrypt_column",
         "describe_write",
+        "standardise_contact",
+        "parse_international_address",
+        "reconcile",
     ];
     let expected: Vec<&str> = [
         "filter-rows",
@@ -426,6 +430,7 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "read-columnar",
         "parse-xml",
         "tokenise-text",
+        "parse-address",
         "write-file",
         "write-delimited",
         "write-json",

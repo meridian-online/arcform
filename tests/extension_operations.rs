@@ -1,10 +1,11 @@
-//! End-to-end integration tests for the three extension-backed catalogue
+//! End-to-end integration tests for the four extension-backed catalogue
 //! operations:
 //!
 //!   1. `read-columnar` (Parquet, Avro, ORC, Arrow IPC, Delta Lake, Iceberg)
 //!   2. `parse-xml` (extract, extract_all, extract_elements, attributes,
 //!      to_json, validate via `webbed`)
 //!   3. `tokenise-text` (tokens, stem, ngrams, tfidf via core SQL and `fts`)
+//!   4. `parse-address` (United States addresses via `us_address_standardizer`)
 //!
 //! Offline tests run unconditionally in `cargo test --workspace` with zero
 //! network access: they verify `arc operation record`, `arcform.yaml`
@@ -247,7 +248,7 @@ fn real_duckdb() -> PathBuf {
         .expect("a DuckDB 2.0.1 CLI via ARC_DUCKDB_RECORD_BIN or on PATH")
 }
 
-/// Ensure all seven extensions exercised by the live tests are installed once
+/// Ensure all eight extensions exercised by the live tests are installed once
 /// before concurrent test threads run, avoiding parallel download races on a
 /// cold CI runner while still going through `arc extensions ensure`.
 fn ensure_live_extensions() {
@@ -273,6 +274,8 @@ fn ensure_live_extensions() {
                 "nanoarrow",
                 "--ext",
                 "webbed",
+                "--ext",
+                "us_address_standardizer",
             ])
             .output()
             .expect("spawn arc extensions ensure");
@@ -2896,4 +2899,70 @@ SELECT * FROM (VALUES
         "into=stemmed",
     ]);
     clash.assert_column_clash_rollback("stem_clash_out", "stemmed");
+}
+
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+fn live_parse_address_splits_us_addresses_and_survives_nulls() {
+    let p = Protocol::live();
+    p.add_sql_step(
+        "seed_offices",
+        "models/00_seed_offices.sql",
+        "\
+CREATE OR REPLACE TABLE offices AS
+SELECT * FROM (VALUES
+    (1, '350 5th Ave Apt 7B, New York, NY 10118-0110'),
+    (2, NULL::VARCHAR),
+    (3, '1600 Pennsylvania Avenue NW, Washington, DC 20500'),
+    (4, 'PO Box 1234, Austin, TX 78701'),
+    (5, '500 N. Michigan Ave., Suite 600, Chicago, Illinois 60611'),
+    (6, ''),
+    (7, NULL::VARCHAR)
+) AS t(id, addr);
+",
+    );
+    p.ok(&[
+        "operation",
+        "record",
+        "parse-address",
+        "--on",
+        "offices",
+        "--name",
+        "offices_split",
+        "--arg",
+        "column=addr",
+        "--arg",
+        "keep_source=false",
+    ]);
+    p.ok(&["run"]);
+
+    let columns = p.columns("offices_split");
+    assert_eq!(columns.len(), 16, "{columns:?}");
+    assert_eq!(columns[..2], ["id", "address_street_number"]);
+    let db = p.db();
+    let mut stmt = db
+        .prepare(
+            "SELECT concat_ws('|', address_street_number, address_pre_direction, \
+             address_street_name, address_suffix, address_post_direction, address_unit_type, \
+             address_unit, address_po_box, address_city, address_state, address_zip) \
+             FROM offices_split ORDER BY id",
+        )
+        .unwrap();
+    let rows: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "350|FIFTH|AVENUE|APT|7B|NEW YORK|NY|10118-0110",
+            "",
+            "1600|PENNSYLVANIA|AVENUE|NW|WASHINGTON|DC|20500",
+            "PO BOX 1234|AUSTIN|TX|78701",
+            "500|N|MICHIGAN|AVENUE|SUITE|600|CHICAGO|IL|60611",
+            "",
+            "",
+        ]
+    );
 }

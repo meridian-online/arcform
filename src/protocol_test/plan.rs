@@ -73,17 +73,18 @@ pub(crate) struct Placement {
     pub fixture: String,
     /// Where it lands, relative to the Protocol's folder. For a file it stands in for, the
     /// output as the manifest declares it, so the file lands where the step reading it
-    /// looks; for a table, `.arc-test/fixtures/<step>.<ext>`.
+    /// looks; for a table, `.arc-test/fixtures/<step>.<ext>`, or `<step>.<n>.<ext>` for the
+    /// nth table of a step that makes several.
     pub dest: String,
     /// The `break:` statements to run on it once placed, if any.
     pub statements: Option<String>,
     /// The step it stands in for.
     pub step_name: String,
-    /// For a fixture standing in for a step that reads a remote connection and makes one
-    /// table, that table, spelt as the step makes it: the copy's step loads the placed
-    /// file into it instead. `None` for a fixture standing in for a file.
+    /// For a fixture standing in for a table, made by a step that reads a remote connection
+    /// or an operator that fetches, that table, spelt as the step makes it: the copy's step
+    /// loads the placed file into it instead. `None` for a fixture standing in for a file.
     pub table_target: Option<String>,
-    /// The parts that qualify `table_target`, as a DuckDB step writes them (`analytics`,
+    /// The parts that qualify `table_target`, as the step writes them (`analytics`,
     /// or a catalogue then a schema), each one identifier; empty when the table is not
     /// qualified, which a step on a connection never is.
     pub table_schema: Vec<String>,
@@ -99,8 +100,9 @@ const TABLE_FIXTURE_TYPES: [&str; 7] = ["csv", "tsv", "parquet", "json", "jsonl"
 enum StandsIn {
     /// The files the step writes.
     Files,
-    /// The one table, lowercased, a step reading a remote connection makes.
-    Table(String),
+    /// The tables, lowercased, the step makes: one for a step reading a remote connection,
+    /// one or more for an operator that fetches.
+    Tables(Vec<String>),
 }
 
 /// What a `fixtures:` key resolved to.
@@ -131,7 +133,9 @@ enum FixtureTarget<'a> {
 /// `run_protocol` step whose local child (recursively) fails those invariants or is a
 /// registry reference refuses the test.
 ///
-/// The one table fixture: a `sql:` step that reads a remote connection (its query runs
+/// A table fixture stands in for two kinds of step. An operator that fetches and makes
+/// only tables is keyed by its name when it makes one, and otherwise by each table. And a
+/// `sql:` step that reads a remote connection (its query runs
 /// on one, or its DuckDB SQL names a table on one), writes nothing there, and makes
 /// exactly one table and nothing else may be keyed by its name or that table's. Its
 /// fixture lands at `.arc-test/fixtures/<step>.<ext>`, and the copy's step loads it into
@@ -174,7 +178,8 @@ pub(crate) fn plan_test(
     let reach = Reach::new(manifest);
     let catalog = &reach.catalog;
     // A fixture cannot stand in for a publishing step, nor for one that makes a table,
-    // unless that step reads a remote connection and makes only that one table.
+    // unless that step reads a remote connection and makes only that one table, or is an
+    // operator that fetches and makes nothing but tables.
     let refuse_unfixturable = |key: &str, step: &Step| -> std::result::Result<StandsIn, String> {
         if operator(step).is_some_and(|op| op.publishes()) {
             return Err(format!(
@@ -202,7 +207,7 @@ pub(crate) fn plan_test(
                 a.produces.iter().map(|p| a.declared_kind.get(p)).collect();
             return match (a.produces.iter().next(), kinds.as_slice()) {
                 (Some(table), [Some(AssetKind::Table)]) if step.sql.is_some() => {
-                    Ok(StandsIn::Table(table.clone()))
+                    Ok(StandsIn::Tables(vec![table.clone()]))
                 }
                 _ => Err(format!(
                     "fixture '{key}': step '{}' reads {}, and a fixture stands in for such a \
@@ -213,11 +218,14 @@ pub(crate) fn plan_test(
                 )),
             };
         }
-        if let Some(table) = a
-            .produces
-            .iter()
-            .find(|p| a.declared_kind.get(*p) == Some(&AssetKind::Table))
+        let is_table = |p: &&String| a.declared_kind.get(*p) == Some(&AssetKind::Table);
+        if operator(step).is_some_and(|op| op.ingress())
+            && !a.produces.is_empty()
+            && a.produces.iter().all(|p| is_table(&p))
         {
+            return Ok(StandsIn::Tables(a.produces.iter().cloned().collect()));
+        }
+        if let Some(table) = a.produces.iter().find(is_table) {
             return Err(format!(
                 "fixture '{key}': step '{}' makes the table {}, and a fixture stands in for a \
                  file; give the fixture to the step that writes the file it reads",
@@ -235,10 +243,25 @@ pub(crate) fn plan_test(
     let mut placements = Vec::new();
     for (key, fixture) in &test.fixtures {
         let target = if let Some(step) = manifest.steps.iter().find(|s| s.name == *key) {
-            if let StandsIn::Table(table) = refuse_unfixturable(key, step)? {
+            if let StandsIn::Tables(tables) = refuse_unfixturable(key, step)? {
+                // A step is often named after one of the tables it makes.
+                let lowered = key.to_lowercase();
+                let named = match tables.as_slice() {
+                    [one] => Some(one),
+                    several => several.iter().find(|t| **t == lowered),
+                };
+                let Some(table) = named else {
+                    let list: Vec<String> = tables.iter().map(|t| declared(step, t)).collect();
+                    return Err(format!(
+                        "fixture '{key}': step '{key}' makes {} tables ({}); key a fixture by \
+                         each table instead",
+                        tables.len(),
+                        list.join(", ")
+                    ));
+                };
                 FixtureTarget::Step {
                     step,
-                    output: table,
+                    output: table.clone(),
                     table: true,
                 }
             } else {
@@ -310,27 +333,13 @@ pub(crate) fn plan_test(
                 .iter()
                 .find(|s| assets(s).produces.contains(&lowered))
             {
-                match refuse_unfixturable(key, step)? {
-                    // Such a step makes one table, the one this key found it by.
-                    StandsIn::Table(_) => FixtureTarget::Step {
-                        step,
-                        output: lowered,
-                        table: true,
-                    },
-                    StandsIn::Files => {
-                        if assets(step).declared_kind.get(&lowered) != Some(&AssetKind::File) {
-                            return Err(format!(
-                                "fixture '{key}': step '{}' does not write it as a single file, \
-                                 which is what a fixture stands in for",
-                                step.name
-                            ));
-                        }
-                        FixtureTarget::Step {
-                            step,
-                            output: lowered,
-                            table: false,
-                        }
-                    }
+                // The key is one of this step's tables, so a step that passes is one whose
+                // tables a fixture can stand in for.
+                refuse_unfixturable(key, step)?;
+                FixtureTarget::Step {
+                    step,
+                    output: lowered,
+                    table: true,
                 }
             } else {
                 return Err(format!(
@@ -349,15 +358,26 @@ pub(crate) fn plan_test(
                 let (dest, table_target, table_schema) = if table {
                     // The graph names a DuckDB step's table without its schema; the copy's load
                     // must make it where the step made it. A step on a connection lands as the last
-                    // part of its target, as `arc run` lands it.
-                    let mut parts = match resolved_step_connection(manifest, step) {
-                        None => qualified_target(dir, step, &output),
-                        Some(_) => None,
+                    // part of its target, as `arc run` lands it. An operator names its table
+                    // `table` or `schema.table`.
+                    let mut parts = if step.op.is_some() {
+                        Some(declared_output.split('.').map(str::to_string).collect())
+                    } else if resolved_step_connection(manifest, step).is_none() {
+                        qualified_target(dir, step, &output)
+                    } else {
+                        None
                     }
                     .unwrap_or_else(|| vec![declared_output.clone()]);
                     let table = parts.pop().unwrap_or_else(|| declared_output.clone());
+                    let made = &assets(step).produces;
+                    let nth = made.iter().position(|p| *p == output).unwrap_or(0) + 1;
+                    let suffix = if made.len() > 1 {
+                        format!(".{nth}")
+                    } else {
+                        String::new()
+                    };
                     (
-                        table_fixture_dest(key, &step.name, fixture)?,
+                        table_fixture_dest(key, &step.name, &suffix, fixture)?,
                         Some(table),
                         parts,
                     )
@@ -405,16 +425,19 @@ pub(crate) fn plan_test(
         .map(|p| p.step_name.as_str())
         .collect();
 
-    // A fixtured step does not run, so every file it writes has to come from a fixture.
+    // A fixtured step does not run, so every file it writes, or every table a table fixture
+    // stands in for one of, has to come from a fixture.
     for step in &manifest.steps {
-        if tabled.contains(step.name.as_str()) {
-            continue;
-        }
         let Some(outputs) = keyed.get(step.name.as_str()) else {
             continue;
         };
         let a = assets(step);
-        let missing: Vec<String> = file_outputs(step)
+        let made: Vec<String> = if tabled.contains(step.name.as_str()) {
+            a.produces.iter().cloned().collect()
+        } else {
+            file_outputs(step)
+        };
+        let missing: Vec<String> = made
             .iter()
             .filter(|p| !outputs.contains(*p))
             .map(|p| declared_case(a, p))
@@ -507,6 +530,7 @@ pub(crate) fn plan_test(
     let mut named: BTreeMap<String, &str> = BTreeMap::new();
     for placement in placements.iter().filter(|p| p.table_target.is_some()) {
         if let Some(other) = named.insert(placement.step_name.to_lowercase(), &placement.step_name)
+            && other != placement.step_name
         {
             return Err(format!(
                 "fixture '{}': steps '{other}' and '{}' both have a table fixture, and their \
@@ -950,10 +974,16 @@ fn connection_of(name: &str) -> &str {
     name.split(['.', ':']).next().unwrap_or(name)
 }
 
-/// Where a table fixture for `step` lands: `.arc-test/fixtures/<step>.<ext>`, the
-/// extension the fixture's own in lower case. Refused when the file is not a type a table
+/// Where a table fixture for `step` lands: `.arc-test/fixtures/<step><suffix>.<ext>`, the
+/// suffix telling apart the tables of a step that makes several and the extension the
+/// fixture's own in lower case. Refused when the file is not a type a table
 /// can be loaded from, or the step's name cannot be a file name.
-fn table_fixture_dest(key: &str, step: &str, fixture: &str) -> std::result::Result<String, String> {
+fn table_fixture_dest(
+    key: &str,
+    step: &str,
+    suffix: &str,
+    fixture: &str,
+) -> std::result::Result<String, String> {
     let extension = Path::new(fixture)
         .extension()
         .and_then(|e| e.to_str())
@@ -972,7 +1002,7 @@ fn table_fixture_dest(key: &str, step: &str, fixture: &str) -> std::result::Resu
              rename the step"
         ));
     }
-    Ok(format!("{TABLE_FIXTURES_DIR}/{step}.{extension}"))
+    Ok(format!("{TABLE_FIXTURES_DIR}/{step}{suffix}.{extension}"))
 }
 
 /// Whether `name` can be one file name in a folder: not empty, not `.` or `..`, and
@@ -1128,6 +1158,7 @@ mod tests {
             "http_fetch",
             "lake_descriptor",
             "opendal_fetch",
+            "reconcile",
         ];
         let mut ingress = ingress;
         ingress.sort_unstable();
@@ -2369,6 +2400,65 @@ steps:
             );
         }
     }
+
+    /// An operator that fetches and makes tables: one, and one with a second table.
+    #[test]
+    fn a_table_fixture_stands_in_for_each_table_of_a_fetching_operator() {
+        let one = "name: t\nsteps:\n  - name: match\n    op: reconcile@1\n    with:\n      \
+                   input: banks\n      output: ref.Matched\n      column: bank\n      \
+                   service: https://names.example/api\n      threshold: 90\n";
+        let two = format!("{one}      candidates: found\n");
+        for key in ["match", "ref.matched"] {
+            let plan =
+                plan_manifest(one, &[], &test_with(&[(key, "testdata/m.csv")], &[])).unwrap();
+            assert_eq!(plan.removed_steps, Vec::<String>::new());
+            let placed = &plan.placements[0];
+            assert_eq!(placed.dest, ".arc-test/fixtures/match.csv");
+            assert_eq!(placed.table_target.as_deref(), Some("Matched"));
+            assert_eq!(placed.table_schema, ["ref"]);
+        }
+
+        let both = [
+            ("found", "testdata/f.csv"),
+            ("ref.matched", "testdata/m.csv"),
+        ];
+        let plan = plan_manifest(&two, &[], &test_with(&both, &[])).unwrap();
+        // In the fixtures' order, each numbered by its own table's place among the step's.
+        let dests: Vec<&str> = plan.placements.iter().map(|p| p.dest.as_str()).collect();
+        assert_eq!(
+            dests,
+            [
+                ".arc-test/fixtures/match.1.csv",
+                ".arc-test/fixtures/match.2.csv"
+            ]
+        );
+
+        let refused = |fixtures: &[(&str, &str)]| {
+            plan_manifest(&two, &[], &test_with(fixtures, &[])).unwrap_err()
+        };
+        let err = refused(&[("match", "testdata/m.csv")]);
+        assert!(err.contains("makes 2 tables"), "{err}");
+        assert!(err.contains("key a fixture by each table"), "{err}");
+        let err = refused(&both[..1]);
+        assert!(err.contains("but not for ref.Matched"), "{err}");
+        let err = refused(&[]);
+        assert!(err.contains("fetches data (reconcile)"), "{err}");
+
+        // A step named after one of its tables: the name is that table's key.
+        let plan = plan_manifest(
+            &two.replace("name: match", "name: found"),
+            &[],
+            &test_with(&both, &[]),
+        )
+        .unwrap();
+        let tables: Vec<Option<&str>> = plan
+            .placements
+            .iter()
+            .map(|p| p.table_target.as_deref())
+            .collect();
+        assert_eq!(tables, [Some("found"), Some("Matched")]);
+    }
+
     #[test]
     fn a_fixtured_step_naming_a_connection_runs_on_duckdb_under_another_engine() {
         // Every step names its connection, so none runs on the engine; the fixtured step

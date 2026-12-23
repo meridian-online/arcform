@@ -67,7 +67,7 @@ pub(crate) struct PackFileSpec {
     pub download_bytes: u64,
 }
 
-/// One unpacked file expected after extracting a [`PackSource::Archive`] pack revision.
+/// One unpacked file expected after extracting a [`PackArchive`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ExpectedFile {
     /// Target path relative to the pack's `data/` directory (POSIX `/` separators).
@@ -78,28 +78,59 @@ pub(crate) struct ExpectedFile {
     pub bytes: u64,
 }
 
+/// One compressed archive of a pack revision, verified before extraction and removed once
+/// unpacked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PackArchive {
+    pub format: ArchiveFormat,
+    /// Canonical upstream HTTPS URL.
+    pub url: String,
+    /// Expected SHA-256 of the archive as 64 lower-case hex digits.
+    pub sha256: String,
+    /// Expected byte length of the archive.
+    pub download_bytes: u64,
+    /// Total byte length of `files`.
+    pub unpacked_bytes: u64,
+    /// Every file the archive holds, and no other.
+    pub files: Vec<ExpectedFile>,
+}
+
 /// How a pack revision's payload is fetched and unpacked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum PackSource {
     /// One or more standalone files downloaded directly into `data/`.
     Files(Vec<PackFileSpec>),
-    /// A single compressed archive verified before extraction and removed once unpacked.
-    Archive {
-        format: ArchiveFormat,
-        url: String,
-        sha256: String,
-        download_bytes: u64,
-        unpacked_bytes: u64,
-        files: Vec<ExpectedFile>,
-    },
+    /// A single archive unpacked into `data/`.
+    Archive(PackArchive),
+    /// Several archives unpacked one after another into the same `data/`, for a pack its
+    /// upstream publishes in parts. No two may hold the same path.
+    Archives(Vec<PackArchive>),
 }
 
 impl PackSource {
+    /// The archives this revision is made of, in download order; none for
+    /// [`PackSource::Files`].
+    pub(crate) fn archives(&self) -> &[PackArchive] {
+        match self {
+            PackSource::Files(_) => &[],
+            PackSource::Archive(archive) => std::slice::from_ref(archive),
+            PackSource::Archives(archives) => archives,
+        }
+    }
+
+    /// Files on disk once this revision is installed.
+    pub(crate) fn file_count(&self) -> usize {
+        match self {
+            PackSource::Files(files) => files.len(),
+            _ => self.archives().iter().map(|a| a.files.len()).sum(),
+        }
+    }
+
     /// Total bytes transferred over the network to install this revision.
     pub(crate) fn download_bytes(&self) -> u64 {
         match self {
             PackSource::Files(files) => files.iter().map(|f| f.download_bytes).sum(),
-            PackSource::Archive { download_bytes, .. } => *download_bytes,
+            _ => self.archives().iter().map(|a| a.download_bytes).sum(),
         }
     }
 
@@ -107,7 +138,7 @@ impl PackSource {
     pub(crate) fn unpacked_bytes(&self) -> u64 {
         match self {
             PackSource::Files(files) => files.iter().map(|f| f.download_bytes).sum(),
-            PackSource::Archive { unpacked_bytes, .. } => *unpacked_bytes,
+            _ => self.archives().iter().map(|a| a.unpacked_bytes).sum(),
         }
     }
 
@@ -115,7 +146,7 @@ impl PackSource {
     pub(crate) fn urls(&self) -> Vec<&str> {
         match self {
             PackSource::Files(files) => files.iter().map(|f| f.url.as_str()).collect(),
-            PackSource::Archive { url, .. } => vec![url.as_str()],
+            _ => self.archives().iter().map(|a| a.url.as_str()).collect(),
         }
     }
 }
@@ -185,10 +216,12 @@ pub(crate) struct PackCatalogue {
 impl PackCatalogue {
     /// Return the curated pack catalogue compiled into this binary.
     ///
-    /// Pack entries are added alongside each pack-consuming operator once their upstream
-    /// URLs, byte counts, and SHA-256 digests are verified.
+    /// A pack entry is added alongside the operator that consumes it, once its upstream
+    /// URLs, byte counts and SHA-256 digests are verified.
     pub(crate) fn builtin() -> Self {
-        Self { packs: Vec::new() }
+        Self {
+            packs: vec![libpostal()],
+        }
     }
 
     /// Construct a catalogue from an explicit list of pack definitions (for tests and fixtures).
@@ -240,6 +273,96 @@ impl PackCatalogue {
     /// Every pack definition in catalogue order.
     pub(crate) fn all(&self) -> &[PackDef] {
         &self.packs
+    }
+}
+
+/// libpostal's parser model and dictionaries, as its version 1.0.0 release publishes them:
+/// one archive of the tables that normalise text and one of the parser's model. Its third
+/// archive, the language classifier, is left out because parsing an address does not use it.
+fn libpostal() -> PackDef {
+    let archive =
+        |name: &str, sha256: &str, download_bytes, files: &[(&str, u64, &str)]| PackArchive {
+            format: ArchiveFormat::TarGz,
+            url: format!("https://github.com/openvenues/libpostal/releases/download/v1.0.0/{name}"),
+            sha256: sha256.to_string(),
+            download_bytes,
+            unpacked_bytes: files.iter().map(|(_, bytes, _)| bytes).sum(),
+            files: files
+                .iter()
+                .map(|(rel_path, bytes, sha256)| ExpectedFile {
+                    rel_path: rel_path.to_string(),
+                    sha256: sha256.to_string(),
+                    bytes: *bytes,
+                })
+                .collect(),
+        };
+    PackDef {
+        id: "libpostal".to_string(),
+        name: "International addresses (libpostal)".to_string(),
+        description: "The model libpostal reads addresses from any country with, trained on \
+                      OpenStreetMap and OpenAddresses data"
+            .to_string(),
+        operators: vec!["parse_international_address".to_string()],
+        policy: PackPolicy::Rolling,
+        revisions: vec![PackRevision {
+            rev: "1.0.0".to_string(),
+            released_at: "2017-04-07".to_string(),
+            source: PackSource::Archives(vec![
+                archive(
+                    "libpostal_data.tar.gz",
+                    "d2ec50587bf3a7e46e18e5dcde32419134266f90774e3956f2c2f90d818ff9a1",
+                    10_190_140,
+                    &[
+                        (
+                            "address_expansions/address_dictionary.dat",
+                            8_737_530,
+                            "9fbf8779942bcc84841ac948ebd0c910b37edc7ff812125f09b6c39018747b1d",
+                        ),
+                        (
+                            "numex/numex.dat",
+                            396_966,
+                            "269630109fac796ab576b7fb29a36f3279c0c194e46a9abe91684653bf082a38",
+                        ),
+                        (
+                            "transliteration/transliteration.dat",
+                            19_570_085,
+                            "db75453e1d8a24302be0831304f9bb4792d41ea4e5a5e645c3839ee04763e64c",
+                        ),
+                    ],
+                ),
+                archive(
+                    "parser.tar.gz",
+                    "7194e9b0095f71aecb861269f675e50703e73e352a0b9d41c60f8d8ef5a03624",
+                    752_483_239,
+                    &[
+                        (
+                            "address_parser/address_parser_crf.dat",
+                            1_014_429_504,
+                            "e44b308e9e1942efe8ad8226929e29ca49e9ea2900ed36625c601c53509ba5c1",
+                        ),
+                        (
+                            "address_parser/address_parser_phrases.dat",
+                            137_484_586,
+                            "739643ea06d8c492ba57bd51ba1dc1243853e7f8c6130e3a7bd30150221119e6",
+                        ),
+                        (
+                            "address_parser/address_parser_postal_codes.dat",
+                            621_588_636,
+                            "7c5b20c541c16758cc73c41025f2327be525831dff272a6b4c3aeb901e481b1b",
+                        ),
+                        (
+                            "address_parser/address_parser_vocab.trie",
+                            99_219_597,
+                            "962a985f29530440035bd379826f38e35f0f0fc718926444658d89bbd70829b1",
+                        ),
+                    ],
+                ),
+            ]),
+            pack_sha256: "bf83737e1f79f5c5029935889f816abf1eb4184531ed89156ab26de20ef9ea73"
+                .to_string(),
+            licence: "MIT".to_string(),
+            attribution_url: "https://github.com/openvenues/libpostal".to_string(),
+        }],
     }
 }
 
@@ -333,7 +456,7 @@ mod tests {
         let rev_old = PackRevision {
             rev: "2026-01".to_string(),
             released_at: "2026-01-01".to_string(),
-            source: PackSource::Archive {
+            source: PackSource::Archive(PackArchive {
                 format: ArchiveFormat::TarGz,
                 url: "https://example.invalid/model-v1.tar.gz".to_string(),
                 sha256: "1".repeat(64),
@@ -344,7 +467,7 @@ mod tests {
                     sha256: "1".repeat(64),
                     bytes: 2_048,
                 }],
-            },
+            }),
             pack_sha256: compute_pack_sha256(&[("model.onnx".to_string(), "1".repeat(64))]),
             licence: "MIT".to_string(),
             attribution_url: "https://example.invalid/clip".to_string(),
@@ -591,87 +714,94 @@ mod tests {
                     pairs.push((f.rel_path.clone(), f.sha256.clone()));
                 }
             }
-            PackSource::Archive {
-                format: _,
-                url,
-                sha256,
-                download_bytes,
-                unpacked_bytes,
-                files,
-            } => {
-                if !is_valid_https_url(url) {
+            source => {
+                if source.archives().is_empty() {
                     return Err(format!(
-                        "pack '{pack_id}' rev '{}' archive url must be a valid https URL: '{url}'",
+                        "pack '{pack_id}' rev '{}' Archives source must list at least one archive",
                         rev.rev
                     ));
                 }
-                if !is_valid_sha256_hex(sha256) {
-                    return Err(format!(
-                        "pack '{pack_id}' rev '{}' archive has invalid sha256 '{sha256}'",
-                        rev.rev
-                    ));
-                }
-                if *download_bytes == 0 {
-                    return Err(format!(
-                        "pack '{pack_id}' rev '{}' archive must have non-zero download_bytes",
-                        rev.rev
-                    ));
-                }
-                if *unpacked_bytes == 0 {
-                    return Err(format!(
-                        "pack '{pack_id}' rev '{}' archive must have non-zero unpacked_bytes",
-                        rev.rev
-                    ));
-                }
-                if files.is_empty() {
-                    return Err(format!(
-                        "pack '{pack_id}' rev '{}' archive must list at least one expected file",
-                        rev.rev
-                    ));
-                }
-                let mut sum_bytes: u64 = 0;
-                for f in files {
-                    let (canonical, _) = crate::local_assets::verify::validate_rel_path(
-                        &f.rel_path,
-                    )
+            }
+        }
+        for PackArchive {
+            format: _,
+            url,
+            sha256,
+            download_bytes,
+            unpacked_bytes,
+            files,
+        } in rev.source.archives()
+        {
+            if !is_valid_https_url(url) {
+                return Err(format!(
+                    "pack '{pack_id}' rev '{}' archive url must be a valid https URL: '{url}'",
+                    rev.rev
+                ));
+            }
+            if !is_valid_sha256_hex(sha256) {
+                return Err(format!(
+                    "pack '{pack_id}' rev '{}' archive has invalid sha256 '{sha256}'",
+                    rev.rev
+                ));
+            }
+            if *download_bytes == 0 {
+                return Err(format!(
+                    "pack '{pack_id}' rev '{}' archive must have non-zero download_bytes",
+                    rev.rev
+                ));
+            }
+            if *unpacked_bytes == 0 {
+                return Err(format!(
+                    "pack '{pack_id}' rev '{}' archive must have non-zero unpacked_bytes",
+                    rev.rev
+                ));
+            }
+            if files.is_empty() {
+                return Err(format!(
+                    "pack '{pack_id}' rev '{}' archive must list at least one expected file",
+                    rev.rev
+                ));
+            }
+            let mut sum_bytes: u64 = 0;
+            for f in files {
+                let (canonical, _) = crate::local_assets::verify::validate_rel_path(&f.rel_path)
                     .map_err(|e| {
                         format!(
                             "pack '{pack_id}' rev '{}' invalid expected rel_path '{}': {e}",
                             rev.rev, f.rel_path
                         )
                     })?;
-                    if canonical != f.rel_path {
-                        return Err(format!(
-                            "pack '{pack_id}' rev '{}' expected rel_path '{}' is not canonical (expected '{canonical}')",
-                            rev.rev, f.rel_path
-                        ));
-                    }
-                    if !seen_paths.insert(f.rel_path.as_str()) {
-                        return Err(format!(
-                            "pack '{pack_id}' rev '{}' lists duplicate expected rel_path '{}'",
-                            rev.rev, f.rel_path
-                        ));
-                    }
-                    if !is_valid_sha256_hex(&f.sha256) {
-                        return Err(format!(
-                            "pack '{pack_id}' rev '{}' expected file '{}' has invalid sha256 '{}'",
-                            rev.rev, f.rel_path, f.sha256
-                        ));
-                    }
-                    sum_bytes = sum_bytes.checked_add(f.bytes).ok_or_else(|| {
-                        format!(
-                            "pack '{pack_id}' rev '{}' expected file byte sum overflows u64",
-                            rev.rev
-                        )
-                    })?;
-                    pairs.push((f.rel_path.clone(), f.sha256.clone()));
-                }
-                if sum_bytes != *unpacked_bytes {
+                if canonical != f.rel_path {
                     return Err(format!(
-                        "pack '{pack_id}' rev '{}' unpacked_bytes ({unpacked_bytes}) does not equal sum of expected file bytes ({sum_bytes})",
-                        rev.rev
+                        "pack '{pack_id}' rev '{}' expected rel_path '{}' is not canonical (expected '{canonical}')",
+                        rev.rev, f.rel_path
                     ));
                 }
+                if !seen_paths.insert(f.rel_path.as_str()) {
+                    return Err(format!(
+                        "pack '{pack_id}' rev '{}' lists duplicate expected rel_path '{}'",
+                        rev.rev, f.rel_path
+                    ));
+                }
+                if !is_valid_sha256_hex(&f.sha256) {
+                    return Err(format!(
+                        "pack '{pack_id}' rev '{}' expected file '{}' has invalid sha256 '{}'",
+                        rev.rev, f.rel_path, f.sha256
+                    ));
+                }
+                sum_bytes = sum_bytes.checked_add(f.bytes).ok_or_else(|| {
+                    format!(
+                        "pack '{pack_id}' rev '{}' expected file byte sum overflows u64",
+                        rev.rev
+                    )
+                })?;
+                pairs.push((f.rel_path.clone(), f.sha256.clone()));
+            }
+            if sum_bytes != *unpacked_bytes {
+                return Err(format!(
+                    "pack '{pack_id}' rev '{}' unpacked_bytes ({unpacked_bytes}) does not equal sum of expected file bytes ({sum_bytes})",
+                    rev.rev
+                ));
             }
         }
         Ok(pairs)
@@ -767,7 +897,7 @@ mod tests {
                 revisions: vec![PackRevision {
                     rev: "2026-01".to_string(),
                     released_at: "2026-01-20".to_string(),
-                    source: PackSource::Archive {
+                    source: PackSource::Archive(PackArchive {
                         format: ArchiveFormat::TarGz,
                         url: "https://example.invalid/libpostal/2026-01.tar.gz".to_string(),
                         sha256: h_arch,
@@ -778,7 +908,7 @@ mod tests {
                             sha256: h3.clone(),
                             bytes: 4_096,
                         }],
-                    },
+                    }),
                     pack_sha256: compute_pack_sha256(&[(
                         "address_parser/model.dat".to_string(),
                         h3,
@@ -790,10 +920,8 @@ mod tests {
         ]
     }
 
-    /// Guard for future entries added to [`PackCatalogue::builtin`].
-    ///
-    /// While `PackCatalogue::builtin()` ships no packs yet, this test executes over an
-    /// empty slice and cannot fail on its own; the checker logic itself is exercised by
+    /// Holds each entry of [`PackCatalogue::builtin`] to the invariants, and to naming only
+    /// operators that ask for it. The checker itself is exercised by
     /// `catalogue_invariant_checker_accepts_valid_rolling_and_pinned_packs` and
     /// `catalogue_invariant_checker_rejects_each_violation`.
     #[test]
@@ -802,12 +930,29 @@ mod tests {
         if let Err(err) = validate_catalogue_invariants(catalogue.all()) {
             panic!("built-in pack catalogue violated an invariant: {err}");
         }
+        for pack in catalogue.all() {
+            for op in &pack.operators {
+                let op = crate::operator::resolve(&format!("{op}@1"))
+                    .unwrap_or_else(|e| panic!("{}: {e}", pack.id));
+                let asked = op
+                    .required_packs(&serde_yaml::Value::Null)
+                    .unwrap_or_else(|e| panic!("{}: {e}", pack.id));
+                assert!(asked.iter().any(|r| r.pack_id == pack.id), "{}", pack.id);
+            }
+        }
     }
 
     #[test]
     fn catalogue_invariant_checker_accepts_valid_rolling_and_pinned_packs() {
         let packs = sample_valid_packs();
         validate_catalogue_invariants(&packs).expect("sample catalogue must pass every invariant");
+
+        // A pack in one archive reads the same whether or not it is written as a list.
+        let mut listed = packs.clone();
+        let source = &mut listed[1].revisions[0].source;
+        *source = PackSource::Archives(source.archives().to_vec());
+        validate_catalogue_invariants(&listed).expect("a list of one archive must pass");
+        assert_eq!(listed[1].revisions[0].source.file_count(), 1);
 
         // Verify JSON round-trip preserves policy values ("pinned" / "rolling") and invariants.
         let json = serde_json::to_string(&packs).expect("serialise catalogue");
@@ -991,8 +1136,8 @@ mod tests {
 
         // Archive invariants: bad archive sha256, non-HTTPS archive URL, and unpacked_bytes mismatch.
         let mut bad_arch_sha = sample_valid_packs();
-        if let PackSource::Archive { ref mut sha256, .. } = bad_arch_sha[1].revisions[0].source {
-            *sha256 = "ABCDEF".to_string();
+        if let PackSource::Archive(archive) = &mut bad_arch_sha[1].revisions[0].source {
+            archive.sha256 = "ABCDEF".to_string();
         }
         assert!(
             validate_catalogue_invariants(&bad_arch_sha)
@@ -1001,8 +1146,8 @@ mod tests {
         );
 
         let mut http_arch = sample_valid_packs();
-        if let PackSource::Archive { ref mut url, .. } = http_arch[1].revisions[0].source {
-            *url = "https://".to_string();
+        if let PackSource::Archive(archive) = &mut http_arch[1].revisions[0].source {
+            archive.url = "https://".to_string();
         }
         assert!(
             validate_catalogue_invariants(&http_arch)
@@ -1011,17 +1156,30 @@ mod tests {
         );
 
         let mut bad_unpacked = sample_valid_packs();
-        if let PackSource::Archive {
-            ref mut unpacked_bytes,
-            ..
-        } = bad_unpacked[1].revisions[0].source
-        {
-            *unpacked_bytes = 9_999;
+        if let PackSource::Archive(archive) = &mut bad_unpacked[1].revisions[0].source {
+            archive.unpacked_bytes = 9_999;
         }
         assert!(
             validate_catalogue_invariants(&bad_unpacked)
                 .unwrap_err()
                 .contains("does not equal sum of expected file bytes")
+        );
+
+        // Several archives: at least one, and no path in two of them.
+        let mut no_archives = sample_valid_packs();
+        no_archives[1].revisions[0].source = PackSource::Archives(Vec::new());
+        assert!(
+            validate_catalogue_invariants(&no_archives)
+                .unwrap_err()
+                .contains("at least one archive")
+        );
+        let mut same_path = sample_valid_packs();
+        let one = same_path[1].revisions[0].source.archives()[0].clone();
+        same_path[1].revisions[0].source = PackSource::Archives(vec![one.clone(), one]);
+        assert!(
+            validate_catalogue_invariants(&same_path)
+                .unwrap_err()
+                .contains("duplicate expected rel_path")
         );
     }
 }

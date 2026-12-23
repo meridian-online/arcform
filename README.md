@@ -16,13 +16,13 @@ This installs a release build for macOS (Apple silicon and Intel) or Linux (x86_
 cargo install arcform --locked --features mcp,bundled-duckdb,opendal
 ```
 
-From a checkout of this repository, build the same binary into `target/release/arc`:
+From a checkout of this repository, with `make` and C and C++ compilers installed, build what a release ships, `parse_international_address` included, into `target/release/arc`:
 
 ```sh
-cargo build --release --locked --features mcp,bundled-duckdb,opendal
+cargo build --release --locked --features mcp,bundled-duckdb,opendal,libpostal
 ```
 
-The `mcp` and `opendal` features (which add `arc mcp`, `opendal_fetch`, and `arc storage ls`) are off by default, and `bundled-duckdb` compiles DuckDB into `arc` so the build needs no DuckDB library.
+The `mcp`, `opendal` and `libpostal` features (which add `arc mcp`, `opendal_fetch`, `arc storage ls`, and `parse_international_address`) are off by default, and `bundled-duckdb` compiles DuckDB into `arc` so the build needs no DuckDB library. To run `parse_international_address` in an arc installed with `cargo install`, add `libpostal` to the features; it needs `make` and a C compiler, and with GCC 14 or later `CFLAGS=-Wno-incompatible-pointer-types` in the environment.
 
 What arc needs beside it:
 
