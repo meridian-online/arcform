@@ -10026,10 +10026,69 @@ fn remove_files_except(dir: &Path, keep: &std::collections::BTreeSet<PathBuf>) -
     Ok(removed)
 }
 
+/// Begin putting one extracted member on disk, before it is renamed into place.
+/// [`finish_member_sync`] completes the work for every member at once.
+///
+/// `File::sync_all` is a full flush of the drive's own cache on macOS (`F_FULLFSYNC`),
+/// at about 4 ms a file, which took hours over a million members. A plain `fsync` there
+/// hands the file to the drive without that flush. Linux needs nothing for each file,
+/// because `syncfs` waits for them all at the end. Elsewhere each file is synced in full.
+///
+/// Best-effort, as some filesystems refuse to sync.
+fn start_member_sync(file: &std::fs::File) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` is open for the whole call.
+        let _ = unsafe { libc::fsync(file.as_raw_fd()) };
+    }
+    #[cfg(target_os = "linux")]
+    let _ = file;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = file.sync_all();
+}
+
+/// Put every extracted member, and the names they were renamed to, on disk before the
+/// step is recorded as done. `dirs` is every directory written to.
+///
+/// A crash before this returns can leave a member incomplete under its own name. The
+/// step was not recorded as done, and arc hashes what a step wrote before it skips one,
+/// so the next run extracts again.
+fn finish_member_sync(dirs: &std::collections::BTreeSet<PathBuf>) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // One full sync for each filesystem: a linked subdirectory can be on another.
+        let mut filesystems = std::collections::BTreeMap::new();
+        for dir in dirs {
+            if let Ok(dir) = std::fs::File::open(dir)
+                && let Ok(meta) = dir.metadata()
+            {
+                start_member_sync(&dir);
+                filesystems.entry(meta.dev()).or_insert(dir);
+            }
+        }
+        for dir in filesystems.values() {
+            // The drive flush covers every file already handed to that drive.
+            #[cfg(target_os = "macos")]
+            let _ = dir.sync_all();
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                // SAFETY: `dir` is open for the whole call.
+                let _ = unsafe { libc::syncfs(dir.as_raw_fd()) };
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = dirs;
+}
+
 /// Extract the selected members of a zip `reader` into `dest`: case-preserving on
-/// disk, zip-slip guarded, atomic per-file write. When `dates_out` is set, also writes
-/// each extracted member's zip-recorded local date (`YYYY-MM-DD`, no time zone) as a
-/// JSON array of `{"member", "date"}` objects sorted by `member`.
+/// disk, zip-slip guarded, atomic per-file write, with one full sync to disk after the
+/// last member. When `dates_out` is set, also writes each extracted member's
+/// zip-recorded local date (`YYYY-MM-DD`, no time zone) as a JSON array of
+/// `{"member", "date"}` objects sorted by `member`.
 ///
 /// Validates all selected members before creating or writing any output: every explicit
 /// entry in `members` must appear in the archive exactly once, no selected member may
@@ -10151,6 +10210,7 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
 
     let mut written = Vec::with_capacity(plan.len());
     let mut recorded_dates = Vec::with_capacity(plan.len());
+    let mut dirs = BTreeSet::from([dest.to_path_buf()]);
     for item in plan {
         let mut entry = archive.by_index(item.index).map_err(|e| {
             fetch_failed(format!("archive_extract: read entry {}: {}", item.index, e))
@@ -10166,6 +10226,12 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
                     e
                 ))
             })?;
+            // Every directory from the member's own up to `dest`, since any of them may be new.
+            for dir in parent.ancestors().take_while(|dir| *dir != dest) {
+                if !dirs.insert(dir.to_path_buf()) {
+                    break;
+                }
+            }
         }
         // Atomic per-file write: sibling `<target>.part`, then rename.
         let mut tmp_os = target.clone().into_os_string();
@@ -10177,7 +10243,7 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
         std::io::copy(&mut entry, &mut f).map_err(|e| {
             fetch_failed(format!("archive_extract: extract '{}': {}", item.name, e))
         })?;
-        let _ = f.sync_all();
+        start_member_sync(&f);
         drop(f);
         std::fs::rename(&tmp, &target).map_err(|e| {
             fetch_failed(format!(
@@ -10194,6 +10260,8 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
             });
         }
     }
+
+    finish_member_sync(&dirs);
 
     if let Some(dates_path) = dates_out {
         recorded_dates.sort_by(|a, b| a.member.cmp(&b.member));
