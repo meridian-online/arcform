@@ -981,6 +981,7 @@ mod tests {
             ("parquet_export", Stage::Publish),
             ("ducklake_publish", Stage::Publish),
             ("datapackage_describe", Stage::Publish),
+            ("describe_write", Stage::Publish),
         ];
         for (name, expected_stage) in expected_operators {
             let entry = of(name).unwrap_or_else(|| panic!("{name} missing from operations.json"));

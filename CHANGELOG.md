@@ -11,6 +11,10 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **A new operator, `describe_write@1`, writes a table's data dictionary and JSON Schema, and the Protocol's lineage.** Each is written only when the step names a file for it.
+  - **`dictionary`** gives each column's name, storage type, FineType label and description, as CSV, JSON or a Markdown table by the file's ending. A description comes from the step's `descriptions`, else the column's comment in the database, else FineType's description of the type.
+  - **`schema`** is the JSON Schema from FineType's profile, checked against every row before it is written, so the table passes `arc table validate` on it. Where a column's values break the rules of its type, those rules are left out, the step warns with the count, and the column carries it as `x-arc-rules-dropped`.
+  - **`lineage`** gives the tables and files each step reads and makes, as `arc protocol read` reports them, and is written again whenever `arcform.yaml` or a SQL file it names changes.
 - **Four file-writing SQL operations join arc's operation catalogue (`write-file`, `write-delimited`, `write-json` and `write-columnar`).** Each writes a table with one `COPY … TO`, declares the file, folder or URL it writes, and gives its rows as a preview query that writes nothing.
   - **`write-file`** picks CSV, TSV, JSON, newline-delimited JSON or Parquet from the file's ending and refuses an ending it does not know.
   - **`write-delimited`** writes CSV, TSV, custom-delimited or fixed-width text, with delimiter, header, quoting, missing-value, date and compression options.

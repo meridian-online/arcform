@@ -30,6 +30,7 @@ use crate::error::{Error, Result};
 pub(crate) mod bound;
 mod column_transform;
 mod convert_charset;
+mod describe_write;
 pub(crate) mod descriptor_check;
 mod ducklake_publish;
 mod ducklake_write;
@@ -346,6 +347,7 @@ static OPENDAL_FETCH: OpendalFetch = OpendalFetch;
 static RUN_PROTOCOL: run_protocol::RunProtocol = run_protocol::RunProtocol;
 static CONVERT_CHARSET: convert_charset::ConvertCharset = convert_charset::ConvertCharset;
 static ENCRYPT_COLUMN: encrypt_column::EncryptColumn = encrypt_column::EncryptColumn;
+static DESCRIBE_WRITE: describe_write::DescribeWrite = describe_write::DescribeWrite;
 
 /// The built-in operator catalog: every operator, in every build.
 ///
@@ -381,6 +383,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &RUN_PROTOCOL,
         &CONVERT_CHARSET,
         &ENCRYPT_COLUMN,
+        &DESCRIBE_WRITE,
     ];
     // A test-only operator that requires the packs its `with:` names, so the run's pack
     // handling can be tested end to end before a shipped operator needs a pack. Present
@@ -512,6 +515,7 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         "splink" | "ydf" | "umap_project" | "text_embed" => Some("model"),
         "parquet_export"
         | "datapackage_describe"
+        | "describe_write"
         | "finetype_validate"
         | "frictionless_validate"
         | "ducklake_write"
@@ -1111,6 +1115,16 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 }
             }),
             &["input", "output", "column"],
+        ),
+        "describe_write" => object(
+            json!({
+                "input": { "type": "string", "description": "The table or view `dictionary` and `schema` describe: a bare name, or schema.table. Needed with either." },
+                "dictionary": { "type": "string", "pattern": "\\.(csv|json|md)$", "description": "The data dictionary to write: each column's name, storage type, FineType label and description. The file's ending picks CSV (`.csv`), JSON (`.json`) or a Markdown table (`.md`)." },
+                "schema": { "type": "string", "pattern": "\\.json$", "description": "The JSON Schema to write, from FineType's profile of the table. The step checks it against every row; where a column's values break the rules of the type FineType gave it, those rules are left out and the step warns." },
+                "lineage": { "type": "string", "pattern": "\\.json$", "description": "The Protocol's lineage to write, in JSON: the tables and files each step reads and makes, as `arc protocol read` reports them." },
+                "descriptions": { "type": "object", "additionalProperties": { "type": "string" }, "description": "The dictionary's description of each column named. A column left out takes the comment set on it in the database, else FineType's description of its type." }
+            }),
+            &[],
         ),
         "encrypt_column" => object(
             json!({
@@ -2401,6 +2415,49 @@ const DESCRIBED: &[Described] = &[
         )],
         sources: &[],
     },
+    Described {
+        name: "describe_write",
+        stage: crate::words::Stage::Publish,
+        explorer_facing: true,
+        summary: "Writes a table's data dictionary and JSON Schema, its columns typed by FineType, and the Protocol's lineage.",
+        wraps: &[Wraps {
+            id: "finetype",
+            name: "FineType",
+            url: "https://github.com/meridian-online/finetype",
+            use_: "Its `finetype profile` command types each column and writes the schema, its taxonomy describes each type, and its DuckDB extension checks the schema against the table.",
+        }],
+        example: r#"- name: describe
+  op: describe_write@1
+  with:
+    input: breweries
+    dictionary: docs/breweries.md
+    schema: schemas/breweries.json
+    lineage: docs/lineage.json
+"#,
+        reads: &[role(
+            "input",
+            "table",
+            "The table or view the dictionary and the schema describe.",
+        )],
+        writes: &[
+            role(
+                "dictionary",
+                "file",
+                "The data dictionary, as CSV, JSON or Markdown by the file's ending.",
+            ),
+            role(
+                "schema",
+                "file",
+                "The JSON Schema every row of the table passes.",
+            ),
+            role(
+                "lineage",
+                "file",
+                "The tables and files each step of the Protocol reads and makes, in JSON.",
+            ),
+        ],
+        sources: &[],
+    },
 ];
 
 /// The summary and the roles of the operator called `op_name`, or `None` for a name
@@ -3115,6 +3172,7 @@ mod with_schema_tests {
             "run_protocol" => configuration_fields::<run_protocol::RunProtocolConfig>(),
             "convert_charset" => configuration_fields::<convert_charset::ConvertCharsetConfig>(),
             "encrypt_column" => configuration_fields::<encrypt_column::EncryptColumnConfig>(),
+            "describe_write" => configuration_fields::<describe_write::DescribeWriteConfig>(),
             other => panic!(
                 "operator `{other}` is in the catalogue, but configuration_fields_of does \
                  not name its configuration struct — add it there"
@@ -3363,6 +3421,7 @@ mod with_schema_tests {
                     "https://probe.example/".to_string(),
                     format!("probe.{key}"),
                     format!("./probe_{key}"),
+                    format!("probe_{key}.json"),
                 ];
                 let Some(pattern) = prop["pattern"].as_str() else {
                     return json!(candidates[0]);
@@ -5646,6 +5705,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "run_protocol" => read_as::<run_protocol::RunProtocolConfig>(with),
             "convert_charset" => read_as::<convert_charset::ConvertCharsetConfig>(with),
             "encrypt_column" => read_as::<encrypt_column::EncryptColumnConfig>(with),
+            "describe_write" => read_as::<describe_write::DescribeWriteConfig>(with),
             other => panic!(
                 "operator `{other}` is in the catalogue, but configured does not name its \
                  configuration struct — add it there"
@@ -5870,6 +5930,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "run_protocol" => run_protocol::plan(&with, dir).map_err(refused)?,
             "convert_charset" => convert_charset::plan(&with).map_err(refused)?,
             "encrypt_column" => encrypt_column::plan(&with).map_err(refused)?,
+            "describe_write" => describe_write::plan(&with).map_err(refused)?,
             other => panic!(
                 "operator `{other}` is in the catalogue, but plan_of does not build its plan \
                  — add it there"

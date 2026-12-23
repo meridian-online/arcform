@@ -338,6 +338,9 @@ const MODULE_FILES: [&str; 105] = [
     // `convert_charset`, character-set transcoding over `encoding_rs`. Private to the
     // crate: it exports nothing.
     "operator/convert_charset.rs",
+    // `describe_write`, a table's dictionary and schema and the Protocol's lineage.
+    // Private to the crate: it exports nothing.
+    "operator/describe_write.rs",
     // Holds a describe step's descriptor to the Parquet it describes, as SQL. Private to
     // the crate: it exports nothing.
     "operator/descriptor_check.rs",
