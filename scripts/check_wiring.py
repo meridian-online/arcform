@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Two pieces of wiring a review should never have to catch: every #[ignore]d
-test is run somewhere in CI, and every file the crate embeds is in the package.
+"""Wiring a review should never have to catch: every test file is compiled, every
+#[ignore]d test is run somewhere in CI, and every file the crate embeds is in the
+package.
 
 1. An #[ignore]d test runs only where a workflow asks for it with
    `--include-ignored` (or `--ignored`). A new ignored test, a renamed module or
@@ -9,8 +10,8 @@ test is run somewhere in CI, and every file the crate embeds is in the package.
    file under src/ and tests/, finds every #[test] carrying #[ignore], works
    out the name libtest gives it, and requires some `cargo test` command in
    .github/workflows/ that runs ignored tests to select it: the right target
-   (`--lib` for src/, `--test <name>` for tests/<name>.rs), a filter that
-   matches, and the Cargo features its `#[cfg(...)]` gates need: those on the
+   (`--lib` for src/, `--test <name>` for the test target that compiles a file
+   under tests/), a filter that matches, and the Cargo features its `#[cfg(...)]` gates need: those on the
    test, on its enclosing modules, on the file (`#![cfg(...)]`) and on the
    `mod name;` that declares the file. A feature is on when the command names
    it with `--features`, `-F` or `--all-features`, when it is a default the
@@ -20,6 +21,13 @@ test is run somewhere in CI, and every file the crate embeds is in the package.
    then starts `not run by CI:` and gives the why:
 
        #[ignore = "not run by CI: needs a GPU"]
+
+   The files of tests/ are modules of a few test targets (`tests/offline.rs`
+   says why), which brings three faults Cargo does not report, so each fails
+   here: a file no target declares, which is never compiled; a filter in a
+   workflow that names no test, which runs none and passes; and a file sharing
+   an executable with others that sets an environment variable or the working
+   directory, which every test in the process sees.
 
 2. `include_str!`, `include_bytes!` and `include!` read files at compile time,
    so each file one of them names outside test code (src/ and build.rs;
@@ -42,7 +50,8 @@ module: some filter must select the whole module it is written in.
 
     python3 -I scripts/check_wiring.py [--root DIR]
 
-    exit 0  every ignored test runs in CI, every embedded file is packaged
+    exit 0  every test file is compiled, every ignored test runs in CI, every
+            filter names a test, every embedded file is packaged
             and the review guidelines carry REVIEW.md
     exit 1  a test or a file is named, with what to change
     exit 2  a file could not be read or parsed
@@ -56,6 +65,9 @@ import tomllib
 from pathlib import Path, PurePosixPath
 
 JUSTIFIED = "not run by CI:"
+
+# Functions that change what every test in the same executable sees.
+PROCESS_STATE = {"set_var", "remove_var", "set_current_dir"}
 
 
 class Fault(Exception):
@@ -249,14 +261,16 @@ def ignore_reason(tokens):
 
 
 def scan(path, rel):
-    """Walk one Rust file. Returns (tests, embeds, gated_mods):
+    """Walk one Rust file. Returns (tests, embeds, child_mods, process_calls):
     tests as dicts with mods, name (None for a macro's $name), ignored,
     reason, line and cfgs (the gates it sits under); embeds as (macro, literal
-    path, line, cfgs); gated_mods as (inline module path, cfgs) for each
-    out-of-line `mod name;` under some gate. A file's own `#![cfg(...)]`
+    path, line, cfgs); child_mods as (inline module path, cfgs) for each
+    out-of-line `mod name;`; process_calls as (name, line) for each use of a
+    function in PROCESS_STATE. A file's own `#![cfg(...)]`
     gates are in each of them."""
     toks = lex(path.read_text(encoding="utf-8"))
-    tests, embeds, gated_mods = [], [], []
+    tests, embeds, child_mods = [], [], []
+    process_calls = [(v, ln) for k, v, ln in toks if k == "ident" and v in PROCESS_STATE]
     # Each frame: (is_mod, name, cfgs) with cfgs the gates enclosing it.
     stack = [(False, None, ())]
     pending = []  # attributes waiting for their item: list of (kinds, reason, line, cfg)
@@ -393,26 +407,62 @@ def scan(path, rel):
                 item = None
             if mod is not None:
                 cfgs = stack[-1][2] + cfgs_of(mod[1])
-                if cfgs:
-                    gated_mods.append(([f[1] for f in stack if f[0]] + [mod[0]], cfgs))
+                child_mods.append(([f[1] for f in stack if f[0]] + [mod[0]], cfgs))
             pending, fn, mod, header = [], None, None, ()
         i += 1
     if len(stack) != 1:
         raise Fault(f"{rel}: unbalanced braces ({len(stack) - 1} left open)")
-    return tests, embeds, gated_mods
+    return tests, embeds, child_mods, process_calls
 
 
-def module_dir(rel):
-    """The folder a file's out-of-line child modules live in."""
+def module_dir(rel, roots):
+    """The folder a file's out-of-line child modules live in. `roots` are the
+    test targets' own files, whose modules sit beside them."""
     p = PurePosixPath(rel)
-    if p.name in ("lib.rs", "main.rs", "mod.rs", "build.rs"):
+    if rel in roots or p.name in ("lib.rs", "main.rs", "mod.rs", "build.rs"):
         return p.parent
     return p.parent / p.stem
 
 
+def test_targets(manifest, files):
+    """Each integration test target's root file, as {rel: (name, required
+    features)}: the `[[test]]` tables, and every tests/<name>.rs unless
+    `autotests = false`."""
+    roots = {}
+    if manifest.get("package", {}).get("autotests", True):
+        for rel in files:
+            p = PurePosixPath(rel)
+            if len(p.parts) == 2 and p.parts[0] == "tests":
+                roots[rel] = (p.stem, [])
+    for t in manifest.get("test", []):
+        rel = PurePosixPath(t.get("path", f"tests/{t['name']}.rs")).as_posix()
+        roots[rel] = (t["name"], t.get("required-features", []))
+    return roots
+
+
+def test_places(roots, children):
+    """{rel: [(target, module path, gates)]} for every file under tests/ a target
+    compiles, following each file's `mod name;` from the target's root.
+    `children` is {rel: child_mods}."""
+    places = {}
+
+    def visit(rel, target, mods, cfgs):
+        places.setdefault(rel, []).append((target, mods, cfgs))
+        d = module_dir(rel, roots)
+        for names, own in children[rel]:
+            stem = d.joinpath(*names)
+            for child in (f"{stem}.rs", f"{stem}/mod.rs"):
+                if child in children:
+                    visit(child, target, mods + names, cfgs + own)
+
+    for rel, (name, features) in roots.items():
+        if rel in children:
+            visit(rel, f"test:{name}", [], tuple(("feature", f) for f in features))
+    return places
+
+
 def target_of(rel):
-    """(target, module path) for a Rust file: ('lib', [...]) for src/,
-    ('test:<name>', []) for tests/<name>.rs, None for anything else."""
+    """(target, module path) for a Rust file under src/, None for any other."""
     parts = PurePosixPath(rel).parts
     if parts[0] == "src":
         if parts[1:] in (("lib.rs",), ("main.rs",)):
@@ -422,8 +472,6 @@ def target_of(rel):
         if last != "mod.rs":
             mods.append(last[:-3])
         return ("lib", mods)
-    if parts[0] == "tests" and len(parts) == 2:
-        return (f"test:{parts[1][:-3]}", [])
     return None
 
 
@@ -577,6 +625,18 @@ def selects(cmd, target, mods, name):
     return any(f in full for f in cmd["filters"])
 
 
+def names_a_test(filt, cmd, target, mods, test):
+    """True when `filt` selects this test under `cmd`, which runs it. A macro's
+    tests have no name here, so a filter reaching past their module counts."""
+    if (test["ignored"] and not cmd["ignored"]) or target not in cmd["targets"]:
+        return False
+    if test["name"] is None:
+        prefix = "::".join(mods) + "::"
+        return filt in prefix or filt.startswith(prefix)
+    full = "::".join(mods + [test["name"]])
+    return filt == full if cmd["exact"] else filt in full
+
+
 # ------------------------------------------------------------ Cargo include
 
 
@@ -668,6 +728,7 @@ def main():
             for args in cargo_test_commands(wf.read_text(encoding="utf-8")):
                 cmd = parse_cargo_test(args)
                 cmd["on"] = enabled_features(cmd, feature_table)
+                cmd["workflow"], cmd["args"] = wf.relative_to(root).as_posix(), args
                 commands.append(cmd)
         sources = sorted(p for d in ("src", "tests") if (root / d).is_dir()
                          for p in (root / d).rglob("*.rs"))
@@ -683,11 +744,18 @@ def main():
 
     # The gates each file inherits: those on the `mod name;` that declares it,
     # or of an ancestor of it.
+    roots = test_targets(manifest, [s[0] for s in scanned])
+    places = test_places(roots, {s[0]: s[3] for s in scanned})
     declared = []
-    for rel, _, _, gated_mods in scanned:
-        for mods, cfgs in gated_mods:
-            d = module_dir(rel).joinpath(*mods)
-            declared.append((f"{d}.rs", f"{d}/", cfgs))
+    for rel, _, _, child_mods, _ in scanned:
+        for mods, cfgs in child_mods:
+            if cfgs:
+                d = module_dir(rel, roots).joinpath(*mods)
+                declared.append((f"{d}.rs", f"{d}/", cfgs))
+
+    def places_of(rel):
+        place = target_of(rel)
+        return [(*place, file_cfgs(rel))] if place else places.get(rel, [])
 
     def file_cfgs(rel):
         out = ()
@@ -697,29 +765,53 @@ def main():
         return out
 
     problems = []
+    for rel in roots:
+        if not (root / rel).is_file():
+            problems.append(f"Cargo.toml: the test target {roots[rel][0]} names {rel}, which is not there")
+    compiled = []  # (target, module path, gate, test) for every test
+    for rel, tests, _, _, process_calls in scanned:
+        if rel.startswith("tests/") and rel not in places:
+            problems.append(f"{rel}: no test target compiles it, so nothing in it runs: declare it with "
+                            "`mod <name>;` in one of the test targets' files, as tests/offline.rs says")
+        if rel.startswith("tests/") and any(mods for _, mods, _ in places.get(rel, [])):
+            for name, ln in process_calls:
+                problems.append(f"{rel}:{ln}: {name} changes what every test in the same executable sees: "
+                                "give the file a `[[test]]` of its own in Cargo.toml, or set it on the "
+                                "command the test starts")
+        for target, base, cfgs in places_of(rel):
+            compiled += [(target, base + t["mods"], ("all", list(cfgs + t["cfgs"])), t) for t in tests]
+    for cmd in commands:
+        if cmd["targets"] is None or "*" in cmd["targets"]:
+            continue
+        for filt in cmd["filters"]:
+            if not any(names_a_test(filt, cmd, target, mods, t)
+                       and cfg_value(gate, True, cmd["on"]) is not False
+                       for target, mods, gate, t in compiled):
+                problems.append(f"{cmd['workflow']}: the filter {filt} in `cargo test {' '.join(cmd['args'])}` "
+                                "names no test the command runs, so it would pass having run none")
+
     ran = justified = 0
-    for rel, tests, _, _ in scanned:
-        inherited = file_cfgs(rel)
+    for rel, tests, _, _, _ in scanned:
+        found = places_of(rel)
         for t in tests:
             if not t["ignored"]:
                 continue
-            place = target_of(rel)
-            base = place[1] if place else []
+            base = found[0][1] if found else []
             label = f"{rel}:{t['line']}: " + "::".join(base + t["mods"] + [t["name"] or "<macro-generated>"])
             if t["reason"] and t["reason"].lstrip().startswith(JUSTIFIED):
                 justified += 1
                 continue
-            if place is None:
-                problems.append(f"{label} is #[ignore]d in a file that is not a test target of its own; "
-                                "move it into src/ or tests/<name>.rs")
+            if not found:
+                if not rel.startswith("tests/"):  # one under tests/ is reported above
+                    problems.append(f"{label} is #[ignore]d in a file no test target compiles")
                 continue
-            target = place[0]
-            mods = base + t["mods"]
-            gate = ("all", list(inherited + t["cfgs"]))
-            chosen = [c for c in commands if selects(c, target, mods, t["name"])]
-            if any(cfg_value(gate, True, c["on"]) is not False for c in chosen):
+            chosen = [(c, ("all", list(cfgs + t["cfgs"]))) for target, mods, cfgs in found for c in commands
+                      if selects(c, target, mods + t["mods"], t["name"])]
+            if any(cfg_value(gate, True, c["on"]) is not False for c, gate in chosen):
                 ran += 1
                 continue
+            target = found[0][0]
+            gate = ("all", list(found[0][2] + t["cfgs"]))
             how = "--lib" if target == "lib" else ("--bin arc" if target == "bin" else f"--test {target[5:]}")
             if chosen:
                 needs = ", ".join(sorted(cfg_features(gate))) or "a gate no command meets"
@@ -740,7 +832,7 @@ def main():
     else:
         packaged = include_matcher(include)
     embedded = 0
-    for rel, _, embeds, _ in scanned:
+    for rel, _, embeds, _, _ in scanned:
         if rel.startswith("tests/"):
             continue  # integration tests are never packaged or built from the crate
         inherited = file_cfgs(rel)

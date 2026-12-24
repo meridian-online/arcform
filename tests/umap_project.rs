@@ -24,7 +24,7 @@
 //! scikit-learn on first use (a few hundred megabytes, cached thereafter) and numba
 //! JIT-compiles UMAP on first call. Subsequent runs are seconds.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

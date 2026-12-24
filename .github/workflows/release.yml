@@ -212,9 +212,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --features mcp --lib finetype -- --include-ignored
-          cargo test --locked --features mcp --test finetype_validate -- --include-ignored
-          cargo test --locked --features mcp --test table_profile -- --include-ignored
-          cargo test --locked --features mcp --test skills
+          cargo test --locked --features mcp --test tools finetype_validate:: -- --include-ignored
+          cargo test --locked --features mcp --test tools table_profile:: -- --include-ignored
+          cargo test --locked --features mcp --test offline skills::
 
   release:
     name: Create the GitHub release

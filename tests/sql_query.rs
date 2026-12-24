@@ -12,7 +12,7 @@
 //!   5. **tool** — `sql_query` returns the verb's JSON and is annotated read-only.
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::{Command, Output};

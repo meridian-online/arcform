@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 use common::strip_ansi;
 
 fn fixtures() -> PathBuf {

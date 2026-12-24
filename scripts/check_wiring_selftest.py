@@ -187,6 +187,45 @@ expect("an uncovered #[tokio::test] is refused", code, out, 1, "real_duckdb_answ
 code, out = run(**{"tests__nested__helper.rs": "#[test]\n#[ignore]\nfn stray() {}\n"})
 expect("an ignored test outside a test target is refused", code, out, 1, "tests/nested/helper.rs")
 
+# Files grouped into one target: `autotests = false` and a root that declares them.
+GROUPED = {
+    "Cargo.toml": CARGO + 'autotests = false\n\n[features]\ndefault = ["cli"]\ncli = []\n\n[[test]]\nname = "tools"\n'
+                          'path = "tests/tools.rs"\nrequired-features = ["cli"]\n',
+    "tests__tools.rs": "mod common;\nmod uv_operator;\n",
+    "tests__common__mod.rs": "pub fn help() {}\n",
+}
+TOOLS = "--test tools uv_operator::"
+
+
+def grouped(tool=TOOLS, **replace):
+    wf = WORKFLOW.replace("--test uv_operator", tool)
+    return run(**{**GROUPED, "DOTgithub__workflows__ci.yml": wf, **replace})
+
+
+code, out = grouped()
+expect("a file declared by a target's root is that target's module", code, out, 0, "3 ignored tests")
+code, out = grouped("--test tools")
+expect("a target run whole covers its modules", code, out, 0, "3 ignored tests")
+code, out = grouped("--test tools common::")
+expect("an ignored test in a grouped file no filter selects is refused", code, out, 1,
+       "tests/uv_operator.rs", "uv_operator::a_uv_step_runs", "--test tools")
+code, out = grouped("--no-default-features --test tools uv_operator::")
+expect("a target whose required feature is off does not run its tests", code, out, 1,
+       "a_uv_step_runs", "features: cli")
+code, out = grouped(**{"tests__stray.rs": "#[test]\nfn never_compiled() {}\n"})
+expect("a test file no target declares is refused", code, out, 1, "tests/stray.rs", "no test target compiles it")
+code, out = grouped("--test tools uv_operator:: uv_operatr::")
+expect("a filter that names no test is refused", code, out, 1, "uv_operatr::", "names no test")
+code, out = grouped(**{"tests__uv_operator.rs": INTEGRATION.replace(
+    "fn a_uv_step_runs() {}", "fn a_uv_step_runs() { unsafe { std::env::set_var(\"A\", \"b\") } }")})
+expect("a grouped file that sets an environment variable is refused", code, out, 1,
+       "tests/uv_operator.rs:6", "set_var")
+code, out = run(**{"tests__uv_operator.rs": INTEGRATION.replace(
+    "fn a_uv_step_runs() {}", "fn a_uv_step_runs() { unsafe { std::env::set_var(\"A\", \"b\") } }")})
+expect("a file with a target of its own may set one", code, out, 0)
+code, out = grouped(**{"tests__tools.rs": None})
+expect("a target whose root is missing is refused", code, out, 1, "tests/tools.rs", "not there")
+
 code, out = run(**{"Cargo.toml": CARGO.replace(', "/operators/a/a.py"', "")})
 expect("an embedded file left out of include is refused", code, out, 1,
        "src/operator.rs", "operators/a/a.py")

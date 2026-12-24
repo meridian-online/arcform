@@ -21,7 +21,7 @@
 //!      without changing how they list or restore.
 //!
 //! Nothing here needs the `arc` binary, so the file runs with the `cli`
-//! feature off: `cargo test --no-default-features --test history_per_file`.
+//! feature off: `cargo test --no-default-features --test library history_per_file::`.
 
 use std::fs;
 use std::path::{Path, PathBuf};

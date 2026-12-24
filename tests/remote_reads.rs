@@ -4,7 +4,7 @@
 //! or S3 `ETag` through OpenDAL) holds unchanged.
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::{Command, Output};

@@ -9,7 +9,7 @@
 //!   5. **tool** — `table_describe` returns the verb's JSON and is annotated read-only.
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -396,7 +396,11 @@ fn lock_holder_helper() {
 fn hold_writer(db: &Path) -> Writer {
     use std::io::{BufRead, BufReader};
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "lock_holder_helper", "--nocapture"])
+        .args([
+            "--exact",
+            "table_describe::lock_holder_helper",
+            "--nocapture",
+        ])
         .env("ARC_TEST_HOLD_DB", db)
         .stdout(std::process::Stdio::piped())
         .spawn()

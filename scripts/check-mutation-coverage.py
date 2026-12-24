@@ -158,7 +158,8 @@ mutant instead runs with `CARGO_INCREMENTAL=1` (unless the caller overrides it)
 and in stages from cheapest to widest:
   1. the test that killed an earlier mutant in the same function or file,
   2. the mutated module's own `--lib` unit tests,
-  3. integration tests changed on this branch or matching the mutated file,
+  3. integration tests changed on this branch or matching the mutated file (a
+     whole target, or the matching modules of a target that groups many files),
   4. the remaining `--lib` unit tests (`--skip`ping what stage 2 already ran),
   5. the remaining integration tests in batches, plus doc tests and any other
      workspace packages.
@@ -189,7 +190,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # --------------------------------------------------------------------------- #
 # Constants
@@ -2540,6 +2541,15 @@ class PackageLayout:
     has_test_examples: bool
     integration_tests: list[tuple[str, str]]  # sorted (target_name, rel_src_path)
     lib_tests: set[str] = field(default_factory=set)
+    # For a target whose root file declares other test files as modules: the names of
+    # those modules. A target of one file is not in it.
+    test_modules: dict[str, list[str]] = field(default_factory=dict)
+
+    def single_file_tests(self) -> list[str]:
+        return [name for name, _ in self.integration_tests if name not in self.test_modules]
+
+    def grouped_tests(self) -> list[str]:
+        return [name for name, _ in self.integration_tests if name in self.test_modules]
 
     def test_names(self) -> set[str]:
         return {name for name, _ in self.integration_tests}
@@ -2569,6 +2579,26 @@ class WorkspaceLayout:
         if not matches:
             return None
         return max(matches, key=lambda pkg: len(pkg.rel_root))
+
+
+MOD_DECLARATION = re.compile(r"^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+([A-Za-z_]\w*)[ \t]*;", re.M)
+
+
+def test_files_declared_in(root: Path, rel_src: str) -> dict[str, str]:
+    """`{module: repo-relative path}` for each test file beside the target root
+    `rel_src` that it declares with `mod name;`. A helper folder (`name/mod.rs`)
+    holds no tests of its own, so it is not one."""
+    source = root / rel_src
+    try:
+        text = source.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    beside = PurePosixPath(rel_src).parent
+    return {
+        name: (beside / f"{name}.rs").as_posix()
+        for name in MOD_DECLARATION.findall(text)
+        if (source.parent / f"{name}.rs").is_file()
+    }
 
 
 def _enabled_features_for(pkg_features: dict[str, list[str]], feature_args: list[str]) -> set[str]:
@@ -2697,10 +2727,15 @@ def discover_workspace_layout(
         return None
 
     changed = _changed_files(root, base)
+    # Targets of one file and modules of grouped targets alike, by name.
     changed_tests: set[str] = set()
     for pkg in packages:
         for name, rel_src in pkg.integration_tests:
-            if rel_src in changed:
+            declared = test_files_declared_in(root, rel_src)
+            if declared:
+                pkg.test_modules[name] = sorted(declared)
+                changed_tests.update(m for m, path in declared.items() if path in changed)
+            elif rel_src in changed:
                 changed_tests.add(name)
 
     layout = WorkspaceLayout(
@@ -2793,13 +2828,14 @@ def _test_matches_path(target_name: str, words: set[str], substrings: set[str]) 
 def matching_integration_tests(
     path: str, pkg: PackageLayout, changed_tests: set[str]
 ) -> list[str]:
-    """Integration test targets likely to exercise `path`, highest-signal first.
+    """Integration test files likely to exercise `path`, highest-signal first:
+    the names of targets of one file, and of modules of grouped targets.
 
     Order: branch-changed tests matching `path`'s name, other branch-changed
     tests in `pkg`, then unchanged tests matching `path`'s name (capped).
     """
     words, substrings = _path_match_tokens(path, pkg.rel_root)
-    all_names = [name for name, _ in pkg.integration_tests]
+    all_names = sorted({*pkg.single_file_tests(), *(m for ms in pkg.test_modules.values() for m in ms)})
     changed_matching = [
         n for n in all_names if n in changed_tests and _test_matches_path(n, words, substrings)
     ]
@@ -2900,12 +2936,16 @@ def run_staged(
         bins_fresh = True
         return None
 
-    def run_test_batches(names: list[str], batch_size: int) -> tuple[SuiteRun, str] | None:
+    def run_test_batches(
+        names: list[str], batch_size: int, harness_args: list[str] | None = None
+    ) -> tuple[SuiteRun, str] | None:
         nonlocal bins_fresh, total_passed, total_ignored
         for batch in _chunks(names, batch_size):
             cmd = [*pkg_base]
             for t in batch:
                 cmd.extend(["--test", t])
+            if harness_args:
+                cmd.extend(["--", *harness_args])
             run = exec_stage(cmd)
             bins_fresh = True
             if run.timed_out or run.compile_error or run.exit_code != 0:
@@ -2973,11 +3013,25 @@ def run_staged(
     targeted = [
         t for t in matching_integration_tests(mutant.path, pkg, layout.changed_tests) if t not in ran_tests
     ]
+    if remembered_test_target in pkg.test_modules:
+        # A grouped target holds most of the suite, so promote only the killer's file.
+        remembered_test_target = remembered[2].split("::", 1)[0]
+        if not any(remembered_test_target in ms for ms in pkg.test_modules.values()):
+            remembered_test_target = None
     if remembered_test_target is not None and remembered_test_target not in ran_tests:
         targeted = [remembered_test_target, *[t for t in targeted if t != remembered_test_target]]
-    failed = run_test_batches(targeted, TARGETED_BATCH_SIZE)
+    single = set(pkg.single_file_tests())
+    failed = run_test_batches([t for t in targeted if t in single], TARGETED_BATCH_SIZE)
     if failed is not None:
         return failed
+    # Every grouped target takes the same filters here and `--skip`s them in stage 4, so
+    # the two runs split the tests between them whatever else a filter happens to match.
+    grouped = pkg.grouped_tests()
+    module_filters = [f"{t}::" for t in targeted if t not in single]
+    if grouped and module_filters:
+        failed = run_test_batches(grouped, len(grouped), module_filters)
+        if failed is not None:
+            return failed
 
     # Stage 3: remaining `--lib` unit tests (and bin unit tests, if baseline had any).
     need_rest_lib = pkg.has_lib and (
@@ -3009,7 +3063,12 @@ def run_staged(
         total_ignored += run.ignored
 
     # Stage 4: all remaining integration tests in batches.
-    remaining = [name for name, _ in pkg.integration_tests if name not in ran_tests]
+    if grouped:
+        skips = [arg for f in module_filters for arg in ("--skip", f)]
+        failed = run_test_batches(grouped, len(grouped), skips)
+        if failed is not None:
+            return failed
+    remaining = [t for t in pkg.single_file_tests() if t not in ran_tests]
     failed = run_test_batches(remaining, TEST_BATCH_SIZE)
     if failed is not None:
         return failed

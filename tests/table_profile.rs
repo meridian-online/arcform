@@ -26,7 +26,7 @@ use serde_json::Value;
 use serde_json::json;
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 /// Whether the DuckDB extension is available locally (via `FINETYPE_DUCKDB_EXT` or
 /// DuckDB's local extension cache); prints why when it is not.

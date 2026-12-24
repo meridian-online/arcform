@@ -6,7 +6,7 @@ It runs by hand before each release, because it needs paid agent sessions. It is
 
 ## What it checks
 
-`cargo test --features mcp --test skills` already proves that every tool, verb and flag a skill names exists and that its examples run. It cannot show whether an agent, given a data question and a choice of tools, picks arc up and follows the method to the end. Only real sessions show that, so the eval scores them against what the analyst should end a session with:
+`cargo test --features mcp --test offline skills::` already proves that every tool, verb and flag a skill names exists and that its examples run. It cannot show whether an agent, given a data question and a choice of tools, picks arc up and follows the method to the end. Only real sessions show that, so the eval scores them against what the analyst should end a session with:
 
 1. Confidence that the analysis is sound: every step is recorded, ran, and was checked.
 2. Work sized to the question: a quick look gets a short Protocol and few checkpoints, a larger piece of work gets agreed requirements and more of them.

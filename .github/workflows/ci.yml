@@ -24,10 +24,10 @@ env:
   # `bundled` feature, so the install step below writes the *_DIR / LD_LIBRARY_PATH
   # env vars that libduckdb-sys and the test runtime read.
   DUCKDB_VERSION: v2.0.1
-  # Development builds here carry no debug information. Each of the hundred or so test
-  # binaries links every dependency's copy of it, and the data-frame crates behind
-  # `file-readers` and `file-writers` alone hold enough to fill the runner's disk. A
-  # failed assertion still prints its file and line; only a backtrace loses its lines.
+  # Development builds here carry no debug information. Each test executable links every
+  # dependency's copy of it, once for each set of features the build job tests, and the
+  # data-frame crates behind `file-readers` and `file-writers` hold the most. A failed
+  # assertion still prints its file and line; only a backtrace loses its lines.
   CARGO_PROFILE_DEV_DEBUG: "0"
   # The finetype CLI release the build job installs, and the SHA-256 of its
   # x86_64-unknown-linux-gnu archive (the `.sha256` asset beside it on the release).
@@ -400,17 +400,17 @@ jobs:
           export ARC_DUCKDB_RECORD_BIN="$HOME/duckdb/duckdb"
           cargo test --workspace --lib duckdb_lineage -- --include-ignored --nocapture
           cargo test --workspace --lib -- --include-ignored duckdb_tokens engine::extension_tests
-          cargo test --workspace --test duckdb_reader_switch -- --include-ignored
-          cargo test --workspace --test protocol_reading
-          cargo test --workspace --test reader_parity -- --include-ignored
-          cargo test --workspace --test vetted_extensions -- --include-ignored a_file_read_again_unchanged_is_not_asked_again
+          cargo test --workspace --test offline duckdb_reader_switch:: -- --include-ignored
+          cargo test --workspace --test offline protocol_reading::
+          cargo test --workspace --test tools reader_parity:: -- --include-ignored
+          cargo test --workspace --test tools -- --include-ignored vetted_extensions::a_file_read_again_unchanged_is_not_asked_again
           cargo test --workspace --lib protocol_test -- --include-ignored
-          cargo test --workspace --test arc_test -- --include-ignored a_table_fixture_in_an_xlsx_file
-          cargo test --workspace --test extension_operations -- --include-ignored
-          cargo test --workspace --test sink_operations -- --include-ignored
-          cargo test --workspace --test file_readers -- --include-ignored
+          cargo test --workspace --test tools -- --include-ignored arc_test::a_table_fixture_in_an_xlsx_file
+          cargo test --workspace --test tools extension_operations:: -- --include-ignored
+          cargo test --workspace --test tools sink_operations:: -- --include-ignored
+          cargo test --workspace --test tools file_readers:: -- --include-ignored
           cargo test --workspace --lib inspect::tests -- --include-ignored
-          cargo test --workspace --test connections -- --include-ignored
+          cargo test --workspace --test tools connections:: -- --include-ignored
 
       # `uv` — and unlike the subtoken extension, it is cheap enough to belong on
       # the routine gate. `tests/uv_operator.rs` proves three of its four properties
@@ -422,14 +422,14 @@ jobs:
       # costs seconds rather than the extension build `text-embed-parity.yml` exists
       # to keep off this job.
       #
-      # `--include-ignored` on that one test binary, not on the whole suite: the
+      # `--include-ignored` on that one file's tests, not on the whole suite: the
       # subtoken tests stay ignored here, and their count still lands in the
       # summary below.
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 
       - name: test (uv operator, including the test that needs a real uv)
-        run: cargo test --workspace --test uv_operator -- --include-ignored
+        run: cargo test --workspace --test tools uv_operator:: -- --include-ignored
 
       # `bun@1` and `uvr@1`, the same operator for JavaScript and R. Their tests that need
       # the real programs show what only those can: that the pinned packages, and for uvr
@@ -455,7 +455,7 @@ jobs:
           echo "$HOME/uvr" >> "$GITHUB_PATH"
 
       - name: test (bun and uvr operators, on the real programs)
-        run: cargo test --workspace --test script_operators -- --include-ignored
+        run: cargo test --workspace --test tools script_operators:: -- --include-ignored
 
       # `umap_project --fit` end to end, and it has to be here rather than in the
       # `operators` job because it runs a real projection: UMAP, numpy and DuckDB under
@@ -511,16 +511,16 @@ jobs:
       # temp directory and run by `uv`, which is where a script named for its package
       # once imported itself.
       - name: splink through arc
-        run: cargo test --workspace --test splink -- --include-ignored
+        run: cargo test --workspace --test tools splink:: -- --include-ignored
 
       # `ydf@1` driven through `arc run`, from the script materialised in the temp
       # directory, where a script named for its package would import itself.
       - name: ydf through arc
-        run: cargo test --workspace --test ydf -- --include-ignored
+        run: cargo test --workspace --test tools ydf:: -- --include-ignored
 
       # `statsforecast@1` and `surprise@1` driven through `arc run`, for the same reason.
       - name: statsforecast and surprise through arc
-        run: cargo test --workspace --test statsforecast_surprise -- --include-ignored
+        run: cargo test --workspace --test tools statsforecast_surprise:: -- --include-ignored
 
       # `frictionless_validate@1` end to end: real Frictionless validation under `uv`
       # (both standalone and driven through `arc run`).
@@ -528,14 +528,14 @@ jobs:
         run: uv run operators/frictionless_validate/test_frictionless_validate_e2e.py
 
       - name: frictionless_validate through arc
-        run: cargo test --workspace --test frictionless_validate -- --include-ignored
+        run: cargo test --workspace --test tools frictionless_validate:: -- --include-ignored
 
       # `umap_project` driven through `arc run`: real projections under `uv`, whose
       # umap-learn set the persisted-fit step above has already resolved. Its tests
       # are #[ignore]d so a machine without `uv` reports them as ignored rather than
       # as passes; this step is where they run.
       - name: umap_project through arc
-        run: cargo test --workspace --test umap_project -- --include-ignored
+        run: cargo test --workspace --test tools umap_project:: -- --include-ignored
 
       # tests/text_embed.rs and tests/text_embed_parity.rs carry #[ignore]d tests that
       # need a built subtoken extension, which this runner does not stage — and,
@@ -543,13 +543,12 @@ jobs:
       # umap-learn. The `uv` installed above is not enough to turn them on, and is not
       # what keeps them off. See the module doc at the top of each file. The `test` step above already
       # reports them as `ignored` rather than `ok`, in its own `cargo test` summary;
-      # this step re-runs just those two already-built binaries (nothing to recompile)
-      # so that count lands in the job summary too, where a PR reader sees it without
+      # this step re-runs just those two files' tests (nothing to recompile) so that count lands in the job summary too, where a PR reader sees it without
       # opening a log.
       - name: Summarise the parity suite's routine coverage
         run: |
           set -euo pipefail
-          cargo test --workspace --test text_embed --test text_embed_parity \
+          cargo test --workspace --test tools -- text_embed:: text_embed_parity:: \
             2>&1 | tee "$RUNNER_TEMP/parity-routine.log"
           {
             echo "### text_embed / text_embed_parity — routine gate"
@@ -580,9 +579,7 @@ jobs:
           cargo test --workspace --features opendal --lib storage::
           cargo test --workspace --features opendal --lib opendal
           cargo test --workspace --features opendal --lib sftp::
-          cargo test --workspace --features opendal --test remote_reads
-          cargo test --workspace --features opendal --test operator_secrets
-          cargo test --workspace --features opendal --test storage_ls
+          cargo test --workspace --features opendal --test offline -- remote_reads:: operator_secrets:: storage_ls::
 
       # A library user links arc with `default-features = false` and no transport, and
       # still reads Protocols naming the fetch and lake operators: they are in the
@@ -593,7 +590,7 @@ jobs:
         run: |
           cargo test --no-default-features --lib operator::
           cargo test --no-default-features --lib shell::
-          cargo test --no-default-features --test transport_free_reading
+          cargo test --no-default-features --test library transport_free_reading::
 
       # This job builds the suite for several sets of features, and a runner out of disk
       # stops with no test named, so say how close it came.
@@ -691,7 +688,7 @@ jobs:
           path: ${{ env.ARCFORM_ASSETS_DIR }}
           key: libpostal-pack-${{ hashFiles('src/local_assets/catalogue.rs') }}
       - name: test (addresses from several countries)
-        run: cargo test --workspace --features libpostal --test names_and_addresses -- --include-ignored
+        run: cargo test --workspace --features libpostal --test tools names_and_addresses:: -- --include-ignored
 
   # What crates.io would receive, checked on every pull request so a packaging fault
   # shows before a tag. arcform is published as `arcform`, and every dependency of it
