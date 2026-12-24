@@ -350,6 +350,21 @@ fn reconcile_out_of_time_on_its_last_attempt_is_a_timeout() {
     assert_eq!(service.asked.lock().unwrap().len(), 4);
 }
 
+/// Connecting counts towards the step's limit. 192.0.2.1 is set aside for documentation, so
+/// nothing answers there. A network that says so at once times out waiting to ask again.
+#[test]
+fn reconcile_out_of_time_while_connecting_is_a_timeout() {
+    let service = Service::start(|_, queries| (200, vec![], known(queries)));
+    let dir = protocol(BANKS, &service.step(""));
+    runs(dir.path(), &["run"], &[]);
+    let started = std::time::Instant::now();
+    times_out(dir.path(), "match", &service.url, "http://192.0.2.1/");
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(20), "took {took:?}");
+    let matched = "SELECT count(*) FILTER (match_status = 'matched') FROM matched";
+    assert_eq!(rows(dir.path(), matched), ["3"]);
+}
+
 /// Run the Protocol again with `from` changed to `to`, one second for its last step and a
 /// failure hook, and check that `step` is reported as out of time everywhere.
 fn times_out(dir: &Path, step: &str, from: &str, to: &str) {

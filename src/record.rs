@@ -78,6 +78,7 @@ mod format_ops;
 mod model_ops;
 mod reader_ops;
 mod sink_ops;
+mod spatial_ops;
 mod table_ops;
 
 /// The one-line header every generated model file opens with. The text after
@@ -2569,6 +2570,16 @@ const CATALOGUE: &[Operation] = &[
     format_ops::WRITE_HTML_TABLE_OP,
     format_ops::WRITE_FEED_OP,
     format_ops::WRITE_MAP_OP,
+    spatial_ops::MAKE_GEOMETRY_OP,
+    spatial_ops::MEASURE_GEOMETRY_OP,
+    spatial_ops::BUFFER_GEOMETRY_OP,
+    spatial_ops::TRANSFORM_GEOMETRY_OP,
+    spatial_ops::OVERLAY_GEOMETRY_OP,
+    spatial_ops::TEST_GEOMETRY_RELATION_OP,
+    spatial_ops::GEOCODE_ADDRESS_OP,
+    spatial_ops::GRID_CELL_OP,
+    spatial_ops::ROUTE_NETWORK_OP,
+    spatial_ops::JOIN_SPATIAL_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
