@@ -1,6 +1,11 @@
 //! Unit tests for recording steps, one module per operation family or concern, with the
 //! helpers more than one of them uses.
 
+use super::acquire_ddl_ops::*;
+use super::arguments::*;
+use super::column_ops::*;
+use super::join_ops::*;
+use super::row_ops::*;
 use super::*;
 
 mod arguments;
