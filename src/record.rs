@@ -1396,10 +1396,10 @@ pub(crate) fn leaves_the_folder(path: &str) -> bool {
 /// catalogue, so it adds no table to what the step reads.
 ///
 /// Every operation's SQL passes through here ([`Operation::model`]), so a writer
-/// needs no check of its own. [`RENAME_COLUMN`] is left out: the column it
+/// needs no check of its own. `rename-column` is left out: the column it
 /// renames is the table's, and it is how a clash is put right.
 fn refuse_internal_name_clash(operation: &str, step: &str, sql: String) -> String {
-    if operation == RENAME_COLUMN {
+    if operation == column_ops::RENAME_COLUMN {
         return sql;
     }
     let rename = format!("ALTER TABLE {} RENAME COLUMN ", quote_ident(step));
