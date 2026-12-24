@@ -617,7 +617,8 @@ fn read_xml_parameters() -> serde_json::Value {
                 "type": "string",
                 "description": "Name of the element that repeats, each of which becomes a row \
                     (for example `book`), or a path of names to it. Omitted, each child of the \
-                    root element is a row. An XPath works on files up to 16 MiB.",
+                    root element is a row. An XPath, a name with a prefix (`gml:member`) or a \
+                    name with a dot outside a path works on files up to 16 MiB.",
             },
             "columns": columns_parameter(
                 "The columns to read, each a child element or attribute of the record, with its \
@@ -661,17 +662,25 @@ fn xml_inference_options(record: Option<&str>) -> &'static str {
 }
 
 /// Whether `record` is an element's name or a path of names (`book`, `//book`,
-/// `/catalogue/book`), which `webbed` can stream. Anything else counts as an XPath.
+/// `/catalogue/book`), which `webbed` can stream. Anything else counts as an XPath, as
+/// `webbed` counts a name with a prefix, and one with a dot unless it is in a path.
 fn is_element_path(record: &str) -> bool {
-    let names = ["//", "./", "/"]
-        .iter()
-        .find_map(|start| record.strip_prefix(start))
-        .unwrap_or(record);
+    let (from_top, names) = match record.strip_prefix("//") {
+        Some(names) => (false, names),
+        None => match record
+            .strip_prefix("./")
+            .or_else(|| record.strip_prefix('/'))
+        {
+            Some(names) => (true, names),
+            None => (false, record),
+        },
+    };
+    let dots = from_top || names.contains('/');
     names.split('/').all(|name| {
         name.starts_with(|c: char| c.is_alphabetic() || c == '_')
             && name
                 .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || (dots && c == '.'))
     })
 }
 
@@ -789,6 +798,9 @@ mod tests {
             "/catalogue/book",
             "./book",
             "a/b-c_d",
+            "/a.b",
+            "a/b.c",
+            "//a/b.c",
             "\u{e9}l\u{e9}ment",
         ] {
             assert!(is_element_path(record), "{record}");
@@ -802,7 +814,9 @@ mod tests {
             "a:book",
             "*",
             "a/text()",
+            "/catalogue/a:book",
             "a.b",
+            "//a.b",
         ] {
             assert!(!is_element_path(record), "{record}");
         }
