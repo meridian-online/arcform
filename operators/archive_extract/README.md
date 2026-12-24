@@ -1,6 +1,6 @@
 # archive_extract
 
-Extracts named or matching members of a zip, tar or gzip archive into a directory, so a later step reads the files inside. Its code lives in arc itself (`src/operator.rs` and `src/operator/archive_stream.rs`).
+Extracts named or matching members of a zip, tar or gzip archive into a directory, so a later step reads the files inside. Its code lives in arc itself (`src/operator/archive_extract.rs` and `src/operator/archive_stream.rs`).
 
 The archive's content says how it is packed, not its name. A single gzipped file has one member, named after the archive without `.gz`. A tar's links and devices are passed over.
 

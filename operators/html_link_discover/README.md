@@ -1,6 +1,6 @@
 # html_link_discover
 
-Fetches an index page and writes the links on it that match a pattern, one address per line, for a later step to download. Its code lives in arc itself (`src/operator.rs`).
+Fetches an index page and writes the links on it that match a pattern, one address per line, for a later step to download. Its code lives in arc itself (`src/operator/html_link_discover.rs`).
 
 <!-- arc:reference:start -->
 
