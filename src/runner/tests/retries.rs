@@ -470,7 +470,7 @@ fn a_check_and_a_measure_are_given_their_steps_time_limit() {
             &format!(
                 "name: t\nsteps:\n  - name: slow\n    {kind}: q.sql\n{risk}    timeout_sec: 5\n"
             ),
-            &[("q.sql", "SELECT 1 AS n;\n")],
+            &[("q.sql", "SELECT 1 AS n;")],
         );
         let engine = MockEngine::new();
         engine.set_timeout_fire();

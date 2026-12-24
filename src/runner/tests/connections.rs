@@ -218,7 +218,7 @@ fn a_sqlite_check_returns_to_the_catalogue_its_db_file_is_attached_as() {
              path: crm.sqlite\nsteps:\n  - name: named\n    check: named.sql\n    \
              risk: a customer has no name\n    connection: crm\n",
         &[
-            ("named.sql", "SELECT * FROM customers WHERE name IS NULL\n"),
+            ("named.sql", "SELECT * FROM customers\n"),
             ("crm.sqlite", ""),
         ],
     );

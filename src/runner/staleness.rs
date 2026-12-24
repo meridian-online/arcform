@@ -423,8 +423,8 @@ pub(super) fn compute_staleness(inputs: &StalenessInputs) -> Result<Staleness> {
 /// failing on missing required parameters, leaving any hash-clean step that references an
 /// unresolved required parameter undecided. And the state is read from a
 /// [`state::StateSnapshot`], so a Protocol that has never run creates no database here
-/// and reads as every step stale, but for a `command:` step with `preconditions:`, which
-/// is undecided. A run's checks before staleness (the engine, the
+/// and reads as every step stale, but for a `command:` step with `preconditions:` that is
+/// downstream of no stale step, which is undecided. A run's checks before staleness (the engine, the
 /// extensions, the order of steps) are not made: this says which steps would run, not
 /// whether the run would start.
 pub(crate) struct WouldRun {
