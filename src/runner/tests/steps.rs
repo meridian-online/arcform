@@ -280,6 +280,11 @@ fn test_v02_dependency_order_blocks_execution() {
         err_msg.contains("customers"),
         "error should name asset 'customers': {err_msg}"
     );
+    assert!(
+        state.runs.borrow().is_empty(),
+        "a refused step order left a run: {:?}",
+        state.runs.borrow()
+    );
 }
 
 // v0.1-style manifest (no assets) runs identically.

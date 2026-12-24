@@ -334,6 +334,11 @@ fn test_produces_case_collision_refused_at_load() {
         "a refused manifest must not execute any step: {:?}",
         engine.calls.borrow()
     );
+    assert!(
+        state.runs.borrow().is_empty(),
+        "a refused manifest left a run: {:?}",
+        state.runs.borrow()
+    );
 }
 
 // The exemption path, in the one shape the two collision tests around it leave
