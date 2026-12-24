@@ -522,7 +522,10 @@ fn test_param_strip_sql_comments_reads_strings_as_duckdb_does() {
         "SELECT $$/*$$ AS l, getenv('ARC_PARAM_YEAR')",
         "SELECT $$it's -- $$ AS l, getenv('ARC_PARAM_YEAR')",
         "SELECT $t1$ $$ /* $t1$ AS l, getenv('ARC_PARAM_YEAR')",
+        "SELECT $t1$ -- $t1$ AS l, getenv('ARC_PARAM_YEAR')",
+        "SELECT $_t$--$_t$ AS l, getenv('ARC_PARAM_YEAR')",
         "SELECT $é$--$é$ AS l, getenv('ARC_PARAM_YEAR')",
+        "SELECT 1$$--$$, getenv('ARC_PARAM_YEAR')",
         "SELECT E'\\' --' AS l, getenv('ARC_PARAM_YEAR')",
         "SELECT e'\\' /*' AS l, getenv('ARC_PARAM_YEAR')",
     ] {
@@ -550,8 +553,15 @@ fn test_param_strip_sql_comments_reads_strings_as_duckdb_does() {
     for sql in [
         "SELECT 1 AS a$$ -- $$ ARC_PARAM_YEAR",
         "SELECT 1 AS a1$b$ /* $b$ ARC_PARAM_YEAR */",
+        "SELECT 1 AS aÀ$$ -- $$ ARC_PARAM_YEAR",
         "SELECT $1 -- $1 ARC_PARAM_YEAR",
+        "SELECT $1$ -- ARC_PARAM_YEAR",
+        "SELECT E'\\'' -- ARC_PARAM_YEAR",
+        "SELECT 1 AS e\"\\\" -- \" ARC_PARAM_YEAR",
         "SELECT '\\' -- ' ARC_PARAM_YEAR",
+        "'\\' -- ' ARC_PARAM_YEAR",
+        "SELECT e, '\\' -- ' ARC_PARAM_YEAR",
+        "SELECT 1 AS type'\\' -- ' ARC_PARAM_YEAR",
         "SELECT $$a$$ -- ARC_PARAM_YEAR",
     ] {
         let stripped = strip_sql_comments(sql);

@@ -4298,12 +4298,11 @@ fn strip_sql_comments(sql: &str) -> String {
         }
         match bytes[i] {
             // A name or a keyword, read whole: a `$` inside one opens no string.
-            b if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 => {
+            b if crate::engine::is_tag_byte(b, true) => {
                 let start = i;
                 while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric()
-                        || matches!(bytes[i], b'_' | b'$')
-                        || bytes[i] >= 0x80 && unicode_space(i).is_none())
+                    && (bytes[i] == b'$' || crate::engine::is_tag_byte(bytes[i], false))
+                    && unicode_space(i).is_none()
                 {
                     i += 1;
                 }

@@ -450,6 +450,7 @@ fn all_whitespace(z: &[u8]) -> bool {
 
 /// A byte DuckDB allows in a dollar-quote tag: a letter, `_`, or a byte above ASCII, and a
 /// digit anywhere but first. The CLI, the parser's pre-pass and the scanner agree on it.
+/// A name takes the same bytes, and a `$` anywhere but first.
 pub(crate) fn is_tag_byte(b: u8, first: bool) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 || !first && b.is_ascii_digit()
 }
