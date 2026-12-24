@@ -295,19 +295,18 @@ fn with_lost_digits(raw: &str, number: phonenumber::PhoneNumber) -> phonenumber:
         .by_code(&code)
         .unwrap_or_default();
     // What was taken off is a country code, where the number was read as holding one, then
-    // the national prefix, which the crate can take off twice.
+    // the national prefix. The crate can take that off twice, or take the number's own next
+    // digits with it as a carrier's code, so the number may start after the first prefix.
     let after_code = match number.code().source() {
         Source::Number => code_digits.len(),
         _ => 0,
     };
     let prefix = regions.first().and_then(|region| region.national_prefix());
-    // Digits before the number that are not the prefix, such as a carrier's code, go back
-    // whole or not at all.
-    let after_prefix = given[..lost]
-        .strip_suffix(prefix.unwrap_or_default())
-        .map_or(lost, str::len);
-    let longer =
-        [after_prefix.max(after_code), after_code, 0].map(|start| &given[start.min(lost)..]);
+    let after_prefix = given
+        .get(after_code..)
+        .and_then(|rest| rest.strip_prefix(prefix.unwrap_or_default()))
+        .map_or(after_code, |rest| given.len() - rest.len());
+    let longer = [after_prefix, after_code, 0].map(|start| &given[start.min(lost)..]);
     let valid = |digits: &str| with_national(&number, digits, None).is_some_and(|n| n.is_valid());
     let possible = |digits: &str| {
         regions.iter().map(|region| region.descriptors()).any(|of| {
@@ -607,6 +606,8 @@ mod tests {
             ("", "+370 800 12345", "+37080012345", "true"),
             ("KZ", "8 (712) 234-56-78", "+77122345678", "true"),
             ("IN", "91234 56789", "+919123456789", "true"),
+            // The crate takes 03 off this mobile number, as if 3 were a carrier's code.
+            ("CO", "0 321 1234567", "+573211234567", "true"),
             // No area code starts 899, but the number still has the right length.
             ("", "+7 899 999-99-99", "+78999999999", "false"),
             // Here the prefix is not part of the number.
@@ -619,6 +620,8 @@ mod tests {
             ("DE", "49 151 23456789", "+4915123456789", "true"),
             ("ID", "62 21 5551234", "+62215551234", "true"),
             ("DE", "49 (0)30 123456", "+4930123456", "true"),
+            // Valid once both zeros are off, so not given one back, though that is valid too.
+            ("DE", "49 00 9546 794585", "+499546794585", "true"),
             // A number cut short is not made valid with part of a country code, nor longer
             // with a prefix no number in its country starts with.
             ("FR", "33 2 34 56 78 9", "+3323456789", "false"),
