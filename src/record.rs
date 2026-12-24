@@ -1400,8 +1400,9 @@ pub(crate) fn leaves_the_folder(path: &str) -> bool {
 /// the step reads.
 ///
 /// Every operation's SQL passes through here ([`Operation::model`]), so a writer
-/// needs no check of its own. `rename-column` is left out: the column it
-/// renames is the table's, and it is how a clash is put right.
+/// needs no check of its own for the names it renames; one it only works with and
+/// drops again is the writer's to check. `rename-column` is left out: the column
+/// it renames is the table's, and it is how a clash is put right.
 fn refuse_internal_name_clash(operation: &str, step: &str, sql: String) -> String {
     if operation == column_ops::RENAME_COLUMN {
         return sql;

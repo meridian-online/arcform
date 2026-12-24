@@ -1860,8 +1860,23 @@ fn encode_column_sql(recording: &Recording) -> String {
                         sql_escape(raw_col)
                     )
                 };
+                // Names the step adds beside `table`'s own columns and drops again; one
+                // `table` already has would be read in place of the step's.
+                let working = if include_null {
+                    "'__arc_row_id', '__arc_key', '__arc_present', '__arc_null_flag'"
+                } else {
+                    "'__arc_row_id', '__arc_key', '__arc_present'"
+                };
                 let guards = format!(
-                    "SELECT CASE WHEN EXISTS (\n\
+                    "SELECT CASE WHEN count(*) > 0 THEN error('encode-column: the table read already has a column \
+                     called ' || min(c.column_name) || ', a name this step uses for itself; rename that \
+                     column first') END\n\
+                     FROM duckdb_columns() AS c\n\
+                     WHERE lower(c.table_name) = lower('{raw_lit}')\n  \
+                       AND c.database_name = current_database()\n  \
+                       AND c.schema_name = current_schema()\n  \
+                       AND lower(c.column_name) IN ({working});\n\
+                     SELECT CASE WHEN EXISTS (\n\
                        SELECT 1\n\
                        FROM (SELECT DISTINCT '{pref_lit}' || CAST({col} AS VARCHAR) AS __arc_n FROM {from} WHERE {col} IS NOT NULL) AS __arc_d\n\
                        JOIN duckdb_columns() AS c\n\
