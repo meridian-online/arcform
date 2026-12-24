@@ -798,7 +798,9 @@ fn join_positional_parameters() -> serde_json::Value {
 
 /// The SQL step of [`JOIN_POSITIONAL`]: aligns `table` and `other` row by row
 /// with DuckDB's `POSITIONAL JOIN`, optionally ordering each input first and
-/// prefixing `other`'s columns with `prefix` (`<other>_` by default).
+/// prefixing `other`'s columns with `prefix` (`<other>_` by default). Each order
+/// is followed by a newline, so one ending in a `--` comment does not take the
+/// bracket after it.
 fn join_positional_sql(recording: &Recording) -> String {
     let other = recording.reads.one("other");
     let (t, o) = (from_ident(recording.on), from_ident(other));
@@ -807,7 +809,7 @@ fn join_positional_sql(recording: &Recording) -> String {
         .get("order_by")
         .and_then(serde_json::Value::as_str)
     {
-        Some(order) => format!("(SELECT * FROM {t} ORDER BY {order}) AS __arc_left"),
+        Some(order) => format!("(SELECT * FROM {t} ORDER BY {order}\n) AS __arc_left"),
         None => format!("{t} AS __arc_left"),
     };
     let right_src = match recording
@@ -815,7 +817,7 @@ fn join_positional_sql(recording: &Recording) -> String {
         .get("other_order_by")
         .and_then(serde_json::Value::as_str)
     {
-        Some(order) => format!("(SELECT * FROM {o} ORDER BY {order}) AS __arc_right"),
+        Some(order) => format!("(SELECT * FROM {o} ORDER BY {order}\n) AS __arc_right"),
         None => format!("{o} AS __arc_right"),
     };
     let prefix = join_prefix(recording.arguments.get("prefix"), other);
@@ -1615,6 +1617,10 @@ fn join_range_sql(recording: &Recording) -> String {
         if bounds == "half_open" {
             terms.push(format!("__arc_left.{on} < __arc_right.{re}"));
             terms.push(format!("__arc_right.{rs} < __arc_left.{end}"));
+            // `[5, 5)` holds no value, so it overlaps nothing, though both of the
+            // comparisons above can hold for it.
+            terms.push(format!("__arc_left.{on} < __arc_left.{end}"));
+            terms.push(format!("__arc_right.{rs} < __arc_right.{re}"));
         } else {
             terms.push(format!("__arc_left.{on} <= __arc_right.{re}"));
             terms.push(format!("__arc_right.{rs} <= __arc_left.{end}"));
@@ -2413,9 +2419,25 @@ fn merge_tables_sql(recording: &Recording) -> String {
                 .join(", ");
             format!("({lhs}) IS NOT DISTINCT FROM ({src_cols})")
         };
+        // The incoming rows that open a version, read from `table` before anything is
+        // written. A NULL date would leave the version it should close open.
+        let date_guard = format!(
+            "SELECT CASE WHEN EXISTS (\n  \
+               SELECT 1 FROM {o} AS __arc_source\n  \
+               WHERE {src_not_null_keys}\n    \
+                 AND NOT EXISTS (\n      \
+                   SELECT 1 FROM {t} AS __arc_cur\n      \
+                   WHERE __arc_cur.{vt} IS NULL\n        \
+                     AND {cur_key_eq}\n        \
+                     AND ({cur_not_distinct})\n    \
+                 )\n    \
+                 AND ({eff}) IS NULL\n\
+             ) THEN error('merge-tables: effective_at is NULL for a new or changed row') END;"
+        );
         return format!(
             "BEGIN TRANSACTION;\n\
              {dup_guard}\n\
+             {date_guard}\n\
              CREATE OR REPLACE TABLE {step} AS SELECT * FROM {t};\n\
              UPDATE {step} AS __arc_target\n\
              SET {vt} = {eff}\n\
@@ -2472,7 +2494,7 @@ fn merge_tables_sql(recording: &Recording) -> String {
                 .unwrap_or("D"),
         );
         let flag_guard = format!(
-            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {o} WHERE {flag} IS NULL OR {flag} NOT IN ({ins}, {upd}, {del})) \
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {o} WHERE {not_null_keys} AND ({flag} IS NULL OR {flag} NOT IN ({ins}, {upd}, {del}))) \
              THEN error('merge-tables: unknown sync flag value') END;"
         );
         return format!(
