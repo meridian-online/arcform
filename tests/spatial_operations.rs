@@ -841,6 +841,66 @@ fn an_overlay_keeps_the_pieces_its_kind_names() {
 
 #[test]
 #[ignore = "needs the DuckDB 2.0.1 CLI and downloads extensions"]
+fn an_overlay_union_keeps_apart_columns_that_take_the_same_name() {
+    let tagged = format!(
+        "SELECT id, 'own' AS windows_win, geom AS windows_geom FROM ({SQUARES}) WHERE id < 3"
+    );
+    let p = Protocol::live(&[
+        ("squares", SQUARES),
+        ("windows", WINDOWS),
+        ("tagged", &tagged),
+    ]);
+    p.record(
+        "overlay-geometry",
+        "shared",
+        "table=squares other=windows",
+        &["geometry=geom"],
+    );
+    p.record(
+        "overlay-geometry",
+        "again",
+        "table=shared other=windows",
+        &["geometry=geom", "kind=union"],
+    );
+    // Here the shapes of `table` are in a column that `other`'s are renamed to.
+    p.record(
+        "overlay-geometry",
+        "own",
+        "table=tagged other=windows",
+        &["geometry=windows_geom", "other_geometry=geom", "kind=union"],
+    );
+    p.run();
+    // The pieces of a window that `table` does not cover have none of its values.
+    assert_eq!(
+        p.rows(
+            "SELECT id, label, windows_win, ST_Area(windows_geom), windows_win_1, \
+             ST_Area(windows_geom_1), ST_Area(geom) FROM again \
+             ORDER BY id NULLS LAST, windows_win_1"
+        ),
+        [
+            "1|home|a|16.0|a|16.0|4.0",
+            "4|inside|a|16.0|a|16.0|1.0",
+            "NULL|NULL|NULL|NULL|a|16.0|12.0",
+            "NULL|NULL|NULL|NULL|b|1.0|1.0"
+        ]
+    );
+    assert_eq!(
+        p.rows(
+            "SELECT id, windows_win, windows_win_1, ST_Area(windows_geom), \
+             ST_Area(windows_geom_1) FROM own ORDER BY id NULLS LAST, windows_win_1 NULLS LAST"
+        ),
+        [
+            "1|own|a|4.0|16.0",
+            "1|own|NULL|12.0|NULL",
+            "2|own|NULL|1.0|NULL",
+            "NULL|NULL|a|12.0|16.0",
+            "NULL|NULL|b|1.0|1.0"
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs the DuckDB 2.0.1 CLI and downloads extensions"]
 fn two_shapes_in_a_row_are_tested_for_each_relation() {
     let p = Protocol::live(&[
         (
