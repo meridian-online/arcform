@@ -1624,43 +1624,6 @@ pub(crate) fn run_with_overrides_and_scrubber(
     // store before anything is initialised. Touches neither when no step needs a pack.
     let mut pack_plan = PackPlan::build(&manifest)?;
 
-    // A block or a wait is read and checked, and not run yet. Refused here, after each
-    // check above has had its say and before anything is initialised, so the refusal
-    // leaves no run behind.
-    crate::block::refuse_unbuilt(&manifest)?;
-
-    // Initialise the state backend (creates tables if needed).
-    state.init()?;
-
-    // A run on a different DuckDB than the Protocol's last says so once, before its first
-    // step. Read before this run writes its own record.
-    if let Some(current) = &engine_version
-        && let Some(previous) = contract::newest_contract_with_engine(&contract::runs_dir(dir))
-        && let Some(notice) =
-            engine_change_notice(previous.run.engine.duckdb_cli.as_deref(), current)
-    {
-        for line in notice.lines() {
-            terminal::eprintln_warning(line);
-        }
-    }
-
-    // Start a new run log.
-    let run_id = state.start_run()?;
-    env_map.insert(RUN_ID_ENV.to_string(), run_id.clone());
-    if publish {
-        env_map.insert(PUBLISH_ENV.to_string(), "required".to_string());
-    }
-    if let Some(target) = &manifest.selected_target {
-        env_map.insert(crate::manifest::TARGET_ENV.to_string(), target.clone());
-    }
-    // Uploads an earlier run in this process queued and never took are not this run's.
-    #[cfg(feature = "http-fetch")]
-    drop(crate::lake::take_run_log_uploads());
-
-    // Who produces what — computed once, consulted both by staleness detection and by
-    // the artifact hash each successful step records for the *next* run to compare.
-    let all_produced = all_produced_assets(&asset_graph);
-
     // Print any warnings from asset discovery (e.g. unparseable SQL).
     for warning in &asset_graph.warnings {
         terminal::eprintln_warning(warning);
@@ -1683,6 +1646,62 @@ pub(crate) fn run_with_overrides_and_scrubber(
         asset_graph.validate_order(&step_order)?;
     }
 
+    // Earlier successful runs' measures are what a check reads as `measure_history`, and
+    // are wanted only when a check or measure step could read them. Under `arc test` a CSV
+    // stands in for them; it is read here, before anything is initialised, so a CSV
+    // that cannot be read leaves no run behind.
+    let reads_history = manifest
+        .top_level_steps()
+        .iter()
+        .any(|s| s.is_check() || s.is_measure());
+    let history_csv = match std::env::var_os(check::MEASURE_HISTORY_ENV) {
+        Some(csv) if reads_history => Some(check::history_from_csv(Path::new(&csv))?),
+        _ => None,
+    };
+
+    // A block or a wait is read and checked, and not run yet. Refused here, after each
+    // check above has had its say and before anything is initialised, so the refusal
+    // leaves no run behind.
+    crate::block::refuse_unbuilt(&manifest)?;
+
+    // Initialise the state backend (creates tables if needed).
+    state.init()?;
+
+    // A run on a different DuckDB than the Protocol's last says so once, before its first
+    // step. Read before this run writes its own record.
+    if let Some(current) = &engine_version
+        && let Some(previous) = contract::newest_contract_with_engine(&contract::runs_dir(dir))
+        && let Some(notice) =
+            engine_change_notice(previous.run.engine.duckdb_cli.as_deref(), current)
+    {
+        for line in notice.lines() {
+            terminal::eprintln_warning(line);
+        }
+    }
+
+    // Start a new run log.
+    let run_id = state.start_run()?;
+    // From here a refusal has a stored run to finish: every error before the first step
+    // goes through this, so none leaves a run with no outcome.
+    let refuse = |e: Error| {
+        let _ = state.finish_run(&run_id, 0, "error", 0);
+        scrubber.scrub_error(e)
+    };
+    env_map.insert(RUN_ID_ENV.to_string(), run_id.clone());
+    if publish {
+        env_map.insert(PUBLISH_ENV.to_string(), "required".to_string());
+    }
+    if let Some(target) = &manifest.selected_target {
+        env_map.insert(crate::manifest::TARGET_ENV.to_string(), target.clone());
+    }
+    // Uploads an earlier run in this process queued and never took are not this run's.
+    #[cfg(feature = "http-fetch")]
+    drop(crate::lake::take_run_log_uploads());
+
+    // Who produces what — computed once, consulted both by staleness detection and by
+    // the artifact hash each successful step records for the *next* run to compare.
+    let all_produced = all_produced_assets(&asset_graph);
+
     // Determine which steps are stale, and — for the fresh ones — the typed reason
     // they can be skipped (recorded per step in the contract).
     let staleness = compute_staleness(
@@ -1699,7 +1718,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
         &resolved_params,
         &pack_plan,
     )
-    .map_err(|e| scrubber.scrub_error(e))?;
+    .map_err(refuse)?;
 
     // The steps this run will start: a stale step that publishes is left out of a run
     // that may not publish, so it needs neither its secrets nor its packs.
@@ -1716,20 +1735,13 @@ pub(crate) fn run_with_overrides_and_scrubber(
 
     // Refuse before step 1 (and before downloading packs or running hooks) if any required
     // secret for runnable steps, lifecycle hooks, or active connections is missing or empty.
-    if let Err(e) =
-        crate::secrets::check_missing_secrets(&manifest, &will_run, publish, &secret_resolver)
-    {
-        let _ = state.finish_run(&run_id, 0, "error", 0);
-        return Err(scrubber.scrub_error(e));
-    }
+    crate::secrets::check_missing_secrets(&manifest, &will_run, publish, &secret_resolver)
+        .map_err(refuse)?;
 
     // Every pack a step that will run needs, present and checked before the first step:
     // downloaded where the run may, refused by name where it may not. A step that is
     // skipped needs none of its packs.
-    if let Err(e) = pack_plan.ensure(&will_run, assets) {
-        let _ = state.finish_run(&run_id, 0, "error", 0);
-        return Err(scrubber.scrub_error(e));
-    }
+    pack_plan.ensure(&will_run, assets).map_err(refuse)?;
 
     // The shared fetch cache, resolved once for the run and handed to every operator
     // step. `None` when `$ARCFORM_FETCH_CACHE` says `off` or there is no home
@@ -1742,19 +1754,6 @@ pub(crate) fn run_with_overrides_and_scrubber(
     let mut skipped = 0;
     let mut total_retries: usize = 0;
     let mut run_written: Vec<WrittenOutput> = Vec::new();
-
-    // Earlier successful runs' measures are what a check reads as `measure_history`, and
-    // are wanted only when a check or measure step could read them. Under `arc test` a CSV
-    // stands in for them; it is read here, before the run's stream exists, so a CSV that
-    // cannot be read fails the run without leaving a partial stream behind.
-    let reads_history = manifest
-        .top_level_steps()
-        .iter()
-        .any(|s| s.is_check() || s.is_measure());
-    let history_csv = match std::env::var_os(check::MEASURE_HISTORY_ENV) {
-        Some(csv) if reads_history => Some(check::history_from_csv(Path::new(&csv))?),
-        _ => None,
-    };
 
     // --- Live Protocol+Run contract ---
     // Persist the asset graph + a per-step status stream instead of discarding the
