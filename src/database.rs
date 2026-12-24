@@ -90,7 +90,7 @@ fn answers(kind: Kind, connection: &Connection, seconds: u64) -> Result<(), Data
         Kind::Postgres => 5432,
         _ => 3306,
     });
-    let unreachable = |why: String| {
+    let unreachable = |why: &str| {
         DatabaseError::new(
             DatabaseErrorCode::Unreachable,
             format!("nothing answered at {host}:{port}: {why}"),
@@ -110,15 +110,13 @@ fn answers(kind: Kind, connection: &Connection, seconds: u64) -> Result<(), Data
     let left = deadline.saturating_duration_since(Instant::now());
     let addresses = match lookup.recv_timeout(left) {
         Ok(Ok(addresses)) => addresses,
-        Ok(Err(e)) => return Err(unreachable(e.to_string())),
-        Err(_) => return Err(unreachable("its name was not found in time".to_string())),
+        Ok(Err(e)) => return Err(unreachable(&e.to_string())),
+        Err(_) => return Err(unreachable("its name was not found in time")),
     };
-    let mut last = "the host name has no address".to_string();
+    let mut last = None;
     for address in addresses {
+        // With no time left this fails at once, as it should.
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
         let answered = TcpStream::connect_timeout(&address, left)
             .map_err(|e| e.to_string())
             .and_then(|stream| match kind {
@@ -127,26 +125,26 @@ fn answers(kind: Kind, connection: &Connection, seconds: u64) -> Result<(), Data
             });
         match answered {
             Ok(()) => return Ok(()),
-            Err(why) => last = why,
+            Err(why) => last = Some(why),
         }
     }
-    Err(unreachable(last))
+    Err(match last {
+        Some(why) => unreachable(&why),
+        None => unreachable("the host name has no address"),
+    })
 }
 
 /// Wait until `deadline` for the first byte a server sends on `stream` unasked, as a
-/// MySQL server does: why none came, otherwise.
+/// MySQL server does. One that says nothing, or hangs up, sent no greeting.
 fn greeted(stream: &std::net::TcpStream, deadline: Instant) -> Result<(), String> {
     let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err("it accepted the connection and sent no greeting".to_string());
-    }
-    stream
+    // With no time left the limit cannot be set, which is no greeting either.
+    let said = stream
         .set_read_timeout(Some(left))
-        .map_err(|e| e.to_string())?;
-    match stream.peek(&mut [0u8; 1]) {
-        Ok(0) => Err("it closed the connection without a greeting".to_string()),
-        Ok(_) => Ok(()),
-        Err(_) => Err("it accepted the connection and sent no greeting".to_string()),
+        .and_then(|()| stream.peek(&mut [0u8; 1]));
+    match said {
+        Ok(read) if read > 0 => Ok(()),
+        _ => Err("it sent no greeting".to_string()),
     }
 }
 
@@ -732,7 +730,8 @@ mod tests {
         let error = answers(Kind::Mysql, &at(open), limit).unwrap_err();
         assert_eq!(error.code, DatabaseErrorCode::Unreachable);
         assert!(
-            error.message.contains(&format!("127.0.0.1:{open}")),
+            error.message.contains(&format!("127.0.0.1:{open}: "))
+                && !error.message.ends_with(": "),
             "{}",
             error.message
         );
@@ -757,12 +756,23 @@ mod tests {
         });
         assert_eq!(answers(Kind::Mysql, &at(spoken), limit), Ok(()));
         server.join().unwrap();
+        // One that hangs up without a word is no MySQL server either.
+        let closing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = closing.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || drop(closing.accept().unwrap()));
+        let error = answers(Kind::Mysql, &at(closed), limit).unwrap_err();
+        assert!(error.message.contains("no greeting"), "{}", error.message);
+        server.join().unwrap();
         // A name that cannot be found is unreachable too.
         let nowhere =
             connection(r#"{"type": "mysql", "host": "no-such-host.invalid"}"#.to_string());
-        assert_eq!(
-            answers(Kind::Mysql, &nowhere, limit).unwrap_err().code,
-            DatabaseErrorCode::Unreachable
+        let error = answers(Kind::Mysql, &nowhere, limit).unwrap_err();
+        assert_eq!(error.code, DatabaseErrorCode::Unreachable);
+        // The error says why, after where.
+        assert!(
+            error.message.contains("no-such-host.invalid:3306: ") && !error.message.ends_with(": "),
+            "{}",
+            error.message
         );
         // A file, a socket file and a list of hosts are left to what opens them: each of
         // these would fail if it were tried as one host.
