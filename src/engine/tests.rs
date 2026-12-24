@@ -1,6 +1,7 @@
 use super::extension_pins::*;
 use super::extension_scan::*;
 use super::*;
+use crate::duckdb_tokens::{BatchTokens, Token};
 
 #[test]
 fn scrubbing_replaces_the_longest_secret_first_and_leaves_short_values() {

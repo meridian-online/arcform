@@ -343,7 +343,7 @@ pub(crate) struct Origin {
 
 impl Origin {
     /// Adds `count` bytes that start at `file` in the file.
-    fn push_bytes(&mut self, file: usize, count: usize) {
+    pub(super) fn push_bytes(&mut self, file: usize, count: usize) {
         if count == 0 {
             return;
         }
