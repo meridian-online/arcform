@@ -14088,6 +14088,17 @@ mod tests {
         assert_eq!(out.stdout.as_deref(), Some("early\nlate\n"));
     }
 
+    // The process and its output share one timeout: 3 of the 4 seconds go on the process, so
+    // output held open for 3 more is too late, though it would fit in a timeout of its own.
+    #[test]
+    fn time_a_captured_process_took_is_not_given_again_to_its_output() {
+        let script = "sleep 3; sleep 3 & echo x";
+        match capture_sh(script, Some(Duration::from_secs(4))) {
+            Err(Error::StepTimeout { step }) => assert_eq!(step, "t"),
+            other => panic!("expected StepTimeout, got {:?}", other.map(|_| ())),
+        }
+    }
+
     // A process that failed says so, even when one it left running holds its output open.
     #[test]
     fn a_captured_process_that_fails_keeps_its_exit_code_and_stderr() {
