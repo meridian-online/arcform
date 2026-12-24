@@ -1026,6 +1026,50 @@ fn addresses_are_found_in_a_supplied_table_and_back() {
 
 #[test]
 #[ignore = "needs the DuckDB 2.0.1 CLI and downloads extensions"]
+fn a_known_address_with_an_empty_point_is_not_a_match() {
+    let p = Protocol::live(&[
+        (
+            "known",
+            "SELECT address, postcode, pt::GEOMETRY AS pt FROM (VALUES \
+             ('1 High Street', 'AB1 2CD', 'POINT EMPTY'), \
+             ('2 High Street', 'AB1 2CE', 'POINT (-1.5 52.5)'), \
+             ('2 High Street', 'AB1 2CE', 'POINT EMPTY'), \
+             ('3 High Street', 'AB1 2CE', 'POINT EMPTY')) t(address, postcode, pt)",
+        ),
+        (
+            "asked",
+            "SELECT * FROM (VALUES (1, '1 High St'), (2, '2 High St'), (3, '2 High St AB1 2CE'), \
+             (4, '3 High St AB1 2CE'), (5, 'AB1 2CD')) t(q, address)",
+        ),
+    ]);
+    p.record(
+        "geocode-address",
+        "found",
+        "table=asked addresses=known",
+        &[
+            "address=address",
+            "address_columns=address",
+            "address_geometry=pt",
+            "postcode_column=postcode",
+        ],
+    );
+    p.run();
+    assert_eq!(
+        p.rows(
+            "SELECT q, ST_X(geometry), ST_Y(geometry), matched_on, match_count FROM found ORDER BY q"
+        ),
+        [
+            "1|NULL|NULL|NULL|NULL",
+            "2|-1.5|52.5|address|1",
+            "3|-1.5|52.5|address|1",
+            "4|-1.5|52.5|postcode|1",
+            "5|NULL|NULL|NULL|NULL",
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs the DuckDB 2.0.1 CLI and downloads extensions"]
 fn points_are_put_in_their_h3_cells() {
     let p = Protocol::live(&[
         (
