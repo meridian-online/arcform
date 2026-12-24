@@ -261,8 +261,12 @@ impl Default for Limits {
 
 /// Why a request to a database failed. `message` holds no credential: each one the
 /// connection was given is scrubbed from it before it is made.
+///
+/// Written as `{"error": "<code>", "message": "..."}`, which is what `arc database`
+/// prints with `--json` when it fails, so a tool reads that output into this type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatabaseError {
+    #[serde(rename = "error")]
     pub code: DatabaseErrorCode,
     pub message: String,
 }
@@ -431,7 +435,14 @@ mod tests {
         let error = DatabaseError::new(DatabaseErrorCode::NotFound, "no table");
         assert_eq!(
             serde_json::to_value(&error).unwrap(),
-            serde_json::json!({"code": "not_found", "message": "no table"})
+            serde_json::json!({"error": "not_found", "message": "no table"})
+        );
+        assert_eq!(
+            serde_json::from_str::<DatabaseError>(
+                r#"{"error": "not_found", "message": "no table"}"#
+            )
+            .unwrap(),
+            error
         );
         for code in [
             DatabaseErrorCode::SignIn,

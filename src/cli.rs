@@ -3167,6 +3167,19 @@ fn dispatch_database(
         } else {
             None
         };
+        // A name arc cannot read is refused before any database is reached for.
+        let (asked, also) = match &cmd {
+            DatabaseCmd::Tables { .. } => (None, Vec::new()),
+            DatabaseCmd::Describe { table: name, .. } => (Some(table(name)?), Vec::new()),
+            DatabaseCmd::Sample {
+                table: name, also, ..
+            } => (
+                Some(table(name)?),
+                also.iter()
+                    .map(|name| table(name))
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+            ),
+        };
         let database = crate::database::open_target(
             target.connection.as_deref(),
             target.connection_json.as_deref(),
@@ -3183,46 +3196,43 @@ fn dispatch_database(
                 .map(encode)
                 .map_err(|e| DatabaseError::new(DatabaseErrorCode::Failed, e.to_string()))
         };
-        match &cmd {
-            DatabaseCmd::Tables { .. } => {
-                let tables = database.tables()?;
-                if json {
-                    encoded(serde_json::to_value(&tables).map(|t| serde_json::json!({"tables": t})))
-                } else {
-                    Ok(database_tables_text(&tables))
-                }
-            }
-            DatabaseCmd::Describe { table: name, .. } => {
-                let described = database.describe(&table(name)?)?;
+        match (&cmd, asked) {
+            (DatabaseCmd::Describe { .. }, Some(asked)) => {
+                let described = database.describe(&asked)?;
                 if json {
                     encoded(serde_json::to_value(&described))
                 } else {
                     Ok(database_description_text(&described))
                 }
             }
-            DatabaseCmd::Sample {
-                table: name,
-                into,
-                also,
-                rows,
-                seconds,
-                bytes,
-                ..
-            } => {
-                let also = also
-                    .iter()
-                    .map(|name| table(name))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
+            (
+                DatabaseCmd::Sample {
+                    into,
+                    rows,
+                    seconds,
+                    bytes,
+                    ..
+                },
+                Some(asked),
+            ) => {
                 let limits = Limits {
                     rows: *rows,
                     seconds: *seconds,
                     bytes: *bytes,
                 };
-                let sample = database.sample(&table(name)?, &also, into, &limits)?;
+                let sample = database.sample(&asked, &also, into, &limits)?;
                 if json {
                     encoded(serde_json::to_value(&sample))
                 } else {
                     Ok(database_sample_text(&sample))
+                }
+            }
+            _ => {
+                let tables = database.tables()?;
+                if json {
+                    encoded(serde_json::to_value(&tables).map(|t| serde_json::json!({"tables": t})))
+                } else {
+                    Ok(database_tables_text(&tables))
                 }
             }
         }
@@ -3236,10 +3246,9 @@ fn dispatch_database(
         Err(error) => {
             *exit_code_override = Some(1);
             if json {
-                let payload = serde_json::json!({
-                    "error": error.code.as_str(),
-                    "message": error.message,
-                });
+                // The error as its type writes itself, so a tool reads it back as one.
+                let payload = serde_json::to_string(&error)
+                    .map_err(|e| Error::Io(std::io::Error::other(e)))?;
                 writeln!(out, "{payload}")?;
                 let _ = out.flush();
                 *silent_out = true;

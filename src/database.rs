@@ -191,8 +191,18 @@ pub(crate) fn open(
         statement_timeout_ms: Cell::new(seconds.max(1).saturating_mul(1_000)),
         first_deadline: Cell::new(None),
     };
-    // A download takes as long as it takes, and is no part of the request's time, which
-    // starts once it is done.
+    // The address is tried before anything is downloaded for it, and held to the
+    // request's time; the download that may follow takes as long as it takes and is no
+    // part of that time.
+    let trying = Instant::now();
+    if matches!(kind, Kind::Postgres | Kind::Mysql) {
+        answers(
+            kind,
+            &attached.connection,
+            Duration::from_secs(seconds.max(1)),
+        )?;
+    }
+    let tried = trying.elapsed();
     crate::inspect::install_for_one(
         &attached.conn,
         &attached.alias,
@@ -206,17 +216,9 @@ pub(crate) fn open(
             format!("arc could not open the database: {reason}"),
         )
     })?;
-    let started = Instant::now();
-    attached
-        .first_deadline
-        .set(Some(started + Duration::from_secs(seconds)));
-    if matches!(kind, Kind::Postgres | Kind::Mysql) {
-        answers(
-            kind,
-            &attached.connection,
-            Duration::from_secs(seconds.max(1)),
-        )?;
-    }
+    attached.first_deadline.set(Some(
+        Instant::now() + Duration::from_secs(seconds).saturating_sub(tried),
+    ));
     attached.attach()?;
     Ok(Box::new(attached))
 }

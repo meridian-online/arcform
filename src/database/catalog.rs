@@ -136,6 +136,19 @@ impl Attached {
                 )
             })?,
         };
+        // A PostgreSQL connection that sets `schema:` is attached to that schema alone.
+        if self.kind == Kind::Postgres
+            && let Some(only) = self.connection.schema.as_deref()
+            && only != schema
+        {
+            return Err(DatabaseError::new(
+                DatabaseErrorCode::NotFound,
+                format!(
+                    "this connection is set to the schema {only}, so it cannot see {}",
+                    named(&schema, &table.name)
+                ),
+            ));
+        }
         Ok((schema, table.name.clone()))
     }
 
@@ -613,6 +626,8 @@ impl Attached {
                  ON tc.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA \
                  AND tc.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
                  AND tc.TABLE_SCHEMA = k.TABLE_SCHEMA AND tc.TABLE_NAME = k.TABLE_NAME \
+                 AND (tc.CONSTRAINT_TYPE = 'FOREIGN KEY') \
+                 = (k.REFERENCED_TABLE_NAME IS NOT NULL) \
                  WHERE (k.TABLE_SCHEMA = {s} AND k.TABLE_NAME = {t}) \
                  OR (k.REFERENCED_TABLE_SCHEMA = {s} AND k.REFERENCED_TABLE_NAME = {t})"
             ),
@@ -621,7 +636,9 @@ impl Attached {
         let mut primary_key = Vec::new();
         let mut unique_keys = Vec::new();
         let mut links = Vec::new();
-        for (_, rows) in grouped(&keys, &[1, 2, 3]) {
+        // A unique key and a foreign key on one table may share a name, so the kind of
+        // constraint is part of what tells two apart.
+        for (_, rows) in grouped(&keys, &[0, 1, 2, 3]) {
             let on = named(&text(rows[0], 1), &text(rows[0], 2));
             let key = in_order(&rows, 4, 5);
             match text(rows[0], 0).as_str() {

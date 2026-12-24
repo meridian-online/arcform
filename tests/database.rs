@@ -625,16 +625,37 @@ fn a_password_in_an_error_is_scrubbed() {
     // A password of characters that mean something to SQL, a connection string and a URL.
     let password = "p@ss/w:rd#1'";
     let secrets = json!({"SHOP_USER": "shop", "SHOP_PASSWORD": password}).to_string();
-    // Port 1 answers nothing.
-    let connection = r#"{"type": "postgres", "host": "127.0.0.1", "port": 1, "database": "shop",
-        "credentials": {"user": "SHOP_USER", "password": "SHOP_PASSWORD"}}"#;
+    // Something answers at the address and hangs up on whoever connects, so that DuckDB
+    // is handed the password and fails with the PostgreSQL client's own error.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            drop(connection);
+        }
+    });
+    let connection = &format!(
+        r#"{{"type": "postgres", "host": "127.0.0.1", "port": {port}, "database": "shop",
+        "credentials": {{"user": "SHOP_USER", "password": "SHOP_PASSWORD"}}}}"#
+    );
     for json in [true, false] {
-        let mut args = vec!["tables", "--connection-json", connection, "--secrets-stdin"];
+        let mut args = vec![
+            "tables",
+            "--connection-json",
+            connection.as_str(),
+            "--secrets-stdin",
+        ];
         if json {
             args.push("--json");
         }
         let out = shop.arc_with_stdin(&args, &secrets);
         assert_eq!(out.code, Some(1), "{}", out.both());
+        // The failure is DuckDB's own, made after it was handed the password.
+        assert!(
+            out.both().contains("DuckDB could not attach it"),
+            "{}",
+            out.both()
+        );
         for form in [password, "p@ss", "rd#1", "p@ss/w:rd#1''", "p@ss/w:rd#1\\'"] {
             assert!(!out.both().contains(form), "{form} in {}", out.both());
         }
