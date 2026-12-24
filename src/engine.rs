@@ -54,31 +54,6 @@ pub struct StepOutput {
     pub child_run: Option<crate::contract::ChildRunInfo>,
 }
 
-/// Read stderr from a child process, streaming it to the terminal in real-time
-/// while capturing the full content for error reporting.
-fn stream_stderr(child: &mut std::process::Child) -> String {
-    let Some(mut stderr) = child.stderr.take() else {
-        return String::new();
-    };
-
-    let mut buf = [0u8; 4096];
-    let mut captured = Vec::new();
-
-    loop {
-        match stderr.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let _ = std::io::Write::write_all(&mut std::io::stderr(), &buf[..n]);
-                captured.extend_from_slice(&buf[..n]);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-
-    String::from_utf8_lossy(&captured).to_string()
-}
-
 /// How many lines of a failed `command:` or `uv` step's standard error its
 /// [`Error::StepFailed`] keeps: enough for a script's own refusal and the traceback above it.
 pub(crate) const FAILED_STEP_STDERR_LINES: usize = 20;
@@ -193,6 +168,39 @@ impl StderrTail {
     }
 }
 
+/// A child's standard output, read to its end by a thread while the child runs.
+struct CapturedStdout {
+    text: std::sync::mpsc::Receiver<String>,
+}
+
+impl CapturedStdout {
+    /// Take `child`'s piped standard output and start reading it.
+    fn start(child: &mut std::process::Child) -> Self {
+        let (text_tx, text) = std::sync::mpsc::channel();
+        let pipe = child.stdout.take();
+        std::thread::spawn(move || {
+            let mut read = String::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_string(&mut read);
+            }
+            let _ = text_tx.send(read);
+        });
+        CapturedStdout { text }
+    }
+
+    /// The whole output, once the child has exited. A process the child left behind can hold
+    /// the output open and still write to it, so this waits for it to close: for `left`, the
+    /// rest of the step's timeout, or as long as it takes when that is `None`. Gives `None`
+    /// when it is still open then. The wait is never shorter than [`STDERR_SETTLE`], so a
+    /// child that exits just inside its timeout has what is still in the pipe read.
+    fn finish(self, left: Option<Duration>) -> Option<String> {
+        match left {
+            None => self.text.recv().ok(),
+            Some(left) => self.text.recv_timeout(left.max(STDERR_SETTLE)).ok(),
+        }
+    }
+}
+
 /// The last `n` lines of `bytes` with text on them, joined by newlines, without trailing
 /// whitespace. `cut` drops the first line, which may have lost its start.
 fn last_lines(bytes: &[u8], cut: bool, n: usize) -> String {
@@ -234,7 +242,8 @@ pub trait Engine {
     /// If `capture_stdout` is true, stdout is piped and captured verbatim for `ARC_PARAM_`
     /// hand-off to downstream steps. Otherwise, when `scrubber` is non-empty, inherited stdout
     /// streams through a line-buffered scrubbing pipe.
-    /// `timeout` is the maximum duration before the step is killed.
+    /// `timeout` is the maximum duration before the step is killed. Captured stdout still held
+    /// open then, by a process the command left running, is a timeout too.
     #[allow(clippy::too_many_arguments)]
     fn execute_command(
         &self,
@@ -896,56 +905,85 @@ fn write_prelude_step(
     Ok(path)
 }
 
-/// Read a child's standard error as [`stream_stderr`] does, scrubbed of `secrets`: a
-/// prelude statement DuckDB refuses to parse is quoted back with its secret. When `secrets`
-/// holds a form worth scrubbing ([`secret_forms`]), each complete line is scrubbed and
-/// printed as soon as it arrives, and a trailing partial line is scrubbed and printed when
-/// the process closes its stderr. A credential spanning several lines is matched line by
-/// line, since [`secret_forms`] holds each of its lines. The returned text is the scrubbed
-/// output.
-fn stream_stderr_scrubbed(
-    child: &mut std::process::Child,
-    secrets: &[String],
-    scrubber: Option<&crate::secrets::SecretScrubber>,
-) -> String {
-    let forms = secret_forms(secrets);
-    let active_scrubber = scrubber.filter(|s| !s.is_empty());
-    if forms.is_empty() && active_scrubber.is_none() {
-        return stream_stderr(child);
-    }
-    let Some(mut stderr) = child.stderr.take() else {
-        return String::new();
-    };
-    let mut buf = [0u8; 4096];
-    let mut pending: Vec<u8> = Vec::new();
-    let mut captured = String::new();
-    let emit = |line: &[u8], captured: &mut String| {
-        let mut text = scrub_forms(&String::from_utf8_lossy(line), &forms);
-        if let Some(scrubber) = active_scrubber {
-            text = scrubber.scrub(&text);
-        }
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
-        captured.push_str(&text);
-    };
-    loop {
-        match stderr.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                pending.extend_from_slice(&buf[..n]);
-                // Each whole line (or `\r`-terminated progress segment) goes out as soon as it is in, scrubbed.
-                while let Some(end) = pending.iter().position(|b| *b == b'\n' || *b == b'\r') {
-                    let line: Vec<u8> = pending.drain(..=end).collect();
-                    emit(&line, &mut captured);
+/// A SQL step's standard error, streamed to the terminal as it arrives by a reader thread
+/// that keeps all of it, for the error of a step that fails. The thread leaves the caller
+/// free to watch the step's time limit while DuckDB runs.
+struct SqlStderr {
+    kept: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl SqlStderr {
+    /// Take `child`'s piped standard error and start streaming it, scrubbed of `secrets`: a
+    /// prelude statement DuckDB refuses to parse is quoted back with its secret. When
+    /// `secrets` holds a form worth scrubbing ([`secret_forms`]), or `scrubber` a value, each
+    /// complete line is scrubbed and printed as soon as it arrives, and a trailing partial
+    /// line when the process closes its stderr. A credential spanning several lines is
+    /// matched line by line, since [`secret_forms`] holds each of its lines.
+    fn start(
+        child: &mut std::process::Child,
+        secrets: &[String],
+        scrubber: Option<&crate::secrets::SecretScrubber>,
+    ) -> Self {
+        let forms = secret_forms(secrets);
+        let scrubber = scrubber.filter(|s| !s.is_empty()).cloned();
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (done_tx, done) = std::sync::mpsc::channel::<()>();
+        let Some(mut pipe) = child.stderr.take() else {
+            return SqlStderr { kept, done };
+        };
+        let shared = std::sync::Arc::clone(&kept);
+        std::thread::spawn(move || {
+            let emit = |text: &[u8]| {
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), text);
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(text);
+            };
+            let scrubs = !forms.is_empty() || scrubber.is_some();
+            let emit_scrubbed = |line: &[u8]| {
+                let mut text = scrub_forms(&String::from_utf8_lossy(line), &forms);
+                if let Some(scrubber) = &scrubber {
+                    text = scrubber.scrub(&text);
+                }
+                emit(text.as_bytes());
+            };
+            let mut buf = [0u8; 4096];
+            let mut pending: Vec<u8> = Vec::new();
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) if !scrubs => emit(&buf[..n]),
+                    Ok(n) => {
+                        pending.extend_from_slice(&buf[..n]);
+                        // Each whole line (or `\r`-terminated progress segment) goes out as soon as it is in, scrubbed.
+                        while let Some(end) =
+                            pending.iter().position(|b| *b == b'\n' || *b == b'\r')
+                        {
+                            let line: Vec<u8> = pending.drain(..=end).collect();
+                            emit_scrubbed(&line);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
+            if !pending.is_empty() {
+                emit_scrubbed(&pending);
+            }
+            let _ = done_tx.send(());
+        });
+        SqlStderr { kept, done }
     }
-    if !pending.is_empty() {
-        emit(&pending, &mut captured);
+
+    /// What the child wrote, scrubbed, once it has exited: waits up to `limit` for the pipe
+    /// to close, then takes what came. A process the step left behind holds the pipe open.
+    fn finish(self, limit: Duration) -> String {
+        let _ = self.done.recv_timeout(limit);
+        let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&kept).into_owned()
     }
-    captured
 }
 
 /// How long a timed-out process has to stop after it is asked before it is killed.
@@ -1438,8 +1476,12 @@ impl Engine for DuckDbEngine {
             None
         };
 
-        let stderr = stream_stderr_scrubbed(&mut child, extra.secrets_to_scrub, extra.scrubber);
-        let status = wait_with_timeout(&mut child, timeout, &step_name)?;
+        let stderr = SqlStderr::start(&mut child, extra.secrets_to_scrub, extra.scrubber);
+        let waited = wait_with_timeout(&mut child, timeout, &step_name);
+        // A failure's text is its error, so it waits longer for the whole of it.
+        let failed = waited.as_ref().is_ok_and(|status| !status.success());
+        let stderr = stderr.finish(if failed { STDERR_GRACE } else { STDERR_SETTLE });
+        let status = waited?;
 
         if !status.success() {
             if let Some(out) = scrubbed_stdout {
@@ -1464,7 +1506,7 @@ impl Engine for DuckDbEngine {
             *loaded = Some(found);
         }
 
-        // `stderr` is already on the terminal: `stream_stderr` wrote it as it arrived,
+        // `stderr` is already on the terminal: `SqlStderr` wrote it as it arrived,
         // so it is not handed back to be printed again.
         Ok(StepOutput {
             stderr: String::new(),
@@ -1518,21 +1560,14 @@ impl Engine for DuckDbEngine {
         };
         let stderr = StderrTail::start_scrubbed(&mut child, active_scrubber);
 
-        // If capturing, read stdout before wait() to avoid deadlocks.
+        // If capturing, read stdout on its own thread while the command runs: the command
+        // cannot fill the pipe and stall, and its timeout is counted from its start.
         // Keep captured stdout verbatim for `ARC_PARAM_` hand-off between steps: it is not
         // printed or written to the run record, and any later output or error is scrubbed at
-        // its own boundary. Timeout applies to the wait after stdout drain (constraint #10).
-        let captured_stdout = if capture_stdout {
-            let mut stdout_buf = String::new();
-            if let Some(mut stdout) = child.stdout.take() {
-                let _ = stdout.read_to_string(&mut stdout_buf);
-            }
-            let trimmed = stdout_buf.trim_end_matches('\n').to_string();
-            Some(trimmed)
-        } else {
-            None
-        };
+        // its own boundary.
+        let captured = capture_stdout.then(|| CapturedStdout::start(&mut child));
 
+        let started = Instant::now();
         let status = wait_with_timeout(&mut child, timeout, command)?;
 
         // A failure waits up to two seconds for the tail; a step that passed waits only a
@@ -1551,6 +1586,16 @@ impl Engine for DuckDbEngine {
         if let Some(out) = scrubbed_stdout {
             out.wait(STDERR_SETTLE);
         }
+        let captured_stdout = match captured {
+            Some(out) => {
+                let left = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
+                let text = out.finish(left).ok_or_else(|| Error::StepTimeout {
+                    step: command.to_string(),
+                })?;
+                Some(text.trim_end_matches('\n').to_string())
+            }
+            None => None,
+        };
         stderr.settle();
 
         Ok(StepOutput {
@@ -5534,9 +5579,28 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let text = stream_stderr_scrubbed(&mut child, &["sup3rs3cret".to_string()], None);
+        let stderr = SqlStderr::start(&mut child, &["sup3rs3cret".to_string()], None);
         child.wait().unwrap();
+        let text = stderr.finish(STDERR_GRACE);
         assert_eq!(text, "one [redacted]\ntwo [redacted]");
+    }
+
+    // A process a step left behind holds the pipe open; what the step wrote is still handed
+    // back, without waiting for that process.
+    #[cfg(unix)]
+    #[test]
+    fn a_sql_steps_stderr_is_read_without_waiting_for_a_process_it_left() {
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("echo refused >&2; sleep 20 >/dev/null &")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let stderr = SqlStderr::start(&mut child, &[], None);
+        child.wait().unwrap();
+        assert_eq!(stderr.finish(STDERR_GRACE), "refused\n");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
@@ -5674,6 +5738,62 @@ mod tests {
                 let _ = Command::new("kill").arg(pid).status();
             }
             assert!(!outlived, "{name}: the line's program outlived its timeout");
+        }
+    }
+
+    fn capture(line: &str, timeout: Duration) -> Result<StepOutput> {
+        DuckDbEngine.execute_command(
+            line,
+            &HashMap::new(),
+            &BTreeSet::new(),
+            &[],
+            true,
+            None,
+            Some(timeout),
+        )
+    }
+
+    #[test]
+    fn a_captured_command_past_its_timeout_is_stopped_and_reported_as_timed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let finished = dir.path().join("finished");
+        let line = format!("echo started; sleep 8; echo x > {}", finished.display());
+        let started = Instant::now();
+        match capture(&line, Duration::from_secs(2)) {
+            Err(Error::StepTimeout { .. }) => {}
+            other => panic!("expected StepTimeout, got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(7));
+        // Past when the line would have finished, had it been left running.
+        std::thread::sleep(Duration::from_secs(10).saturating_sub(started.elapsed()));
+        assert!(!finished.exists(), "the line ran on after its timeout");
+    }
+
+    #[test]
+    fn a_captured_command_within_its_timeout_hands_on_its_whole_output() {
+        // More than a pipe holds, so the line cannot exit unless its output is read as it runs.
+        let out = capture("seq 1 100000", Duration::from_secs(60)).unwrap();
+        let expected: Vec<String> = (1..=100_000).map(|n| n.to_string()).collect();
+        assert!(out.stdout.as_deref() == Some(expected.join("\n").as_str()));
+
+        // What a program the line left running writes after the line exits is output too.
+        let out = capture(
+            "sh -c 'sleep 1; echo late' & echo first",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(out.stdout.as_deref(), Some("first\nlate"));
+    }
+
+    // Output still open at the limit is not whole, so the step does not pass with part of it.
+    // The limit counts from the line's start: `sleep 7` closes the output after the limit, but
+    // sooner than five seconds after the line exits, so a wait counted from there would pass.
+    #[test]
+    fn captured_output_held_open_past_the_timeout_is_a_timeout() {
+        let line = "sleep 7 & sleep 3; echo first";
+        match capture(line, Duration::from_secs(5)) {
+            Err(Error::StepTimeout { step }) => assert_eq!(step, line),
+            other => panic!("expected StepTimeout, got {other:?}"),
         }
     }
 

@@ -154,7 +154,10 @@ def write_records(records: list, out: str) -> None:
     """Sort the canonical lines by their UTF-8 bytes, write `<out>.part`, rename."""
     lines = sorted(canonical_line(r).encode("utf-8") for r in records)
     part = out + ".part"
-    with open(part, "wb") as fh:  # "wb" truncates a stale .part from a killed run
+    # A killed run can leave a stale .part. A symbolic link left at that name would carry
+    # the write to the file it points to, so whatever is there goes and "x" makes it new.
+    _remove(part)
+    with open(part, "xb") as fh:
         for line in lines:
             fh.write(line)
             fh.write(b"\n")

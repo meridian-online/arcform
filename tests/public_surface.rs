@@ -254,7 +254,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 117] = [
+const MODULE_FILES: [&str; 118] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -326,6 +326,9 @@ const MODULE_FILES: [&str; 117] = [
     "mcp/finetype.rs",
     "mcp/hero.rs",
     "mcp/mod.rs",
+    // Makes a file new, following no link, for the steps that fetch or extract. Private to
+    // the crate: it exports nothing.
+    "new_file.rs",
     // The end-of-run summary, `arc runs show`, and the signed webhook. Private to the
     // crate: it exports nothing.
     "notify.rs",
