@@ -453,3 +453,128 @@ fn a_run_that_cannot_read_what_a_step_last_read_ends_in_error() {
     assert_eq!(last["event"], "run_complete");
     assert_eq!(last["outcome"], "partial");
 }
+
+// ---- An upstream asset rebuilt in a run that stopped before its reader ----
+
+const REBUILT_TABLE: &str = "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: load\n    sql: models/load.sql\n\
+         \x20 - name: other\n    command: \"echo other\"\n\
+         \x20 - name: export\n    sql: models/export.sql\n\
+         \x20 - name: report\n    sql: models/report.sql\n";
+
+/// A run that rebuilt a table and failed at an unrelated step before the table's reader
+/// leaves the reader to run next time, though its producer is then fresh and nothing
+/// upstream of the reader runs. The reader's row is the one its last success wrote:
+/// nothing in the failed run touched it.
+#[test]
+fn a_reader_an_interrupted_run_never_reached_runs_when_its_producer_is_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        REBUILT_TABLE,
+        &[
+            ("models/load.sql", "CREATE TABLE customers (id INT);\n"),
+            (
+                "models/export.sql",
+                "CREATE TABLE summary AS SELECT count(*) AS n FROM customers;\n",
+            ),
+            (
+                "models/report.sql",
+                "CREATE TABLE report AS SELECT n FROM summary;\n",
+            ),
+        ],
+    );
+    let export = "CREATE TABLE summary AS SELECT count(*) AS n FROM customers;";
+    let report = "CREATE TABLE report AS SELECT n FROM summary;";
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+    let settled = MockEngine::new();
+    run(dir.path(), &settled, &state, false).unwrap();
+    assert!(sql_run(&settled).is_empty(), "{:?}", sql_run(&settled));
+
+    // `load` changes and rebuilds the table, then `other` fails.
+    let edited = "CREATE TABLE customers (id BIGINT);";
+    fs::write(dir.path().join("models/load.sql"), edited).unwrap();
+    let interrupted = MockEngine::new();
+    interrupted.set_fail_on_call(1, 1, "other failed");
+    assert!(run(dir.path(), &interrupted, &state, false).is_err());
+    assert_eq!(sql_run(&interrupted), [edited]);
+
+    // `load` is fresh. `export` never read the rebuilt table, so it runs, and `report`
+    // after it.
+    let resumed = MockEngine::new();
+    run(dir.path(), &resumed, &state, false).unwrap();
+    assert_eq!(sql_run(&resumed), [export, report]);
+
+    let after = MockEngine::new();
+    run(dir.path(), &after, &state, false).unwrap();
+    assert!(sql_run(&after).is_empty(), "{:?}", sql_run(&after));
+}
+
+/// The same for a file: the reader runs when the interrupted run left different bytes,
+/// and stays skipped when it left the ones the reader last read.
+#[test]
+fn a_file_rewritten_in_an_interrupted_run_runs_its_reader_only_for_new_bytes() {
+    for (bytes, expected) in [("two\n", vec!["SELECT 2;"]), ("one\n", vec![])] {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: make\n    sql: models/make.sql\n    produces: [build/a.txt]\n\
+             \x20 - name: other\n    command: \"echo other\"\n\
+             \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n",
+            &[
+                ("build/a.txt", "one\n"),
+                ("models/make.sql", "SELECT 1;\n"),
+                ("models/load.sql", "SELECT 2;\n"),
+            ],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+
+        // The mock engine writes nothing, so the file is written here for `make`.
+        fs::write(dir.path().join("models/make.sql"), "SELECT 10;\n").unwrap();
+        fs::write(dir.path().join("build/a.txt"), bytes).unwrap();
+        let interrupted = MockEngine::new();
+        interrupted.set_fail_on_call(1, 1, "other failed");
+        assert!(run(dir.path(), &interrupted, &state, false).is_err());
+        assert_eq!(sql_run(&interrupted), ["SELECT 10;"]);
+
+        let resumed = MockEngine::new();
+        run(dir.path(), &resumed, &state, false).unwrap();
+        assert_eq!(sql_run(&resumed), expected, "after {bytes:?}");
+    }
+}
+
+/// A step that writes a table after another step has read it runs after that reader in
+/// every run, so its own execution never counts against the reader: with nothing
+/// changed, neither runs again.
+#[test]
+fn a_later_writer_of_a_table_does_not_make_an_earlier_reader_run_again() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: load\n    sql: models/load.sql\n\
+             \x20 - name: count\n    sql: models/count.sql\n\
+             \x20 - name: append\n    sql: models/append.sql\n",
+        &[
+            ("models/load.sql", "CREATE TABLE customers (id INT);\n"),
+            (
+                "models/count.sql",
+                "CREATE TABLE summary AS SELECT count(*) AS n FROM customers;\n",
+            ),
+            ("models/append.sql", "INSERT INTO customers VALUES (1);\n"),
+        ],
+    );
+    let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
+    let graph = AssetGraph::build(&manifest, dir.path());
+    assert!(graph.steps["append"].produces.contains("customers"));
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+    for _ in 0..2 {
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
+    }
+}
