@@ -24,7 +24,7 @@ Downloads the file at one HTTP or HTTPS address, or sends a request with a body 
 
 | Key | Names | Required | Description |
 |---|---|---|---|
-| `out` | file | yes | The file the download is written to, relative to the protocol directory and inside it. |
+| `out` | file | yes | The file the download is written to, relative to the protocol directory. |
 
 ### Parameters
 

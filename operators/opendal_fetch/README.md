@@ -20,7 +20,7 @@ Copies one file from a storage service, a file server, HDFS or an HTTPS address.
 
 | Key | Names | Required | Description |
 |---|---|---|---|
-| `to` | file | yes | The file the object is written to, relative to the protocol directory and inside it. |
+| `to` | file | yes | The file the object is written to, relative to the protocol directory. |
 
 ### Parameters
 

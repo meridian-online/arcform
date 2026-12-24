@@ -2061,31 +2061,25 @@ fn fetches_to(url: &str, dest: &str) -> Vec<(&'static dyn Operator, Value)> {
     ]
 }
 
-// `dlt` is refused before `uv` starts, so this needs neither `uv` nor the network.
+// People link `build` to a larger drive, so a linked folder is followed.
 #[cfg(all(unix, feature = "http-fetch"))]
 #[test]
-fn http_fetch_opendal_fetch_and_dlt_write_nothing_through_a_folder_linked_out() {
+fn an_http_or_opendal_fetch_writes_through_a_linked_folder() {
     let server = origin::Origin::start(origin::Spec::default());
-    let outside = tempfile::tempdir().unwrap();
+    let drive = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(outside.path(), dir.path().join("build")).unwrap();
+    std::os::unix::fs::symlink(drive.path(), dir.path().join("build")).unwrap();
     let env = HashMap::new();
-    for (op, with) in fetches_to(&server.url("/blob"), "build/new/a.csv")
+    for (op, with) in fetches_to(&server.url("/blob"), "./build/new/a.csv")
         .into_iter()
-        .filter(|(op, _)| can_run(*op))
+        .filter(|(op, _)| op.name() != "dlt" && can_run(*op))
     {
-        let refused = match op.run(&with, &test_ctx(dir.path(), &env)) {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("{} wrote through the link", op.name()),
-        };
-        assert!(refused.contains("outside"), "{}: {refused}", op.name());
-        assert_eq!(
-            std::fs::read_dir(outside.path()).unwrap().count(),
-            0,
-            "{}",
-            op.name()
-        );
+        op.run(&with, &test_ctx(dir.path(), &env)).unwrap();
+        let landed = drive.path().join("new/a.csv");
+        assert!(landed.is_file(), "{}", op.name());
+        std::fs::remove_file(landed).unwrap();
     }
+    assert!(dir.path().join("build").is_symlink());
 }
 
 /// An origin that promises more bytes than it sends.

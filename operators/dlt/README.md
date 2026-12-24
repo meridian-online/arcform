@@ -18,7 +18,7 @@ Pages one resource of a REST API with dlt and writes its records to a sorted JSO
 
 | Key | Names | Required | Description |
 |---|---|---|---|
-| `out` | file | yes | The JSON Lines file the records are written to, relative to the protocol directory and inside it, replaced only by a fetch that succeeds in full. |
+| `out` | file | yes | The JSON Lines file the records are written to, relative to the protocol directory, replaced only by a fetch that succeeds in full. |
 
 ### Parameters
 

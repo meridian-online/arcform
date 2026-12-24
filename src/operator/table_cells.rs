@@ -83,6 +83,20 @@ pub(crate) fn check_relative_path(op: &str, field: &str, path: &str) -> Result<(
     Ok(())
 }
 
+/// Refuse a fetch's `field` that names a file outside the Protocol's folder: an absolute
+/// path, or one with `..`. A `.` or a doubled `/` changes nothing, so `./build/a.csv` is
+/// taken. Only the path as written is read: a folder in it that is a symbolic link is
+/// followed, since people link `build` to a larger drive.
+pub(crate) fn check_fetch_dest(op: &str, field: &str, path: &str) -> Result<()> {
+    let plain = path
+        .split('/')
+        .filter(|name| !matches!(*name, "" | "."))
+        .collect::<Vec<_>>()
+        .join("/");
+    let not_a_file = path.starts_with('/') || path.ends_with('/') || path.ends_with("/.");
+    check_relative_path(op, field, if not_a_file { path } else { &plain })
+}
+
 /// The file at `path` below `dir`, which the setting `field` names and the operator is
 /// about to send somewhere. A symbolic link is followed only to a file in the folder, or
 /// where arc itself linked one of the Protocol's `inputs`.
@@ -449,6 +463,36 @@ mod tests {
             assert!(check_relative_path("op", "dest", path).is_err(), "{path}");
         }
         check_relative_path("op", "dest", "out/a b.zip").unwrap();
+    }
+
+    #[test]
+    fn a_fetch_dest_is_a_file_named_below_the_protocols_folder() {
+        for path in [
+            "",
+            ".",
+            "./",
+            "/a.csv",
+            "//a.csv",
+            "../a.csv",
+            "a/../b.csv",
+            "./../a.csv",
+            "build/",
+            "build/.",
+            "a\\b.csv",
+            "C:/a.csv",
+            "s3://b/a.csv",
+        ] {
+            assert!(check_fetch_dest("op", "out", path).is_err(), "{path}");
+        }
+        for path in [
+            "a.csv",
+            "./a.csv",
+            "./build//a b.csv",
+            "build/./a.csv",
+            ".cache/a..b",
+        ] {
+            check_fetch_dest("op", "out", path).unwrap();
+        }
     }
 
     #[cfg(unix)]

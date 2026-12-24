@@ -61,7 +61,7 @@ impl OpendalFetchConfig {
             Error::ManifestValidation(format!("opendal_fetch: invalid `with:` config: {}", e))
         })?;
         validate_headers_and_env("opendal_fetch", &cfg.headers, &cfg.headers_env)?;
-        super::table_cells::check_relative_path("opendal_fetch", "to", &cfg.to)?;
+        super::table_cells::check_fetch_dest("opendal_fetch", "to", &cfg.to)?;
         if let Some((scheme, _)) = cfg.from.split_once("://") {
             if !cfg.headers_env.is_empty() && !matches!(scheme, "http" | "https") {
                 return Err(Error::ManifestValidation(format!(
@@ -146,7 +146,10 @@ impl Operator for OpendalFetch {
     #[cfg(feature = "opendal")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = OpendalFetchConfig::parse(with)?;
-        let out = super::table_cells::ready_dest("opendal_fetch", "to", ctx.dir, &cfg.to)?;
+        let out = ctx.dir.join(&cfg.to);
+        if let Some(parent) = out.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
 
         let (scheme, rest) = cfg.from.split_once("://").ok_or_else(|| {
             Error::ManifestValidation(format!(

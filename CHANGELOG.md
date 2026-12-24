@@ -105,7 +105,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 - **`http_fetch@1` downloads again when the step's `url` or `headers` change.** It sent the old file's tag and date to the new address, so a server that answered "not changed" left the old file in place.
 - **`http_fetch@1` downloads again when its file has been edited.** It sent the record's tag without checking the file, so a source that answered "not changed" kept the edit. A step with no `sha256` now hashes its file before each request.
-- **`http_fetch@1`, `opendal_fetch@1` and `dlt@1` write only inside the Protocol's folder.** An absolute path, `..` or a linked folder in `out` or `to` could put the file anywhere. Each is now refused, as is a destination that is itself a link. A path that starts `./` is refused too: write `build/a.csv`, not `./build/a.csv`.
+- **`http_fetch@1`, `opendal_fetch@1` and `dlt@1` refuse a destination outside the Protocol's folder.** An absolute path or `..` in `out` or `to` put the file anywhere. A folder that is a link, such as `build` linked to a larger drive, is still followed.
 - **A failed fetch no longer deletes a file whose name ends in `.part`.** `http_fetch` and `opendal_fetch` took it for their own unfinished download. The unfinished file is now the whole name and `.part`, such as `a.csv.part`.
 - **A `timeout_sec` that is negative, not a number or too long to count is refused when the Protocol is read.** It stopped arc with a crash part of the way through a run.
 - **The run log records a fetch whose file name has capital letters.** On a disk that tells `Prices.csv` from `prices.csv`, the log had no fetch record, size or hash for it.

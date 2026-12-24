@@ -126,7 +126,7 @@ impl HttpFetchConfig {
         if cfg.method == HttpMethod::Get && (cfg.body.is_some() || cfg.body_file.is_some()) {
             return refused("a GET request carries no body; set `method: POST` to send one");
         }
-        table_cells::check_relative_path("http_fetch", "out", &cfg.out)?;
+        table_cells::check_fetch_dest("http_fetch", "out", &cfg.out)?;
         if let Some(file) = &cfg.body_file {
             table_cells::check_relative_path("http_fetch", "body_file", file)?;
         }
@@ -694,7 +694,10 @@ impl Operator for HttpFetch {
         let cfg = HttpFetchConfig::parse(with)?;
         let pin = cfg.pinned_digest()?;
         let secret_headers = resolve_headers_env(&cfg.headers_env, ctx)?;
-        let out = table_cells::ready_dest("http_fetch", "out", ctx.dir, &cfg.out)?;
+        let out = ctx.dir.join(&cfg.out);
+        if let Some(parent) = out.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
 
         if cfg.method != HttpMethod::Get {
             return send_request(&cfg, &secret_headers, pin.as_deref(), ctx, &out, deadline);
