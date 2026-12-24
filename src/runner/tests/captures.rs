@@ -158,6 +158,85 @@ fn an_edited_step_brings_the_command_whose_value_it_names() {
     assert_eq!(executed(dir.path()), ["other"]);
 }
 
+/// A step that runs only because something upstream changed also finds every captured value
+/// it names, and a command brought in for it does not make it run when nothing changed.
+#[test]
+fn a_step_made_stale_from_upstream_finds_every_value_it_names() {
+    const GATED_OTHER: &str = "  - name: get_other\n    command: \"echo other\"\n    output: other\n\
+         \x20   preconditions:\n      - modified_after: { path: fresh.txt, period: 24h }\n";
+    let both = "CREATE OR REPLACE TABLE labels AS \
+        SELECT getenv('ARC_PARAM_TAG') || getenv('ARC_PARAM_OTHER') AS tag;";
+    let reads_other = "CREATE OR REPLACE TABLE labels AS \
+        SELECT x, getenv('ARC_PARAM_OTHER') AS tag FROM base;";
+    let label_env = |engine: &MockEngine, sql: &str| -> HashMap<String, String> {
+        engine
+            .calls
+            .borrow()
+            .iter()
+            .find_map(|c| match c {
+                MockCall::Sql {
+                    sql_content, env, ..
+                } if sql_content == sql => Some(env.clone()),
+                _ => None,
+            })
+            .expect("label ran")
+    };
+
+    // One value from a command that runs every time, one from a command that is skipped.
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = format!(
+        "name: t\nengine: duckdb\nsteps:\n  - name: get_tag\n    command: \"echo tag\"\n    \
+         output: tag\n{GATED_OTHER}  - name: label\n    sql: label.sql\n"
+    );
+    setup_project(
+        dir.path(),
+        &yaml,
+        &[("fresh.txt", "ok"), ("label.sql", both)],
+    );
+    let state = MockStateBackend::new();
+    run_printing(dir.path(), &state, "one");
+    executed(dir.path());
+    let engine = MockEngine::new();
+    engine.set_simulated_stdout("two");
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert_eq!(executed(dir.path()), ["get_tag", "get_other", "label"]);
+    let env = label_env(&engine, both);
+    assert_eq!(env.get("ARC_PARAM_TAG").map(String::as_str), Some("two"));
+    assert_eq!(env.get("ARC_PARAM_OTHER").map(String::as_str), Some("two"));
+    run_printing(dir.path(), &state, "two");
+    assert_eq!(executed(dir.path()), ["get_tag", "get_other"]);
+
+    // A table the step reads is rebuilt while the command would have been skipped.
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = format!(
+        "name: t\nengine: duckdb\nsteps:\n  - name: base\n    sql: base.sql\n\
+         {GATED_OTHER}  - name: label\n    sql: label.sql\n"
+    );
+    setup_project(
+        dir.path(),
+        &yaml,
+        &[
+            ("fresh.txt", "ok"),
+            ("base.sql", "CREATE OR REPLACE TABLE base AS SELECT 1 AS x;"),
+            ("label.sql", reads_other),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run_printing(dir.path(), &state, "one");
+    executed(dir.path());
+    fs::write(
+        dir.path().join("base.sql"),
+        "CREATE OR REPLACE TABLE base AS SELECT 2 AS x;",
+    )
+    .unwrap();
+    let engine = MockEngine::new();
+    engine.set_simulated_stdout("one");
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert_eq!(executed(dir.path()), ["base", "get_other", "label"]);
+    let env = label_env(&engine, reads_other);
+    assert_eq!(env.get("ARC_PARAM_OTHER").map(String::as_str), Some("one"));
+}
+
 /// State written before captured values were recorded says nothing either way: a skipped
 /// command leaves the step skipped, and the next capture runs it once.
 #[test]

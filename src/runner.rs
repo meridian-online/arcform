@@ -3851,8 +3851,8 @@ fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
 ///   not recorded at its last run, or was removed from the manifest (see [`param_staleness`])
 /// - A value it names that an earlier step captured with `output:` is not the one it last
 ///   read (see [`capture_staleness`])
-/// - It captures a value that a skippable step with a reason of its own to run names: the
-///   value is not kept between runs, so that step would otherwise find it unset
+/// - It captures a value that a skippable step which may run names: the value is not kept
+///   between runs, so that step would otherwise find it unset
 /// - An upstream step (via the asset graph, or by capturing a value this step names) is
 ///   stale (downstream propagation). Such a step
 ///   that is otherwise fresh is also kept in `propagated`, and the run skips it after
@@ -4145,29 +4145,38 @@ fn compute_staleness(
         }
     }
 
-    // Phase 2c: A captured value lives only as long as the run, so a step that has its own
-    // reason to run needs the steps whose values it names to run too. A step that is only
-    // provisionally stale does not bring them: it may yet be skipped.
-    let mut waiting: Vec<&str> = captures
-        .keys()
-        .copied()
-        .filter(|name| stale.contains(*name) && !reasons.contains_key(*name))
-        .collect();
-    waiting.sort_unstable();
-    let mut pulled: Vec<String> = Vec::new();
-    while let Some(name) = waiting.pop() {
-        for capturer in captures.get(name).into_iter().flat_map(|c| c.values()) {
-            let provisional = reasons.remove(&capturer.name).is_some();
-            if stale.insert(capturer.name.clone()) || provisional {
-                stale_reasons
-                    .entry(capturer.name.clone())
-                    .or_insert_with(|| format!("step '{name}' needs the value it captures"));
-                pulled.push(capturer.name.clone());
-                waiting.push(&capturer.name);
+    // Phase 2c: A captured value lives only as long as the run, so a skippable step that may
+    // run needs the steps whose values it names to run too. That includes a step stale only
+    // because of its upstream: whether it runs is settled at its turn, after the commands
+    // before it have been skipped or run. Each step brought in can make more steps stale,
+    // which may name other values, so this repeats until nothing is added.
+    loop {
+        let mut pulled: Vec<String> = Vec::new();
+        for reader in manifest.top_level_steps() {
+            if !stale.contains(&reader.name) {
+                continue;
+            }
+            for capturer in captures
+                .get(reader.name.as_str())
+                .into_iter()
+                .flat_map(|named| named.values())
+            {
+                let provisional = reasons.remove(&capturer.name).is_some();
+                if stale.insert(capturer.name.clone()) || provisional {
+                    stale_reasons
+                        .entry(capturer.name.clone())
+                        .or_insert_with(|| {
+                            format!("step '{}' needs the value it captures", reader.name)
+                        });
+                    pulled.push(capturer.name.clone());
+                }
             }
         }
+        if pulled.is_empty() {
+            break;
+        }
+        stale.extend(downstream_of(&pulled));
     }
-    stale.extend(downstream_of(&pulled));
 
     // Phase 3: A fresh step dragged stale by an upstream change executes unless, at its
     // turn, what it reads from upstream proves unchanged: keep its provisional reason
@@ -4515,8 +4524,7 @@ fn step_captures<'a>(
 
 /// `param_hash` with the captured values added: the one `step` captured itself, and each
 /// one it read. `captured` holds this run's, by the step that captured it. A value whose
-/// step was skipped was not there to read, so it is left out, and the next run finds it
-/// missing and runs both steps.
+/// step was skipped was not there to read, so it is left out rather than claimed.
 fn with_captures(
     param_hash: String,
     step: &crate::manifest::Step,
