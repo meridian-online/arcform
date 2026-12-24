@@ -247,24 +247,39 @@ impl Operator for ParseInternationalAddress {
     #[cfg(feature = "libpostal")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = ParseInternationalAddressConfig::parse(with)?;
+        // Loading the model counts towards the step's time, but cannot be interrupted.
+        let started = std::time::Instant::now();
         let parser =
             Parser::load(&ctx.pack(PACK)?.data_dir).map_err(|message| Error::StepExecution {
                 step: NAME.to_string(),
                 source: std::io::Error::other(message),
             })?;
-        column_transform::derive_columns(
+        let mut timed_out = false;
+        let written = column_transform::derive_columns(
             NAME,
             ctx.db_path,
             &cfg.input,
             &cfg.output,
             &[&cfg.column],
             &cfg.added(),
-            |given| match given[0].as_deref().map(str::trim) {
-                None | Some("") => Ok(arranged(&[])),
-                Some(address) => parser.parse(address).map(|parts| arranged(&parts)),
+            |given| {
+                if ctx.timeout.is_some_and(|limit| started.elapsed() >= limit) {
+                    timed_out = true;
+                    return Err("timed out".to_string());
+                }
+                match given[0].as_deref().map(str::trim) {
+                    None | Some("") => Ok(arranged(&[])),
+                    Some(address) => parser.parse(address).map(|parts| arranged(&parts)),
+                }
             },
             |_| Ok(()),
-        )?;
+        );
+        if timed_out {
+            return Err(Error::StepTimeout {
+                step: ctx.step_name.to_string(),
+            });
+        }
+        written?;
         Ok(StepOutput {
             stdout: None,
             stderr: String::new(),

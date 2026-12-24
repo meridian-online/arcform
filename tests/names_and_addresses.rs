@@ -313,6 +313,49 @@ fn reconcile_sends_a_busy_batch_again_and_keeps_the_last_tables_when_the_service
     assert_eq!(rows(dir.path(), "SELECT count(*) FROM found"), ["6"]);
 }
 
+/// A step's `timeout_sec` ends it under the name the Protocol gives it, which is also the
+/// one a failure hook is told, and leaves the last run's tables as they were.
+#[test]
+fn reconcile_out_of_time_names_its_step_and_keeps_the_last_table() {
+    // The first run is answered; the second is told to wait longer than the step has.
+    let service = Service::start(|n, queries| match n {
+        0 => (200, vec![], known(queries)),
+        _ => (429, vec![("Retry-After", "60".into())], json!({})),
+    });
+    let dir = protocol(BANKS, &service.step(""));
+    runs(dir.path(), &["run"], &[]);
+    let matched = "SELECT count(*) FILTER (match_status = 'matched') FROM matched";
+    assert_eq!(rows(dir.path(), matched), ["3"]);
+
+    times_out(dir.path(), "match", "threshold: 90", "threshold: 10");
+    assert_eq!(service.asked.lock().unwrap().len(), 2);
+    assert_eq!(rows(dir.path(), matched), ["3"]);
+}
+
+/// Run the Protocol again with `from` changed to `to`, one second for its last step and a
+/// failure hook, and check that `step` is reported as out of time everywhere.
+fn times_out(dir: &Path, step: &str, from: &str, to: &str) {
+    let spec = dir.join("arcform.yaml");
+    let changed = std::fs::read_to_string(&spec).unwrap().replace(from, to);
+    std::fs::write(
+        &spec,
+        format!(
+            "{changed}    timeout_sec: 1\nhooks:\n  on_failure:\n    \
+             name: tell\n    command: echo \"$ARC_FAILED_STEP\" > failed.txt\n"
+        ),
+    )
+    .unwrap();
+    let out = arc(dir, &["run"], &[]);
+    assert!(!out.status.success(), "{}", said(&out));
+    assert!(
+        said(&out).contains(&format!("step '{step}' timed out")),
+        "{}",
+        said(&out)
+    );
+    let failed = std::fs::read_to_string(dir.join("failed.txt")).unwrap();
+    assert_eq!(failed.trim(), step);
+}
+
 #[test]
 fn reconcile_refuses_a_redirect_and_sends_nothing_to_where_it_points() {
     let elsewhere = Service::start(|_, queries| (200, vec![], known(queries)));
@@ -450,6 +493,28 @@ fn parse_international_address_reads_addresses_from_several_countries() {
         ),
         ["pyrmont|nsw"]
     );
+}
+
+/// A table too large for the step's `timeout_sec` stops it part way through the rows.
+#[cfg(feature = "libpostal")]
+#[test]
+#[ignore = "downloads libpostal's 753 MB model; ci.yml's libpostal job runs it"]
+fn parse_international_address_out_of_time_names_its_step_and_keeps_the_last_table() {
+    let dir = protocol(
+        "CREATE OR REPLACE TABLE few AS SELECT '10 Bayfront Avenue, Singapore' AS address;
+         CREATE OR REPLACE TABLE many AS
+           SELECT i || ' Pirrama Road, Pyrmont NSW 2009, Australia' AS address
+           FROM range(1000000) t(i);",
+        "  - name: split_places\n    op: parse_international_address@1\n    with:\n      \
+         input: few\n      output: split\n      column: address\n",
+    );
+    runs(dir.path(), &["assets", "pull", "libpostal"], &[]);
+    runs(dir.path(), &["run"], &[]);
+    let kept = "SELECT address_road FROM split";
+    assert_eq!(rows(dir.path(), kept), ["bayfront avenue"]);
+
+    times_out(dir.path(), "split_places", "input: few", "input: many");
+    assert_eq!(rows(dir.path(), kept), ["bayfront avenue"]);
 }
 
 /// The operator is listed, checked and described in every build, and a build without

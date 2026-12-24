@@ -280,6 +280,7 @@ fn refused(message: String) -> Error {
 /// column's values and perhaps a credential, and the step names where those go.
 #[cfg(feature = "http-fetch")]
 fn send(
+    step: &str,
     agent: &ureq::Agent,
     service: &str,
     headers: &[(String, String)],
@@ -288,7 +289,7 @@ fn send(
 ) -> Result<serde_json::Value> {
     use std::time::{Duration, Instant};
     let out_of_time = || Error::StepTimeout {
-        step: NAME.to_string(),
+        step: step.to_string(),
     };
     let queries = queries.to_string();
     let mut attempt = 1;
@@ -466,7 +467,14 @@ impl Operator for Reconcile {
         let mut found: BTreeMap<&str, Vec<Candidate>> = BTreeMap::new();
         for batch in values.chunks(cfg.batch_size as usize) {
             let queries = cfg.queries(batch);
-            let response = send(&agent, &cfg.service, &headers, &queries, deadline)?;
+            let response = send(
+                ctx.step_name,
+                &agent,
+                &cfg.service,
+                &headers,
+                &queries,
+                deadline,
+            )?;
             let read = read_response(&response, batch.len())
                 .map_err(|e| refused(format!("{NAME}: {}: {e}", cfg.service)))?;
             found.extend(batch.iter().map(String::as_str).zip(read));
