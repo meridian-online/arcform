@@ -71,7 +71,8 @@ const TIMEOUT_SLACK_MS: u64 = 1_000;
 /// Check that something answers at a PostgreSQL or MySQL connection's address within
 /// `limit`, so that a host which drops every packet is given up on then and not when
 /// the operating system gives up, which can be minutes. MySQL's client is given no
-/// limit of its own. A connection that names no host, or a socket file, is not checked.
+/// limit of its own. A connection that names no host, as a file's does not, or a socket
+/// file, is not checked.
 fn answers(kind: Kind, connection: &Connection, limit: Duration) -> Result<(), DatabaseError> {
     use std::net::{TcpStream, ToSocketAddrs};
 
@@ -194,15 +195,13 @@ pub(crate) fn open(
     };
     // The address is tried before anything is downloaded for it, and held to the
     // request's time; the download that may follow takes as long as it takes and is no
-    // part of that time.
+    // part of that time. A file names no host, so nothing is tried for one.
     let trying = Instant::now();
-    if matches!(kind, Kind::Postgres | Kind::Mysql) {
-        answers(
-            kind,
-            &attached.connection,
-            Duration::from_secs(seconds.max(1)),
-        )?;
-    }
+    answers(
+        kind,
+        &attached.connection,
+        Duration::from_secs(seconds.max(1)),
+    )?;
     let tried = trying.elapsed();
     crate::inspect::install_for_one(
         &attached.conn,
@@ -664,6 +663,43 @@ mod tests {
             ),
         ] {
             assert_eq!(classify(message), code, "{message}");
+        }
+    }
+
+    #[test]
+    fn an_address_is_tried_only_where_there_is_one_host_to_try() {
+        let connection = |json: String| -> Connection { serde_json::from_str(&json).unwrap() };
+        let limit = Duration::from_secs(5);
+        // A port something listens on answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = listener.local_addr().unwrap().port();
+        let at = |port: u16| {
+            connection(format!(
+                r#"{{"type": "postgres", "host": "127.0.0.1", "port": {port}}}"#
+            ))
+        };
+        assert_eq!(answers(Kind::Postgres, &at(open), limit), Ok(()));
+        // One nothing listens on does not, and the error says where.
+        drop(listener);
+        let error = answers(Kind::Mysql, &at(open), limit).unwrap_err();
+        assert_eq!(error.code, DatabaseErrorCode::Unreachable);
+        assert!(
+            error.message.contains(&format!("127.0.0.1:{open}")),
+            "{}",
+            error.message
+        );
+        // A file, a socket file and a list of hosts are left to what opens them: each of
+        // these would fail if it were tried as one host.
+        for json in [
+            r#"{"type": "sqlite", "path": "a.db"}"#.to_string(),
+            r#"{"type": "postgres", "host": "/no/such/socket/dir"}"#.to_string(),
+            format!(r#"{{"type": "postgres", "host": "127.0.0.1,127.0.0.1", "port": {open}}}"#),
+        ] {
+            assert_eq!(
+                answers(Kind::Postgres, &connection(json.clone()), limit),
+                Ok(()),
+                "{json}"
+            );
         }
     }
 
