@@ -440,7 +440,7 @@ staleness is `hash_stale || !preconditions_fresh`: a precondition can only ADD
 staleness, never suppress a hash-driven one. There is no branch anywhere in that
 function, and no flag on `arc run` (`--force` and `--param` are the only ones; there
 is no per-step selector), that lets a step whose input changed stay un-run pending a
-separate, later user action. `runner::tests::test_glob_read_change_forces_the_reading_step_stale`
+separate, later user action. `runner::tests::step_kinds::test_glob_read_change_forces_the_reading_step_stale`
 pins exactly this: appending bytes to a step's read glob is one of three mutations
 the test proves forces that step stale, and it is asserted, not incidental.
 Building "hold this step's output until the user asks" would be a genuine addition to
@@ -586,7 +586,7 @@ it stale and refits; rewrite its bytes and the same thing happens, because a fit
 bytes moved is a different layout. Omit `fit:` and none of that is visible to arc: the
 file on disk is one no step is answerable for, deleting it changes nothing, and a run
 reports clean over a fitted projection that is gone. `a_declared_fit_makes_the_second_run_find_it_and_a_missing_one_refit`
-and `an_undeclared_fit_is_a_file_arc_cannot_see` (`src/runner.rs`) are that pair, and the
+and `an_undeclared_fit_is_a_file_arc_cannot_see` (`src/runner/tests/step_kinds.rs`) are that pair, and the
 second is what makes the first a claim about the declaration rather than about the file.
 
 **Two objections were raised against this field before it was built, and here is what

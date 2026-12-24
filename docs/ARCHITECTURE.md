@@ -10,7 +10,7 @@ src/
   cli.rs          # Clap CLI definition
   manifest.rs     # YAML manifest parsing (arcform.yaml)
   block.rs        # Blocks of steps and waits: their types, the rules on what a block may hold, and reading a list's steps before its items are known
-  runner.rs       # Step execution engine (~1150 lines, largest module)
+  runner.rs       # Step execution engine
   engine.rs       # SQL engine invocation (DuckDB CLI delegation), the engine range, the extension refusals
   asset.rs        # Assets, SQL auto-discovery, dependency validation, case-collision gate
   duckdb_tokens.rs # A SQL file's tokens, asked of the DuckDB that runs it (`sql_tokenize`); the refusals and the asset graph read these
@@ -80,6 +80,8 @@ runner/           # The hosted runner image: one run of one pinned Protocol (see
   tests/run.sh    #   the image's acceptance tests, against the stub in tests/stub/
 ```
 
+Unit tests for the largest modules sit in files of their own, declared by `#[cfg(test)] mod tests;`: `src/operator/tests/`, `src/record/tests/` and `src/runner/tests/` hold one file per operator, operation family or concern, with the helpers more than one file uses in the `tests.rs` beside each folder. The mutation gate (`scripts/check-mutation-coverage.py`) leaves out any file declared only for tests.
+
 ### `arc mcp`'s tool surface
 
 The command line is canonical and `arc mcp` does not exceed it: each tool mirrors a verb and answers from the same function, so a tool never does what no verb does. Beyond that, `arc mcp` covers one complete loop for a client with no shell: create a Protocol, record its steps, run it, describe and query what it made, and list and restore its versions. A verb outside that loop stays on the command line.
@@ -120,7 +122,7 @@ Every DuckDB process arc starts goes through `DuckDbProgram::command()`, which s
 
 `arc run` prints one notice on stderr before the first step when the newest readable run log that names `duckdb_cli` names a different major.minor from the engine about to run; for 1.x to 2.x it also names the four results DuckDB 2.0 changes without an error. It changes no setting.
 
-The bundled build (`bundled-duckdb`) compiles in the DuckDB source `libduckdb-sys` vendors, with the parquet, json and ICU extensions, and reports the release version with no build setting; `the_linked_duckdb_reports_the_release_version` in `src/engine.rs` asserts that for every build, bundled or linked.
+The bundled build (`bundled-duckdb`) compiles in the DuckDB source `libduckdb-sys` vendors, with the parquet, json and ICU extensions, and reports the release version with no build setting; `the_linked_duckdb_reports_the_release_version` in `src/engine/tests.rs` asserts that for every build, bundled or linked.
 
 One DuckDB version runs throughout: the crate pin in `Cargo.toml`, `DUCKDB_VERSION` in the CI workflows, `DUCKDB_RECOMMENDED` in `scripts/install.sh` and in `src/engine.rs` (the version arc's messages pin DuckDB's installer to) and each entry's `duckdb_versions` in `src/vetted_extensions.json`. `scripts/check_duckdb_version.py`, run in CI's `release-guard` job with its self-test, fails when a pin disagrees with the version Cargo.lock's `libduckdb-sys` decodes to; a vetted entry must include the linked version and may list others. CI's build job also runs the tests that need a real DuckDB, with `--include-ignored`, against the v2.0.1 command line it installs, named by `ARC_DUCKDB_RECORD_BIN`.
 
