@@ -705,8 +705,8 @@ def write_persisted_fit(
 
     Written to `<fit>.part` and renamed, so a process stopped mid-write leaves no fit
     rather than a truncated one that every later run would refuse to read. The rename
-    replaces a link at `fit_path` rather than following it, so a link in a cloned Protocol
-    cannot send the fit outside its folder.
+    replaces a link at `fit_path` itself rather than following it. A folder on the way to
+    it that is a link is still followed, as it is for `--out`.
     """
     part = None
     try:
