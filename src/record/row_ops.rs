@@ -1045,8 +1045,18 @@ pub(super) fn sample_rows_sql(recording: &Recording) -> String {
         .get("stratify_by")
         .and_then(serde_json::Value::as_str);
     let seed = recording.arguments.get("seed");
+    let split = recording.arguments.contains_key("split_column");
+    // A seeded order hashes the whole row, as `__arc_src`, which a column of that name
+    // would stand in for.
+    let working: &[&str] = match (split, seed) {
+        (true, Some(_)) => &["__arc_src", "__arc_rn", "__arc_n"],
+        (true, None) => &["__arc_rand", "__arc_rn", "__arc_n"],
+        (false, Some(_)) => &["__arc_src"],
+        (false, None) => &["__arc_rand"],
+    };
+    let guard = refuse_working_columns(SAMPLE_ROWS, &[(recording.on, working)]);
 
-    if recording.arguments.contains_key("split_column") {
+    if split {
         let split_col = recording.column("split_column");
         let part = stratify
             .map(|s| format!("PARTITION BY {s}\n"))
@@ -1085,7 +1095,7 @@ pub(super) fn sample_rows_sql(recording: &Recording) -> String {
             ),
         };
         return format!(
-            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\n{query};\nALTER TABLE {table} RENAME COLUMN __arc_split TO {split_col};\nCOMMIT;\n"
+            "BEGIN TRANSACTION;\n{guard}CREATE OR REPLACE TABLE {table} AS\n{query};\nALTER TABLE {table} RENAME COLUMN __arc_split TO {split_col};\nCOMMIT;\n"
         );
     }
 
@@ -1110,7 +1120,7 @@ pub(super) fn sample_rows_sql(recording: &Recording) -> String {
                  QUALIFY row_number() OVER ({part}ORDER BY __arc_rand) <= {bound}"
             ),
         };
-        return format!("CREATE OR REPLACE TABLE {table} AS\n{query};\n");
+        return format!("{guard}CREATE OR REPLACE TABLE {table} AS\n{query};\n");
     }
 
     let method = recording

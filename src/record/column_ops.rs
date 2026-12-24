@@ -1261,6 +1261,7 @@ fn promote_headers_sql(recording: &Recording) -> String {
         .get("mode")
         .and_then(serde_json::Value::as_str)
         .unwrap_or(HEADER_MODES[0]);
+    let mut guard = String::new();
     let builder = match mode {
         "demote" => format!(
             "SELECT 'SELECT ' || string_agg(\
@@ -1319,6 +1320,7 @@ fn promote_headers_sql(recording: &Recording) -> String {
                 .get("row")
                 .and_then(serde_json::Value::as_i64)
                 .unwrap_or(1);
+            guard = refuse_working_columns(PROMOTE_HEADERS, &[(recording.on, &["__arc_rn"])]);
             format!(
                 "WITH RECURSIVE __arc_numbered AS (\
                     SELECT row_number() OVER () AS __arc_rn, * FROM {from}\
@@ -1347,7 +1349,7 @@ fn promote_headers_sql(recording: &Recording) -> String {
         }
     };
     format!(
-        "SET VARIABLE __arc_headers_sql = ({builder});\n\
+        "{guard}SET VARIABLE __arc_headers_sql = ({builder});\n\
          CREATE OR REPLACE TABLE {table} AS\n\
          SELECT * FROM query(getvariable('__arc_headers_sql'));\n"
     )
@@ -1860,23 +1862,20 @@ fn encode_column_sql(recording: &Recording) -> String {
                         sql_escape(raw_col)
                     )
                 };
-                // Names the step adds beside `table`'s own columns and drops again; one
-                // `table` already has would be read in place of the step's.
-                let working = if include_null {
-                    "'__arc_row_id', '__arc_key', '__arc_present', '__arc_null_flag'"
-                } else {
-                    "'__arc_row_id', '__arc_key', '__arc_present'"
-                };
+                // The source column is gone by then when it is not kept.
+                let working: Vec<&str> = [
+                    "__arc_row_id",
+                    "__arc_key",
+                    "__arc_present",
+                    "__arc_null_flag",
+                ]
+                .into_iter()
+                .filter(|name| include_null || *name != "__arc_null_flag")
+                .filter(|name| keep_source || !name.eq_ignore_ascii_case(raw_col))
+                .collect();
+                let working = refuse_working_columns(ENCODE_COLUMN, &[(recording.on, &working)]);
                 let guards = format!(
-                    "SELECT CASE WHEN count(*) > 0 THEN error('encode-column: the table read already has a column \
-                     called ' || min(c.column_name) || ', a name this step uses for itself; rename that \
-                     column first') END\n\
-                     FROM duckdb_columns() AS c\n\
-                     WHERE lower(c.table_name) = lower('{raw_lit}')\n  \
-                       AND c.database_name = current_database()\n  \
-                       AND c.schema_name = current_schema()\n  \
-                       AND lower(c.column_name) IN ({working});\n\
-                     SELECT CASE WHEN EXISTS (\n\
+                    "{working}SELECT CASE WHEN EXISTS (\n\
                        SELECT 1\n\
                        FROM (SELECT DISTINCT '{pref_lit}' || CAST({col} AS VARCHAR) AS __arc_n FROM {from} WHERE {col} IS NOT NULL) AS __arc_d\n\
                        JOIN duckdb_columns() AS c\n\

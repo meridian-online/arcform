@@ -1126,11 +1126,24 @@ fn compare_tables_sql(recording: &Recording) -> String {
         )
     };
 
+    let working: &[&str] = if raw_cols.is_empty() {
+        &["__arc_present", "__arc_row", "__arc_src"]
+    } else {
+        &["__arc_present"]
+    };
+    let guard = refuse_working_columns(
+        COMPARE_TABLES,
+        &[
+            (recording.on, working),
+            (recording.reads.one("other"), working),
+        ],
+    );
+
     if mode == "summary" {
         return format!(
             "BEGIN TRANSACTION;\n\
              {dup_guards}\n\
-             CREATE OR REPLACE TABLE {step} AS\n\
+             {guard}CREATE OR REPLACE TABLE {step} AS\n\
              WITH __arc_diff AS (\n  \
                SELECT CASE\n           \
                         WHEN __arc_old.__arc_present IS NULL THEN 'added'\n           \
@@ -1190,7 +1203,7 @@ fn compare_tables_sql(recording: &Recording) -> String {
     format!(
         "BEGIN TRANSACTION;\n\
          {dup_guards}\n\
-         CREATE OR REPLACE TABLE {step} AS\n\
+         {guard}CREATE OR REPLACE TABLE {step} AS\n\
          WITH __arc_diff AS (\n  \
            SELECT {coalesced_keys},\n         \
                   CASE\n           \
@@ -1494,6 +1507,10 @@ fn join_range_sql(recording: &Recording) -> String {
             .get("tolerance")
             .and_then(serde_json::Value::as_str);
 
+        let guard = refuse_working_columns(
+            JOIN_RANGE,
+            &[(recording.on, &["__arc_win_rid"]), (other, &["__arc_rid"])],
+        );
         if direction != "nearest" && tolerance.is_none() {
             let op = match direction {
                 "backward" => ">=",
@@ -1526,7 +1543,7 @@ fn join_range_sql(recording: &Recording) -> String {
             let mut terms = by_equalities(&by, "__arc_left", "__arc_m");
             terms.push(format!("__arc_left.{on} {op} __arc_m.{other_on}"));
             return format!(
-                "CREATE OR REPLACE TABLE {step} AS\n\
+                "{guard}CREATE OR REPLACE TABLE {step} AS\n\
                  WITH __arc_r AS (\n  \
                    SELECT *, row_number() OVER () AS __arc_rid\n  \
                    FROM {o}\n\
@@ -1573,7 +1590,7 @@ fn join_range_sql(recording: &Recording) -> String {
             ),
         };
         return format!(
-            "CREATE OR REPLACE TABLE {step} AS\n\
+            "{guard}CREATE OR REPLACE TABLE {step} AS\n\
              WITH __arc_r AS (\n  \
                SELECT *, row_number() OVER () AS __arc_rid\n  \
                FROM {o}\n\
@@ -1960,16 +1977,24 @@ fn join_fuzzy_sql(recording: &Recording) -> String {
         )
     };
 
+    let guard = if best_only {
+        refuse_working_columns(
+            JOIN_FUZZY,
+            &[(recording.on, &["__arc_lid"]), (other, &["__arc_rid"])],
+        )
+    } else {
+        String::new()
+    };
     if let Some(score_col) = score_column {
         format!(
             "BEGIN TRANSACTION;\n\
-             CREATE OR REPLACE TABLE {step} AS\n\
+             {guard}CREATE OR REPLACE TABLE {step} AS\n\
              {query};\n\
              ALTER TABLE {step} RENAME COLUMN __arc_score TO {score_col};\n\
              COMMIT;\n"
         )
     } else {
-        format!("CREATE OR REPLACE TABLE {step} AS\n{query};\n")
+        format!("{guard}CREATE OR REPLACE TABLE {step} AS\n{query};\n")
     }
 }
 
