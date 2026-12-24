@@ -942,6 +942,24 @@ fn cases() -> Vec<Case> {
                 "keep_empty=true",
             ],
         },
+        Case {
+            long_name: "grid-cell",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "cells",
+            arguments: json!({ "geometry": "id", "resolution": 7 }),
+            description: None,
+            flags: &["--arg", "geometry=id", "--arg", "resolution=7"],
+        },
+        Case {
+            long_name: "buffer-geometry",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "zones",
+            arguments: json!({ "geometry": "id", "distance": -2.5 }),
+            description: None,
+            flags: &["--arg", "geometry=id", "--arg", "distance=-2.5"],
+        },
     ]
 }
 
