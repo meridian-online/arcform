@@ -188,10 +188,11 @@ impl Store {
     /// follows then says what is wrong.
     pub(super) fn etag(&self, path: &str) -> Option<String> {
         match &self.client {
-            Client::Dal(dal) if !self.folders => {
-                let about = self.rt.block_on(dal.stat(path)).ok()?;
-                about.etag().map(str::to_string)
-            }
+            Client::Dal(dal) if !self.folders => self
+                .rt
+                .block_on(dal.stat(path))
+                .ok()
+                .and_then(|about| about.etag().map(str::to_string)),
             _ => None,
         }
     }

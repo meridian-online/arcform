@@ -67,7 +67,7 @@ pub struct FetchMeta {
     /// When the source was last asked for the artifact (unix seconds), whether it sent
     /// bytes or said they had not changed. Absent when nothing was asked: a pinned
     /// artifact taken from the shared cache.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub asked_unix: Option<u64>,
 }
 
@@ -171,6 +171,7 @@ mod tests {
         write(&out, &meta).unwrap();
         let on_disk = std::fs::read_to_string(meta_path(&out)).unwrap();
         assert!(!on_disk.contains("content_sha256"), "{}", on_disk);
+        assert!(!on_disk.contains("asked_unix"), "{}", on_disk);
         assert!(read(&out).unwrap().content_sha256.is_none());
     }
 

@@ -3922,6 +3922,23 @@ secrets:
     }
 
     #[test]
+    fn secret_scrubber_scrubs_what_a_source_answered() {
+        let secret = "top-secret-token-999";
+        let scrubber = SecretScrubber::new(vec![secret.to_string()]);
+        let e = scrubber.scrub_error(Error::SourceAnswered {
+            step: "get".to_string(),
+            answer: crate::error::Answer::Missing,
+            message: format!("no {secret} here"),
+        });
+        let Error::SourceAnswered { step, message, .. } = e else {
+            panic!("another error");
+        };
+        assert_eq!(step, "get");
+        assert_eq!(message, scrubber.scrub(&format!("no {secret} here")));
+        assert!(!message.contains(secret), "{message}");
+    }
+
+    #[test]
     fn secret_scrubber_scrub_json_values_leaves_object_keys_intact() {
         let scrubber = SecretScrubber::new(vec!["top-secret-token-999".to_string()]);
         let mut value = serde_json::json!({

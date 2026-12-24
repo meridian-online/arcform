@@ -5,6 +5,10 @@
 
 #[allow(dead_code)]
 mod common;
+#[cfg(feature = "opendal")]
+#[path = "common/site.rs"]
+#[allow(dead_code)]
+mod site;
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -465,4 +469,52 @@ fn a_missing_object_is_reported_missing() {
         "{stderr}"
     );
     assert!(!dir.path().join("a.csv").exists());
+}
+
+#[cfg(feature = "opendal")]
+#[test]
+fn an_object_that_cannot_be_put_in_place_fails_the_step() {
+    let (endpoint, _, _) = bucket("id\n1\n");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("a.csv")).unwrap();
+    std::fs::write(dir.path().join("a.csv/kept"), "").unwrap();
+    let run = fetch_from(dir.path(), &endpoint, "");
+    let stderr = common::strip_ansi(&String::from_utf8_lossy(&run.stderr));
+    assert!(!run.status.success(), "{stderr}");
+    assert!(dir.path().join("a.csv/kept").exists());
+    assert!(!dir.path().join("a.part").exists(), "{stderr}");
+}
+
+// The `fresh` precondition asks again with the address and headers this record holds.
+#[cfg(feature = "opendal")]
+#[test]
+fn an_object_fetched_over_http_is_recorded_with_its_headers() {
+    let site = site::Site::start();
+    site.page("/a.csv", 200, "id\n1\n");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        format!(
+            "name: p\ndb: p.duckdb\nsteps:\n  - name: get\n    op: opendal_fetch@1\n    \
+             with:\n      from: {}/a.csv\n      to: a.csv\n      headers: {{ X-Reader: arc }}\n",
+            site.url
+        ),
+    )
+    .unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(dir.path())
+        .env("ARCFORM_DB_DIR", dir.path().join("db"))
+        .arg("run")
+        .output()
+        .expect("spawn arc");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{stderr}");
+    let record = std::fs::read_to_string(dir.path().join("a.csv.arcmeta")).unwrap();
+    for held in [
+        format!("url: {}/a.csv", site.url),
+        "X-Reader: arc".to_string(),
+        "asked_unix: ".to_string(),
+    ] {
+        assert!(record.contains(&held), "no `{held}` in:\n{record}");
+    }
 }

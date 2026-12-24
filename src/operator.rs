@@ -8686,14 +8686,19 @@ fn request_failed(e: &ureq::Error, said: String) -> Error {
         ureq::Error::Status(code, resp) => source_answered(
             Answer::Status {
                 code: *code,
-                retry_after: resp
-                    .header("Retry-After")
-                    .and_then(|v| parse_retry_after(v, std::time::SystemTime::now())),
+                retry_after: retry_after(resp),
             },
             said,
         ),
         ureq::Error::Transport(_) => fetch_failed(said),
     }
+}
+
+/// How long `resp` asks for before the next request, in its `Retry-After` header.
+#[cfg(feature = "http-fetch")]
+fn retry_after(resp: &ureq::Response) -> Option<Duration> {
+    resp.header("Retry-After")
+        .and_then(|asked| parse_retry_after(asked, std::time::SystemTime::now()))
 }
 
 /// What a `Retry-After` header asks for: a number of seconds, or a date to wait until,
@@ -8740,13 +8745,14 @@ impl Deadline {
     /// broken connection does. A socket's timer may end a moment early.
     fn explain(self, e: Error) -> Error {
         let early = Duration::from_millis(50);
+        let now = std::time::Instant::now() + early;
         if self
             .0
-            .is_some_and(|at| std::time::Instant::now() + early >= at)
+            .is_some_and(|at| at.checked_duration_since(now).is_none())
             && matches!(e, Error::StepFailed { .. })
         {
             return Error::StepTimeout {
-                step: "http_fetch".to_string(),
+                step: String::new(), // runner overwrites with the step name
             };
         }
         e
@@ -8915,9 +8921,7 @@ fn send_request(
     let resp = match req.send_bytes(&body) {
         Ok(resp) => resp,
         Err(ureq::Error::Status(code, resp)) => {
-            let retry_after = resp
-                .header("Retry-After")
-                .and_then(|v| parse_retry_after(v, std::time::SystemTime::now()));
+            let retry_after = retry_after(&resp);
             let mut said = Vec::new();
             let _ = resp
                 .into_reader()
@@ -9542,9 +9546,9 @@ impl Operator for OpendalFetch {
         let sha256 = read
             .and_then(|()| {
                 let place = |e| fetch_failed(format!("opendal_fetch: {}: {e}", out.display()));
-                let sha256 = crate::fetch_cache::hash_file(&tmp).map_err(place)?;
-                std::fs::rename(&tmp, &out).map_err(place)?;
-                Ok(sha256)
+                crate::fetch_cache::hash_file(&tmp)
+                    .and_then(|sha256| std::fs::rename(&tmp, &out).map(|()| sha256))
+                    .map_err(place)
             })
             .inspect_err(|_| {
                 let _ = std::fs::remove_file(&tmp);
@@ -16839,6 +16843,39 @@ out: build/records.jsonl
         ] {
             assert_eq!(read(odd), None, "{odd}");
         }
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_refused_request_carries_its_status_and_the_wait_it_asks_for() {
+        let resp: ureq::Response = "HTTP/1.1 429 Slow\r\nRetry-After: 5\r\n\r\nslow"
+            .parse()
+            .unwrap();
+        let e = request_failed(&ureq::Error::Status(429, resp), "said".to_string());
+        let Error::SourceAnswered {
+            answer, message, ..
+        } = e
+        else {
+            panic!("{e:?}");
+        };
+        assert_eq!(message, "said");
+        assert_eq!(answer.retry_after(), Some(Duration::from_secs(5)));
+        assert!(matches!(answer, Answer::Status { code: 429, .. }));
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn only_a_broken_request_at_the_time_limit_is_a_timeout() {
+        let timed_out = |limit: Option<Duration>, e: Error| {
+            let e = Deadline::after(limit).explain(e);
+            matches!(e, Error::StepTimeout { .. })
+        };
+        let broken = || fetch_failed("connection reset".to_string());
+        assert!(timed_out(Some(Duration::ZERO), broken()));
+        assert!(!timed_out(Some(Duration::from_secs(3600)), broken()));
+        assert!(!timed_out(None, broken()));
+        let refused = source_answered(Answer::Missing, "gone".to_string());
+        assert!(!timed_out(Some(Duration::ZERO), refused));
     }
 
     /// The script is run from a file named for what it does, never `dlt.py`: the

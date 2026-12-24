@@ -100,7 +100,22 @@ fn answer(mut stream: TcpStream, seen: &Mutex<Seen>) {
             _ => return,
         }
     }
-    let raw = String::from_utf8_lossy(&raw).to_string();
+    // The body is read too: closing on unread bytes can cost the client the answer.
+    let head_ends = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let mut unread = String::from_utf8_lossy(&raw[..head_ends])
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, length)| length.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        .saturating_sub(raw.len() - head_ends);
+    while unread > 0 {
+        match stream.read(&mut buf) {
+            Ok(n) if n > 0 => unread = unread.saturating_sub(n),
+            _ => return,
+        }
+    }
+    let raw = String::from_utf8_lossy(&raw[..head_ends]).to_string();
     let mut words = raw.split_whitespace();
     let method = words.next().unwrap_or_default().to_string();
     let path = words.next().unwrap_or_default().to_string();

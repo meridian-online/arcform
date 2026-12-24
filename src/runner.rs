@@ -189,6 +189,12 @@ pub(crate) fn wait_before(
     backoff_duration(policy, attempt).max(retry_after.unwrap_or_default().min(cap))
 }
 
+/// Whether a run that has taken `elapsed` would be at its `limit` or past it after waiting
+/// for `delay`.
+fn outlasts(elapsed: Duration, delay: Duration, limit: Duration) -> bool {
+    elapsed.saturating_add(delay) >= limit
+}
+
 /// A number drawn evenly between -1 and 1, from the standard library's per-process random
 /// hasher keys and the clock: enough to spread retries apart, and nothing more.
 fn random_unit() -> f64 {
@@ -2097,9 +2103,9 @@ pub(crate) fn run_with_overrides_and_scrubber(
                         let delay = wait_before(policy, attempt, asked);
                         // A wait that outlasts the run's own time limit would only leave
                         // the attempt no time, so the failure in hand stands.
-                        if pipeline_timeout.is_some_and(|limit| {
-                            pipeline_start.elapsed().saturating_add(delay) >= limit
-                        }) {
+                        if pipeline_timeout
+                            .is_some_and(|limit| outlasts(pipeline_start.elapsed(), delay, limit))
+                        {
                             attempts_made = attempt - 1;
                             break;
                         }
@@ -11436,6 +11442,14 @@ steps:
         assert_eq!(secs(None, Some(3600)), 60.0, "60 seconds unless set");
         assert_eq!(secs(Some(90.0), Some(3600)), 90.0);
         assert_eq!(secs(Some(3.0), Some(3600)), 3.0);
+    }
+
+    #[test]
+    fn a_wait_that_ends_at_the_runs_limit_outlasts_it() {
+        let secs = Duration::from_secs;
+        assert!(!outlasts(secs(3), secs(6), secs(10)));
+        assert!(outlasts(secs(4), secs(6), secs(10)), "no time is left");
+        assert!(outlasts(secs(5), secs(6), secs(10)));
     }
 
     // arc's record beside a fetched file changes when the source is asked, so a pattern

@@ -17,10 +17,15 @@ use std::time::{Duration, Instant, SystemTime};
 /// A Protocol whose one step, `fetch`, gets `/a.csv` from `site`, with `settings` added to
 /// the step.
 fn project(site: &Site, settings: &str) -> tempfile::TempDir {
+    project_with(site, "", settings)
+}
+
+/// [`project`], with `more` added to what the operator is given.
+fn project_with(site: &Site, more: &str, settings: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let manifest = format!(
         "name: p\ndb: p.duckdb\nsteps:\n  - name: fetch\n    op: http_fetch@1\n    \
-         with: {{ url: \"{}/a.csv\", out: build/a.csv }}\n{settings}",
+         with: {{ url: \"{}/a.csv\", out: build/a.csv{more} }}\n{settings}",
         site.url
     );
     std::fs::write(dir.path().join("arcform.yaml"), manifest).unwrap();
@@ -92,12 +97,13 @@ fn a_refusal_reads_as_before() {
 
 #[test]
 fn retry_after_is_waited_for_up_to_the_cap() {
-    let took = |asked: &str, retry: &str| {
+    let took = |asked: &str, more: &str, retry: &str| {
         let site = Site::start();
         site.pages("/a.csv", &[(429, "slow down"), (200, "id\n1\n")]);
         site.header("/a.csv", "Retry-After", asked);
-        let dir = project(
+        let dir = project_with(
             &site,
+            more,
             &format!("    retry: {{ max_attempts: 2, {retry} }}\n"),
         );
         let started = Instant::now();
@@ -106,9 +112,15 @@ fn retry_after_is_waited_for_up_to_the_cap() {
         assert_eq!(site.asked().len(), 2);
         started.elapsed()
     };
-    assert!(took("1", "backoff_sec: 0.01") >= Duration::from_secs(1));
+    for more in ["", ", method: POST, body: ask"] {
+        assert!(took("1", more, "backoff_sec: 0.01") >= Duration::from_secs(1));
+    }
     // An hour asked for, and not waited.
-    assert!(took("3600", "backoff_sec: 0.01, max_backoff_sec: 0.05") < Duration::from_secs(50));
+    let capped = took("3600", "", "backoff_sec: 0.01, max_backoff_sec: 0.05");
+    assert!(capped < Duration::from_secs(50), "{capped:?}");
+    // A date gone by asks for no wait.
+    let past = took("Wed, 21 Oct 2015 07:28:00 GMT", "", "backoff_sec: 0.01");
+    assert!(past < Duration::from_secs(50), "{past:?}");
 }
 
 #[test]
@@ -118,11 +130,18 @@ fn a_wait_longer_than_the_run_may_take_isnt_started() {
     site.header("/a.csv", "Retry-After", "3600");
     let dir = project(
         &site,
-        "    retry: { max_attempts: 2, backoff_sec: 0.01 }\ntimeout_sec: 50\n",
+        "    retry: { max_attempts: 2, backoff_sec: 0.01, max_backoff_sec: 30 }\ntimeout_sec: 31\n",
     );
+    // The wait alone would fit; with the two seconds the step before takes, it does not.
+    let path = dir.path().join("arcform.yaml");
+    let manifest = std::fs::read_to_string(&path).unwrap().replace(
+        "steps:\n",
+        "steps:\n  - name: before\n    command: sleep 2\n",
+    );
+    std::fs::write(&path, manifest).unwrap();
     let started = Instant::now();
     let (code, _, stderr) = run(dir.path());
-    assert!(started.elapsed() < Duration::from_secs(50), "{stderr}");
+    assert!(started.elapsed() < Duration::from_secs(30), "{stderr}");
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains("status code 429"), "{stderr}");
     assert_eq!(site.asked(), ["/a.csv"]);
