@@ -261,7 +261,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 127] = [
+const MODULE_FILES: [&str; 200] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -275,6 +275,11 @@ const MODULE_FILES: [&str; 127] = [
     // Reads a check or measure step's file as one query. Private to the crate.
     "check.rs",
     "cli.rs",
+    // The `arc assets` verbs. Private to the crate.
+    "cli/assets.rs",
+    // How `arc run` and `arc registry run` start a run. Private to the crate.
+    "cli/run.rs",
+    "cli/tests.rs",
     // The `connections:` schema and its validation: named databases a Protocol reads
     // from, holding the names of credential variables and never their values.
     "connection.rs",
@@ -291,6 +296,12 @@ const MODULE_FILES: [&str; 127] = [
     "duckdb_tokens.rs",
     "edit.rs",
     "engine.rs",
+    // The pins of the DuckDB extensions a Protocol declares. Private to the crate.
+    "engine/extension_pins.rs",
+    // What a Protocol's SQL installs, read as DuckDB's command line reads it. Private to the crate.
+    "engine/extension_scan.rs",
+    "engine/extension_tests.rs",
+    "engine/tests.rs",
     "error.rs",
     // Read-only vetted DuckDB extension metadata and Query.Farm pinned key fingerprints.
     "extension_meta.rs",
@@ -304,6 +315,7 @@ const MODULE_FILES: [&str; 127] = [
     "ingress_meta.rs",
     "inspect.rs",
     "introspect.rs",
+    "introspect/tests.rs",
     "lake/check.rs",
     "lake/commit.rs",
     "lake/descriptor.rs",
@@ -348,6 +360,8 @@ const MODULE_FILES: [&str; 127] = [
     // `archive_create`, over `zip`, `tar` and `flate2`. Private to the crate: it exports
     // nothing.
     "operator/archive_create.rs",
+    // `archive_extract`, and the zip half of it. Private to the crate: it exports nothing.
+    "operator/archive_extract.rs",
     // The tar and gzip half of `archive_extract`. Private to the crate: it exports nothing.
     "operator/archive_stream.rs",
     // Works out a parameter's `x-at-most` bound on the data a step reads, for the run's
@@ -359,9 +373,14 @@ const MODULE_FILES: [&str; 127] = [
     // `convert_charset`, character-set transcoding over `encoding_rs`. Private to the
     // crate: it exports nothing.
     "operator/convert_charset.rs",
+    // `datapackage_describe`, over the `finetype` command. Private to the crate: it exports
+    // nothing.
+    "operator/datapackage_describe.rs",
     // Holds a describe step's descriptor to the Parquet it describes, as SQL. Private to
     // the crate: it exports nothing.
     "operator/descriptor_check.rs",
+    // `dlt`, over an embedded Python script. Private to the crate: it exports nothing.
+    "operator/dlt.rs",
     // `ducklake_publish`, split out of `operator.rs` because it is a module's worth of
     // code on its own. Private to the crate like every operator: it exports nothing.
     "operator/ducklake_publish.rs",
@@ -373,16 +392,37 @@ const MODULE_FILES: [&str; 127] = [
     "operator/encrypt_column.rs",
     // `evtx_read`, a Windows event log as a table. Private to the crate: it exports nothing.
     "operator/evtx_read.rs",
+    // `finetype_validate`, and how arc finds FineType's DuckDB extension. Private to the
+    // crate: it exports nothing.
+    "operator/finetype_validate.rs",
+    // `frictionless_validate`, over an embedded Python script. Private to the crate: it
+    // exports nothing.
+    "operator/frictionless_validate.rs",
     // `google_sheets_write`, over the Sheets API. Private to the crate: it exports nothing.
     "operator/google_sheets_write.rs",
+    // Request headers a step takes from declared secrets. Private to the crate: it exports
+    // nothing.
+    "operator/headers_env.rs",
+    // `html_link_discover`, over ureq. Private to the crate: it exports nothing.
+    "operator/html_link_discover.rs",
+    // `http_fetch`, over ureq. Private to the crate: it exports nothing.
+    "operator/http_fetch.rs",
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
     // Private to the crate: it exports nothing.
     "operator/lake_descriptor.rs",
+    // `opendal_fetch`, over OpenDAL. Private to the crate: it exports nothing.
+    "operator/opendal_fetch.rs",
     "operator/opendal_list.rs",
     "operator/opendal_put.rs",
     // `pack_probe`, a test-only operator that requires the packs its `with:` names.
     // Compiled into debug builds only; it exports nothing.
     "operator/pack_probe.rs",
+    // Writes the embedded Python scripts to disk for `uv run`, and checks their paths. Private
+    // to the crate: it exports nothing.
+    "operator/packaged_script.rs",
+    // `parquet_export`, a table or view as a Parquet file. Private to the crate: it exports
+    // nothing.
+    "operator/parquet_export.rs",
     // `parse_international_address`, address parsing over libpostal. Private to the crate:
     // it exports nothing.
     "operator/parse_international_address.rs",
@@ -392,6 +432,9 @@ const MODULE_FILES: [&str; 127] = [
     // `bun` and `uvr`, which run a script the Protocol carries, and the checks they share
     // with `uv`. Private to the crate: it exports nothing.
     "operator/pinned_script.rs",
+    // Runs a child process for the operators that wrap one. Private to the crate: it exports
+    // nothing.
+    "operator/process.rs",
     // `reconcile`, matching against a reconciliation service over ureq. Private to the
     // crate: it exports nothing.
     "operator/reconcile.rs",
@@ -401,6 +444,8 @@ const MODULE_FILES: [&str; 127] = [
     // `run_protocol`, subflow execution step in a file of its own. Private to the crate:
     // it exports nothing.
     "operator/run_protocol.rs",
+    // `splink`, over an embedded Python script. Private to the crate: it exports nothing.
+    "operator/splink.rs",
     // `standardise_contact`, names and phone numbers over `human_name` and `phonenumber`.
     // Private to the crate: it exports nothing.
     "operator/standardise_contact.rs",
@@ -409,13 +454,42 @@ const MODULE_FILES: [&str; 127] = [
     // `statistics_read`, a SAS, SPSS or Stata file as a table. Private to the crate: it
     // exports nothing.
     "operator/statistics_read.rs",
+    // `statsforecast`, over an embedded Python script. Private to the crate: it exports
+    // nothing.
+    "operator/statsforecast.rs",
     "operator/store.rs",
+    // `surprise`, over an embedded Python script. Private to the crate: it exports nothing.
+    "operator/surprise.rs",
     // The rows of a table as the values `stata_write` and `google_sheets_write` can hold.
     // Private to the crate: it exports nothing.
     "operator/table_cells.rs",
     // Loads the rows of a file-reading operator into tables in one transaction. Private to
     // the crate: it exports nothing.
     "operator/table_load.rs",
+    "operator/tests.rs",
+    "operator/tests/datapackage_describe.rs",
+    "operator/tests/fetch_cache.rs",
+    "operator/tests/finetype_validate.rs",
+    "operator/tests/packaged_scripts.rs",
+    "operator/tests/parquet_export.rs",
+    "operator/tests/processes.rs",
+    "operator/tests/step_secrets.rs",
+    "operator/tests/transport.rs",
+    "operator/tests/umap_and_text_embed.rs",
+    "operator/tests/uv_scripts.rs",
+    // `text_embed`, over an embedded Python script. Private to the crate: it exports nothing.
+    "operator/text_embed.rs",
+    // `umap_project`, over an embedded Python script. Private to the crate: it exports
+    // nothing.
+    "operator/umap_project.rs",
+    // `uv`, which runs a Python script the Protocol carries. Private to the crate: it exports
+    // nothing.
+    "operator/uv.rs",
+    // Unit tests of the operators' `with:` schemas. Compiled only for tests; it exports
+    // nothing.
+    "operator/with_schema_tests.rs",
+    // `ydf`, over an embedded Python script. Private to the crate: it exports nothing.
+    "operator/ydf.rs",
     "owned_folder.rs",
     "precondition.rs",
     "protocol_files.rs",
@@ -442,6 +516,20 @@ const MODULE_FILES: [&str; 127] = [
     "record/sink_ops.rs",
     "record/spatial_ops.rs",
     "record/table_ops.rs",
+    "record/tests.rs",
+    "record/tests/arguments.rs",
+    "record/tests/basic_operations.rs",
+    "record/tests/catalogue.rs",
+    "record/tests/column_operations.rs",
+    "record/tests/extensions.rs",
+    "record/tests/operator_steps.rs",
+    "record/tests/recording.rs",
+    "record/tests/recording_operations.rs",
+    "record/tests/rewriting.rs",
+    "record/tests/row_operations.rs",
+    "record/tests/sinks.rs",
+    "record/tests/step_details.rs",
+    "record/tests/table_operations.rs",
     "registry/cache.rs",
     "registry/index.rs",
     "registry/mod.rs",
@@ -458,6 +546,26 @@ const MODULE_FILES: [&str; 127] = [
     // Validator, offline RunSummary, and resolver for Protocol-bound Markdown reports.
     "report_resolve.rs",
     "runner.rs",
+    "runner/run_log_upload_tests.rs",
+    "runner/tests.rs",
+    "runner/tests/child_runs.rs",
+    "runner/tests/connections.rs",
+    "runner/tests/directory_assets.rs",
+    "runner/tests/engine_version.rs",
+    "runner/tests/glob_patterns.rs",
+    "runner/tests/hooks.rs",
+    "runner/tests/loaded_extensions.rs",
+    "runner/tests/outputs.rs",
+    "runner/tests/parameters.rs",
+    "runner/tests/preconditions.rs",
+    "runner/tests/preflight.rs",
+    "runner/tests/retries.rs",
+    "runner/tests/run_log.rs",
+    "runner/tests/run_secrets.rs",
+    "runner/tests/staleness.rs",
+    "runner/tests/step_kinds.rs",
+    "runner/tests/steps.rs",
+    "runner/tests/upstream.rs",
     // The in-memory DuckDB the DuckLake code opens, with scan read-ahead off.
     // Private to the crate.
     "scratch_duckdb.rs",
@@ -1865,7 +1973,7 @@ fn cargo_toml_gates_the_binary_entry_point() {
     // The ureq-backed HTTP ingress path (`http_fetch` + `html_link_discover` operators
     // and the `fresh` precondition's HEAD probe) is gated so a no-CLI consumer drops
     // ureq and, as its sole runtime consumer, the whole rustls/ring TLS stack. See
-    // src/operator.rs (http_fetch) for the reachability rationale.
+    // src/operator/http_fetch.rs for the reachability rationale.
     assert!(
         manifest.contains("\nhttp-fetch = [\"dep:ureq\", \"dep:rusty-s3\", \"dep:ring\"]"),
         "`http-fetch` must be declared and own `ureq`, so turning it off (which \
