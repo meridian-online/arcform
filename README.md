@@ -2,6 +2,8 @@
 
 > Local-first data analysis in one binary, for people and their agents.
 
+On the `main` branch, this README can describe changes that are not in a release yet: the `[Unreleased]` section of [CHANGELOG.md](https://github.com/meridian-online/arcform/blob/main/CHANGELOG.md) lists them. For a released version, read the README at its tag, linked from the [releases page](https://github.com/meridian-online/arcform/releases).
+
 Arcform's command, `arc`, is for anyone working with data, whether it is new or already in place, and whether the job is a quick look or the upkeep of a larger data asset. Batteries are included: one binary fetches data, models it in SQL on DuckDB, runs advanced analytics through its operators, exports the results, and keeps a local history of every change. The work is kept as a Protocol, a folder holding `arcform.yaml` and its SQL, which `arc run` runs again from the top. That makes arc a good framework for agentic data analysis: an agent that explores data through arc leaves behind a versioned Protocol anyone can re-run, not a scratchpad.
 
 ## Install
@@ -22,7 +24,7 @@ From a checkout of this repository, with `make` and C and C++ compilers installe
 cargo build --release --locked --features mcp,bundled-duckdb,opendal,libpostal
 ```
 
-The `mcp`, `opendal` and `libpostal` features (which add `arc mcp`, the `opendal_fetch`, `opendal_list` and `opendal_put` operators, `arc storage ls`, and `parse_international_address`) are off by default, and `bundled-duckdb` compiles DuckDB into `arc` so the build needs no DuckDB library. To run `parse_international_address` in an arc installed with `cargo install`, add `libpostal` to the features; it needs `make` and a C compiler, and with GCC 14 or later `CFLAGS=-Wno-incompatible-pointer-types` in the environment.
+The `mcp`, `opendal` and `libpostal` features (which add `arc mcp`, the `opendal_fetch`, `opendal_list` and `opendal_put` operators, `arc storage ls`, and `parse_international_address`) are off by default, and `bundled-duckdb` compiles DuckDB into `arc` so the build needs no DuckDB library. From the first release after v0.3.0, to run `parse_international_address` in an arc installed with `cargo install`, add `libpostal` to the features; it needs `make` and a C compiler, and with GCC 14 or later `CFLAGS=-Wno-incompatible-pointer-types` in the environment.
 
 What arc needs beside it:
 
@@ -97,7 +99,7 @@ An explorer working through an agent needs three things: arc with its MCP server
 
 ### Plugins
 
-This repository is a plugin for each of these agents. Each one installs the six [agent skills](#agent-skills) and starts `arc mcp` from `PATH`; arc itself is not part of the plugin, so install it first. A plugin route installs the skills of a released arc from a release tag: the one you name for Gemini CLI and Cursor (`v` and the version `arc --version` prints), and the newest release's for Claude Code and Codex. These routes work from the first release that carries the plugin manifests; until then, use `arc skills install`.
+This repository is a plugin for each of these agents. Each one installs the six [agent skills](#agent-skills) and starts `arc mcp` from `PATH`; arc itself is not part of the plugin, so install it first. A plugin route installs the skills of a released arc from a release tag: the one you name for Gemini CLI and Cursor (`v` and the version `arc --version` prints), and the newest release's for Claude Code and Codex. These routes work from v0.3.0.
 
 | Agent | Install |
 | --- | --- |
@@ -149,7 +151,9 @@ Through these tools an agent can start a Protocol, look at its tables, query the
 | --- | --- |
 | `protocol_create` | Make a new Protocol, as `arc create-protocol` does. |
 | `protocol_read` | Read a Protocol without running it: each step's kind, statements and asset dependencies, plus the pipeline's assets and warnings. |
+| `protocol_spec` | Read a Protocol's `arcform.yaml` and, when asked, its SQL models. |
 | `protocol_run` | Run a Protocol and return its run log: each step's outcome, the assets and the engine. |
+| `run_checks` | Read a run's checks, their risks and sample rows, and its measures. |
 | `table_describe` | A table's row count, columns, types, null counts and five sample rows, read-only. |
 | `sql_query` | Run SELECT statements against a Protocol's database, read-only, and return the rows. |
 | `sql_recognise` | Say what arc reads a SQL statement as: an operation it holds, or none. |
@@ -158,9 +162,13 @@ Through these tools an agent can start a Protocol, look at its tables, query the
 | `operation_describe` | List the SQL operations arc holds, or describe what one takes. |
 | `operation_search` | Find the SQL operations and explorer-facing operators a word names, such as `keep only`, `fill_null` or `write_parquet`, best first, with each hit's `kind` (`operation` for `operation_record`, `operator` for `operator_record`) and how it matched. |
 | `operation_record` | Record an operation, such as `filter-rows`, as a new step. Runs nothing. |
+| `operation_read` | Say what operation a recorded step holds, and its arguments. |
+| `operation_update` | Change a recorded operation step's arguments in place. Runs nothing. |
 | `operator_describe` | List the operator catalogue, or give an operator's `with:` JSON Schema. |
 | `step_describe` | Describe one operator step: the operator's description, each role's path or columns, each value as set and in force, and any bound worked out on the input it reads. Runs nothing. |
 | `operator_record` | Record an operator as a new step, its `with:` checked against the operator's schema. Runs nothing. |
+| `operator_check` | Check an operator's `with:` and report what it would read and make, without recording it. |
+| `operator_update` | Change a recorded operator step's `with:` in place. Runs nothing. |
 | `protocol_edit` | Make one edit to a Protocol's `arcform.yaml`, as `arc edit-protocol` does. The previous text stays in history. |
 | `history_list` | List the recorded versions of `arcform.yaml`, or of one file beside it. |
 | `history_show` | Read the recorded contents of one version of `arcform.yaml`, or of one file beside it. |
@@ -269,7 +277,7 @@ Structured query steps executed against DuckDB.
 Compute-intensive steps for ML workflows.
 
 - Vector embedding generation
-- CatBoost model training and inference
+- Decision forest training and prediction, forecasting and recommendations
 
 ### Export and Activation
 Output steps that deliver results beyond the database.

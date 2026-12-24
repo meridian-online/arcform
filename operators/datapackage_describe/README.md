@@ -1,6 +1,6 @@
 # datapackage_describe
 
-Writes a Frictionless Data Package descriptor (`datapackage.json`) for a built Parquet file. FineType types each column, and a curated overrides file adds the titles, descriptions and keys a person writes. Its code lives in arc itself (`src/operator.rs`).
+Writes a Frictionless Data Package descriptor (`datapackage.json`) for a built Parquet file. FineType types each column, and a curated overrides file adds the titles, descriptions and keys a person writes. Its code lives in arc itself (`src/operator/datapackage_describe.rs`).
 
 <!-- arc:reference:start -->
 

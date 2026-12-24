@@ -9,7 +9,7 @@ homepage = "https://meridian.online"
 readme = "README.md"
 keywords = ["pipeline", "duckdb", "sql", "data", "etl"]
 categories = ["command-line-utilities", "database"]
-# What crates.io receives: the source, the operator scripts `src/operator.rs` embeds
+# What crates.io receives: the source, the operator scripts `src/operator/` embeds
 # with `include_str!`, `build.rs` and the agent skills under `skills/` it embeds (so
 # `arc skills install` works from the published crate), and the top-level documents.
 # Everything else stays out — the 40 MB examples/brewtrend/trends.db, the test
@@ -130,7 +130,7 @@ humantime = "2"
 # Optional + gated behind `http-fetch` (pulled in by `cli`), so a no-CLI consumer
 # drops ureq — and, being ureq's sole runtime consumer, its whole rustls/ring TLS
 # stack — out of the binary. Reachability note lives beside the operator in
-# src/operator.rs.
+# src/operator/http_fetch.rs.
 ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
 # `http_fetch` follows redirects itself (ureq discards every hop's headers but the
 # last), so it needs ureq's own `Url::join` to resolve a relative `Location`, and

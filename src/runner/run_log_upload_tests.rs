@@ -1,0 +1,658 @@
+use super::*;
+use crate::lake::RunLogUpload;
+use crate::lake::store::{DirStore, ObjectStore, PutCondition};
+use std::sync::Arc;
+
+fn upload(store: &Arc<DirStore>, key: &str) -> RunLogUpload {
+    RunLogUpload {
+        store: Arc::clone(store) as Arc<dyn ObjectStore>,
+        key: key.to_string(),
+        url: format!("https://lake.example/{key}"),
+        snapshot_id: 7,
+    }
+}
+
+#[test]
+fn the_run_log_is_uploaded_once_and_a_refusal_names_the_key_and_the_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::write(runs.join("r1.json"), b"{\"run\":1}").unwrap();
+    let store = Arc::new(DirStore::new(dir.path().join("store")));
+
+    upload_run_logs(
+        dir.path(),
+        &runs,
+        "r1",
+        vec![upload(&store, "runs/r1.json")],
+        &[],
+        true,
+    )
+    .unwrap();
+    let uploaded: serde_json::Value =
+        serde_json::from_slice(&store.get("runs/r1.json").unwrap().unwrap().0).unwrap();
+    assert_eq!(uploaded, serde_json::json!({"run": 1}));
+
+    // A different record is never overwritten: the run is told which key and
+    // which committed snapshot.
+    store
+        .put("runs/r2.json", b"other", PutCondition::Any, None)
+        .unwrap();
+    std::fs::write(runs.join("r2.json"), b"{}").unwrap();
+    let e = upload_run_logs(
+        dir.path(),
+        &runs,
+        "r2",
+        vec![upload(&store, "runs/r2.json")],
+        &[],
+        true,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        e.contains("`runs/r2.json`") && e.contains("snapshot 7"),
+        "{e}"
+    );
+    assert_eq!(store.get("runs/r2.json").unwrap().unwrap().0, b"other");
+
+    // Nothing queued: nothing to do.
+    upload_run_logs(dir.path(), &runs, "r3", Vec::new(), &[], true).unwrap();
+}
+
+/// Two publish steps in one run queue the same record: the second finds this
+/// run's bytes already there, and the run succeeds.
+#[test]
+fn two_publishes_in_one_run_upload_its_record_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::write(runs.join("r1.json"), b"{\"run\":1}").unwrap();
+    let store = Arc::new(DirStore::new(dir.path().join("store")));
+    upload_run_logs(
+        dir.path(),
+        &runs,
+        "r1",
+        vec![
+            upload(&store, "runs/r1.json"),
+            upload(&store, "runs/r1.json"),
+        ],
+        &[],
+        true,
+    )
+    .unwrap();
+    // A later run of the same id (a retry) also finds it in place.
+    upload_run_logs(
+        dir.path(),
+        &runs,
+        "r1",
+        vec![upload(&store, "runs/r1.json")],
+        &[],
+        true,
+    )
+    .unwrap();
+}
+
+fn record_with_samples() -> Vec<u8> {
+    serde_json::json!({"steps": [
+        {"name": "a", "check": {"name": "c", "risk": "r", "severity": "warn",
+            "success": false, "rows_returned": 2,
+            "sample": [["1", "x"], ["2", null]], "sample_columns": ["id", "v"]}},
+        {"name": "b", "sql": {"sql_hash": "h"}}
+    ]})
+    .to_string()
+    .into_bytes()
+}
+
+#[test]
+fn check_samples_false_empties_every_sample_in_the_published_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = public_record(&record_with_samples(), dir.path(), &[], false).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["steps"][0]["check"]["sample"], serde_json::json!([]));
+    assert_eq!(
+        v["steps"][0]["check"]["sample_columns"],
+        serde_json::json!(["id", "v"])
+    );
+    assert_eq!(v["steps"][0]["check"]["rows_returned"], 2);
+}
+
+#[test]
+fn a_checks_error_is_replaced_in_the_published_copy_whatever_check_samples_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = serde_json::json!({"steps": [
+        {"check": {"error": "Conversion Error: Could not convert string \
+                'jane.doe@example.com' to INT32", "sample": [], "sample_columns": []}},
+        {"check": {"error": null, "sample": [], "sample_columns": []}}
+    ]})
+    .to_string();
+    for check_samples in [true, false] {
+        let out = public_record(record.as_bytes(), dir.path(), &[], check_samples).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("jane.doe"), "{text}");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            v["steps"][0]["check"]["error"],
+            "the check's query did not run; the local run log holds DuckDB's message"
+        );
+        assert_eq!(v["steps"][1]["check"]["error"], serde_json::Value::Null);
+    }
+}
+
+#[test]
+fn a_failed_run_or_step_error_is_replaced_in_the_published_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/testuser".to_string());
+    let record = serde_json::json!({
+        "run": {
+            "outcome": "partial",
+            "error": format!("step 'load' failed: cannot read {home}/private.csv (jane.doe@example.com)")
+        },
+        "steps": [
+            {
+                "name": "ok",
+                "status": { "state": "success", "skip_reason": null }
+            },
+            {
+                "name": "load",
+                "status": {
+                    "state": "failed",
+                    "skip_reason": null,
+                    "error": format!("step 'load' failed: cannot read {home}/private.csv (jane.doe@example.com)")
+                }
+            }
+        ]
+    })
+    .to_string();
+    let out = public_record(record.as_bytes(), dir.path(), &[], true).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("jane.doe"), "{text}");
+    assert!(!text.contains(&home), "{text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        v["run"]["error"],
+        "the run failed; the local run log holds the error message"
+    );
+    assert!(v["steps"][0]["status"].get("error").is_none());
+    assert_eq!(
+        v["steps"][1]["status"]["error"],
+        "the step failed; the local run log holds the error message"
+    );
+
+    // Explicit JSON null error fields stay null rather than becoming the placeholder.
+    let with_nulls = serde_json::json!({
+        "run": { "outcome": "success", "error": null },
+        "steps": [{ "name": "ok", "status": { "state": "success", "error": null } }]
+    })
+    .to_string();
+    let out_nulls = public_record(with_nulls.as_bytes(), dir.path(), &[], true).unwrap();
+    let v_nulls: serde_json::Value = serde_json::from_slice(&out_nulls).unwrap();
+    assert_eq!(v_nulls["run"]["error"], serde_json::Value::Null);
+    assert_eq!(
+        v_nulls["steps"][0]["status"]["error"],
+        serde_json::Value::Null
+    );
+}
+
+#[test]
+fn step_error_text_formats_empty_stderr_strips_ansi_and_scrubs_secrets() {
+    let scrubber =
+        crate::secrets::SecretScrubber::new(vec!["super-secret-token-value".to_string()]);
+
+    let empty_stderr = Error::StepFailed {
+        step: "load".into(),
+        code: 2,
+        stderr: "   \n".into(),
+    };
+    assert_eq!(
+        step_error_text(&empty_stderr, &scrubber),
+        "step 'load' failed (exit code 2)"
+    );
+
+    let noisy = Error::StepFailed {
+        step: "load".into(),
+        code: 1,
+        stderr: "\x1b[31mfailed with super-secret-token-value\x1b[0m\n\n".into(),
+    };
+    let formatted = step_error_text(&noisy, &scrubber);
+    assert_eq!(
+        formatted,
+        "step 'load' failed (exit code 1):\nfailed with ***REDACTED***"
+    );
+
+    let other = Error::StepTimeout {
+        step: "slow".into(),
+    };
+    assert_eq!(step_error_text(&other, &scrubber), "step 'slow' timed out");
+}
+
+/// With samples off, a sample cell holding a dotenv secret is emptied before the secret
+/// check looks, so the upload goes ahead.
+#[test]
+fn check_samples_false_empties_a_sample_holding_a_secret_and_uploads() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = serde_json::json!({"steps": [{"check": {"sample":
+        [["token s3cr3t-value-123"]], "sample_columns": ["t"]}}]})
+    .to_string();
+    let secrets = vec!["s3cr3t-value-123".to_string()];
+    let out = public_record(record.as_bytes(), dir.path(), &secrets, false).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("s3cr3t"), "{text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["steps"][0]["check"]["sample"], serde_json::json!([]));
+}
+
+#[test]
+fn check_samples_true_keeps_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = public_record(&record_with_samples(), dir.path(), &[], true).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        v["steps"][0]["check"]["sample"],
+        serde_json::json!([["1", "x"], ["2", null]])
+    );
+}
+
+#[test]
+fn a_sample_holding_a_secret_is_refused_as_any_other_string_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = serde_json::json!({"steps": [{"check": {"sample":
+        [["token s3cr3t-value-123"]], "sample_columns": ["t"]}}]})
+    .to_string();
+    let secrets = vec!["s3cr3t-value-123".to_string()];
+    let e = public_record(record.as_bytes(), dir.path(), &secrets, true).unwrap_err();
+    assert!(e.contains("credential"), "{e}");
+    assert!(!e.contains("s3cr3t"), "{e}");
+}
+
+/// SQL text goes as its hash, a value a dotenv variable holds refuses the upload
+/// wherever else it appears, and an ordinary record still uploads.
+#[test]
+fn the_public_record_drops_source_text_and_refuses_a_known_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    let store = Arc::new(DirStore::new(dir.path().join("store")));
+    let secrets = vec!["s3cr3t-value-123".to_string(), "short".to_string()];
+    let run = |id: &str, record: serde_json::Value| {
+        std::fs::write(runs.join(format!("{id}.json")), record.to_string()).unwrap();
+        upload_run_logs(
+            dir.path(),
+            &runs,
+            id,
+            vec![upload(&store, &format!("runs/{id}.json"))],
+            &secrets,
+            true,
+        )
+    };
+
+    // The secret sits in SQL text only: the text is replaced by its hash.
+    run(
+        "sql",
+        serde_json::json!({"steps": [{"sql": {"sql_text":
+            "CREATE SECRET (KEY_ID 's3cr3t-value-123')", "sql_hash": "h"}}]}),
+    )
+    .unwrap();
+    let sql = String::from_utf8(store.get("runs/sql.json").unwrap().unwrap().0).unwrap();
+    assert!(
+        !sql.contains("CREATE SECRET") && !sql.contains("s3cr3t"),
+        "{sql}"
+    );
+    assert!(sql.contains("sha256"), "{sql}");
+
+    // The secret sits in an op's `with:`: refused, nothing uploaded, no quote.
+    let e = run(
+        "with",
+        serde_json::json!({"steps": [{"resolved_with": {"url": "https://x/?k=s3cr3t-value-123"}}]}),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("credential value"), "{e}");
+    assert!(!e.contains("s3cr3t"), "{e}");
+    assert!(store.get("runs/with.json").unwrap().is_none());
+
+    // A short value never counts, and an ordinary record uploads.
+    run(
+        "ok",
+        serde_json::json!({"steps": [{"resolved_with": {"note": "a short one"}}]}),
+    )
+    .unwrap();
+    assert!(store.get("runs/ok.json").unwrap().is_some());
+}
+
+/// Only a credential's key id and secret count against the record: its endpoint
+/// appears in the record's public base and must not refuse it.
+#[test]
+fn only_a_real_secret_refuses_the_record() {
+    let manifest: Manifest = serde_yaml::from_str(
+        "name: t\ndotenv: []\nsteps:\n  - name: w\n    op: ducklake_write\n    with:\n      public_base: https://lake.example/\n      catalog: catalog/test.ducklake\n      data_path: lake/\n      local_catalog: build/lake/test.ducklake\n      tables:\n        - table: demo.t\n          from: build/t.parquet\n          descriptor: t.datapackage.json\n      credential:\n        type: s3\n        bucket: b\n        env: { key_id: KID, secret: SEC, endpoint: EP, region: REG }\n",
+    )
+    .unwrap();
+    let dotenv: HashMap<String, String> = [
+        ("KID", "AKIAEXAMPLEKEY1"),
+        ("SEC", "wJalrXUtnFEMI-secret"),
+        ("EP", "https://ep.example.com"),
+        ("REG", "region-east-1"),
+        ("ORDINARY", "ordinary-value"),
+        ("API_TOKEN", "token-value-123"),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv.clone());
+    let scrubber = crate::secrets::SecretScrubber::from_run(&manifest, &dotenv, &resolver)
+        .unwrap()
+        .merged_with(&["fwd-secret-val".to_string()]);
+    let secrets = scrubber.values();
+    assert!(secrets.iter().any(|s| s == "fwd-secret-val"));
+    assert!(secrets.iter().any(|s| s == "AKIAEXAMPLEKEY1"));
+    assert!(secrets.iter().any(|s| s == "wJalrXUtnFEMI-secret"));
+    assert!(secrets.iter().any(|s| s == "token-value-123"));
+    for not in ["https://ep.example.com", "region-east-1", "ordinary-value"] {
+        assert!(!secrets.iter().any(|s| s == not), "{not}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    let store = Arc::new(DirStore::new(dir.path().join("store")));
+    let run = |id: &str, record: serde_json::Value| {
+        std::fs::write(runs.join(format!("{id}.json")), record.to_string()).unwrap();
+        upload_run_logs(
+            dir.path(),
+            &runs,
+            id,
+            vec![upload(&store, &format!("runs/{id}.json"))],
+            secrets,
+            true,
+        )
+    };
+    run(
+        "ok",
+        serde_json::json!({"steps": [{"report": {"url": "https://ep.example.com/lake/"}}]}),
+    )
+    .unwrap();
+    assert!(
+        run(
+            "bad",
+            serde_json::json!({"steps": [{"report": {"k": "wJalrXUtnFEMI-secret"}}]}),
+        )
+        .is_err()
+    );
+    assert!(store.get("runs/bad.json").unwrap().is_none());
+}
+
+/// The bucket is public: the uploaded record names neither the Protocol's
+/// directory nor the home directory, and the record on disk is left as it was.
+#[test]
+fn the_uploaded_record_names_no_local_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let protocol = dir.path().join("protocol");
+    let runs = protocol.join("build/.arcform/runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    let shown = protocol.display().to_string();
+    let record = serde_json::json!({
+        "protocol": { "dir": shown },
+        "steps": [{ "report": { "local": format!("{shown}/build/lake/x.ducklake") } }],
+        "assets": { format!("{shown}/data/x.parquet"): 1 },
+    });
+    let bytes = serde_json::to_vec(&record).unwrap();
+    std::fs::write(runs.join("r1.json"), &bytes).unwrap();
+    let store = Arc::new(DirStore::new(dir.path().join("store")));
+    upload_run_logs(
+        &protocol,
+        &runs,
+        "r1",
+        vec![upload(&store, "runs/r1.json")],
+        &[],
+        true,
+    )
+    .unwrap();
+
+    let uploaded = String::from_utf8(store.get("runs/r1.json").unwrap().unwrap().0).unwrap();
+    let canonical = protocol.canonicalize().unwrap().display().to_string();
+    assert!(!uploaded.contains(&shown), "{uploaded}");
+    assert!(!uploaded.contains(&canonical), "{uploaded}");
+    let home = std::env::var("HOME").unwrap();
+    assert!(!uploaded.contains(&home), "{uploaded}");
+    let uploaded: serde_json::Value = serde_json::from_str(&uploaded).unwrap();
+    assert_eq!(uploaded["protocol"]["dir"], ".");
+    assert_eq!(
+        uploaded["steps"][0]["report"]["local"],
+        "./build/lake/x.ducklake"
+    );
+    assert!(uploaded["assets"].get("./data/x.parquet").is_some());
+    assert_eq!(std::fs::read(runs.join("r1.json")).unwrap(), bytes);
+
+    // A path under the home directory anywhere in a string, such as inside a
+    // step's SQL, refuses the upload too.
+    let leak = serde_json::json!({
+        "sql": { "text": format!("SELECT * FROM read_csv('{home}/elsewhere/x.csv')") }
+    });
+    std::fs::write(runs.join("r3.json"), serde_json::to_vec(&leak).unwrap()).unwrap();
+    let e = upload_run_logs(
+        &protocol,
+        &runs,
+        "r3",
+        vec![upload(&store, "runs/r3.json")],
+        &[],
+        true,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("home directory"), "{e}");
+    assert!(store.get("runs/r3.json").unwrap().is_none());
+
+    // The directory given with a trailing `/` is rewritten all the same.
+    let slashed = std::path::PathBuf::from(format!("{shown}/"));
+    std::fs::write(runs.join("r4.json"), &bytes).unwrap();
+    upload_run_logs(
+        &slashed,
+        &runs,
+        "r4",
+        vec![upload(&store, "runs/r4.json")],
+        &[],
+        true,
+    )
+    .unwrap();
+    let uploaded = String::from_utf8(store.get("runs/r4.json").unwrap().unwrap().0).unwrap();
+    assert!(!uploaded.contains(&shown), "{uploaded}");
+
+    // The bare home directory partway through a string refuses it too; a longer
+    // name that merely starts with it does not.
+    let bare = serde_json::json!({
+        "sql": { "text": format!("SET home_directory='{home}'") }
+    });
+    std::fs::write(runs.join("r5.json"), serde_json::to_vec(&bare).unwrap()).unwrap();
+    let e = upload_run_logs(
+        &protocol,
+        &runs,
+        "r5",
+        vec![upload(&store, "runs/r5.json")],
+        &[],
+        true,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("home directory"), "{e}");
+    assert!(store.get("runs/r5.json").unwrap().is_none());
+    // The home directory ending a sentence is still the home directory; a
+    // longer name with a dot in it is not.
+    for (n, text) in [
+        format!("Ran in {home}."),
+        format!("Ran in {home}. Then stopped"),
+        format!("Ran in {home}..."),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("r7{n}");
+        let sentence = serde_json::json!({ "note": text });
+        std::fs::write(
+            runs.join(format!("{id}.json")),
+            serde_json::to_vec(&sentence).unwrap(),
+        )
+        .unwrap();
+        let key = format!("runs/{id}.json");
+        let e = upload_run_logs(&protocol, &runs, &id, vec![upload(&store, &key)], &[], true)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("home directory"), "{text}: {e}");
+        assert!(store.get(&key).unwrap().is_none());
+    }
+    for (n, name) in [format!("{home}.config/x"), format!("{home}..x")]
+        .into_iter()
+        .enumerate()
+    {
+        let id = format!("r8{n}");
+        let key = format!("runs/{id}.json");
+        let dotted = serde_json::json!({ "note": name });
+        std::fs::write(
+            runs.join(format!("{id}.json")),
+            serde_json::to_vec(&dotted).unwrap(),
+        )
+        .unwrap();
+        upload_run_logs(&protocol, &runs, &id, vec![upload(&store, &key)], &[], true).unwrap();
+    }
+    let longer = serde_json::json!({ "note": format!("{home}es/x") });
+    std::fs::write(runs.join("r6.json"), serde_json::to_vec(&longer).unwrap()).unwrap();
+    upload_run_logs(
+        &protocol,
+        &runs,
+        "r6",
+        vec![upload(&store, "runs/r6.json")],
+        &[],
+        true,
+    )
+    .unwrap();
+
+    // A path under the home directory that is not the Protocol's refuses the
+    // upload rather than publishing it.
+    let leak = serde_json::json!({ "db": format!("{home}/elsewhere/pipeline.db") });
+    std::fs::write(runs.join("r2.json"), serde_json::to_vec(&leak).unwrap()).unwrap();
+    let e = upload_run_logs(
+        &protocol,
+        &runs,
+        "r2",
+        vec![upload(&store, "runs/r2.json")],
+        &[],
+        true,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("home directory"), "{e}");
+    assert!(store.get("runs/r2.json").unwrap().is_none());
+}
+
+#[test]
+fn public_record_scrubs_child_flagged_checks_and_forwarded_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = std::env::var("HOME").unwrap();
+    let forwarded_secret = "fwd-secret-value-9876".to_string();
+
+    // 1. check_samples=false empties child_run.flagged_checks[*].sample while keeping
+    //    sample_columns, replaces non-null error with PUBLISHED_CHECK_ERROR, and lets
+    //    relative log_path pass.
+    let record_with_child = serde_json::json!({
+        "steps": [{
+            "name": "run_child",
+            "child_run": {
+                "protocol": "../child",
+                "protocol_name": "child",
+                "revision": null,
+                "source_hash": "abc",
+                "run_id": "r1",
+                "log_path": "build/.arcform/subflows/run_child-123/work/build/.arcform/runs/r1.json",
+                "outcome": "error",
+                "checks": {"passed": 1, "warned": 1, "failed": 1},
+                "flagged_checks": [
+                    {
+                        "name": "bad_rows",
+                        "risk": "secret rows",
+                        "severity": "warn",
+                        "success": false,
+                        "rows_returned": 1,
+                        "sample": [[forwarded_secret]],
+                        "sample_columns": ["secret_col"],
+                        "error": null
+                    },
+                    {
+                        "name": "broken_query",
+                        "risk": "query broke",
+                        "severity": "error",
+                        "success": false,
+                        "rows_returned": 0,
+                        "sample": [],
+                        "sample_columns": [],
+                        "error": format!("Conversion Error: reading {home}/private.csv")
+                    }
+                ],
+                "failed_step": "broken_query"
+            }
+        }]
+    })
+    .to_string();
+
+    let scrubbed = public_record(
+        record_with_child.as_bytes(),
+        dir.path(),
+        std::slice::from_ref(&forwarded_secret),
+        false,
+    )
+    .unwrap();
+    let scrubbed_text = String::from_utf8(scrubbed.clone()).unwrap();
+    assert!(
+        !scrubbed_text.contains(&forwarded_secret),
+        "{scrubbed_text}"
+    );
+    assert!(!scrubbed_text.contains(&home), "{scrubbed_text}");
+    let v: serde_json::Value = serde_json::from_slice(&scrubbed).unwrap();
+    let flagged = v["steps"][0]["child_run"]["flagged_checks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(flagged[0]["sample"], serde_json::json!([]));
+    assert_eq!(
+        flagged[0]["sample_columns"],
+        serde_json::json!(["secret_col"])
+    );
+    assert_eq!(
+        flagged[1]["error"],
+        "the check's query did not run; the local run log holds DuckDB's message"
+    );
+    assert_eq!(
+        v["steps"][0]["child_run"]["log_path"],
+        "build/.arcform/subflows/run_child-123/work/build/.arcform/runs/r1.json"
+    );
+
+    // 2. When check_samples=true, a forwarded secret remaining in child_run.flagged_checks[*].sample
+    //    is caught and refused without leaking the secret.
+    let err = public_record(
+        record_with_child.as_bytes(),
+        dir.path(),
+        std::slice::from_ref(&forwarded_secret),
+        true,
+    )
+    .unwrap_err();
+    assert!(err.contains("credential"), "{err}");
+    assert!(!err.contains(&forwarded_secret), "{err}");
+
+    // 3. A $HOME path inside child_run.log_path is caught and refused.
+    let home_log = serde_json::json!({
+        "steps": [{
+            "name": "run_child",
+            "child_run": {
+                "protocol": "../child",
+                "protocol_name": "child",
+                "revision": null,
+                "source_hash": "abc",
+                "run_id": "r1",
+                "log_path": format!("{home}/elsewhere/run.json"),
+                "outcome": "success",
+                "checks": {"passed": 0, "warned": 0, "failed": 0},
+                "flagged_checks": []
+            }
+        }]
+    })
+    .to_string();
+    let home_err = public_record(home_log.as_bytes(), dir.path(), &[], false).unwrap_err();
+    assert!(home_err.contains("home directory"), "{home_err}");
+}
