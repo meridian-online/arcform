@@ -20,6 +20,7 @@ mod archive_extract;
 mod assets_cli;
 mod assets_run;
 mod bare_produces_ordering_token;
+mod blocks;
 mod brewtrend_trend;
 mod build_commit;
 mod captured_operator_stderr;
