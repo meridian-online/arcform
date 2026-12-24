@@ -469,17 +469,14 @@ fn run_log_skips_unused_secret_extensions_and_refuses_missing_or_unvetted_step_s
             .as_slice(),
     )
     .unwrap();
-    run_with_secrets(
+    run_with_request(
         missing.path(),
         &engine,
         &state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        Some(input),
+        RunRequest {
+            secrets_input: Some(input),
+            ..Default::default()
+        },
     )
     .expect("step runs cleanly when secrets are supplied");
     assert!(
@@ -756,21 +753,19 @@ fn declared_extensions_offline_refuses_while_no_download_assets_allows_install()
 
     // --offline refuses missing declared extension before step 1 without calling INSTALL.
     let offline_engine = make_engine();
-    let err = run_with_options(
+    let err = run_with_request(
         dir.path(),
         &offline_engine,
         &MockStateBackend::new(),
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions {
-            download_assets: false,
-            no_download: true,
-            offline: true,
-            verify_assets: false,
+        RunRequest {
+            assets: AssetRunOptions {
+                download_assets: false,
+                no_download: true,
+                offline: true,
+                verify_assets: false,
+            },
+            ..Default::default()
         },
-        None,
     )
     .unwrap_err();
     assert!(
@@ -788,21 +783,19 @@ fn declared_extensions_offline_refuses_while_no_download_assets_allows_install()
 
     // --no-download-assets (without --offline) stays packs-only and allows extension install.
     let assets_only_engine = make_engine();
-    run_with_options(
+    run_with_request(
         dir.path(),
         &assets_only_engine,
         &MockStateBackend::new(),
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions {
-            download_assets: false,
-            no_download: true,
-            offline: false,
-            verify_assets: false,
+        RunRequest {
+            assets: AssetRunOptions {
+                download_assets: false,
+                no_download: true,
+                offline: false,
+                verify_assets: false,
+            },
+            ..Default::default()
         },
-        None,
     )
     .expect("--no-download-assets must not block declared extension installs");
     assert!(

@@ -169,22 +169,21 @@ steps:
     let engine = MockEngine::new();
     let state = MockStateBackend::new();
     let mut scrubber_slot = None;
-    run_with_overrides_and_scrubber(
+    run_with_request(
         dir.path(),
         &engine,
         &state,
-        true,
-        &[("note".to_string(), format!("carries-{secret}-inline"))],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            forwarded_secret_names: vec!["CUSTOM_FWD_SETTING".to_string()],
+        RunRequest {
+            force: true,
+            cli_params: &[("note".to_string(), format!("carries-{secret}-inline"))],
+            overrides: RunOverrides {
+                forwarded_secret_names: vec!["CUSTOM_FWD_SETTING".to_string()],
+                ..Default::default()
+            },
+            secrets_input: Some(input),
+            scrubber_out: Some(&mut scrubber_slot),
             ..Default::default()
         },
-        Some(input),
-        Some(&mut scrubber_slot),
     )
     .unwrap();
 

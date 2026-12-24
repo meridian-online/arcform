@@ -39,21 +39,18 @@ steps:
     let engine = MockEngine::new();
     engine.set_command_writes("echo ok", &proto.path().join("build/out.txt"), b"done");
     let state = MockStateBackend::new();
-    run_with_overrides(
+    run_with_request(
         proto.path(),
         &engine,
         &state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            inputs: vec![
-                ("raw".to_string(), src_file.clone()),
-                ("parts".to_string(), src_parts.clone()),
-            ],
+        RunRequest {
+            overrides: RunOverrides {
+                inputs: vec![
+                    ("raw".to_string(), src_file.clone()),
+                    ("parts".to_string(), src_parts.clone()),
+                ],
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -104,21 +101,18 @@ steps:
     // Unchanged re-run skips as fresh.
     let engine_clean = MockEngine::new();
     engine_clean.set_command_writes("echo ok", &proto.path().join("build/out.txt"), b"done");
-    run_with_overrides(
+    run_with_request(
         proto.path(),
         &engine_clean,
         &state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            inputs: vec![
-                ("raw".to_string(), src_file.clone()),
-                ("parts".to_string(), src_parts.clone()),
-            ],
+        RunRequest {
+            overrides: RunOverrides {
+                inputs: vec![
+                    ("raw".to_string(), src_file.clone()),
+                    ("parts".to_string(), src_parts.clone()),
+                ],
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -135,21 +129,18 @@ steps:
     fs::write(src_parts2.join("p2.txt"), "part2").unwrap();
     let engine2 = MockEngine::new();
     engine2.set_command_writes("echo ok", &proto.path().join("build/out.txt"), b"done2");
-    run_with_overrides(
+    run_with_request(
         proto.path(),
         &engine2,
         &state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            inputs: vec![
-                ("raw".to_string(), src_file.clone()),
-                ("parts".to_string(), src_parts2.clone()),
-            ],
+        RunRequest {
+            overrides: RunOverrides {
+                inputs: vec![
+                    ("raw".to_string(), src_file.clone()),
+                    ("parts".to_string(), src_parts2.clone()),
+                ],
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -174,18 +165,15 @@ steps:
     let in_place = same_proto.path().join("build/raw.csv");
     let engine = MockEngine::new();
     let state = MockStateBackend::new();
-    run_with_overrides(
+    run_with_request(
         same_proto.path(),
         &engine,
         &state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            inputs: vec![("raw".to_string(), in_place.clone())],
+        RunRequest {
+            overrides: RunOverrides {
+                inputs: vec![("raw".to_string(), in_place.clone())],
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -201,17 +189,11 @@ steps:
     );
     let engine = MockEngine::new();
     let state = MockStateBackend::new();
-    run_with_overrides(
+    run_with_request(
         fallback_proto.path(),
         &engine,
         &state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides::default(),
+        RunRequest::default(),
     )
     .unwrap();
     let calls = engine.calls.borrow();
@@ -243,20 +225,9 @@ steps:
     );
     let engine = MockEngine::new();
     let state = MockStateBackend::new();
-    let err = run_with_overrides(
-        missing_proto.path(),
-        &engine,
-        &state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides::default(),
-    )
-    .unwrap_err()
-    .to_string();
+    let err = run_with_request(missing_proto.path(), &engine, &state, RunRequest::default())
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("raw") && err.contains("build/raw.csv"),
         "{err}"
@@ -266,18 +237,15 @@ steps:
     // 5. Undeclared --input fails before step 1.
     let engine = MockEngine::new();
     let state = MockStateBackend::new();
-    let err = run_with_overrides(
+    let err = run_with_request(
         fallback_proto.path(),
         &engine,
         &state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            inputs: vec![("ghost".to_string(), src_file.clone())],
+        RunRequest {
+            overrides: RunOverrides {
+                inputs: vec![("ghost".to_string(), src_file.clone())],
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -289,18 +257,15 @@ steps:
     // 6. Wrong file-vs-directory kind fails before step 1.
     let engine = MockEngine::new();
     let state = MockStateBackend::new();
-    let err = run_with_overrides(
+    let err = run_with_request(
         missing_proto.path(),
         &engine,
         &state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            inputs: vec![("raw".to_string(), src_parts.clone())],
+        RunRequest {
+            overrides: RunOverrides {
+                inputs: vec![("raw".to_string(), src_parts.clone())],
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -322,18 +287,15 @@ steps:
         std::os::unix::fs::symlink(outside.path(), esc_proto.path().join("build")).unwrap();
         let engine = MockEngine::new();
         let state = MockStateBackend::new();
-        let err = run_with_overrides(
+        let err = run_with_request(
             esc_proto.path(),
             &engine,
             &state,
-            false,
-            &[],
-            false,
-            false,
-            AssetRunOptions::default(),
-            None,
-            RunOverrides {
-                inputs: vec![("raw".to_string(), src_file.clone())],
+            RunRequest {
+                overrides: RunOverrides {
+                    inputs: vec![("raw".to_string(), src_file.clone())],
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         )
@@ -364,20 +326,18 @@ steps:
     );
     let override_db = notify_proto.path().join("isolated/child.duckdb");
     let state = state::DuckDbStateBackend::new(&override_db);
-    run_with_overrides(
+    run_with_request(
         notify_proto.path(),
         &crate::engine::DuckDbEngine,
         &state,
-        false,
-        &[],
-        true,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            no_publish: true,
-            no_notify: true,
-            db_override: Some(override_db.clone()),
+        RunRequest {
+            publish: true,
+            overrides: RunOverrides {
+                no_publish: true,
+                no_notify: true,
+                db_override: Some(override_db.clone()),
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -424,18 +384,15 @@ steps:
     let _ = fs::remove_file(&default_db);
     let isolated_unset_db = unset_proto.path().join("isolated/unset.duckdb");
     let unset_state = state::DuckDbStateBackend::new(&isolated_unset_db);
-    run_with_overrides(
+    run_with_request(
         unset_proto.path(),
         &crate::engine::DuckDbEngine,
         &unset_state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            db_override: Some(isolated_unset_db.clone()),
+        RunRequest {
+            overrides: RunOverrides {
+                db_override: Some(isolated_unset_db.clone()),
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -485,20 +442,19 @@ steps:
         let engine = MockEngine::new();
         let pub_db = pub_proto.path().join("isolated/pub.duckdb");
         let state = state::DuckDbStateBackend::new(&pub_db);
-        run_with_overrides(
+        run_with_request(
             pub_proto.path(),
             &engine,
             &state,
-            false,
-            &[],
-            true,
-            false,
-            AssetRunOptions::default(),
-            Some("prod"),
-            RunOverrides {
-                no_publish: true,
-                no_notify: true,
-                db_override: Some(pub_db),
+            RunRequest {
+                publish: true,
+                target: Some("prod"),
+                overrides: RunOverrides {
+                    no_publish: true,
+                    no_notify: true,
+                    db_override: Some(pub_db),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         )
@@ -562,18 +518,15 @@ steps:
 
     let engine1 = MockEngine::new();
     let state = MockStateBackend::new();
-    run_with_overrides(
+    run_with_request(
         proto.path(),
         &engine1,
         &state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            inputs: vec![("parts".to_string(), ext_parts.clone())],
+        RunRequest {
+            overrides: RunOverrides {
+                inputs: vec![("parts".to_string(), ext_parts.clone())],
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -595,19 +548,7 @@ steps:
     );
 
     let engine2 = MockEngine::new();
-    run_with_overrides(
-        proto.path(),
-        &engine2,
-        &state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides::default(),
-    )
-    .unwrap();
+    run_with_request(proto.path(), &engine2, &state, RunRequest::default()).unwrap();
     let calls = engine2.calls.borrow();
     assert_eq!(calls.len(), 1);
     let env = match &calls[0] {
@@ -627,17 +568,11 @@ steps:
     fs::remove_file(&staged_parts).unwrap();
     std::os::unix::fs::symlink(&rogue_dir, &staged_parts).unwrap();
     let engine_tampered = MockEngine::new();
-    let err = run_with_overrides(
+    let err = run_with_request(
         proto.path(),
         &engine_tampered,
         &state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides::default(),
+        RunRequest::default(),
     )
     .unwrap_err()
     .to_string();
@@ -665,17 +600,11 @@ steps:
     std::os::unix::fs::symlink(&ext_parts, planted_proto.path().join("build/parts")).unwrap();
     let engine3 = MockEngine::new();
     let state3 = MockStateBackend::new();
-    let err = run_with_overrides(
+    let err = run_with_request(
         planted_proto.path(),
         &engine3,
         &state3,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides::default(),
+        RunRequest::default(),
     )
     .unwrap_err()
     .to_string();
@@ -721,21 +650,18 @@ steps:
     );
     let engine = MockEngine::new();
     let state = MockStateBackend::new();
-    let err_file = run_with_overrides(
+    let err_file = run_with_request(
         user_proto.path(),
         &engine,
         &state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            inputs: vec![
-                ("notes".to_string(), ext_file1.clone()),
-                ("parts".to_string(), ext_parts1.clone()),
-            ],
+        RunRequest {
+            overrides: RunOverrides {
+                inputs: vec![
+                    ("notes".to_string(), ext_file1.clone()),
+                    ("parts".to_string(), ext_parts1.clone()),
+                ],
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -754,24 +680,21 @@ steps:
 
     // If notes is supplied with same canonical path (not recorded in staged-inputs.json),
     // parts alone still refuses and leaves data/parts/keep.txt untouched.
-    let err_dir = run_with_overrides(
+    let err_dir = run_with_request(
         user_proto.path(),
         &engine,
         &state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            inputs: vec![
-                (
-                    "notes".to_string(),
-                    user_proto.path().join("data/notes.csv"),
-                ),
-                ("parts".to_string(), ext_parts1.clone()),
-            ],
+        RunRequest {
+            overrides: RunOverrides {
+                inputs: vec![
+                    (
+                        "notes".to_string(),
+                        user_proto.path().join("data/notes.csv"),
+                    ),
+                    ("parts".to_string(), ext_parts1.clone()),
+                ],
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -785,21 +708,18 @@ steps:
     // Same-canonical user file must NOT have been recorded into staged-inputs.json, so
     // removing data/parts and passing --input notes=<ext> next still protects data/notes.csv.
     fs::remove_dir_all(user_proto.path().join("data/parts")).unwrap();
-    let err_still_protected = run_with_overrides(
+    let err_still_protected = run_with_request(
         user_proto.path(),
         &engine,
         &state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            inputs: vec![
-                ("notes".to_string(), ext_file1.clone()),
-                ("parts".to_string(), ext_parts1.clone()),
-            ],
+        RunRequest {
+            overrides: RunOverrides {
+                inputs: vec![
+                    ("notes".to_string(), ext_file1.clone()),
+                    ("parts".to_string(), ext_parts1.clone()),
+                ],
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -836,21 +756,18 @@ steps:
     );
     let engine_s = MockEngine::new();
     let state_s = MockStateBackend::new();
-    run_with_overrides(
+    run_with_request(
         staged_proto.path(),
         &engine_s,
         &state_s,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            inputs: vec![
-                ("notes".to_string(), ext_file1.clone()),
-                ("parts".to_string(), ext_parts1.clone()),
-            ],
+        RunRequest {
+            overrides: RunOverrides {
+                inputs: vec![
+                    ("notes".to_string(), ext_file1.clone()),
+                    ("parts".to_string(), ext_parts1.clone()),
+                ],
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -874,36 +791,27 @@ steps:
     ));
 
     // Omitted --input on an intermediate run keeps staged-inputs.json entries intact.
-    run_with_overrides(
+    run_with_request(
         staged_proto.path(),
         &engine_s,
         &state_s,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides::default(),
+        RunRequest::default(),
     )
     .unwrap();
 
     // Second run with new --input targets replaces both hardlinked file and symlinked dir.
-    run_with_overrides(
+    run_with_request(
         staged_proto.path(),
         &engine_s,
         &state_s,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            inputs: vec![
-                ("notes".to_string(), ext_file2.clone()),
-                ("parts".to_string(), ext_parts2.clone()),
-            ],
+        RunRequest {
+            overrides: RunOverrides {
+                inputs: vec![
+                    ("notes".to_string(), ext_file2.clone()),
+                    ("parts".to_string(), ext_parts2.clone()),
+                ],
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -923,18 +831,15 @@ steps:
     let staged_notes = staged_proto.path().join("data/notes.csv");
     fs::remove_file(&staged_notes).unwrap();
     fs::write(&staged_notes, "user-replacement-contents\n").unwrap();
-    let err_replaced = run_with_overrides(
+    let err_replaced = run_with_request(
         staged_proto.path(),
         &engine_s,
         &state_s,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            inputs: vec![("notes".to_string(), ext_file1.clone())],
+        RunRequest {
+            overrides: RunOverrides {
+                inputs: vec![("notes".to_string(), ext_file1.clone())],
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -982,18 +887,15 @@ steps:
     let data_file = sub_src.join("data.csv");
     let engine = MockEngine::new();
     let state = MockStateBackend::new();
-    let err = run_with_overrides(
+    let err = run_with_request(
         proto.path(),
         &engine,
         &state,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            inputs: vec![("parts".to_string(), sub_src.clone())],
+        RunRequest {
+            overrides: RunOverrides {
+                inputs: vec![("parts".to_string(), sub_src.clone())],
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -1033,18 +935,15 @@ steps:
     let dst_parts = build_dir.join("parts");
     let engine2 = MockEngine::new();
     let state2 = MockStateBackend::new();
-    let err = run_with_overrides(
+    let err = run_with_request(
         anc_proto.path(),
         &engine2,
         &state2,
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        None,
-        RunOverrides {
-            inputs: vec![("parts".to_string(), build_dir.clone())],
+        RunRequest {
+            overrides: RunOverrides {
+                inputs: vec![("parts".to_string(), build_dir.clone())],
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -1310,20 +1209,22 @@ steps:
 
     let env = HashMap::new();
     let no_secrets = std::collections::BTreeSet::new();
-    let staleness = compute_staleness(
-        &manifest,
-        &parent,
-        &parent,
-        &state,
-        &graph,
-        &all_produced,
-        false,
-        Some(&env),
-        &no_secrets,
-        None,
-        &env,
-        &PackPlan::default(),
-    )
+    let staleness = compute_staleness(&StalenessInputs {
+        protocol: ProtocolAssets {
+            manifest: &manifest,
+            dir: &parent,
+            source_dir: &parent,
+            state: &state,
+            asset_graph: &graph,
+            all_produced: &all_produced,
+        },
+        force: false,
+        env: Some(&env),
+        strip_env: &no_secrets,
+        secret_resolver: None,
+        resolved_params: &env,
+        packs: &PackPlan::default(),
+    })
     .unwrap();
 
     assert!(staleness.stale.contains("check_only"));
@@ -1355,16 +1256,18 @@ steps:
     fs::write(mirror_work.join("build/prod.txt"), "prod").unwrap();
     assert_eq!(
         is_hash_stale(
-            &manifest,
+            &ProtocolAssets {
+                manifest: &manifest,
+                dir: &mirror_work,
+                source_dir: &parent,
+                state: &state,
+                asset_graph: &graph,
+                all_produced: &all_produced
+            },
             &[],
             producer,
-            &mirror_work,
-            &parent,
-            &state,
-            &graph,
-            &all_produced,
             true,
-            None,
+            None
         )
         .unwrap(),
         HashCheck::Fresh,
@@ -1375,16 +1278,18 @@ steps:
     fs::write(child.join("models/s.sql"), "SELECT 2;\n").unwrap();
     assert_eq!(
         is_hash_stale(
-            &manifest,
+            &ProtocolAssets {
+                manifest: &manifest,
+                dir: &mirror_work,
+                source_dir: &parent,
+                state: &state,
+                asset_graph: &graph,
+                all_produced: &all_produced
+            },
             &[],
             producer,
-            &mirror_work,
-            &parent,
-            &state,
-            &graph,
-            &all_produced,
             true,
-            None,
+            None
         )
         .unwrap(),
         HashCheck::Stale
@@ -1512,23 +1417,24 @@ steps:
             })
         },
         || {
-            run_with_overrides(
+            run_with_request(
                 &parent,
                 &engine,
                 &state,
-                true,
-                &[],
-                true,
-                true,
-                AssetRunOptions {
-                    no_download: true,
-                    offline: true,
-                    verify_assets: true,
-                    ..Default::default()
-                },
-                None,
-                RunOverrides {
-                    source_dir: Some(orig_source.clone()),
+                RunRequest {
+                    force: true,
+                    publish: true,
+                    fail_on_warn: true,
+                    assets: AssetRunOptions {
+                        no_download: true,
+                        offline: true,
+                        verify_assets: true,
+                        ..Default::default()
+                    },
+                    overrides: RunOverrides {
+                        source_dir: Some(orig_source.clone()),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             )
@@ -1626,21 +1532,20 @@ steps:
             })
         },
         || {
-            run_with_overrides(
+            run_with_request(
                 &parent2,
                 &engine2,
                 &state2,
-                false,
-                &[],
-                true,
-                false,
-                AssetRunOptions {
-                    no_download: true,
-                    ..Default::default()
-                },
-                None,
-                RunOverrides {
-                    no_publish: true,
+                RunRequest {
+                    publish: true,
+                    assets: AssetRunOptions {
+                        no_download: true,
+                        ..Default::default()
+                    },
+                    overrides: RunOverrides {
+                        no_publish: true,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             )
@@ -1787,20 +1692,7 @@ steps:
                 child_run: None,
             })
         },
-        || {
-            run_with_overrides(
-                &parent,
-                &engine,
-                &state,
-                false,
-                &[],
-                false,
-                false,
-                AssetRunOptions::default(),
-                None,
-                RunOverrides::default(),
-            )
-        },
+        || run_with_request(&parent, &engine, &state, RunRequest::default()),
     )
     .unwrap();
 

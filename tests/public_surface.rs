@@ -486,7 +486,9 @@ const MODULE_FILES: [&str; 175] = [
     // Validator, offline RunSummary, and resolver for Protocol-bound Markdown reports.
     "report_resolve.rs",
     "runner.rs",
+    "runner/run_log.rs",
     "runner/run_log_upload_tests.rs",
+    "runner/staleness.rs",
     "runner/tests.rs",
     "runner/tests/child_runs.rs",
     "runner/tests/connections.rs",

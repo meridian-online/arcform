@@ -26,6 +26,22 @@ use crate::remote_freshness;
 use crate::state::{self, SkipReason, StateBackend, StepStatus};
 use crate::terminal::{self, VerbTone};
 
+mod run_log;
+mod staleness;
+
+use run_log::step_error_text;
+#[cfg(feature = "http-fetch")]
+use run_log::upload_run_logs;
+use staleness::{
+    ProtocolAssets, StalenessInputs, Unreadable, all_produced_assets, always_runs,
+    compute_staleness, connection_descriptors, missing_declared_produces, op_config_hash,
+    produced_artifact_hash, step_can_skip, step_param_fingerprint, step_remote_assets,
+    upstream_input_hash, upstream_unchanged, would_run_with,
+};
+pub(crate) use staleness::{
+    WouldRun, component_matches, drop_hidden_matches, expand_pattern, would_run,
+};
+
 /// Load dotenv files and return their key-value pairs.
 /// Files are loaded in declared order; later files override earlier ones.
 /// Missing files are silently skipped.
@@ -218,6 +234,18 @@ fn env_with_step_secrets(
     env
 }
 
+/// What a run gives each step and hook it executes: the Protocol, the engine, the session its
+/// connections share, and how secrets are resolved, stripped and scrubbed.
+#[derive(Clone, Copy)]
+struct StepContext<'a> {
+    manifest: &'a Manifest,
+    engine: &'a dyn Engine,
+    session: &'a ConnectionSession,
+    resolver: &'a crate::secrets::SecretResolver,
+    strip_env: &'a std::collections::BTreeSet<String>,
+    scrubber: &'a crate::secrets::SecretScrubber,
+}
+
 /// Combined connection prelude + per-step DuckDB `CREATE TEMP SECRET` prelude for one SQL
 /// step, check, measure, or SQL hook.
 struct StepSqlSession<'a> {
@@ -231,17 +259,19 @@ struct StepSqlSession<'a> {
 }
 
 impl<'a> StepSqlSession<'a> {
-    #[allow(clippy::too_many_arguments)]
     fn for_step(
-        manifest: &Manifest,
         step: &'a crate::manifest::Step,
-        session: &'a ConnectionSession,
-        resolver: &crate::secrets::SecretResolver,
-        engine: &dyn Engine,
+        context: &StepContext<'a>,
         extensions: &mut ExtensionRecheck,
-        strip_env_vars: &'a std::collections::BTreeSet<String>,
-        scrubber: &'a crate::secrets::SecretScrubber,
     ) -> Result<Self> {
+        let &StepContext {
+            manifest,
+            engine,
+            session,
+            resolver,
+            strip_env: strip_env_vars,
+            scrubber,
+        } = context;
         if step.secrets.is_empty() {
             return Ok(Self {
                 prelude_sql: session.prelude_sql.clone(),
@@ -310,40 +340,53 @@ impl<'a> StepSqlSession<'a> {
     }
 }
 
+/// What a lifecycle hook runs with: `env` is the run's environment, with whatever the hook's
+/// slot adds to it.
+struct HookRun<'a> {
+    context: StepContext<'a>,
+    db_path: &'a Path,
+    dir: &'a Path,
+    env: &'a HashMap<String, String>,
+}
+
 /// Execute the lifecycle hook in `slot`.
 ///
 /// Hooks use the Engine's execute paths (SQL or command) with the given env vars. A SQL
 /// hook's file is checked again just before it runs, as a SQL step's is.
 /// Returns Ok on success, Err on failure.
-#[allow(clippy::too_many_arguments)]
 fn execute_hook(
     slot: &str,
     hook: &crate::manifest::Step,
-    manifest: &Manifest,
-    engine: &dyn Engine,
+    run: &HookRun,
     extensions: &mut ExtensionRecheck,
-    db_path: &Path,
-    dir: &Path,
-    env: &HashMap<String, String>,
-    session: &ConnectionSession,
-    resolver: &crate::secrets::SecretResolver,
-    strip_env: &std::collections::BTreeSet<String>,
-    scrubber: &crate::secrets::SecretScrubber,
 ) -> Result<()> {
+    let &HookRun {
+        context,
+        db_path,
+        dir,
+        env,
+    } = run;
+    let StepContext {
+        engine,
+        resolver,
+        strip_env,
+        scrubber,
+        ..
+    } = context;
     if let Some(source) = ProtocolSql::hook(slot, hook, dir) {
         let prepared = check_and_prepare(extensions, engine, &source)?;
-        let step_session = StepSqlSession::for_step(
-            manifest, hook, session, resolver, engine, extensions, strip_env, scrubber,
-        )?;
+        let step_session = StepSqlSession::for_step(hook, &context, extensions)?;
         execute_prepared_sql(
-            engine,
-            db_path,
-            &source,
+            &SqlRun {
+                engine,
+                db_path,
+                source: &source,
+                env,
+                timeout: None,
+                extra: step_session.extra(),
+            },
             &prepared,
-            env,
-            None,
             extensions,
-            step_session.extra(),
         )?;
     } else if let Some(ref command) = hook.command {
         let hook_env = env_with_step_secrets(env, &hook.secrets, resolver);
@@ -386,25 +429,52 @@ fn measure_section(
     Some(contract::MeasureSection { values: own })
 }
 
+/// One SQL file as a step or hook runs it: where, with which environment and time limit, and
+/// with what of its session.
+struct SqlRun<'a> {
+    engine: &'a dyn Engine,
+    db_path: &'a Path,
+    source: &'a ProtocolSql,
+    env: &'a HashMap<String, String>,
+    timeout: Option<Duration>,
+    extra: SqlExecutionExtra<'a>,
+}
+
+/// The check or measure step a query belongs to, and what the query can read besides the
+/// database: this run's measures so far and earlier runs'.
+struct StepQuery<'a> {
+    step: &'a crate::manifest::Step,
+    dir: &'a Path,
+    manifest: &'a Manifest,
+    local_catalog: &'a str,
+    measures: &'a IndexMap<String, Option<f64>>,
+    history: &'a [check::HistoryRow],
+}
+
 /// Run a check or measure step's one query: its file checked again as a SQL step's is, then
 /// `run` given the query and what it runs with, inside arc's wrapper.
-#[allow(clippy::too_many_arguments)]
 fn run_step_query<T>(
-    step: &crate::manifest::Step,
-    source: &ProtocolSql,
-    dir: &Path,
-    engine: &dyn Engine,
-    manifest: &Manifest,
-    local_catalog: &str,
+    sql: &SqlRun,
+    of: &StepQuery,
     extensions: &mut ExtensionRecheck,
-    db_path: &Path,
-    env: &HashMap<String, String>,
-    timeout: Option<Duration>,
-    measures: &IndexMap<String, Option<f64>>,
-    history: &[check::HistoryRow],
-    extra: SqlExecutionExtra<'_>,
     run: impl FnOnce(&check::CheckQuery, &mut check::QueryContext) -> Result<T>,
 ) -> Result<T> {
+    let &SqlRun {
+        engine,
+        db_path,
+        source,
+        env,
+        timeout,
+        extra,
+    } = sql;
+    let &StepQuery {
+        step,
+        dir,
+        manifest,
+        local_catalog,
+        measures,
+        history,
+    } = of;
     check_again(extensions, engine, source)?;
     let query = check::check_query(dir, manifest, step, local_catalog)?;
     let mut ctx = check::QueryContext {
@@ -617,17 +687,19 @@ fn refuse_connection_named_as_the_database(
 
 /// Run `prepared` on `engine`, keeping `source.path` as the path named in any timeout or
 /// execution error when `prepared` is a temporary copy.
-#[allow(clippy::too_many_arguments)]
 fn execute_prepared_sql(
-    engine: &dyn Engine,
-    db_path: &Path,
-    source: &ProtocolSql,
+    run: &SqlRun,
     prepared: &PreparedSql,
-    env: &HashMap<String, String>,
-    timeout: Option<Duration>,
     extensions: &mut ExtensionRecheck,
-    extra: SqlExecutionExtra<'_>,
 ) -> Result<StepOutput> {
+    let &SqlRun {
+        engine,
+        db_path,
+        source,
+        env,
+        timeout,
+        extra,
+    } = run;
     let mut answer = None;
     let result = engine
         .execute_sql(db_path, prepared.path(), env, timeout, &mut answer, extra)
@@ -1229,16 +1301,16 @@ pub fn run_with_publish(
     cli_params: &[(String, String)],
     publish: bool,
 ) -> Result<()> {
-    run_with_options(
+    run_with_request(
         dir,
         engine,
         state,
-        force,
-        cli_params,
-        publish,
-        false,
-        AssetRunOptions::default(),
-        None,
+        RunRequest {
+            force,
+            cli_params,
+            publish,
+            ..Default::default()
+        },
     )
 }
 
@@ -1256,60 +1328,41 @@ pub struct RunOverrides {
     pub reference: Option<String>,
 }
 
-/// Run a pipeline as `arc run` does: `publish` is `--publish`, and `fail_on_warn` is
-/// `--fail-on-warn`, under which a run whose checks warned fails with
-/// [`Error::ChecksWarned`] once everything else is done, its record still saying `success`.
-/// `assets` says whether the run may download the local asset packs its steps need.
-/// `target` is `--target`: the run reads that target's dotenv files, parameter values and
-/// database, and publishes as `--publish` does when the target requires it.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub fn run_with_options(
-    dir: &Path,
-    engine: &dyn Engine,
-    state: &dyn StateBackend,
-    force: bool,
-    cli_params: &[(String, String)],
-    publish: bool,
-    fail_on_warn: bool,
-    assets: AssetRunOptions,
-    target: Option<&str>,
-) -> Result<()> {
-    run_with_overrides_and_scrubber(
-        dir,
-        engine,
-        state,
-        force,
-        cli_params,
-        publish,
-        fail_on_warn,
-        assets,
-        target,
-        RunOverrides::default(),
-        None,
-        None,
-    )
+/// What one run is asked to do: `arc run`'s flags, and what a caller inside arc adds. The
+/// default is `arc run` with no flags.
+#[derive(Default)]
+pub(crate) struct RunRequest<'a> {
+    /// `--force`: every step runs.
+    pub force: bool,
+    /// `--param`, each a name and its value.
+    pub cli_params: &'a [(String, String)],
+    /// `--publish`.
+    pub publish: bool,
+    /// `--fail-on-warn`, under which a run whose checks warned fails with
+    /// [`Error::ChecksWarned`] once everything else is done, its record still saying
+    /// `success`.
+    pub fail_on_warn: bool,
+    /// Whether the run may download the local asset packs its steps need.
+    pub assets: AssetRunOptions,
+    /// `--target`: the run reads that target's dotenv files, parameter values and database,
+    /// and publishes as `--publish` does when the target requires it.
+    pub target: Option<&'a str>,
+    /// Declared inputs, `--no-publish`, `--no-notify`, `--source-dir` and `--db`.
+    pub overrides: RunOverrides,
+    /// The explicit secrets channel (`--secrets-stdin` or `--secrets-file`).
+    pub secrets_input: Option<crate::secrets::SecretInput>,
+    /// Where the run leaves its scrubber, for a caller that prints the run's error.
+    pub scrubber_out: Option<&'a mut Option<crate::secrets::SecretScrubber>>,
 }
 
-/// Run a pipeline with explicit [`RunOverrides`] (declared inputs, `--no-publish`,
-/// `--no-notify`, `--source-dir`, and `--db`).
-#[allow(clippy::too_many_arguments)]
-pub fn run_with_overrides(
+/// Run a pipeline as `arc run` does.
+pub(crate) fn run_with_request(
     dir: &Path,
     engine: &dyn Engine,
     state: &dyn StateBackend,
-    force: bool,
-    cli_params: &[(String, String)],
-    publish: bool,
-    fail_on_warn: bool,
-    assets: AssetRunOptions,
-    target: Option<&str>,
-    overrides: RunOverrides,
+    request: RunRequest,
 ) -> Result<()> {
-    run_with_overrides_and_scrubber(
-        dir,
-        engine,
-        state,
+    let RunRequest {
         force,
         cli_params,
         publish,
@@ -1317,60 +1370,9 @@ pub fn run_with_overrides(
         assets,
         target,
         overrides,
-        None,
-        None,
-    )
-}
-
-/// [`run_with_options`] with an optional explicit secrets channel (`--secrets-stdin` or
-/// `--secrets-file`).
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_with_secrets(
-    dir: &Path,
-    engine: &dyn Engine,
-    state: &dyn StateBackend,
-    force: bool,
-    cli_params: &[(String, String)],
-    publish: bool,
-    fail_on_warn: bool,
-    assets: AssetRunOptions,
-    target: Option<&str>,
-    secrets_input: Option<crate::secrets::SecretInput>,
-) -> Result<()> {
-    run_with_overrides_and_scrubber(
-        dir,
-        engine,
-        state,
-        force,
-        cli_params,
-        publish,
-        fail_on_warn,
-        assets,
-        target,
-        RunOverrides::default(),
         secrets_input,
-        None,
-    )
-}
-
-/// Unified pipeline execution entrypoint combining [`RunOverrides`] and explicit secret input
-/// / run-level scrubber output.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_with_overrides_and_scrubber(
-    dir: &Path,
-    engine: &dyn Engine,
-    state: &dyn StateBackend,
-    force: bool,
-    cli_params: &[(String, String)],
-    publish: bool,
-    fail_on_warn: bool,
-    assets: AssetRunOptions,
-    target: Option<&str>,
-    overrides: RunOverrides,
-    secrets_input: Option<crate::secrets::SecretInput>,
-    mut scrubber_out: Option<&mut Option<crate::secrets::SecretScrubber>>,
-) -> Result<()> {
+        mut scrubber_out,
+    } = request;
     let mut manifest = Manifest::load(dir)?;
     manifest.select_target(dir, target)?;
     let publish = !overrides.no_publish && (publish || manifest.publish_required());
@@ -1685,20 +1687,22 @@ pub(crate) fn run_with_overrides_and_scrubber(
 
     // Determine which steps are stale, and — for the fresh ones — the typed reason
     // they can be skipped (recorded per step in the contract).
-    let staleness = compute_staleness(
-        &manifest,
-        dir,
-        &effective_source_dir,
-        state,
-        &asset_graph,
-        &all_produced,
+    let staleness = compute_staleness(&StalenessInputs {
+        protocol: ProtocolAssets {
+            manifest: &manifest,
+            dir,
+            source_dir: &effective_source_dir,
+            state,
+            asset_graph: &asset_graph,
+            all_produced: &all_produced,
+        },
         force,
-        Some(&env_map),
-        &all_declared_secret_vars,
-        Some(&secret_resolver),
-        &resolved_params,
-        &pack_plan,
-    )
+        env: Some(&env_map),
+        strip_env: &all_declared_secret_vars,
+        secret_resolver: Some(&secret_resolver),
+        resolved_params: &resolved_params,
+        packs: &pack_plan,
+    })
     .map_err(|e| scrubber.scrub_error(e))?;
 
     // The steps this run will start: a stale step that publishes is left out of a run
@@ -1799,20 +1803,20 @@ pub(crate) fn run_with_overrides_and_scrubber(
     if let Some(ref init_hook) = manifest.hooks.on_init {
         init_attempted = true;
         let hook_start = Instant::now();
-        if let Err(e) = execute_hook(
-            "on_init",
-            init_hook,
-            &manifest,
-            engine,
-            &mut extensions,
-            &db_path,
+        let hook_run = HookRun {
+            context: StepContext {
+                manifest: &manifest,
+                engine,
+                session: &session,
+                resolver: &secret_resolver,
+                strip_env: &all_declared_secret_vars,
+                scrubber: &scrubber,
+            },
+            db_path: &db_path,
             dir,
-            &env_map,
-            &session,
-            &secret_resolver,
-            &all_declared_secret_vars,
-            &scrubber,
-        ) {
+            env: &env_map,
+        };
+        if let Err(e) = execute_hook("on_init", init_hook, &hook_run, &mut extensions) {
             let e = scrubber.scrub_error(e);
             print_hook_result(
                 stdout_style,
@@ -2137,120 +2141,117 @@ pub(crate) fn run_with_overrides_and_scrubber(
                     }
                 };
 
+                let context = StepContext {
+                    manifest: &manifest,
+                    engine,
+                    session: &session,
+                    resolver: &secret_resolver,
+                    strip_env: &all_declared_secret_vars,
+                    scrubber: &scrubber,
+                };
                 let result = if step.is_check()
                     && let Some(source) = ProtocolSql::step(step, dir)
                 {
                     // The wrapper counts and samples the check's rows.
-                    StepSqlSession::for_step(
-                        &manifest,
-                        step,
-                        &session,
-                        &secret_resolver,
-                        engine,
-                        &mut extensions,
-                        &all_declared_secret_vars,
-                        &scrubber,
-                    )
-                    .and_then(|step_session| {
-                        run_step_query(
-                            step,
-                            &source,
-                            dir,
-                            engine,
-                            &manifest,
-                            &local_catalog,
-                            &mut extensions,
-                            &db_path,
-                            &env_map,
-                            step_timeout,
-                            &run_measures,
-                            &run_history,
-                            step_session.extra(),
-                            |query, ctx| check::run_check(step, query, ctx),
-                        )
-                    })
-                    .and_then(|mut section| {
-                        scrubber.scrub_check_section(&mut section);
-                        let passed = section.success;
-                        let severity = step.severity_or_default();
-                        if !passed && severity == crate::manifest::Severity::Error {
-                            return Err(Error::CheckFailed {
-                                step: step.name.clone(),
-                                check: Box::new(section),
-                            });
-                        }
-                        if !passed {
-                            terminal::eprintln_warning_scrubbed(
-                                format!(
-                                    "check '{}' found {} rows: {}",
-                                    step.name, section.rows_returned, section.risk
-                                ),
-                                &scrubber,
-                            );
-                        }
-                        check_section = Some(section);
-                        Ok(StepOutput {
-                            stderr: String::new(),
-                            stdout: None,
-                            report: None,
-                            child_run: None,
+                    StepSqlSession::for_step(step, &context, &mut extensions)
+                        .and_then(|step_session| {
+                            run_step_query(
+                                &SqlRun {
+                                    engine,
+                                    db_path: &db_path,
+                                    source: &source,
+                                    env: &env_map,
+                                    timeout: step_timeout,
+                                    extra: step_session.extra(),
+                                },
+                                &StepQuery {
+                                    step,
+                                    dir,
+                                    manifest: &manifest,
+                                    local_catalog: &local_catalog,
+                                    measures: &run_measures,
+                                    history: &run_history,
+                                },
+                                &mut extensions,
+                                |query, ctx| check::run_check(step, query, ctx),
+                            )
                         })
-                    })
+                        .and_then(|mut section| {
+                            scrubber.scrub_check_section(&mut section);
+                            let passed = section.success;
+                            let severity = step.severity_or_default();
+                            if !passed && severity == crate::manifest::Severity::Error {
+                                return Err(Error::CheckFailed {
+                                    step: step.name.clone(),
+                                    check: Box::new(section),
+                                });
+                            }
+                            if !passed {
+                                terminal::eprintln_warning_scrubbed(
+                                    format!(
+                                        "check '{}' found {} rows: {}",
+                                        step.name, section.rows_returned, section.risk
+                                    ),
+                                    &scrubber,
+                                );
+                            }
+                            check_section = Some(section);
+                            Ok(StepOutput {
+                                stderr: String::new(),
+                                stdout: None,
+                                report: None,
+                                child_run: None,
+                            })
+                        })
                 } else if step.is_measure()
                     && let Some(source) = ProtocolSql::step(step, dir)
                 {
                     // The wrapper hands back the one row the measure must return.
-                    StepSqlSession::for_step(
-                        &manifest,
-                        step,
-                        &session,
-                        &secret_resolver,
-                        engine,
-                        &mut extensions,
-                        &all_declared_secret_vars,
-                        &scrubber,
-                    )
-                    .and_then(|step_session| {
-                        run_step_query(
-                            step,
-                            &source,
-                            dir,
-                            engine,
-                            &manifest,
-                            &local_catalog,
-                            &mut extensions,
-                            &db_path,
-                            &env_map,
-                            step_timeout,
-                            &run_measures,
-                            &run_history,
-                            step_session.extra(),
-                            |query, ctx| check::run_measure(step, query, ctx),
-                        )
-                    })
-                    .map(|values| {
-                        measured = values;
-                        StepOutput {
-                            stderr: String::new(),
-                            stdout: None,
-                            report: None,
-                            child_run: None,
-                        }
-                    })
+                    StepSqlSession::for_step(step, &context, &mut extensions)
+                        .and_then(|step_session| {
+                            run_step_query(
+                                &SqlRun {
+                                    engine,
+                                    db_path: &db_path,
+                                    source: &source,
+                                    env: &env_map,
+                                    timeout: step_timeout,
+                                    extra: step_session.extra(),
+                                },
+                                &StepQuery {
+                                    step,
+                                    dir,
+                                    manifest: &manifest,
+                                    local_catalog: &local_catalog,
+                                    measures: &run_measures,
+                                    history: &run_history,
+                                },
+                                &mut extensions,
+                                |query, ctx| check::run_measure(step, query, ctx),
+                            )
+                        })
+                        .map(|values| {
+                            measured = values;
+                            StepOutput {
+                                stderr: String::new(),
+                                stdout: None,
+                                report: None,
+                                child_run: None,
+                            }
+                        })
                 } else if let Some(source) = ProtocolSql::step(step, dir) {
                     // Before each attempt: a step earlier in the run, or an earlier attempt of
                     // this one, can have written over the file since a check read it.
                     check_and_prepare(&mut extensions, engine, &source).and_then(|prepared| {
-                        let step_session = StepSqlSession::for_step(
-                            &manifest,
-                            step,
-                            &session,
-                            &secret_resolver,
+                        let step_session = StepSqlSession::for_step(step, &context, &mut extensions)?;
+                        let sql_run = SqlRun {
                             engine,
-                            &mut extensions,
-                            &all_declared_secret_vars,
-                            &scrubber,
-                        )?;
+                            db_path: &db_path,
+                            source: &source,
+                            env: &env_map,
+                            timeout: step_timeout,
+                            extra: step_session.extra(),
+                        };
                         // A step on a connection runs its one query there, through the
                         // connection's extension, and lands the result in a local table.
                         if let Some((alias, kind)) =
@@ -2273,16 +2274,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                                 Some(&local_catalog),
                             )?;
                             let prepared = PreparedSql::copy(&source.path, wrapped.as_bytes())?;
-                            return execute_prepared_sql(
-                                engine,
-                                &db_path,
-                                &source,
-                                &prepared,
-                                &env_map,
-                                step_timeout,
-                                &mut extensions,
-                                step_session.extra(),
-                            );
+                            return execute_prepared_sql(&sql_run, &prepared, &mut extensions);
                         }
                         let prepared = if rerun_owned_rename {
                             let sql_text =
@@ -2309,16 +2301,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                         };
                         ensure_sql_output_parents(step, dir, &asset_graph)?;
                         let ready_folder = ready_output_folder(step, dir, prepared.path())?;
-                        let result = execute_prepared_sql(
-                            engine,
-                            &db_path,
-                            &source,
-                            &prepared,
-                            &env_map,
-                            step_timeout,
-                            &mut extensions,
-                            step_session.extra(),
-                        );
+                        let result = execute_prepared_sql(&sql_run, &prepared, &mut extensions);
                         if let Some(folder) = ready_folder {
                             folder.finish(result.is_ok());
                         }
@@ -2900,20 +2883,21 @@ pub(crate) fn run_with_overrides_and_scrubber(
             // --- on_success hook ---
             if let Some(ref success_hook) = manifest.hooks.on_success {
                 let hook_start = Instant::now();
-                if let Err(e) = execute_hook(
-                    "on_success",
-                    success_hook,
-                    &manifest,
-                    engine,
-                    &mut extensions,
-                    &db_path,
+                let hook_run = HookRun {
+                    context: StepContext {
+                        manifest: &manifest,
+                        engine,
+                        session: &session,
+                        resolver: &secret_resolver,
+                        strip_env: &all_declared_secret_vars,
+                        scrubber: &scrubber,
+                    },
+                    db_path: &db_path,
                     dir,
-                    &env_map,
-                    &session,
-                    &secret_resolver,
-                    &all_declared_secret_vars,
-                    &scrubber,
-                ) {
+                    env: &env_map,
+                };
+                if let Err(e) = execute_hook("on_success", success_hook, &hook_run, &mut extensions)
+                {
                     let e = scrubber.scrub_error(e);
                     print_hook_result(
                         stdout_style,
@@ -2949,20 +2933,22 @@ pub(crate) fn run_with_overrides_and_scrubber(
                 inject_failure_env(&mut failure_env, e);
 
                 let hook_start = Instant::now();
-                if let Err(hook_err) = execute_hook(
-                    "on_failure",
-                    failure_hook,
-                    &manifest,
-                    engine,
-                    &mut extensions,
-                    &db_path,
+                let hook_run = HookRun {
+                    context: StepContext {
+                        manifest: &manifest,
+                        engine,
+                        session: &session,
+                        resolver: &secret_resolver,
+                        strip_env: &all_declared_secret_vars,
+                        scrubber: &scrubber,
+                    },
+                    db_path: &db_path,
                     dir,
-                    &failure_env,
-                    &session,
-                    &secret_resolver,
-                    &all_declared_secret_vars,
-                    &scrubber,
-                ) {
+                    env: &failure_env,
+                };
+                if let Err(hook_err) =
+                    execute_hook("on_failure", failure_hook, &hook_run, &mut extensions)
+                {
                     let hook_err = scrubber.scrub_error(hook_err);
                     print_hook_result(
                         stdout_style,
@@ -3112,20 +3098,20 @@ pub(crate) fn run_with_overrides_and_scrubber(
         }
 
         let hook_start = Instant::now();
-        if let Err(exit_err) = execute_hook(
-            "on_exit",
-            exit_hook,
-            &manifest,
-            engine,
-            &mut extensions,
-            &db_path,
+        let hook_run = HookRun {
+            context: StepContext {
+                manifest: &manifest,
+                engine,
+                session: &session,
+                resolver: &secret_resolver,
+                strip_env: &all_declared_secret_vars,
+                scrubber: &scrubber,
+            },
+            db_path: &db_path,
             dir,
-            &exit_env,
-            &session,
-            &secret_resolver,
-            &all_declared_secret_vars,
-            &scrubber,
-        ) {
+            env: &exit_env,
+        };
+        if let Err(exit_err) = execute_hook("on_exit", exit_hook, &hook_run, &mut extensions) {
             let exit_err = scrubber.scrub_error(exit_err);
             print_hook_result(
                 stdout_style,
@@ -3277,18 +3263,6 @@ pub(crate) fn run_with_overrides_and_scrubber(
         }
         Err(e) => Err(scrubber.scrub_error(e)),
     }
-}
-
-/// Format a failing step or run error for the run contract: ANSI escapes stripped,
-/// known secret values scrubbed, and trailing whitespace trimmed.
-fn step_error_text(err: &Error, scrubber: &crate::secrets::SecretScrubber) -> String {
-    let raw = match err {
-        Error::StepFailed { step, code, stderr } if stderr.trim().is_empty() => {
-            format!("step '{step}' failed (exit code {code})")
-        }
-        _ => err.to_string(),
-    };
-    strip_ansi(&scrubber.scrub(&raw)).trim_end().to_string()
 }
 
 /// Populate `ARC_FAILED_STEP` and `ARC_EXIT_CODE` on hook environments when a step fails.
@@ -3482,721 +3456,6 @@ pub(crate) fn ambient_connection_secrets(
     ambient_connection_secrets_with_lookup(manifest, |var| resolve_env_value(dotenv, var))
 }
 
-/// Upload `<runs_dir>/<run_id>.json`, as [`public_record`] gives it, to each key in
-/// `uploads`, only where no object is there yet, or where the object already holds
-/// these bytes (two publish steps in one run queue the same key). Every upload is
-/// tried; the first failure is returned, and any other printed.
-#[cfg(feature = "http-fetch")]
-fn upload_run_logs(
-    dir: &Path,
-    runs_dir: &Path,
-    run_id: &str,
-    uploads: Vec<crate::lake::RunLogUpload>,
-    secrets: &[String],
-    check_samples: bool,
-) -> Result<()> {
-    use crate::lake::store::{PutCondition, StoreError};
-
-    if uploads.is_empty() {
-        return Ok(());
-    }
-    let path = runs_dir.join(format!("{run_id}.json"));
-    let record = std::fs::read(&path)
-        .map_err(|e| format!("read {}: {e}", path.display()))
-        .and_then(|bytes| public_record(&bytes, dir, secrets, check_samples));
-    let mut first = None;
-    for upload in uploads {
-        let result = record.clone().and_then(|bytes| {
-            match upload
-                .store
-                .put(&upload.key, &bytes, PutCondition::IfAbsent, None)
-            {
-                Ok(_) => Ok(()),
-                Err(StoreError::PreconditionFailed) => match upload.store.get(&upload.key) {
-                    Ok(Some((there, _))) if there == bytes => Ok(()),
-                    Ok(_) => Err("a different record is already there".to_string()),
-                    Err(e) => Err(e.to_string()),
-                },
-                Err(e) => Err(e.to_string()),
-            }
-        });
-        if let Err(reason) = result {
-            let e = Error::RunLogUpload {
-                key: upload.key,
-                snapshot_id: upload.snapshot_id,
-                reason,
-            };
-            if first.is_some() {
-                terminal::eprintln_error(&e);
-            } else {
-                first = Some(e);
-            }
-        }
-    }
-    first.map_or(Ok(()), Err)
-}
-
-/// The run log as it is published beside a snapshot, in a public bucket: the
-/// Protocol directory, which the record names absolutely, rewritten to `.` in every
-/// key and string, and refused outright if any key or string still names the home
-/// directory or a path under it, anywhere in it. The record on disk keeps its paths.
-#[cfg(feature = "http-fetch")]
-fn public_record(
-    bytes: &[u8],
-    dir: &Path,
-    secrets: &[String],
-    check_samples: bool,
-) -> std::result::Result<Vec<u8>, String> {
-    use crate::engine::MIN_HEURISTIC_SECRET_LEN as MIN_SECRET_LEN;
-    /// What the published copy says in place of a check's error.
-    const PUBLISHED_CHECK_ERROR: &str =
-        "the check's query did not run; the local run log holds DuckDB's message";
-    /// What the published copy says in place of a failed run's error.
-    const PUBLISHED_RUN_ERROR: &str = "the run failed; the local run log holds the error message";
-    /// What the published copy says in place of a failed step's error.
-    const PUBLISHED_STEP_ERROR: &str = "the step failed; the local run log holds the error message";
-
-    /// SQL text and command lines give way to their SHA-256, and a parameter that
-    /// came from a dotenv file gives up its value: none of them belongs in a public
-    /// bucket, and a secret written inline would go with them.
-    fn scrub(value: &mut serde_json::Value) {
-        use serde_json::Value;
-        use sha2::Digest;
-        match value {
-            Value::Array(items) => items.iter_mut().for_each(scrub),
-            Value::Object(map) => {
-                for key in ["sql_text", "command"] {
-                    if let Some(Value::String(text)) = map.get(key) {
-                        let digest = sha2::Sha256::digest(text.as_bytes());
-                        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-                        map.insert(key.to_string(), serde_json::json!({ "sha256": hex }));
-                    }
-                }
-                if map.get("source").and_then(Value::as_str) == Some("env")
-                    && map.get("value").is_some_and(Value::is_string)
-                {
-                    map.insert(
-                        "value".to_string(),
-                        Value::String(contract::PUBLISHED_REDACTED.into()),
-                    );
-                }
-                map.values_mut().for_each(scrub);
-            }
-            _ => {}
-        }
-    }
-    fn holds(value: &serde_json::Value, secrets: &[&str]) -> bool {
-        use serde_json::Value;
-        match value {
-            Value::String(s) => secrets.iter().any(|v| s.contains(v)),
-            Value::Array(items) => items.iter().any(|i| holds(i, secrets)),
-            Value::Object(map) => map
-                .iter()
-                .any(|(k, v)| secrets.iter().any(|s| k.contains(s)) || holds(v, secrets)),
-            _ => false,
-        }
-    }
-
-    fn rewrite(s: &str, prefixes: &[String]) -> String {
-        let mut out = s.to_string();
-        for prefix in prefixes {
-            if out == *prefix {
-                return ".".to_string();
-            }
-            out = out.replace(&format!("{prefix}/"), "./");
-        }
-        out
-    }
-    fn walk(
-        value: &mut serde_json::Value,
-        prefixes: &[String],
-        home: Option<&str>,
-        leaked: &mut bool,
-    ) {
-        use serde_json::Value;
-        // Anywhere in the string, a home path inside SQL text, an argument or an
-        // error message is published as surely as one standing alone. A match must
-        // end the path component: `/home/alices` is not under `/home/alice`, and
-        // nor is `/home/alice.config` or `/home/alice..x`, but `/home/alice.` or
-        // `/home/alice...` ending a sentence is.
-        let path_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
-        let under_home = |s: &str| {
-            home.is_some_and(|h| {
-                s.match_indices(h).any(|(at, _)| {
-                    let mut rest = s[at + h.len()..].chars();
-                    match rest.next() {
-                        None | Some('/') => true,
-                        // A run of dots is punctuation unless a name follows it.
-                        Some('.') => rest.find(|c| *c != '.').is_none_or(|c| !path_char(c)),
-                        Some(c) => !path_char(c),
-                    }
-                })
-            })
-        };
-        match value {
-            Value::String(s) => {
-                *s = rewrite(s, prefixes);
-                *leaked |= under_home(s);
-            }
-            Value::Array(items) => {
-                for item in items {
-                    walk(item, prefixes, home, leaked);
-                }
-            }
-            Value::Object(map) => {
-                let entries = std::mem::take(map);
-                for (key, mut item) in entries {
-                    let key = rewrite(&key, prefixes);
-                    *leaked |= under_home(&key);
-                    walk(&mut item, prefixes, home, leaked);
-                    map.insert(key, item);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut record: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|e| format!("the record is not JSON: {e}"))?;
-    let mut prefixes = vec![dir.display().to_string()];
-    if let Ok(canonical) = dir.canonicalize() {
-        prefixes.push(canonical.display().to_string());
-    }
-    // Without a trailing `/`, so `<dir>/…` is found however the directory was given.
-    for p in &mut prefixes {
-        while p.len() > 1 && p.ends_with('/') {
-            p.pop();
-        }
-    }
-    prefixes.retain(|p| p.len() > 1);
-    prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
-    prefixes.dedup();
-    let home = std::env::var("HOME")
-        .ok()
-        .map(|h| h.trim_end_matches('/').to_string())
-        .filter(|h| !h.is_empty());
-    scrub(&mut record);
-    // With `check_samples: false` no sample row leaves the machine; the column
-    // names stay, so a reader still sees what the check selected. A check's error is
-    // DuckDB's own message, which can quote the data it failed on (`Could not convert
-    // string '…'`), so it never leaves the machine either: the local record keeps it.
-    let scrub_check = |check: &mut serde_json::Map<String, serde_json::Value>| {
-        if !check_samples {
-            check.insert("sample".to_string(), serde_json::json!([]));
-        }
-        if check.get("error").is_some_and(|e| !e.is_null()) {
-            check.insert(
-                "error".to_string(),
-                serde_json::Value::String(PUBLISHED_CHECK_ERROR.to_string()),
-            );
-        }
-    };
-    if let Some(run) = record.get_mut("run").and_then(|r| r.as_object_mut())
-        && run.get("error").is_some_and(|e| !e.is_null())
-    {
-        run.insert(
-            "error".to_string(),
-            serde_json::Value::String(PUBLISHED_RUN_ERROR.to_string()),
-        );
-    }
-    if let Some(steps) = record.get_mut("steps").and_then(|s| s.as_array_mut()) {
-        for step in steps {
-            if let Some(status) = step.get_mut("status").and_then(|s| s.as_object_mut())
-                && status.get("error").is_some_and(|e| !e.is_null())
-            {
-                status.insert(
-                    "error".to_string(),
-                    serde_json::Value::String(PUBLISHED_STEP_ERROR.to_string()),
-                );
-            }
-            if let Some(check) = step.get_mut("check").and_then(|c| c.as_object_mut()) {
-                scrub_check(check);
-            }
-            if let Some(flagged) = step
-                .get_mut("child_run")
-                .and_then(|cr| cr.get_mut("flagged_checks"))
-                .and_then(|fc| fc.as_array_mut())
-            {
-                for check in flagged {
-                    if let Some(check) = check.as_object_mut() {
-                        scrub_check(check);
-                    }
-                }
-            }
-        }
-    }
-    let secrets: Vec<&str> = secrets
-        .iter()
-        .map(String::as_str)
-        .filter(|v| v.len() >= MIN_SECRET_LEN)
-        .collect();
-    if holds(&record, &secrets) {
-        return Err(
-            "a credential value appears in the record, and the bucket is public; \
-             not uploading it"
-                .to_string(),
-        );
-    }
-    // A connection's path (a SQLite or DuckDB file) is named apart, so the refusal can
-    // point at the setting to change.
-    let mut connection_leaked = false;
-    if let Some(connections) = record.pointer_mut("/run/engine/connections") {
-        walk(
-            connections,
-            &prefixes,
-            home.as_deref(),
-            &mut connection_leaked,
-        );
-    }
-    if connection_leaked {
-        return Err(
-            "a connection's path (run.engine.connections) is under the home directory, and \
-             the bucket is public; not uploading it. Put the connection's file in the \
-             Protocol's folder, or publish from a Protocol whose connections name no home path"
-                .to_string(),
-        );
-    }
-    let mut leaked = false;
-    walk(&mut record, &prefixes, home.as_deref(), &mut leaked);
-    if leaked {
-        return Err(
-            "the record names a path under the home directory, and the bucket is public; \
-             not uploading it"
-                .to_string(),
-        );
-    }
-    serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())
-}
-
-/// The staleness verdict for a run: which steps must execute, and — for each step that
-/// ends up fresh — the typed reason it can be skipped. A fresh step forced to run by
-/// downstream propagation has no entry in `skip_reasons` (it executed).
-struct Staleness {
-    stale: std::collections::HashSet<String>,
-    skip_reasons: HashMap<String, SkipReason>,
-    /// For a step made stale by a local asset pack or a referenced parameter alone, why:
-    /// `pack '<id>' updated` or `param '<name>' changed`.
-    stale_reasons: HashMap<String, String>,
-    /// Steps whose verdict only their preconditions or an unresolved required parameter
-    /// could give, when not evaluated, and the fresh steps downstream of one. Always empty
-    /// for a run.
-    undecided: std::collections::HashSet<String>,
-    /// Steps in `stale` only because a step upstream of them is, each with the reason it
-    /// would have been skipped otherwise. At its turn in the run such a step is skipped
-    /// with that reason after all when nothing it reads changed (see
-    /// [`upstream_unchanged`]): the steps upstream that ran rewrote their files with the
-    /// same bytes.
-    propagated: HashMap<String, SkipReason>,
-    /// Cached `op_config_hash(step, source_dir)` computed during staleness evaluation so
-    /// the execution loop records `sql_hash` without re-walking child protocol trees.
-    op_config_hashes: std::collections::BTreeMap<String, Option<String>>,
-}
-
-/// Pick the typed skip reason for a step whose preconditions all evaluated fresh: a
-/// `tool` identity check and a `modified_after` clock check are each called out
-/// distinctly from generic ones so the contract records *which* freshness mechanism
-/// decided the skip.
-///
-/// A step carrying both is reported as `tool`: it is the more specific claim — this
-/// named binary is the one it last ran against — and it is the claim a reader is
-/// checking when a tool moves.
-fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
-    if preconditions
-        .iter()
-        .any(|p| matches!(p, Precondition::Tool { .. }))
-    {
-        SkipReason::PreconditionTool
-    } else if preconditions
-        .iter()
-        .any(|p| matches!(p, Precondition::ModifiedAfter { .. }))
-    {
-        SkipReason::PreconditionModifiedAfter
-    } else {
-        SkipReason::PreconditionFresh
-    }
-}
-
-/// Determine which steps are stale and need to execute.
-///
-/// A step is stale if:
-/// - `force` is true (all steps run)
-/// - It's a command step with no `preconditions:` (always re-runs)
-/// - It has no prior state (first run)
-/// - Its prior run failed
-/// - Its configuration changed — a `sql:` file's bytes, an `op:` step's operator
-///   reference plus `with:` block, or a `command:` step's own command line
-/// - Any FILE, DIRECTORY or PATTERN asset it produced, or any such asset it reads
-///   that nothing in the manifest produces, no longer hashes to what it did after
-///   the step's last success — changed, truncated or deleted all count (see
-///   [`produced_artifact_hash`])
-/// - A local asset pack it uses resolves to a different `pack_sha256` than it ran with
-///   (see [`PackPlan::staleness_reason`]); an unpinned rolling pack that is not installed
-///   is not compared, so removing one keeps a clean step clean
-/// - Any REMOTE asset it produces, or reads with no manifest producer, has changed
-///   validator or could not be checked against its prior validator (see
-///   [`remote_freshness`])
-/// - A manifest parameter it references (through `ARC_PARAM_<NAME>`) changed value, was
-///   not recorded at its last run, or was removed from the manifest (see [`param_staleness`])
-/// - An upstream step (via asset graph) is stale (downstream propagation). Such a step
-///   that is otherwise fresh is also kept in `propagated`, and the run skips it after
-///   all if what it reads proves unchanged once its upstream has run (see
-///   [`upstream_unchanged`])
-///
-/// For every step that stays fresh, a typed [`SkipReason`] is recorded so the run
-/// contract can distinguish a hash-clean skip from a precondition-driven one.
-///
-/// `env` is what a precondition is evaluated with. With `None` no precondition is
-/// evaluated and no remote source is probed: a locally clean step that has either, and
-/// each fresh step downstream of one, is put in `undecided` rather than judged. A run
-/// always passes its environment. `resolved_params` carries the run's resolved
-/// `ARC_PARAM_*` values (every manifest parameter for a run, or the available values for
-/// a read-only `would_run` query).
-#[allow(clippy::too_many_arguments)]
-fn compute_staleness(
-    manifest: &Manifest,
-    dir: &Path,
-    source_dir: &Path,
-    state: &dyn StateBackend,
-    asset_graph: &AssetGraph,
-    all_produced: &std::collections::HashSet<String>,
-    force: bool,
-    env: Option<&HashMap<String, String>>,
-    strip_env: &std::collections::BTreeSet<String>,
-    secret_resolver: Option<&crate::secrets::SecretResolver>,
-    resolved_params: &HashMap<String, String>,
-    packs: &PackPlan,
-) -> Result<Staleness> {
-    let mut stale: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut undecided: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut stale_reasons: HashMap<String, String> = HashMap::new();
-
-    if force {
-        // Force mode: everything is stale — nothing is skipped, so no reasons.
-        for step in manifest.top_level_steps() {
-            stale.insert(step.name.clone());
-        }
-        return Ok(Staleness {
-            stale,
-            skip_reasons: HashMap::new(),
-            stale_reasons,
-            undecided,
-            propagated: HashMap::new(),
-            op_config_hashes: std::collections::BTreeMap::new(),
-        });
-    }
-
-    // What each connection a step reaches is, for its config hash.
-    let descriptors = connection_descriptors(manifest, dir);
-
-    // Phase 1: Check each step's own staleness, and note why a fresh step is skippable.
-    // Reasons are provisional until downstream propagation settles (Phase 3).
-    let mut reasons: HashMap<String, SkipReason> = HashMap::new();
-    let mut op_config_hashes: std::collections::BTreeMap<String, Option<String>> =
-        std::collections::BTreeMap::new();
-    for step in manifest.top_level_steps() {
-        // A `command:` step with no `preconditions:` has no skip path at all, so
-        // there is nothing for a hash to decide. This is the one branch that reaches
-        // a verdict without asking `is_hash_stale`, and the verdict it reaches is
-        // STALE: every step that can actually be skipped goes through the artifact
-        // hash below, whatever kind of step it is. That is the invariant this
-        // function is arranged around — a step kind exempt from the hash is a step
-        // that can certify work it did not do.
-        if step.command.is_some() && step.preconditions.is_empty() {
-            stale.insert(step.name.clone());
-            continue;
-        }
-        // A check or measure reads the data as it is now and produces nothing a hash could
-        // certify, so it runs on every run. It produces nothing, so it never makes a later
-        // step stale: a later step is stale only for its own reasons or for an upstream
-        // asset that changed.
-        if step.is_check() || step.is_measure() {
-            stale.insert(step.name.clone());
-            continue;
-        }
-        // An operator whose effect is outside the Protocol, such as a publish into a
-        // lake, runs on every run: whether it may skip depends on where it went last
-        // time and on the run's own flags, which no hash of its inputs records.
-        if always_runs(step) {
-            stale.insert(step.name.clone());
-            continue;
-        }
-
-        // Config staleness (a `sql:` file's bytes, an `op:` step's `with:` block, a
-        // `command:` step's own command line), local artifact staleness (do the bytes
-        // this step is answerable for still hold), and remote asset freshness (conditional
-        // HTTP(S) HEAD or OpenDAL S3 stat against prior recorded validators). A `command:`
-        // step used to reach NONE of these — it returned above on its preconditions alone
-        // — so a precondition-gated one skipped while the artifact it produced was
-        // rewritten underneath it and while its own command line was edited.
-        let mut hash_check = is_hash_stale(
-            manifest,
-            &descriptors,
-            step,
-            dir,
-            source_dir,
-            state,
-            asset_graph,
-            all_produced,
-            env.is_some(),
-            Some(&mut op_config_hashes),
-        )?;
-        let mut param_undecided = false;
-        // Config and outputs hold: a pack or referenced parameter may still have moved.
-        if hash_check != HashCheck::Stale
-            && let Some(prior) = state.get_step_state(&step.name)?
-        {
-            if packs.requires_packs(&step.name)
-                && let Some(reason) = packs.staleness_reason(&step.name, &prior.pack_hash)
-            {
-                hash_check = HashCheck::Stale;
-                stale_reasons.insert(step.name.clone(), reason);
-            } else {
-                match param_staleness(
-                    step,
-                    dir,
-                    &manifest.params,
-                    resolved_params,
-                    &prior.param_hash,
-                ) {
-                    ParamStaleness::Fresh => {}
-                    ParamStaleness::Stale(reason) => {
-                        hash_check = HashCheck::Stale;
-                        stale_reasons.insert(step.name.clone(), reason);
-                    }
-                    ParamStaleness::Undecided => {
-                        param_undecided = true;
-                    }
-                }
-            }
-        }
-
-        if step.preconditions.is_empty() {
-            // No preconditions — hash + remote validators + parameters.
-            match hash_check {
-                HashCheck::Stale => {
-                    stale.insert(step.name.clone());
-                }
-                HashCheck::Undecided => {
-                    undecided.insert(step.name.clone());
-                }
-                HashCheck::Fresh if param_undecided => {
-                    undecided.insert(step.name.clone());
-                }
-                HashCheck::Fresh => {
-                    reasons.insert(step.name.clone(), SkipReason::HashClean);
-                }
-            }
-        } else if let Some(env) = env {
-            // AND: hash AND preconditions must both be fresh to skip.
-            // Pass a `command:` or carried-script step's own declared secrets into its
-            // preconditions while `strip_env` keeps every other declared secret stripped.
-            let step_env_owned = match secret_resolver {
-                Some(resolver) if step_uses_env_secrets(step) => {
-                    Some(env_with_step_secrets(env, &step.secrets, resolver))
-                }
-                _ => None,
-            };
-            let prec_env = step_env_owned.as_ref().unwrap_or(env);
-            let preconditions_fresh = precondition::evaluate_all(
-                &step.preconditions,
-                dir,
-                &step.name,
-                prec_env,
-                strip_env,
-            )?;
-            if hash_check != HashCheck::Fresh || !preconditions_fresh {
-                stale.insert(step.name.clone());
-            } else if param_undecided {
-                undecided.insert(step.name.clone());
-            } else {
-                // Both clean — the precondition kind is the more specific signal.
-                reasons.insert(
-                    step.name.clone(),
-                    precondition_skip_reason(&step.preconditions),
-                );
-            }
-        } else if hash_check == HashCheck::Stale {
-            stale.insert(step.name.clone());
-        } else {
-            // Evaluating a precondition or probing a remote source can run a command,
-            // ask the network or discard a fetch's sidecar, so with no environment
-            // neither runs, and only they could say whether this step would run.
-            undecided.insert(step.name.clone());
-        }
-    }
-
-    // Phase 2: Downstream propagation.
-    let directly_stale: Vec<String> = stale.iter().cloned().collect();
-    let downstream = asset_graph.downstream_steps(&directly_stale);
-    for step_name in downstream {
-        stale.insert(step_name);
-    }
-
-    // Phase 2b: A directly stale `manage-ddl` `rename_table` step (whose `new_name`
-    // differs case-insensitively from `target`) that has previously succeeded has
-    // already consumed its source table; if no earlier directly stale creator is
-    // already rebuilding `target`, pull the last earlier creator of `target` (and
-    // its downstream steps) into `stale` so `target` is rebuilt before the rename
-    // runs again. Provisionally stale (propagated) rename steps and rename steps
-    // that have never succeeded are left alone so unchanged upstream outputs keep
-    // skipping and an intact `target` is not needlessly rebuilt.
-    let mut pulled_any = true;
-    while pulled_any {
-        pulled_any = false;
-        for (step_pos, step) in manifest.top_level_steps().iter().enumerate() {
-            if !stale.contains(&step.name) || reasons.contains_key(&step.name) {
-                continue;
-            }
-            let has_prior_success = state
-                .get_step_state(&step.name)
-                .ok()
-                .flatten()
-                .is_some_and(|prev| !prev.last_success_sql_hash.is_empty());
-            if !has_prior_success {
-                continue;
-            }
-            let Some(sql_rel) = step.sql_file() else {
-                continue;
-            };
-            let Ok(sql_text) = std::fs::read_to_string(dir.join(sql_rel)) else {
-                continue;
-            };
-            let Some(target) = crate::record::manage_ddl_rename_source_from_sql(&sql_text) else {
-                continue;
-            };
-            let target_lower = target.to_lowercase();
-            let already_rebuilding = manifest.top_level_steps()[..step_pos]
-                .iter()
-                .any(|earlier| {
-                    stale.contains(&earlier.name)
-                        && !reasons.contains_key(&earlier.name)
-                        && asset_graph
-                            .steps
-                            .get(&earlier.name)
-                            .is_some_and(|sa| sa.creates.contains(&target_lower))
-                });
-            if already_rebuilding {
-                continue;
-            }
-            if let Some(creator) =
-                manifest.top_level_steps()[..step_pos]
-                    .iter()
-                    .rev()
-                    .find(|earlier| {
-                        asset_graph
-                            .steps
-                            .get(&earlier.name)
-                            .is_some_and(|sa| sa.creates.contains(&target_lower))
-                    })
-            {
-                let creator_name = creator.name.clone();
-                stale.insert(creator_name.clone());
-                stale_reasons
-                    .entry(creator_name.clone())
-                    .or_insert_with(|| {
-                        format!("rebuild '{target}' for rename step '{}'", step.name)
-                    });
-                // Clear any skip reason so Phase 3 treats this creator as directly
-                // stale rather than provisionally skippable via `propagated`.
-                reasons.remove(&creator_name);
-                for ds in asset_graph.downstream_steps(&[creator_name]) {
-                    stale.insert(ds);
-                }
-                pulled_any = true;
-            }
-        }
-    }
-
-    // Phase 3: A fresh step dragged stale by an upstream change executes unless, at its
-    // turn, what it reads from upstream proves unchanged: keep its provisional reason
-    // for that case, and drop it from the skips.
-    let propagated: HashMap<String, SkipReason> = reasons
-        .iter()
-        .filter(|(name, _)| stale.contains(*name))
-        .map(|(name, reason)| (name.clone(), *reason))
-        .collect();
-    reasons.retain(|name, _| !stale.contains(name));
-
-    // A fresh step downstream of an undecided one is undecided too: it runs exactly
-    // when that one does. A step already stale, itself or from upstream, is not.
-    let undecided_roots: Vec<String> = undecided.iter().cloned().collect();
-    undecided.extend(asset_graph.downstream_steps(&undecided_roots));
-    undecided.retain(|name| !stale.contains(name));
-
-    Ok(Staleness {
-        stale,
-        skip_reasons: reasons,
-        stale_reasons,
-        undecided,
-        propagated,
-        op_config_hashes,
-    })
-}
-
-/// Which steps `arc run` would run now, without `--force`, as far as can be said
-/// without running anything: `stale`, the steps it would run, and `undecided`, the
-/// steps only a precondition, a remote freshness probe or an unresolved required
-/// parameter (no value from the CLI, dotenv or a default) could decide, with the fresh
-/// steps downstream of one. Every other step would be skipped.
-///
-/// Runs nothing and writes nothing. The staleness is the run's own, with three
-/// differences. No precondition is evaluated and no remote source is probed, because
-/// either can run a command, ask the network or discard a fetch's sidecar. Parameters
-/// are resolved from available CLI overrides, dotenv files and manifest defaults without
-/// failing on missing required parameters, leaving any hash-clean step that references an
-/// unresolved required parameter undecided. And the state is read from a
-/// [`state::StateSnapshot`], so a Protocol that has never run creates no database here
-/// and reads as every step stale. A run's checks before staleness (the engine, the
-/// extensions, the order of steps) are not made: this says which steps would run, not
-/// whether the run would start.
-pub(crate) struct WouldRun {
-    pub stale: std::collections::HashSet<String>,
-    pub undecided: std::collections::HashSet<String>,
-}
-
-/// [`WouldRun`] for `manifest` in `dir`, on the asset graph its caller built.
-pub(crate) fn would_run(
-    manifest: &Manifest,
-    dir: &Path,
-    asset_graph: &AssetGraph,
-) -> Result<WouldRun> {
-    let packs = PackPlan::build(manifest)?;
-    would_run_with(manifest, dir, asset_graph, &packs, &[])
-}
-
-/// [`would_run`] with the packs already resolved and optional CLI `--param` overrides.
-fn would_run_with(
-    manifest: &Manifest,
-    dir: &Path,
-    asset_graph: &AssetGraph,
-    packs: &PackPlan,
-    cli_params: &[(String, String)],
-) -> Result<WouldRun> {
-    let all_produced = all_produced_assets(asset_graph);
-    let snapshot = state::DuckDbStateBackend::for_protocol(manifest, dir)?.snapshot()?;
-    let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
-    let available_params = resolve_available_params(&manifest.params, &dotenv_vars, cli_params);
-    let no_strip = std::collections::BTreeSet::new();
-    let staleness = compute_staleness(
-        manifest,
-        dir,
-        dir,
-        &snapshot,
-        asset_graph,
-        &all_produced,
-        false,
-        None,
-        &no_strip,
-        None,
-        &available_params,
-        packs,
-    )?;
-    Ok(WouldRun {
-        stale: staleness.stale,
-        undecided: staleness.undecided,
-    })
-}
-
 /// What `arc run --preflight-assets` reports for the Protocol in `dir`: the packs the
 /// steps that would run need (and the steps only a precondition, a remote freshness probe
 /// or an unresolved required parameter could decide), each classed as installed, to
@@ -4274,421 +3533,6 @@ pub(crate) fn check_secrets(
         publish,
         &resolver,
     )
-}
-
-/// Strip `--` line comments and `/* ... */` block comments from SQL while keeping single-
-/// and double-quoted literals intact, so a comment naming `ARC_PARAM_*` does not make a
-/// step depend on that parameter.
-fn strip_sql_comments(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' | b'"' => {
-                let quote = bytes[i];
-                out.push(quote);
-                i += 1;
-                while i < bytes.len() {
-                    out.push(bytes[i]);
-                    if bytes[i] == quote {
-                        i += 1;
-                        if i < bytes.len() && bytes[i] == quote {
-                            out.push(bytes[i]);
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                out.push(b' ');
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                let mut depth = 1usize;
-                i += 2;
-                while i < bytes.len() && depth > 0 {
-                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                out.push(b' ');
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Whether `haystack` contains `needle` bounded on both sides by non-identifier ASCII
-/// characters, so `ARC_PARAM_YEAR` does not match `ARC_PARAM_YEAR_END`.
-fn contains_ident(haystack: &str, needle: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut start = 0;
-    while let Some(rel) = haystack[start..].find(needle) {
-        let at = start + rel;
-        let end = at + needle.len();
-        let before_ok = at == 0 || !is_ident(bytes[at - 1]);
-        let after_ok = end == bytes.len() || !is_ident(bytes[end]);
-        if before_ok && after_ok {
-            return true;
-        }
-        start = at + haystack[at..].chars().next().map_or(1, char::len_utf8);
-    }
-    false
-}
-
-/// Manifest parameter names referenced by `step` via `ARC_PARAM_<NAME_UPPERCASED>`.
-///
-/// Scans comment-stripped SQL for `sql:` steps, the command text for `command:` steps
-/// (consistent with [`command_config_hash`], a parameter read only inside an external
-/// script a precondition-gated command invokes is not detected unless named on the command
-/// line), and the serialised `with:` block for every `op:` step plus `with.script` for
-/// `uv@1`, `bun@1` and `uvr@1` steps. Returns `None` if a source file (`sql:` file, or such a
-/// step's `with.script`) cannot be read, so callers fail closed toward staleness rather than
-/// treating an unreadable source as referencing no parameters.
-fn step_referenced_params(
-    step: &crate::manifest::Step,
-    dir: &Path,
-    manifest_params: &IndexMap<String, Param>,
-) -> Option<std::collections::BTreeSet<String>> {
-    let mut referenced = std::collections::BTreeSet::new();
-    if manifest_params.is_empty() {
-        return Some(referenced);
-    }
-
-    let mut texts: Vec<String> = Vec::new();
-    if let Some(sql) = step.sql_file() {
-        let bytes = std::fs::read(dir.join(sql)).ok()?;
-        texts.push(strip_sql_comments(&String::from_utf8_lossy(&bytes)));
-    } else if let Some(cmd) = &step.command {
-        texts.push(cmd.clone());
-    } else if let Some(op) = &step.op
-        && let Some(with) = &step.with
-    {
-        if let Ok(yaml) = serde_yaml::to_string(with) {
-            texts.push(yaml);
-        }
-        if op
-            .split('@')
-            .next()
-            .is_some_and(operator::pinned_script::runs_a_carried_script)
-            && let Some(script) = with.get("script").and_then(serde_yaml::Value::as_str)
-        {
-            let bytes = std::fs::read(dir.join(script.trim())).ok()?;
-            texts.push(String::from_utf8_lossy(&bytes).into_owned());
-        }
-    }
-
-    for name in manifest_params.keys() {
-        let env_key = format!("ARC_PARAM_{}", name.to_uppercase());
-        if texts.iter().any(|t| contains_ident(t, &env_key)) {
-            referenced.insert(name.clone());
-        }
-    }
-    Some(referenced)
-}
-
-/// Canonical, secret-safe fingerprint of the manifest parameters a step reads:
-/// sorted JSON `{"<param_name>":"<sha256(value)>"}`, or empty when the step reads no
-/// manifest parameters. Raw values are never stored in `_arcform_state`.
-fn param_fingerprint(
-    referenced: &std::collections::BTreeSet<String>,
-    resolved_params: &HashMap<String, String>,
-) -> String {
-    if referenced.is_empty() {
-        return String::new();
-    }
-    let mut map = std::collections::BTreeMap::new();
-    for name in referenced {
-        let env_key = format!("ARC_PARAM_{}", name.to_uppercase());
-        if let Some(value) = resolved_params.get(&env_key) {
-            map.insert(name.as_str(), state::content_hash(value.as_bytes()));
-        }
-    }
-    serde_json::to_string(&map).unwrap_or_default()
-}
-
-/// Parameter fingerprint recorded for `step` after a successful run.
-/// Returns a non-JSON sentinel when the step's source could not be read so the next run
-/// fails closed to stale.
-fn step_param_fingerprint(
-    step: &crate::manifest::Step,
-    dir: &Path,
-    manifest_params: &IndexMap<String, Param>,
-    resolved_params: &HashMap<String, String>,
-) -> String {
-    match step_referenced_params(step, dir, manifest_params) {
-        Some(referenced) => param_fingerprint(&referenced, resolved_params),
-        None => "UNREADABLE".to_string(),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ParamStaleness {
-    Fresh,
-    Stale(String),
-    Undecided,
-}
-
-fn format_param_reason(verb: &str, names: &[&str]) -> String {
-    let quoted = names
-        .iter()
-        .map(|n| format!("'{n}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let noun = if names.len() == 1 { "param" } else { "params" };
-    format!("{noun} {quoted} {verb}")
-}
-
-/// Compare the manifest parameters `step` currently references against the fingerprint
-/// recorded at its last successful run.
-fn param_staleness(
-    step: &crate::manifest::Step,
-    dir: &Path,
-    manifest_params: &IndexMap<String, Param>,
-    resolved_params: &HashMap<String, String>,
-    prior_param_hash: &str,
-) -> ParamStaleness {
-    let prior: std::collections::BTreeMap<String, String> = if prior_param_hash.is_empty() {
-        std::collections::BTreeMap::new()
-    } else {
-        match serde_json::from_str(prior_param_hash) {
-            Ok(map) => map,
-            Err(_) => {
-                return ParamStaleness::Stale(
-                    "recorded parameter state could not be read".to_string(),
-                );
-            }
-        }
-    };
-
-    let Some(referenced) = step_referenced_params(step, dir, manifest_params) else {
-        return ParamStaleness::Stale("step source could not be read for parameters".to_string());
-    };
-
-    let mut changed: Vec<&str> = Vec::new();
-    let mut unrecorded: Vec<&str> = Vec::new();
-    let mut has_unresolved = false;
-
-    for name in &referenced {
-        let env_key = format!("ARC_PARAM_{}", name.to_uppercase());
-        match (prior.get(name), resolved_params.get(&env_key)) {
-            (None, _) => unrecorded.push(name.as_str()),
-            (Some(prev_hash), Some(current_val)) => {
-                if state::content_hash(current_val.as_bytes()) != *prev_hash {
-                    changed.push(name.as_str());
-                }
-            }
-            (Some(_), None) => has_unresolved = true,
-        }
-    }
-
-    let removed: Vec<&str> = prior
-        .keys()
-        .filter(|k| !referenced.contains(*k))
-        .map(String::as_str)
-        .collect();
-
-    if !changed.is_empty() {
-        ParamStaleness::Stale(format_param_reason("changed", &changed))
-    } else if !unrecorded.is_empty() {
-        ParamStaleness::Stale(format_param_reason(
-            "not recorded at the step's last run",
-            &unrecorded,
-        ))
-    } else if !removed.is_empty() {
-        ParamStaleness::Stale(format_param_reason("removed", &removed))
-    } else if has_unresolved {
-        ParamStaleness::Undecided
-    } else {
-        ParamStaleness::Fresh
-    }
-}
-
-/// Staleness hash for a `command:` step: its command line, exactly as written.
-///
-/// The counterpart of a `sql:` step's file hash and an `op:` step's
-/// [`op_config_hash`], stored in the same state column, and it closes the same hole
-/// on the third step kind: a precondition-gated command step whose command line was
-/// edited used to skip, because nothing about a command step reached the config hash
-/// at all — `run` recorded an empty string for it and `compute_staleness` returned
-/// before `is_hash_stale` was ever called.
-///
-/// It hashes the command TEXT, not what the command reads. A shell line that reaches
-/// a script file (`bash scripts/fetch.sh`) is unchanged by editing that script, and
-/// nothing here can see inside it; what covers that case is the step's produced
-/// artifacts, hashed by [`produced_artifact_hash`].
-///
-/// **The first run after this landed re-runs every precondition-gated command step
-/// once.** Prior state recorded `sql_hash = ""` for a command step, which no command
-/// line hashes to, so the comparison below reads as changed. That reseeds toward
-/// re-running rather than toward skipping, which is the safe direction, and it
-/// happens once per step.
-fn command_config_hash(step: &crate::manifest::Step) -> String {
-    let cmd = step.command.as_deref().unwrap_or_default();
-    if step.secrets.is_empty() {
-        return state::content_hash(cmd.as_bytes());
-    }
-    let mut bytes = cmd.as_bytes().to_vec();
-    bytes.extend_from_slice(b"\n\x1fsecrets\n");
-    bytes.extend_from_slice(step.secrets.join("\n").as_bytes());
-    state::content_hash(&bytes)
-}
-
-/// Each connection's non-secret settings, as a run records them: from the manifest, and
-/// for the connection a top-level `engine:` implies, from the `dotenv:` files and the
-/// process environment. Builds the prelude only to read its descriptors: nothing is
-/// refused, attached or started.
-fn connection_descriptors(
-    manifest: &Manifest,
-    dir: &Path,
-) -> Vec<crate::connection::ConnectionDescriptor> {
-    use crate::connection::{PreludeMode, PreludeOptions, connection_prelude};
-    if manifest.connections.is_empty() && crate::introspect::engine_is_duckdb(&manifest.engine) {
-        return Vec::new();
-    }
-    let dotenv = load_dotenv_files(dir, &manifest.dotenv);
-    connection_prelude(
-        manifest,
-        dir,
-        &connection_lookup(&dotenv),
-        &PreludeOptions {
-            mode: PreludeMode::BestEffort,
-            force_read_only: false,
-            include_install: false,
-            statically_linked: Default::default(),
-            installed_extensions: None,
-        },
-    )
-    .map(|prelude| prelude.descriptors)
-    .unwrap_or_default()
-}
-
-/// The connections `step` reaches: the one its query runs on, and each whose tables or
-/// database file its SQL names, in `descriptors` order.
-fn step_connections<'a>(
-    manifest: &Manifest,
-    step: &crate::manifest::Step,
-    assets: Option<&StepAssets>,
-    descriptors: &'a [crate::connection::ConnectionDescriptor],
-) -> Vec<&'a crate::connection::ConnectionDescriptor> {
-    use crate::connection::ConnectionAssetTarget;
-    let mut names = std::collections::BTreeSet::new();
-    if let Some((alias, _)) = crate::connection::resolved_step_connection(manifest, step) {
-        names.insert(alias.to_ascii_lowercase());
-    }
-    if let Some(assets) = assets {
-        for (alias, target) in crate::connection::connection_catalog(manifest) {
-            let named = assets.reads.iter().chain(&assets.produces).any(|name| {
-                name.strip_prefix(alias.as_str())
-                    .is_some_and(|rest| rest.starts_with('.') || rest.starts_with(':'))
-                    || matches!(&target, ConnectionAssetTarget::LocalFile(path)
-                        if path.to_lowercase() == *name)
-            });
-            if named {
-                names.insert(alias);
-            }
-        }
-    }
-    descriptors
-        .iter()
-        .filter(|d| names.contains(&d.name.to_ascii_lowercase()))
-        .collect()
-}
-
-/// Staleness hash for a `sql:` step: its file's bytes, and for a step that reaches a
-/// connection, that connection's non-secret settings too, so pointing a connection at
-/// another host or database re-runs the steps that use it. A step that reaches none hashes
-/// its bytes alone, as every step did before connections, so its recorded hash still holds.
-///
-/// For a step that reaches a connection, the `sql_hash` kept in the run state therefore
-/// differs, on purpose, from the run record's `sql.sql_hash`: the record's is the file's
-/// bytes alone, which says what SQL ran; this one also says where it ran, which is what
-/// decides whether the step must run again.
-fn sql_config_hash(
-    manifest: &Manifest,
-    step: &crate::manifest::Step,
-    content: &[u8],
-    assets: Option<&StepAssets>,
-    descriptors: &[crate::connection::ConnectionDescriptor],
-) -> String {
-    let used = step_connections(manifest, step, assets, descriptors);
-    if used.is_empty() && step.secrets.is_empty() {
-        return state::content_hash(content);
-    }
-    let mut bytes = content.to_vec();
-    if !used.is_empty() {
-        bytes.extend_from_slice(b"\n\x1fconnections\n");
-        bytes.extend_from_slice(&serde_json::to_vec(&used).unwrap_or_default());
-    }
-    if !step.secrets.is_empty() {
-        // Hash only declared secret names and non-secret manifest metadata, never secret values.
-        let decls: Vec<(&str, Option<&crate::secrets::ServiceSecret>)> = step
-            .secrets
-            .iter()
-            .map(|name| (name.as_str(), manifest.secrets.get(name)))
-            .collect();
-        bytes.extend_from_slice(b"\n\x1fsecrets\n");
-        bytes.extend_from_slice(&serde_json::to_vec(&decls).unwrap_or_default());
-    }
-    state::content_hash(&bytes)
-}
-
-/// Whether `step` reads or writes a table on a connection to another database. arc can
-/// ask such a database nothing about whether its data changed, so the step never skips.
-fn reaches_remote_connection(step_assets: Option<&StepAssets>) -> bool {
-    step_assets.is_some_and(|assets| {
-        assets.reads.iter().chain(&assets.produces).any(|name| {
-            assets.declared_kind.get(name) == Some(&AssetKind::Remote) && !name.contains("://")
-        })
-    })
-}
-
-/// Staleness hash for an `op:` step: the operator reference, its serialized `with:`
-/// config, and any [`operator::ExtraConfigHash::Digest`] resolved against `source_dir`.
-/// Returns `None` when the operator reports [`operator::ExtraConfigHash::AlwaysStale`],
-/// forcing unconditional staleness.
-fn op_config_hash(step: &crate::manifest::Step, source_dir: &Path) -> Option<String> {
-    let op = step.op.as_deref()?;
-    let resolved = operator::resolve(op).ok()?;
-    let with_val = step.with.as_ref().unwrap_or(&serde_yaml::Value::Null);
-    let with = step
-        .with
-        .as_ref()
-        .and_then(|v| serde_yaml::to_string(v).ok())
-        .unwrap_or_default();
-    let mut base = format!("{op}\n{with}");
-    if !step.secrets.is_empty() {
-        base.push_str("\n\x1fsecrets\n");
-        base.push_str(&step.secrets.join("\n"));
-    }
-    match resolved.extra_config_hash(with_val, source_dir) {
-        operator::ExtraConfigHash::AlwaysStale => None,
-        operator::ExtraConfigHash::Digest(d) => {
-            base.push('\n');
-            base.push_str(&d);
-            Some(state::content_hash(base.as_bytes()))
-        }
-        operator::ExtraConfigHash::None => Some(state::content_hash(base.as_bytes())),
-    }
 }
 
 /// Parse `--param KEY=VALUE` flags into (key, value) pairs.
@@ -4955,199 +3799,6 @@ fn stage_inputs_inner(
     Ok(())
 }
 
-/// Outcome of checking a step's config hash, local artifacts and remote validators.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HashCheck {
-    /// Config, local artifacts and remote validators all match the prior successful run.
-    Fresh,
-    /// At least one input, output, config or remote validator changed or could not be
-    /// certified.
-    Stale,
-    /// Config and local artifacts match and prior remote validators exist, but network
-    /// probing is disabled (`allow_network == false`, i.e. read-only `would_run`).
-    Undecided,
-}
-
-/// Check whether a step's config hash, local artifacts or remote assets have changed since
-/// its last successful run.
-///
-/// Returns [`HashCheck::Stale`] if: no prior state (for `sql:`/`op:`), prior failure,
-/// config hash mismatch, missing SQL file, **the step's [`produced_artifact_hash`] no
-/// longer matches what was recorded at its last success**, or **any remote asset it reads
-/// or produces changed or offered no certifiable validator** (see [`remote_freshness`]).
-///
-/// The config-hash checks alone can only answer "would the same inputs produce the
-/// same outputs" — never "do the outputs still hold." An asset-centric engine has to
-/// ask the second question too, from the assets themselves, or a corrupted artifact
-/// with an unchanged SQL/op config looks identical to a genuinely fresh one.
-#[allow(clippy::too_many_arguments)]
-fn is_hash_stale(
-    manifest: &Manifest,
-    descriptors: &[crate::connection::ConnectionDescriptor],
-    step: &crate::manifest::Step,
-    dir: &Path,
-    source_dir: &Path,
-    state: &dyn StateBackend,
-    asset_graph: &AssetGraph,
-    all_produced: &std::collections::HashSet<String>,
-    allow_network: bool,
-    op_config_hashes: Option<&mut std::collections::BTreeMap<String, Option<String>>>,
-) -> Result<HashCheck> {
-    let prior = state.get_step_state(&step.name)?;
-
-    match prior {
-        // Never run under this state store. For a `sql:` or `op:` step that is
-        // staleness outright: there is no baseline, so nothing can be certified.
-        // A `command:` step is left to its `preconditions:`, which is what it did
-        // before any of this and is the behaviour those preconditions are for — the
-        // shape is a fetch whose output is already on disk from an earlier checkout,
-        // and forcing it stale here would re-download on the first run in every
-        // fresh clone. The cost is that such a step's artifact hash is not baselined
-        // until it has run once; until then its bytes are covered by whatever reads
-        // them, not by it.
-        None => Ok(if step.command.is_none() {
-            HashCheck::Stale
-        } else {
-            HashCheck::Fresh
-        }),
-        Some(prior_state) => {
-            if prior_state.status == StepStatus::Failed {
-                return Ok(HashCheck::Stale); // Previously failed.
-            }
-
-            let config_stale = if let Some(op) = step.op.as_deref() {
-                // Op step — config hash (operator ref + serialized `with:` + extra config hash).
-                // `None` (`AlwaysStale`) forces unconditional staleness.
-                let hash = op_config_hash(step, source_dir);
-                let stale = hash.as_ref().is_none_or(|h| h != &prior_state.sql_hash);
-                if let Some(cache) = op_config_hashes {
-                    cache.insert(step.name.clone(), hash);
-                }
-                let with = step.with.as_ref().unwrap_or(&serde_yaml::Value::Null);
-                stale
-                    || operator::resolve(op)
-                        .is_ok_and(|o| o.stale_for_inputs(with, dir, &manifest.inputs))
-            } else if step.command.is_some() {
-                // Command step — the command line itself. See `command_config_hash`
-                // for why the first run after this landed re-runs each one once.
-                command_config_hash(step) != prior_state.sql_hash
-            } else if let Some(sql) = step.sql_file() {
-                let sql_path = dir.join(sql);
-                if sql_path.exists() {
-                    let content = std::fs::read(&sql_path).map_err(|e| Error::FileRead {
-                        path: sql_path.clone(),
-                        source: e,
-                    })?;
-                    sql_config_hash(
-                        manifest,
-                        step,
-                        &content,
-                        asset_graph.steps.get(&step.name),
-                        descriptors,
-                    ) != prior_state.sql_hash
-                } else {
-                    true // File missing — will error during execution.
-                }
-            } else {
-                false // Neither sql:, op: nor command: — validation rejects this.
-            };
-
-            if config_stale || reaches_remote_connection(asset_graph.steps.get(&step.name)) {
-                return Ok(HashCheck::Stale);
-            }
-
-            // Config is unchanged — now ask whether the local assets this step is
-            // answerable for still hold. This is the check that catches a produced
-            // file being edited, truncated or deleted underneath an unchanged
-            // manifest, which config hashing alone structurally cannot see.
-            match produced_artifact_hash(
-                step,
-                dir,
-                asset_graph,
-                all_produced,
-                Unreadable::for_step(step),
-            ) {
-                None => return Ok(HashCheck::Stale),
-                Some(current_artifact_hash)
-                    if current_artifact_hash != prior_state.artifact_hash =>
-                {
-                    return Ok(HashCheck::Stale);
-                }
-                Some(_) => {}
-            }
-
-            // Config and local artifacts hold — now check any remote assets this step
-            // reads or produces against their recorded validators.
-            let remote = step_remote_assets(step, asset_graph, all_produced);
-            match remote_freshness::check_step_remote_freshness(
-                &remote,
-                &prior_state.remote_state,
-                allow_network,
-            ) {
-                remote_freshness::RemoteFreshness::Fresh => Ok(HashCheck::Fresh),
-                remote_freshness::RemoteFreshness::Stale => Ok(HashCheck::Stale),
-                remote_freshness::RemoteFreshness::Undecided => Ok(HashCheck::Undecided),
-            }
-        }
-    }
-}
-
-/// Whether `step` has a skip path at all (false for un-gated command steps, checks,
-/// measures, and `always_runs` operators). Used to avoid probing remote assets for steps
-/// that always execute regardless of validators.
-fn step_can_skip(step: &crate::manifest::Step) -> bool {
-    !(step.is_check()
-        || step.is_measure()
-        || always_runs(step)
-        || (step.command.is_some() && step.preconditions.is_empty()))
-}
-
-/// Every asset name produced by any step in the manifest — the global "who owns this"
-/// set `produced_artifact_hash` consults to tell a file a step reads directly with no
-/// producer (an external input) apart from one produced upstream (already covered by
-/// that producer's own staleness plus downstream propagation).
-fn all_produced_assets(asset_graph: &AssetGraph) -> std::collections::HashSet<String> {
-    asset_graph
-        .steps
-        .values()
-        .flat_map(|sa| sa.produces.iter().cloned())
-        .collect()
-}
-
-/// Whether `step` is an operator that runs on every run (`Operator::always_runs_for`).
-fn always_runs(step: &crate::manifest::Step) -> bool {
-    let with = step.with.as_ref().unwrap_or(&serde_yaml::Value::Null);
-    step.op
-        .as_deref()
-        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.always_runs_for(with)))
-}
-
-/// The remote assets that decide whether `step` is up to date, without the outputs of
-/// an operator whose addresses say nothing of what they hold
-/// (`Operator::outputs_have_validators`).
-fn step_remote_assets(
-    step: &crate::manifest::Step,
-    asset_graph: &AssetGraph,
-    all_produced: &std::collections::HashSet<String>,
-) -> remote_freshness::StepRemoteAssets {
-    use remote_freshness::StepRemoteAssets;
-
-    let remote =
-        remote_freshness::step_remote_assets(asset_graph.steps.get(&step.name), all_produced);
-    let blind = step
-        .op
-        .as_deref()
-        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| !o.outputs_have_validators()));
-    match remote {
-        StepRemoteAssets::Urls { reads, .. } if blind && reads.is_empty() => StepRemoteAssets::None,
-        StepRemoteAssets::Urls { reads, .. } if blind => StepRemoteAssets::Urls {
-            reads,
-            produces: Vec::new(),
-        },
-        remote => remote,
-    }
-}
-
 /// Whether `step` is a publishing operator (`Operator::publishes`).
 fn step_publishes(step: &crate::manifest::Step) -> bool {
     step.op
@@ -5280,771 +3931,6 @@ fn ready_output_folder(
     crate::owned_folder::make_ready(dir, &step.name, &folder)
         .map(Some)
         .map_err(failed)
-}
-
-/// Hash a single disk-backed asset (`File`, `Directory`, or `Pattern`) using the shared
-/// local path / glob resolution rules. Returns `None` when the asset cannot be resolved
-/// or read.
-fn hash_asset_on_disk(
-    dir: &Path,
-    raw: &str,
-    kind: AssetKind,
-    home: Option<&str>,
-    expand_tilde: bool,
-) -> Option<String> {
-    match kind {
-        AssetKind::Directory => resolve_local_asset_path(dir, raw, home, expand_tilde)
-            .and_then(|full| state::hash_directory_contents(&full)),
-        AssetKind::Pattern => hash_pattern_matches_with_home(dir, raw, home, expand_tilde),
-        _ => resolve_local_asset_path(dir, raw, home, expand_tilde)
-            .and_then(|full| std::fs::read(&full).ok())
-            .map(|b| state::content_hash(&b)),
-    }
-}
-
-/// [`hash_asset_on_disk`] for the asset `step` knows as `name`, over the files the step
-/// uses: an operator that leaves out the hidden files a pattern of its own matches is not
-/// made stale by one.
-fn hash_asset_for_step(
-    step: &crate::manifest::Step,
-    name: &str,
-    dir: &Path,
-    raw: &str,
-    kind: AssetKind,
-    home: Option<&str>,
-    expand_tilde: bool,
-) -> Option<String> {
-    let skips_hidden = kind == AssetKind::Pattern
-        && step.op.as_deref().is_some_and(|op| {
-            let with = step.with.as_ref().unwrap_or(&serde_yaml::Value::Null);
-            operator::resolve(op).is_ok_and(|op| op.skips_hidden_matches(with, name))
-        });
-    if skips_hidden {
-        hash_pattern_files(dir, raw, home, expand_tilde, true)
-    } else {
-        hash_asset_on_disk(dir, raw, kind, home, expand_tilde)
-    }
-}
-
-/// Every `produces:` name (raw, case-preserved) this step declares that cannot
-/// currently be read as a file. Checked right after the step "succeeds," so this
-/// names a real gap between the manifest's claim and what the step's own work
-/// (SQL/op/command) actually did — probe6's shape: `produces: [build/REGISTRANT.tsv]`
-/// declared, the step's SQL writes `build/registrant.tsv` instead, and
-/// `is_hash_stale` now correctly forces this step to keep re-running rather than
-/// silently certifying success (see `produced_artifact_hash`) — but re-running
-/// forever is a safe outcome, not a legible one. A run that exits 0 while the asset
-/// graph asserts a file is produced and nothing is on disk needs to say so.
-fn missing_declared_produces(
-    step: &crate::manifest::Step,
-    dir: &Path,
-    asset_graph: &AssetGraph,
-) -> Vec<String> {
-    let Some(assets) = asset_graph.steps.get(&step.name) else {
-        return Vec::new();
-    };
-    let home = process_home_dir();
-    let expand_tilde = step_expands_tilde(step);
-    assets
-        .produces
-        .iter()
-        .filter(|n| is_hashable_kind(assets, n))
-        .filter_map(|lowered| {
-            let raw = match assets.declared_case.get(lowered) {
-                Some(raws) if raws.len() == 1 => raws.iter().next().unwrap().as_str(),
-                _ => lowered.as_str(),
-            };
-            let is_missing = hash_asset_on_disk(
-                dir,
-                raw,
-                declared_kind_of(assets, lowered),
-                home.as_deref(),
-                expand_tilde,
-            )
-            .is_none();
-            is_missing.then(|| raw.to_string())
-        })
-        .collect()
-}
-
-/// Whether `assets.declared_kind` marks `name` as something [`produced_artifact_hash`]
-/// hashes at all. Delegates to [`kind_is_hashed`] so the answer is decided in one
-/// place; see that function for which kinds are hashed and why. Defaults to `File`
-/// for a name with no kind entry — every current insertion site populates one, so
-/// this is a defensive fallback, not a real path; it fails SAFE rather than
-/// silently, since a File-shaped read of an actual directory errors and forces
-/// staleness, never quietly skips the way an `is_dir()` opt-out did.
-fn is_hashable_kind(assets: &StepAssets, name: &str) -> bool {
-    kind_is_hashed(declared_kind_of(assets, name))
-}
-
-/// Whether the staleness path hashes an asset of this kind, decided by an exhaustive
-/// match so a new [`AssetKind`] variant cannot arrive without someone answering the
-/// question for it. That is the check the shapes in this file kept getting caught
-/// by: each one was a name that reached the staleness path carrying a kind nothing
-/// hashed, and each was found by measuring a live manifest rather than by anything
-/// in the tree.
-///
-/// - `File` — its bytes.
-/// - `Directory` — a manifest of its contents, via
-///   [`crate::state::hash_directory_contents`].
-/// - `Pattern` — a manifest of the files it currently matches, via
-///   [`hash_pattern_matches`]. The kind is NOT reclassified as a file: a glob is
-///   still not a path, and asking `fs::read` for one errors. What is hashed is what
-///   the pattern RESOLVES to, which is the set the reading step actually consumes.
-/// - `Table` — not hashed. It is not a filesystem path at all, so there are no bytes
-///   to read; staleness comes from the producing step's own config hash and
-///   downstream propagation.
-/// - `Remote` — not hashed from disk, and never reported missing: arc does not read a
-///   URL from disk. Freshness is checked against the source via [`remote_freshness`]
-///   (`ETag`/`Last-Modified` for HTTP(S), OpenDAL `stat()` ETag for S3), and a step keeps
-///   rerunning whenever no validator can be obtained.
-fn kind_is_hashed(kind: AssetKind) -> bool {
-    match kind {
-        AssetKind::File | AssetKind::Directory | AssetKind::Pattern => true,
-        AssetKind::Table | AssetKind::Remote => false,
-    }
-}
-
-/// `assets.declared_kind.get(name)`, defaulting to `File` — the one place both
-/// `is_hashable_kind` and `produced_artifact_hash` resolve a name's kind, so the
-/// defensive default can never drift between the two call sites.
-fn declared_kind_of(assets: &StepAssets, name: &str) -> AssetKind {
-    assets
-        .declared_kind
-        .get(name)
-        .copied()
-        .unwrap_or(AssetKind::File)
-}
-
-/// What an asset the staleness path cannot read right now means for the step that
-/// declared it. The two answers are genuinely different questions, so they are named
-/// rather than left as a bool at the call site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Unreadable {
-    /// **Withhold the whole hash**, which forces the step stale unconditionally
-    /// rather than comparing anything. A `sql:` or `op:` step's produced set is
-    /// derived from the SQL parser or the operator's own typed config, so arc knows
-    /// what the step's work was supposed to write; a declared name it cannot read is
-    /// the step's work and its declaration disagreeing, and an absence must never be
-    /// folded into a comparable string where it can read as "unchanged" against a
-    /// prior absence.
-    WithholdsTheHash,
-    /// **Leave the name out of the hash** and hash the rest.
-    ///
-    /// A `command:` step is opaque — arc cannot see what the command wrote, and a
-    /// `produces:` name with no file behind it is the shipped ordering-token
-    /// convention rather than a defect. EVERY precondition-gated command step in this
-    /// repository's `examples/` declares one, and withholding the hash for those would
-    /// turn every one into an unconditional re-run of a fetch the precondition exists
-    /// to avoid. That claim is counted rather than asserted, by
-    /// `tests::step_kinds::every_precondition_gated_command_step_in_the_examples_declares_an_ordering_token`.
-    ///
-    /// This does not hand back "unchanged" for free. The SET of readable names is
-    /// itself part of the hashed buffer — each entry writes its own name beside its
-    /// digest — so an artifact that WAS readable and has since been deleted drops out
-    /// and moves the digest. What stays silent is only a name that has never once
-    /// been readable, and `run` reports that on stderr the first time the step
-    /// executes, through [`missing_declared_produces`].
-    LeavesTheNameOut,
-}
-
-impl Unreadable {
-    /// The policy this step's kind is held to. One place, so the two call sites —
-    /// the staleness check and the baseline `run` records after a success — cannot
-    /// drift into comparing hashes built under different rules.
-    fn for_step(step: &crate::manifest::Step) -> Self {
-        if step.command.is_some() {
-            Unreadable::LeavesTheNameOut
-        } else {
-            Unreadable::WithholdsTheHash
-        }
-    }
-}
-
-/// A content hash over every regular file `pattern` currently matches under `base`,
-/// as a sorted manifest of relative path plus digest — the same shape (and for the
-/// same reason) as [`crate::state::hash_directory_contents`]. What a glob names is a
-/// SET, so a member's bytes changing, a member disappearing and a member arriving all
-/// have to move the digest, and only sorting makes that independent of readdir order.
-///
-/// **This is where the staleness path stopped asking.** A glob is not a
-/// path and is not classified as one — that reading was tried and it made a shipping
-/// manifest refuse to run, because `fs::read("build/src/*.csv")` errors and an error
-/// forces staleness forever. But "not a path" was being read as "not hashable", and
-/// the two are different: a pattern resolves, and what it resolves to is exactly the
-/// bytes the reading step consumes. `read_csv('build/gleif_src/*.csv', ...)` is the
-/// live shape — the glob is the only declaration in that protocol that names the
-/// fetched bytes at all, so with the pattern unhashed nothing at either end hashed
-/// them and appending to, truncating or deleting the CSV each left the reading step
-/// `[skip: hash_clean]` at exit 0.
-///
-/// Returns `Some(hash of the empty set)` whenever the walk completes and finds
-/// nothing — including when the tree the pattern points into is not there at all. A
-/// pattern claims nothing exists, so the empty set is a legitimate value of it, and
-/// that is the whole difference from a declared FILE name, whose absence is a failure
-/// to find the one thing it named. The empty set still hashes differently from any
-/// non-empty one, so deleting the last file a pattern matched reads as changed either
-/// way — which is the case that matters.
-///
-/// Returns `None` — undetermined, so the caller forces staleness — only when a
-/// directory that exists and has to be enumerated cannot be read.
-#[cfg(test)]
-fn hash_pattern_matches(base: &Path, pattern: &str) -> Option<String> {
-    hash_pattern_matches_with_home(base, pattern, None, false)
-}
-
-fn hash_pattern_matches_with_home(
-    base: &Path,
-    pattern: &str,
-    home: Option<&str>,
-    expand_tilde: bool,
-) -> Option<String> {
-    hash_pattern_files(base, pattern, home, expand_tilde, false)
-}
-
-/// [`hash_pattern_matches_with_home`], over the files [`drop_hidden_matches`] keeps when
-/// `skip_hidden` is set.
-fn hash_pattern_files(
-    base: &Path,
-    pattern: &str,
-    home: Option<&str>,
-    expand_tilde: bool,
-    skip_hidden: bool,
-) -> Option<String> {
-    // When `expand_tilde` is true (SQL and `command:` steps), a leading `~/` (or `~\`)
-    // roots the walk at `home`; bare `~`, `~name`, or an unset/empty home returns `None`
-    // so it is treated as unreadable rather than settling over an empty match set. An
-    // absolute pattern is rooted at `/`; a relative one at the protocol directory.
-    let (root, pattern_rest) = if expand_tilde && pattern.starts_with('~') {
-        match (
-            pattern
-                .strip_prefix("~/")
-                .or_else(|| pattern.strip_prefix("~\\")),
-            home.filter(|h| !h.is_empty()),
-        ) {
-            (Some(rest), Some(home)) => (PathBuf::from(home), rest),
-            _ => return None,
-        }
-    } else if pattern.starts_with('/') {
-        (PathBuf::from("/"), pattern)
-    } else {
-        (base.to_path_buf(), pattern)
-    };
-    let components: Vec<&str> = pattern_rest
-        .split(['/', '\\'])
-        .filter(|c| !c.is_empty() && *c != ".")
-        .collect();
-    if components.is_empty() {
-        return None;
-    }
-
-    let mut matches: Vec<PathBuf> = Vec::new();
-    expand_pattern(&root, &components, &mut matches)?;
-    if skip_hidden {
-        drop_hidden_matches(&root, &components, &mut matches);
-    }
-    matches.sort();
-    matches.dedup();
-
-    let mut buf = String::new();
-    for path in &matches {
-        let rel = path
-            .strip_prefix(&root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace(std::path::MAIN_SEPARATOR, "/");
-        let bytes = std::fs::read(path).ok()?;
-        buf.push_str(&rel);
-        buf.push('\u{1f}'); // unit separator — same guard produced_artifact_hash uses
-        buf.push_str(&state::content_hash(&bytes));
-        buf.push('\n');
-    }
-    Some(state::content_hash(buf.as_bytes()))
-}
-
-/// Collect every regular file under `current` that matches the remaining glob
-/// `components`, one path component at a time.
-///
-/// Walking component-wise rather than listing the whole tree and matching relative
-/// paths is what keeps the cost proportional to the pattern: a literal component is a
-/// `join` with no directory read at all, so `build/gleif_src/*.csv` reads exactly one
-/// directory.
-///
-/// `None` propagates the one thing that is not an answer: a directory that had to be
-/// enumerated and could not be read.
-pub(crate) fn expand_pattern(
-    current: &Path,
-    components: &[&str],
-    out: &mut Vec<PathBuf>,
-) -> Option<()> {
-    let Some((head, rest)) = components.split_first() else {
-        // Every component consumed. A directory is not a match: what is hashed is
-        // files, and a directory that a pattern lands on is covered by whichever
-        // pattern or Directory-kind declaration names its contents.
-        if current.is_file() {
-            out.push(current.to_path_buf());
-        }
-        return Some(());
-    };
-
-    // `**` spans zero or more path segments, which is two cases: consume nothing and
-    // match the rest here, or consume exactly one segment and try again from there.
-    if *head == "**" {
-        expand_pattern(current, rest, out)?;
-        for entry in std::fs::read_dir(current).ok()? {
-            let entry = entry.ok()?;
-            let path = entry.path();
-            let is_dir = entry.file_type().ok()?.is_dir();
-            // One segment consumed by `**`, `rest` matched against the child. A
-            // child that is not a directory can only be the match itself, never
-            // something to look inside — descending into it would ask `read_dir`
-            // for a file and turn a plain non-match into `None`.
-            if rest.is_empty() || is_dir {
-                expand_pattern(&path, rest, out)?;
-            }
-            if is_dir {
-                // ...or `**` keeps going down.
-                expand_pattern(&path, components, out)?;
-            }
-        }
-        return Some(());
-    }
-
-    // A literal component names one child, so nothing has to be enumerated for it.
-    if !head.contains(['*', '?', '[']) {
-        let child = current.join(head);
-        if rest.is_empty() {
-            // The last component: a file here is the match, and anything else —
-            // a directory, or nothing at all — is a plain non-match. The parent
-            // was enumerated to get here, so this is an answer.
-            if child.is_file() {
-                out.push(child);
-            }
-            return Some(());
-        }
-        if child.is_dir() {
-            return expand_pattern(&child, rest, out);
-        }
-        // A literal path the pattern would look inside that is not a directory —
-        // absent, or there and not a directory — has provably nothing under it,
-        // so the match set is empty. That is an ANSWER, and it is where a
-        // pattern differs from a declared file name: a file name claims one
-        // thing exists and its absence is a failure to find it, while a pattern
-        // claims nothing at all and the empty set is a legitimate value of it.
-        // Reading this as undetermined instead forces the reading step stale on
-        // every run for as long as the tree is absent, which is the regression
-        // `test_sql_introspected_glob_does_not_force_perpetual_staleness` pins.
-        return Some(());
-    }
-
-    for entry in std::fs::read_dir(current).ok()? {
-        let entry = entry.ok()?;
-        let name = entry.file_name();
-        if !component_matches(head, &name.to_string_lossy()) {
-            continue;
-        }
-        // Same as `**`: an enumerated entry that is not a directory cannot be
-        // descended into, and not matching is an answer rather than a failure.
-        if rest.is_empty() || entry.file_type().ok()?.is_dir() {
-            expand_pattern(&entry.path(), rest, out)?;
-        }
-    }
-    Some(())
-}
-
-/// Drop from `found`, which [`expand_pattern`] matched under `root`, each file that is
-/// hidden or in a hidden folder (its name starts with `.`), unless a component of the
-/// pattern starts with `.` itself.
-pub(crate) fn drop_hidden_matches(root: &Path, components: &[&str], found: &mut Vec<PathBuf>) {
-    if components.iter().any(|c| c.starts_with('.')) {
-        return;
-    }
-    found.retain(|path| {
-        !path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .iter()
-            .any(|part| part.to_string_lossy().starts_with('.'))
-    });
-}
-
-/// Whether one path component matches one glob component: `*` (any run of characters
-/// within the component, never across a separator), `?` (exactly one character), and
-/// `[abc]` / `[a-z]` / `[!abc]` character classes. An unclosed `[` is a literal
-/// bracket.
-pub(crate) fn component_matches(pattern: &str, name: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let n: Vec<char> = name.chars().collect();
-    glob_match(&p, &n)
-}
-
-fn glob_match(p: &[char], n: &[char]) -> bool {
-    match p.first() {
-        None => n.is_empty(),
-        Some('*') => (0..=n.len()).any(|i| glob_match(&p[1..], &n[i..])),
-        Some('?') => !n.is_empty() && glob_match(&p[1..], &n[1..]),
-        Some('[') => {
-            let close = p.iter().skip(1).position(|c| *c == ']').map(|i| i + 1);
-            match close {
-                // `[]` and `[` with no closer carry no class, so the bracket is a
-                // literal character like any other.
-                Some(close) if close > 1 => {
-                    if n.is_empty() {
-                        return false;
-                    }
-                    let body = &p[1..close];
-                    let (negated, body) = match body.first() {
-                        Some('!') | Some('^') => (true, &body[1..]),
-                        _ => (false, body),
-                    };
-                    let mut hit = false;
-                    let mut i = 0;
-                    while i < body.len() {
-                        if i + 2 < body.len() && body[i + 1] == '-' {
-                            if body[i] <= n[0] && n[0] <= body[i + 2] {
-                                hit = true;
-                            }
-                            i += 3;
-                        } else {
-                            if body[i] == n[0] {
-                                hit = true;
-                            }
-                            i += 1;
-                        }
-                    }
-                    hit != negated && glob_match(&p[close + 1..], &n[1..])
-                }
-                _ => !n.is_empty() && n[0] == '[' && glob_match(&p[1..], &n[1..]),
-            }
-        }
-        Some(c) => !n.is_empty() && n[0] == *c && glob_match(&p[1..], &n[1..]),
-    }
-}
-
-/// A combined content hash over every asset a step is answerable for that is
-/// actually backed by bytes on disk — `File` and `Directory` kinds, per
-/// `declared_kind`: what it produces, plus what it reads directly that nothing in
-/// the manifest produces (an external input — the shape of a file a `command:` step
-/// writes before a typed step owns it). `Table` and `Pattern` never
-/// participate — a table is left to the existing config-hash and
-/// downstream-propagation machinery, and a pattern's staleness comes from what
-/// produces the matches, not from the pattern string itself. This only ever adds
-/// file-backed bytes to the staleness question, never subtracts from it.
-///
-/// Resolves each name through [`crate::asset::StepAssets::declared_case`] — the RAW,
-/// exactly-as-declared spelling carried alongside the lowercased graph node — and
-/// joins that directly onto `dir`. **No scanning, no candidate-counting.** Two earlier
-/// designs here (a literal join with a lowercased fallback; a case-insensitive scan
-/// requiring exactly one match) were both unsound the same way: however many files
-/// happen to share a name case-insensitively on disk *right now* is not evidence about
-/// which one is the declared artifact, and stops being evidence at all the moment the
-/// declared file is deleted and only a decoy remains — at that point exactly one
-/// candidate exists, and a scan finds it confidently, and wrongly. The declared
-/// spelling is the one thing scanning can never recover once it has been thrown away,
-/// so it is carried from the manifest instead of reconstructed from the filesystem.
-///
-/// **Which strategy hashes a name is decided by `declared_kind`, set at the point
-/// the asset was declared — never by asking the filesystem what is there right
-/// now.** A `File` reads its bytes directly; a `Directory` hashes a manifest of its
-/// contents via [`crate::state::hash_directory_contents`], not a bare
-/// `fs::metadata(..).is_dir()` presence check — a presence check cannot tell an
-/// emptied directory from a populated one, so it would let a `COPY … PARTITION_BY`
-/// target or a pattern-only `archive_extract` `dest:` skip forever once every
-/// partition file inside it was deleted or corrupted while the directory itself
-/// survived. `Table` is filtered out before this loop is ever
-/// reached (see `is_hashable_kind`), so this function has no name-based or
-/// extension-based guessing left in it at all — that was an extension allowlist that
-/// left real files untracked, and an unconditional directory skip that re-opened the
-/// exact hole a content hash closes.
-///
-/// Returns `None` — never a hash — in two OTHER cases, both forcing the caller
-/// (`is_hash_stale`) to unconditional staleness rather than a string comparison.
-/// Which of them the FIRST one is depends on `unreadable`; see [`Unreadable`] for
-/// why a `command:` step answers it differently from a `sql:` or `op:` step.
-///
-/// - **A relevant asset cannot be read right now**, under its declared spelling —
-///   missing or permission-denied for a `File` (not truncated: `fs::read` succeeds
-///   on an empty file, yielding `Some(hash_of_empty)`); unreadable/absent for a
-///   `Directory`, via `hash_directory_contents` returning `None`; an unlistable tree
-///   for a `Pattern`, via `hash_pattern_matches` returning `None` (a pattern that
-///   matches nothing in a readable tree is NOT this case — it hashes the empty set). Earlier designs
-///   folded this into a stable `"MISSING"` sentinel *string* and compared it like any
-///   other digest, which reads as "unchanged" the moment a step's declared artifact
-///   has never once existed under its declared name (its SQL wrote a differently-cased
-///   file, say): the baseline recorded right after the step's own "success" is already
-///   `MISSING`, so every later run compares `MISSING` to `MISSING` and skips forever —
-///   the graph asserting a file is produced while nothing is on disk, and the run
-///   reporting success. An absence can never be evidence of sameness, so it is never
-///   folded into the comparable string at all.
-/// - **A declared name resolves to more than one raw spelling** —
-///   `declared_case`'s entry for it has 2+ elements. `AssetGraph::
-///   validate_no_case_collisions` refuses this for both `produces:` and
-///   `depends_on:` at load, so a validated graph should never reach this branch; it
-///   exists as the read-time backstop precisely because *"the gate already checked
-///   it"* must not be the only thing standing between an ambiguous declaration and a
-///   silent, iteration-order-dependent pick of one spelling over the other.
-///
-/// Hashes the actual on-disk bytes directly — **never** a fetch sidecar's recorded
-/// digest (`crate::ingress_meta`, which [`crate::contract::measure_file`] prefers for
-/// reporting). Trusting a sidecar here would be exactly the failure this guards
-/// against: a truncated artifact whose stale `.arcmeta` sidecar still claims to be
-/// what the step wrote.
-///
-/// A step with no file- or directory-typed produced/external-read assets hashes the
-/// empty input deterministically — stable across runs, so it never falsely reads as
-/// changed.
-fn produced_artifact_hash(
-    step: &crate::manifest::Step,
-    dir: &Path,
-    asset_graph: &AssetGraph,
-    all_produced: &std::collections::HashSet<String>,
-    unreadable: Unreadable,
-) -> Option<String> {
-    let step_assets = asset_graph.steps.get(&step.name);
-    let mut names: Vec<&String> = Vec::new();
-    if let Some(assets) = step_assets {
-        names.extend(
-            assets
-                .produces
-                .iter()
-                .filter(|n| is_hashable_kind(assets, n)),
-        );
-        names.extend(
-            assets
-                .reads
-                .iter()
-                .filter(|n| is_hashable_kind(assets, n) && !all_produced.contains(n.as_str())),
-        );
-    }
-    names.sort();
-    names.dedup();
-
-    let declared_case = step_assets.map(|a| &a.declared_case);
-    let home = process_home_dir();
-    let expand_tilde = step_expands_tilde(step);
-
-    let mut buf = String::new();
-    for name in names {
-        // The declared, case-preserved spelling — never the lowercased graph node,
-        // which is identity, not a path. `raws.len() > 1` is the ambiguous-spelling
-        // backstop described above; `None` (no entry at all) falls back to the
-        // lowered name itself, defensive against a future insertion site that forgets
-        // to populate `declared_case` — every current one does.
-        let raw = match declared_case.and_then(|dc| dc.get(name)) {
-            Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
-            Some(raws) if raws.len() > 1 => return None,
-            _ => name,
-        };
-        // Dispatch on the kind carried from declaration — see the doc comment above
-        // for why this replaced an `is_dir()` presence check. `step_assets` is
-        // `Some` whenever `names` is non-empty (the only source of `names`), so the
-        // `unwrap_or(File)` default here is unreachable in practice; it exists so
-        // this function has no path that panics.
-        let kind = step_assets
-            .map(|a| declared_kind_of(a, name))
-            .unwrap_or(AssetKind::File);
-        let digest = hash_asset_for_step(step, name, dir, raw, kind, home.as_deref(), expand_tilde);
-        let Some(digest) = digest else {
-            match unreadable {
-                Unreadable::WithholdsTheHash => return None,
-                Unreadable::LeavesTheNameOut => continue,
-            }
-        };
-        buf.push_str(name);
-        buf.push('\u{1f}'); // unit separator — cheap guard against name/hash collision
-        buf.push_str(&digest);
-        buf.push('\n');
-    }
-    Some(state::content_hash(buf.as_bytes()))
-}
-
-/// A fingerprint of what `step` reads from upstream, recorded when the step succeeds
-/// and compared by [`upstream_unchanged`] once the steps upstream of it have run again.
-///
-/// For each asset it reads that another step produces:
-///
-/// - a FILE, DIRECTORY or PATTERN with one producer, read but not also written by this
-///   step, enters by its content, hashed as [`produced_artifact_hash`] hashes a name.
-///   Its spelling and kind are the producer's, the declaration that names what is on
-///   disk; a reader may spell it differently.
-/// - anything else (a table or remote object, which has no bytes arc reads; a name
-///   more than one step produces; a file this step also rewrites in place) enters by
-///   the identity of each producer's last execution
-///   ([`StepState::last_run_at`](crate::state::StepState::last_run_at)), so it matches
-///   only while none of them has run since this step last read it.
-///
-/// Every step upstream of this one, directly or through others, that captures its
-/// standard output (`output:`) also enters by its last execution, since what it
-/// captured reaches every later step outside any asset.
-///
-/// `None` when a hashed asset cannot be read or has an ambiguous spelling: an absence
-/// is never evidence of sameness, so nothing unreadable can certify a skip.
-fn upstream_input_hash(
-    step: &crate::manifest::Step,
-    steps: &[crate::manifest::Step],
-    dir: &Path,
-    state: &dyn StateBackend,
-    asset_graph: &AssetGraph,
-    all_produced: &std::collections::HashSet<String>,
-) -> Result<Option<String>> {
-    let Some(assets) = asset_graph.steps.get(&step.name) else {
-        return Ok(None);
-    };
-    let last_run = |producer: &str| -> Result<String> {
-        Ok(state
-            .get_step_state(producer)?
-            .map_or_else(|| "never".to_string(), |s| s.last_run_at))
-    };
-    let home = process_home_dir();
-    let mut entries: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    for read in &assets.reads {
-        if !all_produced.contains(read.as_str()) {
-            continue;
-        }
-        let producers: Vec<(&String, &StepAssets)> = asset_graph
-            .steps
-            .iter()
-            .filter(|(name, sa)| *name != &step.name && sa.produces.contains(read))
-            .collect();
-        match producers.as_slice() {
-            // Only this step produces it: its own artifact hash covers it.
-            [] => {}
-            [(producer_name, producer)]
-                if is_hashable_kind(producer, read) && !assets.produces.contains(read) =>
-            {
-                let raw = match producer.declared_case.get(read) {
-                    Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
-                    Some(raws) if raws.len() > 1 => return Ok(None),
-                    _ => read,
-                };
-                let producer_expands_tilde = steps
-                    .iter()
-                    .find(|s| &s.name == *producer_name)
-                    .is_some_and(step_expands_tilde);
-                let digest = hash_asset_for_step(
-                    step,
-                    read,
-                    dir,
-                    raw,
-                    declared_kind_of(producer, read),
-                    home.as_deref(),
-                    producer_expands_tilde,
-                );
-                let Some(digest) = digest else {
-                    return Ok(None);
-                };
-                entries.insert(format!("read\u{1f}{read}"), digest);
-            }
-            _ => {
-                for (name, _) in &producers {
-                    entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
-                }
-            }
-        }
-    }
-    // Steps that change, destroy, or track rebuilds of an asset created/rebuilt by an
-    // earlier step (such as ALTER TABLE, TRUNCATE, DROP, CREATE INDEX or a target-linked
-    // drop_index) depend on that earlier creator's execution so rebuilding the table
-    // re-runs them, while an earlier in-place mutator (such as UPDATE) does not force
-    // later non-idempotent mutators or index steps to repeat.
-    if let Some(step_pos) = steps.iter().position(|s| s.name == step.name) {
-        for mutated in assets
-            .changes
-            .iter()
-            .chain(&assets.destroys)
-            .chain(&assets.tracks_creates)
-        {
-            for earlier in &steps[..step_pos] {
-                if asset_graph
-                    .steps
-                    .get(&earlier.name)
-                    .is_some_and(|sa| sa.creates.contains(mutated))
-                {
-                    entries.insert(
-                        format!("ran\u{1f}{}", earlier.name),
-                        last_run(&earlier.name)?,
-                    );
-                }
-            }
-        }
-    }
-    // A captured value reaches every later step as `ARC_PARAM_<NAME>`, through any
-    // number of steps in between, so every capturing step upstream of this one counts.
-    let mut upstream: std::collections::BTreeSet<&String> = std::collections::BTreeSet::new();
-    let mut frontier: Vec<&String> = vec![&step.name];
-    while let Some(current) = frontier.pop() {
-        let Some(reads) = asset_graph.steps.get(current).map(|sa| &sa.reads) else {
-            continue;
-        };
-        for (name, sa) in &asset_graph.steps {
-            if name != &step.name
-                && sa.produces.iter().any(|p| reads.contains(p))
-                && upstream.insert(name)
-            {
-                frontier.push(name);
-            }
-        }
-    }
-    for name in upstream {
-        if steps.iter().any(|s| &s.name == name && s.output.is_some()) {
-            entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
-        }
-    }
-    let mut buf = String::new();
-    for (key, value) in &entries {
-        buf.push_str(key);
-        buf.push('\u{1f}');
-        buf.push_str(value);
-        buf.push('\n');
-    }
-    Ok(Some(state::content_hash(buf.as_bytes())))
-}
-
-/// Whether a step that is stale only because a step upstream of it is can stay skipped:
-/// what it reads from upstream is as it was when the step last succeeded, and its own
-/// outputs and external reads still hash as they did then.
-///
-/// The steps upstream that re-run are often ones that re-run on every run (a fetch of a
-/// remote catalogue, a command with no preconditions) and rewrite their output with the
-/// same bytes. A step is held to what it reads, not to whether its upstream ran:
-///
-/// - its recorded [`StepState::input_hash`](crate::state::StepState::input_hash) must
-///   be present and equal to [`upstream_input_hash`] now. An empty one (a step that last
-///   ran before this was recorded) never matches. Comparing against what this step
-///   read, rather than against the upstream step's previous output, keeps a run that
-///   stopped between the two from leaving it skipped on data it never read.
-/// - its [`produced_artifact_hash`] must still equal the one recorded, checked again
-///   here because the steps that ran before it in this run could have written to its
-///   outputs or to a file it reads that no step declares.
-fn upstream_unchanged(
-    step: &crate::manifest::Step,
-    steps: &[crate::manifest::Step],
-    dir: &Path,
-    state: &dyn StateBackend,
-    asset_graph: &AssetGraph,
-    all_produced: &std::collections::HashSet<String>,
-) -> Result<bool> {
-    let Some(prior) = state.get_step_state(&step.name)? else {
-        return Ok(false);
-    };
-    if prior.input_hash.is_empty() {
-        return Ok(false);
-    }
-    let artifacts = produced_artifact_hash(
-        step,
-        dir,
-        asset_graph,
-        all_produced,
-        Unreadable::for_step(step),
-    );
-    if artifacts.as_deref() != Some(prior.artifact_hash.as_str()) {
-        return Ok(false);
-    }
-    Ok(
-        upstream_input_hash(step, steps, dir, state, asset_graph, all_produced)?
-            .is_some_and(|now| now == prior.input_hash),
-    )
 }
 
 #[cfg(all(test, feature = "http-fetch"))]
