@@ -409,6 +409,7 @@ jobs:
           cargo test --workspace --test tools extension_operations:: -- --include-ignored
           cargo test --workspace --test tools sink_operations:: -- --include-ignored
           cargo test --workspace --test tools file_readers:: -- --include-ignored
+          cargo test --workspace --test tools spatial_operations:: -- --include-ignored
           cargo test --workspace --lib inspect::tests -- --include-ignored
           cargo test --workspace --test tools connections:: -- --include-ignored
 

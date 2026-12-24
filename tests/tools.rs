@@ -19,6 +19,7 @@ mod names_and_addresses;
 mod reader_parity;
 mod script_operators;
 mod sink_operations;
+mod spatial_operations;
 mod splink;
 mod statsforecast_surprise;
 mod table_profile;
