@@ -252,6 +252,12 @@ for name, command, want, text in (
         ("a misspelt filter in a double-quoted run: is refused", '"cargo test --test tools uv_operatr::"', 1, "names no test"),
         ("a quoted run: that names a test passes", '"cargo test --test tools -- --include-ignored uv_operator::"', 0, ""),
         ("a command whose quotes do not close is an error", "|\n          cargo test --test tools 'uv", 2, "cannot read"),
+        ("the second command of a line is read too",
+         "cargo test --test tools -- --include-ignored uv_operator:: && cargo test --lib enginee", 1, "names no test"),
+        ("a command after an assignment and before a redirect is read",
+         "|\n          A=1 cargo test --lib enginee 2>&1 | tee log", 1, "the filter enginee"),
+        ("a command printed and not run is not read", 'echo "cargo test --lib enginee"', 0, ""),
+        ("a plain run: over two lines is one command", "cargo test --lib\n          enginee", 1, "the filter enginee"),
         ("--exact with a macro's module names no test", "cargo test --lib -- --exact --include-ignored protocol_test::fixture::tests", 1,
          "names no test"),
         ("a name past a macro's module is not taken on trust",
@@ -259,6 +265,9 @@ for name, command, want, text in (
     code, out = run(**{**GROUPED, "DOTgithub__workflows__ci.yml": WORKFLOW.replace("--test uv_operator", TOOLS),
                        "DOTgithub__workflows__more.yml": MORE + command + "\n"})
     expect(name, code, out, want, text)
+code, out = grouped("--test tools common::", **{"DOTgithub__workflows__more.yml":
+                    "jobs:\n  a:\n    steps:\n      - name: cargo test --test tools -- --include-ignored\n        run: true\n"})
+expect("a step's name covers nothing", code, out, 1, "uv_operator::a_uv_step_runs")
 AT_PATH = {"tests__tools.rs": GROUPED["tests__tools.rs"] + '#[path = "elsewhere/real.rs"]\nmod named;\n',
            "tests__elsewhere__real.rs": PLAIN}
 code, out = grouped(**AT_PATH)

@@ -510,31 +510,72 @@ CARGO_VALUE_FLAGS = {
 HARNESS_VALUE_FLAGS = {"--skip", "--test-threads", "--format", "--color", "--logfile", "-Z", "--shuffle-seed"}
 
 
+def run_scripts(text):
+    """The shell script of each `run:` in a workflow: a block, a quoted string or
+    a plain value, which may go on over deeper-indented lines."""
+    lines = text.splitlines()
+    out = []
+    i = 0
+    while i < len(lines):
+        m = re.match(r"(\s*)(- +)?run:(?:\s+(.*))?$", lines[i])
+        i += 1
+        if not m:
+            continue
+        indent = len(m[1]) + len(m[2] or "")
+        value, body = (m[3] or "").strip(), []
+        while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > indent):
+            body.append(lines[i].strip())
+            i += 1
+        if value[:1] == "|":
+            out.append("\n".join(body))
+        elif value[:1] == ">":
+            out.append(" ".join(body))
+        else:
+            value = " ".join([value, *body]).strip()
+            if q := re.match(r"'((?:[^']|'')*)'", value):
+                value = q[1].replace("''", "'")
+            elif q := re.match(r'"((?:[^"\\]|\\.)*)"', value):
+                value = re.sub(r"\\(.)", r"\1", q[1])
+            out.append(value)
+    return out
+
+
+# Words that may stand before the command a shell line runs.
+BEFORE_COMMAND = re.compile(r"[A-Za-z_]\w*=.*|!|if|then|else|do|time|exec|env|command")
+
+
 def cargo_test_commands(text):
-    """Every `cargo test ...` command in a workflow, continuation lines joined
-    and cut at the first shell operator or redirect. A command whose quotes do
-    not close is a Fault: one passed over would go unchecked."""
-    joined = re.sub(r"\\\n\s*", " ", text)
+    """The arguments of every `cargo test` the `run:` scripts of a workflow run,
+    each command of a line apart and its redirects left out. A line that names one
+    and cannot be read is a Fault: passed over, it would go unchecked."""
     cmds = []
-    for raw in joined.splitlines():
-        if raw.lstrip().startswith("#"):
-            continue
-        if m := re.match(r"\s*(?:- )?run:\s+(?:'((?:[^']|'')*)'|\"((?:[^\"\\]|\\.)*)\")\s*(?:#.*)?$", raw):
-            # A quoted one-line `run:`: the command is what YAML makes of it.
-            raw = m[1].replace("''", "'") if m[1] is not None else re.sub(r"\\(.)", r"\1", m[2])
-        at = raw.find("cargo test")
-        if at < 0:
-            continue
-        try:
-            words = shlex.split(raw[at:], comments=True)
-        except ValueError as e:
-            raise Fault(f"cannot read the command `{raw.strip()}`: {e}")
-        cut = []
-        for w in words:
-            if w in ("|", "||", "&&", ";") or re.match(r"^\d?[<>]", w):
-                break
-            cut.append(w)
-        cmds.append(cut[2:])
+    for script in run_scripts(text):
+        for line in re.sub(r"\\\n\s*", " ", script).splitlines():
+            if "cargo test" not in line:
+                continue
+            lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+            lexer.whitespace_split = True
+            try:
+                tokens = list(lexer)
+            except ValueError as e:
+                raise Fault(f"cannot read the command `{line.strip()}`: {e}")
+            commands, target = [[]], False
+            for t in tokens:
+                if target:
+                    target = False  # the file or descriptor a redirect names
+                elif re.fullmatch(r"[<>&|]*[<>][<>&|]*", t):
+                    if commands[-1] and commands[-1][-1].isdigit():
+                        commands[-1].pop()  # the 2 of `2>`
+                    target = True
+                elif re.fullmatch(r"[|&;()]+", t):
+                    commands.append([])
+                else:
+                    commands[-1].append(t)
+            for words in commands:
+                while words and BEFORE_COMMAND.fullmatch(words[0]):
+                    words = words[1:]
+                if words[:2] == ["cargo", "test"]:
+                    cmds.append(words[2:])
     return cmds
 
 

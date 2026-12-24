@@ -2,9 +2,9 @@
 //! might lack, such as `uv`, the network, a DuckDB extension or a model. The rest of their
 //! tests run with every `cargo test`.
 //!
-//! CI runs the ignored ones a file at a time, each in the step that has what it needs, with
-//! `cargo test --test tools <file>:: -- --include-ignored`. `cli.rs` says where a new
-//! test file goes.
+//! CI runs the ignored ones in the steps that have what they need, most a file at a time
+//! with `cargo test --test tools <file>:: -- --include-ignored`. One whose reason starts
+//! `not run by CI:` is left to a person. `cli.rs` says where a new test file goes.
 
 mod common;
 
