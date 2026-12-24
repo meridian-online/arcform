@@ -2088,8 +2088,8 @@ fn exported_modules_declare_only_contracted_items() {
 
     assert_eq!(
         pub_items(&src("error.rs")),
-        frozen(&["Error", "Result"]),
-        "`error.rs` contributes exactly the error type and its alias"
+        frozen(&["Answer", "Error", "Result"]),
+        "`error.rs` contributes exactly the error type, the answer it carries and its alias"
     );
 
     assert_eq!(
