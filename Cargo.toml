@@ -238,3 +238,13 @@ filetime = "0.2"
 # Already a dependency; named here so `tests/uv_operator.rs` can compute the digest a
 # `uv@1` step pins rather than hard-coding one into a fixture that would then rot.
 sha2 = "0.10"
+
+# Off, and not the default, which copies functions between the units a crate is compiled in.
+# LLVM's dead argument elimination passes an undefined value for an argument a function never
+# uses, but leaves another unit's declaration of that function saying the value is defined.
+# Once a caller is copied into that unit, the call reads as impossible and the optimiser can
+# delete the branch that leads to it. It did so in a release build of the tests, where arc then
+# read the SQL of a Protocol on an engine it cannot run as DuckDB's. Rust 1.94.1, 1.98.1
+# and 1.100.1 all do this. Turn it back on only once that pass is fixed.
+[profile.release]
+lto = "off"
