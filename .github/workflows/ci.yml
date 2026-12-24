@@ -414,6 +414,7 @@ jobs:
           cargo test --workspace --test extension_operations -- --include-ignored
           cargo test --workspace --test sink_operations -- --include-ignored
           cargo test --workspace --test file_readers -- --include-ignored
+          cargo test --workspace --test spatial_operations -- --include-ignored
           cargo test --workspace --lib inspect::tests -- --include-ignored
           cargo test --workspace --test connections -- --include-ignored
           cargo test --workspace --test database -- --include-ignored

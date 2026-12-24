@@ -5973,6 +5973,315 @@
   {
    "aliases": [
     {
+     "word": "Create Geometry"
+    },
+    {
+     "word": "Create Points"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoPoint"
+    },
+    {
+     "word": "Points from coordinates"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_GeomFromText"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_Point"
+    }
+   ],
+   "long_name": "make-geometry",
+   "sentence": "Turn coordinate columns, well-known text, well-known binary or GeoJSON into a column of map shapes.",
+   "title": "Make shapes from coordinates or text"
+  },
+  {
+   "aliases": [
+    {
+     "source": "SQLMesh",
+     "word": "@HAVERSINE_DISTANCE"
+    },
+    {
+     "word": "Distance"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoArea"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoDistance"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoLength"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoPerimeter"
+    },
+    {
+     "source": "dbt",
+     "word": "haversine_distance"
+    },
+    {
+     "word": "Spatial Area"
+    },
+    {
+     "word": "Spatial Distance"
+    },
+    {
+     "word": "Spatial Info"
+    },
+    {
+     "word": "Spatial Length"
+    },
+    {
+     "word": "Spatial Perimeter"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_Area"
+    }
+   ],
+   "long_name": "measure-geometry",
+   "sentence": "Get the area, length or perimeter of each shape, or the distance between two, on a flat plane or in metres on the earth.",
+   "title": "Measure shapes"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Buffer"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoBuffer"
+    },
+    {
+     "word": "Spatial Buffer"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_Buffer"
+    },
+    {
+     "word": "Trade Area"
+    }
+   ],
+   "long_name": "buffer-geometry",
+   "sentence": "Grow each shape by a distance to make a buffer or trade area, or shrink it inward.",
+   "title": "Draw an area around each shape"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Define Projection"
+    },
+    {
+     "word": "Flip Coordinates"
+    },
+    {
+     "word": "Generalize"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoCentroid"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoConvert"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoEnvelope"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoFlipCoordinates"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoSimplify"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoTransform"
+    },
+    {
+     "word": "Repair Geometry"
+    },
+    {
+     "word": "Reproject Geometry"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_Transform"
+    }
+   ],
+   "long_name": "transform-geometry",
+   "sentence": "Move shapes to another coordinate system, simplify or repair them, or take their centre or bounding box.",
+   "title": "Change shapes"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Clip Geometry"
+    },
+    {
+     "word": "Erase Geometry"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoDifference"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoIntersection"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoUnion"
+    },
+    {
+     "word": "Spatial Process"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_Intersection"
+    }
+   ],
+   "long_name": "overlay-geometry",
+   "sentence": "Keep the parts two tables of shapes share, the parts that lie outside, or every piece.",
+   "title": "Cut shapes by another table's shapes"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Ibis",
+     "word": "GeoContains"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoDWithin"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoIntersects"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoTouches"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoWithin"
+    },
+    {
+     "word": "Spatial Intersects"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_Intersects"
+    }
+   ],
+   "long_name": "test-geometry-relation",
+   "sentence": "Flag whether two shapes in a row intersect, contain, lie within or touch each other, or lie within a distance.",
+   "title": "Test how two shapes relate"
+  },
+  {
+   "aliases": [
+    {
+     "source": "VisiData",
+     "word": "addcol-geocode"
+    },
+    {
+     "word": "Geocode"
+    },
+    {
+     "word": "Reverse Geocoder"
+    },
+    {
+     "word": "Street Geocoder"
+    },
+    {
+     "word": "tGoogleGeocoder"
+    }
+   ],
+   "long_name": "geocode-address",
+   "sentence": "Look each written address up in a table of known addresses to get its point, or find the nearest address to each point.",
+   "title": "Find addresses on the map"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Apache NiFi",
+     "word": "GeohashRecord"
+    },
+    {
+     "word": "H3"
+    },
+    {
+     "word": "Heat Map"
+    },
+    {
+     "word": "Hexbin"
+    },
+    {
+     "word": "Make Grid"
+    }
+   ],
+   "long_name": "grid-cell",
+   "sentence": "Assign each point to a hexagonal H3 cell, to count or compare places of the same size.",
+   "title": "Put points in grid cells"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Dijkstra"
+    },
+    {
+     "word": "Drive time"
+    },
+    {
+     "word": "Route"
+    },
+    {
+     "word": "Shortest path"
+    }
+   ],
+   "long_name": "route-network",
+   "sentence": "Find the cheapest path between two places over a table of links, or every place within a cost of one.",
+   "title": "Find the shortest path"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Find Nearest"
+    },
+    {
+     "word": "Spatial Join"
+    },
+    {
+     "word": "Spatial join (Intersects)"
+    },
+    {
+     "word": "Spatial Match"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_DWithin"
+    }
+   ],
+   "long_name": "join-spatial",
+   "sentence": "Match rows of two tables whose shapes intersect, contain, lie within or touch each other, or lie within a distance.",
+   "title": "Join by location"
+  },
+  {
+   "aliases": [
+    {
      "source": "curl",
      "word": "curl"
     },
