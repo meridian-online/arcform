@@ -16823,7 +16823,7 @@ out: build/records.jsonl
             .filter(|op| op.reports_answer())
             .map(|op| op.name())
             .collect();
-        assert_eq!(reporting, ["http_fetch", "opendal_fetch", "dlt"]);
+        assert_eq!(reporting, ["dlt", "http_fetch", "opendal_fetch"]);
     }
 
     #[cfg(feature = "http-fetch")]
