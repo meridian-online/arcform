@@ -468,6 +468,109 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: StorageCmd,
     },
+
+    /// Look inside a database other than the protocol's own, read-only: list its
+    /// tables, describe one, and write a sample of one to Parquet.
+    ///
+    /// Reaches PostgreSQL, MySQL, SQLite and DuckDB files. The database is named
+    /// either by a connection the protocol declares (`--connection`) or by one
+    /// handed over as JSON (`--connection-json`). It is always attached read-only,
+    /// whatever the connection's `read_only:` says. Each request stops after ten
+    /// seconds unless `sample` is given another limit.
+    Database {
+        #[command(subcommand)]
+        cmd: DatabaseCmd,
+    },
+}
+
+/// Which database an `arc database` verb opens, and how its answer is printed.
+#[derive(clap::Args)]
+pub struct DatabaseTarget {
+    /// The connection to open, by its name under `connections:` in arcform.yaml.
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with = "connection_json",
+        required_unless_present = "connection_json"
+    )]
+    connection: Option<String>,
+
+    /// The connection to open, as the JSON body of one `connections:` entry: its
+    /// type and non-secret settings, with `credentials` naming the environment
+    /// variable that holds each secret, never the secret itself.
+    #[arg(long = "connection-json", value_name = "JSON")]
+    connection_json: Option<String>,
+
+    /// With --connection, the protocol directory (where arcform.yaml lives), whose
+    /// `dotenv:` files credentials are also read from. With --connection-json, the
+    /// folder a relative database file path is read against. Default: this folder.
+    #[arg(long, value_name = "DIR")]
+    dir: Option<PathBuf>,
+
+    /// Read a JSON object of secret environment variables (UTF-8, max 1 MiB) from stdin.
+    #[arg(long)]
+    secrets_stdin: bool,
+
+    /// Print the answer as JSON on stdout, and an error as
+    /// `{"error": "<code>", "message": "..."}` with exit 1.
+    #[arg(long)]
+    json: bool,
+}
+
+/// The `arc database` verbs.
+#[derive(Subcommand)]
+pub enum DatabaseCmd {
+    /// List the database's tables and views, each with its column names and, where
+    /// the database keeps them, its row count and size. A PostgreSQL or MySQL count
+    /// is the server's estimate; a file's tables are counted.
+    Tables {
+        #[command(flatten)]
+        target: DatabaseTarget,
+    },
+
+    /// Describe one table: its columns and types, its primary and unique keys, the
+    /// foreign keys that leave it and arrive at it, its triggers, and any column
+    /// statistics the database already keeps. Reads no row of the table.
+    Describe {
+        /// The table, as `name` or `schema.name`; quote a part that holds a space
+        /// or a dot: `sales."Order Items"`.
+        table: String,
+
+        #[command(flatten)]
+        target: DatabaseTarget,
+    },
+
+    /// Write a sample of one table to a Parquet file, and beside it the rows of
+    /// each parent table that the sample's foreign keys name.
+    Sample {
+        /// The table, as `name` or `schema.name`.
+        table: String,
+
+        /// The folder the Parquet files are written to; made if it is not there.
+        #[arg(long, value_name = "DIR")]
+        into: PathBuf,
+
+        /// Another table to fetch matching rows from where no foreign key is
+        /// declared: tried where a column of the sampled table is named as this
+        /// table's key is, or as `<table>_<key>` (repeatable).
+        #[arg(long = "with", value_name = "TABLE")]
+        also: Vec<String>,
+
+        /// The most rows to sample.
+        #[arg(long, value_name = "N", default_value_t = crate::spec::Limits::default().rows)]
+        rows: u64,
+
+        /// Stop after this many seconds, keeping the files finished by then.
+        #[arg(long, value_name = "N", default_value_t = crate::spec::Limits::default().seconds)]
+        seconds: u64,
+
+        /// The most bytes a database that bills by bytes read may bill for.
+        #[arg(long, value_name = "N", default_value_t = crate::spec::Limits::default().bytes)]
+        bytes: u64,
+
+        #[command(flatten)]
+        target: DatabaseTarget,
+    },
 }
 
 /// The `arc storage` verbs.
@@ -3027,7 +3130,274 @@ fn dispatch_inner(
             exit_code_override,
             silent_out,
         ),
+        Commands::Database { cmd } => {
+            dispatch_database(cmd, &mut std::io::stdout(), exit_code_override, silent_out)
+        }
     }
+}
+
+/// Execute an `arc database` verb. An error is exit 1: printed as JSON on stdout
+/// under `--json`, and on stderr otherwise. Its message is already scrubbed of
+/// every credential.
+fn dispatch_database(
+    cmd: DatabaseCmd,
+    out: &mut impl Write,
+    exit_code_override: &mut Option<i32>,
+    silent_out: &mut bool,
+) -> Result<()> {
+    use crate::database::{DatabaseError, DatabaseErrorCode, Limits, TableRef};
+
+    let (verb, target) = match &cmd {
+        DatabaseCmd::Tables { target } => ("tables", target),
+        DatabaseCmd::Describe { target, .. } => ("describe", target),
+        DatabaseCmd::Sample { target, .. } => ("sample", target),
+    };
+    let json = target.json;
+    let table = |text: &str| {
+        text.parse::<TableRef>()
+            .map_err(|reason| DatabaseError::new(DatabaseErrorCode::Refused, reason))
+    };
+    let answer = (|| -> std::result::Result<String, DatabaseError> {
+        // Read before anything else, so the secrets never wait in the pipe.
+        let secrets = if target.secrets_stdin {
+            Some(
+                crate::secrets::SecretInput::from_stdin()
+                    .map_err(|e| DatabaseError::new(DatabaseErrorCode::Refused, e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let database = crate::database::open_target(
+            target.connection.as_deref(),
+            target.connection_json.as_deref(),
+            target.dir.as_deref(),
+            secrets,
+        )?;
+        let encode = |value: serde_json::Value| format!("{value:#}");
+        let encoded = |value: serde_json::Result<serde_json::Value>| {
+            value
+                .map(encode)
+                .map_err(|e| DatabaseError::new(DatabaseErrorCode::Failed, e.to_string()))
+        };
+        match &cmd {
+            DatabaseCmd::Tables { .. } => {
+                let tables = database.tables()?;
+                if json {
+                    encoded(serde_json::to_value(&tables).map(|t| serde_json::json!({"tables": t})))
+                } else {
+                    Ok(database_tables_text(&tables))
+                }
+            }
+            DatabaseCmd::Describe { table: name, .. } => {
+                let described = database.describe(&table(name)?)?;
+                if json {
+                    encoded(serde_json::to_value(&described))
+                } else {
+                    Ok(database_description_text(&described))
+                }
+            }
+            DatabaseCmd::Sample {
+                table: name,
+                into,
+                also,
+                rows,
+                seconds,
+                bytes,
+                ..
+            } => {
+                let also = also
+                    .iter()
+                    .map(|name| table(name))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let limits = Limits {
+                    rows: *rows,
+                    seconds: *seconds,
+                    bytes: *bytes,
+                };
+                let sample = database.sample(&table(name)?, &also, into, &limits)?;
+                if json {
+                    encoded(serde_json::to_value(&sample))
+                } else {
+                    Ok(database_sample_text(&sample))
+                }
+            }
+        }
+    })();
+    match answer {
+        Ok(text) => {
+            writeln!(out, "{}", text.trim_end())?;
+            let _ = out.flush();
+            Ok(())
+        }
+        Err(error) => {
+            *exit_code_override = Some(1);
+            if json {
+                let payload = serde_json::json!({
+                    "error": error.code.as_str(),
+                    "message": error.message,
+                });
+                writeln!(out, "{payload}")?;
+                let _ = out.flush();
+                *silent_out = true;
+            }
+            Err(Error::Io(std::io::Error::other(format!(
+                "database {verb} ({}): {}",
+                error.code.as_str(),
+                escape_terminal_control(&error.message),
+            ))))
+        }
+    }
+}
+
+/// `arc database tables` for a reader: one line a table, its kind, then its row count
+/// and size where the database gave them.
+fn database_tables_text(tables: &[crate::database::TableEntry]) -> String {
+    use crate::database::{TableKind, TableRef};
+
+    if tables.is_empty() {
+        return "(no tables)".to_string();
+    }
+    let names: Vec<String> = tables
+        .iter()
+        .map(|t| escape_terminal_control(&TableRef::new(t.schema.as_deref(), &t.name).to_string()))
+        .collect();
+    let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    let mut out = String::new();
+    for (entry, name) in tables.iter().zip(&names) {
+        let kind = match entry.kind {
+            TableKind::Table => "table",
+            TableKind::View => "view",
+            TableKind::Collection => "collection",
+        };
+        let mut line = format!("{name:<width$}  {kind}");
+        if let Some(rows) = entry.estimated_rows {
+            line.push_str(&format!("  ~{rows} rows"));
+        }
+        if let Some(bytes) = entry.estimated_bytes {
+            line.push_str(&format!("  {}", crate::local_assets::format_bytes(bytes)));
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+/// `arc database describe` for a reader: the columns, then the keys, links and triggers
+/// the table has.
+fn database_description_text(described: &crate::database::TableDescription) -> String {
+    use crate::database::TableRef;
+
+    let safe = |text: &str| escape_terminal_control(text);
+    let list = |names: &[String]| names.iter().map(|n| safe(n)).collect::<Vec<_>>().join(", ");
+    let percent = |share: f64| format!("{:.0}%", share * 100.0);
+    let mut out = format!(
+        "{}\n",
+        safe(&TableRef::new(described.schema.as_deref(), &described.name).to_string())
+    );
+    let name_width = described
+        .columns
+        .iter()
+        .map(|c| safe(&c.name).chars().count())
+        .max()
+        .unwrap_or(0);
+    let type_width = described
+        .columns
+        .iter()
+        .map(|c| safe(&c.r#type).chars().count())
+        .max()
+        .unwrap_or(0);
+    for column in &described.columns {
+        let mut notes: Vec<String> = Vec::new();
+        if column.nullable == Some(false) {
+            notes.push("not null".to_string());
+        }
+        if column.as_text {
+            notes.push("read as text".to_string());
+        }
+        if let Some(stats) = &column.stats {
+            if let Some(share) = stats.empty_share {
+                notes.push(format!("{} empty", percent(share)));
+            }
+            if let Some(distinct) = stats.distinct {
+                notes.push(format!("~{distinct:.0} distinct"));
+            }
+            if !stats.common.is_empty() {
+                let common: Vec<String> = stats
+                    .common
+                    .iter()
+                    .take(3)
+                    .map(|(value, share)| format!("{} {}", safe(value), percent(*share)))
+                    .collect();
+                notes.push(format!("most common: {}", common.join(", ")));
+            }
+            if let (Some(min), Some(max)) = (&stats.min, &stats.max) {
+                notes.push(format!("from {} to {}", safe(min), safe(max)));
+            }
+        }
+        let line = format!(
+            "  {:<name_width$}  {:<type_width$}  {}",
+            safe(&column.name),
+            safe(&column.r#type),
+            notes.join("; ")
+        );
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    if !described.primary_key.is_empty() {
+        out.push_str(&format!("primary key: {}\n", list(&described.primary_key)));
+    }
+    for key in &described.unique_keys {
+        out.push_str(&format!("unique: {}\n", list(key)));
+    }
+    for key in &described.foreign_keys {
+        out.push_str(&format!(
+            "points at: {} ({} -> {})\n",
+            safe(&key.to),
+            list(&key.columns),
+            list(&key.references)
+        ));
+    }
+    for key in &described.referenced_by {
+        out.push_str(&format!(
+            "pointed at by: {} ({} -> {})\n",
+            safe(&key.from),
+            list(&key.columns),
+            list(&key.references)
+        ));
+    }
+    if !described.triggers.is_empty() {
+        out.push_str(&format!("triggers: {}\n", list(&described.triggers)));
+    }
+    if !described.transactional {
+        out.push_str("a write to this table cannot be rolled back\n");
+    }
+    out
+}
+
+/// `arc database sample` for a reader: one line a file written, then the limit that
+/// stopped the sample, if one did.
+fn database_sample_text(sample: &crate::database::Sample) -> String {
+    use crate::database::Limit;
+
+    let mut out = String::new();
+    for file in &sample.files {
+        let how = match &file.parents_of {
+            Some(child) => format!("parents of {}", escape_terminal_control(child)),
+            None => sample.method.clone(),
+        };
+        out.push_str(&format!(
+            "{} rows of {} -> {} ({how})\n",
+            file.rows,
+            escape_terminal_control(&file.table),
+            escape_terminal_control(&file.path.display().to_string()),
+        ));
+    }
+    match sample.stopped_by {
+        Some(Limit::Time) => out.push_str("stopped by the time limit\n"),
+        Some(Limit::Bytes) => out.push_str("stopped by the byte limit\n"),
+        None => {}
+    }
+    out
 }
 
 /// Execute an `arc storage` verb.

@@ -47,6 +47,7 @@ mod check;
 mod cli;
 mod connection;
 mod contract;
+mod database;
 mod duckdb_lineage;
 mod duckdb_tokens;
 mod edit;

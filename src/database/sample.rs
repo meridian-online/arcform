@@ -1,0 +1,680 @@
+//! A sample of one table, written to Parquet, and with it the rows of each parent table
+//! that the sample's keys name.
+//!
+//! | Database | How the rows are chosen |
+//! |---|---|
+//! | PostgreSQL | `TABLESAMPLE SYSTEM`, at a percentage worked out from the table's estimated rows; the first rows for a view, a foreign table or a table never analysed |
+//! | MySQL | rows at even intervals along a whole-number primary key; the first rows without one |
+//! | SQLite, DuckDB file | DuckDB's reservoir sample |
+//!
+//! A thousand random rows of each of two tables rarely hold a matching pair, so a join
+//! between two samples comes back empty. The parents are therefore not sampled: for each
+//! link from the sampled table to a parent, the parent rows whose keys appear in the
+//! sample are fetched. A link the database declares is always followed. A table named in
+//! `also` is followed where a column of the sampled table is named as that table's key
+//! is, or as `<table>_<key>`.
+//!
+//! The whole request runs under one time limit. A sample or a parent that is still being
+//! read when it runs out is stopped, and the answer lists the files finished before then
+//! and says the limit stopped it. A parent arc cannot read is left out, so that a table
+//! can still be sampled by someone who may not read every table it points at.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use super::catalog::{Facts, my_ident, my_literal, pg_literal};
+use super::{
+    Attached, Clock, DatabaseError, DatabaseErrorCode, Kind, Limit, Limits, Sample, SampleFile,
+    TableKind, TableRef, ident, literal,
+};
+
+/// The most rows a MySQL sample picks by key: each is one term of its statement.
+const MOST_KEY_POINTS: u64 = 10_000;
+
+/// How many times the rows asked for a PostgreSQL block sample aims at, since it picks
+/// whole pages and so returns more or fewer than its percentage says.
+const BLOCK_SAMPLE_MARGIN: f64 = 1.5;
+
+/// A link from the sampled table to a parent.
+#[derive(Debug, PartialEq, Eq)]
+struct Link {
+    /// The sampled table's columns.
+    columns: Vec<String>,
+    parent: TableRef,
+    /// The parent's columns, in matching order.
+    references: Vec<String>,
+}
+
+impl Attached {
+    pub(super) fn sample_into(
+        &self,
+        table: &TableRef,
+        also: &[TableRef],
+        into: &Path,
+        limits: &Limits,
+    ) -> Result<Sample, DatabaseError> {
+        let clock = Clock::new(limits.seconds);
+        let facts = self.facts(&clock, table)?;
+        let into = prepare(into)?;
+        let mut names = FileNames::default();
+        let mut sample = Sample {
+            files: Vec::new(),
+            method: String::new(),
+            stopped_by: None,
+        };
+        let stopped = |mut sample: Sample| {
+            sample.stopped_by = Some(Limit::Time);
+            Ok(sample)
+        };
+
+        let path = into.join(names.next(facts.schema(), &facts.description.name));
+        match self.take(&clock, &facts, limits, &path) {
+            Ok((rows, method)) => {
+                sample.method = method.to_string();
+                sample.files.push(SampleFile {
+                    table: facts.named(),
+                    path: path.clone(),
+                    rows,
+                    parents_of: None,
+                });
+            }
+            Err(e) if e.code == DatabaseErrorCode::TimeLimit => return stopped(sample),
+            Err(e) => return Err(e),
+        }
+
+        let mut links = declared_links(&facts);
+        for other in also {
+            let other = match self.facts(&clock, other) {
+                Ok(other) => other,
+                Err(e) if e.code == DatabaseErrorCode::TimeLimit => return stopped(sample),
+                Err(e) => return Err(e),
+            };
+            if let Some(link) = candidate_link(&facts, &other)
+                && !links.iter().any(|known| known.parent == link.parent)
+            {
+                links.push(link);
+            }
+        }
+
+        for link in links {
+            let parent_schema = link.parent.schema.as_deref().unwrap_or_default();
+            let file = into.join(names.next(parent_schema, &link.parent.name));
+            match self.take_parents(&clock, &facts, &link, &path, &file, limits) {
+                Ok(Some(rows)) => sample.files.push(SampleFile {
+                    table: link.parent.to_string(),
+                    path: file,
+                    rows,
+                    parents_of: Some(facts.named()),
+                }),
+                // The sample holds no key for this parent.
+                Ok(None) => {}
+                Err(e) if e.code == DatabaseErrorCode::TimeLimit => return stopped(sample),
+                // A parent arc cannot read is left out: see the module's notes.
+                Err(_) => {}
+            }
+        }
+        Ok(sample)
+    }
+
+    /// Write the sample of `facts`' table to `path`: how many rows, and how they were
+    /// chosen.
+    fn take(
+        &self,
+        clock: &Clock,
+        facts: &Facts,
+        limits: &Limits,
+        path: &Path,
+    ) -> Result<(u64, &'static str), DatabaseError> {
+        let rows = limits.rows.max(1);
+        let (schema, name) = (facts.schema(), facts.description.name.as_str());
+        match self.kind {
+            Kind::Sqlite | Kind::Duckdb => {
+                let select = format!(
+                    "SELECT * FROM {} USING SAMPLE reservoir({rows} ROWS)",
+                    self.local_name(schema, name)
+                );
+                Ok((self.copy(clock, &select, path)?, "reservoir"))
+            }
+            Kind::Postgres => {
+                let table = format!("{}.{}", ident(schema), ident(name));
+                let share = facts
+                    .estimated_rows
+                    .filter(|estimate| facts.block_sample && *estimate > rows)
+                    .map(|estimate| rows as f64 * BLOCK_SAMPLE_MARGIN / estimate as f64 * 100.0)
+                    .filter(|percent| *percent < 100.0);
+                if let Some(percent) = share {
+                    let percent = percent.max(0.000_001);
+                    let taken = self.copy_remote(
+                        clock,
+                        &format!(
+                            "SELECT * FROM {table} TABLESAMPLE SYSTEM ({percent:.6}) LIMIT {rows}"
+                        ),
+                        path,
+                    )?;
+                    // An estimate far above the rows that are there picks no page at all.
+                    if taken > 0 {
+                        return Ok((taken, "tablesample system"));
+                    }
+                }
+                let taken =
+                    self.copy_remote(clock, &format!("SELECT * FROM {table} LIMIT {rows}"), path)?;
+                Ok((taken, "limit"))
+            }
+            Kind::Mysql => self.take_mysql(clock, facts, rows, path),
+        }
+    }
+
+    /// MySQL has no sampling clause. Where the table's primary key is one whole-number
+    /// column, the sample is the row at or after each of `rows` points spread evenly
+    /// between the key's two ends, each found through the key's index. Otherwise it is
+    /// the first rows the server returns.
+    fn take_mysql(
+        &self,
+        clock: &Clock,
+        facts: &Facts,
+        rows: u64,
+        path: &Path,
+    ) -> Result<(u64, &'static str), DatabaseError> {
+        let description = &facts.description;
+        let table = format!(
+            "{}.{}",
+            my_ident(facts.schema()),
+            my_ident(&description.name)
+        );
+        let key = match description.primary_key.as_slice() {
+            [key] if facts.kind == TableKind::Table && facts.whole_numbers.contains(key) => {
+                Some(my_ident(key))
+            }
+            _ => None,
+        };
+        if let Some(key) = key.filter(|_| rows <= MOST_KEY_POINTS) {
+            let ends = self.remote_rows(
+                clock,
+                &format!(
+                    "SELECT {} CAST(MIN({key}) AS CHAR), CAST(MAX({key}) AS CHAR) FROM {table}",
+                    stop_hint(clock)
+                ),
+            )?;
+            let end =
+                |at: usize| -> Option<i128> { ends.first()?.get(at)?.as_deref()?.parse().ok() };
+            if let (Some(least), Some(most)) = (end(0), end(1))
+                && most - least >= i128::from(rows)
+            {
+                let steps = i128::from(rows.max(2) - 1);
+                let points: BTreeSet<i128> = (0..i128::from(rows))
+                    .map(|i| least + (most - least) * i / steps)
+                    .collect();
+                let points = points
+                    .iter()
+                    .enumerate()
+                    .map(|(i, point)| match i {
+                        0 => format!("SELECT {point} AS k"),
+                        _ => format!("SELECT {point}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ");
+                let taken = self.copy_remote(
+                    clock,
+                    &format!(
+                        "SELECT {} t.* FROM (SELECT DISTINCT (SELECT {key} FROM {table} \
+                         WHERE {key} >= p.k ORDER BY {key} LIMIT 1) AS k FROM ({points}) p) ks \
+                         JOIN {table} t ON t.{key} = ks.k",
+                        stop_hint(clock)
+                    ),
+                    path,
+                )?;
+                return Ok((taken, "key intervals"));
+            }
+        }
+        let taken = self.copy_remote(
+            clock,
+            &format!("SELECT {} * FROM {table} LIMIT {rows}", stop_hint(clock)),
+            path,
+        )?;
+        Ok((taken, "limit"))
+    }
+
+    /// Write to `file` the rows of `link`'s parent whose keys appear in the sample at
+    /// `child`. `None` when the sample holds no key for it, and nothing is written.
+    fn take_parents(
+        &self,
+        clock: &Clock,
+        facts: &Facts,
+        link: &Link,
+        child: &Path,
+        file: &Path,
+        limits: &Limits,
+    ) -> Result<Option<u64>, DatabaseError> {
+        let schema = match &link.parent.schema {
+            Some(schema) => schema.as_str(),
+            None => facts.schema(),
+        };
+        let held = link
+            .columns
+            .iter()
+            .map(|column| format!("{} IS NOT NULL", ident(column)))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let from = |columns: &[String]| columns.iter().map(|c| ident(c)).collect::<Vec<_>>();
+        // The sample's own keys, each once.
+        let keys = format!(
+            "SELECT DISTINCT {} FROM read_parquet({}) WHERE {held}",
+            from(&link.columns).join(", "),
+            literal(path_text(child)?)
+        );
+        let row = |parts: Vec<String>| match parts.as_slice() {
+            [one] => one.clone(),
+            _ => format!("({})", parts.join(", ")),
+        };
+        let taken = match self.kind {
+            // DuckDB reads both the file and the parent, so it matches them itself.
+            Kind::Sqlite | Kind::Duckdb => {
+                let found: i64 = self.guarded(clock, |conn| {
+                    conn.query_row(&format!("SELECT count(*) FROM ({keys})"), [], |r| r.get(0))
+                })?;
+                if found == 0 {
+                    return Ok(None);
+                }
+                self.copy(
+                    clock,
+                    &format!(
+                        "SELECT * FROM {} WHERE {} IN ({keys})",
+                        self.local_name(schema, &link.parent.name),
+                        row(from(&link.references))
+                    ),
+                    file,
+                )?
+            }
+            // The server is sent the keys themselves, so that it reads only their rows.
+            Kind::Postgres | Kind::Mysql => {
+                let values =
+                    self.local_rows(clock, &format!("{keys} LIMIT {}", limits.rows.max(1)))?;
+                if values.is_empty() {
+                    return Ok(None);
+                }
+                let mysql = self.kind == Kind::Mysql;
+                let written: Vec<String> = values
+                    .iter()
+                    .map(|key| {
+                        row(key
+                            .iter()
+                            .zip(&link.columns)
+                            .map(|(value, column)| {
+                                let value = value.as_deref().unwrap_or_default();
+                                // MySQL finds a whole number through an index only
+                                // when it is written as one.
+                                if mysql && facts.whole_numbers.contains(column) && whole(value) {
+                                    value.to_string()
+                                } else if mysql {
+                                    my_literal(value)
+                                } else {
+                                    pg_literal(value)
+                                }
+                            })
+                            .collect())
+                    })
+                    .collect();
+                let (table, references, hint) = if mysql {
+                    (
+                        format!("{}.{}", my_ident(schema), my_ident(&link.parent.name)),
+                        link.references.iter().map(|c| my_ident(c)).collect(),
+                        format!("{} ", stop_hint(clock)),
+                    )
+                } else {
+                    (
+                        format!("{}.{}", ident(schema), ident(&link.parent.name)),
+                        from(&link.references),
+                        String::new(),
+                    )
+                };
+                self.copy_remote(
+                    clock,
+                    &format!(
+                        "SELECT {hint}* FROM {table} WHERE {} IN ({})",
+                        row(references),
+                        written.join(", ")
+                    ),
+                    file,
+                )?
+            }
+        };
+        Ok(Some(taken))
+    }
+
+    /// Write the rows of `sql`, run in the database, to `path`.
+    fn copy_remote(&self, clock: &Clock, sql: &str, path: &Path) -> Result<u64, DatabaseError> {
+        self.copy(
+            clock,
+            &format!("SELECT * FROM {}", self.remote_call(sql)),
+            path,
+        )
+    }
+
+    /// Write the rows of the DuckDB query `select` to `path` as Parquet, and count them.
+    /// A file already at `path` is replaced; a symbolic link there is removed first, so
+    /// that nothing is written through it. A write that fails leaves no file.
+    fn copy(&self, clock: &Clock, select: &str, path: &Path) -> Result<u64, DatabaseError> {
+        let file = literal(path_text(path)?);
+        if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            std::fs::remove_file(path).map_err(|e| {
+                DatabaseError::new(
+                    DatabaseErrorCode::Failed,
+                    format!("arc could not replace {}: {e}", path.display()),
+                )
+            })?;
+        }
+        let written = self.guarded(clock, |conn| {
+            conn.execute_batch(&format!("COPY ({select}) TO {file} (FORMAT parquet)"))?;
+            conn.query_row(
+                &format!("SELECT count(*) FROM read_parquet({file})"),
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        });
+        match written {
+            Ok(rows) => Ok(u64::try_from(rows).unwrap_or(0)),
+            Err(e) => {
+                // DuckDB writes beside the file first, under a `tmp_` name.
+                let _ = std::fs::remove_file(path);
+                if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+                    let _ =
+                        std::fs::remove_file(dir.join(format!("tmp_{}", name.to_string_lossy())));
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+/// MySQL's hint that has the server stop a `SELECT` when `clock` runs out.
+fn stop_hint(clock: &Clock) -> String {
+    let left = clock.left().map_or(1, |left| left.as_millis().max(1));
+    format!("/*+ MAX_EXECUTION_TIME({left}) */")
+}
+
+/// Whether `value` is written as a whole number.
+fn whole(value: &str) -> bool {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    !digits.is_empty() && digits.len() <= 20 && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The links the database declares from the sampled table to a parent.
+fn declared_links(facts: &Facts) -> Vec<Link> {
+    let mut links: Vec<Link> = Vec::new();
+    for key in &facts.description.foreign_keys {
+        let Ok(parent) = key.to.parse::<TableRef>() else {
+            continue;
+        };
+        let link = Link {
+            columns: key.columns.clone(),
+            parent,
+            references: key.references.clone(),
+        };
+        if !link.columns.is_empty()
+            && link.columns.len() == link.references.len()
+            && !links.contains(&link)
+        {
+            links.push(link);
+        }
+    }
+    links
+}
+
+/// A link from `table` to `other` that no key declares, by the columns' names alone: a
+/// column of `table` named as `other`'s key is, or as `<other>_<key>` with the other
+/// table's name in the singular or the plural. A column that is `table`'s own whole
+/// primary key is never one: two tables that both key on `id` are not thereby linked.
+fn candidate_link(table: &Facts, other: &Facts) -> Option<Link> {
+    let key = other.single_key()?;
+    let own_key = match table.description.primary_key.as_slice() {
+        [only] => Some(only.as_str()),
+        _ => None,
+    };
+    let key_lower = key.to_lowercase();
+    let mut wanted = vec![key_lower.clone()];
+    wanted.extend(
+        forms(&other.description.name.to_lowercase())
+            .into_iter()
+            .map(|form| format!("{form}_{key_lower}")),
+    );
+    let column = wanted.iter().find_map(|name| {
+        table
+            .description
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .find(|column| column.to_lowercase() == *name && Some(*column) != own_key)
+    })?;
+    Some(Link {
+        columns: vec![column.to_string()],
+        parent: TableRef::new(Some(other.schema()), &other.description.name),
+        references: vec![key.to_string()],
+    })
+}
+
+/// A table's name as written, and in the singular and plural forms English makes of it:
+/// `customers` gives `customer`, `category` gives `categories`.
+fn forms(name: &str) -> Vec<String> {
+    let mut forms = vec![name.to_string()];
+    for (ending, instead) in [("ies", "y"), ("es", ""), ("s", "")] {
+        if let Some(stem) = name.strip_suffix(ending).filter(|stem| !stem.is_empty()) {
+            forms.push(format!("{stem}{instead}"));
+        }
+    }
+    if let Some(stem) = name.strip_suffix('y').filter(|stem| !stem.is_empty()) {
+        forms.push(format!("{stem}ies"));
+    }
+    forms.push(format!("{name}s"));
+    forms.push(format!("{name}es"));
+    forms
+}
+
+/// The folder a sample is written to, made if it is not there, with every link in its
+/// path followed.
+fn prepare(into: &Path) -> Result<PathBuf, DatabaseError> {
+    std::fs::create_dir_all(into)
+        .and_then(|()| into.canonicalize())
+        .map_err(|e| {
+            DatabaseError::new(
+                DatabaseErrorCode::Failed,
+                format!("arc could not make the folder {}: {e}", into.display()),
+            )
+        })
+}
+
+/// `path` as the text DuckDB is given it as.
+fn path_text(path: &Path) -> Result<&str, DatabaseError> {
+    path.to_str().ok_or_else(|| {
+        DatabaseError::new(
+            DatabaseErrorCode::Refused,
+            format!(
+                "arc cannot hand DuckDB the path {}, which is not valid UTF-8",
+                path.display()
+            ),
+        )
+    })
+}
+
+/// The names of a sample's files: `<schema>.<table>.parquet`, each part with anything but
+/// letters, digits, `_` and `-` written as `_`, so no name can leave the folder. A second
+/// file that would take a name already used takes `-2`, and so on.
+#[derive(Default)]
+struct FileNames {
+    used: BTreeSet<String>,
+}
+
+impl FileNames {
+    fn next(&mut self, schema: &str, table: &str) -> String {
+        let part = |text: &str| -> String {
+            let part: String = text
+                .chars()
+                .take(60)
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            if part.is_empty() {
+                "_".to_string()
+            } else {
+                part
+            }
+        };
+        let stem = format!("{}.{}", part(schema), part(table));
+        let mut name = format!("{stem}.parquet");
+        let mut copy = 2;
+        // A folder on a Mac holds `Orders` and `orders` as one name.
+        while !self.used.insert(name.to_lowercase()) {
+            name = format!("{stem}-{copy}.parquet");
+            copy += 1;
+        }
+        name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::types::{ColumnEntry, ForeignKey, TableDescription};
+    use super::*;
+
+    fn facts(name: &str, columns: &[&str], primary_key: &[&str]) -> Facts {
+        Facts {
+            description: TableDescription {
+                schema: Some("main".into()),
+                name: name.into(),
+                columns: columns
+                    .iter()
+                    .map(|column| ColumnEntry {
+                        name: column.to_string(),
+                        r#type: "INTEGER".into(),
+                        nullable: None,
+                        as_text: false,
+                        stats: None,
+                    })
+                    .collect(),
+                primary_key: primary_key.iter().map(|c| c.to_string()).collect(),
+                unique_keys: Vec::new(),
+                foreign_keys: Vec::new(),
+                referenced_by: Vec::new(),
+                triggers: Vec::new(),
+                transactional: true,
+            },
+            kind: TableKind::Table,
+            estimated_rows: None,
+            block_sample: false,
+            whole_numbers: BTreeSet::new(),
+        }
+    }
+
+    fn link(column: &str, parent: &str, key: &str) -> Link {
+        Link {
+            columns: vec![column.into()],
+            parent: TableRef::new(Some("main"), parent),
+            references: vec![key.into()],
+        }
+    }
+
+    #[test]
+    fn a_column_named_for_the_other_tables_key_is_a_candidate_link() {
+        let orders = facts("orders", &["id", "customer_id", "Product_SKU"], &["id"]);
+        assert_eq!(
+            candidate_link(&orders, &facts("customers", &["id", "email"], &["id"])),
+            Some(link("customer_id", "customers", "id"))
+        );
+        assert_eq!(
+            candidate_link(
+                &orders,
+                &facts("customer", &["customer_id"], &["customer_id"])
+            ),
+            Some(link("customer_id", "customer", "customer_id"))
+        );
+        // The names are matched whatever their case, and kept as each table spells them.
+        assert_eq!(
+            candidate_link(&orders, &facts("Products", &["SKU"], &["SKU"])),
+            Some(link("Product_SKU", "Products", "SKU"))
+        );
+    }
+
+    #[test]
+    fn two_tables_that_both_key_on_id_are_not_linked_by_it() {
+        let orders = facts("orders", &["id", "amount"], &["id"]);
+        assert_eq!(
+            candidate_link(&orders, &facts("customers", &["id"], &["id"])),
+            None
+        );
+        // A table with no key of one column has nothing to be pointed at by.
+        assert_eq!(
+            candidate_link(&orders, &facts("lines", &["a", "b"], &["a", "b"])),
+            None
+        );
+    }
+
+    #[test]
+    fn a_table_name_is_tried_in_the_singular_and_the_plural() {
+        assert!(forms("customers").contains(&"customer".to_string()));
+        assert!(forms("categories").contains(&"category".to_string()));
+        assert!(forms("category").contains(&"categories".to_string()));
+        assert!(forms("boxes").contains(&"box".to_string()));
+        assert!(forms("box").contains(&"boxes".to_string()));
+        assert!(forms("s").iter().all(|form| !form.is_empty()));
+    }
+
+    #[test]
+    fn declared_links_are_read_from_the_tables_foreign_keys() {
+        let mut orders = facts("orders", &["id", "customer_id"], &["id"]);
+        let key = ForeignKey {
+            from: "main.orders".into(),
+            columns: vec!["customer_id".into()],
+            to: "main.\"Our Customers\"".into(),
+            references: vec!["id".into()],
+        };
+        orders.description.foreign_keys = vec![
+            key.clone(),
+            key,
+            ForeignKey {
+                from: "main.orders".into(),
+                columns: vec!["a".into()],
+                to: "main.gone".into(),
+                references: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            declared_links(&orders),
+            vec![link("customer_id", "Our Customers", "id")]
+        );
+    }
+
+    #[test]
+    fn a_file_name_cannot_leave_the_folder_or_repeat() {
+        let mut names = FileNames::default();
+        assert_eq!(names.next("main", "orders"), "main.orders.parquet");
+        assert_eq!(names.next("main", "Orders"), "main.Orders-2.parquet");
+        assert_eq!(names.next("main", "orders"), "main.orders-3.parquet");
+        assert_eq!(
+            names.next("../..", "Order Items/../x"),
+            "_____.Order_Items____x.parquet"
+        );
+        assert_eq!(names.next("", ""), "_._.parquet");
+    }
+
+    #[test]
+    fn only_a_whole_number_is_written_to_mysql_unquoted() {
+        for value in ["0", "42", "-7", "18446744073709551615"] {
+            assert!(whole(value), "{value}");
+        }
+        for value in [
+            "",
+            "-",
+            "1.0",
+            "1e3",
+            "1 OR 1=1",
+            "١٢",
+            "123456789012345678901",
+        ] {
+            assert!(!whole(value), "{value}");
+        }
+    }
+}

@@ -1,0 +1,726 @@
+//! End-to-end: `arc database tables`, `describe` and `sample`, through the real `arc`
+//! binary, over a SQLite file and a DuckDB file made in each test by a real DuckDB 2
+//! `duckdb` on PATH. Nothing here reaches the network.
+//!
+//! The tests that open a SQLite file need DuckDB's `sqlite` extension already installed,
+//! and the one that is refused by a closed PostgreSQL port needs its `postgres`
+//! extension. They are `#[ignore]`d so the default test step skips them; CI runs them in
+//! its DuckDB step, which stages both. A real PostgreSQL and MySQL are listed, described
+//! and sampled in `tests/live_services.rs`.
+
+#[allow(dead_code)]
+mod common;
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// The variables a test must not inherit from the shell that runs it: each would point a
+/// connection somewhere other than where the test put it.
+const CLEARED: [&str; 8] = [
+    "PGHOST",
+    "PGPORT",
+    "PGDATABASE",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGSERVICE",
+    "ARC_DUCKDB_BIN",
+    "ARCFORM_OFFLINE",
+];
+
+const SQLITE: &str = r#"{"type": "sqlite", "path": "shop.db"}"#;
+const DUCKDB: &str = r#"{"type": "duckdb", "path": "shop.duckdb"}"#;
+
+/// What one `arc` command did: its exit code, and its output with ANSI codes stripped.
+struct Out {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Out {
+    fn both(&self) -> String {
+        format!("stdout:\n{}\nstderr:\n{}", self.stdout, self.stderr)
+    }
+
+    /// The JSON a command that succeeded printed.
+    fn json(&self) -> Value {
+        assert_eq!(self.code, Some(0), "{}", self.both());
+        serde_json::from_str(&self.stdout).unwrap_or_else(|e| panic!("{e}: {}", self.both()))
+    }
+
+    /// The JSON error a command that failed printed, which must be all of its standard
+    /// output and come with exit 1.
+    fn error(&self) -> Value {
+        assert_eq!(self.code, Some(1), "{}", self.both());
+        serde_json::from_str(&self.stdout).unwrap_or_else(|e| panic!("{e}: {}", self.both()))
+    }
+}
+
+/// A folder holding the database a test reads, and nothing else.
+struct Shop {
+    root: tempfile::TempDir,
+}
+
+impl Shop {
+    fn dir(&self) -> &Path {
+        self.root.path()
+    }
+
+    /// `arc database <args>` in the folder, with `stdin` written to its standard input.
+    fn arc_with_stdin(&self, args: &[&str], stdin: &str) -> Out {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_arc"));
+        cmd.current_dir(self.dir())
+            .arg("database")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for var in CLEARED {
+            cmd.env_remove(var);
+        }
+        let mut child = cmd.spawn().expect("spawn arc");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait for arc");
+        Out {
+            code: out.status.code(),
+            stdout: common::strip_ansi(&String::from_utf8_lossy(&out.stdout)),
+            stderr: common::strip_ansi(&String::from_utf8_lossy(&out.stderr)),
+        }
+    }
+
+    fn arc(&self, args: &[&str]) -> Out {
+        self.arc_with_stdin(args, "")
+    }
+
+    /// Run `sql` in the real DuckDB in the folder.
+    fn duckdb(&self, sql: &str) -> String {
+        let out = Command::new(real_duckdb())
+            .current_dir(self.dir())
+            .args(["-no-init", "-csv", "-noheader", "-c", sql])
+            .output()
+            .expect("run duckdb");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// The SHA-256 of a file in the folder.
+    fn sha256(&self, file: &str) -> String {
+        format!(
+            "{:x}",
+            Sha256::digest(std::fs::read(self.dir().join(file)).unwrap())
+        )
+    }
+
+    /// The names of the files in the folder, sorted.
+    fn files(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+/// The `duckdb` on PATH, which every test here runs.
+fn real_duckdb() -> PathBuf {
+    std::env::var_os("PATH")
+        .and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join("duckdb"))
+                .find(|c| c.is_file())
+        })
+        .expect("these tests run a real DuckDB, and found no `duckdb` on PATH")
+}
+
+/// The tables every test reads: 5,000 customers, 20,000 orders that each name one, a
+/// view whose name holds a space, and visits that name a customer with no key declared.
+/// Every customer from 1 to 5,000 has orders, and no order names another.
+const TABLES: &str = "
+    CREATE TABLE customers(id BIGINT PRIMARY KEY, email VARCHAR UNIQUE);
+    INSERT INTO customers SELECT i, 'c' || i || '@example.com' FROM range(1, 5001) t(i);
+    CREATE TABLE orders(id BIGINT PRIMARY KEY, customer_id BIGINT REFERENCES customers(id),
+                        amount DOUBLE);
+    INSERT INTO orders SELECT i, 1 + (i * 7) % 5000, i * 1.5 FROM range(1, 20001) t(i);
+    CREATE VIEW \"Order Items\" AS SELECT id, amount FROM orders;
+    CREATE TABLE visits(id BIGINT PRIMARY KEY, customer_id BIGINT, \"select\" VARCHAR);
+    INSERT INTO visits SELECT i, 1 + (i * 3) % 5000, 'x' FROM range(1, 3001) t(i);
+";
+
+/// `shop.db`, a SQLite file holding [`TABLES`], made through DuckDB's `sqlite` extension
+/// (loaded, never installed).
+fn sqlite_shop() -> Shop {
+    let shop = Shop {
+        root: tempfile::tempdir().unwrap(),
+    };
+    shop.duckdb(&format!(
+        "LOAD sqlite; ATTACH 'shop.db' AS shop (TYPE sqlite); USE shop; {TABLES}"
+    ));
+    shop
+}
+
+/// `shop.duckdb`, a DuckDB file holding [`TABLES`].
+fn duckdb_shop() -> Shop {
+    let shop = Shop {
+        root: tempfile::tempdir().unwrap(),
+    };
+    shop.duckdb(&format!("ATTACH 'shop.duckdb' AS shop; USE shop; {TABLES}"));
+    shop
+}
+
+/// The entry of `tables` named `name`.
+fn entry<'a>(tables: &'a Value, name: &str) -> &'a Value {
+    tables["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == name)
+        .unwrap_or_else(|| panic!("no table {name} in {tables:#}"))
+}
+
+/// The file of `sample` that holds `table`.
+fn file<'a>(sample: &'a Value, table: &str) -> &'a Value {
+    sample["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["table"] == table)
+        .unwrap_or_else(|| panic!("no file for {table} in {sample:#}"))
+}
+
+/// What `tables` must say of [`TABLES`] in a database of either kind.
+fn assert_lists_the_shop(tables: &Value) {
+    let orders = entry(tables, "orders");
+    assert_eq!(orders["schema"], "main");
+    assert_eq!(orders["kind"], "table");
+    assert_eq!(orders["estimated_rows"], 20_000);
+    assert_eq!(orders["columns"], json!(["id", "customer_id", "amount"]));
+    assert_eq!(entry(tables, "customers")["estimated_rows"], 5_000);
+    let items = entry(tables, "Order Items");
+    assert_eq!(items["kind"], "view");
+    assert_eq!(items["estimated_rows"], Value::Null);
+    assert_eq!(items["columns"], json!(["id", "amount"]));
+    let names: Vec<&str> = tables["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Order Items", "customers", "orders", "visits"]);
+}
+
+/// What `describe` must say of `orders` and `customers` in a database of either kind.
+fn assert_describes_the_shop(shop: &Shop, connection: &str) {
+    let describe = |table: &str| {
+        shop.arc(&["describe", table, "--connection-json", connection, "--json"])
+            .json()
+    };
+    let link = json!({
+        "from": "main.orders", "columns": ["customer_id"],
+        "to": "main.customers", "references": ["id"],
+    });
+    let orders = describe("orders");
+    assert_eq!(orders["schema"], "main");
+    assert_eq!(orders["name"], "orders");
+    assert_eq!(orders["primary_key"], json!(["id"]));
+    assert_eq!(orders["foreign_keys"], json!([link]));
+    assert_eq!(orders["referenced_by"], json!([]));
+    assert_eq!(orders["transactional"], true);
+    let columns: Vec<&str> = orders["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(columns, ["id", "customer_id", "amount"]);
+    assert_eq!(orders["columns"][2]["as_text"], false);
+    assert_eq!(orders["columns"][2]["stats"], Value::Null);
+
+    let customers = describe("main.customers");
+    assert_eq!(customers["primary_key"], json!(["id"]));
+    assert_eq!(customers["unique_keys"], json!([["email"]]));
+    assert_eq!(customers["foreign_keys"], json!([]));
+    assert_eq!(customers["referenced_by"], json!([link]));
+
+    // A name is matched whatever its case, and answered as the database spells it.
+    assert_eq!(describe("MAIN.ORDERS")["name"], "orders");
+    // A column named for a keyword is itself.
+    assert_eq!(describe("visits")["columns"][2]["name"], "select");
+}
+
+/// What `sample` must write for `orders` in a database of either kind.
+fn assert_samples_the_shop(shop: &Shop, connection: &str) {
+    let sample = shop
+        .arc(&[
+            "sample",
+            "orders",
+            "--into",
+            "out",
+            "--connection-json",
+            connection,
+            "--json",
+        ])
+        .json();
+    assert_eq!(sample["files"].as_array().unwrap().len(), 2, "{sample:#}");
+    assert_eq!(sample["method"], "reservoir");
+    assert_eq!(sample["stopped_by"], Value::Null);
+    let orders = file(&sample, "main.orders");
+    assert_eq!(orders["rows"], 1_000);
+    assert_eq!(orders["parents_of"], Value::Null);
+    let customers = file(&sample, "main.customers");
+    assert_eq!(customers["parents_of"], "main.orders");
+    let (orders, customers) = (
+        orders["path"].as_str().unwrap(),
+        customers["path"].as_str().unwrap(),
+    );
+    assert!(Path::new(orders).is_absolute(), "{orders}");
+    assert!(
+        Path::new(orders).starts_with(shop.dir().canonicalize().unwrap().join("out")),
+        "{orders}"
+    );
+    // Every customer an order in the sample names is in the customers file, and no other.
+    assert_eq!(
+        shop.duckdb(&format!(
+            "SELECT count(*), count(DISTINCT o.customer_id),
+                    (SELECT count(*) FROM read_parquet('{orders}') o
+                     WHERE o.customer_id NOT IN (SELECT id FROM read_parquet('{customers}'))),
+                    (SELECT count(*) FROM read_parquet('{customers}') c
+                     WHERE c.id NOT IN (SELECT customer_id FROM read_parquet('{orders}')))
+             FROM read_parquet('{orders}') o"
+        )),
+        format!("1000,{},0,0", sample["files"][1]["rows"].as_u64().unwrap())
+    );
+    // The sample is not the first thousand rows.
+    assert_ne!(
+        shop.duckdb(&format!("SELECT max(id) FROM read_parquet('{orders}')")),
+        "1000"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// SQLite
+// ---------------------------------------------------------------------------------------
+
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn tables_lists_tables_and_views_with_counts() {
+    let shop = sqlite_shop();
+    let tables = shop
+        .arc(&["tables", "--connection-json", SQLITE, "--json"])
+        .json();
+    assert_lists_the_shop(&tables);
+    // SQLite keeps no size.
+    assert_eq!(entry(&tables, "orders")["estimated_bytes"], Value::Null);
+
+    // For a reader: a line a table, the name written as it would be asked for.
+    let out = shop.arc(&["tables", "--connection-json", SQLITE]);
+    assert_eq!(out.code, Some(0), "{}", out.both());
+    assert_eq!(
+        out.stdout,
+        "main.\"Order Items\"  view\n\
+         main.customers      table  ~5000 rows\n\
+         main.orders         table  ~20000 rows\n\
+         main.visits         table  ~3000 rows\n"
+    );
+}
+
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn describe_gives_keys_in_both_directions() {
+    let shop = sqlite_shop();
+    assert_describes_the_shop(&shop, SQLITE);
+
+    let out = shop.arc(&["describe", "customers", "--connection-json", SQLITE]);
+    assert_eq!(out.code, Some(0), "{}", out.both());
+    for line in [
+        "main.customers\n",
+        "primary key: id\n",
+        "unique: email\n",
+        "pointed at by: main.orders (customer_id -> id)\n",
+    ] {
+        assert!(out.stdout.contains(line), "{line:?} in {}", out.stdout);
+    }
+}
+
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn a_sample_brings_the_parents_its_keys_name() {
+    let shop = sqlite_shop();
+    assert_samples_the_shop(&shop, SQLITE);
+}
+
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn a_name_with_a_space_can_be_described_and_sampled() {
+    let shop = sqlite_shop();
+    let asked = "main.\"Order Items\"";
+    let described = shop
+        .arc(&["describe", asked, "--connection-json", SQLITE, "--json"])
+        .json();
+    assert_eq!(described["name"], "Order Items");
+    assert_eq!(described["columns"][1]["name"], "amount");
+    // A view declares no keys and says nothing of which columns may be empty.
+    assert_eq!(described["primary_key"], json!([]));
+    assert_eq!(described["columns"][0]["nullable"], Value::Null);
+
+    let sample = shop
+        .arc(&[
+            "sample",
+            asked,
+            "--into",
+            "out",
+            "--rows",
+            "50",
+            "--connection-json",
+            SQLITE,
+            "--json",
+        ])
+        .json();
+    assert_eq!(sample["files"].as_array().unwrap().len(), 1, "{sample:#}");
+    assert_eq!(sample["files"][0]["table"], asked);
+    assert_eq!(sample["files"][0]["rows"], 50);
+    let path = sample["files"][0]["path"].as_str().unwrap();
+    assert!(path.ends_with("main.Order_Items.parquet"), "{path}");
+    assert_eq!(
+        shop.duckdb(&format!("SELECT count(amount) FROM read_parquet('{path}')")),
+        "50"
+    );
+}
+
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn a_missing_table_is_not_found_and_exits_1() {
+    let shop = sqlite_shop();
+    for args in [
+        vec!["describe", "nope"],
+        vec!["describe", "elsewhere.orders"],
+        vec!["sample", "nope", "--into", "out"],
+        vec!["sample", "orders", "--into", "out", "--with", "nope"],
+    ] {
+        let mut args = args;
+        args.extend(["--connection-json", SQLITE, "--json"]);
+        let out = shop.arc(&args);
+        let error = out.error();
+        assert_eq!(error["error"], "not_found", "{args:?}: {}", out.both());
+        assert!(
+            error["message"].as_str().unwrap().contains("nope")
+                || error["message"].as_str().unwrap().contains("elsewhere"),
+            "{error}"
+        );
+        // Under --json the error is on stdout alone.
+        assert_eq!(out.stderr, "", "{args:?}");
+    }
+    // Without --json it is on stderr, and stdout is empty.
+    let out = shop.arc(&["describe", "nope", "--connection-json", SQLITE]);
+    assert_eq!(out.code, Some(1), "{}", out.both());
+    assert_eq!(out.stdout, "");
+    assert!(
+        out.stderr.contains("database describe (not_found)") && out.stderr.contains("main.nope"),
+        "{}",
+        out.stderr
+    );
+    // A name arc cannot read is refused before the database is asked.
+    let out = shop.arc(&["describe", "a.b.c", "--connection-json", SQLITE, "--json"]);
+    assert_eq!(out.error()["error"], "refused", "{}", out.both());
+}
+
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn nothing_is_written_to_the_database() {
+    let shop = sqlite_shop();
+    let before = shop.sha256("shop.db");
+    let files = shop.files();
+    // A read-write connection is still read through read-only.
+    let writable = r#"{"type": "sqlite", "path": "shop.db", "read_only": false}"#;
+    for connection in [SQLITE, writable] {
+        shop.arc(&["tables", "--connection-json", connection, "--json"])
+            .json();
+        shop.arc(&[
+            "describe",
+            "orders",
+            "--connection-json",
+            connection,
+            "--json",
+        ])
+        .json();
+        let into = tempfile::tempdir().unwrap();
+        shop.arc(&[
+            "sample",
+            "orders",
+            "--into",
+            into.path().to_str().unwrap(),
+            "--with",
+            "visits",
+            "--connection-json",
+            connection,
+            "--json",
+        ])
+        .json();
+    }
+    assert_eq!(shop.sha256("shop.db"), before);
+    // No journal, lock or other file is left beside it.
+    assert_eq!(shop.files(), files);
+}
+
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn with_follows_a_link_no_key_declares() {
+    let shop = sqlite_shop();
+    let sample = |also: &[&str]| {
+        let mut args = vec!["sample", "visits", "--into", "out"];
+        for table in also {
+            args.extend(["--with", table]);
+        }
+        args.extend(["--connection-json", SQLITE, "--json"]);
+        shop.arc(&args).json()
+    };
+    // visits declares no key, so nothing is followed unless a table is named.
+    assert_eq!(sample(&[])["files"].as_array().unwrap().len(), 1);
+    // Named, customers is followed through visits.customer_id; orders has no column
+    // visits could point at it by, since `id` is each table's own key.
+    let followed = sample(&["customers", "orders"]);
+    assert_eq!(
+        followed["files"].as_array().unwrap().len(),
+        2,
+        "{followed:#}"
+    );
+    let customers = file(&followed, "main.customers");
+    assert_eq!(customers["parents_of"], "main.visits");
+    let (visits, customers) = (
+        followed["files"][0]["path"].as_str().unwrap(),
+        customers["path"].as_str().unwrap(),
+    );
+    assert_eq!(
+        shop.duckdb(&format!(
+            "SELECT count(*) FROM read_parquet('{visits}') v
+             WHERE v.customer_id NOT IN (SELECT id FROM read_parquet('{customers}'))"
+        )),
+        "0"
+    );
+}
+
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn a_declared_connection_is_opened_by_its_name() {
+    let shop = sqlite_shop();
+    std::fs::write(
+        shop.dir().join("arcform.yaml"),
+        "name: shop\nconnections:\n  crm:\n    type: sqlite\n    path: shop.db\n\
+         steps:\n  - name: a\n    sql: a.sql\n",
+    )
+    .unwrap();
+    assert_lists_the_shop(
+        &shop
+            .arc(&["tables", "--connection", "crm", "--json"])
+            .json(),
+    );
+    // From another folder, with --dir.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(elsewhere.path())
+        .args([
+            "database",
+            "describe",
+            "orders",
+            "--connection",
+            "crm",
+            "--json",
+            "--dir",
+        ])
+        .arg(shop.dir())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let described: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(described["primary_key"], json!(["id"]));
+
+    let out = shop.arc(&["tables", "--connection", "warehouse", "--json"]);
+    let error = out.error();
+    assert_eq!(error["error"], "refused");
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("'warehouse'") && message.contains("crm"),
+        "{message}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// DuckDB files
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_duckdb_file_is_listed_described_and_sampled() {
+    let shop = duckdb_shop();
+    let before = shop.sha256("shop.duckdb");
+    let tables = shop
+        .arc(&["tables", "--connection-json", DUCKDB, "--json"])
+        .json();
+    assert_lists_the_shop(&tables);
+    assert_describes_the_shop(&shop, DUCKDB);
+    assert_samples_the_shop(&shop, DUCKDB);
+    assert_eq!(shop.sha256("shop.duckdb"), before);
+}
+
+#[test]
+fn a_sample_stops_at_its_time_limit_and_says_so() {
+    let shop = Shop {
+        root: tempfile::tempdir().unwrap(),
+    };
+    shop.duckdb(
+        "ATTACH 'shop.duckdb' AS shop; USE shop;
+         CREATE VIEW endless AS SELECT i FROM range(1000000000000) t(i);",
+    );
+    let started = Instant::now();
+    let out = shop.arc(&[
+        "sample",
+        "endless",
+        "--into",
+        "out",
+        "--seconds",
+        "1",
+        "--connection-json",
+        DUCKDB,
+        "--json",
+    ]);
+    let sample = out.json();
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(sample["stopped_by"], "time", "{sample:#}");
+    assert_eq!(sample["files"], json!([]));
+    // The file it was part way through writing is not left behind.
+    let left: Vec<_> = std::fs::read_dir(shop.dir().join("out")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+// ---------------------------------------------------------------------------------------
+// What is refused, and what an error may say
+// ---------------------------------------------------------------------------------------
+
+#[test]
+#[ignore = "needs DuckDB's postgres extension installed"]
+fn a_password_in_an_error_is_scrubbed() {
+    let shop = Shop {
+        root: tempfile::tempdir().unwrap(),
+    };
+    // A password of characters that mean something to SQL, a connection string and a URL.
+    let password = "p@ss/w:rd#1'";
+    let secrets = json!({"SHOP_USER": "shop", "SHOP_PASSWORD": password}).to_string();
+    // Port 1 answers nothing.
+    let connection = r#"{"type": "postgres", "host": "127.0.0.1", "port": 1, "database": "shop",
+        "credentials": {"user": "SHOP_USER", "password": "SHOP_PASSWORD"}}"#;
+    for json in [true, false] {
+        let mut args = vec!["tables", "--connection-json", connection, "--secrets-stdin"];
+        if json {
+            args.push("--json");
+        }
+        let out = shop.arc_with_stdin(&args, &secrets);
+        assert_eq!(out.code, Some(1), "{}", out.both());
+        for form in [password, "p@ss", "rd#1", "p@ss/w:rd#1''", "p@ss/w:rd#1\\'"] {
+            assert!(!out.both().contains(form), "{form} in {}", out.both());
+        }
+        if json {
+            assert_eq!(out.error()["error"], "unreachable", "{}", out.both());
+        } else {
+            assert!(out.stderr.contains("(unreachable)"), "{}", out.stderr);
+        }
+    }
+}
+
+#[test]
+fn a_credential_that_is_not_set_is_a_sign_in_error_naming_its_variable() {
+    let shop = Shop {
+        root: tempfile::tempdir().unwrap(),
+    };
+    let connection = r#"{"type": "postgres", "host": "127.0.0.1", "port": 1,
+        "credentials": {"password": "ARC_TEST_UNSET_SHOP_PASSWORD"}}"#;
+    let out = shop.arc(&["tables", "--connection-json", connection, "--json"]);
+    let error = out.error();
+    assert_eq!(error["error"], "sign_in", "{}", out.both());
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("ARC_TEST_UNSET_SHOP_PASSWORD"),
+        "{error}"
+    );
+}
+
+#[test]
+fn what_arc_cannot_open_is_refused_without_repeating_a_secret() {
+    let shop = Shop {
+        root: tempfile::tempdir().unwrap(),
+    };
+    let refused = |args: &[&str], stdin: &str| {
+        let out = shop.arc_with_stdin(args, stdin);
+        let error = out.error();
+        assert_eq!(error["error"], "refused", "{}", out.both());
+        assert!(
+            !out.both().contains("hunter2secret"),
+            "a secret was repeated: {}",
+            out.both()
+        );
+        error["message"].as_str().unwrap().to_string()
+    };
+    // A kind of database arc has no way into yet.
+    assert_eq!(
+        refused(
+            &[
+                "tables",
+                "--json",
+                "--connection-json",
+                r#"{"type": "snowflake", "host": "acme"}"#
+            ],
+            ""
+        ),
+        "arc cannot browse a snowflake database"
+    );
+    // A secret where a setting belongs: in a field the entry does not have, in a value
+    // of the wrong type, and inline in an address.
+    for connection in [
+        r#"{"type": "postgres", "password": "hunter2secret"}"#,
+        r#"{"type": "postgres", "port": "hunter2secret"}"#,
+        r#"{"type": "postgres", "host": "shop:hunter2secret@db.internal"}"#,
+        r#"{"type": "postgres", "credentials": {"password": "hunter2secret!"}}"#,
+        "hunter2secret",
+    ] {
+        refused(&["tables", "--json", "--connection-json", connection], "");
+    }
+    // Secrets on stdin that are not a JSON object of strings.
+    refused(
+        &[
+            "tables",
+            "--json",
+            "--connection-json",
+            DUCKDB,
+            "--secrets-stdin",
+        ],
+        r#"{"SHOP_PASSWORD": ["hunter2secret"]}"#,
+    );
+    // No Protocol in the folder to declare the connection.
+    refused(&["tables", "--json", "--connection", "crm"], "");
+
+    // A file that is not there is not made.
+    let out = shop.arc(&["tables", "--json", "--connection-json", SQLITE]);
+    assert_eq!(out.error()["error"], "unreachable", "{}", out.both());
+    assert!(!shop.dir().join("shop.db").exists());
+}
