@@ -2095,6 +2095,14 @@ pub(crate) fn run_with_overrides_and_scrubber(
                             _ => None,
                         };
                         let delay = wait_before(policy, attempt, asked);
+                        // A wait that outlasts the run's own time limit would only leave
+                        // the attempt no time, so the failure in hand stands.
+                        if pipeline_timeout.is_some_and(|limit| {
+                            pipeline_start.elapsed().saturating_add(delay) >= limit
+                        }) {
+                            attempts_made = attempt - 1;
+                            break;
+                        }
                         let err_style = terminal::Style::stderr();
                         let detail = err_style.dimmed(format!(
                             "(attempt {attempt}/{max_attempts}, backoff {:.1}s)",

@@ -1067,6 +1067,10 @@ fn hash_authored_tree_inner(
     let files = collect_authored_files(canon_source, manifest, &BTreeSet::new())?;
     let mut hasher = Sha256::new();
     for (rel, path) in &files {
+        // arc's record beside a fetched file changes each time its source is asked.
+        if crate::ingress_meta::is_sidecar(path) {
+            continue;
+        }
         let bytes = std::fs::read(path).map_err(|e| Error::FileRead {
             path: path.clone(),
             source: e,
@@ -2208,6 +2212,21 @@ steps:
             .unwrap_err()
             .to_string();
         assert!(nested_hash_err.contains("sub_parts"), "{nested_hash_err}");
+    }
+
+    #[test]
+    fn hash_authored_tree_leaves_fetch_sidecars_out() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("arcform.yaml"), "name: p\nsteps: []\n").unwrap();
+        let out = dir.path().join("a.csv");
+        std::fs::write(&out, "id\n1\n").unwrap();
+        let manifest = Manifest::load(dir.path()).unwrap();
+        let hash = || hash_authored_tree(dir.path(), &manifest, &mut BTreeSet::new(), 0).unwrap();
+        let bare = hash();
+        crate::ingress_meta::write(&out, &crate::ingress_meta::FetchMeta::default()).unwrap();
+        assert_eq!(hash(), bare);
+        std::fs::write(&out, "id\n2\n").unwrap();
+        assert_ne!(hash(), bare);
     }
 
     #[test]

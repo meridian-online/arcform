@@ -504,7 +504,7 @@ const MODULE_FILES: [&str; 125] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 109] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 110] = [
     (
         "words.rs",
         "Alias",

@@ -12829,7 +12829,7 @@ const DLT_SCRIPT_FILE: &str = "rest_fetch.py";
 /// The script cache directory `materialize_frozen_script_as` builds for this
 /// operator. Test-only, for the same reason [`UMAP_PROJECT_CACHE_DIR`] is.
 #[cfg(test)]
-const DLT_CACHE_DIR: &str = "arcform-op-dlt-1.0.0";
+const DLT_CACHE_DIR: &str = "arcform-op-dlt-1.1.0";
 
 struct Dlt;
 
@@ -16852,6 +16852,9 @@ out: build/records.jsonl
         assert_eq!(script.file_name().unwrap(), "rest_fetch.py");
         assert_eq!(std::fs::read_to_string(script).unwrap(), DLT_PY);
         assert!(!script.with_file_name("dlt.py").exists());
+        // The test that blocks the script's folder names it with this constant.
+        assert!(script.parent().unwrap().ends_with(DLT_CACHE_DIR));
+        assert_eq!(DLT_CACHE_DIR, format!("arcform-op-dlt-{}", Dlt.version()));
     }
 
     // ── frictionless_validate ────────────────────────────────────────────────
@@ -22684,7 +22687,7 @@ out: build/records.jsonl
             sha256: want.clone(),
             ..Default::default()
         };
-        keep_or_materialise(&cfg, &out, Some(&want), Some(&prior), None, None)
+        keep_or_materialise(&cfg, &out, Some(&want), Some(&prior), None, None, None)
             .expect("matching pin is kept");
     }
 

@@ -3336,6 +3336,7 @@ steps:
                         sha256: "c".repeat(64),
                         content_sha256: None,
                         fetched_unix: Some(1_700_000_000),
+                        asked_unix: None,
                     }),
                     report: None,
                     narrative: Narrative {

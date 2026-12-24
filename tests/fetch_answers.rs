@@ -112,6 +112,23 @@ fn retry_after_is_waited_for_up_to_the_cap() {
 }
 
 #[test]
+fn a_wait_longer_than_the_run_may_take_isnt_started() {
+    let site = Site::start();
+    site.page("/a.csv", 429, "slow down");
+    site.header("/a.csv", "Retry-After", "3600");
+    let dir = project(
+        &site,
+        "    retry: { max_attempts: 2, backoff_sec: 0.01 }\ntimeout_sec: 50\n",
+    );
+    let started = Instant::now();
+    let (code, _, stderr) = run(dir.path());
+    assert!(started.elapsed() < Duration::from_secs(50), "{stderr}");
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("status code 429"), "{stderr}");
+    assert_eq!(site.asked(), ["/a.csv"]);
+}
+
+#[test]
 fn a_stuck_fetch_ends_at_the_steps_time_limit() {
     let site = Site::start();
     site.stall("/a.csv");
