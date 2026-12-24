@@ -242,7 +242,8 @@ pub(crate) fn plan_test(
     let mut keyed_inputs: BTreeSet<&str> = BTreeSet::new();
     let mut placements = Vec::new();
     for (key, fixture) in &test.fixtures {
-        let target = if let Some(step) = manifest.steps.iter().find(|s| s.name == *key) {
+        let target = if let Some(step) = manifest.top_level_steps().iter().find(|s| s.name == *key)
+        {
             if let StandsIn::Tables(tables) = refuse_unfixturable(key, step)? {
                 // A step is often named after one of the tables it makes.
                 let lowered = key.to_lowercase();
@@ -290,7 +291,7 @@ pub(crate) fn plan_test(
             }
         } else {
             let lowered = key.to_lowercase();
-            let non_table_step = manifest.steps.iter().find(|s| {
+            let non_table_step = manifest.top_level_steps().iter().find(|s| {
                 let a = assets(s);
                 a.produces.contains(&lowered)
                     && a.declared_kind.get(&lowered) != Some(&AssetKind::Table)
@@ -329,7 +330,7 @@ pub(crate) fn plan_test(
                     dest: normalize_declared_path(&spec.path),
                 }
             } else if let Some(step) = manifest
-                .steps
+                .top_level_steps()
                 .iter()
                 .find(|s| assets(s).produces.contains(&lowered))
             {
@@ -427,7 +428,7 @@ pub(crate) fn plan_test(
 
     // A fixtured step does not run, so every file it writes, or every table a table fixture
     // stands in for one of, has to come from a fixture.
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         let Some(outputs) = keyed.get(step.name.as_str()) else {
             continue;
         };
@@ -499,7 +500,7 @@ pub(crate) fn plan_test(
     // fixture's step would run on that engine too, which is refused.
     let mut engine_to_duckdb = false;
     if engine_is_runnable(&manifest.engine) && !engine_is_duckdb(&manifest.engine) {
-        let on_engine = manifest.steps.iter().find(|step| {
+        let on_engine = manifest.top_level_steps().iter().find(|step| {
             !tabled.contains(step.name.as_str())
                 && !removed_steps.contains(&step.name)
                 && step.connection.is_none()
@@ -604,7 +605,7 @@ pub(super) fn inspect_protocol(
     let catalog = &reach.catalog;
     let empty_assets = StepAssets::default();
     let is_root = root.is_some();
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         let op = operator(step);
         if root
             .as_ref()

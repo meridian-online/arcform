@@ -984,9 +984,13 @@ LINE 1: SELECT error('x')\n         ^\n";
         let manifest = Manifest::load(dir.path()).unwrap();
         assert_eq!(manifest.db.as_deref(), Some(TEST_DB));
         assert!(!manifest.check_samples);
-        let names: Vec<&str> = manifest.steps.iter().map(|s| s.name.as_str()).collect();
+        let names: Vec<&str> = manifest
+            .top_level_steps()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
         assert_eq!(names, ["load", "arc-test-check-1"]);
-        let check = &manifest.steps[1];
+        let check = &manifest.top_level_steps()[1];
         assert_eq!(check.check.as_deref(), Some(".arc-test/checks/check-1.sql"));
         assert_eq!(check.risk.as_deref(), Some("a wrong table"));
         assert_eq!(
@@ -1151,7 +1155,7 @@ LINE 1: SELECT error('x')\n         ^\n";
         assert_eq!(manifest.engine, "duckdb");
         let connections: Vec<&str> = manifest.connections.keys().map(String::as_str).collect();
         assert_eq!(connections, ["crm"]);
-        let recent = &manifest.steps[0];
+        let recent = &manifest.top_level_steps()[0];
         assert_eq!(recent.name, "recent_orders");
         assert_eq!(
             recent.sql.as_deref(),
@@ -1162,7 +1166,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             recent.description.as_deref(),
             Some("the last week of orders")
         );
-        let people = &manifest.steps[1];
+        let people = &manifest.top_level_steps()[1];
         assert_eq!(people.sql.as_deref(), Some("people.sql"));
         assert_eq!(people.connection.as_deref(), Some("crm"));
 

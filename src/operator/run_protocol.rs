@@ -440,7 +440,7 @@ fn child_has_external_freshness_inner(
         .collect();
 
     let mut skipped_publish_steps = BTreeSet::new();
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         if step.command.is_some()
             || !step.preconditions.is_empty()
             || step
@@ -519,7 +519,7 @@ fn child_has_external_freshness_inner(
     if !built.graph.unreadable.is_empty()
         || !built.graph.passthrough_refusals.is_empty()
         || manifest
-            .steps
+            .top_level_steps()
             .iter()
             .any(|s| s.sql_file().is_some() && !built.sql_steps.contains_key(&s.name))
     {
@@ -544,7 +544,7 @@ fn child_has_external_freshness_inner(
         })
         .collect();
 
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         if skipped_publish_steps.contains(step.name.as_str()) {
             continue;
         }
@@ -698,7 +698,7 @@ fn validate_child_containment(
         }
     }
 
-    for step in &child.steps {
+    for step in child.top_level_steps() {
         if let Some(sql_path) = step.sql_file()
             && crate::record::leaves_the_folder(sql_path)
         {
@@ -760,7 +760,7 @@ fn validate_child_containment(
             )),
             other => other,
         })?;
-    for step in &child.steps {
+    for step in child.top_level_steps() {
         let Some(step_assets) = child_graph.steps.get(&step.name) else {
             continue;
         };

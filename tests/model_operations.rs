@@ -283,7 +283,7 @@ steps:
     fn model_of(&self, step_name: &str) -> String {
         let manifest = arcform::spec::Manifest::load(&self.dir).unwrap();
         let step = manifest
-            .steps
+            .top_level_steps()
             .iter()
             .find(|s| s.name == step_name)
             .unwrap_or_else(|| panic!("no step named `{step_name}`"));

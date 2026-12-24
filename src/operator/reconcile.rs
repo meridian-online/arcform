@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_yaml::Value;
 
-use super::{HeaderSecret, headers_env_requirements, validate_headers_and_env};
+use super::headers_env::{HeaderSecret, headers_env_requirements, validate_headers_and_env};
 use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
@@ -25,6 +25,8 @@ use crate::operator::column_transform::{
 };
 #[cfg(feature = "http-fetch")]
 use crate::operator::column_transform::{append, derive_columns, distinct_values, text};
+#[cfg(feature = "http-fetch")]
+use crate::operator::http_fetch::connect_limit;
 use crate::operator::{OpAssets, OpContext, Operator};
 
 const NAME: &str = "reconcile";
@@ -306,8 +308,8 @@ fn send(
                 .ok_or_else(out_of_time)?
                 .min(REQUEST_TIMEOUT),
         };
-        let connect = super::connect_limit(Some(left));
-        let mut request = if connect < super::connect_limit(None) {
+        let connect = connect_limit(Some(left));
+        let mut request = if connect < connect_limit(None) {
             ureq::builder()
                 .redirects(0)
                 .timeout_connect(connect)
@@ -479,8 +481,8 @@ impl Operator for Reconcile {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         use duckdb::types::Value as Cell;
         let cfg = ReconcileConfig::parse(with)?;
-        let secrets = super::resolve_headers_env(&cfg.headers_env, ctx)?;
-        let headers = super::request_headers(&cfg.headers, &secrets, true);
+        let secrets = super::headers_env::resolve_headers_env(&cfg.headers_env, ctx)?;
+        let headers = super::http_fetch::request_headers(&cfg.headers, &secrets, true);
         let deadline = ctx.timeout.map(|limit| std::time::Instant::now() + limit);
 
         // Every answer is in hand before anything is written, so a service that fails part
@@ -489,7 +491,7 @@ impl Operator for Reconcile {
         let values = distinct_values(NAME, ctx.db_path, &cfg.input, &cfg.column, &added)?;
         let agent = ureq::builder()
             .redirects(0)
-            .timeout_connect(super::connect_limit(None))
+            .timeout_connect(connect_limit(None))
             .build();
         let mut found: BTreeMap<&str, Vec<Candidate>> = BTreeMap::new();
         for batch in values.chunks(cfg.batch_size as usize) {
@@ -560,7 +562,7 @@ pub(crate) fn plan(with: &Value) -> Result<serde_json::Value> {
         "queries": cfg.queries(&["value".to_string()]),
         "batch_size": cfg.batch_size,
         "added": cfg.added().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
-        "headers": super::request_headers(&cfg.headers, &[], true),
+        "headers": super::http_fetch::request_headers(&cfg.headers, &[], true),
         "headers_env": secrets,
     }))
 }

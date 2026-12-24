@@ -1083,7 +1083,7 @@ fn hash_authored_tree_inner(
     }
 
     hasher.update(b"\0subflows\0\n");
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         if !is_run_protocol_step(step) {
             continue;
         }

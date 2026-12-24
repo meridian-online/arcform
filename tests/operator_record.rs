@@ -293,7 +293,12 @@ fn the_tool_writes_the_bytes_the_command_writes() {
         let manifest =
             arcform::spec::Manifest::load(&by_tool.dir).expect("the recorded Protocol loads");
         assert_eq!(
-            manifest.steps.last().unwrap().description.as_deref(),
+            manifest
+                .top_level_steps()
+                .last()
+                .unwrap()
+                .description
+                .as_deref(),
             Some(description),
             "{description:?}: did not read back verbatim"
         );
@@ -335,7 +340,7 @@ fn operator_record_accepts_versioned_op_and_refuses_semantic_faults_via_cli() {
     assert!(out.status.success(), "record op@1 failed: {}", stderr(&out));
 
     let manifest = arcform::spec::Manifest::load(&protocol.dir).expect("manifest loads");
-    let step = manifest.steps.last().unwrap();
+    let step = manifest.top_level_steps().last().unwrap();
     assert_eq!(step.name, "export_orders");
     assert_eq!(step.op.as_deref(), Some("parquet_export@1"));
 
@@ -420,13 +425,16 @@ steps:
     assert!(text.contains("  # Keep sibling comment\n"), "{text}");
     assert!(text.contains("  # UMAP projection step\n"), "{text}");
     let manifest = arcform::spec::Manifest::load(&protocol.dir).unwrap();
-    assert_eq!(manifest.steps[1].op.as_deref(), Some("umap_project@1"));
     assert_eq!(
-        manifest.steps[1].description.as_deref(),
+        manifest.top_level_steps()[1].op.as_deref(),
+        Some("umap_project@1")
+    );
+    assert_eq!(
+        manifest.top_level_steps()[1].description.as_deref(),
         Some("Initial why")
     );
     assert_eq!(
-        manifest.steps[1].with,
+        manifest.top_level_steps()[1].with,
         serde_yaml::to_value(&updated_with).ok()
     );
 
@@ -443,7 +451,9 @@ steps:
     ]);
     assert!(out.status.success(), "update desc failed: {}", stderr(&out));
     assert_eq!(
-        arcform::spec::Manifest::load(&protocol.dir).unwrap().steps[1]
+        arcform::spec::Manifest::load(&protocol.dir)
+            .unwrap()
+            .top_level_steps()[1]
             .description
             .as_deref(),
         Some("Updated: tuned neighbours")
@@ -461,7 +471,10 @@ steps:
     ]);
     assert!(out.status.success(), "clear desc failed: {}", stderr(&out));
     assert_eq!(
-        arcform::spec::Manifest::load(&protocol.dir).unwrap().steps[1].description,
+        arcform::spec::Manifest::load(&protocol.dir)
+            .unwrap()
+            .top_level_steps()[1]
+            .description,
         None
     );
 
@@ -583,7 +596,10 @@ steps:
     assert_ne!(mcp_clear["isError"], true, "{mcp_clear}");
     assert_eq!(by_cli.manifest(), by_mcp.manifest());
     assert_eq!(
-        arcform::spec::Manifest::load(&by_mcp.dir).unwrap().steps[0].description,
+        arcform::spec::Manifest::load(&by_mcp.dir)
+            .unwrap()
+            .top_level_steps()[0]
+            .description,
         None
     );
 
