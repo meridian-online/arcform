@@ -704,14 +704,16 @@ def write_persisted_fit(
     `PermissionError` traceback with the flag that caused it nowhere in the message.
 
     Written to `<fit>.part` and renamed, so a process stopped mid-write leaves no fit
-    rather than a truncated one that every later run would refuse to read. A link at
-    `fit_path` is followed, so the rename replaces the file it names and not the link.
+    rather than a truncated one that every later run would refuse to read. The rename
+    replaces a link at `fit_path` rather than following it, so a link in a cloned Protocol
+    cannot send the fit outside its folder.
     """
     part = None
     try:
         fit_path.parent.mkdir(parents=True, exist_ok=True)
-        final = os.path.realpath(fit_path)
-        part = final + ".part"
+        if fit_path.is_dir():
+            raise IsADirectoryError("it is a directory")
+        part = f"{fit_path}.part"
         # A killed run can leave a stale .part. A symbolic link left at that name would carry
         # the write to the file it points to, so whatever is there goes and "x" makes it new.
         if os.path.lexists(part):
@@ -722,7 +724,7 @@ def write_persisted_fit(
                 handle,
                 protocol=5,
             )
-        os.replace(part, final)
+        os.replace(part, fit_path)
     except Exception as exc:
         if part is not None:
             try:

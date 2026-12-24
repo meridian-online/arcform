@@ -713,20 +713,22 @@ class WritePersistedFitTest(unittest.TestCase):
         self.assertIn(str(self.fit), str(refused.exception))
         self.assertEqual(os.listdir(self.fit.parent), [])
 
-    def test_a_fit_path_naming_a_directory_is_refused_and_leaves_nothing_beside_it(self) -> None:
+    def test_a_fit_path_naming_a_directory_is_refused_and_touches_nothing_beside_it(self) -> None:
         self.fit.mkdir(parents=True)
+        self.part.write_text("not ours")
         with self.assertRaises(up.Refusal):
             self.write(self.fit)
-        self.assertEqual(os.listdir(self.fit.parent), ["homes.umap"])
+        self.assertEqual(self.part.read_text(), "not ours")
 
-    def test_a_linked_fit_path_is_written_through_and_stays_a_link(self) -> None:
+    def test_a_link_at_the_fit_path_is_replaced_and_nothing_is_written_where_it_points(self) -> None:
         elsewhere = self.dir / "elsewhere"
         elsewhere.mkdir()
         self.fit.parent.mkdir()
         self.fit.symlink_to(elsewhere / "real.umap")
         self.write(self.fit)
-        self.assertTrue(self.fit.is_symlink())
-        self.assertEqual(os.listdir(elsewhere), ["real.umap"])
+        self.assertFalse(self.fit.is_symlink())
+        self.assertEqual(os.listdir(elsewhere), [])
+        self.assertEqual(os.listdir(self.fit.parent), ["homes.umap"])
 
     def test_a_link_left_at_the_part_name_does_not_carry_the_write_elsewhere(self) -> None:
         victim = self.dir / "victim"
