@@ -664,6 +664,9 @@ pub mod mock {
         pub total_retries: std::cell::Cell<usize>,
         /// Counts `record_step` calls, standing in for the time a row was written.
         pub writes: std::cell::Cell<usize>,
+        /// How many `get_step_state` calls succeed before one fails. `None` fails none,
+        /// and it is `None` again once one has.
+        pub reads_before_failure: std::cell::Cell<Option<usize>>,
     }
 
     impl MockStateBackend {
@@ -674,6 +677,7 @@ pub mod mock {
                 init_called: RefCell::new(false),
                 total_retries: std::cell::Cell::new(0),
                 writes: std::cell::Cell::new(0),
+                reads_before_failure: std::cell::Cell::new(None),
             }
         }
     }
@@ -685,6 +689,12 @@ pub mod mock {
         }
 
         fn get_step_state(&self, step_name: &str) -> Result<Option<StepState>> {
+            if let Some(left) = self.reads_before_failure.get() {
+                self.reads_before_failure.set(left.checked_sub(1));
+                if left == 0 {
+                    return Err(Error::StateBackend("state read failed".to_string()));
+                }
+            }
             Ok(self.states.borrow().get(step_name).cloned())
         }
 

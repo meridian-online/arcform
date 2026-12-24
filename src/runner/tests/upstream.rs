@@ -634,9 +634,12 @@ fn a_fingerprint_arc_0_3_0_wrote_still_matches_unchanged_inputs() {
 #[test]
 fn a_reader_of_a_name_with_no_file_runs_after_an_interrupted_run() {
     let read = "CREATE TABLE summary AS SELECT count(*) FROM customers;";
+    // The SQL step in front keeps `fetch` from being the only kind of step there is: it
+    // is `fetch` being a command that lets the name stand for its last run.
     let manifest = |line: &str| {
         format!(
             "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: load\n    sql: models/load.sql\n\
              \x20 - name: fetch\n    command: \"{line}\"\n    produces: [customers]\n\
              \x20   preconditions:\n      - command: \"true\"\n\
              \x20 - name: other\n    command: \"echo other\"\n\
@@ -647,7 +650,10 @@ fn a_reader_of_a_name_with_no_file_runs_after_an_interrupted_run() {
     setup_project(
         dir.path(),
         &manifest("echo fetch"),
-        &[("models/read.sql", read)],
+        &[
+            ("models/load.sql", "CREATE TABLE a AS SELECT 1 AS n;"),
+            ("models/read.sql", read),
+        ],
     );
     let state = MockStateBackend::new();
     // Forced, since a command step that never ran is left to its precondition.
@@ -710,4 +716,77 @@ fn an_earlier_reader_of_a_kept_table_runs_after_a_later_step_wrote_to_it() {
     let settled = MockEngine::new();
     run(dir.path(), &settled, &state, false).unwrap();
     assert!(sql_run(&settled).is_empty(), "{:?}", sql_run(&settled));
+}
+
+/// A state read that fails while arc decides what is stale fails the run. Taking it for
+/// a step with nothing recorded would skip a step whose input was rebuilt.
+#[test]
+fn a_failed_state_read_while_deciding_what_is_stale_fails_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [customers]\n\
+         \x20   preconditions:\n      - command: \"true\"\n\
+         \x20 - name: read\n    sql: models/read.sql\n",
+        &[(
+            "models/read.sql",
+            "CREATE TABLE summary AS SELECT count(*) FROM customers;",
+        )],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, true).unwrap();
+
+    // Nothing is stale, so every read is one that decides whether something is.
+    let mut failed = 0;
+    loop {
+        state.reads_before_failure.set(Some(failed));
+        let result = run(dir.path(), &MockEngine::new(), &state, false);
+        if state.reads_before_failure.take().is_some() {
+            result.unwrap();
+            break;
+        }
+        assert!(result.is_err(), "read {failed} failed and the run did not");
+        failed += 1;
+    }
+    assert!(failed > 0);
+}
+
+/// A state read that fails is never taken for a changed input: a step whose upstream ran
+/// again does not run because what it last read could not be looked up.
+#[test]
+fn a_failed_state_read_does_not_run_an_unchanged_step() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: load\n    sql: models/load.sql\n\
+         \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/a.txt]\n\
+         \x20 - name: copy\n    sql: models/copy.sql\n    depends_on: [build/a.txt]\n",
+        &[
+            ("build/a.txt", "one\n"),
+            ("models/load.sql", "CREATE TABLE a AS SELECT 1 AS n;"),
+            ("models/copy.sql", "CREATE TABLE t AS SELECT * FROM a;"),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+
+    let mut failed = 0;
+    loop {
+        state.reads_before_failure.set(Some(failed));
+        let engine = MockEngine::new();
+        let result = run(dir.path(), &engine, &state, false);
+        assert!(
+            sql_run(&engine).is_empty(),
+            "read {failed} failed and ran {:?}",
+            sql_run(&engine)
+        );
+        if state.reads_before_failure.take().is_some() {
+            result.unwrap();
+            break;
+        }
+        failed += 1;
+    }
+    assert!(failed > 0);
 }

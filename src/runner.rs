@@ -5447,7 +5447,8 @@ fn upstream_input_hash(
     }
     let later: std::collections::BTreeSet<String> = steps
         .iter()
-        .skip(step_pos.map_or(steps.len(), |pos| pos + 1))
+        .skip_while(|s| s.name != step.name)
+        .skip(1)
         .map(|s| format!("ran\u{1f}{}", s.name))
         .collect();
     let (mut before, mut all) = (String::new(), String::new());
