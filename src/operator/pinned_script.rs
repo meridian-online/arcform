@@ -1,6 +1,6 @@
 //! The operators that run a script the Protocol carries, pinned by its digest, with its
 //! packages pinned by version: `bun@1` (JavaScript and TypeScript) and `uvr@1` (R), and
-//! the checks they share with `uv@1` (Python), which lives in `operator.rs`.
+//! the checks they share with `uv@1` (Python), which lives in `uv.rs`.
 //!
 //! Neither tool takes a pinned package on its command line, as `uv run --with` does, so
 //! each operator runs a copy of the script, made from the bytes the digest was checked
@@ -22,10 +22,9 @@ use serde_yaml::Value;
 
 use crate::engine::{AnswerDir, StepOutput};
 use crate::error::{Error, Result};
-use crate::operator::{
-    OpAssets, OpContext, Operator, OutputMode, parse_finetype_version, run_process,
-    run_process_within,
-};
+use crate::operator::datapackage_describe::parse_finetype_version;
+use crate::operator::process::{OutputMode, run_process, run_process_within};
+use crate::operator::{OpAssets, OpContext, Operator};
 
 /// Whether `op` runs a script the Protocol carries, which arc cannot see inside: such a
 /// step names its secrets under `secrets:` as a `command:` step does, and its script is
