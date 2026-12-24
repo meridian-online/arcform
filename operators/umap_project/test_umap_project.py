@@ -24,7 +24,12 @@ Stdlib-only (unittest), matching the shape of describe.py's tests.
 from __future__ import annotations
 
 import importlib.util
+import os
+import pickle
+import signal
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -648,6 +653,80 @@ class FitFlagTest(unittest.TestCase):
         ap.add_argument("--fit", default=None)
         self.assertIsNone(ap.parse_args([]).fit)
         self.assertEqual(ap.parse_args(["--fit", "m.pkl"]).fit, "m.pkl")
+
+
+# Writes a fit to argv[1] in a process of its own and is killed partway through: the
+# digests are enough to have reached the disk before the pickle gets to the reducer, and
+# pickling the reducer is what sends the signal. SIGKILL is how arc stops a step at its
+# `timeout_sec`, so nothing in the script gets to clean up.
+_KILLED_MID_WRITE = """
+import importlib.util, os, signal, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("up", sys.argv[2])
+up = importlib.util.module_from_spec(spec)
+sys.modules["up"] = up
+spec.loader.exec_module(up)
+class KillsTheProcess:
+    def __reduce__(self):
+        os.kill(os.getpid(), signal.SIGKILL)
+digests = [f"{i:064x}" for i in range(20000)]
+up.write_persisted_fit(Path(sys.argv[1]), {}, "id", digests, [], KillsTheProcess())
+"""
+
+
+class _CannotBePickled:
+    def __reduce__(self):
+        raise ValueError("no")
+
+
+class WritePersistedFitTest(unittest.TestCase):
+    """The fit's path holds a whole fit or nothing, however the write ends."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.fit = self.dir / "maps" / "homes.umap"
+        self.part = self.dir / "maps" / "homes.umap.part"
+
+    def write(self, fit: Path, reducer=None) -> None:
+        up.write_persisted_fit(fit, {}, "id", ["a"], [[0.0, 1.0]], reducer)
+
+    def test_a_process_killed_mid_write_leaves_no_fit_and_the_next_run_writes_one(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-c", _KILLED_MID_WRITE, str(self.fit), str(HERE / "umap_project.py")],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, -signal.SIGKILL, proc.stderr)
+        self.assertFalse(self.fit.exists(), "a truncated fit was left at the path")
+        # The kill landed inside the write, not before it.
+        self.assertGreater(self.part.stat().st_size, 0)
+
+        self.write(self.fit)
+        self.assertEqual(pickle.loads(self.fit.read_bytes())["base_row_digests"], ["a"])
+        self.assertEqual(os.listdir(self.fit.parent), ["homes.umap"])
+
+    def test_a_write_that_fails_is_refused_and_leaves_nothing_behind(self) -> None:
+        with self.assertRaises(up.Refusal) as refused:
+            self.write(self.fit, _CannotBePickled())
+        self.assertIn(str(self.fit), str(refused.exception))
+        self.assertEqual(os.listdir(self.fit.parent), [])
+
+    def test_a_fit_path_naming_a_directory_is_refused_and_leaves_nothing_beside_it(self) -> None:
+        self.fit.mkdir(parents=True)
+        with self.assertRaises(up.Refusal):
+            self.write(self.fit)
+        self.assertEqual(os.listdir(self.fit.parent), ["homes.umap"])
+
+    def test_a_linked_fit_path_is_written_through_and_stays_a_link(self) -> None:
+        elsewhere = self.dir / "elsewhere"
+        elsewhere.mkdir()
+        self.fit.parent.mkdir()
+        self.fit.symlink_to(elsewhere / "real.umap")
+        self.write(self.fit)
+        self.assertTrue(self.fit.is_symlink())
+        self.assertEqual(os.listdir(elsewhere), ["real.umap"])
 
 
 if __name__ == "__main__":

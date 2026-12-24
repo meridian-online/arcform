@@ -702,16 +702,29 @@ def write_persisted_fit(
     naming a directory, or a path under a file, or one this process cannot write. Each of
     those left the operator as an `IsADirectoryError`, `NotADirectoryError` or
     `PermissionError` traceback with the flag that caused it nowhere in the message.
+
+    Written to `<fit>.part` and renamed, so a process stopped mid-write leaves no fit
+    rather than a truncated one that every later run would refuse to read. A link at
+    `fit_path` is followed, so the rename replaces the file it names and not the link.
     """
+    part = None
     try:
         fit_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(fit_path, "wb") as handle:
+        final = os.path.realpath(fit_path)
+        part = final + ".part"
+        with open(part, "wb") as handle:  # "wb" truncates a stale .part from a killed run
             pickle.dump(
                 fit_record(header, fit_id, digests, coordinates, reducer),
                 handle,
                 protocol=5,
             )
+        os.replace(part, final)
     except Exception as exc:
+        if part is not None:
+            try:
+                os.remove(part)
+            except OSError:
+                pass  # never opened, or not ours to remove; `exc` is what to report
         raise Refusal(
             f"the fitted projection could not be written to --fit {fit_path}: "
             f"{type(exc).__name__}: {exc}. --fit names the FILE the fit is written to and "
