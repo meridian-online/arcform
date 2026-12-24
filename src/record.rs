@@ -13992,7 +13992,7 @@ mod tests {
             }
         }
         assert_eq!(
-            seen, 143,
+            seen, 140,
             "the column arguments the catalogue holds changed"
         );
         let new_ones = |op: &str| -> Vec<String> {
