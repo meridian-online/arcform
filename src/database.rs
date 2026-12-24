@@ -69,11 +69,11 @@ const CONNECT_TIMEOUT: u64 = 10;
 const TIMEOUT_SLACK_MS: u64 = 1_000;
 
 /// Check that something answers at a PostgreSQL or MySQL connection's address within
-/// `limit`, so that a host which drops every packet is given up on then and not when
+/// `seconds`, so that a host which drops every packet is given up on then and not when
 /// the operating system gives up, which can be minutes. MySQL's client is given no
 /// limit of its own. A connection that names no host, as a file's does not, or a socket
 /// file, is not checked.
-fn answers(kind: Kind, connection: &Connection, limit: Duration) -> Result<(), DatabaseError> {
+fn answers(kind: Kind, connection: &Connection, seconds: u64) -> Result<(), DatabaseError> {
     use std::net::{TcpStream, ToSocketAddrs};
 
     let Some(host) = connection.host.as_deref().filter(|h| !h.starts_with('/')) else {
@@ -93,7 +93,8 @@ fn answers(kind: Kind, connection: &Connection, limit: Duration) -> Result<(), D
             format!("nothing answered at {host}:{port}: {why}"),
         )
     };
-    let deadline = Instant::now() + limit;
+    // A limit of no seconds still gets a second to try in.
+    let deadline = Instant::now() + Duration::from_secs(seconds.max(1));
     let addresses: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(|e| unreachable(e.to_string()))?
@@ -197,11 +198,7 @@ pub(crate) fn open(
     // request's time; the download that may follow takes as long as it takes and is no
     // part of that time. A file names no host, so nothing is tried for one.
     let trying = Instant::now();
-    answers(
-        kind,
-        &attached.connection,
-        Duration::from_secs(seconds.max(1)),
-    )?;
+    answers(kind, &attached.connection, seconds)?;
     let tried = trying.elapsed();
     crate::inspect::install_for_one(
         &attached.conn,
@@ -669,7 +666,7 @@ mod tests {
     #[test]
     fn an_address_is_tried_only_where_there_is_one_host_to_try() {
         let connection = |json: String| -> Connection { serde_json::from_str(&json).unwrap() };
-        let limit = Duration::from_secs(5);
+        let limit = 5;
         // A port something listens on answers.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let open = listener.local_addr().unwrap().port();
@@ -679,6 +676,7 @@ mod tests {
             ))
         };
         assert_eq!(answers(Kind::Postgres, &at(open), limit), Ok(()));
+        assert_eq!(answers(Kind::Postgres, &at(open), 0), Ok(()));
         // One nothing listens on does not, and the error says where.
         drop(listener);
         let error = answers(Kind::Mysql, &at(open), limit).unwrap_err();

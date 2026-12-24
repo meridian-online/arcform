@@ -690,6 +690,12 @@ fn a_host_that_never_answers_is_unreachable_within_the_limit() {
             "--json",
         ]);
         assert_eq!(out.error()["error"], "unreachable", "{}", out.both());
+        // arc's own try of the address gave up, before DuckDB was asked to connect.
+        assert!(
+            out.both().contains("nothing answered at 10.255.255.1"),
+            "{}",
+            out.both()
+        );
         assert!(
             started.elapsed() < Duration::from_secs(8),
             "{kind} took {:?}",
