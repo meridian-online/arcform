@@ -1391,9 +1391,11 @@ pub(crate) fn leaves_the_folder(path: &str) -> bool {
 /// DuckDB does not refuse two columns of one name in a `CREATE TABLE … AS`: it
 /// keeps the first and gives the second a suffix (`__arc_numbered_1`), so the
 /// rename would then take the table's own column for the new one. The statement
-/// looks for that suffixed name in the table just made, inside the step's
-/// transaction, so a refused run leaves no table behind. It names only the
-/// catalogue, so it adds no table to what the step reads.
+/// looks in the table just made for a suffixed name after the plain one, inside
+/// the step's transaction, so a refused run leaves no table behind. A table that
+/// holds only `__arc_numbered_1` is no clash: the new column comes after it, under
+/// the plain name. The statement names only the catalogue, so it adds no table to
+/// what the step reads.
 ///
 /// Every operation's SQL passes through here ([`Operation::model`]), so a writer
 /// needs no check of its own. `rename-column` is left out: the column it
@@ -1409,7 +1411,7 @@ fn refuse_internal_name_clash(operation: &str, step: &str, sql: String) -> Strin
     // The renames are the last statements before the `COMMIT`, a line each. Read
     // from the end, so text an argument holds is never taken for one.
     let mut start = body.len();
-    let mut suffixed = Vec::new();
+    let mut names = Vec::new();
     for line in body.split_inclusive('\n').rev() {
         let Some(name) = line
             .strip_prefix(&rename)
@@ -1419,24 +1421,29 @@ fn refuse_internal_name_clash(operation: &str, step: &str, sql: String) -> Strin
         else {
             break;
         };
-        suffixed.push(format!("'{name}_1'"));
+        names.push(format!("'{name}'"));
         start -= line.len();
     }
-    if suffixed.is_empty() {
+    if names.is_empty() {
         return sql;
     }
-    suffixed.reverse();
+    names.reverse();
     let guard = format!(
         "SELECT CASE WHEN count(*) > 0 THEN error('{operation}: the table read already has a column \
-         called ' || regexp_replace(min(column_name), '_1$', '') || ', a name this step uses for \
-         itself; rename that column first') END\n\
-         FROM duckdb_columns()\n\
-         WHERE database_name = current_database()\n  \
-           AND schema_name = current_schema()\n  \
-           AND lower(table_name) = lower('{}')\n  \
-           AND lower(column_name) IN ({});\n",
+         called ' || min(own.column_name) || ', a name this step uses for itself; rename that \
+         column first') END\n\
+         FROM duckdb_columns() AS own\n\
+         JOIN duckdb_columns() AS added\n  \
+           ON added.table_oid = own.table_oid\n  \
+           AND added.database_oid = own.database_oid\n  \
+           AND added.column_index > own.column_index\n  \
+           AND regexp_replace(lower(added.column_name), '_[0-9]+$', '') = lower(own.column_name)\n\
+         WHERE own.database_name = current_database()\n  \
+           AND own.schema_name = current_schema()\n  \
+           AND lower(own.table_name) = lower('{}')\n  \
+           AND lower(own.column_name) IN ({});\n",
         sql_escape(step),
-        suffixed.join(", "),
+        names.join(", "),
     );
     format!("{}{guard}{}", &sql[..start], &sql[start..])
 }
