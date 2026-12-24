@@ -460,6 +460,28 @@ steps:
     );
 }
 
+// A check and a measure are held to their step's limit as a SQL step is.
+#[test]
+fn a_check_and_a_measure_are_given_their_steps_time_limit() {
+    for (kind, risk) in [("check", "    risk: a row is wrong\n"), ("measure", "")] {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            &format!(
+                "name: t\nsteps:\n  - name: slow\n    {kind}: q.sql\n{risk}    timeout_sec: 5\n"
+            ),
+            &[("q.sql", "SELECT 1 AS n;\n")],
+        );
+        let engine = MockEngine::new();
+        engine.set_timeout_fire();
+        let err = run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+        assert!(
+            matches!(&err, Error::StepTimeout { step } if step == "slow"),
+            "{kind}: {err:?}"
+        );
+    }
+}
+
 // No timeout → no StepTimeout.
 #[test]
 fn test_res_no_timeout_no_error() {

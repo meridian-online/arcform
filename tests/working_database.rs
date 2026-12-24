@@ -641,6 +641,33 @@ fn arc_registry_run_records_the_entry_it_ran_and_does_not_publish() {
     assert_eq!(record["run"]["protocol"]["reference"], "tally@v1.0");
 }
 
+// `--param` reaches the entry's steps, over the default its `arcform.yaml` gives.
+#[test]
+fn arc_registry_run_gives_the_entry_its_params() {
+    let fx = Fixture::new();
+    let (cache, entry) = registry_entry(
+        &fx,
+        "name: tally\nparams:\n  region:\n    default: vic\nsteps:\n  - name: write\n    command: echo \"$ARC_PARAM_REGION\" > region.txt\n",
+        &[],
+    );
+    ok(
+        fx.command(
+            fx.root.path(),
+            &["registry", "run", "tally", "--param", "region=nsw"],
+        )
+        .env("ARCFORM_REGISTRY_CACHE", &cache)
+        .env(
+            "ARCFORM_REGISTRY_INDEX",
+            "https://example.invalid/registry.yaml",
+        )
+        .output()
+        .expect("spawn arc"),
+        "arc registry run tally --param region=nsw",
+    );
+    let region = std::fs::read_to_string(entry.join("region.txt")).unwrap();
+    assert_eq!(region.trim(), "nsw");
+}
+
 // A registry run that fails part-way has already written files, so it names their folder too.
 // The cache root is given relative to the caller's directory, and still means that directory
 // to an `arc` a step starts after the run has entered the entry's folder.
