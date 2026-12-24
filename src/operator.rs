@@ -14080,6 +14080,14 @@ mod tests {
         }
     }
 
+    // What is left of the timeout once the process exits is still allowed for its output.
+    #[test]
+    fn captured_output_that_ends_after_the_process_but_within_the_timeout_is_kept() {
+        let script = "(sleep 2; echo late) & echo early";
+        let out = capture_sh(script, Some(Duration::from_secs(60))).unwrap();
+        assert_eq!(out.stdout.as_deref(), Some("early\nlate\n"));
+    }
+
     // A process that failed says so, even when one it left running holds its output open.
     #[test]
     fn a_captured_process_that_fails_keeps_its_exit_code_and_stderr() {
