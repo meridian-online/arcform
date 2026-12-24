@@ -1,14 +1,10 @@
-//! The `offline` tests: files that drive the built `arc` and have no `#[ignore]`d test.
-//!
-//! They use no live service, and once CONTRIBUTING.md's setup is done, no network: the lake
-//! tests install DuckDB's `ducklake` extension when it is missing, and those with a store's
-//! credentials load `httpfs`. A test that needs the `finetype` command line or extension
-//! says it skipped when that is missing, and fails instead under
-//! `ARCFORM_REQUIRE_FINETYPE_CLI` or `ARCFORM_REQUIRE_FINETYPE_EXT`, which CI sets.
+//! The `cli` tests: files that drive the built `arc` and have no `#[ignore]`d test. Set up
+//! as CONTRIBUTING.md says first; a file that needs anything more says so at its top or on
+//! the test.
 //!
 //! Cargo links one executable for each test target, and each links the whole crate, so
 //! the files of this folder are modules of a few targets rather than a target each. One
-//! file's tests run with `cargo test --test offline <file>::`.
+//! file's tests run with `cargo test --test cli <file>::`.
 //!
 //! A new test file is named in one of three roots: here; in `tools.rs`, when it has an
 //! `#[ignore]`d test; or in `library.rs`, when it needs no `arc` binary. A file whose tests

@@ -3,7 +3,7 @@
 //! tests run with every `cargo test`.
 //!
 //! CI runs the ignored ones a file at a time, each in the step that has what it needs, with
-//! `cargo test --test tools <file>:: -- --include-ignored`. `offline.rs` says where a new
+//! `cargo test --test tools <file>:: -- --include-ignored`. `cli.rs` says where a new
 //! test file goes.
 
 mod common;

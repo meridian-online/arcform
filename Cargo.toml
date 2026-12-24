@@ -36,7 +36,7 @@ include = [
     "/LICENSE",
 ]
 # Each test target links the whole crate, so the files of tests/ are modules of the few
-# targets under `[[test]]` below, not a target each. `tests/offline.rs` says where a new
+# targets under `[[test]]` below, not a target each. `tests/cli.rs` says where a new
 # file goes, and `scripts/check_wiring.py` fails on one no target compiles.
 autotests = false
 
@@ -58,8 +58,8 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [[test]]
-name = "offline"
-path = "tests/offline.rs"
+name = "cli"
+path = "tests/cli.rs"
 required-features = ["cli"]
 
 [[test]]

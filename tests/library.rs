@@ -1,5 +1,5 @@
 //! The `library` tests: they use the published crate, or files of the repository, and never
-//! start `arc`, so they also build with `--no-default-features`. `offline.rs` says where a
+//! start `arc`, so they also build with `--no-default-features`. `cli.rs` says where a
 //! new test file goes.
 
 mod history_per_file;

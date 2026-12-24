@@ -214,7 +214,7 @@ jobs:
           cargo test --locked --features mcp --lib finetype -- --include-ignored
           cargo test --locked --features mcp --test tools finetype_validate:: -- --include-ignored
           cargo test --locked --features mcp --test tools table_profile:: -- --include-ignored
-          cargo test --locked --features mcp --test offline skills::
+          cargo test --locked --features mcp --test cli skills::
 
   release:
     name: Create the GitHub release

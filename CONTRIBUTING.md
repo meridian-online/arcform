@@ -50,10 +50,10 @@ You need Rust (CI uses 1.94), Python 3, and both DuckDB's shared library and its
    export PATH="$DUCKDB_LIB_DIR:$PATH"
    ```
 
-3. Install the two DuckDB extensions the tests expect to find. This needs the network:
+3. Install the three DuckDB extensions the tests expect to find. This needs the network:
 
    ```sh
-   duckdb -c "INSTALL ducklake; INSTALL httpfs;"
+   duckdb -c "INSTALL ducklake; INSTALL httpfs; INSTALL fts;"
    ```
 
 4. Run what CI runs first:
@@ -65,7 +65,7 @@ You need Rust (CI uses 1.94), Python 3, and both DuckDB's shared library and its
    python3 -I scripts/check_wiring.py
    ```
 
-   Add a new test file to `tests/offline.rs`, `tests/tools.rs` or `tests/library.rs`, whose opening comments say which; Cargo compiles only the files they name. One file's tests run with `cargo test --test offline <file>::`.
+   Add a new test file to `tests/cli.rs`, `tests/tools.rs` or `tests/library.rs`, whose opening comments say which; Cargo compiles only the files they name. One file's tests run with `cargo test --test cli <file>::`.
 
 5. If you changed `arc mcp` or a skill, also run `cargo test --workspace --features mcp`.
 6. If you changed how arc reaches a database, object store, file server or web address, also run the tests against real ones. They need Docker, `uv` and, once, `duckdb -c "INSTALL postgres; INSTALL mysql;"`:

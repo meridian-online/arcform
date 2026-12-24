@@ -22,12 +22,17 @@ package.
 
        #[ignore = "not run by CI: needs a GPU"]
 
-   The files of tests/ are modules of a few test targets (`tests/offline.rs`
+   The files of tests/ are modules of a few test targets (`tests/cli.rs`
    says why), which brings three faults Cargo does not report, so each fails
    here: a file no target declares, which is never compiled; a filter in a
    workflow that names no test, which runs none and passes; and a file sharing
    an executable with others that sets an environment variable or the working
    directory, which every test in the process sees.
+
+   A filter ends in `::`, and in a one-line `run:` a colon before a space or the
+   line's end makes the whole workflow invalid YAML, so GitHub runs none of it.
+   Such a line fails here. This is not a full YAML check, and ci.yml cannot run it
+   when ci.yml is the broken file: run this script before committing.
 
 2. `include_str!`, `include_bytes!` and `include!` read files at compile time,
    so each file one of them names outside test code (src/ and build.rs;
@@ -51,7 +56,8 @@ module: some filter must select the whole module it is written in.
     python3 -I scripts/check_wiring.py [--root DIR]
 
     exit 0  every test file is compiled, every ignored test runs in CI, every
-            filter names a test, every embedded file is packaged
+            filter names a test, no one-line `run:` holds a colon that breaks
+            the workflow, every embedded file is packaged
             and the review guidelines carry REVIEW.md
     exit 1  a test or a file is named, with what to change
     exit 2  a file could not be read or parsed
@@ -786,7 +792,7 @@ def main():
     for rel, tests, _, _, process_calls in scanned:
         if rel.startswith("tests/") and rel not in places:
             problems.append(f"{rel}: no test target compiles it, so nothing in it runs: declare it with "
-                            "`mod <name>;` in one of the test targets' files, as tests/offline.rs says")
+                            "`mod <name>;` in one of the test targets' files, as tests/cli.rs says")
         if rel.startswith("tests/") and any(mods for _, mods, _ in places.get(rel, [])):
             for name, ln in process_calls:
                 problems.append(f"{rel}:{ln}: {name} changes what every test in the same executable sees: "
