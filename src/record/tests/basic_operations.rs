@@ -1349,3 +1349,40 @@ fn a_fill_value_that_is_not_one_expression_is_refused_naming_value() {
         );
     }
 }
+
+#[test]
+fn only_the_renames_of_arcs_own_column_names_are_checked_for_a_clash() {
+    let checked =
+        |operation: &str, sql: &str| refuse_internal_name_clash(operation, "o'ut", sql.to_string());
+
+    // A step that renames no column of arc's own is left as it is written.
+    for sql in [
+        "CREATE OR REPLACE TABLE \"o'ut\" AS\nSELECT *\nFROM orders;\n",
+        "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"o'ut\" AS SELECT * FROM orders;\nCOMMIT;\n",
+        "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"o'ut\" AS SELECT * FROM orders;\nALTER TABLE \"o'ut\" RENAME COLUMN note TO label;\nCOMMIT;\n",
+        "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"o'ut\" AS SELECT * FROM orders;\nALTER TABLE \"other\" RENAME COLUMN __arc_a TO label;\nCOMMIT;\n",
+    ] {
+        assert_eq!(checked(DERIVE_COLUMN, sql), sql);
+    }
+
+    // The check goes between the table and its renames, naming each in order, and
+    // reads no name out of the text an argument holds.
+    let made = "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"o'ut\" AS\nSELECT *, '\nALTER TABLE \"o'ut\" RENAME COLUMN __arc_text TO x;\n' AS __arc_a, 2 AS __arc_b\nFROM orders;\n";
+    let renames = "ALTER TABLE \"o'ut\" RENAME COLUMN __arc_a TO a;\nALTER TABLE \"o'ut\" RENAME COLUMN __arc_b TO b;\nCOMMIT;\n";
+    let sql = format!("{made}{renames}");
+    let written = checked(DERIVE_COLUMN, &sql);
+    let check = written
+        .strip_prefix(made)
+        .and_then(|rest| rest.strip_suffix(renames))
+        .expect("the table and its renames are as they were");
+    assert!(check.starts_with("SELECT CASE WHEN count(*) > 0 THEN error('derive-column: "));
+    assert!(
+        check.ends_with(
+            "lower(own.table_name) = lower('o''ut')\n  AND lower(own.column_name) IN ('__arc_a', '__arc_b');\n"
+        ),
+        "{check}"
+    );
+
+    // `rename-column` renames a column of the table's, whatever it is called.
+    assert_eq!(checked(RENAME_COLUMN, &sql), sql);
+}
