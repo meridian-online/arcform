@@ -1,5 +1,5 @@
 //! The tar and gzip half of `archive_extract@1`: archives read from front to back, where
-//! a zip (`src/operator.rs`) is read through the directory at its end.
+//! a zip (`src/operator/archive_extract.rs`) is read through the directory at its end.
 //!
 //! An archive is opened twice, once to list and check its members and once to extract
 //! them, so a bad member is refused before anything is written.
@@ -10,10 +10,10 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use super::{
-    ExtractedMemberDate, fetch_failed, finish_member_sync, member_selected, safe_relative,
-    write_member,
+use super::archive_extract::{
+    ExtractedMemberDate, finish_member_sync, member_selected, safe_relative, write_member,
 };
+use super::fetch_failed;
 use crate::error::Result;
 
 /// How an archive is packed, read from its content and not its name.

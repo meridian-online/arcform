@@ -1,6 +1,6 @@
 //! End to end for the `statsforecast` and `surprise` operators: a real `arc run` of a
 //! two-step Protocol, so the whole route is exercised, arc to `uv` to the frozen scripts
-//! to statsforecast and Surprise. The unit tests in `src/operator.rs` read the argv, and
+//! to statsforecast and Surprise. The unit tests in `src/operator/tests/packaged_scripts.rs` read the argv, and
 //! the scripts' own suites in `operators/` test the results; this is the test that would
 //! catch a script that cannot run from where arc puts it, or an argument it cannot read.
 //!
