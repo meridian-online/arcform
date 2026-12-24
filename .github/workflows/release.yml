@@ -83,7 +83,7 @@ jobs:
 
       - name: Build
         shell: bash
-        run: cargo build --release --locked --features mcp,bundled-duckdb,opendal --target "${{ matrix.target }}"
+        run: cargo build --release --locked --features mcp,bundled-duckdb,opendal,libpostal --target "${{ matrix.target }}"
 
       # Both macOS legs run on one Apple-silicon runner, so a leg that quietly built
       # for the host would still pass the smoke test (Rosetta runs either). The

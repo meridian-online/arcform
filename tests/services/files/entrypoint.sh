@@ -8,7 +8,10 @@ case "$1" in
   sftp)
     ssh-keygen -A
     # File transfer only, by password: no shell, no forwarding.
+    # PerSourcePenalties shuts out an address for some seconds after a sign-in it refuses,
+    # and every test, some of which are refused on purpose, comes from one address.
     exec /usr/sbin/sshd -D -e \
+      -o PerSourcePenalties=no \
       -o PasswordAuthentication=yes \
       -o AllowTcpForwarding=no \
       -o "Subsystem=sftp internal-sftp" \

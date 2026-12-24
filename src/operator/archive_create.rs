@@ -1,0 +1,464 @@
+//! `archive_create@1` packs named or matched files into a zip, tar or gzipped tar.
+//!
+//! The same files give the same bytes on every run and every machine: members are
+//! sorted by name, and carry one fixed date and permission rather than the files' own.
+//! Matching is the engine's own (`crate::runner::expand_pattern`), so the files a
+//! pattern packs are among those the engine watches to tell whether the step is stale.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_yaml::Value;
+
+use crate::asset_kind::AssetKind;
+use crate::engine::StepOutput;
+use crate::error::{Error, Result};
+use crate::operator::table_cells::{check_relative_path, failed, ready_dest, write_beside};
+use crate::operator::{OpAssets, OpContext, Operator, sql_string_literal};
+use crate::runner::{component_matches, expand_pattern};
+
+const NAME: &str = "archive_create";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Zip,
+    Tar,
+    TarGz,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchiveCreateConfig {
+    /// Files to pack, each a path or a pattern, relative to the Protocol's folder.
+    files: Vec<String>,
+    /// The archive to write; its ending picks the format.
+    dest: String,
+    /// Folder the names inside the archive start from. Omitted, the Protocol's folder.
+    relative_to: Option<String>,
+}
+
+fn is_pattern(path: &str) -> bool {
+    path.contains(['*', '?', '['])
+}
+
+/// Whether `pattern` matches `path`, one component at a time, as `expand_pattern` does.
+fn pattern_matches(pattern: &[&str], path: &[&str]) -> bool {
+    match (pattern.split_first(), path.split_first()) {
+        (None, None) => true,
+        (Some((&"**", rest)), _) => {
+            pattern_matches(rest, path)
+                || path
+                    .split_first()
+                    .is_some_and(|(_, below)| pattern_matches(pattern, below))
+        }
+        (Some((head, rest)), Some((name, below))) => {
+            component_matches(head, name) && pattern_matches(rest, below)
+        }
+        _ => false,
+    }
+}
+
+impl ArchiveCreateConfig {
+    pub(crate) fn parse(with: &Value) -> Result<Self> {
+        let refuse = |message: String| Error::ManifestValidation(format!("{NAME}: {message}"));
+        let cfg: Self = serde_yaml::from_value(with.clone())
+            .map_err(|e| refuse(format!("invalid `with:` config: {e}")))?;
+        if cfg.files.is_empty() {
+            return Err(refuse("`files` must name at least one file".into()));
+        }
+        check_relative_path(NAME, "dest", &cfg.dest)?;
+        cfg.format().ok_or_else(|| {
+            refuse(format!(
+                "`dest` must end in `.zip`, `.tar`, `.tar.gz` or `.tgz`, which picks the format, \
+                 not `{}`",
+                cfg.dest
+            ))
+        })?;
+        if let Some(folder) = &cfg.relative_to {
+            check_relative_path(NAME, "relative_to", folder)?;
+        }
+        let dest: Vec<&str> = cfg.dest.split('/').collect();
+        for file in &cfg.files {
+            check_relative_path(NAME, "files", file)?;
+            // It would pack the last run's archive, and leave the step stale for good.
+            let pattern: Vec<&str> = file.split('/').collect();
+            if pattern_matches(&pattern, &dest) {
+                return Err(refuse(format!(
+                    "`files` names the archive itself: `{file}` matches `{}`; write the archive \
+                     to another folder, or match by a narrower pattern",
+                    cfg.dest
+                )));
+            }
+        }
+        Ok(cfg)
+    }
+
+    fn format(&self) -> Option<Format> {
+        let dest = &self.dest;
+        if dest.ends_with(".zip") {
+            Some(Format::Zip)
+        } else if dest.ends_with(".tar") {
+            Some(Format::Tar)
+        } else if dest.ends_with(".tar.gz") || dest.ends_with(".tgz") {
+            Some(Format::TarGz)
+        } else {
+            None
+        }
+    }
+
+    /// Each file to pack, by its name in the archive.
+    fn members(&self, dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
+        let root = std::fs::canonicalize(dir)
+            .map_err(|e| failed(NAME, format!("open {}: {e}", dir.display())))?;
+        let base = match &self.relative_to {
+            Some(folder) => dir.join(folder),
+            None => dir.to_path_buf(),
+        };
+        let mut members = BTreeMap::new();
+        for file in &self.files {
+            let found = if is_pattern(file) {
+                self.matched(dir, file)?
+            } else {
+                vec![dir.join(file)]
+            };
+            if found.is_empty() {
+                return Err(failed(NAME, format!("`{file}` matches no file")));
+            }
+            for path in found {
+                let shown = path.strip_prefix(dir).unwrap_or(&path).display();
+                let real = std::fs::canonicalize(&path)
+                    .map_err(|e| failed(NAME, format!("read {shown}: {e}")))?;
+                if !real.starts_with(&root) {
+                    return Err(failed(
+                        NAME,
+                        format!("{shown} is a link to a file outside the Protocol's folder"),
+                    ));
+                }
+                if !real.is_file() {
+                    return Err(failed(
+                        NAME,
+                        format!("{shown} is a folder; name what is in it, as `{shown}/**`"),
+                    ));
+                }
+                let name = path
+                    .strip_prefix(&base)
+                    .map_err(|_| {
+                        failed(
+                            NAME,
+                            format!(
+                                "{shown} is not under `relative_to`, {}",
+                                self.relative_to.as_deref().unwrap_or_default()
+                            ),
+                        )
+                    })?
+                    .iter()
+                    .map(|part| part.to_str())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| failed(NAME, format!("{shown} has a name that is not UTF-8")))?
+                    .join("/");
+                if name.is_empty() {
+                    return Err(failed(
+                        NAME,
+                        format!("`relative_to` must be a folder, and {shown} is a file"),
+                    ));
+                }
+                members.insert(name, real);
+            }
+        }
+        Ok(members)
+    }
+
+    /// The files `pattern` matches, without the hidden ones unless it names one itself:
+    /// a `.env` beside the data is not something a `*` should pack.
+    fn matched(&self, dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+        let components: Vec<&str> = pattern.split('/').collect();
+        let mut found = Vec::new();
+        expand_pattern(dir, &components, &mut found).ok_or_else(|| {
+            failed(
+                NAME,
+                format!("could not list the files `{pattern}` matches"),
+            )
+        })?;
+        if !components.iter().any(|c| c.starts_with('.')) {
+            found.retain(|path| {
+                !path
+                    .strip_prefix(dir)
+                    .unwrap_or(path)
+                    .iter()
+                    .any(|part| part.to_string_lossy().starts_with('.'))
+            });
+        }
+        Ok(found)
+    }
+}
+
+/// Pack `members` into `out`.
+fn pack(format: Format, members: &BTreeMap<String, PathBuf>, out: File) -> std::io::Result<()> {
+    let out = BufWriter::new(out);
+    match format {
+        Format::Zip => {
+            let mut zip = zip::ZipWriter::new(out);
+            for (name, path) in members {
+                let mut file = File::open(path)?;
+                let options = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .last_modified_time(zip::DateTime::default())
+                    .unix_permissions(0o644)
+                    .large_file(file.metadata()?.len() >= u64::from(u32::MAX));
+                zip.start_file(name.as_str(), options)
+                    .map_err(std::io::Error::other)?;
+                std::io::copy(&mut file, &mut zip)?;
+            }
+            zip.finish().map_err(std::io::Error::other)?.flush()
+        }
+        Format::Tar => pack_tar(members, out)?.flush(),
+        Format::TarGz => {
+            // The gzip header's own date is 0 unless one is given.
+            let gzip = flate2::write::GzEncoder::new(out, flate2::Compression::default());
+            pack_tar(members, gzip)?.finish()?.flush()
+        }
+    }
+}
+
+fn pack_tar<W: Write>(members: &BTreeMap<String, PathBuf>, out: W) -> std::io::Result<W> {
+    let mut tar = tar::Builder::new(out);
+    for (name, path) in members {
+        let file = File::open(path)?;
+        let mut header = tar::Header::new_gnu();
+        header.set_size(file.metadata()?.len());
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        header.set_uid(0);
+        header.set_gid(0);
+        tar.append_data(&mut header, name, file)?;
+    }
+    tar.into_inner()
+}
+
+pub(crate) struct ArchiveCreate;
+
+impl Operator for ArchiveCreate {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn version(&self) -> semver::Version {
+        semver::Version::new(1, 0, 0)
+    }
+
+    fn assets(&self, with: &Value) -> Result<OpAssets> {
+        let cfg = ArchiveCreateConfig::parse(with)?;
+        let mut assets = OpAssets::default();
+        for file in cfg.files {
+            let kind = if is_pattern(&file) {
+                AssetKind::Pattern
+            } else {
+                AssetKind::File
+            };
+            assets.record_reads(file, kind);
+        }
+        assets.record_produces(cfg.dest, AssetKind::File);
+        Ok(assets)
+    }
+
+    /// The names the archive would hold and the size of each file, read from the folder.
+    fn preview_sql(&self, with: &Value, dir: &Path) -> Result<Option<String>> {
+        let members = ArchiveCreateConfig::parse(with)?.members(dir)?;
+        let rows = members
+            .iter()
+            .map(|(name, path)| {
+                let bytes = std::fs::metadata(path)
+                    .map_err(|e| failed(NAME, format!("read {name}: {e}")))?
+                    .len();
+                Ok(format!("({}, {bytes}::BIGINT)", sql_string_literal(name)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(format!(
+            "SELECT * FROM (VALUES {}) AS members(name, bytes)",
+            rows.join(", ")
+        )))
+    }
+
+    fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
+        let cfg = ArchiveCreateConfig::parse(with)?;
+        let members = cfg.members(ctx.dir)?;
+        let format = cfg.format().expect("parse checked the ending");
+        let dest = ready_dest(NAME, "dest", ctx.dir, &cfg.dest)?;
+        write_beside(NAME, &dest, |part| {
+            File::create(part)
+                .and_then(|out| pack(format, &members, out))
+                .map_err(|e| failed(NAME, format!("write {}: {e}", cfg.dest)))
+        })?;
+        Ok(StepOutput {
+            stderr: format!(
+                "{NAME}: packed {} file(s) into {}\n",
+                members.len(),
+                cfg.dest
+            ),
+            stdout: None,
+            report: None,
+            child_run: None,
+        })
+    }
+}
+
+/// What a step with this `with:` acts on, for the tests that hold the schema to it.
+#[cfg(test)]
+pub(crate) fn plan(with: &Value) -> Result<serde_json::Value> {
+    let cfg = ArchiveCreateConfig::parse(with)?;
+    Ok(serde_json::json!({
+        "files": cfg.files,
+        "dest": cfg.dest,
+        "relative_to": cfg.relative_to,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(yaml: &str) -> Result<ArchiveCreateConfig> {
+        ArchiveCreateConfig::parse(&serde_yaml::from_str(yaml).unwrap())
+    }
+
+    fn folder() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            ("out/b.csv", "id\n2\n"),
+            ("out/a.csv", "id\n1\n"),
+            ("out/deep/c.csv", ""),
+            ("out/.env", "KEY=1"),
+            (".hidden/d.csv", "x"),
+            ("README.md", "read me"),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        dir
+    }
+
+    fn names(yaml: &str, dir: &Path) -> Vec<String> {
+        parse(yaml)
+            .and_then(|cfg| cfg.members(dir))
+            .unwrap_or_else(|e| panic!("{yaml}: {e}"))
+            .into_keys()
+            .collect()
+    }
+
+    #[test]
+    fn files_are_matched_once_each_and_hidden_ones_only_by_name() {
+        let dir = folder();
+        for (yaml, expected) in [
+            (
+                "{files: ['out/*', README.md, 'out/a*'], dest: a.zip}",
+                vec!["README.md", "out/a.csv", "out/b.csv"],
+            ),
+            (
+                "{files: ['out/**'], dest: a.zip, relative_to: out}",
+                vec!["a.csv", "b.csv", "deep/c.csv"],
+            ),
+            (
+                "{files: ['**/*.csv'], dest: a.zip}",
+                vec!["out/a.csv", "out/b.csv", "out/deep/c.csv"],
+            ),
+            (
+                "{files: [out/.env, '.hidden/*'], dest: a.zip}",
+                vec![".hidden/d.csv", "out/.env"],
+            ),
+        ] {
+            assert_eq!(names(yaml, dir.path()), expected, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_packed_is_refused() {
+        let dir = folder();
+        for (yaml, why) in [
+            ("{files: [], dest: a.zip}", "at least one"),
+            ("{files: [a], dest: a.rar}", "must end in"),
+            ("{files: ['../a'], dest: a.zip}", "inside the Protocol"),
+            ("{files: [a], dest: /a.zip}", "inside the Protocol"),
+            ("{files: ['out/*'], dest: out/a.zip}", "archive itself"),
+            ("{files: ['**'], dest: x/a.zip}", "archive itself"),
+            ("{files: ['none/*.csv'], dest: a.zip}", "matches no file"),
+            ("{files: [none.csv], dest: a.zip}", "none.csv"),
+            ("{files: [out], dest: a.zip}", "out/**"),
+            (
+                "{files: [README.md], dest: a.zip, relative_to: out}",
+                "not under `relative_to`",
+            ),
+            (
+                "{files: [README.md], dest: a.zip, relative_to: README.md}",
+                "must be a folder",
+            ),
+        ] {
+            let refused = parse(yaml)
+                .and_then(|cfg| cfg.members(dir.path()))
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains(why), "{yaml}: {refused}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_folder_is_not_packed() {
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        let dir = folder();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("out/z.csv")).unwrap();
+        let refused = parse("{files: ['out/*.csv'], dest: a.zip}")
+            .unwrap()
+            .members(dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("outside the Protocol"), "{refused}");
+    }
+
+    #[test]
+    fn the_same_files_give_the_same_bytes_whatever_their_dates() {
+        let (one, two) = (folder(), folder());
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        File::options()
+            .write(true)
+            .open(two.path().join("out/a.csv"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        for format in [Format::Zip, Format::Tar, Format::TarGz] {
+            let bytes = |dir: &Path| {
+                let members = parse("{files: ['out/**'], dest: a.zip}")
+                    .unwrap()
+                    .members(dir)
+                    .unwrap();
+                let out = dir.join("packed");
+                pack(format, &members, File::create(&out).unwrap()).unwrap();
+                std::fs::read(out).unwrap()
+            };
+            assert_eq!(bytes(one.path()), bytes(two.path()), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn the_preview_lists_the_members_and_writes_nothing() {
+        let dir = folder();
+        let with = serde_yaml::from_str("{files: ['out/*'], dest: sent/a.zip}").unwrap();
+        let sql = ArchiveCreate
+            .preview_sql(&with, dir.path())
+            .unwrap()
+            .unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        let listed: String = conn
+            .query_row(
+                &format!("SELECT string_agg(name || ':' || bytes, ',') FROM ({sql})"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(listed, "out/a.csv:5,out/b.csv:5");
+        assert!(!dir.path().join("sent").exists());
+    }
+}

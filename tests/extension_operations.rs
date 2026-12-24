@@ -1,10 +1,11 @@
-//! End-to-end integration tests for the three extension-backed catalogue
+//! End-to-end integration tests for the four extension-backed catalogue
 //! operations:
 //!
 //!   1. `read-columnar` (Parquet, Avro, ORC, Arrow IPC, Delta Lake, Iceberg)
-//!   2. `parse-xml` (extract, extract_all, extract_elements, attributes,
+//!   2. `read-elements` over HTML and XML files, and `parse-xml` (extract, extract_all, extract_elements, attributes,
 //!      to_json, validate via `webbed`)
 //!   3. `tokenise-text` (tokens, stem, ngrams, tfidf via core SQL and `fts`)
+//!   4. `parse-address` (United States addresses via `us_address_standardizer`)
 //!
 //! Offline tests run unconditionally in `cargo test --workspace` with zero
 //! network access: they verify `arc operation record`, `arcform.yaml`
@@ -247,7 +248,7 @@ fn real_duckdb() -> PathBuf {
         .expect("a DuckDB 2.0.1 CLI via ARC_DUCKDB_RECORD_BIN or on PATH")
 }
 
-/// Ensure all seven extensions exercised by the live tests are installed once
+/// Ensure all eight extensions exercised by the live tests are installed once
 /// before concurrent test threads run, avoiding parallel download races on a
 /// cold CI runner while still going through `arc extensions ensure`.
 fn ensure_live_extensions() {
@@ -273,6 +274,8 @@ fn ensure_live_extensions() {
                 "nanoarrow",
                 "--ext",
                 "webbed",
+                "--ext",
+                "us_address_standardizer",
             ])
             .output()
             .expect("spawn arc extensions ensure");
@@ -2286,6 +2289,118 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
     }
 }
 
+/// `read-elements` over a page a browser would mend, over namespaced XML whose declaration
+/// names an encoding, and over a file that is not XML, which must fail.
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+fn live_read_elements_reads_pages_and_documents_in_order() {
+    let p = Protocol::live();
+    p.write_file(
+        "page.html",
+        "<table><tr><th>Beer<tr class=r><td>Ale &amp; co<td><a href='/ale'>3</a>\
+         <tr class=r><td>Stout<td></table><p>unclosed"
+            .as_bytes(),
+    );
+    // More than nine rows, so an order kept as text would show.
+    let items: String = (1..=11)
+        .map(|n| format!("<item id=\"{n}\"><name>caf\u{e9} {n}</name></item>"))
+        .collect();
+    p.write_file(
+        "docs/a.xml",
+        format!("\u{feff}<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n<list xmlns=\"urn:x\">{items}</list>").as_bytes(),
+    );
+    p.write_file(
+        "docs/b.xml",
+        "<list xmlns=\"urn:x\"><item id=\"12\"/></list>".as_bytes(),
+    );
+    // The text is not what these declarations say it is, in ways a parser would refuse.
+    for (id, encoding) in [(13, "US-ASCII"), (14, "UTF-16")] {
+        p.write_file(
+            &format!("docs/c{id}.xml"),
+            format!("<?xml version=\"1.0\" encoding=\"{encoding}\"?>\n<list xmlns=\"urn:x\"><item id=\"{id}\"><name>caf\u{e9} {id}</name></item></list>").as_bytes(),
+        );
+    }
+    p.write_file("bad.xml", b"<list><item>");
+    let record = |name: &str, args: &[&str]| {
+        let mut all = vec!["operation", "record", "read-elements", "--name", name];
+        for arg in args {
+            all.extend(["--arg", arg]);
+        }
+        p.ok(&all);
+    };
+    record(
+        "beers",
+        &[
+            "path=page.html",
+            "format=html",
+            "rows=//tr[@class=\"r\"]",
+            r#"fields=[{"name":"it's","path":"td[1]"},{"name":"link","path":"td[2]/a/@href"},{"name":"price","path":"td[2]","type":"INTEGER"}]"#,
+        ],
+    );
+    record(
+        "items",
+        &[
+            "path=docs/*.xml",
+            "format=xml",
+            "rows=//x:item",
+            r#"fields=[{"name":"id","path":"@id","type":"INTEGER"},{"name":"name","path":"x:name"}]"#,
+            r#"namespaces=[{"prefix":"x","uri":"urn:x"}]"#,
+        ],
+    );
+    p.ok(&["run"]);
+
+    let db = p.db();
+    let beers: Vec<(String, Option<String>, Option<i32>)> = db
+        .prepare("SELECT * FROM beers")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        beers,
+        [
+            ("Ale & co".to_string(), Some("/ale".to_string()), Some(3)),
+            ("Stout".to_string(), None, None),
+        ]
+    );
+    let items: Vec<(i32, Option<String>)> = db
+        .prepare("SELECT * FROM items")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut expected: Vec<(i32, Option<String>)> = (1..=11)
+        .map(|n| (n, Some(format!("caf\u{e9} {n}"))))
+        .collect();
+    expected.push((12, None));
+    expected.extend([13, 14].map(|n| (n, Some(format!("caf\u{e9} {n}")))));
+    assert_eq!(items, expected);
+    drop(db);
+
+    record(
+        "broken",
+        &[
+            "path=bad.xml",
+            "format=xml",
+            "rows=//item",
+            r#"fields=[{"name":"a","path":"."}]"#,
+        ],
+    );
+    for bad in [
+        "<list><item>",
+        "<?xml versoin=\"1.0\" encoding=\"UTF-8\"?><list><item>a</item></list>",
+    ] {
+        p.write_file("bad.xml", bad.as_bytes());
+        let out = p.arc(&["run"]);
+        assert!(!out.status.success(), "{bad}");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("is not well-formed XML"), "{said}");
+    }
+}
+
 #[test]
 #[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
 fn live_parse_xml_all_six_modes_namespaces_nulls_and_clash_rollback() {
@@ -2896,4 +3011,70 @@ SELECT * FROM (VALUES
         "into=stemmed",
     ]);
     clash.assert_column_clash_rollback("stem_clash_out", "stemmed");
+}
+
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+fn live_parse_address_splits_us_addresses_and_survives_nulls() {
+    let p = Protocol::live();
+    p.add_sql_step(
+        "seed_offices",
+        "models/00_seed_offices.sql",
+        "\
+CREATE OR REPLACE TABLE offices AS
+SELECT * FROM (VALUES
+    (1, '350 5th Ave Apt 7B, New York, NY 10118-0110'),
+    (2, NULL::VARCHAR),
+    (3, '1600 Pennsylvania Avenue NW, Washington, DC 20500'),
+    (4, 'PO Box 1234, Austin, TX 78701'),
+    (5, '500 N. Michigan Ave., Suite 600, Chicago, Illinois 60611'),
+    (6, ''),
+    (7, NULL::VARCHAR)
+) AS t(id, addr);
+",
+    );
+    p.ok(&[
+        "operation",
+        "record",
+        "parse-address",
+        "--on",
+        "offices",
+        "--name",
+        "offices_split",
+        "--arg",
+        "column=addr",
+        "--arg",
+        "keep_source=false",
+    ]);
+    p.ok(&["run"]);
+
+    let columns = p.columns("offices_split");
+    assert_eq!(columns.len(), 16, "{columns:?}");
+    assert_eq!(columns[..2], ["id", "address_street_number"]);
+    let db = p.db();
+    let mut stmt = db
+        .prepare(
+            "SELECT concat_ws('|', address_street_number, address_pre_direction, \
+             address_street_name, address_suffix, address_post_direction, address_unit_type, \
+             address_unit, address_po_box, address_city, address_state, address_zip) \
+             FROM offices_split ORDER BY id",
+        )
+        .unwrap();
+    let rows: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "350|FIFTH|AVENUE|APT|7B|NEW YORK|NY|10118-0110",
+            "",
+            "1600|PENNSYLVANIA|AVENUE|NW|WASHINGTON|DC|20500",
+            "PO BOX 1234|AUSTIN|TX|78701",
+            "500|N|MICHIGAN|AVENUE|SUITE|600|CHICAGO|IL|60611",
+            "",
+            "",
+        ]
+    );
 }
