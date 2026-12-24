@@ -833,8 +833,9 @@ enum Redirects {
     Refuse,
     /// WebHDFS answers a read with one redirect, from the name node to the data node that
     /// holds the bytes. The name node writes whatever sign-in the data node needs into
-    /// that address itself, and no header carries one, so the hop is followed: once, and
-    /// never from HTTPS to HTTP.
+    /// that address itself, so the hop is followed: once, and never from HTTPS to HTTP. No
+    /// header carries the step's own sign-in on: it is in the first address's query, which
+    /// reqwest would repeat in `Referer`, so that header is turned off.
     HdfsDataNode {
         https: bool,
     },
@@ -877,6 +878,7 @@ where
         Redirects::HdfsDataNode { https } => {
             client_builder = client_builder
                 .redirect(reqwest::redirect::Policy::limited(1))
+                .referer(false)
                 .https_only(https);
         }
     }
@@ -2062,6 +2064,80 @@ mod tests {
             "s3",
             "GCS HMAC credential must dispatch through OpenDAL S3-interop backend"
         );
+    }
+
+    /// The token is in the first request's query, which a `Referer` header would repeat to
+    /// whatever host the name node redirects to.
+    #[cfg(feature = "opendal")]
+    #[test]
+    fn a_webhdfs_redirect_does_not_send_the_token_on() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        const TOKEN: &str = "delegation-token-0123456789";
+
+        // Answers one request with `response` and returns that request's line and headers.
+        fn answer_once(listener: TcpListener, response: String) -> std::thread::JoinHandle<String> {
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                while reader.read_line(&mut request).unwrap() > 2 {}
+                stream.write_all(response.as_bytes()).unwrap();
+                request
+            })
+        }
+
+        let data_node = TcpListener::bind("127.0.0.1:0").unwrap();
+        let name_node = TcpListener::bind("127.0.0.1:0").unwrap();
+        let authority = name_node.local_addr().unwrap().to_string();
+        let redirect = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{}/data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            data_node.local_addr().unwrap()
+        );
+        let first = answer_once(name_node, redirect);
+        let second = answer_once(
+            data_node,
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nbytes".to_string(),
+        );
+
+        let cred: OpendalCredential =
+            serde_json::from_str(r#"{"type":"webhdfs","env":{"token":"HDFS_TOKEN"}}"#).unwrap();
+        let op = build_operator(
+            "opendal_fetch",
+            "webhdfs",
+            &authority,
+            Some(&cred),
+            None,
+            Some(Duration::from_secs(10)),
+            |_| Ok(TOKEN.to_string()),
+            |_| None,
+            |msg| Error::StepExecution {
+                step: "opendal_fetch".to_string(),
+                source: std::io::Error::other(msg),
+            },
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Unwrapped before the joins: a read that never reached a server would hang them.
+        let read = rt.block_on(op.read("raw/a.csv")).unwrap();
+        assert_eq!(read.to_vec(), b"bytes");
+
+        let first = first.join().unwrap();
+        assert!(
+            first.contains(TOKEN),
+            "the name node is sent the token: {first}"
+        );
+        let second = second.join().unwrap();
+        assert!(second.starts_with("GET /data "), "{second}");
+        assert!(
+            !second.to_ascii_lowercase().contains("\r\nreferer:"),
+            "{second}"
+        );
+        assert!(!second.contains(TOKEN), "{second}");
     }
 
     #[test]

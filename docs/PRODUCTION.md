@@ -123,6 +123,15 @@ retry:
 
 The run log's `attempts` for a step is the attempts it made, which `on:` can end before `max_attempts`.
 
+## Time limits
+
+`timeout_sec` on a step sets how long it may run, and at the top level how long the whole run may take. A step with both gets whichever is less.
+
+- **Stopped at the limit, and failed as timed out:** `sql:`, `check:` and `measure:` steps, `command:` steps without `output:`, and the operators `splink`, `ydf`, `uv`, `reconcile` and `run_protocol`.
+- **Not stopped:** a `command:` step with `output:`, and most other operators, such as `http_fetch` and `ducklake_write`. They run to their end. A run past its own limit then stops before the next step.
+
+A SQL step is stopped by ending its DuckDB process, so the statement it was running leaves its table as it was. Statements the step's file had already finished stay finished, as when a later statement fails: put `BEGIN;` and `COMMIT;` around them to keep all or none.
+
 ## Promotion
 
 Promote code, never data. The commit that ran green on `staging` is the commit that runs on `prod`. A run log names the target, the SHA-256 of the manifest it ran, and, when the Protocol's folder is in a git checkout, the git commit and whether the tree was dirty (`run.protocol.git`). The manifest's hash does not cover the SQL files beside it, but the commit does: compare `run.protocol.git.commit` in the staging and prod records, and treat `dirty: true` as a run from uncommitted changes. A Protocol run outside a checkout records no commit, so have the scheduler record it. For a Protocol published to a registry, pass `--protocol-ref <namespace>/<name>@<commit>` and the run log names it in `run.protocol.reference`; `arc registry run` records its own. arc does not copy a staging lake's snapshots into production. A DuckLake snapshot belongs to one catalogue, and re-running a Protocol is cheap for the data arc handles.
