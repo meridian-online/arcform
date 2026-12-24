@@ -1,5 +1,5 @@
-//! Local acquisition and DDL catalogue operations: `read-delimited`,
-//! `list-files`, `generate-rows`, and `manage-ddl`.
+//! Local acquisition and DDL catalogue operations: `read-file`,
+//! `read-delimited`, `list-files`, `generate-rows`, and `manage-ddl`.
 //!
 //! Kept in a private submodule of `record` (alongside `table_ops`) so
 //! `src/record.rs` stays focused on the recording pipeline and shared probes
@@ -2085,4 +2085,62 @@ fn manage_ddl_sql(recording: &Recording) -> String {
         }
         _ => unreachable!("admitted ddl action"),
     }
+}
+
+/// The long name of the operation that makes a table from a file, a glob of
+/// files or a URL, written once as `FILTER_ROWS` is.
+pub(super) const READ_FILE: &str = "read-file";
+
+pub(super) const READ_FILE_OP: Operation = Operation {
+    long_name: READ_FILE,
+    stage: Stage::Connect,
+    summary: "Makes a table from a file, a glob of files or a URL, as DuckDB reads it.",
+    reads: &[],
+    writes: &[STEP_TABLE],
+    parameters: read_file_parameters,
+    sql: read_file_sql,
+    recognised: None,
+    checks: None,
+    reads_checks: None,
+    notes: Some(read_file_notes),
+    extensions: None,
+    extension_hint: None,
+    preview_sql: None,
+    outputs: None,
+};
+
+/// The `parameters` schema of [`READ_FILE`]: one required string, `path`,
+/// annotated as a `path`. Closed to any other key, as [`hide_column_parameters`]
+/// is.
+///
+/// The path is written as a single-quoted literal, so [`Operation::admit`]
+/// holds it only to be a path at all: not empty or blank, and no control
+/// character. It is not required to exist, since a fetch step may write it
+/// later and DuckDB fails the run on a path that matches nothing.
+pub(super) fn read_file_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path"],
+        "properties": {
+            "path": {
+                "type": "string",
+                "x-kind": "path",
+                "description": "What the table is read from: a relative or absolute path, a glob or a URL, \
+                    as DuckDB's `FROM '…'` reads it, its format taken from its ending.",
+            }
+        },
+    })
+}
+
+/// The SQL step of [`READ_FILE`]: a table named for the step, made by every
+/// row DuckDB reads from `path`, written as a single-quoted literal, a `'`
+/// inside it doubled.
+pub(super) fn read_file_sql(recording: &Recording) -> String {
+    format!(
+        "CREATE OR REPLACE TABLE {} AS\nSELECT *\nFROM '{}';\n",
+        quote_ident(recording.name),
+        recording.text("path").replace('\'', "''"),
+    )
 }

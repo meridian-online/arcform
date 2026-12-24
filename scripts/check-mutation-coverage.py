@@ -10,6 +10,8 @@ WHAT IT DOES.  Takes the lines this branch added or changed under `src/`, rewrit
 each one in a way that changes what the program does, and runs the test suite
 against each rewrite.  A rewrite the suite still passes is reported by the file,
 the function, and the exact before/after text.
+A line git reads as moved from elsewhere under `src/` is counted and left out: the
+branch carried it and did not write it.  See `moved_lines`.
 
 WHY THE MUTATIONS ARE THE SHAPE THEY ARE — this is the load-bearing design
 choice and it was made from measurement, not from a catalogue.  The obvious
@@ -2302,6 +2304,7 @@ def git(root: Path, *args: str) -> str:
 
 
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+ANSI_COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def merge_base(root: Path, base: str) -> str:
@@ -2384,6 +2387,63 @@ def changed_lines(root: Path, base: str, paths: list[str] | None) -> dict[str, s
                 continue
             result.setdefault(current, set()).update(range(start - 1, start - 1 + count))
     return {p: v for p, v in result.items() if p.startswith("src/") and v}
+
+
+def moved_lines(root: Path, base: str, paths: list[str] | None) -> dict[str, set[int]]:
+    """0-based indices of the added lines that git reads as moved, not written.
+
+    A line carried from one place under `src/` to another is not code this branch
+    wrote, and splitting a large file would otherwise put thousands of such lines in
+    front of the few that changed.  Git decides: `--color-moved=blocks` marks an added
+    block only when the same diff deletes the same lines elsewhere and the block holds
+    at least 20 letters and digits, so a copy of code that stays where it was is still
+    mutated.  A block moved and re-indented as one counts.  A line edited on the way
+    does not match its original and is mutated as a changed line.
+    """
+    # Colours nothing else in the diff uses, so a user's own colour settings cannot
+    # make a written line read as a moved one.
+    settings = {
+        "new": "green",
+        "newMoved": "magenta",
+        "newMovedAlternative": "magenta",
+        "newMovedDimmed": "magenta",
+        "newMovedAlternativeDimmed": "magenta",
+        "old": "red",
+        "oldMoved": "red",
+        "oldMovedAlternative": "red",
+        "meta": "normal",
+        "frag": "normal",
+        "func": "normal",
+        "whitespace": "normal",
+    }
+    colours = [arg for slot, c in settings.items() for arg in ("-c", f"color.diff.{slot}={c}")]
+    diff = git(
+        root,
+        *colours,
+        "diff",
+        "--unified=0",
+        "--color=always",
+        "--color-moved=blocks",
+        "--color-moved-ws=allow-indentation-change",
+        merge_base(root, base),
+        "--",
+        *(paths or ["src"]),
+    )
+    result: dict[str, set[int]] = {}
+    current: str | None = None
+    index = 0
+    for raw in diff.split("\n"):
+        line = ANSI_COLOUR.sub("", raw)
+        m = HUNK.match(line)
+        if m:
+            index = int(m.group(1)) - 1
+        elif line.startswith("+++ ") and not raw.startswith(("\x1b[32m", "\x1b[35m")):
+            current = line[6:] if line.startswith("+++ b/") else None
+        elif line.startswith("+"):
+            if current and raw.startswith("\x1b[35m"):
+                result.setdefault(current, set()).add(index)
+            index += 1
+    return result
 
 
 def declared_features(root: Path) -> set[str]:
@@ -3658,6 +3718,13 @@ def main(argv: list[str] | None = None) -> int:
             # does not say what the production code beside it needs.
             print(f"test files        {len(test_files)} (compiled for tests alone, not mutated)")
             changed = {path: lines for path, lines in changed.items() if path not in test_files}
+
+        moved = moved_lines(root, args.base, args.paths)
+        moved_count = sum(len(lines & moved.get(path, set())) for path, lines in changed.items())
+        if moved_count:
+            print(f"moved lines       {moved_count} (carried from elsewhere under src/, not mutated)")
+            unmoved = {path: lines - moved.get(path, set()) for path, lines in changed.items()}
+            changed = {path: lines for path, lines in unmoved.items() if lines}
 
         mutants: list[Mutant] = []
         for path, lines in sorted(changed.items()):

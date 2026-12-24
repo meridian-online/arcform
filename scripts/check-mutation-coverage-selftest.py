@@ -1597,6 +1597,77 @@ def _() -> None:
     )
 
 
+@case("a line moved to another file is not mutated; a written, edited or copied one is")
+def _() -> None:
+    def function(name: str, limit: int, indent: str = "") -> str:
+        body = [
+            f"fn {name}(value: usize) -> usize {{",
+            f"    if value > {limit} {{",
+            "        return value + 1;",
+            "    }",
+            "    value",
+            "}",
+        ]
+        return "".join(f"{indent}{line}\n" for line in body)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+
+        def g(*args: str) -> None:
+            subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+        (root / "src/a").mkdir(parents=True)
+        stays = function("stays_where_it_is", 11)
+        (root / "src/a.rs").write_text(
+            "mod part;\n"
+            + stays
+            + function("moved_as_it_was", 22)
+            + "mod inner {\n"
+            + function("moved_and_dedented", 33, "    ")
+            + "}\n"
+            + function("edited_on_the_way", 44)
+        )
+        (root / "src/a/part.rs").write_text("\n")
+        g("init", "-q")
+        g("config", "user.email", "t@example.com")
+        g("config", "user.name", "t")
+        # A reader's own colours must not change what counts as moved.
+        g("config", "color.diff.new", "magenta")
+        g("add", "-A")
+        g("commit", "-qm", "base")
+
+        (root / "src/a.rs").write_text("mod part;\n" + stays)
+        part = (
+            function("moved_as_it_was", 22)
+            + "\n"
+            + function("moved_and_dedented", 33)
+            + "\n"
+            + function("edited_on_the_way", 45)
+            + "\n"
+            + function("written_here", 55)
+            + "\n"
+            + stays
+        )
+        (root / "src/a/part.rs").write_text(part)
+
+        moved = mc.moved_lines(root, "HEAD", None)
+        lines = part.splitlines()
+
+        def is_moved(text: str) -> bool:
+            return lines.index(text) in moved.get("src/a/part.rs", set())
+
+        check("only the file moved into holds moved lines", set(moved) == {"src/a/part.rs"})
+        check("a moved guard is moved", is_moved("    if value > 22 {"))
+        check("so is one moved and dedented", is_moved("    if value > 33 {"))
+        check("a guard edited on the way is not", not is_moved("    if value > 45 {"))
+        check("nor is a written one", not is_moved("    if value > 55 {"))
+        check("nor is a copy of one that stayed", not is_moved("    if value > 11 {"))
+        check(
+            "every moved line is a changed line",
+            moved["src/a/part.rs"] <= mc.changed_lines(root, "HEAD", None)["src/a/part.rs"],
+        )
+
+
 @case("a file declared by `#[cfg(test)] mod name;` is test code, and so is what it declares")
 def _() -> None:
     with tempfile.TemporaryDirectory() as tmp:

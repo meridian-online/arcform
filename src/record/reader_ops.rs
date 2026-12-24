@@ -7,6 +7,7 @@
 //! SAS, SPSS, Stata, PDF and Windows event-log files have no permissive extension on
 //! the DuckDB arc runs, so operators read those (`src/operator/`).
 
+use super::column_ops::HEADER_DEDUPE_CTE;
 use super::extension_ops::{
     arg_bool, arg_str, check_non_empty_text, check_unique_names, forbid_args,
 };
