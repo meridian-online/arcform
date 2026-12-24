@@ -108,6 +108,49 @@ fn kind_of(word: &str) -> Option<TableKind> {
     }
 }
 
+/// The schema and name `table` stands for on `connection`. A name with no schema means
+/// the connection's own: `main` in a file, `schema:` or `public` in PostgreSQL, and
+/// `database:` in MySQL, which is refused where the connection sets none.
+fn resolve(
+    kind: Kind,
+    connection: &crate::connection::Connection,
+    table: &TableRef,
+) -> Result<(String, String), DatabaseError> {
+    let schema = match (&table.schema, kind) {
+        (Some(schema), _) => schema.clone(),
+        (None, Kind::Sqlite | Kind::Duckdb) => "main".to_string(),
+        (None, Kind::Postgres) => connection
+            .schema
+            .clone()
+            .unwrap_or_else(|| "public".to_string()),
+        (None, Kind::Mysql) => connection.database.clone().ok_or_else(|| {
+            DatabaseError::new(
+                DatabaseErrorCode::Refused,
+                format!(
+                    "this connection sets no database, so name the table with its \
+                     database: database.{table}"
+                ),
+            )
+        })?,
+    };
+    if let Some(only) = only_schema(kind, connection.schema.as_deref(), &schema) {
+        return Err(DatabaseError::new(
+            DatabaseErrorCode::NotFound,
+            format!(
+                "this connection is set to the schema {only}, so it cannot see {}",
+                named(&schema, &table.name)
+            ),
+        ));
+    }
+    Ok((schema, table.name.clone()))
+}
+
+/// The one schema a connection can see, when `asked` is another: a PostgreSQL connection
+/// that sets `schema:` is attached to that schema alone. `None` when `asked` can be seen.
+fn only_schema<'a>(kind: Kind, set: Option<&'a str>, asked: &str) -> Option<&'a str> {
+    set.filter(|only| kind == Kind::Postgres && *only != asked)
+}
+
 /// The PostgreSQL schemas arc does not list: the server's own.
 const PG_OWN_SCHEMAS: &str =
     "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(toast|temp)'";
@@ -118,38 +161,7 @@ const MY_OWN_SCHEMAS: &str = "('mysql', 'information_schema', 'performance_schem
 impl Attached {
     /// The schema and name `table` stands for on this connection.
     fn resolve(&self, table: &TableRef) -> Result<(String, String), DatabaseError> {
-        let schema = match (&table.schema, self.kind) {
-            (Some(schema), _) => schema.clone(),
-            (None, Kind::Sqlite | Kind::Duckdb) => "main".to_string(),
-            (None, Kind::Postgres) => self
-                .connection
-                .schema
-                .clone()
-                .unwrap_or_else(|| "public".to_string()),
-            (None, Kind::Mysql) => self.connection.database.clone().ok_or_else(|| {
-                DatabaseError::new(
-                    DatabaseErrorCode::Refused,
-                    format!(
-                        "this connection sets no database, so name the table with its \
-                         database: database.{table}"
-                    ),
-                )
-            })?,
-        };
-        // A PostgreSQL connection that sets `schema:` is attached to that schema alone.
-        if self.kind == Kind::Postgres
-            && let Some(only) = self.connection.schema.as_deref()
-            && only != schema
-        {
-            return Err(DatabaseError::new(
-                DatabaseErrorCode::NotFound,
-                format!(
-                    "this connection is set to the schema {only}, so it cannot see {}",
-                    named(&schema, &table.name)
-                ),
-            ));
-        }
-        Ok((schema, table.name.clone()))
+        resolve(self.kind, &self.connection, table)
     }
 
     fn not_found(&self, schema: &str, name: &str) -> DatabaseError {
@@ -1243,6 +1255,63 @@ fn my_stats(json: &str) -> Option<ColumnStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_postgres_connection_set_to_a_schema_sees_no_other() {
+        assert_eq!(
+            only_schema(Kind::Postgres, Some("sales"), "public"),
+            Some("sales")
+        );
+        assert_eq!(only_schema(Kind::Postgres, Some("sales"), "sales"), None);
+        assert_eq!(only_schema(Kind::Postgres, None, "public"), None);
+        // Only PostgreSQL is attached to one schema at a time.
+        assert_eq!(only_schema(Kind::Mysql, Some("sales"), "public"), None);
+    }
+
+    #[test]
+    fn a_name_with_no_schema_means_the_connections_own() {
+        let connection =
+            |json: &str| -> crate::connection::Connection { serde_json::from_str(json).unwrap() };
+        let orders = TableRef::new(None, "orders");
+        let named = |schema: &str| Ok((schema.to_string(), "orders".to_string()));
+        let file = connection(r#"{"type": "sqlite", "path": "a.db"}"#);
+        assert_eq!(resolve(Kind::Sqlite, &file, &orders), named("main"));
+        assert_eq!(resolve(Kind::Duckdb, &file, &orders), named("main"));
+        let postgres = connection(r#"{"type": "postgres", "host": "db"}"#);
+        assert_eq!(resolve(Kind::Postgres, &postgres, &orders), named("public"));
+        assert_eq!(
+            resolve(
+                Kind::Postgres,
+                &postgres,
+                &TableRef::new(Some("sales"), "orders")
+            ),
+            named("sales")
+        );
+        let scoped = connection(r#"{"type": "postgres", "host": "db", "schema": "sales"}"#);
+        assert_eq!(resolve(Kind::Postgres, &scoped, &orders), named("sales"));
+        let other = resolve(
+            Kind::Postgres,
+            &scoped,
+            &TableRef::new(Some("public"), "orders"),
+        )
+        .unwrap_err();
+        assert_eq!(other.code, DatabaseErrorCode::NotFound);
+        assert!(
+            other.message.contains("sales") && other.message.contains("public.orders"),
+            "{}",
+            other.message
+        );
+        let mysql = connection(r#"{"type": "mysql", "host": "db", "database": "shop"}"#);
+        assert_eq!(resolve(Kind::Mysql, &mysql, &orders), named("shop"));
+        let unset = connection(r#"{"type": "mysql", "host": "db"}"#);
+        let refused = resolve(Kind::Mysql, &unset, &orders).unwrap_err();
+        assert_eq!(refused.code, DatabaseErrorCode::Refused);
+        assert!(
+            refused.message.contains("database.orders"),
+            "{}",
+            refused.message
+        );
+    }
 
     fn some(values: &[&str]) -> Vec<Option<String>> {
         values.iter().map(|v| Some(v.to_string())).collect()
