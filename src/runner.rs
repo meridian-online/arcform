@@ -5595,7 +5595,7 @@ fn hash_pattern_files(
     if skip_hidden {
         drop_hidden_matches(&root, &components, &mut matches);
     }
-    matches.retain(|path| !crate::ingress_meta::is_sidecar(path));
+    crate::ingress_meta::drop_sidecars(pattern, &mut matches);
     matches.sort();
     matches.dedup();
 

@@ -190,6 +190,7 @@ impl Operator for OpendalFetch {
         if let Some(tag) = &etag
             && let Some(held) = crate::ingress_meta::read(&out)
             && held.url == cfg.from
+            && held.request_headers == cfg.headers
             && held.etag.as_ref() == Some(tag)
             && crate::fetch_cache::hash_file(&out).is_ok_and(|hash| hash == held.sha256)
         {

@@ -395,9 +395,7 @@ pub trait Operator: Sync {
     }
 
     /// Whether the operator says what its source answered when that was a refusal, as an
-    /// [`Error::SourceAnswered`]. Only the test that lists those operators reads this yet:
-    /// a retry goes by the error itself.
-    #[allow(dead_code)]
+    /// [`Error::SourceAnswered`]. A list's `not_found` needs a step whose operator does.
     fn reports_answer(&self) -> bool {
         false
     }

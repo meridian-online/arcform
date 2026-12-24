@@ -86,6 +86,14 @@ pub fn is_sidecar(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "arcmeta") && path.with_extension("").is_file()
 }
 
+/// Take the sidecars out of `matches`, the files `pattern` matches, unless the pattern asks
+/// for them by their ending, as `raw/*.arcmeta` does.
+pub fn drop_sidecars(pattern: &str, matches: &mut Vec<PathBuf>) {
+    if !pattern.ends_with(".arcmeta") {
+        matches.retain(|path| !is_sidecar(path));
+    }
+}
+
 /// Read the sidecar for `out`, or `None` if it's absent or unparseable.
 pub fn read(out: &Path) -> Option<FetchMeta> {
     let s = std::fs::read_to_string(meta_path(out)).ok()?;

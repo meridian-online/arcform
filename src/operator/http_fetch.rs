@@ -510,12 +510,12 @@ fn send_request(
     pin: Option<&str>,
     ctx: &OpContext,
     out: &Path,
+    deadline: Deadline,
 ) -> Result<StepOutput> {
     use std::io::Read;
 
     let verb = cfg.method.as_str();
     let body = cfg.body_bytes(ctx)?;
-    let deadline = Deadline::after(ctx.timeout);
     let mut req = deadline.request(verb, &cfg.url);
     for (k, v) in request_headers(&cfg.headers, secret_headers, true) {
         req = req.set(&k, &v);
@@ -688,6 +688,8 @@ impl Operator for HttpFetch {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         use crate::ingress_meta::{self, FetchMeta};
 
+        // The step's time counts from here: hashing what is held already is part of it.
+        let deadline = Deadline::after(ctx.timeout);
         let cfg = HttpFetchConfig::parse(with)?;
         let pin = cfg.pinned_digest()?;
         let secret_headers = resolve_headers_env(&cfg.headers_env, ctx)?;
@@ -697,7 +699,7 @@ impl Operator for HttpFetch {
         }
 
         if cfg.method != HttpMethod::Get {
-            return send_request(&cfg, &secret_headers, pin.as_deref(), ctx, &out);
+            return send_request(&cfg, &secret_headers, pin.as_deref(), ctx, &out, deadline);
         }
 
         // The shared cache, unless this fetch carries a credential — see
@@ -770,7 +772,6 @@ impl Operator for HttpFetch {
         let mut url = cfg.url.clone();
         let mut hop = 0u32;
         let mut identity = RemoteIdentity::default();
-        let deadline = Deadline::after(ctx.timeout);
         let asked = now_unix();
 
         let resp = loop {

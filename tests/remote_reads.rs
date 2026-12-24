@@ -488,27 +488,34 @@ fn an_object_that_cannot_be_put_in_place_fails_the_step() {
 // The `fresh` precondition asks again with the address and headers this record holds.
 #[cfg(feature = "opendal")]
 #[test]
-fn an_object_fetched_over_http_is_recorded_with_its_headers() {
+fn an_object_fetched_over_http_is_kept_with_its_headers() {
     let site = site::Site::start();
     site.page("/a.csv", 200, "id\n1\n");
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("arcform.yaml"),
-        format!(
-            "name: p\ndb: p.duckdb\nsteps:\n  - name: get\n    op: opendal_fetch@1\n    \
-             with:\n      from: {}/a.csv\n      to: a.csv\n      headers: {{ X-Reader: arc }}\n",
-            site.url
-        ),
-    )
-    .unwrap();
-    let run = Command::new(env!("CARGO_BIN_EXE_arc"))
-        .current_dir(dir.path())
-        .env("ARCFORM_DB_DIR", dir.path().join("db"))
-        .arg("run")
-        .output()
-        .expect("spawn arc");
-    let stderr = String::from_utf8_lossy(&run.stderr);
-    assert!(run.status.success(), "{stderr}");
+    let fetch = |reader: &str| {
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            format!(
+                "name: p\ndb: p.duckdb\nsteps:\n  - name: get\n    op: opendal_fetch@1\n    \
+                 with:\n      from: {}/a.csv\n      to: a.csv\n      \
+                 headers: {{ X-Reader: {reader} }}\n",
+                site.url
+            ),
+        )
+        .unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(dir.path())
+            .env("ARCFORM_DB_DIR", dir.path().join("db"))
+            .args(["run", "--force"])
+            .output()
+            .expect("spawn arc");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{stderr}");
+        site.sent().len()
+    };
+    assert_eq!(fetch("other"), 1);
+    assert_eq!(fetch("other"), 0, "nothing had changed");
+    assert_eq!(fetch("arc"), 1, "other headers may get another file");
     let record = std::fs::read_to_string(dir.path().join("a.csv.arcmeta")).unwrap();
     for held in [
         format!("url: {}/a.csv", site.url),

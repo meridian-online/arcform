@@ -356,10 +356,19 @@ fn a_patterns_hash_leaves_fetch_sidecars_out() {
     fs::create_dir(dir.path().join("raw")).unwrap();
     fs::write(&out, "id\n1\n").unwrap();
     let bare = hash();
-    crate::ingress_meta::write(&out, &crate::ingress_meta::FetchMeta::default()).unwrap();
+    let mut meta = crate::ingress_meta::FetchMeta::default();
+    crate::ingress_meta::write(&out, &meta).unwrap();
     assert_eq!(hash(), bare);
     fs::write(&out, "id\n2\n").unwrap();
     assert_ne!(hash(), bare);
+
+    // A step that reads the records themselves is stale when one changes.
+    let records =
+        || hash_pattern_matches_with_home(dir.path(), "raw/*.arcmeta", None, false).unwrap();
+    let before = records();
+    meta.asked_unix = Some(1);
+    crate::ingress_meta::write(&out, &meta).unwrap();
+    assert_ne!(records(), before);
 }
 
 // Retry with fail_on_call — fail first, succeed second.
