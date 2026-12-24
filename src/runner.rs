@@ -5274,6 +5274,30 @@ fn hash_asset_on_disk(
     }
 }
 
+/// [`hash_asset_on_disk`] for the asset `step` knows as `name`, over the files the step
+/// uses: an operator that leaves out the hidden files a pattern of its own matches is not
+/// made stale by one.
+fn hash_asset_for_step(
+    step: &crate::manifest::Step,
+    name: &str,
+    dir: &Path,
+    raw: &str,
+    kind: AssetKind,
+    home: Option<&str>,
+    expand_tilde: bool,
+) -> Option<String> {
+    let skips_hidden = kind == AssetKind::Pattern
+        && step.op.as_deref().is_some_and(|op| {
+            let with = step.with.as_ref().unwrap_or(&serde_yaml::Value::Null);
+            operator::resolve(op).is_ok_and(|op| op.skips_hidden_matches(with, name))
+        });
+    if skips_hidden {
+        hash_pattern_files(dir, raw, home, expand_tilde, true)
+    } else {
+        hash_asset_on_disk(dir, raw, kind, home, expand_tilde)
+    }
+}
+
 /// Every `produces:` name (raw, case-preserved) this step declares that cannot
 /// currently be read as a file. Checked right after the step "succeeds," so this
 /// names a real gap between the manifest's claim and what the step's own work
@@ -5448,6 +5472,18 @@ fn hash_pattern_matches_with_home(
     home: Option<&str>,
     expand_tilde: bool,
 ) -> Option<String> {
+    hash_pattern_files(base, pattern, home, expand_tilde, false)
+}
+
+/// [`hash_pattern_matches_with_home`], over the files [`drop_hidden_matches`] keeps when
+/// `skip_hidden` is set.
+fn hash_pattern_files(
+    base: &Path,
+    pattern: &str,
+    home: Option<&str>,
+    expand_tilde: bool,
+    skip_hidden: bool,
+) -> Option<String> {
     // When `expand_tilde` is true (SQL and `command:` steps), a leading `~/` (or `~\`)
     // roots the walk at `home`; bare `~`, `~name`, or an unset/empty home returns `None`
     // so it is treated as unreadable rather than settling over an empty match set. An
@@ -5477,6 +5513,9 @@ fn hash_pattern_matches_with_home(
 
     let mut matches: Vec<PathBuf> = Vec::new();
     expand_pattern(&root, &components, &mut matches)?;
+    if skip_hidden {
+        drop_hidden_matches(&root, &components, &mut matches);
+    }
     matches.sort();
     matches.dedup();
 
@@ -5584,6 +5623,22 @@ pub(crate) fn expand_pattern(
         }
     }
     Some(())
+}
+
+/// Drop from `found`, which [`expand_pattern`] matched under `root`, each file that is
+/// hidden or in a hidden folder (its name starts with `.`), unless a component of the
+/// pattern starts with `.` itself.
+pub(crate) fn drop_hidden_matches(root: &Path, components: &[&str], found: &mut Vec<PathBuf>) {
+    if components.iter().any(|c| c.starts_with('.')) {
+        return;
+    }
+    found.retain(|path| {
+        !path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .iter()
+            .any(|part| part.to_string_lossy().starts_with('.'))
+    });
 }
 
 /// Whether one path component matches one glob component: `*` (any run of characters
@@ -5761,7 +5816,7 @@ fn produced_artifact_hash(
         let kind = step_assets
             .map(|a| declared_kind_of(a, name))
             .unwrap_or(AssetKind::File);
-        let digest = hash_asset_on_disk(dir, raw, kind, home.as_deref(), expand_tilde);
+        let digest = hash_asset_for_step(step, name, dir, raw, kind, home.as_deref(), expand_tilde);
         let Some(digest) = digest else {
             match unreadable {
                 Unreadable::WithholdsTheHash => return None,
@@ -5839,7 +5894,9 @@ fn upstream_input_hash(
                     .iter()
                     .find(|s| &s.name == *producer_name)
                     .is_some_and(step_expands_tilde);
-                let digest = hash_asset_on_disk(
+                let digest = hash_asset_for_step(
+                    step,
+                    read,
                     dir,
                     raw,
                     declared_kind_of(producer, read),
