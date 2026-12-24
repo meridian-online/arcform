@@ -1650,7 +1650,7 @@ def _() -> None:
         )
         (root / "src/a/part.rs").write_text(part)
 
-        moved = mc.moved_lines(root, "HEAD", None)
+        moved = mc.moved_lines(root, "HEAD")
         lines = part.splitlines()
 
         def is_moved(text: str) -> bool:

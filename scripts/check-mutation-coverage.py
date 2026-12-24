@@ -2389,7 +2389,7 @@ def changed_lines(root: Path, base: str, paths: list[str] | None) -> dict[str, s
     return {p: v for p, v in result.items() if p.startswith("src/") and v}
 
 
-def moved_lines(root: Path, base: str, paths: list[str] | None) -> dict[str, set[int]]:
+def moved_lines(root: Path, base: str) -> dict[str, set[int]]:
     """0-based indices of the added lines that git reads as moved, not written.
 
     A line carried from one place under `src/` to another is not code this branch
@@ -2399,6 +2399,9 @@ def moved_lines(root: Path, base: str, paths: list[str] | None) -> dict[str, set
     at least 20 letters and digits, so a copy of code that stays where it was is still
     mutated.  A block moved and re-indented as one counts.  A line edited on the way
     does not match its original and is mutated as a changed line.
+
+    The whole of `src/` is read whatever `--paths` names, since a line moved into a
+    named file was deleted from another.
     """
     # Colours nothing else in the diff uses, so a user's own colour settings cannot
     # make a written line read as a moved one.
@@ -2427,7 +2430,7 @@ def moved_lines(root: Path, base: str, paths: list[str] | None) -> dict[str, set
         "--color-moved-ws=allow-indentation-change",
         merge_base(root, base),
         "--",
-        *(paths or ["src"]),
+        "src",
     )
     result: dict[str, set[int]] = {}
     current: str | None = None
@@ -3719,7 +3722,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"test files        {len(test_files)} (compiled for tests alone, not mutated)")
             changed = {path: lines for path, lines in changed.items() if path not in test_files}
 
-        moved = moved_lines(root, args.base, args.paths)
+        moved = moved_lines(root, args.base)
         moved_count = sum(len(lines & moved.get(path, set())) for path, lines in changed.items())
         if moved_count:
             print(f"moved lines       {moved_count} (carried from elsewhere under src/, not mutated)")
