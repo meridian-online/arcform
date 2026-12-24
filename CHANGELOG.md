@@ -11,6 +11,14 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **`archive_extract` reads tar, gzipped tar and gzip archives beside zip.** The archive's content says how it is packed, not its name. A single gzipped file is extracted under the archive's name without `.gz`. Dates from a tar or gzip are in UTC.
+- **Three operators read files DuckDB cannot (`statistics_read`, `pdf_read` and `evtx_read`).** Each loads a table in one transaction, so a damaged file leaves the earlier table in place.
+  - **`statistics_read`** reads SAS (`.sas7bdat`, `.xpt`), SPSS (`.sav`, `.zsav`, `.por`) and Stata (`.dta`) files, with value labels in place of codes and a second table of the variables' labels and formats when asked.
+  - **`pdf_read`** gives a row for each page of a PDF: its text, and the document's title, author, dates and other metadata.
+  - **`evtx_read`** gives a row for each event of a Windows event log, with the whole event as JSON.
+- **Six SQL operations read further formats (`read-yaml`, `read-log`, `read-ods`, `read-google-sheet`, `read-xml` and `read-html-table`).** `read-log` takes web-server access logs and syslog, and keeps a line it cannot parse. `read-google-sheet` reads a private sheet with a declared bearer secret, and fails when Google answers with its sign-in page.
+- **`yaml` and `rusty_sheet` join the vetted extensions**, for DuckDB v2.0.1.
+- **A `file-readers` feature, part of `cli`,** holds the crates behind the three operators, so a library build without `cli` does not compile them.
 - **Two new operators run a script the Protocol carries, as `uv@1` does for Python: `bun@1` for JavaScript and TypeScript, and `uvr@1` for R.** The step pins the script by its SHA-256 and each npm or CRAN package to an exact version, and `uvr@1` also pins the version of R, which [uvr](https://github.com/nbafrank/uvr) downloads when it is missing. A script whose digest has changed is refused before anything starts. A `bun@1` script does not see the Protocol's `.env` or `bunfig.toml`, and a package it imports without declaring is not fetched. A step takes `secrets:` as a `uv@1` step does. They need Bun 1.3.3 and uvr 0.4.8 or later.
 - **arc splits names, phone numbers and addresses into columns, and matches names to a reference service.** One SQL operation and three operators:
   - **`parse-address`** splits United States addresses into street number, street name, unit, city, state, ZIP code and nine other parts, with DuckDB's `us_address_standardizer` extension.

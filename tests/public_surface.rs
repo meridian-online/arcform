@@ -254,7 +254,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 119] = [
+const MODULE_FILES: [&str; 125] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -339,6 +339,8 @@ const MODULE_FILES: [&str; 119] = [
     // `archive_create`, over `zip`, `tar` and `flate2`. Private to the crate: it exports
     // nothing.
     "operator/archive_create.rs",
+    // The tar and gzip half of `archive_extract`. Private to the crate: it exports nothing.
+    "operator/archive_stream.rs",
     // Works out a parameter's `x-at-most` bound on the data a step reads, for the run's
     // refusal and for a description. Private to the crate: it exports nothing.
     "operator/bound.rs",
@@ -360,6 +362,8 @@ const MODULE_FILES: [&str; 119] = [
     // `encrypt_column`, deterministic AES-256-SIV column encryption over `aes-siv`.
     // Private to the crate: it exports nothing.
     "operator/encrypt_column.rs",
+    // `evtx_read`, a Windows event log as a table. Private to the crate: it exports nothing.
+    "operator/evtx_read.rs",
     // `google_sheets_write`, over the Sheets API. Private to the crate: it exports nothing.
     "operator/google_sheets_write.rs",
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
@@ -373,6 +377,9 @@ const MODULE_FILES: [&str; 119] = [
     // `parse_international_address`, address parsing over libpostal. Private to the crate:
     // it exports nothing.
     "operator/parse_international_address.rs",
+    // `pdf_read`, a PDF's text and metadata as a table. Private to the crate: it exports
+    // nothing.
+    "operator/pdf_read.rs",
     // `bun` and `uvr`, which run a script the Protocol carries, and the checks they share
     // with `uv`. Private to the crate: it exports nothing.
     "operator/pinned_script.rs",
@@ -390,10 +397,16 @@ const MODULE_FILES: [&str; 119] = [
     "operator/standardise_contact.rs",
     // `stata_write`, over `polars-readstat-rs`. Private to the crate: it exports nothing.
     "operator/stata_write.rs",
+    // `statistics_read`, a SAS, SPSS or Stata file as a table. Private to the crate: it
+    // exports nothing.
+    "operator/statistics_read.rs",
     "operator/store.rs",
     // The rows of a table as the values `stata_write` and `google_sheets_write` can hold.
     // Private to the crate: it exports nothing.
     "operator/table_cells.rs",
+    // Loads the rows of a file-reading operator into tables in one transaction. Private to
+    // the crate: it exports nothing.
+    "operator/table_load.rs",
     "owned_folder.rs",
     "precondition.rs",
     "protocol_files.rs",
@@ -416,6 +429,7 @@ const MODULE_FILES: [&str; 119] = [
     "record/extension_ops.rs",
     "record/format_ops.rs",
     "record/model_ops.rs",
+    "record/reader_ops.rs",
     "record/sink_ops.rs",
     "record/table_ops.rs",
     "registry/cache.rs",
@@ -1785,15 +1799,30 @@ fn cargo_toml_gates_the_binary_entry_point() {
     );
     assert!(
         manifest.contains(
-            "\ncli = [\"dep:clap\", \"http-fetch\", \"file-writers\", \
+            "\ncli = [\"dep:clap\", \"http-fetch\", \"file-readers\", \"file-writers\", \
              \"dep:brush-core\", \"dep:brush-builtins\", \"dep:tokio\"]"
         ),
         "the `cli` feature must be declared and own `clap`; it also pulls in \
-         `http-fetch` so the CLI-driven engine always ships the ingress operators, \
-         `file-writers` for `stata_write`, and the shell `arc shell` runs a command line on. With the feature off, neither \
-         the argv parser, nor ureq, nor the shell and its runtime is in a library \
+         `http-fetch`, `file-readers` and `file-writers` so the CLI-driven engine always \
+         ships the ingress, file-reading and file-writing operators, and the shell `arc \
+         shell` runs a command line on. With the feature off, neither the argv parser, nor \
+         ureq, nor the file parsers, nor the shell and its runtime is in a library \
          consumer's dependency graph"
     );
+    let readers = ["polars-readstat-rs", "polars-core", "pdf-extract", "evtx"];
+    let owned = readers.map(|name| format!("\"dep:{name}\"")).join(", ");
+    assert!(
+        manifest.contains(&format!("\nfile-readers = [{owned}]")),
+        "`file-readers` must own the parsers of `statistics_read`, `pdf_read` and `evtx_read`"
+    );
+    for name in readers {
+        assert!(
+            manifest.lines().any(|line| {
+                line.starts_with(&format!("{name} = {{")) && line.contains("optional = true")
+            }),
+            "`{name}` must be optional, or turning `file-readers` off still builds it"
+        );
+    }
     assert!(
         manifest.contains("clap = { version = \"4\", features = [\"derive\"], optional = true }"),
         "`clap` must be optional, or turning `cli` off still builds it"

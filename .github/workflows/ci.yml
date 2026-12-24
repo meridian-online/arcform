@@ -26,8 +26,8 @@ env:
   DUCKDB_VERSION: v2.0.1
   # Development builds here carry no debug information. Each of the hundred or so test
   # binaries links every dependency's copy of it, and the data-frame crates behind
-  # `file-writers` alone hold enough to fill the runner's disk. A failed assertion still
-  # prints its file and line; only a backtrace loses its lines.
+  # `file-readers` and `file-writers` alone hold enough to fill the runner's disk. A
+  # failed assertion still prints its file and line; only a backtrace loses its lines.
   CARGO_PROFILE_DEV_DEBUG: "0"
   # The finetype CLI release the build job installs, and the SHA-256 of its
   # x86_64-unknown-linux-gnu archive (the `.sha256` asset beside it on the release).
@@ -401,6 +401,7 @@ jobs:
           cargo test --workspace --test arc_test -- --include-ignored a_table_fixture_in_an_xlsx_file
           cargo test --workspace --test extension_operations -- --include-ignored
           cargo test --workspace --test sink_operations -- --include-ignored
+          cargo test --workspace --test file_readers -- --include-ignored
           cargo test --workspace --lib inspect::tests -- --include-ignored
           cargo test --workspace --test connections -- --include-ignored
 

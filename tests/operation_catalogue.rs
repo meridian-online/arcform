@@ -102,6 +102,12 @@ const WRITE_FILE: &str = "write-file";
 const WRITE_DELIMITED: &str = "write-delimited";
 const WRITE_JSON: &str = "write-json";
 const WRITE_COLUMNAR: &str = "write-columnar";
+const READ_YAML: &str = "read-yaml";
+const READ_LOG: &str = "read-log";
+const READ_ODS: &str = "read-ods";
+const READ_GOOGLE_SHEET: &str = "read-google-sheet";
+const READ_XML: &str = "read-xml";
+const READ_HTML_TABLE: &str = "read-html-table";
 const WRITE_XLSX: &str = "write-xlsx";
 const WRITE_XML: &str = "write-xml";
 const WRITE_HTML_TABLE: &str = "write-html-table";
@@ -110,9 +116,10 @@ const WRITE_MAP: &str = "write-map";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
-/// `lake_descriptor`, `reconcile`, `google_sheets_write`, `stata_write` and the `opendal_*` operators,
+/// `lake_descriptor`, `reconcile`, `google_sheets_write`, `stata_write`, `statistics_read`, `pdf_read`,
+/// `evtx_read` and the `opendal_*` operators,
 /// and `libpostal` only running `parse_international_address`.
-const OPERATORS: [&str; 30] = [
+const OPERATORS: [&str; 33] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -137,6 +144,9 @@ const OPERATORS: [&str; 30] = [
     "run_protocol",
     "convert_charset",
     "encrypt_column",
+    "statistics_read",
+    "pdf_read",
+    "evtx_read",
     "standardise_contact",
     "parse_international_address",
     "reconcile",
@@ -151,7 +161,7 @@ const OPERATORS: [&str; 30] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 27] = [
+const EXPLORER_OPERATORS: [&str; 30] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
@@ -173,6 +183,9 @@ const EXPLORER_OPERATORS: [&str; 27] = [
     "run_protocol",
     "convert_charset",
     "encrypt_column",
+    "statistics_read",
+    "pdf_read",
+    "evtx_read",
     "standardise_contact",
     "parse_international_address",
     "reconcile",
@@ -471,6 +484,12 @@ fn list_prints_each_operation_with_a_sentence() {
         WRITE_DELIMITED,
         WRITE_JSON,
         WRITE_COLUMNAR,
+        READ_YAML,
+        READ_LOG,
+        READ_ODS,
+        READ_GOOGLE_SHEET,
+        READ_XML,
+        READ_HTML_TABLE,
         WRITE_XLSX,
         WRITE_XML,
         WRITE_HTML_TABLE,
@@ -551,6 +570,12 @@ fn list_prints_each_operation_with_a_sentence() {
         WRITE_DELIMITED,
         WRITE_JSON,
         WRITE_COLUMNAR,
+        READ_YAML,
+        READ_LOG,
+        READ_ODS,
+        READ_GOOGLE_SHEET,
+        READ_XML,
+        READ_HTML_TABLE,
         WRITE_XLSX,
         WRITE_XML,
         WRITE_HTML_TABLE,
@@ -810,6 +835,12 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         WRITE_DELIMITED,
         WRITE_JSON,
         WRITE_COLUMNAR,
+        READ_YAML,
+        READ_LOG,
+        READ_ODS,
+        READ_GOOGLE_SHEET,
+        READ_XML,
+        READ_HTML_TABLE,
         WRITE_XLSX,
         WRITE_XML,
         WRITE_HTML_TABLE,
@@ -850,6 +881,11 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
                 | WRITE_HTML_TABLE
                 | WRITE_FEED
                 | WRITE_MAP
+                | READ_YAML
+                | READ_ODS
+                | READ_GOOGLE_SHEET
+                | READ_XML
+                | READ_HTML_TABLE
         ) {
             &DESCRIPTION_KEYS_WITH_EXTENSIONS
         } else {
@@ -1262,6 +1298,12 @@ fn list_prints_operations_and_explorer_facing_operators_only() {
         WRITE_DELIMITED,
         WRITE_JSON,
         WRITE_COLUMNAR,
+        READ_YAML,
+        READ_LOG,
+        READ_ODS,
+        READ_GOOGLE_SHEET,
+        READ_XML,
+        READ_HTML_TABLE,
         WRITE_XLSX,
         WRITE_XML,
         WRITE_HTML_TABLE,
