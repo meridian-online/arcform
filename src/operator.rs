@@ -1324,7 +1324,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 },
                 "candidates": {
                     "type": "string",
-                    "description": "Optional table (`table` or `schema.table`) every candidate is written to: `value`, `rank`, `id`, `name`, `description`, `types`, `score` and `service_match`."
+                    "description": "Optional table (`table` or `schema.table`) the best `limit` candidates for each value are written to: `value`, `rank`, `id`, `name`, `description`, `types`, `score` and `service_match`."
                 },
                 "type": {
                     "type": "string",
@@ -1334,7 +1334,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                     "type": "integer",
                     "minimum": 1,
                     "default": 5,
-                    "description": "Most candidates asked for each value."
+                    "description": "Most candidates kept for each value. At least two are asked for, so that a tie for the best is seen."
                 },
                 "batch_size": {
                     "type": "integer",
@@ -2855,7 +2855,7 @@ const DESCRIBED: &[Described] = &[
             role(
                 "candidates",
                 "table",
-                "The table every candidate is written to, ranked within its value.",
+                "The table the best `limit` candidates for each value are written to, ranked.",
             ),
         ],
         sources: &["service"],
