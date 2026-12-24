@@ -5812,14 +5812,15 @@ mod tests {
     }
 
     // Output still open at the limit is not whole, so the step does not pass with part of it.
+    // The limit counts from the line's start: `sleep 7` closes the output after the limit, but
+    // sooner than five seconds after the line exits, so a wait counted from there would pass.
     #[test]
     fn captured_output_held_open_past_the_timeout_is_a_timeout() {
-        let started = Instant::now();
-        match capture("sleep 8 & echo first", Duration::from_secs(2)) {
-            Err(Error::StepTimeout { .. }) => {}
+        let line = "sleep 7 & sleep 3; echo first";
+        match capture(line, Duration::from_secs(5)) {
+            Err(Error::StepTimeout { step }) => assert_eq!(step, line),
             other => panic!("expected StepTimeout, got {other:?}"),
         }
-        assert!(started.elapsed() < Duration::from_secs(7));
     }
 
     #[test]
