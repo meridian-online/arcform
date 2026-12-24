@@ -357,8 +357,8 @@ pub trait Operator: Sync {
     }
 
     /// Whether the operator says what its source answered when that was a refusal, as an
-    /// [`Error::SourceAnswered`]. A list can only tell an item that is not there from a
-    /// failed one through a step whose operator does.
+    /// [`Error::SourceAnswered`]. Only the test that lists those operators reads this yet:
+    /// a retry goes by the error itself.
     #[allow(dead_code)]
     fn reports_answer(&self) -> bool {
         false
@@ -8721,6 +8721,14 @@ fn parse_retry_after(value: &str, now: std::time::SystemTime) -> Option<Duration
     Some(until.duration_since(now).unwrap_or_default())
 }
 
+/// How long a request may take to connect with `left` until its deadline: 30 seconds, or
+/// what is left when that is less.
+#[cfg(feature = "http-fetch")]
+fn connect_limit(left: Option<Duration>) -> Duration {
+    const MOST: Duration = Duration::from_secs(30);
+    left.map_or(MOST, |left| left.min(MOST))
+}
+
 /// When a fetch has to be finished by, from its step's `timeout_sec`. Every request of the
 /// fetch and the reading of the body share the one limit.
 #[cfg(feature = "http-fetch")]
@@ -8733,10 +8741,20 @@ impl Deadline {
         Deadline(limit.and_then(|limit| std::time::Instant::now().checked_add(limit)))
     }
 
-    /// `req`, stopped at the deadline whether it is connecting, waiting or reading.
-    fn limit(self, req: ureq::Request) -> ureq::Request {
-        match self.0 {
-            Some(at) => req.timeout(at.saturating_duration_since(std::time::Instant::now())),
+    /// A `verb` request to `url`, stopped at the deadline whether it is connecting, waiting
+    /// or reading, and following no redirect. Each request has its own agent, since ureq
+    /// takes the limit on connecting from the agent and not from the request.
+    fn request(self, verb: &str, url: &str) -> ureq::Request {
+        let left = self
+            .0
+            .map(|at| at.saturating_duration_since(std::time::Instant::now()));
+        let req = ureq::builder()
+            .redirects(0)
+            .timeout_connect(connect_limit(left))
+            .build()
+            .request(verb, url);
+        match left {
+            Some(left) => req.timeout(left),
             None => req,
         }
     }
@@ -8914,7 +8932,7 @@ fn send_request(
     let verb = cfg.method.as_str();
     let body = cfg.body_bytes(ctx)?;
     let deadline = Deadline::after(ctx.timeout);
-    let mut req = deadline.limit(ureq::builder().redirects(0).build().request(verb, &cfg.url));
+    let mut req = deadline.request(verb, &cfg.url);
     for (k, v) in request_headers(&cfg.headers, secret_headers, true) {
         req = req.set(&k, &v);
     }
@@ -9165,7 +9183,6 @@ impl Operator for HttpFetch {
         // are the last hop's — for a resolve URL that redirects to a signed, expiring
         // storage URL, that is the storage object's validator, which the origin does
         // not accept in a later `If-None-Match`.
-        let agent = ureq::builder().redirects(0).build();
         let mut url = cfg.url.clone();
         let mut hop = 0u32;
         let mut identity = RemoteIdentity::default();
@@ -9176,7 +9193,7 @@ impl Operator for HttpFetch {
             // Drop every secret-backed header (and `Authorization`/`Cookie`) on redirect
             // hops so a Protocol's credential never reaches whichever host the origin
             // points at.
-            let mut req = deadline.limit(agent.get(&url));
+            let mut req = deadline.request("GET", &url);
             for (k, v) in request_headers(&cfg.headers, &secret_headers, hop == 0) {
                 req = req.set(&k, &v);
             }
@@ -16861,6 +16878,15 @@ out: build/records.jsonl
         assert_eq!(message, "said");
         assert_eq!(answer.retry_after(), Some(Duration::from_secs(5)));
         assert!(matches!(answer, Answer::Status { code: 429, .. }));
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_request_connects_within_the_time_left_and_thirty_seconds_at_most() {
+        let secs = Duration::from_secs;
+        assert_eq!(connect_limit(None), secs(30));
+        assert_eq!(connect_limit(Some(secs(3600))), secs(30));
+        assert_eq!(connect_limit(Some(secs(2))), secs(2));
     }
 
     #[cfg(feature = "http-fetch")]

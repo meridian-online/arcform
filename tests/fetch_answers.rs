@@ -180,6 +180,28 @@ fn a_stuck_fetch_ends_at_the_steps_time_limit() {
     }
 }
 
+/// 192.0.2.1 is set aside for documentation, so nothing answers there. A network that says
+/// so at once fails the fetch sooner, and shows nothing about the limit.
+#[test]
+fn a_fetch_that_cannot_connect_ends_at_the_steps_time_limit() {
+    for method in ["", "      method: POST\n      body: ask\n"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            format!(
+                "name: p\ndb: p.duckdb\nsteps:\n  - name: fetch\n    op: http_fetch@1\n    \
+                 timeout_sec: 1\n    with:\n      url: http://192.0.2.1/a.csv\n      \
+                 out: build/a.csv\n{method}"
+            ),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let (code, _, stderr) = run(dir.path());
+        assert!(started.elapsed() < Duration::from_secs(20), "{stderr}");
+        assert_ne!(code, Some(0), "{stderr}");
+    }
+}
+
 #[test]
 fn modified_after_counts_from_when_the_source_was_asked() {
     let site = Site::start();
