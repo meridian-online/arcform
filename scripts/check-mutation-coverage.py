@@ -10,8 +10,6 @@ WHAT IT DOES.  Takes the lines this branch added or changed under `src/`, rewrit
 each one in a way that changes what the program does, and runs the test suite
 against each rewrite.  A rewrite the suite still passes is reported by the file,
 the function, and the exact before/after text.
-A line git reads as moved from elsewhere under `src/` is counted and left out: the
-branch carried it and did not write it.  See `moved_lines`.
 
 WHY THE MUTATIONS ARE THE SHAPE THEY ARE — this is the load-bearing design
 choice and it was made from measurement, not from a catalogue.  The obvious
@@ -188,6 +186,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -2304,7 +2303,6 @@ def git(root: Path, *args: str) -> str:
 
 
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
-ANSI_COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def merge_base(root: Path, base: str) -> str:
@@ -2329,8 +2327,121 @@ def merge_base(root: Path, base: str) -> str:
 def diff_text(root: Path, base: str, paths: list[str] | None) -> str:
     """The unified-0 diff this check reads, from the branch point to the tree."""
     base = merge_base(root, base)
-    args = ["diff", "--unified=0", "--no-color", base, "--", *(paths or ["src"])]
+    # `--minimal`: on a large file git otherwise settles for a rough diff, which shows
+    # lines nobody touched as removed and added again.
+    # `--no-renames`: a renamed file otherwise shows no lines, so a test file renamed
+    # into production would pass unread; `moved_lines` leaves out the rest.
+    args = ["diff", "--unified=0", "--minimal", "--no-renames", "--no-color", base, "--", *(paths or ["src"])]
     return git(root, *args)
+
+
+# What a line may gain or lose when the item it opens moves to another module: its
+# visibility.  Its indentation counts, so a block wrapped in something new is not a move.
+VISIBILITY = re.compile(r"^(\s*)pub(?:\([^)]*\))? ")
+
+# The fewest lines with text on them that count as code moved, not as lines that
+# happen to match.
+MOVED_RUN = 5
+
+
+def test_lines_at(root: Path, base: str, paths: set[str]) -> dict[str, set[int]]:
+    """0-based lines of each of `paths` that were test code where the branch left `base`.
+
+    Read from that commit's own tree, since the branch may have deleted the file or the
+    `#[cfg(test)] mod name;` that declared it.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = Path(tmp) / "src.tar"
+        git(root, "archive", "--format=tar", "-o", str(archive), merge_base(root, base), "src")
+        with tarfile.open(archive) as tar:
+            tar.extractall(tmp, filter="data")
+        result = {}
+        for path in paths:
+            lines = (Path(tmp) / path).read_text().splitlines(keepends=True)
+            if is_test_file(Path(tmp), path):
+                result[path] = set(range(len(lines)))
+            else:
+                result[path] = test_region(lines, masks_for(lines))
+        return result
+
+
+def moved_lines(root: Path, base: str) -> dict[str, set[int]]:
+    """0-based line indices added since `base` that another file under `src/` lost.
+
+    Splitting a large file moves thousands of lines and changes none of them, and
+    every one is an added line in the diff.  Mutating them would ask whether old code
+    is tested, not whether the change is, and would use up the time budget before the
+    lines the branch did write.  So a run of added lines is left out when the same
+    lines, in the same order, were removed from a different file.  Only visibility may
+    differ, since a move between modules has to change it; an edited line inside moved
+    code ends the run and is mutated.  Each removed line accounts for one added line,
+    so a second copy is new code.  Lines that were test code do not count as moved:
+    nothing has ever mutated them, so in production code they are new.
+    """
+    taken: list[tuple[str, int, str]] = []
+    added: dict[str, list[tuple[int, str]]] = {}
+    old = new = None
+    at = was = 0
+    in_header = True
+    for line in diff_text(root, base, None).split("\n"):
+        m = HUNK.match(line)
+        if m:
+            at = int(m.group(1)) - 1
+            was = int(line.split()[1][1:].split(",")[0]) - 1
+            in_header = False
+            # Lines on either side of a hunk were not next to one another.
+            taken.append(("", 0, ""))
+        elif line.startswith("diff --git "):
+            old = new = None
+            in_header = True
+        elif in_header and line.startswith("--- "):
+            old = line[6:] if line.startswith("--- a/") and line.endswith(".rs") else None
+        elif in_header and line.startswith("+++ "):
+            new = line[6:] if line.startswith("+++ b/") and line.endswith(".rs") else None
+        elif line.startswith("-") and old:
+            taken.append((old, was, VISIBILITY.sub(r"\1", line[1:])))
+            was += 1
+        elif line.startswith("+") and new:
+            added.setdefault(new, []).append((at, VISIBILITY.sub(r"\1", line[1:])))
+            at += 1
+
+    if not added or not any(path for path, _, _ in taken):
+        return {}
+    tests = test_lines_at(root, base, {path for path, _, _ in taken if path})
+    removed = [
+        ("", "") if n in tests.get(path, ()) else (path, text) for path, n, text in taken
+    ]
+
+    places: dict[str, list[int]] = {}
+    for j, (path, text) in enumerate(removed):
+        if path and text.strip():
+            places.setdefault(text, []).append(j)
+    used: set[int] = set()
+    result: dict[str, set[int]] = {}
+    for path, lines in added.items():
+        i = 0
+        while i < len(lines):
+            best, best_at = 0, 0
+            for j in places.get(lines[i][1], []):
+                n = 0
+                while (
+                    i + n < len(lines)
+                    and j + n < len(removed)
+                    and lines[i + n][0] == lines[i][0] + n
+                    and removed[j + n] == (removed[j][0], lines[i + n][1])
+                    and removed[j][0] != path
+                    and j + n not in used
+                ):
+                    n += 1
+                if n > best:
+                    best, best_at = n, j
+            if sum(1 for _, text in lines[i : i + best] if text.strip()) >= MOVED_RUN:
+                result.setdefault(path, set()).update(n for n, _ in lines[i : i + best])
+                used.update(range(best_at, best_at + best))
+                i += best
+            else:
+                i += 1
+    return result
 
 
 def deleted_line_count(root: Path, base: str, paths: list[str] | None) -> int:
@@ -2387,66 +2498,6 @@ def changed_lines(root: Path, base: str, paths: list[str] | None) -> dict[str, s
                 continue
             result.setdefault(current, set()).update(range(start - 1, start - 1 + count))
     return {p: v for p, v in result.items() if p.startswith("src/") and v}
-
-
-def moved_lines(root: Path, base: str) -> dict[str, set[int]]:
-    """0-based indices of the added lines that git reads as moved, not written.
-
-    A line carried from one place under `src/` to another is not code this branch
-    wrote, and splitting a large file would otherwise put thousands of such lines in
-    front of the few that changed.  Git decides: `--color-moved=blocks` marks an added
-    block only when the same diff deletes the same lines elsewhere and the block holds
-    at least 20 letters and digits, so a copy of code that stays where it was is still
-    mutated.  A block moved and re-indented as one counts.  A line edited on the way
-    does not match its original and is mutated as a changed line.
-
-    The whole of `src/` is read whatever `--paths` names, since a line moved into a
-    named file was deleted from another.
-    """
-    # Colours nothing else in the diff uses, so a user's own colour settings cannot
-    # make a written line read as a moved one.
-    settings = {
-        "new": "green",
-        "newMoved": "magenta",
-        "newMovedAlternative": "magenta",
-        "newMovedDimmed": "magenta",
-        "newMovedAlternativeDimmed": "magenta",
-        "old": "red",
-        "oldMoved": "red",
-        "oldMovedAlternative": "red",
-        "meta": "normal",
-        "frag": "normal",
-        "func": "normal",
-        "whitespace": "normal",
-    }
-    colours = [arg for slot, c in settings.items() for arg in ("-c", f"color.diff.{slot}={c}")]
-    diff = git(
-        root,
-        *colours,
-        "diff",
-        "--unified=0",
-        "--color=always",
-        "--color-moved=blocks",
-        "--color-moved-ws=allow-indentation-change",
-        merge_base(root, base),
-        "--",
-        "src",
-    )
-    result: dict[str, set[int]] = {}
-    current: str | None = None
-    index = 0
-    for raw in diff.split("\n"):
-        line = ANSI_COLOUR.sub("", raw)
-        m = HUNK.match(line)
-        if m:
-            index = int(m.group(1)) - 1
-        elif line.startswith("+++ ") and not raw.startswith(("\x1b[32m", "\x1b[35m")):
-            current = line[6:] if line.startswith("+++ b/") else None
-        elif line.startswith("+"):
-            if current and raw.startswith("\x1b[35m"):
-                result.setdefault(current, set()).add(index)
-            index += 1
-    return result
 
 
 def declared_features(root: Path) -> set[str]:
@@ -3723,11 +3774,11 @@ def main(argv: list[str] | None = None) -> int:
             changed = {path: lines for path, lines in changed.items() if path not in test_files}
 
         moved = moved_lines(root, args.base)
-        moved_count = sum(len(lines & moved.get(path, set())) for path, lines in changed.items())
+        kept = {path: lines - moved.get(path, set()) for path, lines in changed.items()}
+        moved_count = sum(len(v) for v in changed.values()) - sum(len(v) for v in kept.values())
         if moved_count:
-            print(f"moved lines       {moved_count} (carried from elsewhere under src/, not mutated)")
-            unmoved = {path: lines - moved.get(path, set()) for path, lines in changed.items()}
-            changed = {path: lines for path, lines in unmoved.items() if lines}
+            print(f"moved lines       {moved_count} (unchanged from another file, not mutated)")
+            changed = {path: lines for path, lines in kept.items() if lines}
 
         mutants: list[Mutant] = []
         for path, lines in sorted(changed.items()):

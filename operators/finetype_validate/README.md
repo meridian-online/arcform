@@ -1,6 +1,6 @@
 # finetype_validate
 
-Checks a built Parquet file against a JSON Schema contract and fails the step when any row breaks it, so a change in the data stops the run instead of shipping. Its code lives in arc itself (`src/operator.rs`).
+Checks a built Parquet file against a JSON Schema contract and fails the step when any row breaks it, so a change in the data stops the run instead of shipping. Its code lives in arc itself (`src/operator/finetype_validate.rs`).
 
 <!-- arc:reference:start -->
 

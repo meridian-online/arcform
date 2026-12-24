@@ -888,8 +888,7 @@ jobs:
   # exists to catch.
   #
   # SCOPED TO THE DIFF, never the crate. It mutates the lines this branch added
-  # or changed under `src/` and nothing else (a line moved from elsewhere under
-  # `src/` is neither), so a one-function change costs one
+  # or changed under `src/` and nothing else, so a one-function change costs one
   # function's worth of mutations rather than a whole-crate run. With no changed
   # lines under `src/` it exits before it builds anything, which is why there is
   # no `paths:` filter on the job: a filtered job reports as SKIPPED, and a

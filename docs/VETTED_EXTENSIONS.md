@@ -44,7 +44,7 @@ LOAD textplot FROM query_farm;
 
 ### Pinned repositories
 
-arc admits an extension repository other than DuckDB's own (`core`) and the community registry only through its table of pinned repositories, `PINNED_REPOSITORIES` in `src/engine.rs`. Each entry holds the repository's alias, its `WITH PREFIX` URL, every one of its full public keys and the oldest DuckDB release that installs from it, and arc registers it only under that alias with those keys, as above for Query.Farm, which is the table's one entry today. A repository is never registered by host name, which DuckDB 2.0.1 answers by fetching and trusting whatever keys that host serves.
+arc admits an extension repository other than DuckDB's own (`core`) and the community registry only through its table of pinned repositories, `PINNED_REPOSITORIES` in `src/engine/extension_scan.rs`. Each entry holds the repository's alias, its `WITH PREFIX` URL, every one of its full public keys and the oldest DuckDB release that installs from it, and arc registers it only under that alias with those keys, as above for Query.Farm, which is the table's one entry today. A repository is never registered by host name, which DuckDB 2.0.1 answers by fetching and trusting whatever keys that host serves.
 
 ## Declaring extensions on a step or hook
 

@@ -174,7 +174,7 @@ fn test_produced_file_deleted_forces_rerun() {
 // mirroring exactly what the real `extract_ncen_*` steps do —
 // `archive_extract@1` with `members: [REGISTRANT.tsv, ...]` writes that case
 // preserved to disk, while the op-declared and explicit-`produces:` lowercasing
-// call sites in `asset.rs`, and every operator's `assets()` in `operator.rs`,
+// call sites in `asset.rs`, and every operator's `assets()` under `operator/`,
 // normalize the graph's produces node to `.../registrant.tsv` (needed so two
 // differently-cased spellings of the same case-insensitive DuckDB *table* land on
 // one graph node — see `resolve_on_disk_case`'s doc for why that stays; SQL

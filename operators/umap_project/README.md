@@ -84,7 +84,7 @@ Places each row of a Parquet file on a two-dimensional map with UMAP, from the n
 ## What each knob is proven to do, and what it is not
 
 `umap_project_invocation_materialises_the_frozen_script_and_names_it`
-(`src/operator.rs`) sets `metric:`, `neighbors:` and `min_dist:` in a manifest and
+(`src/operator/tests/umap_and_text_embed.rs`) sets `metric:`, `neighbors:` and `min_dist:` in a manifest and
 asserts the built `uv run` invocation carries each value verbatim. That closes a real
 gap: it used to be possible for a knob to be silently dropped between the manifest and
 the subprocess argv **with every test still green on a machine with no `uv`**. With a

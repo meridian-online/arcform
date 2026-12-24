@@ -1,6 +1,6 @@
 # opendal_fetch
 
-Copies one file from a storage service such as S3, an FTP or SFTP server, HDFS or a plain HTTPS address to a file in the Protocol directory. It is in an `arc` built with the `opendal` feature. Its code lives in arc itself (`src/operator.rs`).
+Copies one file from a storage service such as S3, an FTP or SFTP server, HDFS or a plain HTTPS address to a file in the Protocol directory. It is in an `arc` built with the `opendal` feature. Its code lives in arc itself (`src/operator/opendal_fetch.rs`).
 
 <!-- arc:reference:start -->
 
