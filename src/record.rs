@@ -86,8 +86,8 @@ mod table_ops;
 // The probes of `arguments` that the operation modules share, which reach them through
 // their `use super::*`.
 use arguments::{
-    PARTITION, SELECT_LIST, SENTINEL, TYPE, ends_no_statement, is_constant, one_value_per_row,
-    probe_items, probe_order_alone, probe_partition_in_window,
+    SELECT_LIST, SENTINEL, ends_no_statement, is_constant, one_value_per_row, probe_items,
+    probe_order_alone, probe_partition_in_window,
 };
 
 /// The one-line header every generated model file opens with. The text after

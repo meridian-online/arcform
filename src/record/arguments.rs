@@ -4,6 +4,7 @@
 
 use std::cmp::Ordering;
 
+use super::row_ops::LIMIT_ROWS;
 use super::*;
 
 /// Whether `node`, an item of DuckDB's tree, is a literal constant — a number,
@@ -708,7 +709,7 @@ pub(super) const SELECT_LIST: Probe = Probe {
 /// select, and a star or an `unnest` is refused as in a select list. An alias,
 /// which a select list takes and `PARTITION BY` does not, passes here and is
 /// refused by [`dedupe_rows_checks`], which probes the key in its window.
-pub(super) const PARTITION: Probe = Probe {
+const PARTITION: Probe = Probe {
     noun: "partition key",
     ..SELECT_LIST
 };
@@ -719,7 +720,7 @@ pub(super) const PARTITION: Probe = Probe {
 /// so the select lists two; `INTEGER) --` leaves the item without the alias; and
 /// `INTEGER)::DECIMAL(10,2` is one `CAST` item too, but of a cast, so the step
 /// would convert through `INTEGER` first. None is a type.
-pub(super) const TYPE: Probe = Probe {
+const TYPE: Probe = Probe {
     noun: "type",
     probe: |value| format!("SELECT CAST(NULL AS {value}) AS {SENTINEL}"),
     admits: |items| match items {
