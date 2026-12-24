@@ -48,7 +48,8 @@ pub struct StepState {
     /// compares this with the same files after that step has run, and a step whose
     /// upstream files hash the same is left fresh (see [`crate::runner`]'s
     /// `upstream_input_hash`). Empty for a step that cannot skip, for a failure, and for
-    /// a row written before this column existed, which never matches.
+    /// a row written before this column existed, which never matches. The digest follows
+    /// a marker of the format it was made in; arc 0.3.0 wrote it with none.
     pub input_hash: String,
     /// SHA-256 hex digest of the step's SQL/config at its most recent
     /// `StepStatus::Success`, preserved across subsequent failed attempts so a

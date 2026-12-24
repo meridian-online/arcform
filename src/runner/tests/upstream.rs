@@ -456,55 +456,48 @@ fn a_run_that_cannot_read_what_a_step_last_read_ends_in_error() {
 
 // ---- An upstream asset rebuilt in a run that stopped before its reader ----
 
-const REBUILT_TABLE: &str = "name: t\nengine: duckdb\nsteps:\n\
-         \x20 - name: load\n    sql: models/load.sql\n\
-         \x20 - name: other\n    command: \"echo other\"\n\
-         \x20 - name: export\n    sql: models/export.sql\n\
-         \x20 - name: report\n    sql: models/report.sql\n";
-
 /// A run that rebuilt a table and failed at an unrelated step before the table's reader
 /// leaves the reader to run next time, though its producer is then fresh and nothing
 /// upstream of the reader runs. The reader's row is the one its last success wrote:
 /// nothing in the failed run touched it.
 #[test]
 fn a_reader_an_interrupted_run_never_reached_runs_when_its_producer_is_fresh() {
+    let load = "CREATE TABLE a AS SELECT 1 AS n;";
+    let copy = "CREATE TABLE t AS SELECT * FROM a;";
+    let append = "INSERT INTO t VALUES ('b');";
     let dir = tempfile::tempdir().unwrap();
     setup_project(
         dir.path(),
-        REBUILT_TABLE,
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: load\n    sql: models/load.sql\n    depends_on: [data/in.txt]\n\
+         \x20 - name: other\n    command: \"echo other\"\n\
+         \x20 - name: copy\n    sql: models/copy.sql\n\
+         \x20 - name: append\n    sql: models/append.sql\n",
         &[
-            ("models/load.sql", "CREATE TABLE customers (id INT);\n"),
-            (
-                "models/export.sql",
-                "CREATE TABLE summary AS SELECT count(*) AS n FROM customers;\n",
-            ),
-            (
-                "models/report.sql",
-                "CREATE TABLE report AS SELECT n FROM summary;\n",
-            ),
+            ("data/in.txt", "one\n"),
+            ("models/load.sql", load),
+            ("models/copy.sql", copy),
+            ("models/append.sql", append),
         ],
     );
-    let export = "CREATE TABLE summary AS SELECT count(*) AS n FROM customers;";
-    let report = "CREATE TABLE report AS SELECT n FROM summary;";
     let state = MockStateBackend::new();
     run(dir.path(), &MockEngine::new(), &state, false).unwrap();
     let settled = MockEngine::new();
     run(dir.path(), &settled, &state, false).unwrap();
     assert!(sql_run(&settled).is_empty(), "{:?}", sql_run(&settled));
 
-    // `load` changes and rebuilds the table, then `other` fails.
-    let edited = "CREATE TABLE customers (id BIGINT);";
-    fs::write(dir.path().join("models/load.sql"), edited).unwrap();
+    // The file `load` reads changes, `load` rebuilds its table, then `other` fails.
+    fs::write(dir.path().join("data/in.txt"), "two\n").unwrap();
     let interrupted = MockEngine::new();
     interrupted.set_fail_on_call(1, 1, "other failed");
     assert!(run(dir.path(), &interrupted, &state, false).is_err());
-    assert_eq!(sql_run(&interrupted), [edited]);
+    assert_eq!(sql_run(&interrupted), [load]);
 
-    // `load` is fresh. `export` never read the rebuilt table, so it runs, and `report`
-    // after it.
+    // `load` is fresh. `copy` never read the rebuilt table, so it runs, and `append`,
+    // which changes the table `copy` makes, runs after it.
     let resumed = MockEngine::new();
     run(dir.path(), &resumed, &state, false).unwrap();
-    assert_eq!(sql_run(&resumed), [export, report]);
+    assert_eq!(sql_run(&resumed), [copy, append]);
 
     let after = MockEngine::new();
     run(dir.path(), &after, &state, false).unwrap();
@@ -533,12 +526,12 @@ fn a_file_rewritten_in_an_interrupted_run_runs_its_reader_only_for_new_bytes() {
         run(dir.path(), &MockEngine::new(), &state, false).unwrap();
 
         // The mock engine writes nothing, so the file is written here for `make`.
-        fs::write(dir.path().join("models/make.sql"), "SELECT 10;\n").unwrap();
+        fs::write(dir.path().join("models/make.sql"), "SELECT 3;\n").unwrap();
         fs::write(dir.path().join("build/a.txt"), bytes).unwrap();
         let interrupted = MockEngine::new();
         interrupted.set_fail_on_call(1, 1, "other failed");
         assert!(run(dir.path(), &interrupted, &state, false).is_err());
-        assert_eq!(sql_run(&interrupted), ["SELECT 10;"]);
+        assert_eq!(sql_run(&interrupted), ["SELECT 3;"]);
 
         let resumed = MockEngine::new();
         run(dir.path(), &resumed, &state, false).unwrap();
@@ -555,21 +548,19 @@ fn a_later_writer_of_a_table_does_not_make_an_earlier_reader_run_again() {
     setup_project(
         dir.path(),
         "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: load\n    sql: models/load.sql\n\
-             \x20 - name: count\n    sql: models/count.sql\n\
-             \x20 - name: append\n    sql: models/append.sql\n",
+         \x20 - name: load\n    sql: models/load.sql\n\
+         \x20 - name: read\n    sql: models/read.sql\n\
+         \x20 - name: append\n    sql: models/append.sql\n",
         &[
-            ("models/load.sql", "CREATE TABLE customers (id INT);\n"),
-            (
-                "models/count.sql",
-                "CREATE TABLE summary AS SELECT count(*) AS n FROM customers;\n",
-            ),
-            ("models/append.sql", "INSERT INTO customers VALUES (1);\n"),
+            ("models/load.sql", "CREATE TABLE t AS SELECT 1;"),
+            ("models/read.sql", "CREATE TABLE u AS SELECT * FROM t;"),
+            ("models/append.sql", "INSERT INTO t VALUES ('b');"),
         ],
     );
     let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
     let graph = AssetGraph::build(&manifest, dir.path());
-    assert!(graph.steps["append"].produces.contains("customers"));
+    assert!(graph.steps["read"].reads.contains("t"));
+    assert!(graph.steps["append"].produces.contains("t"));
     let state = MockStateBackend::new();
     run(dir.path(), &MockEngine::new(), &state, false).unwrap();
     for _ in 0..2 {
@@ -577,4 +568,66 @@ fn a_later_writer_of_a_table_does_not_make_an_earlier_reader_run_again() {
         run(dir.path(), &engine, &state, false).unwrap();
         assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
     }
+}
+
+/// A row an earlier arc wrote holds a fingerprint made of other entries, so it differs
+/// with nothing changed. The step stays skipped: running an unchanged `INSERT` again
+/// would append its rows twice.
+#[test]
+fn a_fingerprint_in_an_earlier_format_does_not_run_an_unchanged_step() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: load\n    sql: models/load.sql\n\
+         \x20 - name: append\n    sql: models/append.sql\n",
+        &[
+            ("models/load.sql", "CREATE TABLE t AS SELECT 1;"),
+            ("models/append.sql", "INSERT INTO t VALUES ('b');"),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+    // arc 0.3.0 did not count the creator of a table a step only changes: no entries.
+    state
+        .states
+        .borrow_mut()
+        .get_mut("append")
+        .unwrap()
+        .input_hash = crate::state::content_hash(b"");
+    let engine = MockEngine::new();
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
+}
+
+/// A step whose fingerprint has the same entries in both formats is still skipped after
+/// an upstream re-run that wrote the same bytes.
+#[test]
+fn a_fingerprint_arc_0_3_0_wrote_still_matches_unchanged_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        ALWAYS_FETCHES,
+        &[
+            ("build/a.txt", "one\n"),
+            ("build/b.txt", "loaded\n"),
+            ("build/c.txt", "shaped\n"),
+            ("models/load.sql", "SELECT 1;\n"),
+            ("models/shape.sql", "SELECT 2;\n"),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+    for name in ["load", "shape"] {
+        let mut states = state.states.borrow_mut();
+        let row = states.get_mut(name).unwrap();
+        row.input_hash = row
+            .input_hash
+            .strip_prefix(INPUT_HASH_FORMAT)
+            .unwrap()
+            .to_string();
+    }
+    let engine = MockEngine::new();
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
 }

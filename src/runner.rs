@@ -3231,7 +3231,9 @@ fn compute_staleness(
     // reaching it. The producer is then fresh, so nothing in Phase 2 would reach the
     // step. It keeps its reason, so like a step Phase 2 reaches it is `propagated` and
     // decided at its turn: a deleted file its producer writes again with the same bytes
-    // leaves it skipped. An empty `input_hash` records nothing to compare.
+    // leaves it skipped. An `input_hash` that is empty or in an earlier format says
+    // nothing here: a format that differs is not data that differs, and running an
+    // unchanged `INSERT` for it would append its rows twice.
     for step in manifest.top_level_steps() {
         if stale.contains(&step.name) {
             continue;
@@ -3239,7 +3241,7 @@ fn compute_staleness(
         let Some(prior) = state.get_step_state(&step.name)? else {
             continue;
         };
-        if prior.input_hash.is_empty() {
+        if !prior.input_hash.starts_with(INPUT_HASH_FORMAT) {
             continue;
         }
         let now = upstream_input_hash(
@@ -5275,6 +5277,11 @@ fn produced_artifact_hash(
     Some(state::content_hash(buf.as_bytes()))
 }
 
+/// What an [`upstream_input_hash`] starts with, naming the entries it is made of. Change
+/// it whenever those entries change, so that a row an earlier arc wrote is not read as
+/// upstream data having changed. arc 0.3.0 wrote the hash alone.
+const INPUT_HASH_FORMAT: &str = "v2:";
+
 /// A fingerprint of what `step` reads from upstream, recorded when the step succeeds
 /// and compared by [`upstream_unchanged`] once the steps upstream of it have run again.
 ///
@@ -5436,7 +5443,10 @@ fn upstream_input_hash(
         buf.push_str(value);
         buf.push('\n');
     }
-    Ok(Some(state::content_hash(buf.as_bytes())))
+    Ok(Some(format!(
+        "{INPUT_HASH_FORMAT}{}",
+        state::content_hash(buf.as_bytes())
+    )))
 }
 
 /// Whether a step that is stale only because a step upstream of it is can stay skipped:
@@ -5449,7 +5459,9 @@ fn upstream_input_hash(
 ///
 /// - its recorded [`StepState::input_hash`](crate::state::StepState::input_hash) must
 ///   be present and equal to [`upstream_input_hash`] now. An empty one (a step that last
-///   ran before this was recorded) never matches. Comparing against what this step
+///   ran before this was recorded) never matches. One arc 0.3.0 wrote, with no
+///   [`INPUT_HASH_FORMAT`], matches when the hash itself does: the step's entries are
+///   the same in both formats. Comparing against what this step
 ///   read, rather than against the upstream step's previous output, keeps a run that
 ///   stopped between the two from leaving it skipped on data it never read.
 /// - its [`produced_artifact_hash`] must still equal the one recorded, checked again
@@ -5485,8 +5497,12 @@ fn upstream_unchanged(
         return Ok(false);
     }
     Ok(
-        upstream_input_hash(step, steps, dir, state, asset_graph, all_produced)?
-            .is_some_and(|now| now == prior.input_hash),
+        upstream_input_hash(step, steps, dir, state, asset_graph, all_produced)?.is_some_and(
+            |now| {
+                now == prior.input_hash
+                    || now.strip_prefix(INPUT_HASH_FORMAT) == Some(prior.input_hash.as_str())
+            },
+        ),
     )
 }
 
