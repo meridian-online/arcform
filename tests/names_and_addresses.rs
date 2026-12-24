@@ -332,6 +332,24 @@ fn reconcile_out_of_time_names_its_step_and_keeps_the_last_table() {
     assert_eq!(rows(dir.path(), matched), ["3"]);
 }
 
+/// The last attempt a busy service is given ends at the step's limit too: that is a timeout,
+/// not a service that failed four times.
+#[test]
+fn reconcile_out_of_time_on_its_last_attempt_is_a_timeout() {
+    let service = Service::start(|n, queries| match n {
+        0 => (200, vec![], known(queries)),
+        1..=3 => (503, vec![("Retry-After", "0".into())], json!({})),
+        _ => {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            (503, vec![], json!({}))
+        }
+    });
+    let dir = protocol(BANKS, &service.step(""));
+    runs(dir.path(), &["run"], &[]);
+    times_out(dir.path(), "match", "threshold: 90", "threshold: 10");
+    assert_eq!(service.asked.lock().unwrap().len(), 4);
+}
+
 /// Run the Protocol again with `from` changed to `to`, one second for its last step and a
 /// failure hook, and check that `step` is reported as out of time everywhere.
 fn times_out(dir: &Path, step: &str, from: &str, to: &str) {

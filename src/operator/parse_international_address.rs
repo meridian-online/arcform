@@ -249,11 +249,22 @@ impl Operator for ParseInternationalAddress {
         let cfg = ParseInternationalAddressConfig::parse(with)?;
         // Loading the model counts towards the step's time, but cannot be interrupted.
         let started = std::time::Instant::now();
+        let out_of_time = || ctx.timeout.is_some_and(|limit| started.elapsed() >= limit);
+        let timeout = || Error::StepTimeout {
+            step: ctx.step_name.to_string(),
+        };
+        if out_of_time() {
+            return Err(timeout());
+        }
         let parser =
             Parser::load(&ctx.pack(PACK)?.data_dir).map_err(|message| Error::StepExecution {
                 step: NAME.to_string(),
                 source: std::io::Error::other(message),
             })?;
+        // An empty table has no row to check the time at.
+        if out_of_time() {
+            return Err(timeout());
+        }
         let mut timed_out = false;
         let written = column_transform::derive_columns(
             NAME,
@@ -263,7 +274,7 @@ impl Operator for ParseInternationalAddress {
             &[&cfg.column],
             &cfg.added(),
             |given| {
-                if ctx.timeout.is_some_and(|limit| started.elapsed() >= limit) {
+                if out_of_time() {
                     timed_out = true;
                     return Err("timed out".to_string());
                 }
@@ -275,9 +286,7 @@ impl Operator for ParseInternationalAddress {
             |_| Ok(()),
         );
         if timed_out {
-            return Err(Error::StepTimeout {
-                step: ctx.step_name.to_string(),
-            });
+            return Err(timeout());
         }
         written?;
         Ok(StepOutput {
@@ -304,6 +313,43 @@ pub(crate) fn plan(with: &Value) -> Result<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run whose own limit is spent gives its next step no time at all. The context holds
+    /// no model, so reaching for it would fail in another way.
+    #[cfg(feature = "libpostal")]
+    #[test]
+    fn a_step_with_no_time_left_stops_before_it_loads_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = std::collections::HashMap::new();
+        let forwarded = std::sync::Mutex::new(Vec::new());
+        let ctx = OpContext {
+            dir: dir.path(),
+            db_path: dir.path(),
+            env: &env,
+            dotenv: crate::operator::no_dotenv(),
+            timeout: Some(std::time::Duration::ZERO),
+            cache: None,
+            packs: std::collections::HashMap::new(),
+            step_name: "split_places",
+            source_dir: dir.path(),
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &forwarded,
+            secrets: crate::operator::ResolvedStepSecrets::empty(),
+            strip_env: crate::operator::no_strip_env(),
+            scrubber: crate::operator::no_scrubber(),
+            parent_inputs: crate::operator::no_parent_inputs(),
+        };
+        let with = serde_yaml::from_str("{ input: a, output: b, column: c }").unwrap();
+        let stopped = ParseInternationalAddress.run(&with, &ctx).err();
+        assert!(
+            matches!(&stopped, Some(Error::StepTimeout { step }) if step == "split_places"),
+            "{stopped:?}"
+        );
+    }
 
     #[test]
     fn a_label_given_twice_keeps_both_parts_in_order() {
