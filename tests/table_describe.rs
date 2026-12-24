@@ -9,6 +9,7 @@
 //!   5. **tool** — `table_describe` returns the verb's JSON and is annotated read-only.
 
 #[allow(dead_code)]
+#[cfg(feature = "mcp")]
 use crate::common;
 
 use std::path::Path;
