@@ -635,10 +635,36 @@ fn a_duckdb_file_answers_in_text_follows_with_and_refuses_what_it_cannot_do() {
         "main.visits"
     );
 
-    // A table that is not there is not_found, and exit 1, from describe and from sample.
+    // A view with a space in its name is described and sampled by its quoted name.
+    let asked = "main.\"Order Items\"";
+    let view = arc(&["describe", asked, "--json"]).json();
+    assert_eq!(view["name"], "Order Items");
+    assert_eq!(view["primary_key"], json!([]));
+    assert_eq!(view["columns"][0]["nullable"], Value::Null);
+    let sample = arc(&["sample", asked, "--into", "view", "--rows", "50", "--json"]).json();
+    assert_eq!(sample["files"].as_array().unwrap().len(), 1, "{sample:#}");
+    assert_eq!(sample["files"][0]["table"], asked);
+    assert_eq!(sample["files"][0]["rows"], 50);
+    let path = sample["files"][0]["path"].as_str().unwrap();
+    assert!(path.ends_with("main.Order_Items.parquet"), "{path}");
+
+    // Without --json an error is on stderr, and stdout stays empty.
+    let out = arc(&["describe", "nope"]);
+    assert_eq!(out.code, Some(1), "{}", out.both());
+    assert_eq!(out.stdout, "");
+    assert!(
+        out.stderr.contains("database describe (not_found)") && out.stderr.contains("main.nope"),
+        "{}",
+        out.stderr
+    );
+    // A table that is not there is not_found, and exit 1, from describe and from sample,
+    // asked for itself or --with another.
     for args in [
         vec!["describe", "nope", "--json"],
         vec!["sample", "nope", "--into", "nope", "--json"],
+        vec![
+            "sample", "orders", "--into", "also", "--with", "nope", "--json",
+        ],
     ] {
         let out = arc(&args);
         assert_eq!(out.code, Some(1), "{args:?}: {}", out.both());
