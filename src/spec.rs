@@ -245,6 +245,8 @@
 //! Exported error types:
 //!
 //! - [`Error`] — `#[non_exhaustive]`; new variants are not a breaking change
+//! - [`Answer`] — what a fetch's source said when it did not send the file, in
+//!   [`Error::SourceAnswered`]
 //! - [`Result`] — `std::result::Result<T, Error>`
 //!
 //! That is the list. `tests/public_surface.rs` enumerates it and fails if it grows.
@@ -385,7 +387,7 @@ pub use crate::edit::{
     Landing, PathPart, SpecEdit, ValidatedSpec, apply_edits, apply_yaml_edits, create_spec,
     edit_spec, ensure_manifest_secret,
 };
-pub use crate::error::{Error, Result};
+pub use crate::error::{Answer, Error, Result};
 pub use crate::extension_meta::{
     ExtensionSource, QUERY_FARM_KEY_FINGERPRINTS, QUERY_FARM_PREFIX, VettedExtensionInfo,
     vetted_extensions,

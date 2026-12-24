@@ -1903,6 +1903,15 @@ impl SecretScrubber {
                 code,
                 stderr: self.scrub(&stderr),
             },
+            Error::SourceAnswered {
+                step,
+                answer,
+                message,
+            } => Error::SourceAnswered {
+                step,
+                answer,
+                message: self.scrub(&message),
+            },
             Error::ChildRunFailed {
                 step,
                 code,

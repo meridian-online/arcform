@@ -137,7 +137,8 @@ pub fn content_hash(content: &[u8]) -> String {
 /// not skipped because it is a directory, and not satisfied by the directory node
 /// merely existing while what is inside it changes underneath.
 ///
-/// Walks every regular file in the tree (recursively, symlinks not followed),
+/// Walks every regular file in the tree (recursively, symlinks not followed), save the
+/// record arc keeps beside a fetched file ([`crate::ingress_meta::is_sidecar`]), and
 /// hashes each one's bytes, then hashes the sorted `(relative_path, file_hash)`
 /// pairs together. Sorted so the combined digest is independent of readdir order;
 /// keyed on relative path so a file moving to a different name inside the tree
@@ -159,7 +160,7 @@ pub fn hash_directory_contents(dir: &Path) -> Option<String> {
             let file_type = entry.file_type().ok()?;
             if file_type.is_dir() {
                 stack.push(path);
-            } else if file_type.is_file() {
+            } else if file_type.is_file() && !crate::ingress_meta::is_sidecar(&path) {
                 let rel = path
                     .strip_prefix(dir)
                     .unwrap_or(&path)

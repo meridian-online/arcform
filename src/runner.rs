@@ -172,6 +172,23 @@ fn backoff_with(policy: &RetryPolicy, attempt: u32, unit: f64) -> Duration {
     Duration::from_secs_f64(secs)
 }
 
+/// The longest a source's `Retry-After` is waited for when `max_backoff_sec` is unset.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// How long to wait before `attempt`: the policy's backoff, or as long as the source asked
+/// for in `retry_after` when that is longer, up to `max_backoff_sec` or [`MAX_RETRY_AFTER`].
+pub(crate) fn wait_before(
+    policy: &RetryPolicy,
+    attempt: u32,
+    retry_after: Option<Duration>,
+) -> Duration {
+    let cap = policy
+        .max_backoff_sec
+        .and_then(|max| Duration::try_from_secs_f64(max).ok())
+        .unwrap_or(MAX_RETRY_AFTER);
+    backoff_duration(policy, attempt).max(retry_after.unwrap_or_default().min(cap))
+}
+
 /// A number drawn evenly between -1 and 1, from the standard library's per-process random
 /// hasher keys and the clock: enough to spread retries apart, and nothing more.
 fn random_unit() -> f64 {
@@ -2073,7 +2090,11 @@ pub(crate) fn run_with_overrides_and_scrubber(
                 if attempt > 1 {
                     // Print retry separator.
                     if let Some(policy) = effective_retry {
-                        let delay = backoff_duration(policy, attempt);
+                        let asked = match &last_error {
+                            Some(Error::SourceAnswered { answer, .. }) => answer.retry_after(),
+                            _ => None,
+                        };
+                        let delay = wait_before(policy, attempt, asked);
                         let err_style = terminal::Style::stderr();
                         let detail = err_style.dimmed(format!(
                             "(attempt {attempt}/{max_attempts}, backoff {:.1}s)",
@@ -2685,6 +2706,18 @@ pub(crate) fn run_with_overrides_and_scrubber(
                             break;
                         }
                     }
+                    Err(Error::SourceAnswered {
+                        answer, message, ..
+                    }) => {
+                        last_error = Some(Error::SourceAnswered {
+                            step: step.name.clone(),
+                            answer,
+                            message: scrubber.scrub(&message),
+                        });
+                        if !effective_retry.is_some_and(RetryPolicy::retries_answer) {
+                            break;
+                        }
+                    }
                     Err(Error::ChildRunFailed {
                         code,
                         message,
@@ -3287,6 +3320,10 @@ fn inject_failure_env(env: &mut HashMap<String, String>, err: &Error) {
         Error::StepFailed { step, code, .. } => {
             env.insert("ARC_FAILED_STEP".to_string(), step.clone());
             env.insert("ARC_EXIT_CODE".to_string(), code.to_string());
+        }
+        Error::SourceAnswered { step, .. } => {
+            env.insert("ARC_FAILED_STEP".to_string(), step.clone());
+            env.insert("ARC_EXIT_CODE".to_string(), "1".to_string());
         }
         Error::ChildRunFailed {
             step,
@@ -5521,6 +5558,7 @@ fn hash_pattern_files(
     if skip_hidden {
         drop_hidden_matches(&root, &components, &mut matches);
     }
+    matches.retain(|path| !crate::ingress_meta::is_sidecar(path));
     matches.sort();
     matches.dedup();
 
@@ -11369,6 +11407,43 @@ steps:
             let d = backoff_duration(&policy(0.5, Some(100.0)), 2).as_secs_f64();
             assert!((2.0..=6.0).contains(&d), "{d}");
         }
+    }
+
+    // A source's `Retry-After` lengthens a wait and never shortens it, up to the cap.
+    #[test]
+    fn a_retry_waits_as_long_as_the_source_asks_up_to_the_cap() {
+        let policy = |max: Option<f64>| RetryPolicy {
+            max_attempts: 5,
+            backoff_sec: 2.0,
+            max_backoff_sec: max,
+            jitter: 0.0,
+            on: Vec::new(),
+        };
+        let secs = |max, asked: Option<u64>| {
+            wait_before(&policy(max), 2, asked.map(Duration::from_secs)).as_secs_f64()
+        };
+        assert_eq!(secs(None, None), 4.0, "the backoff alone");
+        assert_eq!(secs(None, Some(1)), 4.0, "the backoff is longer");
+        assert_eq!(secs(None, Some(30)), 30.0);
+        assert_eq!(secs(None, Some(3600)), 60.0, "60 seconds unless set");
+        assert_eq!(secs(Some(90.0), Some(3600)), 90.0);
+        assert_eq!(secs(Some(3.0), Some(3600)), 3.0);
+    }
+
+    // arc's record beside a fetched file changes when the source is asked, so a pattern
+    // that matches it does not hash it.
+    #[test]
+    fn a_patterns_hash_leaves_fetch_sidecars_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = || hash_pattern_matches_with_home(dir.path(), "raw/*", None, false).unwrap();
+        let out = dir.path().join("raw/a.csv");
+        fs::create_dir(dir.path().join("raw")).unwrap();
+        fs::write(&out, "id\n1\n").unwrap();
+        let bare = hash();
+        crate::ingress_meta::write(&out, &crate::ingress_meta::FetchMeta::default()).unwrap();
+        assert_eq!(hash(), bare);
+        fs::write(&out, "id\n2\n").unwrap();
+        assert_ne!(hash(), bare);
     }
 
     // Retry with fail_on_call — fail first, succeed second.

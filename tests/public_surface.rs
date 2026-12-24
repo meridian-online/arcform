@@ -49,7 +49,8 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 160] = [
+const EXPORTED: [(&str, &str); 161] = [
+    ("Answer", "error.rs"),
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -1205,6 +1206,11 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 109] = [
         "secrets.rs",
         "SecretPrelude",
         &["Debug", "Clone", "Default", "PartialEq", "Eq"],
+    ),
+    (
+        "error.rs",
+        "Answer",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
     ),
     ("error.rs", "Error", &["Debug", "thiserror::Error"]),
     (

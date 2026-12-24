@@ -1643,6 +1643,11 @@ fn build_step(
         sa.produces
             .iter()
             .find_map(|produced| crate::ingress_meta::read(&dir.join(produced)))
+            // When the source was asked is for arc's own preconditions, not the record.
+            .map(|meta| FetchMeta {
+                asked_unix: None,
+                ..meta
+            })
     });
 
     StepEntry {

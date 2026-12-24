@@ -347,3 +347,122 @@ fn a_step_reading_and_producing_s3_urls_tracks_etag_via_opendal() {
         "run 6 must rerun when S3 output is missing:\n{out6}"
     );
 }
+
+/// A stand-in for S3 holding `/test-bucket/a.csv` while its body is `Some`, tagged by its
+/// length. Returns its address, the body, and a count of the bodies sent.
+#[cfg(feature = "opendal")]
+fn bucket(
+    body: &str,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let held = Arc::new(Mutex::new(Some(body.to_string())));
+    let sent = Arc::new(AtomicUsize::new(0));
+    let (body, count) = (Arc::clone(&held), Arc::clone(&sent));
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let is_get = buf.starts_with(b"GET ");
+            let reply = match body.lock().unwrap().as_deref() {
+                Some(body) => {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"v{0}\"\r\nContent-Length: {0}\r\n\
+                         Connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if is_get {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        head + body
+                    } else {
+                        head
+                    }
+                }
+                None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string(),
+            };
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    (endpoint, held, sent)
+}
+
+/// `arc run --force` on a Protocol that copies `s3://test-bucket/a.csv` to `a.csv`.
+#[cfg(feature = "opendal")]
+fn fetch_from(dir: &Path, endpoint: &str, settings: &str) -> Output {
+    std::fs::write(
+        dir.join("arcform.yaml"),
+        format!(
+            "name: p\ndb: p.duckdb\nsteps:\n  - name: get\n    op: opendal_fetch@1\n    \
+             with: {{ from: s3://test-bucket/a.csv, to: a.csv }}\n{settings}"
+        ),
+    )
+    .unwrap();
+    Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(dir)
+        .env("ARCFORM_DB_DIR", dir.join("db"))
+        .env("AWS_ENDPOINT_URL", endpoint)
+        .env("AWS_REGION", "us-east-1")
+        .env("AWS_ACCESS_KEY_ID", "test")
+        .env("AWS_SECRET_ACCESS_KEY", "test")
+        .args(["run", "--force"])
+        .output()
+        .expect("spawn arc")
+}
+
+#[cfg(feature = "opendal")]
+#[test]
+fn an_unchanged_object_isnt_downloaded_again() {
+    use std::sync::atomic::Ordering;
+
+    let (endpoint, held, sent) = bucket("id\n1\n");
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("a.csv");
+    let mut fetch = |expected: &str, bodies: usize, why: &str| {
+        let run = fetch_from(dir.path(), &endpoint, "");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{why}: {stderr}");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), expected, "{why}");
+        assert_eq!(sent.load(Ordering::SeqCst), bodies, "{why}");
+    };
+    fetch("id\n1\n", 1, "the first run");
+    fetch("id\n1\n", 1, "nothing had changed");
+    *held.lock().unwrap() = Some("id\n1\n2\n".to_string());
+    fetch("id\n1\n2\n", 2, "the object changed");
+    std::fs::write(&copy, "edited").unwrap();
+    fetch("id\n1\n2\n", 3, "the copy is not what was fetched");
+}
+
+#[cfg(feature = "opendal")]
+#[test]
+fn a_missing_object_is_reported_missing() {
+    let (endpoint, held, _) = bucket("id\n1\n");
+    *held.lock().unwrap() = None;
+    let dir = tempfile::tempdir().unwrap();
+    // `on: [http]` retries what a source answered and nothing else a fetch fails with, so
+    // the second attempt shows arc knew the store had answered.
+    let run = fetch_from(
+        dir.path(),
+        &endpoint,
+        "    retry: { max_attempts: 2, backoff_sec: 0.01, on: [http] }\n",
+    );
+    let stderr = common::strip_ansi(&String::from_utf8_lossy(&run.stderr));
+    assert_eq!(run.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("attempt 2/2"), "{stderr}");
+    assert!(
+        stderr.contains("opendal_fetch: read s3://test-bucket/a.csv: NotFound"),
+        "{stderr}"
+    );
+    assert!(!dir.path().join("a.csv").exists());
+}
