@@ -2,6 +2,25 @@
 //! more than one of them uses.
 
 use super::*;
+use crate::operator::archive_extract::*;
+use crate::operator::datapackage_describe::*;
+use crate::operator::dlt::*;
+use crate::operator::finetype_validate::*;
+use crate::operator::frictionless_validate::*;
+use crate::operator::html_link_discover::*;
+use crate::operator::http_fetch::*;
+use crate::operator::opendal_fetch::*;
+use crate::operator::packaged_script::*;
+use crate::operator::parquet_export::*;
+use crate::operator::process::*;
+use crate::operator::splink::*;
+use crate::operator::statsforecast::*;
+use crate::operator::surprise::*;
+use crate::operator::text_embed::*;
+use crate::operator::umap_project::*;
+use crate::operator::uv::*;
+use crate::operator::ydf::*;
+use crate::storage::{OpendalCredential, OpendalCredentialKind};
 
 mod datapackage_describe;
 mod fetch_cache;

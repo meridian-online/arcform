@@ -428,3 +428,26 @@ auth:
         .expect("--auth-file present");
     assert_eq!(args[pos + 1], auth_path.display().to_string());
 }
+
+/// The runner refuses a step whose secret is not set before running it; `reconcile` holds
+/// to that itself, rather than ask the service without the header. The folder holds no
+/// database, so any later step of the run would fail with a different error.
+#[cfg(feature = "http-fetch")]
+#[test]
+fn reconcile_refuses_a_header_whose_secret_is_not_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = HashMap::new();
+    let with: Value = serde_yaml::from_str(
+        "{ input: a, output: b, column: c, service: 'http://127.0.0.1:1/', threshold: 1, \
+         headers_env: { X-Api-Key: BANK_KEY } }",
+    )
+    .unwrap();
+    let refused = resolve("reconcile@1")
+        .unwrap()
+        .run(&with, &test_ctx(dir.path(), &env));
+    match refused {
+        Err(Error::MissingSecret { env_var }) => assert_eq!(env_var, "BANK_KEY"),
+        Err(other) => panic!("refused for another reason: {other}"),
+        Ok(_) => panic!("the step ran without its secret"),
+    }
+}

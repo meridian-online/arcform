@@ -222,7 +222,7 @@ impl Precondition {
 
                 // The remote HEAD probe is the ureq path; it rides with the
                 // `http_fetch` operator behind the `http-fetch` feature (see
-                // src/operator.rs for the reachability note). Without that feature
+                // src/operator/http_fetch.rs for the reachability note). Without that feature
                 // there is no HTTP client to probe with, so fall back to "stale" —
                 // identical to how an unreachable probe is treated below, and safe:
                 // the fetch, if it then runs, 304s rather than re-downloading. This

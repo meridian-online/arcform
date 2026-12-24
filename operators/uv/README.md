@@ -1,6 +1,6 @@
 # uv
 
-Runs a Python script the Protocol carries, pinned by its SHA-256, with exact `package==version` requirements, so two runs a month apart run the same code. Use it for a step no other operator covers. Its code lives in arc itself (`src/operator.rs`).
+Runs a Python script the Protocol carries, pinned by its SHA-256, with exact `package==version` requirements, so two runs a month apart run the same code. Use it for a step no other operator covers. Its code lives in arc itself (`src/operator/uv.rs`).
 
 <!-- arc:reference:start -->
 

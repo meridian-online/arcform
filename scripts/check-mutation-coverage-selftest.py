@@ -1633,6 +1633,87 @@ def _() -> None:
             check(f"{path} is not", not mc.is_test_file(root, path))
 
 
+@case("code moved unchanged to another file is left out, and an edit inside it is not")
+def _() -> None:
+    import subprocess as sp
+
+    def item(name: str) -> str:
+        return (
+            f"fn {name}(n: u8) -> u8 {{\n    let {name}_a = n + 1;\n    let {name}_b = {name}_a + 2;\n"
+            f"    let {name}_d = {name}_b + 4;\n\n"
+            f"    let {name}_c = {name}_d + 3;\n    if {name}_c == 9 {{\n        return 0;\n    }}\n    {name}_c\n}}\n"
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "src").mkdir()
+
+        def g(*args: str) -> None:
+            identity = ["-c", "user.name=selftest", "-c", "user.email=selftest@example.invalid"]
+            sp.run(["git", *identity, *args], cwd=root, capture_output=True, check=True)
+
+        names = ("plain", "edited", "copied", "wrapped", "shuffled")
+        (root / "src/a.rs").write_text(
+            "\n".join(item(n) for n in names) + "\nfn stays() {}\n" * 40
+        )
+        (root / "src/tiny.rs").write_text("fn tiny() -> bool {\n    true\n}\nfn rest() {}\n")
+        (root / "src/lib.rs").write_text("mod a;\n#[cfg(test)]\nmod helpers;\n")
+        (root / "src/helpers.rs").write_text(item("helper"))
+        (root / "src/inline.rs").write_text(
+            "fn real() {}\n\n#[cfg(test)]\n" + item("gated")
+        )
+        # The removed `-- ` line reads as a `--- ` file header in the diff.
+        # The rest is there so git reads a deleted file, not a renamed one.
+        (root / "src/gone.rs").write_text(
+            'const Q: &str = "\n-- a query\n";\n'
+            + item("below")
+            + "".join(f"fn dropped_{n}() {{}}\n" for n in range(60))
+        )
+        g("init", "-q", "-b", "trunk")
+        g("add", "-A")
+        g("commit", "-qm", "base")
+
+        files = {
+            "below": item("below"),
+            "promoted": item("helper"),
+            "ungated": item("gated"),
+            "plain": item("plain").replace("fn plain", "pub(super) fn plain"),
+            "edited": item("edited").replace("== 9", "== 8"),
+            "copied": item("copied"),
+            "again": item("copied"),
+            "wrapped": "mod w {\n" + "".join(
+                f"    {line}\n" if line else "\n" for line in item("wrapped").splitlines()
+            ) + "}\n",
+            "little": "fn tiny() -> bool {\n    true\n}\n",
+        }
+        for name, text in files.items():
+            (root / f"src/{name}.rs").write_text(text)
+        (root / "src/a.rs").write_text("\nfn stays() {}\n" * 40 + item("shuffled"))
+        (root / "src/tiny.rs").write_text("fn rest() {}\n")
+        (root / "src/lib.rs").write_text("mod a;\nmod promoted;\n")
+        (root / "src/inline.rs").write_text("fn real() {}\n")
+        (root / "src/helpers.rs").unlink()
+        (root / "src/gone.rs").unlink()
+        g("add", "-A")
+
+        moved = mc.moved_lines(root, "trunk")
+        whole = set(range(11))
+        check("a function moved with its visibility changed", moved.get("src/plain.rs") == whole, moved)
+        edited = moved.get("src/edited.rs", set())
+        check("the edited line is still mutated", 6 not in edited, edited)
+        check("the lines before the edit are not", {0, 1, 2, 3, 4, 5} <= edited, edited)
+        copies = [moved.get(f"src/{n}.rs", set()) for n in ("copied", "again")]
+        check("one removed function accounts for one copy", sorted(map(len, copies)) == [0, 11], copies)
+        check("a block indented under something new", "src/wrapped.rs" not in moved, moved)
+        check("a run too short to call a move", "src/little.rs" not in moved, moved)
+        check("a function under a line that reads as a file header", moved.get("src/below.rs") == whole, moved)
+        reached = mc.changed_lines(root, "trunk", None)
+        check("a test file renamed into production is read", reached.get("src/promoted.rs") == whole, reached)
+        check("a helper from a test file is new code", "src/promoted.rs" not in moved, moved)
+        check("a helper from a `#[cfg(test)]` item is new code", "src/ungated.rs" not in moved, moved)
+        check("code moved within its own file", "src/a.rs" not in moved, moved)
+
+
 @case("a hashed raw string masks its own contents and nothing after it")
 def _() -> None:
     # `r#"..."#` was not recognised at all: the mask looked at the character
