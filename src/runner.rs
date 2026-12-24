@@ -2966,8 +2966,9 @@ struct Staleness {
     /// could give, when not evaluated, and the fresh steps downstream of one. Always empty
     /// for a run.
     undecided: std::collections::HashSet<String>,
-    /// Steps in `stale` only because a step upstream of them is, each with the reason it
-    /// would have been skipped otherwise. At its turn in the run such a step is skipped
+    /// Steps in `stale` only because a step upstream of them is, or because an earlier run
+    /// rebuilt what they read and stopped before them, each with the reason it would have
+    /// been skipped otherwise. At its turn in the run such a step is skipped
     /// with that reason after all when nothing it reads changed (see
     /// [`upstream_unchanged`]): the steps upstream that ran rewrote their files with the
     /// same bytes.
@@ -3031,6 +3032,9 @@ fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
 ///   that is otherwise fresh is also kept in `propagated`, and the run skips it after
 ///   all if what it reads proves unchanged once its upstream has run (see
 ///   [`upstream_unchanged`])
+/// - What it reads from upstream is not what it last read (see [`upstream_input_hash`]),
+///   though the steps upstream are fresh: a run rebuilt it and stopped before this step.
+///   Such a step is kept in `propagated` too
 ///
 /// For every step that stays fresh, a typed [`SkipReason`] is recorded so the run
 /// contract can distinguish a hash-clean skip from a precondition-driven one.
@@ -3219,6 +3223,35 @@ fn compute_staleness(
             // ask the network or discard a fetch's sidecar, so with no environment
             // neither runs, and only they could say whether this step would run.
             undecided.insert(step.name.clone());
+        }
+    }
+
+    // Phase 1b: A fresh step whose recorded `input_hash` is not what its upstream holds
+    // now never read what is there: a run rebuilt an asset it reads and stopped before
+    // reaching it. The producer is then fresh, so nothing in Phase 2 would reach the
+    // step. It keeps its reason, so like a step Phase 2 reaches it is `propagated` and
+    // decided at its turn: a deleted file its producer writes again with the same bytes
+    // leaves it skipped. An empty `input_hash` records nothing to compare.
+    for step in manifest.top_level_steps() {
+        if stale.contains(&step.name) {
+            continue;
+        }
+        let Some(prior) = state.get_step_state(&step.name)? else {
+            continue;
+        };
+        if prior.input_hash.is_empty() {
+            continue;
+        }
+        let now = upstream_input_hash(
+            step,
+            manifest.top_level_steps(),
+            dir,
+            state,
+            asset_graph,
+            all_produced,
+        )?;
+        if now.as_ref() != Some(&prior.input_hash) {
+            stale.insert(step.name.clone());
         }
     }
 
@@ -5262,6 +5295,10 @@ fn produced_artifact_hash(
 /// captured reaches every later step outside any asset. The exception is a step whose
 /// captured value this one names, which [`capture_staleness`] compares by the value.
 ///
+/// A step that runs after this one never enters by its execution, even when it writes
+/// an asset this one reads: this step read the asset before that write, so counting it
+/// would make this step look out of date after every run in which the later one ran.
+///
 /// `None` when a hashed asset cannot be read or has an ambiguous spelling: an absence
 /// is never evidence of sameness, so nothing unreadable can certify a skip.
 fn upstream_input_hash(
@@ -5279,6 +5316,13 @@ fn upstream_input_hash(
         Ok(state
             .get_step_state(producer)?
             .map_or_else(|| "never".to_string(), |s| s.last_run_at))
+    };
+    let position = |name: &str| steps.iter().position(|s| s.name == name);
+    // Whether `name` runs after `than`; a step not in `steps` has no order to compare.
+    let runs_after = |name: &str, than: &str| {
+        position(name)
+            .zip(position(than))
+            .is_some_and(|(name, than)| name > than)
     };
     let home = process_home_dir();
     let mut entries: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
@@ -5322,6 +5366,9 @@ fn upstream_input_hash(
             }
             _ => {
                 for (name, _) in &producers {
+                    if runs_after(name, &step.name) {
+                        continue;
+                    }
                     entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
                 }
             }
@@ -5332,7 +5379,7 @@ fn upstream_input_hash(
     // drop_index) depend on that earlier creator's execution so rebuilding the table
     // re-runs them, while an earlier in-place mutator (such as UPDATE) does not force
     // later non-idempotent mutators or index steps to repeat.
-    if let Some(step_pos) = steps.iter().position(|s| s.name == step.name) {
+    if let Some(step_pos) = position(&step.name) {
         for mutated in assets
             .changes
             .iter()
@@ -5363,6 +5410,7 @@ fn upstream_input_hash(
         };
         for (name, sa) in &asset_graph.steps {
             if name != &step.name
+                && !runs_after(name, current)
                 && sa.produces.iter().any(|p| reads.contains(p))
                 && upstream.insert(name)
             {
