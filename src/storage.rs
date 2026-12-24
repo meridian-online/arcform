@@ -833,8 +833,9 @@ enum Redirects {
     Refuse,
     /// WebHDFS answers a read with one redirect, from the name node to the data node that
     /// holds the bytes. The name node writes whatever sign-in the data node needs into
-    /// that address itself, and no header carries one, so the hop is followed: once, and
-    /// never from HTTPS to HTTP.
+    /// that address itself, so the hop is followed: once, and never from HTTPS to HTTP. No
+    /// header carries the step's own sign-in on: it is in the first address's query, which
+    /// reqwest would repeat in `Referer`, so that header is turned off.
     HdfsDataNode {
         https: bool,
     },
@@ -877,6 +878,7 @@ where
         Redirects::HdfsDataNode { https } => {
             client_builder = client_builder
                 .redirect(reqwest::redirect::Policy::limited(1))
+                .referer(false)
                 .https_only(https);
         }
     }
