@@ -1090,7 +1090,8 @@ fn json_names(json: &str) -> Vec<String> {
 }
 
 /// The smallest and largest of `values`: as numbers where every one is a number, and as
-/// text otherwise, which orders dates and times written year first as they fall.
+/// text otherwise, which orders dates and times written year first as they fall. A
+/// `NaN`, which PostgreSQL keeps in a number column, is neither.
 fn range(values: &[String]) -> (Option<String>, Option<String>) {
     let numbers: Option<Vec<f64>> = values.iter().map(|v| v.parse::<f64>().ok()).collect();
     let ends = |least: Option<&String>, most: Option<&String>| (least.cloned(), most.cloned());
@@ -1098,6 +1099,7 @@ fn range(values: &[String]) -> (Option<String>, Option<String>) {
         Some(numbers) if !numbers.is_empty() => {
             let at = |pick: fn(f64, f64) -> bool| {
                 (0..values.len())
+                    .filter(|i| !numbers[*i].is_nan())
                     .reduce(|best, i| {
                         if pick(numbers[i], numbers[best]) {
                             i
@@ -1255,6 +1257,25 @@ fn my_stats(json: &str) -> Option<ColumnStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_range_of_numbers_leaves_out_what_is_not_one() {
+        let of = |values: &[&str]| {
+            let values: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+            range(&values)
+        };
+        let ends = |least: &str, most: &str| (Some(least.to_string()), Some(most.to_string()));
+        assert_eq!(of(&["10", "9", "100"]), ends("9", "100"));
+        assert_eq!(of(&["NaN", "2.5", "1.0"]), ends("1.0", "2.5"));
+        assert_eq!(of(&["2.5", "NaN", "1.0"]), ends("1.0", "2.5"));
+        assert_eq!(of(&["NaN"]), (None, None));
+        // Values that are not all numbers are ordered as text.
+        assert_eq!(
+            of(&["2024-02-01", "2023-12-31"]),
+            ends("2023-12-31", "2024-02-01")
+        );
+        assert_eq!(of(&[]), (None, None));
+    }
 
     #[test]
     fn a_postgres_connection_set_to_a_schema_sees_no_other() {

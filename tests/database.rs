@@ -691,6 +691,24 @@ fn a_sample_stops_at_its_time_limit_and_says_so() {
     // The file it was part way through writing is not left behind.
     let left: Vec<_> = std::fs::read_dir(shop.dir().join("out")).unwrap().collect();
     assert!(left.is_empty(), "{left:?}");
+
+    // A limit of no time at all stops the sample before its first file, and that is
+    // still a sample that was stopped, not an error.
+    let none = shop
+        .arc(&[
+            "sample",
+            "endless",
+            "--into",
+            "none",
+            "--seconds",
+            "0",
+            "--connection-json",
+            DUCKDB,
+            "--json",
+        ])
+        .json();
+    assert_eq!(none["stopped_by"], "time", "{none:#}");
+    assert_eq!(none["files"], json!([]));
 }
 
 // ---------------------------------------------------------------------------------------

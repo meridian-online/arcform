@@ -54,10 +54,6 @@ impl Attached {
         limits: &Limits,
     ) -> Result<Sample, DatabaseError> {
         let clock = self.clock(limits.seconds);
-        self.within(&clock)?;
-        let facts = self.facts(&clock, table)?;
-        let into = prepare(into)?;
-        let mut names = FileNames::default();
         let mut sample = Sample {
             files: Vec::new(),
             method: String::new(),
@@ -67,6 +63,16 @@ impl Attached {
             sample.stopped_by = Some(Limit::Time);
             Ok(sample)
         };
+        // The limit running out stops a sample wherever it is, even before its first
+        // file. Any other failure here, a table that is not there among them, is an
+        // error, and nothing has been made for it.
+        let facts = match self.within(&clock).and_then(|()| self.facts(&clock, table)) {
+            Ok(facts) => facts,
+            Err(e) if e.code == DatabaseErrorCode::TimeLimit => return stopped(sample),
+            Err(e) => return Err(e),
+        };
+        let into = prepare(into)?;
+        let mut names = FileNames::default();
 
         // Before each statement that may run long, the server is given the time that is
         // left as its own limit: see `within`.
