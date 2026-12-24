@@ -232,9 +232,53 @@ fn phone_parts(
         text(e164),
         text(national),
         text(number.extension().map(|e| e.to_string())),
-        text(number.country().id().map(|id| id.as_ref().to_string())),
+        text(region_of(&number)),
         Boolean(number.is_valid()),
     ]
+}
+
+/// The region `number` belongs to, among those that share its country code.
+///
+/// The crate looks this up from the digits after any leading zeros, though it checks the
+/// number is valid with them. An Italian landline starts with a zero, so it was valid and
+/// in no region. A number with leading zeros is looked up here with them first, by the
+/// crate's own rule: a region that has leading digits is told by those, and any other by
+/// having a kind of number the digits fit.
+fn region_of(number: &phonenumber::PhoneNumber) -> Option<String> {
+    use phonenumber::Type;
+    const KINDS: [Type; 10] = [
+        Type::FixedLine,
+        Type::Mobile,
+        Type::TollFree,
+        Type::PremiumRate,
+        Type::SharedCost,
+        Type::Voip,
+        Type::PersonalNumber,
+        Type::Pager,
+        Type::Uan,
+        Type::Voicemail,
+    ];
+    let with_zeros = || {
+        let national = number.national().to_string();
+        let regions = phonenumber::metadata::DATABASE.by_code(&number.code().value())?;
+        let region = regions
+            .into_iter()
+            .find(|region| match region.leading_digits() {
+                Some(digits) => digits.find(&national).is_some_and(|m| m.start() == 0),
+                None => {
+                    let of = region.descriptors();
+                    let mut kinds = KINDS.into_iter().filter_map(|kind| of.get(kind));
+                    of.general().is_match(&national) && kinds.any(|kind| kind.is_match(&national))
+                }
+            })?;
+        region.id().parse::<phonenumber::country::Id>().ok()
+    };
+    let zeros = number.national().zeros() > 0;
+    zeros
+        .then(with_zeros)
+        .flatten()
+        .or_else(|| number.country().id())
+        .map(|id| id.as_ref().to_string())
 }
 
 /// The number `raw` holds, read in `region` when it does not carry a country code.
@@ -577,18 +621,39 @@ mod tests {
     /// Each number's first digits are the national prefix of the region the step names.
     #[test]
     fn a_number_with_its_own_country_code_keeps_every_digit_whatever_the_region() {
-        for (region, raw, e164) in [
-            ("US", "+86 138 1234 5678", "+8613812345678"),
-            ("US", "+49 151 23456789", "+4915123456789"),
-            ("AU", "+39 02 3661 8300", "+390236618300"),
-            ("US", "011 86 138 1234 5678", "+8613812345678"),
-            ("US", "011 49 151 23456789", "+4915123456789"),
-            ("AU", "+0011 86 138 1234 5678", "+8613812345678"),
-            ("GB", "+0044 20 7031 3000", "+442070313000"),
+        for (region, raw, e164, held_in) in [
+            ("US", "+86 138 1234 5678", "+8613812345678", "CN"),
+            ("US", "+49 151 23456789", "+4915123456789", "DE"),
+            ("AU", "+39 02 3661 8300", "+390236618300", "IT"),
+            ("US", "011 86 138 1234 5678", "+8613812345678", "CN"),
+            ("US", "011 49 151 23456789", "+4915123456789", "DE"),
+            ("AU", "+0011 86 138 1234 5678", "+8613812345678", "CN"),
+            ("GB", "+0044 20 7031 3000", "+442070313000", "GB"),
         ] {
             let parts = shown(phone_parts(Some(raw), region.parse().ok()));
             assert_eq!(parts[0], e164, "{raw} in {region}");
+            assert_eq!(parts[3], held_in, "{raw} in {region}");
             assert_eq!(parts[4], "true", "{raw} in {region}");
+        }
+    }
+
+    /// Italy and the Vatican share 39 and are told apart by digits that include the leading
+    /// zero; the other calling codes here are shared too, by numbers with none.
+    #[test]
+    fn a_number_under_a_shared_calling_code_has_its_own_region() {
+        for (raw, region, valid) in [
+            ("+39 02 3661 8300", "IT", "true"),
+            ("+39 06 6982 0000", "IT", "true"),
+            ("+39 06 6981 2345", "VA", "true"),
+            ("+39 312 345 6789", "IT", "true"),
+            ("+1 650 253 0000", "US", "true"),
+            ("+1 416 555 0123", "CA", "true"),
+            ("+44 20 7031 3000", "GB", "true"),
+            ("+61 2 9374 4000", "AU", "true"),
+            ("+7 812 326-00-00", "RU", "true"),
+        ] {
+            let parts = shown(phone_parts(Some(raw), None));
+            assert_eq!(parts[3..], [region, valid], "{raw}");
         }
     }
 

@@ -426,10 +426,10 @@ fn a_protocol_that_matches_names_is_tested_from_fixtures_without_its_service() {
 }
 
 /// Reads addresses from ten countries with libpostal's own model, which the test installs
-/// from its release (753 MB) into `ARCFORM_ASSETS_DIR`, or this machine's store.
+/// from its release (763 MB) into `ARCFORM_ASSETS_DIR`, or this machine's store.
 #[cfg(feature = "libpostal")]
 #[test]
-#[ignore = "downloads libpostal's 753 MB model; ci.yml's libpostal job runs it"]
+#[ignore = "downloads libpostal's 763 MB model; ci.yml's libpostal job runs it"]
 fn parse_international_address_reads_addresses_from_several_countries() {
     let dir = protocol(
         "CREATE OR REPLACE TABLE places AS SELECT * FROM (VALUES
