@@ -52,7 +52,7 @@ use crate::lake::meta::table_descriptor;
 use crate::lake::meta::{META_SCHEMA, OnDescriptorChange};
 #[cfg(feature = "http-fetch")]
 use crate::lake::publish::{
-    ExtraFile, Lake, Published, UploadedObject, publish, publish_with_landing,
+    ExtraFile, Lake, PublishRequest, Published, UploadedObject, publish, publish_with_landing,
 };
 #[cfg(feature = "http-fetch")]
 use crate::lake::store::{DirStore, ObjectStore, S3Store};
@@ -852,14 +852,16 @@ impl Job<'_> {
     ) -> Result<Published> {
         publish(
             store,
-            lake,
-            secret_sql,
-            work,
-            &self.inputs(),
-            &self.readable(),
-            &self.extra(),
-            &self.commit_info(run_log)?,
-            MAX_ATTEMPTS,
+            &PublishRequest {
+                lake,
+                secret_sql,
+                work,
+                tables: &self.inputs(),
+                readable: &self.readable(),
+                extra: &self.extra(),
+                commit_info: &self.commit_info(run_log)?,
+                max_attempts: MAX_ATTEMPTS,
+            },
         )
     }
 
@@ -941,14 +943,16 @@ impl Job<'_> {
         };
         let published = publish_with_landing(
             store.as_ref(),
-            lake,
-            secret_sql,
-            &work.0,
-            &self.inputs(),
-            &self.readable(),
-            &self.extra(),
-            &self.commit_info(Some(record_url))?,
-            MAX_ATTEMPTS,
+            &PublishRequest {
+                lake,
+                secret_sql,
+                work: &work.0,
+                tables: &self.inputs(),
+                readable: &self.readable(),
+                extra: &self.extra(),
+                commit_info: &self.commit_info(Some(record_url))?,
+                max_attempts: MAX_ATTEMPTS,
+            },
             &mut on_landed,
         )?;
         let mut report = Report::new("live", lake, published);
