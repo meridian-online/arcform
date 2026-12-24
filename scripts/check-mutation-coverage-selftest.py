@@ -1657,11 +1657,26 @@ def _() -> None:
             "\n".join(item(n) for n in names) + "\nfn stays() {}\n" * 40
         )
         (root / "src/tiny.rs").write_text("fn tiny() -> bool {\n    true\n}\nfn rest() {}\n")
+        (root / "src/lib.rs").write_text("mod a;\n#[cfg(test)]\nmod helpers;\n")
+        (root / "src/helpers.rs").write_text(item("helper"))
+        (root / "src/inline.rs").write_text(
+            "fn real() {}\n\n#[cfg(test)]\n" + item("gated")
+        )
+        # The removed `-- ` line reads as a `--- ` file header in the diff.
+        # The rest is there so git reads a deleted file, not a renamed one.
+        (root / "src/gone.rs").write_text(
+            'const Q: &str = "\n-- a query\n";\n'
+            + item("below")
+            + "".join(f"fn dropped_{n}() {{}}\n" for n in range(60))
+        )
         g("init", "-q", "-b", "trunk")
         g("add", "-A")
         g("commit", "-qm", "base")
 
         files = {
+            "below": item("below"),
+            "promoted": item("helper"),
+            "ungated": item("gated"),
             "plain": item("plain").replace("fn plain", "pub(super) fn plain"),
             "edited": item("edited").replace("== 9", "== 8"),
             "copied": item("copied"),
@@ -1675,6 +1690,10 @@ def _() -> None:
             (root / f"src/{name}.rs").write_text(text)
         (root / "src/a.rs").write_text("\nfn stays() {}\n" * 40 + item("shuffled"))
         (root / "src/tiny.rs").write_text("fn rest() {}\n")
+        (root / "src/lib.rs").write_text("mod a;\nmod promoted;\n")
+        (root / "src/inline.rs").write_text("fn real() {}\n")
+        (root / "src/helpers.rs").unlink()
+        (root / "src/gone.rs").unlink()
         g("add", "-A")
 
         moved = mc.moved_lines(root, "trunk")
@@ -1687,6 +1706,9 @@ def _() -> None:
         check("one removed function accounts for one copy", sorted(map(len, copies)) == [0, 11], copies)
         check("a block indented under something new", "src/wrapped.rs" not in moved, moved)
         check("a run too short to call a move", "src/little.rs" not in moved, moved)
+        check("a function under a line that reads as a file header", moved.get("src/below.rs") == whole, moved)
+        check("a helper from a test file is new code", "src/promoted.rs" not in moved, moved)
+        check("a helper from a `#[cfg(test)]` item is new code", "src/ungated.rs" not in moved, moved)
         check("code moved within its own file", "src/a.rs" not in moved, moved)
 
 

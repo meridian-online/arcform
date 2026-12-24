@@ -186,6 +186,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -2341,6 +2342,27 @@ VISIBILITY = re.compile(r"^(\s*)pub(?:\([^)]*\))? ")
 MOVED_RUN = 5
 
 
+def test_lines_at(root: Path, base: str, paths: set[str]) -> dict[str, set[int]]:
+    """0-based lines of each of `paths` that were test code where the branch left `base`.
+
+    Read from that commit's own tree, since the branch may have deleted the file or the
+    `#[cfg(test)] mod name;` that declared it.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = Path(tmp) / "src.tar"
+        git(root, "archive", "--format=tar", "-o", str(archive), merge_base(root, base), "src")
+        with tarfile.open(archive) as tar:
+            tar.extractall(tmp, filter="data")
+        result = {}
+        for path in paths:
+            lines = (Path(tmp) / path).read_text().splitlines(keepends=True)
+            if is_test_file(Path(tmp), path):
+                result[path] = set(range(len(lines)))
+            else:
+                result[path] = test_region(lines, masks_for(lines))
+        return result
+
+
 def moved_lines(root: Path, base: str) -> dict[str, set[int]]:
     """0-based line indices added since `base` that another file under `src/` lost.
 
@@ -2351,30 +2373,42 @@ def moved_lines(root: Path, base: str) -> dict[str, set[int]]:
     lines, in the same order, were removed from a different file.  Only visibility may
     differ, since a move between modules has to change it; an edited line inside moved
     code ends the run and is mutated.  Each removed line accounts for one added line,
-    so a second copy is new code.
+    so a second copy is new code.  Lines that were test code do not count as moved:
+    nothing has ever mutated them, so in production code they are new.
     """
-    removed: list[tuple[str, str]] = []
+    taken: list[tuple[str, int, str]] = []
     added: dict[str, list[tuple[int, str]]] = {}
     old = new = None
-    at = 0
+    at = was = 0
+    in_header = True
     for line in diff_text(root, base, None).split("\n"):
         m = HUNK.match(line)
         if m:
             at = int(m.group(1)) - 1
+            was = int(line.split()[1][1:].split(",")[0]) - 1
+            in_header = False
             # Lines on either side of a hunk were not next to one another.
-            removed.append(("", ""))
+            taken.append(("", 0, ""))
         elif line.startswith("diff --git "):
             old = new = None
-            at = -1
-        elif at < 0 and line.startswith("--- "):
+            in_header = True
+        elif in_header and line.startswith("--- "):
             old = line[6:] if line.startswith("--- a/") and line.endswith(".rs") else None
-        elif at < 0 and line.startswith("+++ "):
+        elif in_header and line.startswith("+++ "):
             new = line[6:] if line.startswith("+++ b/") and line.endswith(".rs") else None
         elif line.startswith("-") and old:
-            removed.append((old, VISIBILITY.sub(r"\1", line[1:])))
+            taken.append((old, was, VISIBILITY.sub(r"\1", line[1:])))
+            was += 1
         elif line.startswith("+") and new:
             added.setdefault(new, []).append((at, VISIBILITY.sub(r"\1", line[1:])))
             at += 1
+
+    if not added or not any(path for path, _, _ in taken):
+        return {}
+    tests = test_lines_at(root, base, {path for path, _, _ in taken if path})
+    removed = [
+        ("", "") if n in tests.get(path, ()) else (path, text) for path, n, text in taken
+    ]
 
     places: dict[str, list[int]] = {}
     for j, (path, text) in enumerate(removed):
