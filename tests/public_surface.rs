@@ -261,7 +261,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 195] = [
+const MODULE_FILES: [&str; 199] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -275,6 +275,10 @@ const MODULE_FILES: [&str; 195] = [
     // Reads a check or measure step's file as one query. Private to the crate.
     "check.rs",
     "cli.rs",
+    // The `arc assets` verbs. Private to the crate.
+    "cli/assets.rs",
+    // How `arc run` and `arc registry run` start a run. Private to the crate.
+    "cli/run.rs",
     "cli/tests.rs",
     // The `connections:` schema and its validation: named databases a Protocol reads
     // from, holding the names of credential variables and never their values.
@@ -292,6 +296,10 @@ const MODULE_FILES: [&str; 195] = [
     "duckdb_tokens.rs",
     "edit.rs",
     "engine.rs",
+    // The pins of the DuckDB extensions a Protocol declares. Private to the crate.
+    "engine/extension_pins.rs",
+    // What a Protocol's SQL installs, read as DuckDB's command line reads it. Private to the crate.
+    "engine/extension_scan.rs",
     "engine/extension_tests.rs",
     "engine/tests.rs",
     "error.rs",

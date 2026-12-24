@@ -1,11 +1,14 @@
+use super::extension_pins::*;
+use super::extension_scan::*;
 use super::*;
 use crate::duckdb_tokens::recorded::{self, record_program};
 use crate::duckdb_tokens::tokenize_file;
+use crate::manifest::Manifest;
 
-/// [`super::scan_extension_sql`] on the tokens DuckDB v2.0.1 gives for `file`, as
+/// [`super::extension_scan::scan_extension_sql`] on the tokens DuckDB v2.0.1 gives for `file`, as
 /// [`recorded`] holds them.
 fn scan_extension_sql(file: &[u8]) -> Vec<(ExtensionSql, usize)> {
-    super::scan_extension_sql(&recorded::tokenize(file).expect("tokens"))
+    super::extension_scan::scan_extension_sql(&recorded::tokenize(file).expect("tokens"))
 }
 
 /// [`super::check_extension_installs`], with the tokens DuckDB v2.0.1 gives for each
@@ -1772,7 +1775,7 @@ fn a_failing_step_after_a_prelude_names_its_own_line_and_the_files_are_removed()
 /// The findings in `file`, with their lines, read from the tokens the DuckDB
 /// `ARC_DUCKDB_RECORD_BIN` names gives for it.
 fn live(file: &[u8]) -> Vec<(ExtensionSql, usize)> {
-    super::scan_extension_sql(
+    super::extension_scan::scan_extension_sql(
         &tokenize_file(&record_program(), file).expect("DuckDB gives the file's tokens"),
     )
 }
