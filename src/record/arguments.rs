@@ -709,7 +709,7 @@ pub(super) const SELECT_LIST: Probe = Probe {
 /// select, and a star or an `unnest` is refused as in a select list. An alias,
 /// which a select list takes and `PARTITION BY` does not, passes here and is
 /// refused by [`dedupe_rows_checks`], which probes the key in its window.
-const PARTITION: Probe = Probe {
+pub(super) const PARTITION: Probe = Probe {
     noun: "partition key",
     ..SELECT_LIST
 };
