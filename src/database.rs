@@ -158,7 +158,8 @@ fn greeted(stream: &std::net::TcpStream, deadline: Instant) -> Result<(), String
 ///
 /// `seconds` is the time limit of the request that follows, which starts here: a server
 /// that does not answer is given up on within it, and the first request made of what
-/// this returns runs in what is left of it. Installing an extension is not held to it.
+/// this returns runs in what is left of it. Installing an extension is not held to it,
+/// nor is opening a DuckDB file at a web or object-store address.
 pub(crate) fn open(
     name: &str,
     connection: &Connection,
