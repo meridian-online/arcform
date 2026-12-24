@@ -71,7 +71,10 @@ const TIMEOUT_SLACK_MS: u64 = 1_000;
 /// Check that something answers at a PostgreSQL or MySQL connection's address within
 /// `seconds`, so that a host which drops every packet is given up on then and not when
 /// the operating system gives up, which can be minutes. MySQL's client is given no
-/// limit of its own. A connection that names no host, as a file's does not, or a socket
+/// limit of its own, and waits for the server to speak first, so a MySQL address must
+/// also send the first byte of its greeting within `seconds`: something that accepts a
+/// connection and says nothing is not a MySQL server. The host name is looked up within
+/// `seconds` too. A connection that names no host, as a file's does not, or a socket
 /// file, is not checked.
 fn answers(kind: Kind, connection: &Connection, seconds: u64) -> Result<(), DatabaseError> {
     use std::net::{TcpStream, ToSocketAddrs};
@@ -95,22 +98,56 @@ fn answers(kind: Kind, connection: &Connection, seconds: u64) -> Result<(), Data
     };
     // A limit of no seconds still gets a second to try in.
     let deadline = Instant::now() + Duration::from_secs(seconds.max(1));
-    let addresses: Vec<_> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| unreachable(e.to_string()))?
-        .collect();
+    // A lookup has no limit of its own, so it is waited for on another thread.
+    let (found, lookup) = mpsc::channel();
+    let name = (host.to_string(), port);
+    std::thread::spawn(move || {
+        let _ = found.send(
+            name.to_socket_addrs()
+                .map(|found| found.collect::<Vec<_>>()),
+        );
+    });
+    let left = deadline.saturating_duration_since(Instant::now());
+    let addresses = match lookup.recv_timeout(left) {
+        Ok(Ok(addresses)) => addresses,
+        Ok(Err(e)) => return Err(unreachable(e.to_string())),
+        Err(_) => return Err(unreachable("its name was not found in time".to_string())),
+    };
     let mut last = "the host name has no address".to_string();
     for address in addresses {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
-        match TcpStream::connect_timeout(&address, left) {
-            Ok(_) => return Ok(()),
-            Err(e) => last = e.to_string(),
+        let answered = TcpStream::connect_timeout(&address, left)
+            .map_err(|e| e.to_string())
+            .and_then(|stream| match kind {
+                Kind::Mysql => greeted(&stream, deadline),
+                _ => Ok(()),
+            });
+        match answered {
+            Ok(()) => return Ok(()),
+            Err(why) => last = why,
         }
     }
     Err(unreachable(last))
+}
+
+/// Wait until `deadline` for the first byte a server sends on `stream` unasked, as a
+/// MySQL server does: why none came, otherwise.
+fn greeted(stream: &std::net::TcpStream, deadline: Instant) -> Result<(), String> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err("it accepted the connection and sent no greeting".to_string());
+    }
+    stream
+        .set_read_timeout(Some(left))
+        .map_err(|e| e.to_string())?;
+    match stream.peek(&mut [0u8; 1]) {
+        Ok(0) => Err("it closed the connection without a greeting".to_string()),
+        Ok(_) => Ok(()),
+        Err(_) => Err("it accepted the connection and sent no greeting".to_string()),
+    }
 }
 
 /// Open `connection`, named `name`, to look inside it. Its credentials are read from
@@ -563,6 +600,10 @@ fn classify(message: &str) -> DatabaseErrorCode {
         "which is set in neither",
     ]) {
         DatabaseErrorCode::SignIn
+    } else if says(&["unsupported startup parameter"]) {
+        // A connection pooler answered and refused the time limit arc sends with the
+        // connection: the server is there, whatever DuckDB's "unable to connect" says.
+        DatabaseErrorCode::Failed
     } else if says(&[
         "connection refused",
         "could not connect",
@@ -653,6 +694,12 @@ mod tests {
                 "Unable to connect to Postgres: FATAL:  role \"nobody\" does not exist",
                 DatabaseErrorCode::SignIn,
             ),
+            // A pooler that answered is not a server that did not.
+            (
+                "Unable to connect to Postgres: ERROR:  unsupported startup parameter \
+                 in options: statement_timeout",
+                DatabaseErrorCode::Failed,
+            ),
             (
                 "Unable to connect to Postgres: FATAL:  no pg_hba.conf entry for host \
                  \"10.0.0.9\", user \"arc\", database \"shop\", no encryption",
@@ -685,6 +732,34 @@ mod tests {
             error.message.contains(&format!("127.0.0.1:{open}")),
             "{}",
             error.message
+        );
+        // A MySQL server speaks first, so one that accepts and says nothing is not one,
+        // and a PostgreSQL server, which waits to be spoken to, is not asked to.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let quiet = silent.local_addr().unwrap().port();
+        assert_eq!(answers(Kind::Postgres, &at(quiet), 1), Ok(()));
+        let started = Instant::now();
+        let error = answers(Kind::Mysql, &at(quiet), 1).unwrap_err();
+        assert_eq!(error.code, DatabaseErrorCode::Unreachable);
+        assert!(error.message.contains("no greeting"), "{}", error.message);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        let speaking = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let spoken = speaking.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::Write;
+            let (mut stream, _) = speaking.accept().unwrap();
+            stream.write_all(b"\x0a").unwrap();
+            // Held open until the other end has read and gone.
+            let _ = std::io::Read::read(&mut stream, &mut [0u8; 1]);
+        });
+        assert_eq!(answers(Kind::Mysql, &at(spoken), limit), Ok(()));
+        server.join().unwrap();
+        // A name that cannot be found is unreachable too.
+        let nowhere =
+            connection(r#"{"type": "mysql", "host": "no-such-host.invalid"}"#.to_string());
+        assert_eq!(
+            answers(Kind::Mysql, &nowhere, limit).unwrap_err().code,
+            DatabaseErrorCode::Unreachable
         );
         // A file, a socket file and a list of hosts are left to what opens them: each of
         // these would fail if it were tried as one host.

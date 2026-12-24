@@ -16,8 +16,10 @@
 //!
 //! The whole request runs under one time limit. A sample or a parent that is still being
 //! read when it runs out is stopped, and the answer lists the files finished before then
-//! and says the limit stopped it. A parent arc cannot read is left out, so that a table
-//! can still be sampled by someone who may not read every table it points at.
+//! and says the limit stopped it. A parent the database says the reader may not read is
+//! left out, so that a table can still be sampled by someone who may not read every
+//! table it points at. Any other failure to fetch a parent fails the sample: a parent
+//! missing for a reason nobody was told would read as a sample with no keys for it.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -124,8 +126,8 @@ impl Attached {
                 // The sample holds no key for this parent.
                 Ok(None) => {}
                 Err(e) if e.code == DatabaseErrorCode::TimeLimit => return stopped(sample),
-                // A parent arc cannot read is left out: see the module's notes.
-                Err(_) => {}
+                // A parent the reader may not read is left out: see the module's notes.
+                Err(e) => without_parent(e)?,
             }
         }
         Ok(sample)
@@ -535,6 +537,18 @@ fn prepare(into: &Path) -> Result<PathBuf, DatabaseError> {
         })
 }
 
+/// What a parent that could not be fetched means for the sample: carry on without it
+/// where the database says the reader may not read it, as PostgreSQL ("permission
+/// denied for table") and MySQL ("SELECT command denied to user") do, and fail otherwise.
+fn without_parent(error: DatabaseError) -> Result<(), DatabaseError> {
+    let lower = error.message.to_lowercase();
+    if lower.contains("permission denied") || lower.contains("command denied") {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
 /// `path` as the text DuckDB is given it as.
 fn path_text(path: &Path) -> Result<&str, DatabaseError> {
     path.to_str().ok_or_else(|| {
@@ -649,6 +663,28 @@ mod tests {
             candidate_link(&orders, &facts("Products", &["SKU"], &["SKU"])),
             Some(link("Product_SKU", "Products", "SKU"))
         );
+    }
+
+    #[test]
+    fn only_a_parent_the_reader_may_not_read_is_left_out() {
+        let failed = |message: &str| DatabaseError::new(DatabaseErrorCode::Failed, message);
+        for message in [
+            "the database refused: ERROR:  permission denied for table customers",
+            "Failed to execute MySQL query: SELECT command denied to user 'arc'@'%' for table",
+        ] {
+            assert_eq!(without_parent(failed(message)), Ok(()), "{message}");
+        }
+        for message in [
+            "IO Error: No space left on device",
+            "server closed the connection unexpectedly",
+            "Binder Error: column \"customer_id\" does not exist",
+        ] {
+            assert_eq!(
+                without_parent(failed(message)),
+                Err(failed(message)),
+                "{message}"
+            );
+        }
     }
 
     #[test]

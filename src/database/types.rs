@@ -129,8 +129,9 @@ pub struct TableEntry {
     /// the database keeps none without reading rows.
     pub columns: Vec<String>,
     /// How many rows the database says the table holds: an estimate where it keeps one
-    /// (`pg_class.reltuples`, `information_schema.tables`), a count for a file arc can
-    /// count quickly, and `None` where it has neither, as for a view.
+    /// (`pg_class.reltuples`, `information_schema.tables`), a count by DuckDB's own
+    /// scan for a table in a file, and `None` where it has neither, as for a view, or
+    /// where the time limit ran out before the file's table was counted.
     pub estimated_rows: Option<u64>,
     /// The table's size on disk, indexes included, where the database keeps it.
     pub estimated_bytes: Option<u64>,

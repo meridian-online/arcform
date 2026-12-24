@@ -700,6 +700,96 @@ fn a_duckdb_file_answers_in_text_follows_with_and_refuses_what_it_cannot_do() {
 }
 
 #[test]
+fn a_key_of_two_columns_is_described_and_followed_in_its_own_order() {
+    let shop = Shop {
+        root: tempfile::tempdir().unwrap(),
+    };
+    // trips holds the key's columns in the other order from the key itself.
+    shop.duckdb(
+        "ATTACH 'shop.duckdb' AS shop; USE shop;
+         CREATE TABLE places(region VARCHAR, code BIGINT, label VARCHAR,
+             PRIMARY KEY (region, code));
+         INSERT INTO places SELECT 'r' || (i % 7), i, 'p' || i FROM range(1, 2001) t(i);
+         CREATE TABLE trips(id BIGINT PRIMARY KEY, place_code BIGINT, place_region VARCHAR,
+             FOREIGN KEY (place_region, place_code) REFERENCES places(region, code));
+         INSERT INTO trips SELECT i, 1 + (i * 13) % 2000, 'r' || ((1 + (i * 13) % 2000) % 7)
+             FROM range(1, 5001) t(i);",
+    );
+    let described = shop
+        .arc(&["describe", "trips", "--connection-json", DUCKDB, "--json"])
+        .json();
+    assert_eq!(
+        described["foreign_keys"],
+        json!([{
+            "from": "main.trips", "columns": ["place_region", "place_code"],
+            "to": "main.places", "references": ["region", "code"],
+        }]),
+        "{described:#}"
+    );
+    let sample = shop
+        .arc(&[
+            "sample",
+            "trips",
+            "--into",
+            "out",
+            "--rows",
+            "40",
+            "--connection-json",
+            DUCKDB,
+            "--json",
+        ])
+        .json();
+    let (trips, places) = (
+        file(&sample, "main.trips")["path"].as_str().unwrap(),
+        file(&sample, "main.places")["path"].as_str().unwrap(),
+    );
+    // Every sampled trip has its place, and no place is there that no trip names.
+    let unmatched = |from: &str, other: &str| {
+        shop.duckdb(&format!(
+            "SELECT count(*) FROM read_parquet('{from}') a WHERE NOT EXISTS (
+                 SELECT 1 FROM read_parquet('{other}') b
+                 WHERE a.{0} = b.{1} AND a.{2} = b.{3})",
+            if from == trips { "place_code" } else { "code" },
+            if from == trips { "code" } else { "place_code" },
+            if from == trips {
+                "place_region"
+            } else {
+                "region"
+            },
+            if from == trips {
+                "region"
+            } else {
+                "place_region"
+            },
+        ))
+    };
+    assert_eq!(unmatched(trips, places), "0");
+    assert_eq!(unmatched(places, trips), "0");
+    assert_eq!(file(&sample, "main.places")["rows"], 40, "{sample:#}");
+}
+
+#[test]
+fn a_parent_that_cannot_be_written_fails_the_sample() {
+    let shop = duckdb_shop();
+    // A folder stands where the parent's file would be written.
+    std::fs::create_dir_all(shop.dir().join("out/main.customers.parquet")).unwrap();
+    let out = shop.arc(&[
+        "sample",
+        "orders",
+        "--into",
+        "out",
+        "--rows",
+        "5",
+        "--connection-json",
+        DUCKDB,
+        "--json",
+    ]);
+    // A sample that came back without its parent would read as one with no keys.
+    assert_eq!(out.code, Some(1), "{}", out.both());
+    assert!(out.error()["error"].is_string(), "{}", out.both());
+}
+
+#[test]
 fn a_sample_stops_at_its_time_limit_and_says_so() {
     let shop = Shop {
         root: tempfile::tempdir().unwrap(),
