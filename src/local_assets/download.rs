@@ -2156,7 +2156,10 @@ mod tests {
             &mut |e| evs.push(e),
         )
         .unwrap_err();
-        assert!(matches!(err, Error::LocalAssetDownload { .. }), "{err:?}");
+        assert!(
+            matches!(err, Error::LocalAssetDownload { ref pack_id, .. } if pack_id == "bad-files-pack"),
+            "{err:?}"
+        );
         assert!(matches!(
             evs.last(),
             Some(DownloadEvent::PackError { code, .. }) if code == "download_failed"
@@ -2433,7 +2436,7 @@ mod tests {
         .unwrap_err();
 
         assert!(
-            matches!(err, Error::LocalAssetDownload { ref detail, .. } if detail.contains("exceeded expected size")),
+            matches!(err, Error::LocalAssetDownload { ref pack_id, ref detail } if pack_id == "capped-pack" && detail.contains("exceeded expected size")),
             "expected oversized download error, got: {err:?}"
         );
         assert_eq!(
