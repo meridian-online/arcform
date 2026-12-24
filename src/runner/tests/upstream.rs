@@ -621,11 +621,7 @@ fn a_fingerprint_arc_0_3_0_wrote_still_matches_unchanged_inputs() {
     for name in ["load", "shape"] {
         let mut states = state.states.borrow_mut();
         let row = states.get_mut(name).unwrap();
-        row.input_hash = row
-            .input_hash
-            .strip_prefix(INPUT_HASH_FORMAT)
-            .unwrap()
-            .to_string();
+        row.input_hash = input_hash_parts(&row.input_hash).unwrap().1.to_string();
     }
     let engine = MockEngine::new();
     run(dir.path(), &engine, &state, false).unwrap();
@@ -673,4 +669,45 @@ fn a_reader_of_a_name_with_no_file_runs_after_an_interrupted_run() {
     let after = MockEngine::new();
     run(dir.path(), &after, &state, false).unwrap();
     assert!(sql_run(&after).is_empty(), "{:?}", sql_run(&after));
+}
+
+/// What a later step wrote to a table kept from run to run is new to an earlier reader in
+/// the next run, as for a step that takes the highest value loaded so far. When a step
+/// upstream makes the writer run, the reader still runs, once for each such write.
+#[test]
+fn an_earlier_reader_of_a_kept_table_runs_after_a_later_step_wrote_to_it() {
+    let read = "CREATE TABLE u AS SELECT * FROM t;";
+    let append = "INSERT INTO t VALUES ('b');";
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: create\n    sql: models/create.sql\n\
+         \x20 - name: read\n    sql: models/read.sql\n\
+         \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/a.txt]\n\
+         \x20 - name: append\n    sql: models/append.sql\n    depends_on: [build/a.txt]\n",
+        &[
+            ("build/a.txt", "one\n"),
+            ("models/create.sql", "CREATE TABLE t (id INT);"),
+            ("models/read.sql", read),
+            ("models/append.sql", append),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+
+    // `append` wrote after `read` read, and has new bytes to load: both run.
+    fs::write(dir.path().join("build/a.txt"), "two\n").unwrap();
+    let loaded = MockEngine::new();
+    run(dir.path(), &loaded, &state, false).unwrap();
+    assert_eq!(sql_run(&loaded), [read, append]);
+
+    // Nothing new to load, but `read` has not seen what `append` wrote last time.
+    let caught_up = MockEngine::new();
+    run(dir.path(), &caught_up, &state, false).unwrap();
+    assert_eq!(sql_run(&caught_up), [read]);
+
+    let settled = MockEngine::new();
+    run(dir.path(), &settled, &state, false).unwrap();
+    assert!(sql_run(&settled).is_empty(), "{:?}", sql_run(&settled));
 }

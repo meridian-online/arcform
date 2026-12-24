@@ -3241,9 +3241,9 @@ fn compute_staleness(
         let Some(prior) = state.get_step_state(&step.name)? else {
             continue;
         };
-        if !prior.input_hash.starts_with(INPUT_HASH_FORMAT) {
+        let Some((prior_before, _)) = input_hash_parts(&prior.input_hash) else {
             continue;
-        }
+        };
         let now = upstream_input_hash(
             step,
             manifest.top_level_steps(),
@@ -3252,7 +3252,7 @@ fn compute_staleness(
             asset_graph,
             all_produced,
         )?;
-        if now.as_ref() != Some(&prior.input_hash) {
+        if now.as_deref().and_then(input_hash_parts).map(|(b, _)| b) != Some(prior_before) {
             stale.insert(step.name.clone());
         }
     }
@@ -5282,6 +5282,13 @@ fn produced_artifact_hash(
 /// upstream data having changed. arc 0.3.0 wrote the hash alone.
 const INPUT_HASH_FORMAT: &str = "v2:";
 
+/// The two hashes of an [`upstream_input_hash`]: over what the steps before the reader
+/// left, and over that with the steps after it. `None` for a row with none or in another
+/// format.
+fn input_hash_parts(input_hash: &str) -> Option<(&str, &str)> {
+    input_hash.strip_prefix(INPUT_HASH_FORMAT)?.split_once('/')
+}
+
 /// A fingerprint of what `step` reads from upstream, recorded when the step succeeds
 /// and compared by [`upstream_unchanged`] once the steps upstream of it have run again.
 ///
@@ -5304,9 +5311,13 @@ const INPUT_HASH_FORMAT: &str = "v2:";
 /// captured reaches every later step outside any asset. The exception is a step whose
 /// captured value this one names, which [`capture_staleness`] compares by the value.
 ///
-/// A step that runs after this one never enters by its execution, even when it writes
-/// an asset this one reads: this step read the asset before that write, so counting it
-/// would make this step look out of date after every run in which the later one ran.
+/// It holds two hashes of these, [`input_hash_parts`]. The first leaves out the steps
+/// that run after this one. Such a step may write a table this one reads, after it reads
+/// it, so this step always looks out of date once it has run, though no run was
+/// interrupted: every run's comparison in [`compute_staleness`] uses the first. The
+/// second counts them, since what they wrote to a table kept from run to run is new to
+/// this step in the next: [`upstream_unchanged`], asked when a step upstream is stale,
+/// uses the second. It is the hash arc 0.3.0 wrote.
 ///
 /// `None` when a hashed asset cannot be read or has an ambiguous spelling: an absence
 /// is never evidence of sameness, so nothing unreadable can certify a skip.
@@ -5325,13 +5336,6 @@ fn upstream_input_hash(
         Ok(state
             .get_step_state(producer)?
             .map_or_else(|| "never".to_string(), |s| s.last_run_at))
-    };
-    let position = |name: &str| steps.iter().position(|s| s.name == name);
-    // Whether `name` runs after `than`; a step not in `steps` has no order to compare.
-    let runs_after = |name: &str, than: &str| {
-        position(name)
-            .zip(position(than))
-            .is_some_and(|(name, than)| name > than)
     };
     let home = process_home_dir();
     let mut entries: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
@@ -5381,9 +5385,6 @@ fn upstream_input_hash(
             }
             _ => {
                 for (name, _) in &producers {
-                    if runs_after(name, &step.name) {
-                        continue;
-                    }
                     entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
                 }
             }
@@ -5394,7 +5395,8 @@ fn upstream_input_hash(
     // drop_index) depend on that earlier creator's execution so rebuilding the table
     // re-runs them, while an earlier in-place mutator (such as UPDATE) does not force
     // later non-idempotent mutators or index steps to repeat.
-    if let Some(step_pos) = position(&step.name) {
+    let step_pos = steps.iter().position(|s| s.name == step.name);
+    if let Some(step_pos) = step_pos {
         for mutated in assets
             .changes
             .iter()
@@ -5425,7 +5427,6 @@ fn upstream_input_hash(
         };
         for (name, sa) in &asset_graph.steps {
             if name != &step.name
-                && !runs_after(name, current)
                 && sa.produces.iter().any(|p| reads.contains(p))
                 && upstream.insert(name)
             {
@@ -5444,16 +5445,23 @@ fn upstream_input_hash(
             entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
         }
     }
-    let mut buf = String::new();
+    let later: std::collections::BTreeSet<String> = steps
+        .iter()
+        .skip(step_pos.map_or(steps.len(), |pos| pos + 1))
+        .map(|s| format!("ran\u{1f}{}", s.name))
+        .collect();
+    let (mut before, mut all) = (String::new(), String::new());
     for (key, value) in &entries {
-        buf.push_str(key);
-        buf.push('\u{1f}');
-        buf.push_str(value);
-        buf.push('\n');
+        let entry = format!("{key}\u{1f}{value}\n");
+        if !later.contains(key) {
+            before.push_str(&entry);
+        }
+        all.push_str(&entry);
     }
     Ok(Some(format!(
-        "{INPUT_HASH_FORMAT}{}",
-        state::content_hash(buf.as_bytes())
+        "{INPUT_HASH_FORMAT}{}/{}",
+        state::content_hash(before.as_bytes()),
+        state::content_hash(all.as_bytes())
     )))
 }
 
@@ -5467,9 +5475,9 @@ fn upstream_input_hash(
 ///
 /// - its recorded [`StepState::input_hash`](crate::state::StepState::input_hash) must
 ///   be present and equal to [`upstream_input_hash`] now. An empty one (a step that last
-///   ran before this was recorded) never matches. One arc 0.3.0 wrote, with no
-///   [`INPUT_HASH_FORMAT`], matches when the hash itself does: the step's entries are
-///   the same in both formats. Comparing against what this step
+///   ran before this was recorded) never matches. One arc 0.3.0 wrote, a hash with no
+///   [`INPUT_HASH_FORMAT`], is compared with the second of [`input_hash_parts`].
+///   Comparing against what this step
 ///   read, rather than against the upstream step's previous output, keeps a run that
 ///   stopped between the two from leaving it skipped on data it never read.
 /// - its [`produced_artifact_hash`] must still equal the one recorded, checked again
@@ -5508,7 +5516,7 @@ fn upstream_unchanged(
         upstream_input_hash(step, steps, dir, state, asset_graph, all_produced)?.is_some_and(
             |now| {
                 now == prior.input_hash
-                    || now.strip_prefix(INPUT_HASH_FORMAT) == Some(prior.input_hash.as_str())
+                    || input_hash_parts(&now).is_some_and(|(_, all)| all == prior.input_hash)
             },
         ),
     )
