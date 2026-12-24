@@ -433,7 +433,7 @@ Four costs, measured rather than assumed:
 ### Pricing the other alternative: refit only on an explicit user action
 
 **This is not implementable in arcform today**, and saying so needs a mechanism
-named, not asserted. `compute_staleness` (`src/runner.rs`) marks a step stale
+named, not asserted. `compute_staleness` (`src/runner/staleness.rs`) marks a step stale
 whenever `is_hash_stale` finds its declared inputs have changed — appending a row to
 this step's input Parquet is exactly that — and where `preconditions:` exist,
 staleness is `hash_stale || !preconditions_fresh`: a precondition can only ADD
