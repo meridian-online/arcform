@@ -4819,6 +4819,20 @@ fn a_column_named_as_a_step_names_its_own_fails_the_run_and_can_be_renamed() {
             "__arc_enc_2",
         ),
         (
+            "encode-column",
+            &["column=tags", "method=one_hot", "include_null=true"],
+            "__arc_null",
+        ),
+        ("unpivot-table", &["columns=tags"], "__arc_unpivot_name"),
+        (
+            "map-schema",
+            &[
+                "mapping=[{\"to\":\"label\",\"from\":\"tags\"}]",
+                "keep_unmapped=true",
+            ],
+            "__arc_map_0",
+        ),
+        (
             "split-column",
             &["column=tags", "delimiter=,", "into=x,y"],
             "__arc_split_1",

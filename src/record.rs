@@ -1394,8 +1394,10 @@ pub(crate) fn leaves_the_folder(path: &str) -> bool {
 /// looks in the table just made for a suffixed name after the plain one, inside
 /// the step's transaction, so a refused run leaves no table behind. A table that
 /// holds only `__arc_numbered_1` is no clash: the new column comes after it, under
-/// the plain name. The statement names only the catalogue, so it adds no table to
-/// what the step reads.
+/// the plain name. (`map-schema`, which puts its columns first, refuses that table
+/// too.) A writer therefore names the column in its outermost `SELECT`, after the
+/// table's own. The statement names only the catalogue, so it adds no table to what
+/// the step reads.
 ///
 /// Every operation's SQL passes through here ([`Operation::model`]), so a writer
 /// needs no check of its own. `rename-column` is left out: the column it
