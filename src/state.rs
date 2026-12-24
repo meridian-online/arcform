@@ -33,8 +33,9 @@ pub struct StepState {
     /// map of `<param_name> -> <sha256(value)>`. Kept apart from `sql_hash` so read-only
     /// staleness checks (`would_run`) can still check file/config staleness when a
     /// required parameter is unset, and so the runner can name which parameter changed.
-    /// Empty for a step that references no manifest parameter and for a row written before
-    /// this field existed.
+    /// Keys starting `output:` hold the hashes of values captured with `output:`: the one
+    /// this step captured, and each it read from an earlier step. Empty for a step with
+    /// neither and for a row written before this field existed.
     pub param_hash: String,
     /// Serialised remote asset validators (`BTreeMap<String, RemoteValidator>` as JSON)
     /// captured when the step last succeeded. Empty for a step with no remote assets, a

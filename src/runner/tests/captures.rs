@@ -185,3 +185,18 @@ fn state_from_before_captures_were_recorded_waits_for_the_next_capture() {
     run_printing(dir.path(), &state, "one");
     assert_eq!(executed(dir.path()), ["get_tag"]);
 }
+
+/// Neither the value nor a hash of a declared secret inside it is kept in the state.
+#[test]
+fn a_secret_in_a_captured_value_is_not_hashed_into_the_state() {
+    let secret = "s3cret-token-value";
+    let scrubber = crate::secrets::SecretScrubber::new(vec![secret.to_string()]);
+    assert_eq!(
+        captured_hash(secret, &scrubber),
+        captured_hash(crate::secrets::REDACTED, &scrubber)
+    );
+    assert_ne!(
+        captured_hash("one", &scrubber),
+        captured_hash("two", &scrubber)
+    );
+}
