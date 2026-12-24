@@ -28,7 +28,8 @@ What arc needs beside it:
 
 - the `duckdb` command on `PATH`, which runs a Protocol's SQL steps (v2.0.1 recommended; arc accepts `>=2.0, <3`). It must be DuckDB's release build, or another build that includes DuckDB's autocomplete extension: arc reads each SQL step's tokens from that extension's `sql_tokenize` to check what the step installs, and refuses to run SQL steps on a `duckdb` built without it, such as Homebrew's 2.0.0 at the time of writing. The refusal names the fix: install the release build with `curl https://install.duckdb.org | DUCKDB_VERSION=2.0.1 sh`, then put `~/.duckdb/cli/2.0.1` first on `PATH` or set `ARC_DUCKDB_BIN=~/.duckdb/cli/2.0.1/duckdb`;
 - [`finetype`](https://github.com/meridian-online/finetype) 0.6.54 or later, for the five FineType tools `arc mcp` serves and the operators that use it (a `datapackage_describe` step with `nominations:` needs 0.6.60 or later);
-- [`uv`](https://docs.astral.sh/uv/), for the Python operators.
+- [`uv`](https://docs.astral.sh/uv/), for the Python operators;
+- [Bun](https://bun.com) 1.3.3 or later, for a JavaScript or TypeScript step, and [`uvr`](https://github.com/nbafrank/uvr) 0.4.8 or later, for an R step.
 
 Both builds carry DuckDB v2.0.1 inside `arc`, with its parquet, json and ICU extensions.
 
@@ -36,7 +37,7 @@ Both builds carry DuckDB v2.0.1 inside `arc`, with its parquet, json and ICU ext
 
 - **Ingress:** DuckDB's `read_*` functions, plus operators that fetch over HTTP, discover links on a page and unpack archives.
 - **Modelling:** SQL steps run on DuckDB, and arc reads each query for the tables it loads and makes, so it knows how the steps connect and which ones a change makes stale.
-- **Advanced analytics:** operators for text embeddings, UMAP projection and entity resolution with [Splink](operators/splink/README.md), and any Python script of your own, run through `uv`.
+- **Advanced analytics:** operators for text embeddings, UMAP projection and entity resolution with [Splink](operators/splink/README.md), and any Python, JavaScript, TypeScript or R script of your own, pinned with its packages.
 - **Egress:** DuckDB's `COPY`, plus operators that export Parquet and publish to DuckLake.
 - **Data description:** semantic types and validation through FineType, and Frictionless Data Package descriptors.
 - **Local history:** every change arc makes to `arcform.yaml` is a version `arc history` can list and restore, with a log in the folder that travels with it through git, and a tool that writes files beside it, such as chart specs, can keep their history there too.

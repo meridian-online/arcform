@@ -826,7 +826,7 @@ pub struct Step {
     pub extensions: Vec<String>,
 
     /// Secrets declared for this step: top-level `secrets:` keys for `sql:`/`check:`/`measure:`
-    /// steps, or logical environment-variable names for `command:` and `op: uv@1` steps.
+    /// steps, or logical environment-variable names for `command:`, `uv@1`, `bun@1` and `uvr@1` steps.
     /// Refused on other `op:` steps (which declare secrets in `with:`). Validated at load and
     /// discovered by `arcform::spec::required_secrets`.
     #[serde(

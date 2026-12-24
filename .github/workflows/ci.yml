@@ -423,6 +423,32 @@ jobs:
       - name: test (uv operator, including the test that needs a real uv)
         run: cargo test --workspace --test uv_operator -- --include-ignored
 
+      # `bun@1` and `uvr@1`, the same operator for JavaScript and R. Their tests that need
+      # the real programs show what only those can: that the pinned packages, and for uvr
+      # the pinned R, are the ones the script gets. uvr downloads R once.
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+
+      - name: Install uvr
+        env:
+          UVR_VERSION: v0.4.9
+          UVR_SHA256: ed426e163c640d61a8ae292fccda77ce252631ae157be7f667962c16be8977cf
+        run: |
+          set -euo pipefail
+          archive="uvr-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o "/tmp/$archive" \
+            "https://github.com/nbafrank/uvr/releases/download/${UVR_VERSION}/$archive"
+          echo "${UVR_SHA256}  /tmp/$archive" | sha256sum -c -
+          mkdir -p "$HOME/uvr"
+          tar -xzf "/tmp/$archive" -C "$HOME/uvr"
+          "$HOME/uvr/uvr" --version
+          echo "$HOME/uvr" >> "$GITHUB_PATH"
+
+      - name: test (bun and uvr operators, on the real programs)
+        run: cargo test --workspace --test script_operators -- --include-ignored
+
       # `umap_project --fit` end to end, and it has to be here rather than in the
       # `operators` job because it runs a real projection: UMAP, numpy and DuckDB under
       # `uv`, which that job deliberately has none of. What it pins is the one thing the

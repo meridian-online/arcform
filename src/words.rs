@@ -972,6 +972,8 @@ mod tests {
             ("dlt", Stage::Connect),
             ("archive_extract", Stage::Connect),
             ("uv", Stage::Shape),
+            ("bun", Stage::Shape),
+            ("uvr", Stage::Shape),
             ("finetype_validate", Stage::Shape),
             ("frictionless_validate", Stage::Shape),
             ("run_protocol", Stage::Shape),
@@ -1038,6 +1040,7 @@ mod tests {
             "VisiData",
             "WHATWG",
             "YDF",
+            "bun",
             "curl",
             "dbt",
             "dlt",
@@ -1045,6 +1048,7 @@ mod tests {
             "subtoken",
             "umap-learn",
             "uv",
+            "uvr",
         ];
         for words in operations() {
             assert!(

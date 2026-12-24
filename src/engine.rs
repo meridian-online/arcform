@@ -54,7 +54,7 @@ pub struct StepOutput {
     pub child_run: Option<crate::contract::ChildRunInfo>,
 }
 
-/// How many lines of a failed `command:` or `uv` step's standard error its
+/// How many lines of a failed `command:`, `uv`, `bun` or `uvr` step's standard error its
 /// [`Error::StepFailed`] keeps: enough for a script's own refusal and the traceback above it.
 pub(crate) const FAILED_STEP_STDERR_LINES: usize = 20;
 
@@ -1014,6 +1014,142 @@ impl SqlStderr {
 /// How long a timed-out process has to stop after it is asked before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 
+/// Stop a timed-out `child` and every program it started, found with `ps`, returning once
+/// they have all exited. For a program such as uvr that starts the real work as a child of
+/// its own and, asked to stop, leaves it running. They are asked first (SIGTERM), and
+/// whatever has not exited after [`STOP_GRACE`] is killed. Where `ps` is missing only
+/// `child` is stopped.
+///
+/// They stay in arc's own process group, so that Ctrl-C still reaches them.
+fn stop_with_descendants(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // SAFETY: `kill` takes no pointers.
+        let signal = |pid: u32, signal: libc::c_int| {
+            libc::pid_t::try_from(pid).is_ok_and(|pid| unsafe { libc::kill(pid, signal) } == 0)
+        };
+        // Held still while its children are listed, so it cannot start another meanwhile.
+        signal(child.id(), libc::SIGSTOP);
+        let listed = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=,ppid="])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
+        let mut running = descendants(&listed, child.id());
+        for &pid in &running {
+            signal(pid, libc::SIGTERM);
+        }
+        signal(child.id(), libc::SIGTERM);
+        signal(child.id(), libc::SIGCONT);
+        let asked = Instant::now();
+        loop {
+            let exited = matches!(child.try_wait(), Ok(Some(_)));
+            // Signal 0 only asks whether the process is there.
+            running.retain(|&pid| signal(pid, 0));
+            if exited && running.is_empty() {
+                return;
+            }
+            if asked.elapsed() >= STOP_GRACE {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for &pid in &running {
+            signal(pid, libc::SIGKILL);
+        }
+        // Sends nothing if `child` was reaped above: its id may be another program's by now.
+        let _ = child.kill();
+        let _ = child.wait();
+        // A kill takes a moment to land.
+        let killed = Instant::now();
+        while running.iter().any(|&pid| signal(pid, 0)) && killed.elapsed() < STOP_GRACE {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    #[cfg(not(unix))]
+    stop(child);
+}
+
+/// The processes `root` started, and those they started, in a `ps` listing of each
+/// process's id and its parent's.
+#[cfg(unix)]
+fn descendants(listed: &str, root: u32) -> Vec<u32> {
+    let pairs: Vec<(u32, u32)> = listed
+        .lines()
+        .filter_map(|line| {
+            let mut ids = line.split_whitespace().map(str::parse::<u32>);
+            Some((ids.next()?.ok()?, ids.next()?.ok()?))
+        })
+        .collect();
+    let mut found = vec![root];
+    let mut at = 0;
+    while let Some(&parent) = found.get(at) {
+        for &(pid, ppid) in &pairs {
+            if ppid == parent && !found.contains(&pid) {
+                found.push(pid);
+            }
+        }
+        at += 1;
+    }
+    found.split_off(1)
+}
+
+#[cfg(all(test, unix))]
+mod descendants_tests {
+    use super::descendants;
+
+    #[test]
+    fn a_process_and_all_it_started_are_found_and_no_other() {
+        // 30 is listed before its parent, 20; 50 is another program's; 10 is its own parent.
+        let listed = "  30 20\n10 10\n 20 10\n50 1\n40 30\nnot a line\n60 5\n";
+        assert_eq!(descendants(listed, 10), [20, 30, 40]);
+        assert_eq!(descendants(listed, 40), [0u32; 0]);
+        assert_eq!(descendants("", 10), [0u32; 0]);
+    }
+
+    /// Start `script` in `sh`, and wait until it has printed a line to say it is ready.
+    #[cfg(unix)]
+    fn started(script: &str) -> std::process::Child {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", script])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "ready\n");
+        child
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_with_no_children_that_ignores_the_request_is_killed() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = started("trap '' TERM; echo ready; exec sleep 30");
+        super::stop_with_descendants(&mut child);
+        let status = child.try_wait().unwrap().expect("still running");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_heeds_the_request_is_left_to_finish() {
+        let mut child =
+            started("trap 'sleep 0.3; exit 7' TERM; echo ready; while :; do sleep 0.05; done");
+        let asked = std::time::Instant::now();
+        super::stop_with_descendants(&mut child);
+        assert!(
+            asked.elapsed() < super::STOP_GRACE,
+            "waited on after it exited"
+        );
+        let status = child.try_wait().unwrap().expect("still running");
+        assert_eq!(status.code(), Some(7));
+    }
+}
+
 /// Stop a timed-out `child` and reap it. It is asked first (SIGTERM), so `arc shell` can
 /// stop the programs its line started, which a kill of the shell alone would leave
 /// running; whatever has not exited after [`STOP_GRACE`] is killed.
@@ -1043,6 +1179,24 @@ pub(crate) fn wait_with_timeout(
     child: &mut std::process::Child,
     timeout: Option<Duration>,
     step_name: &str,
+) -> Result<std::process::ExitStatus> {
+    wait_or_stop(child, timeout, step_name, stop)
+}
+
+/// [`wait_with_timeout`], stopping whatever the child started as well.
+pub(crate) fn wait_with_timeout_on_all(
+    child: &mut std::process::Child,
+    timeout: Option<Duration>,
+    step_name: &str,
+) -> Result<std::process::ExitStatus> {
+    wait_or_stop(child, timeout, step_name, stop_with_descendants)
+}
+
+fn wait_or_stop(
+    child: &mut std::process::Child,
+    timeout: Option<Duration>,
+    step_name: &str,
+    stop: fn(&mut std::process::Child),
 ) -> Result<std::process::ExitStatus> {
     let Some(deadline_duration) = timeout else {
         // No timeout — wait normally.

@@ -11,6 +11,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **Two new operators run a script the Protocol carries, as `uv@1` does for Python: `bun@1` for JavaScript and TypeScript, and `uvr@1` for R.** The step pins the script by its SHA-256 and each npm or CRAN package to an exact version, and `uvr@1` also pins the version of R, which [uvr](https://github.com/nbafrank/uvr) downloads when it is missing. A script whose digest has changed is refused before anything starts. A `bun@1` script does not see the Protocol's `.env` or `bunfig.toml`, and a package it imports without declaring is not fetched. A step takes `secrets:` as a `uv@1` step does. They need Bun 1.3.3 and uvr 0.4.8 or later.
 - **arc splits names, phone numbers and addresses into columns, and matches names to a reference service.** One SQL operation and three operators:
   - **`parse-address`** splits United States addresses into street number, street name, unit, city, state, ZIP code and nine other parts, with DuckDB's `us_address_standardizer` extension.
   - **`parse_international_address@1`** splits addresses from any country with libpostal. Its model is the first downloaded asset pack arc offers: 763 MB to download and 1.9 GB on disk, fetched once for the machine, and `arc run --preflight-assets` says so before anything starts.

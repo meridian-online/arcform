@@ -42,6 +42,7 @@ mod opendal_put;
 #[cfg(debug_assertions)]
 mod pack_probe;
 mod parse_international_address;
+pub(crate) mod pinned_script;
 mod reconcile;
 mod standardise_contact;
 // Only its test reads it: the generated README sections are checked, not built.
@@ -385,6 +386,8 @@ static DLT: Dlt = Dlt;
 static UMAP_PROJECT: UmapProject = UmapProject;
 static TEXT_EMBED: TextEmbed = TextEmbed;
 static UV: Uv = Uv;
+static BUN: pinned_script::Bun = pinned_script::Bun;
+static UVR: pinned_script::Uvr = pinned_script::Uvr;
 static DUCKLAKE_PUBLISH: ducklake_publish::DucklakePublish = ducklake_publish::DucklakePublish;
 static DUCKLAKE_WRITE: ducklake_write::DucklakeWrite = ducklake_write::DucklakeWrite;
 static LAKE_DESCRIPTOR: lake_descriptor::LakeDescriptor = lake_descriptor::LakeDescriptor;
@@ -425,6 +428,8 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &UMAP_PROJECT,
         &TEXT_EMBED,
         &UV,
+        &BUN,
+        &UVR,
         &DUCKLAKE_PUBLISH,
         &HTTP_FETCH,
         &HTML_LINK_DISCOVER,
@@ -679,6 +684,8 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         }
         "archive_extract"
         | "uv"
+        | "bun"
+        | "uvr"
         | "convert_charset"
         | "encrypt_column"
         | "standardise_contact"
@@ -1036,6 +1043,29 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "produces": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step writes. Required and non-empty, so a step downstream of this one can go stale in turn." }
             }),
             &["script", "sha256", "reads", "produces"],
+        ),
+        "bun" => object(
+            json!({
+                "script": { "type": "string", "pattern": "\\.(js|mjs|cjs|jsx|ts|mts|cts|tsx)$", "description": "The JavaScript or TypeScript file to run, relative to the protocol directory. The Protocol carries it; this operator never fetches one. Bun runs a copy of this one file, in a temporary directory, so an import of another file beside it is not found: bundle such a script into one file first." },
+                "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "The script's SHA-256, lowercase hex. Checked against the bytes on disk before Bun is started. Editing the script is therefore a manifest edit too; the refusal prints the digest it found." },
+                "deps": { "type": "array", "items": { "type": "string", "pattern": "^(@[A-Za-z0-9][A-Za-z0-9._-]*/)?[A-Za-z0-9][A-Za-z0-9._-]*@[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$" }, "description": "npm packages, each pinned `name@version`. A range, a tag or an address is refused at manifest load, since any of them can install different code later. The packages these need in turn are not pinned: list one here to fix the version the script imports. A package the script imports and this leaves out is not installed." },
+                "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments passed to the script, verbatim and in order." },
+                "reads": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step consumes. Required and non-empty — this is what puts the step in the asset graph, so a changed input marks it stale instead of being silently skipped. Names follow the same rule as a manifest `depends_on:`: a trailing separator is a directory, a glob metacharacter is a pattern." },
+                "produces": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step writes. Required and non-empty, so a step downstream of this one can go stale in turn." }
+            }),
+            &["script", "sha256", "reads", "produces"],
+        ),
+        "uvr" => object(
+            json!({
+                "script": { "type": "string", "description": "The R script to run, relative to the protocol directory. The Protocol carries it; this operator never fetches one. It is UTF-8 text with no `# /// script` header of its own, since `r` and `deps` take that header's place. R runs a copy of this one file, in a temporary directory, with the protocol directory as its working directory." },
+                "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "The script's SHA-256, lowercase hex. Checked against the bytes on disk before uvr is started. Editing the script is therefore a manifest edit too; the refusal prints the digest it found." },
+                "r": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$", "description": "The exact R version to run, such as `4.5.1`. uvr downloads it the first time, unless UVR_R_DOWNLOADS is `never`." },
+                "deps": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9.]*[A-Za-z0-9]==[0-9]+([.-][0-9]+)+$" }, "description": "CRAN packages, each pinned `package==version`. A range, a Bioconductor package or a git address is refused at manifest load. The packages these need in turn are not pinned: list one here to pin it. A package the script loads and this leaves out is not found, even when the machine has it. An older version may have to be compiled, which needs the machine's build tools." },
+                "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments passed to the script, verbatim and in order; `commandArgs(trailingOnly = TRUE)` reads them." },
+                "reads": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step consumes. Required and non-empty — this is what puts the step in the asset graph, so a changed input marks it stale instead of being silently skipped. Names follow the same rule as a manifest `depends_on:`: a trailing separator is a directory, a glob metacharacter is a pattern." },
+                "produces": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step writes. Required and non-empty, so a step downstream of this one can go stale in turn." }
+            }),
+            &["script", "sha256", "r", "reads", "produces"],
         ),
         "ducklake_publish" => object(
             json!({
@@ -2461,6 +2491,71 @@ const DESCRIBED: &[Described] = &[
         sources: &[],
     },
     Described {
+        name: "bun",
+        stage: crate::words::Stage::Shape,
+        explorer_facing: true,
+        summary: "Runs a JavaScript or TypeScript file pinned by its digest with Bun.",
+        wraps: &[Wraps {
+            id: "bun",
+            name: "Bun",
+            url: "https://bun.com/docs",
+            use_: "Installs the pinned npm packages and runs the script with them.",
+        }],
+        example: r#"- name: summarise
+  op: bun@1
+  with:
+    script: scripts/summarise.ts
+    sha256: 9f2c4e8b1a7d3f6e0c5b8a2d4f1e7c9b3a6d0f8e2c5b7a1d4f9e3c6b0a8d2f5e
+    deps: ["d3-array@3.2.4"]
+    reads: [build/breweries.json]
+    produces: [build/summary.json]
+"#,
+        reads: &[role(
+            "reads",
+            "any",
+            "What the script consumes, each name's kind read from how it is written.",
+        )],
+        writes: &[role(
+            "produces",
+            "any",
+            "What the script writes, each name's kind read from how it is written.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "uvr",
+        stage: crate::words::Stage::Shape,
+        explorer_facing: true,
+        summary: "Runs an R script pinned by its digest with uvr.",
+        wraps: &[Wraps {
+            id: "uvr",
+            name: "uvr",
+            url: "https://github.com/nbafrank/uvr",
+            use_: "Installs the pinned R and CRAN packages, and runs the script with them as a separate program.",
+        }],
+        example: r#"- name: summarise
+  op: uvr@1
+  with:
+    script: scripts/summarise.R
+    sha256: 9f2c4e8b1a7d3f6e0c5b8a2d4f1e7c9b3a6d0f8e2c5b7a1d4f9e3c6b0a8d2f5e
+    r: "4.5.1"
+    deps: ["jsonlite==2.0.0"]
+    reads: [build/breweries.json]
+    produces: [build/summary.json]
+"#,
+        reads: &[role(
+            "reads",
+            "any",
+            "What the script consumes, each name's kind read from how it is written.",
+        )],
+        writes: &[role(
+            "produces",
+            "any",
+            "What the script writes, each name's kind read from how it is written.",
+        )],
+        sources: &[],
+    },
+    Described {
         name: "ducklake_publish",
         stage: crate::words::Stage::Publish,
         explorer_facing: true,
@@ -3711,6 +3806,8 @@ mod with_schema_tests {
             "umap_project" => configuration_fields::<UmapProjectConfig>(),
             "text_embed" => configuration_fields::<TextEmbedConfig>(),
             "uv" => configuration_fields::<UvConfig>(),
+            "bun" => configuration_fields::<pinned_script::BunConfig>(),
+            "uvr" => configuration_fields::<pinned_script::UvrConfig>(),
             "ducklake_publish" => configuration_fields::<ducklake_publish::DucklakePublishConfig>(),
             "ducklake_write" => configuration_fields::<ducklake_write::DucklakeWriteConfig>(),
             "lake_descriptor" => configuration_fields::<lake_descriptor::LakeDescriptorConfig>(),
@@ -3985,6 +4082,10 @@ mod with_schema_tests {
                     format!("./probe_{key}"),
                     format!("probe_{key}.zip"),
                     format!("probe_{key}.dta"),
+                    format!("probe_{key}.ts"),
+                    format!("probe_{key}@1.0.0"),
+                    format!("probe.{}==1.0", key.replace('_', ".")),
+                    "4.5.1".to_string(),
                 ];
                 let Some(pattern) = prop["pattern"].as_str() else {
                     return json!(candidates[0]);
@@ -6282,6 +6383,8 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "umap_project" => read_as::<UmapProjectConfig>(with),
             "text_embed" => read_as::<TextEmbedConfig>(with),
             "uv" => read_as::<UvConfig>(with),
+            "bun" => read_as::<pinned_script::BunConfig>(with),
+            "uvr" => read_as::<pinned_script::UvrConfig>(with),
             "ducklake_publish" => read_as::<ducklake_publish::DucklakePublishConfig>(with),
             "ducklake_write" => read_as::<ducklake_write::DucklakeWriteConfig>(with),
             "lake_descriptor" => read_as::<lake_descriptor::LakeDescriptorConfig>(with),
@@ -6415,9 +6518,9 @@ ap.add_argument("--nowhere", default=NOWHERE)
     /// primary key as `primary_key`, and no `FINETYPE_DUCKDB_EXT` is set.
     fn plan_of(op: &str, with: &Json, dir: &Path) -> std::result::Result<Json, String> {
         let mut with = with.clone();
-        if op == "uv" {
+        if pinned_script::runs_a_carried_script(op) {
             // The argv is built only once the script's bytes match the pin.
-            let script = dir.join(with["script"].as_str().expect("uv names its script"));
+            let script = dir.join(with["script"].as_str().expect("the step names its script"));
             std::fs::write(&script, b"print('probe')\n").expect("write the probe script");
             with["sha256"] = json!(crate::state::content_hash(b"print('probe')\n"));
         }
@@ -6533,6 +6636,8 @@ ap.add_argument("--nowhere", default=NOWHERE)
                 let cfg = UvConfig::parse(&with).map_err(refused)?;
                 json!({ "argv": uv_invocation(&cfg, dir).map_err(refused)? })
             }
+            "bun" => pinned_script::bun_plan(&with, dir).map_err(refused)?,
+            "uvr" => pinned_script::uvr_plan(&with, dir).map_err(refused)?,
             "ducklake_publish" => ducklake_publish::plan(&with, dir, lookup).map_err(refused)?,
             "ducklake_write" => {
                 ducklake_write::plan(&with, dir, &["primary_key".to_string()], lookup)
@@ -6931,6 +7036,19 @@ fn run_process(
     mode: OutputMode,
     name: &str,
 ) -> Result<StepOutput> {
+    run_process_within(program, args, ctx, ctx.timeout, mode, name)
+}
+
+/// [`run_process`] with a timeout of its own, for an operator that starts more than one
+/// program within the step's.
+fn run_process_within(
+    program: &str,
+    args: &[String],
+    ctx: &OpContext,
+    timeout: Option<Duration>,
+    mode: OutputMode,
+    name: &str,
+) -> Result<StepOutput> {
     use std::process::{Command, Stdio};
 
     let mut cmd = Command::new(program);
@@ -6964,7 +7082,13 @@ fn run_process(
             let scrubbed_stdout = active_scrubber
                 .map(|s| crate::secrets::ScrubbedStdout::start(&mut child, s.clone()));
             let stderr = crate::engine::StderrTail::start_scrubbed(&mut child, active_scrubber);
-            let status = crate::engine::wait_with_timeout(&mut child, ctx.timeout, name)?;
+            // uvr runs R as a child and does not pass a signal on to it.
+            let wait = if program == "uvr" {
+                crate::engine::wait_with_timeout_on_all
+            } else {
+                crate::engine::wait_with_timeout
+            };
+            let status = wait(&mut child, timeout, name)?;
             if !status.success() {
                 if let Some(out) = scrubbed_stdout {
                     out.wait(crate::engine::STDERR_GRACE);
@@ -13234,57 +13358,18 @@ impl UvConfig {
             .map_err(|e| Error::ManifestValidation(format!("uv: invalid `with:` config: {}", e)))
     }
 
+    fn declared(&self) -> pinned_script::CarriedScript<'_> {
+        pinned_script::CarriedScript {
+            op: "uv",
+            script: &self.script,
+            sha256: &self.sha256,
+            reads: &self.reads,
+            produces: &self.produces,
+        }
+    }
+
     fn validate(&self) -> Result<()> {
-        if self.script.trim().is_empty() {
-            return Err(Error::ManifestValidation(
-                "uv: `script:` is blank — it names the Python file this step runs, \
-                 relative to the protocol directory."
-                    .to_string(),
-            ));
-        }
-        // The two declarations that make this an operator rather than a `command:`.
-        // Absent and empty are refused identically because they cost the same thing:
-        // a step with no edges is a graph island either way.
-        for (field, values, what) in [
-            (
-                "reads",
-                &self.reads,
-                "what it consumes, so a changed input marks it stale",
-            ),
-            (
-                "produces",
-                &self.produces,
-                "what it writes, so a step downstream of it can go stale in turn",
-            ),
-        ] {
-            if values.iter().all(|v| v.trim().is_empty()) {
-                return Err(Error::ManifestValidation(format!(
-                    "uv: `{}:` declares nothing. A `uv@1` step must name {} — that \
-                     declaration is what puts it in the asset graph, and a Python \
-                     step the graph cannot see is the defect this operator exists to \
-                     close. Use `command:` if you genuinely want a step nothing \
-                     tracks.",
-                    field, what
-                )));
-            }
-        }
-        let d = self.sha256.trim();
-        if d.len() != 64 || !d.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(Error::ManifestValidation(format!(
-                "uv: `sha256:` must be 64 hex characters — the SHA-256 of {}. Got \
-                 {} character(s). `shasum -a 256 {}` prints it.",
-                self.script,
-                d.len(),
-                self.script
-            )));
-        }
-        if d.chars().any(|c| c.is_ascii_uppercase()) {
-            return Err(Error::ManifestValidation(format!(
-                "uv: `sha256:` is compared as text against a lowercase hex digest, so \
-                 write it lowercase: {}",
-                d.to_ascii_lowercase()
-            )));
-        }
+        self.declared().validate()?;
         for dep in &self.deps {
             if let Some(why) = unpinned_dependency(dep) {
                 return Err(Error::ManifestValidation(format!(
@@ -13327,36 +13412,7 @@ fn uv_op_args(script: &str, deps: &[String], args: &[String]) -> Vec<String> {
 /// thing.
 fn uv_invocation(cfg: &UvConfig, dir: &Path) -> Result<Vec<String>> {
     let script = dir.join(cfg.script.trim());
-    let bytes = std::fs::read(&script).map_err(|e| Error::StepExecution {
-        step: "uv".to_string(),
-        source: std::io::Error::new(
-            e.kind(),
-            format!(
-                "the script {} is not readable at {}: {}. `uv@1` runs a file the \
-                 Protocol carries; it does not fetch one.",
-                cfg.script,
-                script.display(),
-                e
-            ),
-        ),
-    })?;
-    let found = crate::state::content_hash(&bytes);
-    let expected = cfg.sha256.trim().to_ascii_lowercase();
-    if found != expected {
-        return Err(Error::StepExecution {
-            step: "uv".to_string(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "the script {} does not match the digest this step pins.\n  \
-                     expected  {}\n  found     {}\nA `uv@1` step addresses exact \
-                     bytes, so editing the script is a manifest edit as well. If the \
-                     new bytes are the ones you want, set `sha256: {}`.",
-                    cfg.script, expected, found, found
-                ),
-            ),
-        });
-    }
+    let bytes = cfg.declared().pinned_bytes(dir)?;
     // EVERY DEPENDENCY REACHING `uv` IS PINNED, WHEREVER IT IS DECLARED. The digest
     // above secures the script's bytes; it says nothing about what those bytes ask
     // `uv` to fetch. `uv run --script` reads the file's own PEP 723 header and
@@ -13409,25 +13465,7 @@ impl Operator for Uv {
     fn assets(&self, with: &Value) -> Result<OpAssets> {
         let cfg = UvConfig::parse(with)?;
         cfg.validate()?;
-        let mut assets = OpAssets::default();
-        // `default_kind_for_declared_name` and nothing else. These are strings a
-        // human wrote with no parser behind them — the one declaration site that
-        // function exists for — so the rule that reads a trailing separator and a
-        // glob metacharacter is the rule that applies here too.
-        for name in cfg.reads.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
-            let kind = crate::asset_kind::default_kind_for_declared_name(name);
-            assets.record_reads(name.to_string(), kind);
-        }
-        for name in cfg
-            .produces
-            .iter()
-            .map(|n| n.trim())
-            .filter(|n| !n.is_empty())
-        {
-            let kind = crate::asset_kind::default_kind_for_declared_name(name);
-            assets.record_produces(name.to_string(), kind);
-        }
-        Ok(assets)
+        Ok(cfg.declared().assets())
     }
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {

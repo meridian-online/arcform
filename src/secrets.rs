@@ -903,8 +903,8 @@ pub(crate) fn validate_sql_step_secrets(
 ///
 /// - On `sql:`, `check:`, and `measure:` steps (and SQL hooks): every entry must match a
 ///   declared top-level `manifest.secrets` key.
-/// - On `command:` steps (and command hooks) and `op: uv@1` steps: every entry must be a
-///   valid environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`).
+/// - On `command:` steps (and command hooks) and `uv@1`, `bun@1` and `uvr@1` steps:
+///   every entry must be a valid environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`).
 /// - On every other `op:` step: `step.secrets` is refused (typed operators declare secrets
 ///   through their `with:` block).
 pub(crate) fn validate_step_secrets(
@@ -920,12 +920,12 @@ pub(crate) fn validate_step_secrets(
         return validate_sql_step_secrets(context, &step.secrets, manifest_secrets);
     }
 
-    let is_uv_op = step
-        .op
-        .as_deref()
-        .is_some_and(|op_ref| crate::operator::resolve(op_ref).is_ok_and(|op| op.name() == "uv"));
+    let runs_a_script = step.op.as_deref().is_some_and(|op_ref| {
+        crate::operator::resolve(op_ref)
+            .is_ok_and(|op| crate::operator::pinned_script::runs_a_carried_script(op.name()))
+    });
 
-    if step.command.is_some() || is_uv_op {
+    if step.command.is_some() || runs_a_script {
         let mut seen = BTreeSet::new();
         for (idx, entry) in step.secrets.iter().enumerate() {
             if !is_env_var_name(entry) {
@@ -3045,7 +3045,7 @@ secrets:
 
     #[test]
     fn manifest_refuses_step_secrets_on_typed_operators_and_unknown_sql_secrets() {
-        // Typed operator other than uv@1 refuses step.secrets.
+        // Typed operator other than uv@1, bun@1 and uvr@1 refuses step.secrets.
         let typed_op = r#"
 name: typed_op_secret
 steps:

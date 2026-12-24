@@ -1292,7 +1292,12 @@ mod tests {
         .unwrap();
         let test = test_with(&[], &[("t", "DELETE FROM t WHERE k::text ~ '^1';")]);
         let planned = test_reading::with(
-            |_| panic!("a step of another engine must not be read by DuckDB"),
+            |sql| {
+                panic!(
+                    "a step of another engine must not be read by DuckDB: {sql:?}\n{}",
+                    std::backtrace::Backtrace::force_capture()
+                )
+            },
             || {
                 let graph = AssetGraph::build(&manifest, dir.path());
                 plan_test(&manifest, &graph, dir.path(), &test)
