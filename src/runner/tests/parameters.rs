@@ -533,8 +533,16 @@ fn test_param_strip_sql_comments_reads_strings_as_duckdb_does() {
     for sql in [
         "SELECT 1 AS a,\u{a0}$$--$$ AS l, getenv('ARC_PARAM_YEAR')",
         "SELECT 1 AS a,\u{a0}E'\\' --' AS l, getenv('ARC_PARAM_YEAR')",
+        "SELECT 1 AS a\u{a0}, b\u{a0}$$--$$ AS l, getenv('ARC_PARAM_YEAR')",
     ] {
-        assert_eq!(strip_sql_comments(sql), sql.replace('\u{a0}', " "));
+        assert_eq!(strip_sql_comments(sql), sql);
+    }
+    // An apostrophe in a comment before it opens no string.
+    for sql in [
+        "/* Don't edit */\nSELECT\u{a0}$$--$$ AS l, getenv('ARC_PARAM_YEAR');",
+        "SELECT 1 /* don't */;\nSELECT\u{a0}$$--$$ AS l, getenv('ARC_PARAM_YEAR');",
+    ] {
+        assert!(strip_sql_comments(sql).contains("ARC_PARAM_YEAR"), "{sql}");
     }
 
     // A `$` inside a name or a numbered parameter opens no string, and a backslash

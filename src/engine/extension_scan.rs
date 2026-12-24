@@ -593,7 +593,7 @@ pub(crate) fn cli_batches_mapped(bytes: &[u8]) -> Vec<CliBatch> {
 /// The length of the unicode space DuckDB's parser replaces with a space at the start of
 /// `q`, if one is there: U+00A0, U+2000 to U+200B, U+202F, U+205F, U+2060, U+3000, and
 /// U+FEFF, the byte-order mark some editors write at the start of a file.
-fn unicode_space_len(q: &[u8]) -> Option<usize> {
+pub(crate) fn unicode_space_len(q: &[u8]) -> Option<usize> {
     match q {
         [0xC2, 0xA0, ..] => Some(2),
         [0xE2, 0x80, 0x80..=0x8B | 0xAF, ..]

@@ -4281,16 +4281,21 @@ pub(crate) fn check_secrets(
 /// (`E'...'`) strings included, so a comment naming `ARC_PARAM_*` does not make a step
 /// depend on that parameter and a comment marker inside a string hides nothing after it.
 fn strip_sql_comments(sql: &str) -> String {
-    // DuckDB reads a no-break space, or another unicode space, as a space, not as part of
-    // the name or string after it.
-    let spaced = crate::engine::strip_unicode_spaces(sql.as_bytes());
-    let bytes = spaced.as_slice();
+    let bytes = sql.as_bytes();
+    // DuckDB reads a no-break space, or another unicode space, as a space, so it ends a
+    // name and is no part of the string after it.
+    let unicode_space = |i: usize| crate::engine::unicode_space_len(&bytes[i..]);
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     // Whether the quote at `i` follows the `E` of an escape string.
     let mut escapes = false;
     while i < bytes.len() {
         let backslash_escapes = std::mem::take(&mut escapes);
+        if let Some(len) = unicode_space(i) {
+            out.extend_from_slice(&bytes[i..i + len]);
+            i += len;
+            continue;
+        }
         match bytes[i] {
             // A name or a keyword, read whole: a `$` inside one opens no string.
             b if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 => {
@@ -4298,7 +4303,7 @@ fn strip_sql_comments(sql: &str) -> String {
                 while i < bytes.len()
                     && (bytes[i].is_ascii_alphanumeric()
                         || matches!(bytes[i], b'_' | b'$')
-                        || bytes[i] >= 0x80)
+                        || bytes[i] >= 0x80 && unicode_space(i).is_none())
                 {
                     i += 1;
                 }
