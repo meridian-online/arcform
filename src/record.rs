@@ -81,14 +81,16 @@ mod model_ops;
 mod reader_ops;
 mod row_ops;
 mod sink_ops;
+mod spatial_ops;
 mod table_ops;
 
-// The probes of `arguments` that the operation modules share, which reach them through
-// their `use super::*`.
+// What the operation modules share of `arguments` and `join_ops`, which reaches them
+// through their `use super::*`.
 use arguments::{
     SELECT_LIST, SENTINEL, ends_no_statement, is_constant, one_value_per_row, probe_items,
     probe_order_alone, probe_partition_in_window,
 };
+use join_ops::{join_prefix, validate_prefix};
 
 /// The one-line header every generated model file opens with. The text after
 /// the marker is the caller's provenance note — which tool wrote the file and
@@ -1180,6 +1182,16 @@ const CATALOGUE: &[Operation] = &[
     format_ops::WRITE_HTML_TABLE_OP,
     format_ops::WRITE_FEED_OP,
     format_ops::WRITE_MAP_OP,
+    spatial_ops::MAKE_GEOMETRY_OP,
+    spatial_ops::MEASURE_GEOMETRY_OP,
+    spatial_ops::BUFFER_GEOMETRY_OP,
+    spatial_ops::TRANSFORM_GEOMETRY_OP,
+    spatial_ops::OVERLAY_GEOMETRY_OP,
+    spatial_ops::TEST_GEOMETRY_RELATION_OP,
+    spatial_ops::GEOCODE_ADDRESS_OP,
+    spatial_ops::GRID_CELL_OP,
+    spatial_ops::ROUTE_NETWORK_OP,
+    spatial_ops::JOIN_SPATIAL_OP,
 ];
 
 /// The [`DIRECTIONS`] an order offers, as an `x-directions` annotation lists them:

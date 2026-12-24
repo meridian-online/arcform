@@ -621,7 +621,7 @@ pub(super) fn join_tables_sql(recording: &Recording) -> String {
 /// pattern reads as one `\`, and its `'` doubled. A given prefix holding a
 /// `\` is refused by [`join_tables_checks`] rather than escaped, so a prefix
 /// reads the same in the arguments and in the step.
-fn join_prefix(given: Option<&serde_json::Value>, other: &str) -> String {
+pub(super) fn join_prefix(given: Option<&serde_json::Value>, other: &str) -> String {
     match given.and_then(serde_json::Value::as_str) {
         Some(prefix) => prefix.replace('\'', "''"),
         None => format!("{other}_")
