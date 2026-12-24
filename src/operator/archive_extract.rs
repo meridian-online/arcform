@@ -17,7 +17,6 @@
 //! (→ runtime failure); `deflate-flate2` wires flate2 (already an arcform dep).
 //! Dropping defaults avoids pulling the bzip2/zstd/aes C backends.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -26,7 +25,7 @@ use serde_yaml::Value;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 
-use super::{OpAssets, OpContext, Operator, archive_stream, fetch_failed, resolve};
+use super::{OpAssets, OpContext, Operator, archive_stream, fetch_failed};
 
 pub(super) struct ArchiveExtract;
 

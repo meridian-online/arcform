@@ -25,7 +25,7 @@ pub(super) enum HeaderSecret {
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Debug, Clone, PartialEq, Eq))]
 #[serde(deny_unknown_fields)]
-struct HeaderSecretDetail {
+pub(super) struct HeaderSecretDetail {
     env: String,
     #[serde(default)]
     prefix: Option<String>,

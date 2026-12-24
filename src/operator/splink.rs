@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 
 use super::packaged_script::{materialize_frozen_script, uv_run_args};
 use super::process::{OutputMode, run_process};
-use super::{OpAssets, OpContext, Operator, role};
+use super::{OpAssets, OpContext, Operator};
 
 /// The splink script, pinned into the binary. `@1` == these exact bytes.
 const SPLINK_PY: &str = include_str!("../../operators/splink/splink.py");

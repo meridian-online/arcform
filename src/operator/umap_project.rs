@@ -215,7 +215,7 @@ impl UmapProjectConfig {
     ///
     /// `ManifestValidation`, so the runner halts on it without a retry and `arc run`
     /// exits 1, as it does for a `neighbors:` below 2.
-    fn refuse_neighbors_past_the_input(&self, dir: &Path) -> Result<()> {
+    pub(super) fn refuse_neighbors_past_the_input(&self, dir: &Path) -> Result<()> {
         let Some(asked) = self.neighbors else {
             return Ok(());
         };
