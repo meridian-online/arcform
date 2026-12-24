@@ -507,6 +507,15 @@ def cargo_test_commands(text):
     return cmds
 
 
+def broken_run_lines(text):
+    """The lines of a workflow whose one-line `run:` holds a colon YAML reads as a
+    key, such as the filter in `run: cargo test tools uv_operator:: -- --ignored`.
+    GitHub cannot parse such a file, so it runs no job of it and no check fails."""
+    return [n for n, line in enumerate(text.splitlines(), 1)
+            if (m := re.match(r"\s*(?:- )?run:\s+([^|>\"'\s].*)$", line))
+            and re.search(r":(?:\s|$)", m.group(1).split(" #", 1)[0])]
+
+
 def feature_names(value):
     """The features one --features value names, `pkg/feat` taken as feat."""
     return [w.rsplit("/", 1)[-1] for w in re.split(r"[,\s]+", value) if w]
@@ -724,8 +733,11 @@ def main():
         feature_table = manifest.get("features", {})
         workflows = sorted((root / ".github" / "workflows").glob("*.y*ml"))
         commands = []
+        broken_runs = []
         for wf in workflows:
-            for args in cargo_test_commands(wf.read_text(encoding="utf-8")):
+            text = wf.read_text(encoding="utf-8")
+            broken_runs += [f"{wf.relative_to(root).as_posix()}:{n}" for n in broken_run_lines(text)]
+            for args in cargo_test_commands(text):
                 cmd = parse_cargo_test(args)
                 cmd["on"] = enabled_features(cmd, feature_table)
                 cmd["workflow"], cmd["args"] = wf.relative_to(root).as_posix(), args
@@ -765,6 +777,8 @@ def main():
         return out
 
     problems = []
+    problems += [f"{at}: a colon in this one-line `run:` makes the workflow invalid YAML, so GitHub runs "
+                 "none of it: put the command on its own line under `run: |`" for at in broken_runs]
     for rel in roots:
         if not (root / rel).is_file():
             problems.append(f"Cargo.toml: the test target {roots[rel][0]} names {rel}, which is not there")

@@ -429,7 +429,8 @@ jobs:
         uses: astral-sh/setup-uv@v5
 
       - name: test (uv operator, including the test that needs a real uv)
-        run: cargo test --workspace --test tools uv_operator:: -- --include-ignored
+        run: |
+          cargo test --workspace --test tools uv_operator:: -- --include-ignored
 
       # `bun@1` and `uvr@1`, the same operator for JavaScript and R. Their tests that need
       # the real programs show what only those can: that the pinned packages, and for uvr
@@ -455,7 +456,8 @@ jobs:
           echo "$HOME/uvr" >> "$GITHUB_PATH"
 
       - name: test (bun and uvr operators, on the real programs)
-        run: cargo test --workspace --test tools script_operators:: -- --include-ignored
+        run: |
+          cargo test --workspace --test tools script_operators:: -- --include-ignored
 
       # `umap_project --fit` end to end, and it has to be here rather than in the
       # `operators` job because it runs a real projection: UMAP, numpy and DuckDB under
@@ -511,16 +513,19 @@ jobs:
       # temp directory and run by `uv`, which is where a script named for its package
       # once imported itself.
       - name: splink through arc
-        run: cargo test --workspace --test tools splink:: -- --include-ignored
+        run: |
+          cargo test --workspace --test tools splink:: -- --include-ignored
 
       # `ydf@1` driven through `arc run`, from the script materialised in the temp
       # directory, where a script named for its package would import itself.
       - name: ydf through arc
-        run: cargo test --workspace --test tools ydf:: -- --include-ignored
+        run: |
+          cargo test --workspace --test tools ydf:: -- --include-ignored
 
       # `statsforecast@1` and `surprise@1` driven through `arc run`, for the same reason.
       - name: statsforecast and surprise through arc
-        run: cargo test --workspace --test tools statsforecast_surprise:: -- --include-ignored
+        run: |
+          cargo test --workspace --test tools statsforecast_surprise:: -- --include-ignored
 
       # `frictionless_validate@1` end to end: real Frictionless validation under `uv`
       # (both standalone and driven through `arc run`).
@@ -528,14 +533,16 @@ jobs:
         run: uv run operators/frictionless_validate/test_frictionless_validate_e2e.py
 
       - name: frictionless_validate through arc
-        run: cargo test --workspace --test tools frictionless_validate:: -- --include-ignored
+        run: |
+          cargo test --workspace --test tools frictionless_validate:: -- --include-ignored
 
       # `umap_project` driven through `arc run`: real projections under `uv`, whose
       # umap-learn set the persisted-fit step above has already resolved. Its tests
       # are #[ignore]d so a machine without `uv` reports them as ignored rather than
       # as passes; this step is where they run.
       - name: umap_project through arc
-        run: cargo test --workspace --test tools umap_project:: -- --include-ignored
+        run: |
+          cargo test --workspace --test tools umap_project:: -- --include-ignored
 
       # tests/text_embed.rs and tests/text_embed_parity.rs carry #[ignore]d tests that
       # need a built subtoken extension, which this runner does not stage — and,
@@ -688,7 +695,8 @@ jobs:
           path: ${{ env.ARCFORM_ASSETS_DIR }}
           key: libpostal-pack-${{ hashFiles('src/local_assets/catalogue.rs') }}
       - name: test (addresses from several countries)
-        run: cargo test --workspace --features libpostal --test tools names_and_addresses:: -- --include-ignored
+        run: |
+          cargo test --workspace --features libpostal --test tools names_and_addresses:: -- --include-ignored
 
   # What crates.io would receive, checked on every pull request so a packaging fault
   # shows before a tag. arcform is published as `arcform`, and every dependency of it

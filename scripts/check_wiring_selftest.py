@@ -223,6 +223,9 @@ expect("a grouped file that sets an environment variable is refused", code, out,
 code, out = run(**{"tests__uv_operator.rs": INTEGRATION.replace(
     "fn a_uv_step_runs() {}", "fn a_uv_step_runs() { unsafe { std::env::set_var(\"A\", \"b\") } }")})
 expect("a file with a target of its own may set one", code, out, 0)
+code, out = grouped(**{"DOTgithub__workflows__more.yml": "jobs:\n  a:\n    steps:\n"
+                       "      - run: cargo test --test tools uv_operator:: -- --include-ignored\n"})
+expect("a filter's colon in a one-line run: is refused", code, out, 1, "more.yml:4", "invalid YAML")
 code, out = grouped(**{"tests__tools.rs": None})
 expect("a target whose root is missing is refused", code, out, 1, "tests/tools.rs", "not there")
 
