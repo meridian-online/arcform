@@ -132,12 +132,27 @@ ready() {
   esac >/dev/null 2>&1
 }
 
+# Whether the MongoDB container stopped because its port was taken (exit code 48). Its image
+# makes the user on a temporary server, then starts the real one on the same port, which can
+# happen before the temporary one has let go of it. Started again, the container finds the
+# user made and goes straight to the real server.
+port_taken() {
+  [ "$1" = mongodb ] &&
+    [ "$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' arc-test-mongodb 2>/dev/null)" = "exited 48" ]
+}
+
 bring_up() {
   current "$1" || start "$1" || return 1
+  restarted=
   deadline=$(($(date +%s) + wait_seconds))
   until ready "$1"; do
     problem=
     if ! current "$1"; then
+      if [ -z "$restarted" ] && port_taken "$1"; then
+        restarted=yes
+        echo "test-services: $1 stopped because its port was still taken; starting it again" >&2
+        docker start "arc-test-$1" >/dev/null && continue
+      fi
       problem="stopped"
     elif [ "$(date +%s)" -ge "$deadline" ]; then
       problem="did not answer within ${wait_seconds}s"
