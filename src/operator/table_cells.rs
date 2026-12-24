@@ -93,8 +93,12 @@ pub(crate) fn check_fetch_dest(op: &str, field: &str, path: &str) -> Result<()> 
         .filter(|name| !matches!(*name, "" | "."))
         .collect::<Vec<_>>()
         .join("/");
-    let not_a_file = path.starts_with('/') || path.ends_with('/') || path.ends_with("/.");
-    check_relative_path(op, field, if not_a_file { path } else { &plain })
+    // Joining the names would hide these from the check: an address's `//` among them.
+    let as_given = crate::asset_kind::is_remote(path)
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.ends_with("/.");
+    check_relative_path(op, field, if as_given { path } else { &plain })
 }
 
 /// The file at `path` below `dir`, which the setting `field` names and the operator is

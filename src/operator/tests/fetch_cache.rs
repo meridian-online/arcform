@@ -309,12 +309,13 @@ fn a_poisoned_sidecar_cannot_make_a_second_protocol_delete_a_file() {
     )
     .unwrap();
 
-    // Its next run revalidates, gets a `304`, and keeps its bytes without seeding the
-    // shared store.
+    // Its next run finds that the sidecar does not describe the file, so it downloads the
+    // artifact again and files it under the digest of the bytes that came.
     fetch_with(first.path(), &url, Some(&cache), "").unwrap();
-    assert!(
-        !cache.holds(&url),
-        "a locator was filed under a key that is not a digest"
+    assert_eq!(
+        cache.lookup(&url).map(|filed| filed.sha256),
+        Some(payload_digest()),
+        "a locator was filed under a key that is not the artifact's digest"
     );
 
     // A second Protocol names the same URL. Its lookup is what used to evict.
