@@ -241,9 +241,10 @@ fn phone_parts(
 ///
 /// The crate looks this up from the digits after any leading zeros, though it checks the
 /// number is valid with them. An Italian landline starts with a zero, so it was valid and
-/// in no region. A number with leading zeros is looked up here with them first, by the
-/// crate's own rule: a region that has leading digits is told by those, and any other by
-/// having a kind of number the digits fit.
+/// in no region. Here every digit counts, by the crate's own rule: a region that has
+/// leading digits is told by those, and any other by having a kind of number the digits
+/// fit. Digits that fit no region, as in a number cut short, get the crate's own answer,
+/// which is the country where only one has the code.
 fn region_of(number: &phonenumber::PhoneNumber) -> Option<String> {
     use phonenumber::Type;
     const KINDS: [Type; 10] = [
@@ -258,27 +259,24 @@ fn region_of(number: &phonenumber::PhoneNumber) -> Option<String> {
         Type::Uan,
         Type::Voicemail,
     ];
-    let with_zeros = || {
-        let national = number.national().to_string();
-        let regions = phonenumber::metadata::DATABASE.by_code(&number.code().value())?;
-        let region = regions
-            .into_iter()
-            .find(|region| match region.leading_digits() {
-                Some(digits) => digits.find(&national).is_some_and(|m| m.start() == 0),
-                None => {
-                    let of = region.descriptors();
-                    let mut kinds = KINDS.into_iter().filter_map(|kind| of.get(kind));
-                    of.general().is_match(&national) && kinds.any(|kind| kind.is_match(&national))
-                }
-            })?;
-        region.id().parse::<phonenumber::country::Id>().ok()
-    };
-    let zeros = number.national().zeros() > 0;
-    zeros
-        .then(with_zeros)
-        .flatten()
+    let national = number.national().to_string();
+    let regions = phonenumber::metadata::DATABASE
+        .by_code(&number.code().value())
+        .unwrap_or_default();
+    let region = regions
+        .into_iter()
+        .find(|region| match region.leading_digits() {
+            Some(digits) => digits.find(&national).is_some_and(|m| m.start() == 0),
+            None => {
+                let of = region.descriptors();
+                let mut kinds = KINDS.into_iter().filter_map(|kind| of.get(kind));
+                of.general().is_match(&national) && kinds.any(|kind| kind.is_match(&national))
+            }
+        });
+    region
+        .and_then(|region| region.id().parse().ok())
         .or_else(|| number.country().id())
-        .map(|id| id.as_ref().to_string())
+        .map(|id: phonenumber::country::Id| id.as_ref().to_string())
 }
 
 /// The number `raw` holds, read in `region` when it does not carry a country code.
@@ -651,6 +649,8 @@ mod tests {
             ("+44 20 7031 3000", "GB", "true"),
             ("+61 2 9374 4000", "AU", "true"),
             ("+7 812 326-00-00", "RU", "true"),
+            // Too short to fit a kind of number, but only France has 33.
+            ("+33 2 34 56 78 9", "FR", "false"),
         ] {
             let parts = shown(phone_parts(Some(raw), None));
             assert_eq!(parts[3..], [region, valid], "{raw}");
