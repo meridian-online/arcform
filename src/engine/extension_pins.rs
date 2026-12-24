@@ -154,7 +154,7 @@ pub(crate) fn check_extension_pins(
 /// `required` is a session prelude's `required_extensions`. A `core` extension passes. A
 /// `community` one must be on the vetted list as a community extension, and then goes
 /// through [`check_extension_pins`] against `manifest_extensions`. Any other repository
-/// must be in [`PINNED_REPOSITORIES`], with the extension vetted from it, on a DuckDB at
+/// must be in [`PINNED_REPOSITORIES`](super::extension_scan::PINNED_REPOSITORIES), with the extension vetted from it, on a DuckDB at
 /// least as new as both the extension and the repository need. Every refusal is returned at
 /// once, one line each, naming the connection. Returns the extensions found equal to their
 /// pins, and the warnings for vetted extensions with no pin or not vetted on this version.
