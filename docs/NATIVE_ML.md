@@ -1,6 +1,6 @@
 # Linking machine learning libraries into arc
 
-`ydf@1`, `splink@1`, `umap_project@1` and `text_embed@1` run Python under `uv`. An app that may start no other program, such as one in the Mac App Sandbox, cannot run them. This page records which machine learning libraries can be linked into `arc` instead, what each costs, and what to watch for. It is a proof, tested on 24 December 2026: nothing here is in `arc` yet.
+`ydf@1`, `splink@1`, `statsforecast@1`, `surprise@1`, `umap_project@1` and `text_embed@1` run Python under `uv`. An app that may start no other program, such as one in the Mac App Sandbox, cannot run them. This page records which machine learning libraries can be linked into `arc` instead, what each costs, and what to watch for. It is a proof, tested on 24 December 2026: nothing here is in `arc` yet.
 
 **All of them link, on macOS arm64, Linux arm64 and Linux amd64.** Intel macOS, which arc also releases for, was not tried. YDF and LightGBM predict what their Python packages predict. The others work with the limits below.
 
