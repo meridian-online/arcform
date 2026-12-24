@@ -31,7 +31,7 @@ const ALIGNMENTS: [&str; 2] = ["left", "right"];
 const FILE_ENDINGS: &str =
     "`.csv`, `.tsv`, `.json`, `.ndjson`, `.jsonl` (each also with `.gz` or `.zst`) and `.parquet`";
 
-const WRITTEN_TABLE: Role = Role {
+pub(super) const WRITTEN_TABLE: Role = Role {
     name: "table",
     kind: "table",
     list: false,
@@ -117,17 +117,17 @@ pub(super) const WRITE_COLUMNAR_OP: Operation = Operation {
 /// written by the extension of its own name.
 const COLUMNAR_FORMATS_SORTED: [&str; 4] = ["avro", "delta", "iceberg", "orc"];
 
-type Arguments = serde_json::Map<String, serde_json::Value>;
+pub(super) type Arguments = serde_json::Map<String, serde_json::Value>;
 
 // ------------------------------------------------------------ shared
 
 /// The rows a step that writes its table unchanged writes.
-fn preview_table(recording: &Recording) -> String {
+pub(super) fn preview_table(recording: &Recording) -> String {
     format!("SELECT * FROM {}", from_ident(recording.on))
 }
 
 /// The one output of a step, of `local` kind unless `path` is a URL.
-fn output_of(recording: &Recording, local: OutputKind) -> Vec<DeclaredOutput> {
+pub(super) fn output_of(recording: &Recording, local: OutputKind) -> Vec<DeclaredOutput> {
     let path = recording.text("path");
     vec![DeclaredOutput {
         path: path.to_string(),
@@ -138,7 +138,7 @@ fn output_of(recording: &Recording, local: OutputKind) -> Vec<DeclaredOutput> {
     }]
 }
 
-fn file_output(recording: &Recording) -> Vec<DeclaredOutput> {
+pub(super) fn file_output(recording: &Recording) -> Vec<DeclaredOutput> {
     output_of(recording, OutputKind::File)
 }
 
@@ -151,11 +151,11 @@ fn partitionable_output(recording: &Recording) -> Vec<DeclaredOutput> {
     output_of(recording, kind)
 }
 
-fn copy_table_sql(recording: &Recording, options: &[String]) -> String {
+pub(super) fn copy_table_sql(recording: &Recording, options: &[String]) -> String {
     copy_sql(&from_ident(recording.on), recording, options)
 }
 
-fn copy_sql(source: &str, recording: &Recording, options: &[String]) -> String {
+pub(super) fn copy_sql(source: &str, recording: &Recording, options: &[String]) -> String {
     format!(
         "COPY {source} TO '{}' ({});\n",
         sql_escape(recording.text("path")),
@@ -192,7 +192,7 @@ fn partition_by_property() -> serde_json::Value {
     })
 }
 
-fn output_path_property(description: &str) -> serde_json::Value {
+pub(super) fn output_path_property(description: &str) -> serde_json::Value {
     serde_json::json!({
         "type": "string",
         "x-kind": "output_path",
@@ -265,7 +265,7 @@ fn check_text_format(long_name: &str, arguments: &Arguments) -> Result<()> {
 
 /// Refuse a folder at a URL. A later run replaces the folder the step wrote only
 /// on a local disk, so a remote one could be written once and never again.
-fn check_local_folder(long_name: &str, what: &str, arguments: &Arguments) -> Result<()> {
+pub(super) fn check_local_folder(long_name: &str, what: &str, arguments: &Arguments) -> Result<()> {
     let path = arg_str(arguments, "path").unwrap_or_default();
     if crate::asset_kind::is_remote(path) {
         return Err(refused(format!(
@@ -287,7 +287,7 @@ fn check_partition_by(long_name: &str, arguments: &Arguments) -> Result<()> {
 
 /// The ending of `path`'s last name, lower case and without its dot, with a
 /// compression ending taken off first.
-fn data_ending(path: &str) -> (String, Option<&'static str>) {
+pub(super) fn data_ending(path: &str) -> (String, Option<&'static str>) {
     let name = path
         .rsplit(['/', '\\'])
         .next()

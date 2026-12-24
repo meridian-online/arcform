@@ -357,6 +357,34 @@ fn times_out(dir: &Path, step: &str, from: &str, to: &str) {
 }
 
 #[test]
+fn reconcile_sees_a_tie_when_it_keeps_one_candidate() {
+    // As a real service does, give no more candidates than each query asks for.
+    let service = Service::start(|_, queries| {
+        let mut reply = known(queries);
+        for (key, query) in queries.as_object().unwrap() {
+            let limit = query["limit"].as_u64().unwrap() as usize;
+            let result = reply[key]["result"].as_array_mut().unwrap();
+            result.truncate(limit);
+        }
+        (200, vec![], reply)
+    });
+    let seed = "CREATE OR REPLACE TABLE banks AS SELECT 'First Bank' AS bank;";
+    let dir = protocol(
+        seed,
+        &service.step("      candidates: found\n      limit: 1\n"),
+    );
+    runs(dir.path(), &["run"], &[]);
+    assert_eq!(
+        rows(dir.path(), "SELECT match_status, match_id FROM matched"),
+        ["review|Q4"]
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT rank, id, name FROM found"),
+        ["1|Q4|First Bank"]
+    );
+}
+
+#[test]
 fn reconcile_refuses_a_redirect_and_sends_nothing_to_where_it_points() {
     let elsewhere = Service::start(|_, queries| (200, vec![], known(queries)));
     let to = elsewhere.url.clone();

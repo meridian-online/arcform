@@ -24,6 +24,11 @@ env:
   # `bundled` feature, so the install step below writes the *_DIR / LD_LIBRARY_PATH
   # env vars that libduckdb-sys and the test runtime read.
   DUCKDB_VERSION: v2.0.1
+  # Development builds here carry no debug information. Each of the hundred or so test
+  # binaries links every dependency's copy of it, and the data-frame crates behind
+  # `file-writers` alone hold enough to fill the runner's disk. A failed assertion still
+  # prints its file and line; only a backtrace loses its lines.
+  CARGO_PROFILE_DEV_DEBUG: "0"
   # The finetype CLI release the build job installs, and the SHA-256 of its
   # x86_64-unknown-linux-gnu archive (the `.sha256` asset beside it on the release).
   # A new finetype release reaches CI only when these move, so a flag it drops fails
@@ -519,13 +524,14 @@ jobs:
         run: cargo test --workspace --features mcp
 
       # `opendal` is off by default, so run the OpenDAL S3 remote freshness tests,
-      # `arc storage ls` tests, and the opendal_fetch operator tests here (the opendal
+      # `arc storage ls` tests, and the opendal_* operator tests here (the opendal
       # dependency graph is already built by the clippy step above).
       - name: test (opendal)
         run: |
           cargo test --workspace --features opendal --lib remote_freshness
           cargo test --workspace --features opendal --lib storage::
-          cargo test --workspace --features opendal --lib operator::tests::opendal_fetch
+          cargo test --workspace --features opendal --lib opendal
+          cargo test --workspace --features opendal --lib sftp::
           cargo test --workspace --features opendal --test remote_reads
           cargo test --workspace --features opendal --test operator_secrets
           cargo test --workspace --features opendal --test storage_ls
@@ -540,6 +546,12 @@ jobs:
           cargo test --no-default-features --lib operator::
           cargo test --no-default-features --lib shell::
           cargo test --no-default-features --test transport_free_reading
+
+      # This job builds the suite for several sets of features, and a runner out of disk
+      # stops with no test named, so say how close it came.
+      - name: Disk space left
+        if: always()
+        run: df -h /
 
   # tests/live_services.rs: Protocols run against a real PostgreSQL, MySQL, MongoDB,
   # S3-compatible store, FTP server, SFTP server and HTTP echo server, which
@@ -559,6 +571,7 @@ jobs:
           key: services
       - name: The service scripts are POSIX sh
         run: shellcheck -x --shell=sh scripts/test-services.sh tests/services/files/entrypoint.sh
+          && shellcheck tests/services/hdfs/start.sh
       - name: Install DuckDB (C library + CLI)
         run: |
           set -euo pipefail
@@ -577,12 +590,12 @@ jobs:
           echo "$HOME/duckdb" >> "$GITHUB_PATH"
       # arc installs these itself; staged first so a registry that serves nothing is a red
       # step here, and the tests do not each download one at once.
-      - name: Stage the postgres, mysql, ducklake and httpfs DuckDB extensions
+      - name: Stage the postgres, mysql, ducklake, httpfs and webbed DuckDB extensions
         run: |
           set -euo pipefail
-          "$HOME/duckdb/duckdb" -c "INSTALL postgres; INSTALL mysql; INSTALL ducklake; INSTALL httpfs;"
+          "$HOME/duckdb/duckdb" -c "INSTALL postgres; INSTALL mysql; INSTALL ducklake; INSTALL httpfs; INSTALL webbed FROM community;"
           dir="$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64"
-          for name in postgres_scanner mysql_scanner ducklake httpfs; do
+          for name in postgres_scanner mysql_scanner ducklake httpfs webbed; do
             test -f "$dir/$name.duckdb_extension"
           done
       - name: Install uv

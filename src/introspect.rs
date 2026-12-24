@@ -343,20 +343,26 @@ const DIRECTORY_WRITING_COPY_OPTIONS: [&str; 4] = [
 /// `data/`). Neither extension writes a single file whatever its options.
 const DIRECTORY_WRITING_COPY_FORMATS: [&str; 2] = ["delta", "iceberg"];
 
+/// The `DRIVER` of `FORMAT gdal` that writes a folder: an Esri file geodatabase. Every
+/// other driver DuckDB's `spatial` extension offers writes a file at the target.
+const DIRECTORY_WRITING_GDAL_DRIVER: &str = "OpenFileGDB";
+
 /// Whether a `COPY` option is a `FORMAT` naming one of
-/// [`DIRECTORY_WRITING_COPY_FORMATS`], bare or quoted, in any case.
+/// [`DIRECTORY_WRITING_COPY_FORMATS`], or the `DRIVER`
+/// [`DIRECTORY_WRITING_GDAL_DRIVER`], bare or quoted, in any case.
 fn is_directory_format(option: &duckdb_lineage::CopyOption) -> bool {
-    option.name.eq_ignore_ascii_case("FORMAT")
-        && matches!(
-            &option.value,
-            Some(
-                ArgValue::Identifier(format)
-                    | ArgValue::QuotedIdentifier(format)
-                    | ArgValue::String(format)
-            ) if DIRECTORY_WRITING_COPY_FORMATS
-                .iter()
-                .any(|known| format.eq_ignore_ascii_case(known))
-        )
+    let Some(
+        ArgValue::Identifier(value) | ArgValue::QuotedIdentifier(value) | ArgValue::String(value),
+    ) = &option.value
+    else {
+        return false;
+    };
+    let names = |known: &str| value.eq_ignore_ascii_case(known);
+    if option.name.eq_ignore_ascii_case("FORMAT") {
+        DIRECTORY_WRITING_COPY_FORMATS.into_iter().any(names)
+    } else {
+        option.name.eq_ignore_ascii_case("DRIVER") && names(DIRECTORY_WRITING_GDAL_DRIVER)
+    }
 }
 
 /// A `COPY … TO` option's value, as either reader gives it: what
