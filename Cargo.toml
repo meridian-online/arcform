@@ -165,11 +165,20 @@ brush-parser = "=0.5.0"
 brush-core = { version = "=0.6.0", optional = true }
 brush-builtins = { version = "=0.3.0", optional = true }
 
-# The writer behind `stata_write`. `polars-readstat-rs` is held at the newest release
-# that builds with the Rust version CI pins: later ones need 1.95. `polars-core` builds
-# the frame it takes, and is the release it uses.
+# `polars-readstat-rs` reads the files of `statistics_read` and writes those of
+# `stata_write`. It is held at the newest release that builds with the Rust version CI
+# pins: later ones need 1.95. `polars-core` is the release it uses: `stata_write` builds
+# the frame it takes, and `statistics_read` reads the time columns of the frames it
+# returns past the values marked missing.
 polars-readstat-rs = { version = "=0.21.1", optional = true }
 polars-core = { version = "=0.53.0", default-features = false, features = ["dtype-date", "dtype-datetime", "dtype-time"], optional = true }
+# The other readers behind `file-readers`.
+pdf-extract = { version = "0.12.1", optional = true }
+# `evtx` is held at the last release that leaves `serde_json`'s `preserve_order` off:
+# Cargo would turn it on for all of arc, whose JSON is written with sorted keys.
+# `evtx_read` reads the file's chunks and writes the JSON itself, since this release
+# misses a chunk cut off, can follow a damaged one for ever and joins repeated elements.
+evtx = { version = "=0.8.2", default-features = false, optional = true }
 # `google_sheets_write` signs a service account's request for a token with it. ureq's TLS
 # is built on it already.
 ring = { version = "0.17", optional = true }
@@ -188,7 +197,7 @@ default = ["cli"]
 # crate that only wants the spec loader. Pulls in `http-fetch`: the engine only ever
 # runs a pipeline via the CLI, so the ingress operators ride with it and the shipped
 # binary is always whole.
-cli = ["dep:clap", "http-fetch", "file-writers", "dep:brush-core", "dep:brush-builtins", "dep:tokio"]
+cli = ["dep:clap", "http-fetch", "file-readers", "file-writers", "dep:brush-core", "dep:brush-builtins", "dep:tokio"]
 # The ureq-backed HTTP ingress path — the `http_fetch` + `html_link_discover`
 # operators and the `fresh` precondition's HEAD probe — and the lake publish step,
 # `ducklake_write`, whose object store sends its requests with ureq. Enabled via `cli` (never
@@ -199,6 +208,10 @@ cli = ["dep:clap", "http-fetch", "file-writers", "dep:brush-core", "dep:brush-bu
 # argv parser. A build without it still holds these operators in its catalogue, so it
 # validates and describes a manifest naming them; only running one needs the feature.
 http-fetch = ["dep:ureq", "dep:rusty-s3", "dep:ring"]
+# Running the file-reading operators `statistics_read`, `pdf_read` and `evtx_read`, whose
+# parsers are among the heaviest crates here. Without it the operators are still validated
+# and described, as above.
+file-readers = ["dep:polars-readstat-rs", "dep:polars-core", "dep:pdf-extract", "dep:evtx"]
 # Running `stata_write`, whose data-frame crates are the heaviest here. Without it the
 # operator is still validated and described, as above.
 file-writers = ["dep:polars-readstat-rs", "dep:polars-core"]

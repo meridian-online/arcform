@@ -5668,6 +5668,175 @@
   {
    "aliases": [
     {
+     "word": "Import YAML"
+    },
+    {
+     "word": "Parse YAML"
+    },
+    {
+     "word": "read_yaml"
+    },
+    {
+     "word": "YAML"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "YAML Input"
+    },
+    {
+     "word": "yml"
+    }
+   ],
+   "long_name": "read-yaml",
+   "sentence": "Read the documents or list items of a YAML file into a table.",
+   "title": "Read a YAML file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "access log"
+    },
+    {
+     "word": "Apache log"
+    },
+    {
+     "word": "Combined Log Format"
+    },
+    {
+     "word": "Common Log Format"
+    },
+    {
+     "word": "log parser"
+    },
+    {
+     "word": "nginx log"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ParseSyslog"
+    },
+    {
+     "word": "server log"
+    },
+    {
+     "word": "syslog"
+    },
+    {
+     "source": "KNIME",
+     "word": "Web Log Reader"
+    }
+   ],
+   "long_name": "read-log",
+   "sentence": "Read web-server access logs or syslog files into a table with a row for each line.",
+   "title": "Read a log file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "LibreOffice Calc"
+    },
+    {
+     "word": "ods"
+    },
+    {
+     "word": "OpenDocument"
+    },
+    {
+     "word": "OpenOffice"
+    },
+    {
+     "word": "read_ods"
+    },
+    {
+     "word": "read_sheet"
+    }
+   ],
+   "long_name": "read-ods",
+   "sentence": "Read one sheet of an OpenDocument spreadsheet into a table.",
+   "title": "Read an OpenDocument spreadsheet"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Google Sheets"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Google Sheets Input"
+    },
+    {
+     "source": "KNIME",
+     "word": "Google Sheets Reader"
+    },
+    {
+     "word": "Google Spreadsheet"
+    },
+    {
+     "word": "gsheet"
+    }
+   ],
+   "long_name": "read-google-sheet",
+   "sentence": "Read one tab of a Google Sheet into a table.",
+   "title": "Read a Google Sheet"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Apache Hop",
+     "word": "Get data from XML"
+    },
+    {
+     "word": "Import XML"
+    },
+    {
+     "word": "read_xml"
+    },
+    {
+     "word": "XML file"
+    },
+    {
+     "source": "KNIME",
+     "word": "XML Reader"
+    },
+    {
+     "word": "XML records"
+    }
+   ],
+   "long_name": "read-xml",
+   "sentence": "Read the repeating records of an XML file into a table.",
+   "title": "Read an XML file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "HTML"
+    },
+    {
+     "word": "HTML table"
+    },
+    {
+     "word": "read_html"
+    },
+    {
+     "word": "scrape a table"
+    },
+    {
+     "word": "web page table"
+    },
+    {
+     "word": "web scraping"
+    },
+    {
+     "word": "web table"
+    }
+   ],
+   "long_name": "read-html-table",
+   "sentence": "Read one table of an HTML page into a table.",
+   "title": "Read a table from a web page"
+  },
+  {
+   "aliases": [
+    {
      "word": "Excel"
     },
     {
@@ -5996,8 +6165,23 @@
      "word": "Extract zip"
     },
     {
+     "word": "gunzip"
+    },
+    {
+     "word": "gzip"
+    },
+    {
+     "word": "tar"
+    },
+    {
+     "word": "tar.gz"
+    },
+    {
      "source": "Apache NiFi",
      "word": "UnpackContent"
+    },
+    {
+     "word": "untar"
     },
     {
      "word": "Unzip"
@@ -6009,8 +6193,115 @@
    ],
    "kind": "operator",
    "long_name": "archive_extract",
-   "sentence": "Extract selected or matching files from a zip archive into a directory.",
-   "title": "Unpack a zip archive"
+   "sentence": "Extract selected or matching files from a zip, tar or gzip archive into a directory.",
+   "title": "Unpack an archive"
+  },
+  {
+   "aliases": [
+    {
+     "word": "dta"
+    },
+    {
+     "word": "haven"
+    },
+    {
+     "word": "read_sas"
+    },
+    {
+     "word": "read_spss"
+    },
+    {
+     "word": "read_stata"
+    },
+    {
+     "word": "SAS"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "SAS Input"
+    },
+    {
+     "word": "sas7bdat"
+    },
+    {
+     "source": "KNIME",
+     "word": "SAS7BDAT Reader"
+    },
+    {
+     "word": "sav"
+    },
+    {
+     "word": "SPSS"
+    },
+    {
+     "source": "KNIME",
+     "word": "SPSS Reader"
+    },
+    {
+     "word": "Stata"
+    },
+    {
+     "word": "value labels"
+    },
+    {
+     "word": "xpt"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "statistics_read",
+   "sentence": "Load a statistics package's data file into a table, with its variable and value labels.",
+   "title": "Read a SAS, SPSS or Stata file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "extract PDF text"
+    },
+    {
+     "word": "PDF"
+    },
+    {
+     "word": "PDF metadata"
+    },
+    {
+     "source": "KNIME",
+     "word": "PDF Parser"
+    },
+    {
+     "word": "pdf to text"
+    },
+    {
+     "word": "pdftotext"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "pdf_read",
+   "sentence": "Load the text and metadata of a PDF into a table with a row for each page.",
+   "title": "Read the text of a PDF"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Event Viewer"
+    },
+    {
+     "word": "evtx"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ParseEvtx"
+    },
+    {
+     "word": "security log"
+    },
+    {
+     "word": "Windows logs"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "evtx_read",
+   "sentence": "Load a Windows event log into a table with a row for each event.",
+   "title": "Read a Windows event log"
   },
   {
    "aliases": [

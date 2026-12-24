@@ -28,6 +28,7 @@ use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 
 mod archive_create;
+mod archive_stream;
 pub(crate) mod bound;
 mod column_transform;
 mod convert_charset;
@@ -35,6 +36,7 @@ pub(crate) mod descriptor_check;
 mod ducklake_publish;
 mod ducklake_write;
 mod encrypt_column;
+mod evtx_read;
 mod google_sheets_write;
 mod lake_descriptor;
 mod opendal_list;
@@ -42,6 +44,7 @@ mod opendal_put;
 #[cfg(debug_assertions)]
 mod pack_probe;
 mod parse_international_address;
+mod pdf_read;
 pub(crate) mod pinned_script;
 mod reconcile;
 mod standardise_contact;
@@ -50,8 +53,10 @@ mod standardise_contact;
 mod reference;
 mod run_protocol;
 mod stata_write;
+mod statistics_read;
 mod store;
 mod table_cells;
+mod table_load;
 pub(crate) use run_protocol::RunProtocolConfig;
 #[cfg(test)]
 pub(crate) use run_protocol::test_run_hook;
@@ -397,6 +402,9 @@ static OPENDAL_PUT: opendal_put::OpendalPut = opendal_put::OpendalPut;
 static RUN_PROTOCOL: run_protocol::RunProtocol = run_protocol::RunProtocol;
 static CONVERT_CHARSET: convert_charset::ConvertCharset = convert_charset::ConvertCharset;
 static ENCRYPT_COLUMN: encrypt_column::EncryptColumn = encrypt_column::EncryptColumn;
+static STATISTICS_READ: statistics_read::StatisticsRead = statistics_read::StatisticsRead;
+static PDF_READ: pdf_read::PdfRead = pdf_read::PdfRead;
+static EVTX_READ: evtx_read::EvtxRead = evtx_read::EvtxRead;
 static STANDARDISE_CONTACT: standardise_contact::StandardiseContact =
     standardise_contact::StandardiseContact;
 static PARSE_INTERNATIONAL_ADDRESS: parse_international_address::ParseInternationalAddress =
@@ -441,6 +449,9 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &RUN_PROTOCOL,
         &CONVERT_CHARSET,
         &ENCRYPT_COLUMN,
+        &STATISTICS_READ,
+        &PDF_READ,
+        &EVTX_READ,
         &STANDARDISE_CONTACT,
         &PARSE_INTERNATIONAL_ADDRESS,
         &RECONCILE,
@@ -679,9 +690,8 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         .map_or(op_ref, |(name, _)| name)
         .trim();
     match name {
-        "http_fetch" | "opendal_fetch" | "opendal_list" | "html_link_discover" | "dlt" => {
-            Some("acquire")
-        }
+        "http_fetch" | "opendal_fetch" | "opendal_list" | "html_link_discover" | "dlt"
+        | "statistics_read" | "pdf_read" | "evtx_read" => Some("acquire"),
         "archive_extract"
         | "uv"
         | "bun"
@@ -844,15 +854,15 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         ),
         "archive_extract" => object(
             json!({
-                "archive": { "type": "string", "description": "Source .zip, relative to the protocol dir." },
+                "archive": { "type": "string", "description": "Source archive, relative to the protocol dir: zip, tar, gzipped tar or a single gzipped file, told apart by content." },
                 "members": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Explicit member names to extract (exact match). Supply this or `pattern`."
+                    "description": "Explicit member names to extract (exact match). Supply this or `pattern`. A gzipped file's one member is the archive's name without `.gz`."
                 },
                 "pattern": { "type": "string", "description": "Regex tested (unanchored) against each member name; matches are extracted. Supply this or `members`." },
                 "dest": { "type": "string", "description": "Destination directory, relative to the protocol dir." },
-                "dates": { "type": "string", "description": "Optional JSON file path, relative to the protocol dir, recording each extracted member's zip-recorded date (local YYYY-MM-DD with no time zone) as `{\"member\", \"date\"}` rows." },
+                "dates": { "type": "string", "description": "Optional JSON file path, relative to the protocol dir, recording each extracted member's date in the archive (YYYY-MM-DD: local with no time zone in a zip, UTC in a tar or gzip) as `{\"member\", \"date\"}` rows." },
                 "remove_stale": {
                     "type": "boolean",
                     "default": false,
@@ -1201,6 +1211,46 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 }
             }),
             &["protocol"],
+        ),
+        "statistics_read" => object(
+            json!({
+                "path": { "type": "string", "description": "The data file, relative to the protocol dir. Its extension names its format: `.sas7bdat` or `.xpt` (SAS), `.sav`, `.zsav` or `.por` (SPSS), or `.dta` (Stata)." },
+                "output": { "type": "string", "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`)." },
+                "variables": { "type": "string", "description": "Optional second table with a row for each variable: its position, column name, label, format and value labels." },
+                "values": {
+                    "type": "string",
+                    "enum": ["codes", "labels"],
+                    "default": "codes",
+                    "description": "What a value with a label is loaded as: `codes` keeps the stored value and the column's type; `labels` loads the label, which makes the column text (`.sav`, `.zsav` and `.dta` only)."
+                }
+            }),
+            &["path", "output"],
+        ),
+        "pdf_read" => object(
+            json!({
+                "path": { "type": "string", "description": "The PDF, relative to the protocol dir." },
+                "output": { "type": "string", "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`)." },
+                "on_error": {
+                    "type": "string",
+                    "enum": ["fail", "skip"],
+                    "default": "fail",
+                    "description": "What to do with a page whose text cannot be read: `fail` the step, or `skip` it, leaving its `text` NULL and naming the page in the step's output."
+                }
+            }),
+            &["path", "output"],
+        ),
+        "evtx_read" => object(
+            json!({
+                "path": { "type": "string", "description": "The `.evtx` event log, relative to the protocol dir." },
+                "output": { "type": "string", "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`)." },
+                "on_error": {
+                    "type": "string",
+                    "enum": ["fail", "skip"],
+                    "default": "fail",
+                    "description": "What to do with a part of the log that cannot be read: `fail` the step, or `skip` it, counting the parts left out in the step's output."
+                }
+            }),
+            &["path", "output"],
         ),
         "convert_charset" => object(
             json!({
@@ -2056,13 +2106,27 @@ const DESCRIBED: &[Described] = &[
         name: "archive_extract",
         stage: crate::words::Stage::Connect,
         explorer_facing: true,
-        summary: "Extracts members of a zip archive into a directory.",
-        wraps: &[Wraps {
-            id: "zip",
-            name: "zip",
-            url: "https://github.com/zip-rs/zip2",
-            use_: "Reads the zip archive and inflates the members the step names or matches.",
-        }],
+        summary: "Extracts members of a zip, tar or gzip archive into a directory.",
+        wraps: &[
+            Wraps {
+                id: "zip",
+                name: "zip",
+                url: "https://github.com/zip-rs/zip2",
+                use_: "Reads a zip archive and inflates the members the step names or matches.",
+            },
+            Wraps {
+                id: "tar",
+                name: "tar",
+                url: "https://github.com/alexcrichton/tar-rs",
+                use_: "Reads a tar archive's files; its links and devices are passed over.",
+            },
+            Wraps {
+                id: "flate2",
+                name: "flate2",
+                url: "https://github.com/rust-lang/flate2-rs",
+                use_: "Inflates a gzipped tar or a single gzipped file.",
+            },
+        ],
         example: r#"- name: unzip
   op: archive_extract@1
   with:
@@ -2073,7 +2137,7 @@ const DESCRIBED: &[Described] = &[
         reads: &[role(
             "archive",
             "file",
-            "The zip archive to extract, relative to the protocol directory.",
+            "The archive to extract, relative to the protocol directory.",
         )],
         writes: &[
             role(
@@ -2084,7 +2148,7 @@ const DESCRIBED: &[Described] = &[
             role(
                 "dates",
                 "file",
-                "Optional JSON file recording each extracted member's zip-recorded date (local `YYYY-MM-DD`, no time zone) as `{\"member\", \"date\"}` rows for a `sql:` step to read.",
+                "Optional JSON file recording each extracted member's date in the archive (`YYYY-MM-DD`: local with no time zone in a zip, UTC in a tar or gzip) as `{\"member\", \"date\"}` rows for a `sql:` step to read.",
             ),
         ],
         sources: &[],
@@ -2807,6 +2871,128 @@ const DESCRIBED: &[Described] = &[
             "output",
             "table",
             "The table written in the pipeline's database with the encrypted or decrypted column.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "statistics_read",
+        stage: crate::words::Stage::Connect,
+        explorer_facing: true,
+        summary: "Reads a SAS, SPSS or Stata data file into a table, with its variables' labels and formats as a second table when asked.",
+        wraps: &[
+            Wraps {
+                id: "polars-readstat-rs",
+                name: "polars-readstat-rs",
+                url: "https://github.com/jrothbaum/polars_readstat",
+                use_: "Reads the rows, labels and formats of `.sas7bdat`, `.xpt`, `.sav`, `.zsav`, `.por` and `.dta` files.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Holds the tables written, all of them replaced in one transaction.",
+            },
+        ],
+        example: r#"- name: load_survey
+  op: statistics_read@1
+  with:
+    path: raw/survey.sav
+    output: survey
+    variables: survey_variables
+    values: labels
+"#,
+        reads: &[role(
+            "path",
+            "file",
+            "The SAS, SPSS or Stata data file, its format told by its extension.",
+        )],
+        writes: &[
+            role(
+                "output",
+                "table",
+                "The table written in the pipeline's database, a row for each case and a column for each variable.",
+            ),
+            role(
+                "variables",
+                "table",
+                "Optional table with a row for each variable: `position`, `column_name`, `label`, `format` and `value_labels`, a JSON object from each code to its label.",
+            ),
+        ],
+        sources: &[],
+    },
+    Described {
+        name: "pdf_read",
+        stage: crate::words::Stage::Connect,
+        explorer_facing: true,
+        summary: "Reads the text of a PDF into a table, a row for each page with the document's title, author and dates beside it.",
+        wraps: &[
+            Wraps {
+                id: "pdf-extract",
+                name: "pdf-extract",
+                url: "https://github.com/jrmuizel/pdf-extract",
+                use_: "Turns each page's drawing instructions into plain text.",
+            },
+            Wraps {
+                id: "lopdf",
+                name: "lopdf",
+                url: "https://github.com/J-F-Liu/lopdf",
+                use_: "Opens the document and reads its pages and metadata.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Holds the table written, replaced in one transaction.",
+            },
+        ],
+        example: r#"- name: report_pages
+  op: pdf_read@1
+  with:
+    path: raw/annual-report.pdf
+    output: report_pages
+"#,
+        reads: &[role(
+            "path",
+            "file",
+            "The PDF, which must open without a password.",
+        )],
+        writes: &[role(
+            "output",
+            "table",
+            "The table written in the pipeline's database: `page` (from 1), `text`, `page_count`, `title`, `author`, `subject`, `keywords`, `creator`, `producer`, `created_at` and `modified_at` (UTC), with empty `text` for a page with no text layer, such as a scan.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "evtx_read",
+        stage: crate::words::Stage::Connect,
+        explorer_facing: true,
+        summary: "Reads a Windows event log into a table, a row for each event.",
+        wraps: &[
+            Wraps {
+                id: "evtx",
+                name: "evtx",
+                url: "https://github.com/omerbenamram/evtx",
+                use_: "Parses the log's binary records.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Holds the table written, replaced in one transaction.",
+            },
+        ],
+        example: r#"- name: security_events
+  op: evtx_read@1
+  with:
+    path: raw/Security.evtx
+    output: security_events
+"#,
+        reads: &[role("path", "file", "The Windows event log.")],
+        writes: &[role(
+            "output",
+            "table",
+            "The table written in the pipeline's database: `record_id`, `logged_at` (UTC), `event_id`, `level`, `provider`, `channel`, `computer` and `event`, the whole event as JSON.",
         )],
         sources: &[],
     },
@@ -3814,6 +4000,9 @@ mod with_schema_tests {
             "run_protocol" => configuration_fields::<run_protocol::RunProtocolConfig>(),
             "convert_charset" => configuration_fields::<convert_charset::ConvertCharsetConfig>(),
             "encrypt_column" => configuration_fields::<encrypt_column::EncryptColumnConfig>(),
+            "statistics_read" => configuration_fields::<statistics_read::StatisticsReadConfig>(),
+            "pdf_read" => configuration_fields::<pdf_read::PdfReadConfig>(),
+            "evtx_read" => configuration_fields::<evtx_read::EvtxReadConfig>(),
             "standardise_contact" => {
                 configuration_fields::<standardise_contact::StandardiseContactConfig>()
             }
@@ -6391,6 +6580,9 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "run_protocol" => read_as::<run_protocol::RunProtocolConfig>(with),
             "convert_charset" => read_as::<convert_charset::ConvertCharsetConfig>(with),
             "encrypt_column" => read_as::<encrypt_column::EncryptColumnConfig>(with),
+            "statistics_read" => read_as::<statistics_read::StatisticsReadConfig>(with),
+            "pdf_read" => read_as::<pdf_read::PdfReadConfig>(with),
+            "evtx_read" => read_as::<evtx_read::EvtxReadConfig>(with),
             "standardise_contact" => read_as::<standardise_contact::StandardiseContactConfig>(with),
             "parse_international_address" => {
                 read_as::<parse_international_address::ParseInternationalAddressConfig>(with)
@@ -6647,6 +6839,9 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "run_protocol" => run_protocol::plan(&with, dir).map_err(refused)?,
             "convert_charset" => convert_charset::plan(&with).map_err(refused)?,
             "encrypt_column" => encrypt_column::plan(&with).map_err(refused)?,
+            "statistics_read" => statistics_read::plan(&with).map_err(refused)?,
+            "pdf_read" => pdf_read::plan(&with).map_err(refused)?,
+            "evtx_read" => evtx_read::plan(&with).map_err(refused)?,
             "standardise_contact" => standardise_contact::plan(&with).map_err(refused)?,
             "parse_international_address" => {
                 parse_international_address::plan(&with).map_err(refused)?
@@ -10616,7 +10811,7 @@ struct ArchiveExtract;
 #[cfg_attr(test, derive(Debug))]
 #[serde(deny_unknown_fields)]
 struct ArchiveExtractConfig {
-    /// Source `.zip`, relative to the manifest dir (a `reads` asset).
+    /// Source archive, relative to the manifest dir (a `reads` asset).
     archive: String,
     /// Explicit member names to extract (exact match on the zip-internal name).
     #[serde(default)]
@@ -11196,39 +11391,7 @@ fn extract_members_then<R: std::io::Read + std::io::Seek>(
             fetch_failed(format!("archive_extract: read entry {}: {}", item.index, e))
         })?;
         let target = dest.join(&item.rel);
-        if let Some(parent) = target.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                fetch_failed(format!(
-                    "archive_extract: mkdir {}: {}",
-                    parent.display(),
-                    e
-                ))
-            })?;
-            // Every directory from the member's own up to `dest`, since any of them may be new.
-            let below_dest = parent.ancestors().take_while(|dir| *dir != dest);
-            dirs.extend(below_dest.map(Path::to_path_buf));
-        }
-        // Atomic per-file write: sibling `<target>.part`, then rename.
-        let mut tmp_os = target.clone().into_os_string();
-        tmp_os.push(".part");
-        let tmp = PathBuf::from(tmp_os);
-        let mut f = crate::new_file::create_new_file(&tmp).map_err(|e| {
-            fetch_failed(format!("archive_extract: create {}: {}", tmp.display(), e))
-        })?;
-        std::io::copy(&mut entry, &mut f).map_err(|e| {
-            fetch_failed(format!("archive_extract: extract '{}': {}", item.name, e))
-        })?;
-        start_member_sync(&f);
-        drop(f);
-        std::fs::rename(&tmp, &target).map_err(|e| {
-            fetch_failed(format!(
-                "archive_extract: rename {}: {}",
-                target.display(),
-                e
-            ))
-        })?;
+        write_member(&mut entry, dest, &item.rel, &item.name, &mut dirs)?;
         written.push(target);
         if let Some(date) = item.date {
             recorded_dates.push(ExtractedMemberDate {
@@ -11241,42 +11404,76 @@ fn extract_members_then<R: std::io::Read + std::io::Seek>(
     finish(&dirs);
 
     if let Some(dates_path) = dates_out {
-        recorded_dates.sort_by(|a, b| a.member.cmp(&b.member));
-        let mut payload = serde_json::to_string_pretty(&recorded_dates)
-            .map_err(|e| fetch_failed(format!("archive_extract: serialize dates: {}", e)))?;
-        payload.push('\n');
-        if let Some(parent) = dates_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                fetch_failed(format!(
-                    "archive_extract: mkdir {}: {}",
-                    parent.display(),
-                    e
-                ))
-            })?;
-        }
-        let mut tmp_os = dates_path.as_os_str().to_os_string();
-        tmp_os.push(".part");
-        let tmp = PathBuf::from(tmp_os);
-        let mut f = crate::new_file::create_new_file(&tmp).map_err(|e| {
-            fetch_failed(format!("archive_extract: create {}: {}", tmp.display(), e))
-        })?;
-        std::io::Write::write_all(&mut f, payload.as_bytes()).map_err(|e| {
-            fetch_failed(format!("archive_extract: write {}: {}", tmp.display(), e))
-        })?;
-        let _ = f.sync_all();
-        drop(f);
-        std::fs::rename(&tmp, dates_path).map_err(|e| {
+        write_member_dates(recorded_dates, dates_path)?;
+    }
+
+    Ok(written)
+}
+
+/// Write one member's `content` to `rel` under `dest`, adding to `dirs` every directory
+/// written to, for [`finish_member_sync`] once every member is in place.
+fn write_member(
+    content: &mut dyn std::io::Read,
+    dest: &Path,
+    rel: &Path,
+    name: &str,
+    dirs: &mut std::collections::BTreeSet<PathBuf>,
+) -> Result<()> {
+    let target = dest.join(rel);
+    write_beside(content, &target, name, start_member_sync)?;
+    // Every directory from the member's own up to `dest`, since any of them may be new.
+    let above = target.ancestors().skip(1).take_while(|dir| *dir != dest);
+    dirs.extend(above.map(Path::to_path_buf));
+    Ok(())
+}
+
+/// Write `content` to `target` through a sibling `.part` and a rename, so a killed run
+/// leaves no half-written file that looks complete. `sync` is called on the written file
+/// before the rename.
+fn write_beside(
+    content: &mut dyn std::io::Read,
+    target: &Path,
+    name: &str,
+    sync: impl FnOnce(&std::fs::File),
+) -> Result<()> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
             fetch_failed(format!(
-                "archive_extract: rename {}: {}",
-                dates_path.display(),
+                "archive_extract: mkdir {}: {}",
+                parent.display(),
                 e
             ))
         })?;
     }
+    let mut tmp_os = target.to_path_buf().into_os_string();
+    tmp_os.push(".part");
+    let tmp = PathBuf::from(tmp_os);
+    let mut f = crate::new_file::create_new_file(&tmp)
+        .map_err(|e| fetch_failed(format!("archive_extract: create {}: {}", tmp.display(), e)))?;
+    std::io::copy(content, &mut f)
+        .map_err(|e| fetch_failed(format!("archive_extract: extract '{}': {}", name, e)))?;
+    sync(&f);
+    drop(f);
+    std::fs::rename(&tmp, target).map_err(|e| {
+        fetch_failed(format!(
+            "archive_extract: rename {}: {}",
+            target.display(),
+            e
+        ))
+    })
+}
 
-    Ok(written)
+/// Write the `dates` file: a JSON array of `{"member", "date"}` objects sorted by member.
+fn write_member_dates(mut dates: Vec<ExtractedMemberDate>, path: &Path) -> Result<()> {
+    dates.sort_by(|a, b| a.member.cmp(&b.member));
+    let mut payload = serde_json::to_string_pretty(&dates)
+        .map_err(|e| fetch_failed(format!("archive_extract: serialize dates: {}", e)))?;
+    payload.push('\n');
+    write_beside(&mut payload.as_bytes(), path, "dates", |file| {
+        let _ = file.sync_all();
+    })
 }
 
 impl Operator for ArchiveExtract {
@@ -11333,9 +11530,13 @@ impl Operator for ArchiveExtract {
                 e
             ))
         })?;
+        let packing = archive_stream::packing(&plan.archive)?;
         let (held, file) = if plan.remove_stale {
             check_dest_can_be_cleared(&plan, ctx)?;
-            let (held, file) = archive_file_names(file)?;
+            let (held, file) = match packing {
+                Some(packing) => (archive_stream::names(&plan.archive, packing)?, file),
+                None => archive_file_names(file)?,
+            };
             if !held
                 .iter()
                 .any(|name| member_selected(name, &plan.members, plan.pattern.as_ref()))
@@ -11350,13 +11551,30 @@ impl Operator for ArchiveExtract {
         } else {
             (Vec::new(), file)
         };
-        extract_members(
-            file,
-            &plan.dest,
-            &plan.members,
-            plan.pattern.as_ref(),
-            plan.dates.as_deref(),
-        )?;
+        match packing {
+            Some(packing) => {
+                let dates = archive_stream::extract(
+                    &plan.archive,
+                    packing,
+                    &plan.dest,
+                    &plan.members,
+                    plan.pattern.as_ref(),
+                    plan.dates.as_deref(),
+                )?;
+                if let Some(path) = &plan.dates {
+                    write_member_dates(dates, path)?;
+                }
+            }
+            None => {
+                extract_members(
+                    file,
+                    &plan.dest,
+                    &plan.members,
+                    plan.pattern.as_ref(),
+                    plan.dates.as_deref(),
+                )?;
+            }
+        }
         // Last, so a failed extraction leaves the earlier files in place.
         let mut stderr = String::new();
         if plan.remove_stale {
@@ -18028,7 +18246,7 @@ out: build/records.jsonl
     }
 
     /// Each operator a transport feature carries, with a `with:` block it accepts.
-    const TRANSPORT_OPERATORS: [(&str, &str, bool, &str); 7] = [
+    const TRANSPORT_OPERATORS: [(&str, &str, bool, &str); 10] = [
         (
             "http_fetch",
             "http-fetch",
@@ -18073,6 +18291,24 @@ out: build/records.jsonl
             "opendal",
             cfg!(feature = "opendal"),
             "from: build/a.parquet\nto: s3://bucket/a.parquet",
+        ),
+        (
+            "statistics_read",
+            "file-readers",
+            cfg!(feature = "file-readers"),
+            "path: raw/a.sav\noutput: t",
+        ),
+        (
+            "pdf_read",
+            "file-readers",
+            cfg!(feature = "file-readers"),
+            "path: raw/a.pdf\noutput: t",
+        ),
+        (
+            "evtx_read",
+            "file-readers",
+            cfg!(feature = "file-readers"),
+            "path: raw/a.evtx\noutput: t",
         ),
     ];
 
@@ -20022,29 +20258,92 @@ out: build/records.jsonl
         planted.assert_not_followed("out.bin");
     }
 
+    /// A zip and a tar that each hold `member`, whose content is `new`.
+    fn zip_and_tar_of(member: &str) -> [(&'static str, Vec<u8>); 2] {
+        let zip = build_zip(&[(member, b"new")], zip::CompressionMethod::Stored);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(3);
+        header.set_mode(0o644);
+        header.set_mtime(1_767_225_600);
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.append_data(&mut header, member, &b"new"[..]).unwrap();
+        [("a.zip", zip), ("a.tar", tar.into_inner().unwrap())]
+    }
+
+    #[test]
+    fn archive_extract_fails_when_a_member_or_the_dates_cannot_be_written() {
+        let extract = |dir: &Path, archive: &str| {
+            let with: Value = serde_yaml::from_str(&format!(
+                "archive: {archive}\nmembers: [d/a.csv]\ndest: out\ndates: dates.json"
+            ))
+            .unwrap();
+            ArchiveExtract
+                .run(&with, &test_ctx(dir, &HashMap::new()))
+                .unwrap_err()
+                .to_string()
+        };
+        // What stands in the way, whether it is a folder, and the call it stops.
+        for (blocked, is_folder, stopped) in [
+            ("out/d", false, "mkdir"),
+            ("out/d/a.csv.part", true, "create"),
+            ("out/d/a.csv", true, "rename"),
+            ("dates.json", true, "rename"),
+        ] {
+            for (archive, bytes) in zip_and_tar_of("d/a.csv") {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join(archive), bytes).unwrap();
+                let in_the_way = dir.path().join(blocked);
+                std::fs::create_dir_all(in_the_way.parent().unwrap()).unwrap();
+                if is_folder {
+                    std::fs::create_dir(&in_the_way).unwrap();
+                } else {
+                    std::fs::write(&in_the_way, "kept").unwrap();
+                }
+                let refused = extract(dir.path(), archive);
+                assert!(
+                    refused.contains(&format!("archive_extract: {stopped} ")),
+                    "{archive}, {blocked}: {refused}"
+                );
+                assert!(
+                    !dir.path().join("dates.json").is_file(),
+                    "{archive}, {blocked}: a failed step recorded its members"
+                );
+            }
+        }
+
+        // A zip's directory still reads when a member's content is damaged.
+        let [(archive, mut bytes), _] = zip_and_tar_of("d/a.csv");
+        let content = bytes.windows(3).position(|held| held == b"new").unwrap();
+        bytes[content] = b'N';
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(archive), bytes).unwrap();
+        let refused = extract(dir.path(), archive);
+        assert!(refused.contains("extract 'd/a.csv'"), "{refused}");
+        assert!(!dir.path().join("out/d/a.csv").exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn archive_extract_follows_no_link_left_beside_its_outputs() {
-        let planted = PlantedLinks::at(&["out/a.csv.part", "out/dates.json.part"]);
-        std::fs::write(
-            planted.dir().join("a.zip"),
-            build_zip(&[("a.csv", b"new")], zip::CompressionMethod::Stored),
-        )
-        .unwrap();
-        let env = HashMap::new();
-        let with: Value = serde_yaml::from_str(
-            "archive: a.zip\nmembers: [a.csv]\ndest: out\ndates: out/dates.json",
-        )
-        .unwrap();
-        ArchiveExtract
-            .run(&with, &test_ctx(planted.dir(), &env))
+        for (archive, bytes) in zip_and_tar_of("a.csv") {
+            let planted = PlantedLinks::at(&["out/a.csv.part", "out/dates.json.part"]);
+            std::fs::write(planted.dir().join(archive), bytes).unwrap();
+            let env = HashMap::new();
+            let with: Value = serde_yaml::from_str(&format!(
+                "archive: {archive}\nmembers: [a.csv]\ndest: out\ndates: out/dates.json"
+            ))
             .unwrap();
-        planted.assert_not_followed("out/a.csv");
-        planted.assert_not_followed("out/dates.json");
-        assert_eq!(
-            std::fs::read_to_string(planted.dir().join("out/a.csv")).unwrap(),
-            "new"
-        );
+            ArchiveExtract
+                .run(&with, &test_ctx(planted.dir(), &env))
+                .unwrap();
+            planted.assert_not_followed("out/a.csv");
+            planted.assert_not_followed("out/dates.json");
+            assert_eq!(
+                std::fs::read_to_string(planted.dir().join("out/a.csv")).unwrap(),
+                "new",
+                "{archive}"
+            );
+        }
     }
 
     // ── the shared fetch cache ──────────────────────────────────────────────

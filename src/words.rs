@@ -636,7 +636,8 @@ mod tests {
         for op in crate::record::operations() {
             let expected = match op.long_name {
                 "read-file" | "read-delimited" | "read-columnar" | "read-elements"
-                | "list-files" | "generate-rows" => Stage::Connect,
+                | "read-yaml" | "read-log" | "read-ods" | "read-google-sheet" | "read-xml"
+                | "read-html-table" | "list-files" | "generate-rows" => Stage::Connect,
                 "write-file" | "write-delimited" | "write-json" | "write-columnar"
                 | "write-xlsx" | "write-xml" | "write-html-table" | "write-feed" | "write-map" => {
                     Stage::Publish
@@ -971,6 +972,9 @@ mod tests {
             ("opendal_put", Stage::Publish),
             ("dlt", Stage::Connect),
             ("archive_extract", Stage::Connect),
+            ("statistics_read", Stage::Connect),
+            ("pdf_read", Stage::Connect),
+            ("evtx_read", Stage::Connect),
             ("uv", Stage::Shape),
             ("bun", Stage::Shape),
             ("uvr", Stage::Shape),
