@@ -5438,7 +5438,7 @@ enum Unreadable {
     /// repository's `examples/` declares one, and withholding the hash for those would
     /// turn every one into an unconditional re-run of a fetch the precondition exists
     /// to avoid. That claim is counted rather than asserted, by
-    /// `tests::every_precondition_gated_command_step_in_the_examples_declares_an_ordering_token`.
+    /// `tests::step_kinds::every_precondition_gated_command_step_in_the_examples_declares_an_ordering_token`.
     ///
     /// This does not hand back "unchanged" for free. The SET of readable names is
     /// itself part of the hashed buffer — each entry writes its own name beside its
