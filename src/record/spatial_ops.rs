@@ -949,9 +949,10 @@ fn overlay_geometry_sql(recording: &Recording) -> String {
     let h = column_or(arguments, "other_geometry", recording.text("geometry"));
     let prefix = join_prefix(arguments.get("prefix"), other);
 
+    // Rows are joined back by number, so each table is numbered once.
     let rows = format!(
-        "__arc_left AS (SELECT *, row_number() OVER () AS __arc_row FROM {t}),\n     \
-         __arc_right AS (SELECT *, row_number() OVER () AS __arc_row FROM {o})"
+        "__arc_left AS MATERIALIZED (SELECT *, row_number() OVER () AS __arc_row FROM {t}),\n     \
+         __arc_right AS MATERIALIZED (SELECT *, row_number() OVER () AS __arc_row FROM {o})"
     );
     // Every shape of one table with the shapes of the other that meet it, as one.
     let cover = |name: &str, side: &str, shape: &str, by: &str, by_shape: &str| {
@@ -1236,7 +1237,7 @@ fn geocode_forward_sql(recording: &Recording) -> String {
         "WITH __arc_known AS (\n       \
            SELECT {} AS __arc_text, {postcode} AS __arc_postcode, {at} AS __arc_at\n       \
            FROM {known}\n       \
-           WHERE {at} IS NOT NULL),\n     \
+           WHERE {at} IS NOT NULL AND NOT ST_IsEmpty({at})),\n     \
          __arc_by_address AS (\n       \
            SELECT __arc_text, {middle}\n       \
            FROM __arc_known WHERE __arc_text <> '' GROUP BY __arc_text),\n     \
@@ -1288,7 +1289,7 @@ fn geocode_reverse_sql(recording: &Recording) -> String {
            SELECT {} AS __arc_text, {} AS __arc_at\n       \
            FROM {known}\n       \
            WHERE {} <> ''),\n     \
-         __arc_asked AS (\n       \
+         __arc_asked AS MATERIALIZED (\n       \
            SELECT *, {} AS __arc_at, row_number() OVER () AS __arc_row\n       \
            FROM {t}),\n     \
          __arc_near AS (\n       \
