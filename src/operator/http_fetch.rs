@@ -708,7 +708,8 @@ impl Operator for HttpFetch {
         let cache = ctx.cache.filter(|_| !cfg.is_credentialed());
 
         // A record of another address or other headers says nothing about what this request
-        // would get, so its validators are not sent.
+        // would get, so its validators are not sent. The record holds no `headers_env`, so a
+        // change to those is not seen here.
         let asks_the_same =
             |held: &FetchMeta| held.url == cfg.url && held.request_headers == cfg.headers;
         let prior = ingress_meta::read(&out).filter(|held| out.exists() && asks_the_same(held));
@@ -729,7 +730,7 @@ impl Operator for HttpFetch {
                 // The URL first, then the digest on its own: an object filed by
                 // another URL is still the artifact this manifest asked for, because
                 // the manifest asked for it by hash.
-                let entry = c.lookup(&cfg.url);
+                let entry = c.lookup(&cfg.url).filter(asks_the_same);
                 let hit = entry
                     .as_ref()
                     .is_some_and(|e| e.sha256.eq_ignore_ascii_case(want))
