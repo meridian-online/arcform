@@ -1,5 +1,10 @@
-//! The `offline` tests: they drive the built `arc` and DuckDB, and need no network, no
-//! live service and no program a machine might lack.
+//! The `offline` tests: files that drive the built `arc` and have no `#[ignore]`d test.
+//!
+//! They use no live service, and once CONTRIBUTING.md's setup is done, no network: the lake
+//! tests install DuckDB's `ducklake` extension when it is missing, and those with a store's
+//! credentials load `httpfs`. A test that needs the `finetype` command line or extension
+//! says it skipped when that is missing, and fails instead under
+//! `ARCFORM_REQUIRE_FINETYPE_CLI` or `ARCFORM_REQUIRE_FINETYPE_EXT`, which CI sets.
 //!
 //! Cargo links one executable for each test target, and each links the whole crate, so
 //! the files of this folder are modules of a few targets rather than a target each. One
