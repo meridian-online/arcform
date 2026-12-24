@@ -5295,7 +5295,9 @@ const INPUT_HASH_FORMAT: &str = "v2:";
 ///   more than one step produces; a file this step also rewrites in place) enters by
 ///   the identity of each producer's last execution
 ///   ([`StepState::last_run_at`](crate::state::StepState::last_run_at)), so it matches
-///   only while none of them has run since this step last read it.
+///   only while none of them has run since this step last read it. So does a name a
+///   `command:` step declares with no file behind it: such a step may declare a table it
+///   loads by its bare name, which arc takes for a file.
 ///
 /// Every step upstream of this one, directly or through others, that captures its
 /// standard output (`output:`) also enters by its last execution, since what it
@@ -5353,10 +5355,8 @@ fn upstream_input_hash(
                     Some(raws) if raws.len() > 1 => return Ok(None),
                     _ => read,
                 };
-                let producer_expands_tilde = steps
-                    .iter()
-                    .find(|s| &s.name == *producer_name)
-                    .is_some_and(step_expands_tilde);
+                let producer_step = steps.iter().find(|s| &s.name == *producer_name);
+                let producer_expands_tilde = producer_step.is_some_and(step_expands_tilde);
                 let digest = hash_asset_for_step(
                     step,
                     read,
@@ -5366,10 +5366,18 @@ fn upstream_input_hash(
                     home.as_deref(),
                     producer_expands_tilde,
                 );
-                let Some(digest) = digest else {
-                    return Ok(None);
-                };
-                entries.insert(format!("read\u{1f}{read}"), digest);
+                match digest {
+                    Some(digest) => {
+                        entries.insert(format!("read\u{1f}{read}"), digest);
+                    }
+                    None if producer_step.is_some_and(|s| s.command.is_some()) => {
+                        entries.insert(
+                            format!("ran\u{1f}{producer_name}"),
+                            last_run(producer_name)?,
+                        );
+                    }
+                    None => return Ok(None),
+                }
             }
             _ => {
                 for (name, _) in &producers {

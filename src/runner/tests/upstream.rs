@@ -631,3 +631,46 @@ fn a_fingerprint_arc_0_3_0_wrote_still_matches_unchanged_inputs() {
     run(dir.path(), &engine, &state, false).unwrap();
     assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
 }
+
+/// A `command:` step may declare the table it loads by its bare name, which arc takes for
+/// a file and finds none. Its reader is held to that step's last execution, so it too runs
+/// after an interrupted run that ran the step and stopped before the reader.
+#[test]
+fn a_reader_of_a_name_with_no_file_runs_after_an_interrupted_run() {
+    let read = "CREATE TABLE summary AS SELECT count(*) FROM customers;";
+    let manifest = |line: &str| {
+        format!(
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: fetch\n    command: \"{line}\"\n    produces: [customers]\n\
+             \x20   preconditions:\n      - command: \"true\"\n\
+             \x20 - name: other\n    command: \"echo other\"\n\
+             \x20 - name: read\n    sql: models/read.sql\n"
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        &manifest("echo fetch"),
+        &[("models/read.sql", read)],
+    );
+    let state = MockStateBackend::new();
+    // Forced, since a command step that never ran is left to its precondition.
+    run(dir.path(), &MockEngine::new(), &state, true).unwrap();
+    let settled = MockEngine::new();
+    run(dir.path(), &settled, &state, false).unwrap();
+    assert!(sql_run(&settled).is_empty(), "{:?}", sql_run(&settled));
+
+    // `fetch` runs again, for its new command line, then `other` fails.
+    fs::write(dir.path().join("arcform.yaml"), manifest("echo again")).unwrap();
+    let interrupted = MockEngine::new();
+    interrupted.set_fail_on_call(1, 1, "other failed");
+    assert!(run(dir.path(), &interrupted, &state, false).is_err());
+    assert!(sql_run(&interrupted).is_empty());
+
+    let resumed = MockEngine::new();
+    run(dir.path(), &resumed, &state, false).unwrap();
+    assert_eq!(sql_run(&resumed), [read]);
+    let after = MockEngine::new();
+    run(dir.path(), &after, &state, false).unwrap();
+    assert!(sql_run(&after).is_empty(), "{:?}", sql_run(&after));
+}
