@@ -192,8 +192,8 @@ pub(crate) fn run_summary_from_contract(
     dir: &Path,
 ) -> RunSummary {
     let manifest_descriptions: HashMap<&str, Option<&str>> = manifest
-        .top_level_steps()
-        .iter()
+        .leaves()
+        .into_iter()
         .map(|s| (s.name.as_str(), s.description.as_deref()))
         .collect();
     let mut host_roots = vec![dir.to_string_lossy().into_owned()];
@@ -786,7 +786,7 @@ fn detect_stale_edit(
         .as_deref()
         .and_then(parse_rfc3339_utc);
 
-    for step in manifest.top_level_steps() {
+    for step in manifest.leaves() {
         let Some(rel_sql) = step.sql_file() else {
             continue;
         };
@@ -1052,8 +1052,8 @@ fn validate_chart_path(
 fn check_guard_ref(check_name: &str, line: usize, ctx: &mut CheckCtx<'_>) {
     let Some(step) = ctx
         .manifest
-        .top_level_steps()
-        .iter()
+        .leaves()
+        .into_iter()
         .find(|s| s.name == check_name)
     else {
         ctx.result.diagnostics.push(ReportDiagnostic {
@@ -1171,8 +1171,8 @@ fn resolve_nodes(nodes: &[ReportNode], ctx: &mut ResolveCtx<'_>) -> Vec<Resolved
                 for check_name in checks {
                     let declared_in_manifest = ctx
                         .manifest
-                        .top_level_steps()
-                        .iter()
+                        .leaves()
+                        .into_iter()
                         .any(|s| s.name == *check_name && s.is_check());
                     if !declared_in_manifest && !ctx.summary.checks.contains_key(check_name) {
                         ctx.errors.push(format!(
@@ -1218,7 +1218,7 @@ fn resolve_value_binding(
 }
 
 fn check_measure_step_in_manifest(manifest: &Manifest, step: &str, column: &str) -> Option<String> {
-    let Some(found) = manifest.top_level_steps().iter().find(|s| s.name == step) else {
+    let Some(found) = manifest.leaves().into_iter().find(|s| s.name == step) else {
         return Some(format!(
             "unknown step '{step}' in measure reference 'measures.{step}.{column}'"
         ));

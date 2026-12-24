@@ -600,7 +600,7 @@ pub(crate) fn transport_missing(step: &str, op: &str, feature: &str) -> Error {
 /// operator; it now loads, validates and is described, and only running it is
 /// refused.
 pub(crate) fn refuse_unrunnable(manifest: &crate::manifest::Manifest) -> Result<()> {
-    for step in manifest.top_level_steps() {
+    for step in manifest.leaves() {
         let Some(op) = step.op.as_deref().and_then(|op| resolve(op).ok()) else {
             continue;
         };

@@ -439,8 +439,14 @@ fn child_has_external_freshness_inner(
         .map(|(name, _)| name.as_str())
         .collect();
 
+    // A block's list and condition are read when the run reaches them, and a wait asks
+    // on each run, so nothing recorded can say the child would do nothing.
+    if manifest.blocks().next().is_some() || manifest.leaves().iter().any(|s| s.wait.is_some()) {
+        return Ok(true);
+    }
+
     let mut skipped_publish_steps = BTreeSet::new();
-    for step in manifest.top_level_steps() {
+    for step in manifest.leaves() {
         if step.command.is_some()
             || !step.preconditions.is_empty()
             || step
@@ -519,8 +525,8 @@ fn child_has_external_freshness_inner(
     if !built.graph.unreadable.is_empty()
         || !built.graph.passthrough_refusals.is_empty()
         || manifest
-            .top_level_steps()
-            .iter()
+            .leaves()
+            .into_iter()
             .any(|s| s.sql_file().is_some() && !built.sql_steps.contains_key(&s.name))
     {
         return Ok(true);
@@ -544,7 +550,7 @@ fn child_has_external_freshness_inner(
         })
         .collect();
 
-    for step in manifest.top_level_steps() {
+    for step in manifest.leaves() {
         if skipped_publish_steps.contains(step.name.as_str()) {
             continue;
         }
@@ -698,7 +704,7 @@ fn validate_child_containment(
         }
     }
 
-    for step in child.top_level_steps() {
+    for step in child.leaves() {
         if let Some(sql_path) = step.sql_file()
             && crate::record::leaves_the_folder(sql_path)
         {
@@ -760,7 +766,7 @@ fn validate_child_containment(
             )),
             other => other,
         })?;
-    for step in child.top_level_steps() {
+    for step in child.leaves() {
         let Some(step_assets) = child_graph.steps.get(&step.name) else {
             continue;
         };

@@ -453,13 +453,12 @@ fn implicit_engine_connection(
     manifest: &Manifest,
     env: &HashMap<String, String>,
 ) -> Option<(Connection, Option<String>)> {
-    let kind =
-        manifest.top_level_steps().iter().find_map(|step| {
-            match resolved_step_connection(manifest, step) {
-                Some((IMPLICIT_ENGINE_ALIAS, kind)) => Some(kind),
-                _ => None,
-            }
-        })?;
+    let kind = manifest.leaves().into_iter().find_map(|step| {
+        match resolved_step_connection(manifest, step) {
+            Some((IMPLICIT_ENGINE_ALIAS, kind)) => Some(kind),
+            _ => None,
+        }
+    })?;
     let var = |name: &str| env.get(name).cloned();
     let mut conn = Connection {
         r#type: kind,

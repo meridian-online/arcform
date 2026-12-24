@@ -1080,6 +1080,7 @@ fn protocol_edit(args: &Value) -> ToolResult {
     let history = open_history()?;
     crate::cli::edit_protocol_files(&dir, op, &history).map_err(|e| e.to_string())?;
     let manifest = crate::manifest::Manifest::load(&dir).map_err(|e| e.to_string())?;
+    // top level: the answer is `steps:` as it now stands, a block with its steps inside it.
     let steps = serde_json::to_value(manifest.top_level_steps()).map_err(|e| e.to_string())?;
     Ok(ToolOutput::json(steps))
 }

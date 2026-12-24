@@ -4395,8 +4395,12 @@ fn format_protocol_reading_summary(reading: &crate::protocol_reading::ProtocolRe
             StepKind::Command => "command",
             StepKind::Check => "check",
             StepKind::Measure => "measure",
+            StepKind::Block => "block",
+            StepKind::Wait => "wait",
             StepKind::Hook => "hook",
         };
+        // A step inside a block sits under its block's line.
+        let indent = if step.block.is_some() { "    " } else { "  " };
         let mut details = Vec::new();
         if let Some(op) = &step.operator {
             details.push(format!("{}@{}", op.name, op.version));
@@ -4424,9 +4428,15 @@ fn format_protocol_reading_summary(reading: &crate::protocol_reading::ProtocolRe
             details.push(prod);
         }
         if details.is_empty() {
-            let _ = writeln!(out, "  {} [{}]", step.name, kind);
+            let _ = writeln!(out, "{indent}{} [{}]", step.name, kind);
         } else {
-            let _ = writeln!(out, "  {} [{}]: {}", step.name, kind, details.join("; "));
+            let _ = writeln!(
+                out,
+                "{indent}{} [{}]: {}",
+                step.name,
+                kind,
+                details.join("; ")
+            );
         }
     }
     if !reading.connections.is_empty() {
@@ -6812,6 +6822,7 @@ mod tests {
             steps: vec![StepReading {
                 name: "recent".to_string(),
                 kind: StepKind::Sql,
+                block: None,
                 operator: None,
                 statements: Vec::new(),
                 reads: vec!["app_db.orders".to_string()],
@@ -6877,6 +6888,7 @@ mod tests {
                 StepReading {
                     name: "init".to_string(),
                     kind: StepKind::Hook,
+                    block: None,
                     operator: None,
                     statements: Vec::new(),
                     reads: Vec::new(),
@@ -6894,6 +6906,7 @@ mod tests {
                 StepReading {
                     name: "load".to_string(),
                     kind: StepKind::Sql,
+                    block: None,
                     operator: None,
                     statements: vec![stmt(1), stmt(2)],
                     reads: vec!["raw_orders".to_string()],
@@ -6911,6 +6924,7 @@ mod tests {
                 StepReading {
                     name: "patch".to_string(),
                     kind: StepKind::Sql,
+                    block: None,
                     operator: None,
                     statements: vec![stmt(1)],
                     reads: Vec::new(),
@@ -6931,6 +6945,7 @@ mod tests {
                 StepReading {
                     name: "export".to_string(),
                     kind: StepKind::Op,
+                    block: None,
                     operator: Some(OperatorRef {
                         name: "parquet_export".to_string(),
                         version: "1.0.0".to_string(),
@@ -6952,6 +6967,7 @@ mod tests {
                 StepReading {
                     name: "note".to_string(),
                     kind: StepKind::Command,
+                    block: None,
                     operator: None,
                     statements: Vec::new(),
                     reads: Vec::new(),
@@ -6969,6 +6985,7 @@ mod tests {
                 StepReading {
                     name: "verify".to_string(),
                     kind: StepKind::Check,
+                    block: None,
                     operator: None,
                     statements: vec![stmt(1)],
                     reads: vec!["orders".to_string()],
@@ -6986,6 +7003,7 @@ mod tests {
                 StepReading {
                     name: "count".to_string(),
                     kind: StepKind::Measure,
+                    block: None,
                     operator: None,
                     statements: vec![stmt(1)],
                     reads: vec!["orders".to_string()],

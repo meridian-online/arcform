@@ -1008,8 +1008,10 @@ where
             }
         };
 
-    // 1. Pipeline steps in manifest order (filtered by `runnable_steps` when provided).
-    for step in manifest.top_level_steps() {
+    // 1. Pipeline steps in run order, the steps inside blocks among them (filtered by
+    // `runnable_steps` when provided). A list's step is read with its stand-ins, so its
+    // operator can say which secrets its settings need.
+    for step in manifest.leaves_to_read() {
         if let Some(active) = runnable_steps
             && !active.contains(&step.name)
         {
@@ -1230,8 +1232,8 @@ pub(crate) fn manifest_secret_extensions(manifest: &Manifest) -> Vec<RequiredSec
         manifest.hooks.on_exit.as_ref(),
     ];
     let sql_steps = manifest
-        .top_level_steps()
-        .iter()
+        .leaves()
+        .into_iter()
         .chain(hooks.into_iter().flatten())
         .filter(|step| step.sql_file().is_some());
     for step in sql_steps {

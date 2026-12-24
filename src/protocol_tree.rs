@@ -239,12 +239,21 @@ pub(crate) fn run_protocol_check(
             .expect("a manifest path always has a parent directory");
         match Manifest::load(dir) {
             Ok(manifest) => {
+                // The steps that run something, those inside a block among them.
                 writeln!(
                     out,
                     "loaded  {} ({} step(s))",
                     path.display(),
-                    manifest.top_level_steps().len()
+                    manifest.leaves().len()
                 )?;
+                for block in manifest.blocks() {
+                    writeln!(
+                        out,
+                        "        block '{}': {}",
+                        block.name.trim(),
+                        block_sentence(block)
+                    )?;
+                }
             }
             Err(error) => {
                 refused += 1;
@@ -382,8 +391,40 @@ fn step_kind_cell(step: &Step) -> String {
         "`wait:`".to_string()
     } else {
         // A block: it runs nothing itself, and holds the steps that do.
-        "`steps:`".to_string()
+        format!("`steps:` {}", block_sentence(step).replace('|', "\\|"))
     }
+}
+
+/// When a block's steps run, in words, on one line: its list, its condition and its
+/// retry. A list read from a table or a file and a condition's answer are not known
+/// before the run, and the sentence says so.
+fn block_sentence(block: &Step) -> String {
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut parts = Vec::new();
+    if let Some(query) = &block.only_if {
+        parts.push(format!(
+            "only if: {}, asked when the run reaches it",
+            one_line(query).trim_end_matches(';')
+        ));
+    }
+    if let Some(list) = &block.for_each {
+        if let Some(values) = &list.values {
+            let word = if values.len() == 1 { "value" } else { "values" };
+            parts.push(format!("for each of {} {word}", values.len()));
+        } else if let Some(source) = list.table.as_deref().or(list.file.as_deref()) {
+            parts.push(format!(
+                "for each row of {}, read when the run reaches it",
+                one_line(source)
+            ));
+        }
+    }
+    if let Some(retry) = &block.retry {
+        parts.push(format!(
+            "tried up to {} times while a check inside fails",
+            retry.max_attempts
+        ));
+    }
+    parts.join("; ")
 }
 
 /// Lifecycle hooks declared on `manifest`, in execution order.
@@ -498,11 +539,13 @@ pub(crate) fn render_step_block(manifest: &Manifest) -> String {
         String::new(),
         shell_step_sentence(manifest),
     ];
-    if !manifest.top_level_steps().is_empty() || !hooks.is_empty() {
+    // top level: the table numbers the entries as written, and a block's steps under it.
+    let entries = manifest.top_level_steps();
+    if !entries.is_empty() || !hooks.is_empty() {
         lines.push(String::new());
         lines.push("| # | Step | How it runs |".to_string());
         lines.push("|---|---|---|".to_string());
-        for (index, step) in manifest.top_level_steps().iter().enumerate() {
+        for (index, step) in entries.iter().enumerate() {
             lines.push(format!(
                 "| {} | `{}` | {} |",
                 index + 1,
