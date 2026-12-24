@@ -246,10 +246,12 @@ impl Operator for ParseInternationalAddress {
 
     #[cfg(feature = "libpostal")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
+        use std::time::Instant;
         let cfg = ParseInternationalAddressConfig::parse(with)?;
         // Loading the model counts towards the step's time, but cannot be interrupted.
-        let started = std::time::Instant::now();
-        let out_of_time = || ctx.timeout.is_some_and(|limit| started.elapsed() >= limit);
+        let deadline = ctx.timeout.map(|limit| Instant::now() + limit);
+        let out_of_time =
+            || deadline.is_some_and(|at| at.saturating_duration_since(Instant::now()).is_zero());
         let timeout = || Error::StepTimeout {
             step: ctx.step_name.to_string(),
         };
@@ -315,14 +317,14 @@ mod tests {
     use super::*;
 
     /// A run whose own limit is spent gives its next step no time at all. The context holds
-    /// no model, so reaching for it would fail in another way.
+    /// no model, so reaching for it fails in another way.
     #[cfg(feature = "libpostal")]
     #[test]
     fn a_step_with_no_time_left_stops_before_it_loads_the_model() {
         let dir = tempfile::tempdir().unwrap();
         let env = std::collections::HashMap::new();
         let forwarded = std::sync::Mutex::new(Vec::new());
-        let ctx = OpContext {
+        let mut ctx = OpContext {
             dir: dir.path(),
             db_path: dir.path(),
             env: &env,
@@ -347,6 +349,16 @@ mod tests {
         let stopped = ParseInternationalAddress.run(&with, &ctx).err();
         assert!(
             matches!(&stopped, Some(Error::StepTimeout { step }) if step == "split_places"),
+            "{stopped:?}"
+        );
+
+        // With no limit the step goes on to ask for the model this context lacks.
+        ctx.timeout = None;
+        let stopped = ParseInternationalAddress.run(&with, &ctx).err();
+        assert!(
+            stopped
+                .as_ref()
+                .is_some_and(|e| !matches!(e, Error::StepTimeout { .. })),
             "{stopped:?}"
         );
     }
