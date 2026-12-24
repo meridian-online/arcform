@@ -643,7 +643,7 @@ mod tests {
     fn a_number_under_a_shared_calling_code_has_its_own_region() {
         for (raw, region, valid) in [
             ("+39 02 3661 8300", "IT", "true"),
-            ("+39 06 6982 0000", "IT", "true"),
+            ("+39 06 6971 2345", "IT", "true"),
             ("+39 06 6981 2345", "VA", "true"),
             ("+39 312 345 6789", "IT", "true"),
             ("+1 650 253 0000", "US", "true"),
