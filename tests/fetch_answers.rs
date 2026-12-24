@@ -72,7 +72,7 @@ fn a_refusal_reads_as_before() {
     let site = Site::start();
     let dir = project(
         &site,
-        "hooks:\n  on_failure:\n    - name: note\n      \
+        "hooks:\n  on_failure:\n    name: note\n    \
          command: echo \"$ARC_FAILED_STEP $ARC_EXIT_CODE\" > failed.txt\n",
     );
     let (code, _, stderr) = run(dir.path());
