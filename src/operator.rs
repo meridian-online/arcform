@@ -12362,7 +12362,7 @@ const UMAP_PROJECT_PY: &str = include_str!("../operators/umap_project/umap_proje
 /// differently the trap stops biting, materialising succeeds, and the test goes RED on
 /// its own `expect_err`. It cannot drift quietly.
 #[cfg(test)]
-const UMAP_PROJECT_CACHE_DIR: &str = "arcform-op-umap_project-1.2.0";
+const UMAP_PROJECT_CACHE_DIR: &str = "arcform-op-umap_project-1.2.1";
 
 /// The metrics a manifest may ask for, and the single place they are written down:
 /// [`with_schema`] emits this array as the field's `enum`, so an authoring form and
@@ -12573,9 +12573,10 @@ impl Operator for UmapProject {
     // that sets no `fit:` gets exactly the argv, the assets and the map it got at
     // 1.1.0 — so a minor bump; `@1` in a manifest still resolves it. 1.1.0 was the
     // bump for `projection_fit_id`, the output column that says WHICH fit a file was
-    // drawn from; this one is the fit itself.
+    // drawn from; this one is the fit itself. 1.2.1 changes no option or output: the
+    // script writes the fit to `<fit>.part` and renames it into place.
     fn version(&self) -> semver::Version {
-        semver::Version::new(1, 2, 0)
+        semver::Version::new(1, 2, 1)
     }
 
     fn assets(&self, with: &Value) -> Result<OpAssets> {
@@ -12646,7 +12647,7 @@ fn umap_project_invocation(cfg: &UmapProjectConfig, dir: &Path) -> Result<Vec<St
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let script = materialize_frozen_script("umap_project", "1.2.0", UMAP_PROJECT_PY)?;
+    let script = materialize_frozen_script("umap_project", "1.2.1", UMAP_PROJECT_PY)?;
     let extra = umap_project_args(
         &input.display().to_string(),
         &cfg.columns,
@@ -15721,7 +15722,7 @@ out: build/records.jsonl
     fn umap_project_is_in_catalog_and_versioned() {
         let op = resolve("umap_project@1").expect("umap_project is in the catalog");
         assert_eq!(op.name(), "umap_project");
-        assert_eq!(op.version(), semver::Version::new(1, 2, 0));
+        assert_eq!(op.version(), semver::Version::new(1, 2, 1));
         // No feature gate: a consumer built without `http-fetch` still resolves it.
         assert!(
             catalog().iter().any(|o| o.name() == "umap_project"),
