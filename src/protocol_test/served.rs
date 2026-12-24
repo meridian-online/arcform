@@ -21,6 +21,7 @@ use crate::engine::DuckDbEngine;
 use crate::introspect::{StepSql, engine_is_duckdb};
 use crate::manifest::{Manifest, Severity, Step, normalize_declared_path};
 use crate::operator::RunProtocolConfig;
+use crate::operator::pinned_script::runs_a_carried_script;
 use crate::runner::component_matches;
 use crate::subflow::{MAX_SUBFLOW_DEPTH, ProtocolRef, parse_protocol_ref};
 
@@ -57,7 +58,7 @@ pub(crate) struct Judged {
     /// The published tables it reads, through the steps before it.
     pub tables: BTreeSet<String>,
     /// The files it reads the same way, relative to the Protocol's folder: data, and the
-    /// SQL, `uv` script or child Protocol of the check and of the steps it reads through. A
+    /// SQL, carried script or child Protocol of the check and of the steps it reads through. A
     /// script a `command:` runs is one only when the step's `depends_on:` names it.
     pub files: BTreeSet<String>,
     /// The lines of the manifest that define those steps, 1-based and inclusive. `None`
@@ -126,11 +127,11 @@ fn child_folder(step: &Step) -> Option<String> {
     }
 }
 
-/// Whether a step runs a script, whose own fetches arc cannot see: a `command:` or `uv` step,
-/// or one running a child Protocol that holds such a step or hook. A child that cannot be
-/// read is refused by `inspect`.
+/// Whether a step runs a script, whose own fetches arc cannot see: a `command:` step, one
+/// running a script the Protocol carries, or one running a child Protocol that holds such a
+/// step or hook. A child that cannot be read is refused by `inspect`.
 fn runs_a_script(step: &Step, dir: &Path, depth: usize) -> bool {
-    if step.command.is_some() || operator(step).is_some_and(|op| op.name() == "uv") {
+    if step.command.is_some() || operator(step).is_some_and(|op| runs_a_carried_script(op.name())) {
         return true;
     }
     let Some(folder) = child_folder(step) else {
@@ -226,7 +227,7 @@ fn standings(
         if let Some(folder) = child_folder(step) {
             standing.files.insert(normalize_declared_path(&folder));
         }
-        if operator(step).is_some_and(|op| op.name() == "uv")
+        if operator(step).is_some_and(|op| runs_a_carried_script(op.name()))
             && let Some(script) = step.with.as_ref().and_then(|w| w.get("script")?.as_str())
         {
             standing.files.insert(normalize_declared_path(script));

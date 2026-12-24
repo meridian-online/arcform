@@ -24,6 +24,11 @@ env:
   # `bundled` feature, so the install step below writes the *_DIR / LD_LIBRARY_PATH
   # env vars that libduckdb-sys and the test runtime read.
   DUCKDB_VERSION: v2.0.1
+  # Development builds here carry no debug information. Each of the hundred or so test
+  # binaries links every dependency's copy of it, and the data-frame crates behind
+  # `file-readers` and `file-writers` alone hold enough to fill the runner's disk. A
+  # failed assertion still prints its file and line; only a backtrace loses its lines.
+  CARGO_PROFILE_DEV_DEBUG: "0"
   # The finetype CLI release the build job installs, and the SHA-256 of its
   # x86_64-unknown-linux-gnu archive (the `.sha256` asset beside it on the release).
   # A new finetype release reaches CI only when these move, so a flag it drops fails
@@ -88,6 +93,13 @@ jobs:
       # here with the standard library alone.
       - name: ydf tests
         run: python3 operators/ydf/test_ydf.py
+      # statsforecast_series.py and surprise_ratings.py import their libraries inside
+      # `run()`, so their refusals, and how a forecast's future dates are worked out, are
+      # tested here with the standard library alone.
+      - name: statsforecast tests
+        run: python3 operators/statsforecast/test_statsforecast.py
+      - name: surprise tests
+        run: python3 operators/surprise/test_surprise.py
       # rest_fetch.py, the dlt operator's script, likewise imports dlt inside `fetch()`,
       # so its refusals and its canonical, atomic write are tested here with the
       # standard library alone.
@@ -396,6 +408,7 @@ jobs:
           cargo test --workspace --test arc_test -- --include-ignored a_table_fixture_in_an_xlsx_file
           cargo test --workspace --test extension_operations -- --include-ignored
           cargo test --workspace --test sink_operations -- --include-ignored
+          cargo test --workspace --test file_readers -- --include-ignored
           cargo test --workspace --test spatial_operations -- --include-ignored
           cargo test --workspace --lib inspect::tests -- --include-ignored
           cargo test --workspace --test connections -- --include-ignored
@@ -418,6 +431,32 @@ jobs:
 
       - name: test (uv operator, including the test that needs a real uv)
         run: cargo test --workspace --test uv_operator -- --include-ignored
+
+      # `bun@1` and `uvr@1`, the same operator for JavaScript and R. Their tests that need
+      # the real programs show what only those can: that the pinned packages, and for uvr
+      # the pinned R, are the ones the script gets. uvr downloads R once.
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+
+      - name: Install uvr
+        env:
+          UVR_VERSION: v0.4.9
+          UVR_SHA256: ed426e163c640d61a8ae292fccda77ce252631ae157be7f667962c16be8977cf
+        run: |
+          set -euo pipefail
+          archive="uvr-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o "/tmp/$archive" \
+            "https://github.com/nbafrank/uvr/releases/download/${UVR_VERSION}/$archive"
+          echo "${UVR_SHA256}  /tmp/$archive" | sha256sum -c -
+          mkdir -p "$HOME/uvr"
+          tar -xzf "/tmp/$archive" -C "$HOME/uvr"
+          "$HOME/uvr/uvr" --version
+          echo "$HOME/uvr" >> "$GITHUB_PATH"
+
+      - name: test (bun and uvr operators, on the real programs)
+        run: cargo test --workspace --test script_operators -- --include-ignored
 
       # `umap_project --fit` end to end, and it has to be here rather than in the
       # `operators` job because it runs a real projection: UMAP, numpy and DuckDB under
@@ -451,6 +490,16 @@ jobs:
       - name: ydf end to end
         run: uv run operators/ydf/test_ydf_e2e.py
 
+      # `statsforecast@1` and `surprise@1` end to end, on public data that needs no download
+      # (statsforecast ships the airline passengers; the restaurant ratings are in
+      # operators/surprise/testdata). They pin what the stdlib suites cannot reach: that
+      # each beats a naive baseline on data held back, and that two runs write the same
+      # bytes whatever order the rows are in.
+      - name: statsforecast end to end
+        run: uv run operators/statsforecast/test_statsforecast_e2e.py
+      - name: surprise end to end
+        run: uv run operators/surprise/test_surprise_e2e.py
+
       # `dlt@1` end to end: the script pages a local three-page API through dlt under
       # `uv`, which the `operators` job has none of. It pins what the stdlib suite cannot
       # reach: that bracketed query keys reach the request unchanged, that following
@@ -469,6 +518,10 @@ jobs:
       # directory, where a script named for its package would import itself.
       - name: ydf through arc
         run: cargo test --workspace --test ydf -- --include-ignored
+
+      # `statsforecast@1` and `surprise@1` driven through `arc run`, for the same reason.
+      - name: statsforecast and surprise through arc
+        run: cargo test --workspace --test statsforecast_surprise -- --include-ignored
 
       # `frictionless_validate@1` end to end: real Frictionless validation under `uv`
       # (both standalone and driven through `arc run`).
@@ -520,13 +573,14 @@ jobs:
         run: cargo test --workspace --features mcp
 
       # `opendal` is off by default, so run the OpenDAL S3 remote freshness tests,
-      # `arc storage ls` tests, and the opendal_fetch operator tests here (the opendal
+      # `arc storage ls` tests, and the opendal_* operator tests here (the opendal
       # dependency graph is already built by the clippy step above).
       - name: test (opendal)
         run: |
           cargo test --workspace --features opendal --lib remote_freshness
           cargo test --workspace --features opendal --lib storage::
-          cargo test --workspace --features opendal --lib operator::tests::opendal_fetch
+          cargo test --workspace --features opendal --lib opendal
+          cargo test --workspace --features opendal --lib sftp::
           cargo test --workspace --features opendal --test remote_reads
           cargo test --workspace --features opendal --test operator_secrets
           cargo test --workspace --features opendal --test storage_ls
@@ -541,6 +595,12 @@ jobs:
           cargo test --no-default-features --lib operator::
           cargo test --no-default-features --lib shell::
           cargo test --no-default-features --test transport_free_reading
+
+      # This job builds the suite for several sets of features, and a runner out of disk
+      # stops with no test named, so say how close it came.
+      - name: Disk space left
+        if: always()
+        run: df -h /
 
   # tests/live_services.rs: Protocols run against a real PostgreSQL, MySQL, MongoDB,
   # S3-compatible store, FTP server, SFTP server and HTTP echo server, which
@@ -560,6 +620,7 @@ jobs:
           key: services
       - name: The service scripts are POSIX sh
         run: shellcheck -x --shell=sh scripts/test-services.sh tests/services/files/entrypoint.sh
+          && shellcheck tests/services/hdfs/start.sh
       - name: Install DuckDB (C library + CLI)
         run: |
           set -euo pipefail
@@ -578,12 +639,12 @@ jobs:
           echo "$HOME/duckdb" >> "$GITHUB_PATH"
       # arc installs these itself; staged first so a registry that serves nothing is a red
       # step here, and the tests do not each download one at once.
-      - name: Stage the postgres, mysql, ducklake and httpfs DuckDB extensions
+      - name: Stage the postgres, mysql, ducklake, httpfs and webbed DuckDB extensions
         run: |
           set -euo pipefail
-          "$HOME/duckdb/duckdb" -c "INSTALL postgres; INSTALL mysql; INSTALL ducklake; INSTALL httpfs;"
+          "$HOME/duckdb/duckdb" -c "INSTALL postgres; INSTALL mysql; INSTALL ducklake; INSTALL httpfs; INSTALL webbed FROM community;"
           dir="$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64"
-          for name in postgres_scanner mysql_scanner ducklake httpfs; do
+          for name in postgres_scanner mysql_scanner ducklake httpfs webbed; do
             test -f "$dir/$name.duckdb_extension"
           done
       - name: Install uv

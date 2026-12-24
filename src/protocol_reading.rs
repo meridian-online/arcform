@@ -123,7 +123,9 @@ pub struct OperatorRole {
     /// The `with:` key (or dotted path into a list or object, such as `inputs.path`
     /// or `tables.from`).
     pub name: String,
-    /// Asset kind: `"file"`, `"directory"`, `"pattern"`, `"table"`, `"column"`, or `"any"`.
+    /// Asset kind: `"file"`, `"directory"`, `"pattern"`, `"table"`, `"remote"`,
+    /// `"column"`, or `"any"`. A `"remote"` role's value may be a short form of the
+    /// asset's name, as a spreadsheet's id is: [`check_operator_with`] gives the name.
     pub kind: String,
     /// Whether the role takes a list rather than a single value.
     pub list: bool,
@@ -231,6 +233,24 @@ pub struct CheckWithResult {
 /// config-parse/validation faults) and resolved typed assets on success.
 pub fn check_operator_with(op_ref: &str, with: &serde_json::Value) -> Result<CheckWithResult> {
     crate::operator::check_with_full(op_ref, with)
+}
+
+/// One read-only `SELECT` giving what a step of the operator `op_ref` would write, so a
+/// tool can show it before anything is written: the input table's rows for an operator
+/// that writes a table out, or the name and size of each file one would pack. `None` for
+/// an operator with no such query.
+///
+/// Reads the Protocol's folder `dir` only to list files, and its spec to follow the links
+/// `arc run --input` made, and writes nothing. The query
+/// reads no file and no network, so it runs on a connection with external access off.
+/// Returns `Err` for an unknown operator, a `with:` that [`check_operator_with`] faults,
+/// or a named file that is not there.
+pub fn operator_preview_sql(
+    dir: &Path,
+    op_ref: &str,
+    with: &serde_json::Value,
+) -> Result<Option<String>> {
+    crate::operator::preview_sql(op_ref, with, dir)
 }
 
 /// Every operator name in the built-in operator catalogue, in catalogue order.
