@@ -1707,6 +1707,8 @@ def _() -> None:
         check("a block indented under something new", "src/wrapped.rs" not in moved, moved)
         check("a run too short to call a move", "src/little.rs" not in moved, moved)
         check("a function under a line that reads as a file header", moved.get("src/below.rs") == whole, moved)
+        reached = mc.changed_lines(root, "trunk", None)
+        check("a test file renamed into production is read", reached.get("src/promoted.rs") == whole, reached)
         check("a helper from a test file is new code", "src/promoted.rs" not in moved, moved)
         check("a helper from a `#[cfg(test)]` item is new code", "src/ungated.rs" not in moved, moved)
         check("code moved within its own file", "src/a.rs" not in moved, moved)

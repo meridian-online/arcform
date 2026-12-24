@@ -2329,7 +2329,9 @@ def diff_text(root: Path, base: str, paths: list[str] | None) -> str:
     base = merge_base(root, base)
     # `--minimal`: on a large file git otherwise settles for a rough diff, which shows
     # lines nobody touched as removed and added again.
-    args = ["diff", "--unified=0", "--minimal", "--no-color", base, "--", *(paths or ["src"])]
+    # `--no-renames`: a renamed file otherwise shows no lines, so a test file renamed
+    # into production would pass unread; `moved_lines` leaves out the rest.
+    args = ["diff", "--unified=0", "--minimal", "--no-renames", "--no-color", base, "--", *(paths or ["src"])]
     return git(root, *args)
 
 
