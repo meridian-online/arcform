@@ -1,6 +1,6 @@
 # Releasing arcform
 
-A release is a pushed version tag. `.github/workflows/release.yml` does the rest: it builds `arc` for four targets, publishes a GitHub release whose notes are the tag's section of `CHANGELOG.md`, publishes the crates to crates.io and sends the install script to the install site. Nothing is published from a laptop.
+A release is a pushed version tag. `.github/workflows/release.yml` does the rest: it builds `arc` for four targets, publishes a GitHub release whose notes are the tag's section of `CHANGELOG.md`, publishes the crate to crates.io and sends the install script to the install site. Nothing is published from a laptop.
 
 The agent-facing walkthrough is the release skill, `.claude/skills/release/SKILL.md`. This page says what the machinery does and what it requires.
 
@@ -46,7 +46,7 @@ The Linux binaries are built on Ubuntu 22.04, so they need glibc 2.35 or later. 
 ## The release, step by step
 
 1. **On a branch**, bump `version` in `Cargo.toml` (and the `**Version:**` line in `CLAUDE.md`, and the exact `=X.Y.Z` library snippet in `README.md`, `src/lib.rs` and `src/spec.rs`, which `tests/public_surface.rs` checks), then refresh `Cargo.lock` with `cargo metadata --format-version 1 > /dev/null` and check it with `cargo metadata --locked --format-version 1 > /dev/null`: every build leg uses `--locked`, so a stale lock fails the tag. Move `CHANGELOG.md`'s `[Unreleased]` items under `## [X.Y.Z] - YYYY-MM-DD`, leaving an empty `[Unreleased]` above it, and update the link definitions at the foot of the file: `[Unreleased]: https://github.com/meridian-online/arcform/compare/vX.Y.Z...HEAD`, and a new `[X.Y.Z]: https://github.com/meridian-online/arcform/releases/tag/vX.Y.Z` above the previous version's. Set `metadata.arc_version` in each `skills/*/SKILL.md` to the new version and run `python3 scripts/generate-plugins.py`, which writes it into each agent's plugin manifest; `tests/skills.rs` and `tests/plugin_manifests.rs` fail CI until both match. Run `python3 scripts/check_release_tag.py --tag vX.Y.Z` to see the guard accept it.
-2. **Open a pull request** and wait for CI. `release-guard` rehearses the tag against the bumped tree; the `bundled` and `package` jobs build the release binary and package both crates.
+2. **Open a pull request** and wait for CI. `release-guard` rehearses the tag against the bumped tree; the `bundled` and `package` jobs build the release binary and package the crate.
 3. **Hugh merges it and pushes the tag** from `main`: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 4. **Watch the release workflow** (`gh run watch`) until all seven jobs are green, then check the release page lists eight assets.
 5. **Open a pull request in the web repository** adding the `releases.json` row dated to the release's publish date, `content/changelog/arcform-vX-Y-Z.mdx`, and any change to the docs page's install section.
