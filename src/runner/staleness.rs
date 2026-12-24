@@ -100,7 +100,8 @@ pub(super) struct StalenessInputs<'a> {
 /// A step is stale if:
 /// - `force` is true (all steps run)
 /// - It's a command step with no `preconditions:` (always re-runs)
-/// - It has no prior state (first run)
+/// - It has no prior state (first run), unless it is a `command:` step whose
+///   `preconditions:` all hold, which can skip on its first run
 /// - Its prior run failed
 /// - Its configuration changed — a `sql:` file's bytes, an `op:` step's operator
 ///   reference plus `with:` block, or a `command:` step's own command line
@@ -422,7 +423,8 @@ pub(super) fn compute_staleness(inputs: &StalenessInputs) -> Result<Staleness> {
 /// failing on missing required parameters, leaving any hash-clean step that references an
 /// unresolved required parameter undecided. And the state is read from a
 /// [`state::StateSnapshot`], so a Protocol that has never run creates no database here
-/// and reads as every step stale. A run's checks before staleness (the engine, the
+/// and reads as every step stale, but for a `command:` step with `preconditions:`, which
+/// is undecided. A run's checks before staleness (the engine, the
 /// extensions, the order of steps) are not made: this says which steps would run, not
 /// whether the run would start.
 pub(crate) struct WouldRun {
@@ -1526,13 +1528,13 @@ pub(super) fn glob_match(p: &[char], n: &[char]) -> bool {
 }
 
 /// A combined content hash over every asset a step is answerable for that is
-/// actually backed by bytes on disk — `File` and `Directory` kinds, per
+/// actually backed by bytes on disk — `File`, `Directory` and `Pattern` kinds, per
 /// `declared_kind`: what it produces, plus what it reads directly that nothing in
 /// the manifest produces (an external input — the shape of a file a `command:` step
-/// writes before a typed step owns it). `Table` and `Pattern` never
-/// participate — a table is left to the existing config-hash and
-/// downstream-propagation machinery, and a pattern's staleness comes from what
-/// produces the matches, not from the pattern string itself. This only ever adds
+/// writes before a typed step owns it). A `Pattern` is hashed as the files it matches.
+/// `Table` and `Remote` never participate — a table is left to the existing config-hash
+/// and downstream-propagation machinery, and a remote asset to its validators (see
+/// [`remote_freshness`]). This only ever adds
 /// file-backed bytes to the staleness question, never subtracts from it.
 ///
 /// Resolves each name through [`crate::asset::StepAssets::declared_case`] — the RAW,
@@ -1594,7 +1596,7 @@ pub(super) fn glob_match(p: &[char], n: &[char]) -> bool {
 /// against: a truncated artifact whose stale `.arcmeta` sidecar still claims to be
 /// what the step wrote.
 ///
-/// A step with no file- or directory-typed produced/external-read assets hashes the
+/// A step with no file, directory or pattern among those assets hashes the
 /// empty input deterministically — stable across runs, so it never falsely reads as
 /// changed.
 pub(super) fn produced_artifact_hash(
