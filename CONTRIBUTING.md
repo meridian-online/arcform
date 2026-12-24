@@ -65,7 +65,7 @@ You need Rust (CI uses 1.94), Python 3, and both DuckDB's shared library and its
    python3 -I scripts/check_wiring.py
    ```
 
-   Add a new test file to `tests/cli.rs`, `tests/tools.rs` or `tests/library.rs`, whose opening comments say which; Cargo compiles only the files they name. One file's tests run with `cargo test --test cli <file>::`.
+   Add a new test file to `tests/cli.rs`, `tests/tools.rs` or `tests/library.rs`, whose opening comments say which. Cargo compiles only the files those three name, and the `[[test]]` targets in `Cargo.toml` that stand alone. Run one file's tests by its target and name, such as `cargo test --test cli checks::`, `cargo test --test tools uv_operator:: -- --include-ignored` or `cargo test --test library yaml_splice::`; add `--features mcp` for a file that opens with `#![cfg(feature = "mcp")]`.
 
 5. If you changed `arc mcp` or a skill, also run `cargo test --workspace --features mcp`.
 6. If you changed how arc reaches a database, object store, file server or web address, also run the tests against real ones. They need Docker, `uv` and, once, `duckdb -c "INSTALL postgres; INSTALL mysql;"`:

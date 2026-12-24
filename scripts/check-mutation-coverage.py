@@ -2740,8 +2740,8 @@ def test_files_declared_in(root: Path, rel_src: str) -> dict[str, str]:
     source = root / rel_src
     try:
         text = source.read_text(encoding="utf-8")
-    except OSError:
-        return {}
+    except OSError as err:
+        raise Harness(f"cannot read the test target {rel_src}: {err}") from err
     beside = PurePosixPath(rel_src).parent
     return {
         name: (beside / f"{name}.rs").as_posix()

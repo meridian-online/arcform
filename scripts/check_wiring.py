@@ -24,10 +24,11 @@ package.
 
    The files of tests/ are modules of a few test targets (`tests/cli.rs`
    says why), which brings three faults Cargo does not report, so each fails
-   here: a file no target declares, which is never compiled; a filter in a
-   workflow that names no test, which runs none and passes; and a file sharing
-   an executable with others that sets an environment variable or the working
-   directory, which every test in the process sees.
+   here: a file no target declares, or that no workflow command's features
+   reach, which is never compiled; a filter in a workflow that names no test,
+   which runs none and passes; and a file sharing an executable with others that
+   sets an environment variable or the working directory, which every test in the
+   process sees.
 
    A filter ends in `::`, and in a one-line `run:` a colon before a space or the
    line's end makes the whole workflow invalid YAML, so GitHub runs none of it.
@@ -553,7 +554,7 @@ def parse_cargo_test(args):
     the features it asks for."""
     targets, filters, skips, features = set(), [], [], []
     explicit = False
-    ignored = exact = all_features = False
+    ignored = only_ignored = exact = all_features = False
     default_features = True
     try:
         split = args.index("--")
@@ -599,6 +600,7 @@ def parse_cargo_test(args):
         a = post[i]
         if a in ("--include-ignored", "--ignored"):
             ignored = True
+            only_ignored = only_ignored or a == "--ignored"
         elif a == "--exact":
             exact = True
         elif a == "--skip":
@@ -610,7 +612,7 @@ def parse_cargo_test(args):
         else:
             filters.append(a)
         i += 1
-    return {"targets": targets if explicit else None, "ignored": ignored,
+    return {"targets": targets if explicit else None, "ignored": ignored, "only_ignored": only_ignored,
             "filters": filters, "exact": exact, "skips": skips,
             "features": features, "all_features": all_features,
             "default_features": default_features}
@@ -640,15 +642,24 @@ def selects(cmd, target, mods, name):
     return any(f in full for f in cmd["filters"])
 
 
+def builds(cmd, target):
+    """True when `cmd` builds `target`: it names it, or names none or all."""
+    return cmd["targets"] is None or "*" in cmd["targets"] or target in cmd["targets"]
+
+
 def names_a_test(filt, cmd, target, mods, test):
     """True when `filt` selects this test under `cmd`, which runs it. A macro's
     tests have no name here, so a filter reaching past their module counts."""
-    if (test["ignored"] and not cmd["ignored"]) or target not in cmd["targets"]:
+    if not builds(cmd, target) or (cmd["only_ignored"] if not test["ignored"] else not cmd["ignored"]):
         return False
     if test["name"] is None:
         prefix = "::".join(mods) + "::"
+        if any(s in prefix for s in cmd["skips"]):
+            return False
         return filt in prefix or filt.startswith(prefix)
     full = "::".join(mods + [test["name"]])
+    if any(s == full if cmd["exact"] else s in full for s in cmd["skips"]):
+        return False
     return filt == full if cmd["exact"] else filt in full
 
 
@@ -789,11 +800,20 @@ def main():
         if not (root / rel).is_file():
             problems.append(f"Cargo.toml: the test target {roots[rel][0]} names {rel}, which is not there")
     compiled = []  # (target, module path, gate, test) for every test
+    test_files = {}  # {target: the files under tests/ in it that hold a test}
+    for rel, tests, *_ in scanned:
+        for target, _, _ in places.get(rel, []) if tests else []:
+            test_files.setdefault(target, set()).add(rel)
     for rel, tests, _, _, process_calls in scanned:
         if rel.startswith("tests/") and rel not in places:
             problems.append(f"{rel}: no test target compiles it, so nothing in it runs: declare it with "
                             "`mod <name>;` in one of the test targets' files, as tests/cli.rs says")
-        if rel.startswith("tests/") and any(mods for _, mods, _ in places.get(rel, [])):
+        if rel.startswith("tests/") and tests and rel in places and not any(
+                builds(cmd, target) and cfg_value(("all", list(cfgs + t["cfgs"])), True, cmd["on"]) is not False
+                for target, _, cfgs in places[rel] for t in tests for cmd in commands):
+            problems.append(f"{rel}: no workflow command turns on the features it is declared under, so "
+                            "nothing in it is ever compiled")
+        if any(test_files.get(target, set()) - {rel} for target, _, _ in places.get(rel, [])):
             for name, ln in process_calls:
                 problems.append(f"{rel}:{ln}: {name} changes what every test in the same executable sees: "
                                 "give the file a `[[test]]` of its own in Cargo.toml, or set it on the "
@@ -801,8 +821,6 @@ def main():
         for target, base, cfgs in places_of(rel):
             compiled += [(target, base + t["mods"], ("all", list(cfgs + t["cfgs"])), t) for t in tests]
     for cmd in commands:
-        if cmd["targets"] is None or "*" in cmd["targets"]:
-            continue
         for filt in cmd["filters"]:
             if not any(names_a_test(filt, cmd, target, mods, t)
                        and cfg_value(gate, True, cmd["on"]) is not False

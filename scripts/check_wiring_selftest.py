@@ -216,7 +216,9 @@ code, out = grouped(**{"tests__stray.rs": "#[test]\nfn never_compiled() {}\n"})
 expect("a test file no target declares is refused", code, out, 1, "tests/stray.rs", "no test target compiles it")
 code, out = grouped("--test tools uv_operator:: uv_operatr::")
 expect("a filter that names no test is refused", code, out, 1, "uv_operatr::", "names no test")
-code, out = grouped(**{"tests__uv_operator.rs": INTEGRATION.replace(
+code, out = grouped(**{"tests__tools.rs": GROUPED["tests__tools.rs"] + "mod other;\n",
+                       "tests__other.rs": "#[test]\nfn other() {}\n",
+                       "tests__uv_operator.rs": INTEGRATION.replace(
     "fn a_uv_step_runs() {}", "fn a_uv_step_runs() { unsafe { std::env::set_var(\"A\", \"b\") } }")})
 expect("a grouped file that sets an environment variable is refused", code, out, 1,
        "tests/uv_operator.rs:6", "set_var")
@@ -226,6 +228,24 @@ expect("a file with a target of its own may set one", code, out, 0)
 code, out = grouped(**{"DOTgithub__workflows__more.yml": "jobs:\n  a:\n    steps:\n"
                        "      - run: cargo test --test tools uv_operator:: -- --include-ignored\n"})
 expect("a filter's colon in a one-line run: is refused", code, out, 1, "more.yml:4", "invalid YAML")
+SET_VAR = "#[test]\nfn sets_one() { unsafe { std::env::set_var(\"A\", \"b\") } }\n"
+code, out = grouped(**{"tests__tools.rs": GROUPED["tests__tools.rs"] + SET_VAR})
+expect("a test in a grouping root that sets one is refused", code, out, 1, "tests/tools.rs:4", "set_var")
+code, out = grouped(**{"tests__tools.rs": GROUPED["tests__tools.rs"] + '#[cfg(not(feature = "cli"))]\nmod never;\n',
+                       "tests__never.rs": "#[test]\nfn unreachable() {}\n"})
+expect("a file declared under a gate its target rules out is refused", code, out, 1,
+       "tests/never.rs", "nothing in it is ever compiled")
+PLAIN = "#[test]\nfn plain() {}\n"
+for name, command, want in (
+        ("a misspelt filter over every target is refused", "cargo test --workspace -- plian::", 1),
+        ("a misspelt filter over --tests is refused", "cargo test --tests -- plian::", 1),
+        ("a filter over every target that names a test passes", "cargo test --workspace -- plain::", 0),
+        ("--ignored on a file with no ignored test is refused", "cargo test --test tools -- --ignored plain::", 1),
+        ("--include-ignored on one runs its tests", "cargo test --test tools -- --include-ignored plain::", 0),
+        ("a filter whose every test is skipped is refused", "cargo test --test tools -- plain:: --skip plain::", 1)):
+    code, out = grouped(**{"tests__tools.rs": GROUPED["tests__tools.rs"] + "mod plain;\n", "tests__plain.rs": PLAIN,
+                           "DOTgithub__workflows__more.yml": f"jobs:\n  a:\n    steps:\n      - run: |\n          {command}\n"})
+    expect(name, code, out, want, *(["names no test"] if want else []))
 code, out = grouped(**{"tests__tools.rs": None})
 expect("a target whose root is missing is refused", code, out, 1, "tests/tools.rs", "not there")
 
