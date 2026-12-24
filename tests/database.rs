@@ -579,6 +579,86 @@ fn a_duckdb_file_is_listed_described_and_sampled() {
     assert_eq!(shop.sha256("shop.duckdb"), before);
 }
 
+/// The checks the SQLite tests make of names, errors, `--with` and the text a person
+/// reads, made of a DuckDB file, which needs no extension and so runs everywhere.
+#[test]
+fn a_duckdb_file_answers_in_text_follows_with_and_refuses_what_it_cannot_do() {
+    let shop = duckdb_shop();
+    let arc = |args: &[&str]| {
+        let mut args = args.to_vec();
+        args.extend(["--connection-json", DUCKDB]);
+        shop.arc(&args)
+    };
+    // Without --json each answer is text on stdout, exit 0.
+    let tables = arc(&["tables"]);
+    assert_eq!(tables.code, Some(0), "{}", tables.both());
+    assert!(
+        tables.stdout.contains("main.customers") && tables.stdout.contains("main.orders"),
+        "{}",
+        tables.stdout
+    );
+    let described = arc(&["describe", "orders"]);
+    assert_eq!(described.code, Some(0), "{}", described.both());
+    assert!(
+        described.stdout.contains("customer_id") && described.stdout.contains("main.customers"),
+        "{}",
+        described.stdout
+    );
+    let sampled = arc(&["sample", "orders", "--into", "text", "--rows", "10"]);
+    assert_eq!(sampled.code, Some(0), "{}", sampled.both());
+    assert!(
+        sampled.stdout.contains("main.orders") && sampled.stdout.contains("main.customers"),
+        "{}",
+        sampled.stdout
+    );
+
+    // visits declares no key: a table it is sampled --with is followed by column name.
+    let alone = arc(&["sample", "visits", "--into", "alone", "--json"]).json();
+    assert_eq!(alone["files"].as_array().unwrap().len(), 1, "{alone:#}");
+    let followed = arc(&[
+        "sample",
+        "visits",
+        "--into",
+        "followed",
+        "--with",
+        "customers",
+        "--json",
+    ])
+    .json();
+    assert_eq!(
+        followed["files"].as_array().unwrap().len(),
+        2,
+        "{followed:#}"
+    );
+    assert_eq!(
+        file(&followed, "main.customers")["parents_of"],
+        "main.visits"
+    );
+
+    // A table that is not there is not_found, and exit 1, from describe and from sample.
+    for args in [
+        vec!["describe", "nope", "--json"],
+        vec!["sample", "nope", "--into", "nope", "--json"],
+    ] {
+        let out = arc(&args);
+        assert_eq!(out.code, Some(1), "{args:?}: {}", out.both());
+        assert_eq!(out.error()["error"], "not_found", "{args:?}");
+    }
+    // A name arc cannot read is refused, wherever it is given, and nothing is made.
+    for args in [
+        vec!["describe", "a.b.c", "--json"],
+        vec!["sample", "a.b.c", "--into", "bad", "--json"],
+        vec![
+            "sample", "visits", "--into", "bad", "--with", "a.b.c", "--json",
+        ],
+    ] {
+        let out = arc(&args);
+        assert_eq!(out.code, Some(1), "{args:?}: {}", out.both());
+        assert_eq!(out.error()["error"], "refused", "{args:?}");
+    }
+    assert!(!shop.root.path().join("bad").exists());
+}
+
 #[test]
 fn a_sample_stops_at_its_time_limit_and_says_so() {
     let shop = Shop {
