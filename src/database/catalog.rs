@@ -737,16 +737,30 @@ impl Attached {
                  FROM sqlite_master m, pragma_table_info(m.name) p WHERE {own} AND {which}"
             )
         };
-        let mut columns = self.remote_rows(clock, &columns_where("m.type = 'table'"))?;
-        // A view over a table that has gone has no columns to read, and asking for them
-        // fails, so each view is asked for by itself and such a view is listed with none.
-        for view in tables.iter().filter(|row| text(row, 2) == "view") {
-            let named = format!("m.name = {}", literal(&text(view, 1)));
+        // One query reads every column. But a view over a table that has gone, or a virtual
+        // table whose module is not here, makes it fail for the whole file, so each table
+        // and view is then asked for by itself and one that cannot be read is listed with
+        // no columns. Where none can be read the failure is the file's own, and is returned.
+        let whole = match self.remote_rows(clock, &columns_where("1 = 1")) {
+            Ok(rows) => return Ok((tables, rows)),
+            Err(e) if e.code == DatabaseErrorCode::TimeLimit => return Err(e),
+            Err(e) => e,
+        };
+        let mut columns = Vec::new();
+        let mut read = 0;
+        for entry in &tables {
+            let named = format!("m.name = {}", literal(&text(entry, 1)));
             match self.remote_rows(clock, &columns_where(&named)) {
-                Ok(rows) => columns.extend(rows),
+                Ok(rows) => {
+                    read += 1;
+                    columns.extend(rows);
+                }
                 Err(e) if e.code == DatabaseErrorCode::TimeLimit => return Err(e),
                 Err(_) => {}
             }
+        }
+        if read == 0 {
+            return Err(whole);
         }
         Ok((tables, columns))
     }
