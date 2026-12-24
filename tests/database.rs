@@ -646,6 +646,36 @@ fn a_password_in_an_error_is_scrubbed() {
     }
 }
 
+// A host that drops every packet (a reserved address nothing routes to) is given up on
+// at the request's limit, where the operating system would wait a minute or more.
+#[test]
+fn a_host_that_never_answers_is_unreachable_within_the_limit() {
+    let shop = Shop {
+        root: tempfile::tempdir().unwrap(),
+    };
+    for kind in ["mysql", "postgres"] {
+        let connection = format!(r#"{{"type": "{kind}", "host": "10.255.255.1"}}"#);
+        let started = Instant::now();
+        let out = shop.arc(&[
+            "sample",
+            "orders",
+            "--into",
+            "out",
+            "--seconds",
+            "2",
+            "--connection-json",
+            &connection,
+            "--json",
+        ]);
+        assert_eq!(out.error()["error"], "unreachable", "{}", out.both());
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{kind} took {:?}",
+            started.elapsed()
+        );
+    }
+}
+
 #[test]
 fn a_credential_that_is_not_set_is_a_sign_in_error_naming_its_variable() {
     let shop = Shop {

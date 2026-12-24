@@ -59,21 +59,74 @@ pub(crate) trait Remote {
 /// The name a connection handed to arc with no Protocol is attached under.
 pub(crate) const STANDALONE_NAME: &str = "db";
 
-/// How long a PostgreSQL connection waits to connect, in seconds, when the connection
-/// sets no `connect_timeout`: the limit one request runs under.
-const CONNECT_TIMEOUT: &str = "10";
+/// The longest a PostgreSQL connection waits to connect, in seconds, when the connection
+/// sets no `connect_timeout`: the limit a request runs under unless it asks another.
+const CONNECT_TIMEOUT: u64 = 10;
+
+/// How far past the time a request has left a PostgreSQL server's own limit may stand
+/// before the connection is attached again with a shorter one.
+const TIMEOUT_SLACK_MS: u64 = 1_000;
+
+/// Check that something answers at a PostgreSQL or MySQL connection's address within
+/// `limit`, so that a host which drops every packet is given up on then and not when
+/// the operating system gives up, which can be minutes. MySQL's client is given no
+/// limit of its own. A connection that names no host, or a socket file, is not checked.
+fn answers(kind: Kind, connection: &Connection, limit: Duration) -> Result<(), DatabaseError> {
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let Some(host) = connection.host.as_deref().filter(|h| !h.starts_with('/')) else {
+        return Ok(());
+    };
+    // A list of hosts is libpq's to try in turn.
+    if host.contains(',') {
+        return Ok(());
+    }
+    let port = connection.port.unwrap_or(match kind {
+        Kind::Postgres => 5432,
+        _ => 3306,
+    });
+    let unreachable = |why: String| {
+        DatabaseError::new(
+            DatabaseErrorCode::Unreachable,
+            format!("nothing answered at {host}:{port}: {why}"),
+        )
+    };
+    let deadline = Instant::now() + limit;
+    let addresses: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| unreachable(e.to_string()))?
+        .collect();
+    let mut last = "the host name has no address".to_string();
+    for address in addresses {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&address, left) {
+            Ok(_) => return Ok(()),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(unreachable(last))
+}
 
 /// Open `connection`, named `name`, to look inside it. Its credentials are read from
 /// `secrets`, and a relative file path is read against `dir`.
 ///
 /// A kind of database arc has no way into yet is refused. An extension DuckDB needs and
 /// does not hold is installed, unless arc is offline.
+///
+/// `seconds` is the time limit of the request that follows, which starts here: a server
+/// that does not answer is given up on within it, and the first request made of what
+/// this returns runs in what is left of it. Installing an extension is not held to it.
 pub(crate) fn open(
     name: &str,
     connection: &Connection,
     secrets: &SecretResolver,
     dir: &Path,
+    seconds: u64,
 ) -> Result<Box<dyn Remote>, DatabaseError> {
+    let started = Instant::now();
     let kind = match connection.r#type {
         ConnectionType::Postgres => Kind::Postgres,
         ConnectionType::Mysql => Kind::Mysql,
@@ -93,7 +146,25 @@ pub(crate) fn open(
         connection
             .options
             .entry("connect_timeout".to_string())
-            .or_insert_with(|| CONNECT_TIMEOUT.to_string());
+            .or_insert_with(|| seconds.clamp(1, CONNECT_TIMEOUT).to_string());
+    }
+    let env = secrets.connection_env_map();
+    // Said before the address is tried: a credential that is not set is the same
+    // mistake whether or not the server is up.
+    if let Some((slot, variable)) = connection.credentials.iter().find(|(_, variable)| {
+        env.get(*variable)
+            .is_none_or(|value| value.trim().is_empty())
+    }) {
+        return Err(DatabaseError::new(
+            DatabaseErrorCode::SignIn,
+            format!(
+                "credentials.{slot} names {variable}, which is not set: arc looked in the \
+                 environment, what --secrets-stdin gave, and the Protocol's dotenv: files"
+            ),
+        ));
+    }
+    if matches!(kind, Kind::Postgres | Kind::Mysql) {
+        answers(kind, &connection, Duration::from_secs(seconds.max(1)))?;
     }
     // A read-only attach of a file that is not there would be refused in DuckDB's words,
     // or, for SQLite, could make the file.
@@ -119,9 +190,10 @@ pub(crate) fn open(
         kind,
         connection,
         dir: dir.to_path_buf(),
-        env: secrets.connection_env_map(),
+        env,
         secrets: RefCell::new(Vec::new()),
-        statement_timeout_ms: Cell::new(Limits::default().seconds.saturating_mul(1_000)),
+        statement_timeout_ms: Cell::new(seconds.max(1).saturating_mul(1_000)),
+        first_deadline: Cell::new(Some(started + Duration::from_secs(seconds))),
     };
     attached.attach(true)?;
     Ok(Box::new(attached))
@@ -137,6 +209,7 @@ pub(crate) fn open_target(
     connection_json: Option<&str>,
     dir: Option<&Path>,
     secrets: Option<crate::secrets::SecretInput>,
+    seconds: u64,
 ) -> Result<Box<dyn Remote>, DatabaseError> {
     let refused = |message: String| DatabaseError::new(DatabaseErrorCode::Refused, message);
     let dir = dir.unwrap_or(Path::new("."));
@@ -157,7 +230,8 @@ pub(crate) fn open_target(
                 )));
             };
             let dotenv = crate::runner::load_dotenv_files(dir, &manifest.dotenv);
-            open(name, declared, &SecretResolver::new(secrets, dotenv), dir)
+            let resolver = SecretResolver::new(secrets, dotenv);
+            open(name, declared, &resolver, dir, seconds)
         }
         (None, Some(json)) => {
             // The parser's own message can quote a value, and a value put in the wrong
@@ -172,7 +246,7 @@ pub(crate) fn open_target(
                 ))
             })?;
             let resolver = SecretResolver::new(secrets, HashMap::new());
-            open(STANDALONE_NAME, &declared, &resolver, dir)
+            open(STANDALONE_NAME, &declared, &resolver, dir, seconds)
         }
         (None, None) => Err(refused(
             "name the database with --connection or --connection-json".to_string(),
@@ -203,6 +277,9 @@ pub(crate) struct Attached {
     secrets: RefCell<Vec<String>>,
     /// The statement timeout a PostgreSQL server was given when this was attached.
     statement_timeout_ms: Cell<u64>,
+    /// When the request this was opened for must have finished by, until that request
+    /// takes it: its time began when the connection was opened.
+    first_deadline: Cell<Option<Instant>>,
 }
 
 /// When a request must have finished by.
@@ -215,6 +292,11 @@ impl Clock {
         Self {
             deadline: Instant::now() + Duration::from_secs(seconds),
         }
+    }
+
+    /// A clock that began before now.
+    fn until(deadline: Instant) -> Self {
+        Self { deadline }
     }
 
     /// The time left, or `None` once there is none.
@@ -251,12 +333,31 @@ impl Attached {
         }
     }
 
-    /// Have a PostgreSQL server stop a statement after `limits.seconds`, by attaching it
-    /// again where it was attached under another limit. The limit rides in the
-    /// connection string, so it cannot be changed on a connection that is open.
-    pub(super) fn within(&self, limits: &Limits) -> Result<(), DatabaseError> {
-        let wanted = limits.seconds.saturating_mul(1_000);
-        if self.kind != Kind::Postgres || self.statement_timeout_ms.get() == wanted {
+    /// The clock a request of `seconds` runs on: the one that began when the connection
+    /// was opened, for the first request, and one that begins now for each after it.
+    pub(super) fn clock(&self, seconds: u64) -> Clock {
+        match self.first_deadline.take() {
+            Some(deadline) => Clock::until(deadline),
+            None => Clock::new(seconds),
+        }
+    }
+
+    /// Have a PostgreSQL server stop a statement by the time `clock` runs out, by
+    /// attaching it again where the limit it was attached under is not the time left,
+    /// give or take [`TIMEOUT_SLACK_MS`]. The limit rides in the connection string, so it
+    /// cannot be changed on a connection that is open, and it is the server's limit
+    /// for each statement: without this, one that starts late in a request could run
+    /// on in the server for the whole limit again.
+    pub(super) fn within(&self, clock: &Clock) -> Result<(), DatabaseError> {
+        if self.kind != Kind::Postgres {
+            return Ok(());
+        }
+        let Some(left) = clock.left() else {
+            return Err(time_limit());
+        };
+        let wanted = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1);
+        let held = self.statement_timeout_ms.get();
+        if held >= wanted && held - wanted <= TIMEOUT_SLACK_MS {
             return Ok(());
         }
         self.conn
@@ -331,7 +432,21 @@ impl Attached {
     /// extension's query function for PostgreSQL, MySQL and SQLite. A DuckDB file has no
     /// SQL of its own, so this is not called for one.
     pub(super) fn remote_rows(&self, clock: &Clock, sql: &str) -> Result<Vec<Row>, DatabaseError> {
-        self.local_rows(clock, &format!("SELECT * FROM {}", self.remote_call(sql)))
+        let sql = self.stoppable(clock, sql);
+        self.local_rows(clock, &format!("SELECT * FROM {}", self.remote_call(&sql)))
+    }
+
+    /// `sql`, a `SELECT` in the database's own SQL, with MySQL's hint that has the
+    /// server stop it when `clock` runs out. MySQL takes its limit a statement at a
+    /// time; the other kinds are stopped another way, and their SQL is left as it is.
+    pub(super) fn stoppable(&self, clock: &Clock, sql: &str) -> String {
+        match sql.strip_prefix("SELECT ") {
+            Some(rest) if self.kind == Kind::Mysql => {
+                let left = clock.left().map_or(1, |left| left.as_millis().max(1));
+                format!("SELECT /*+ MAX_EXECUTION_TIME({left}) */ {rest}")
+            }
+            _ => sql.to_string(),
+        }
     }
 
     /// The table function call that runs `sql` in the database. A DuckDB file has no
@@ -358,15 +473,15 @@ impl Attached {
 
 impl Remote for Attached {
     fn tables(&self) -> Result<Vec<TableEntry>, DatabaseError> {
-        let limits = Limits::default();
-        self.within(&limits)?;
-        self.list(&Clock::new(limits.seconds))
+        let clock = self.clock(Limits::default().seconds);
+        self.within(&clock)?;
+        self.list(&clock)
     }
 
     fn describe(&self, table: &TableRef) -> Result<TableDescription, DatabaseError> {
-        let limits = Limits::default();
-        self.within(&limits)?;
-        Ok(self.facts(&Clock::new(limits.seconds), table)?.description)
+        let clock = self.clock(Limits::default().seconds);
+        self.within(&clock)?;
+        Ok(self.facts(&clock, table)?.description)
     }
 
     fn sample(
@@ -376,7 +491,6 @@ impl Remote for Attached {
         into: &Path,
         limits: &Limits,
     ) -> Result<Sample, DatabaseError> {
-        self.within(limits)?;
         self.sample_into(table, also, into, limits)
     }
 }
@@ -415,7 +529,13 @@ fn classify(message: &str) -> DatabaseErrorCode {
     let says = |signs: &[&str]| signs.iter().any(|sign| lower.contains(sign));
     if says_timed_out(message) {
         DatabaseErrorCode::TimeLimit
+    } else if says(&["unknown database"]) || (says(&["database \""]) && says(&["does not exist"])) {
+        // The server answered, and holds no such database: DuckDB still opens its
+        // message with "unable to connect".
+        DatabaseErrorCode::NotFound
     } else if says(&[
+        "no pg_hba.conf entry",
+        "role \"",
         "password authentication failed",
         "authentication failed",
         "no password supplied",
@@ -500,6 +620,24 @@ mod tests {
                 DatabaseErrorCode::Unreachable,
             ),
             ("Binder Error: no such column", DatabaseErrorCode::Failed),
+            (
+                "IO Error: Unable to connect to Postgres at \"\": connection to server at \
+                 \"db\", port 5432 failed: FATAL:  database \"shpo\" does not exist",
+                DatabaseErrorCode::NotFound,
+            ),
+            (
+                "Failed to connect to MySQL database: Unknown database 'shpo'",
+                DatabaseErrorCode::NotFound,
+            ),
+            (
+                "Unable to connect to Postgres: FATAL:  role \"nobody\" does not exist",
+                DatabaseErrorCode::SignIn,
+            ),
+            (
+                "Unable to connect to Postgres: FATAL:  no pg_hba.conf entry for host \
+                 \"10.0.0.9\", user \"arc\", database \"shop\", no encryption",
+                DatabaseErrorCode::SignIn,
+            ),
         ] {
             assert_eq!(classify(message), code, "{message}");
         }
@@ -520,7 +658,7 @@ mod tests {
         let connection: Connection =
             serde_json::from_str(r#"{"type": "snowflake", "host": "acme"}"#).unwrap();
         let secrets = SecretResolver::new(None, HashMap::new());
-        let error = open("db", &connection, &secrets, Path::new("."))
+        let error = open("db", &connection, &secrets, Path::new("."), 10)
             .err()
             .expect("refused");
         assert_eq!(error.code, DatabaseErrorCode::Refused);
@@ -533,7 +671,7 @@ mod tests {
         let connection: Connection =
             serde_json::from_str(r#"{"type": "sqlite", "path": "absent.db"}"#).unwrap();
         let secrets = SecretResolver::new(None, HashMap::new());
-        let error = open("db", &connection, &secrets, dir.path())
+        let error = open("db", &connection, &secrets, dir.path(), 10)
             .err()
             .expect("unreachable");
         assert_eq!(error.code, DatabaseErrorCode::Unreachable);
@@ -548,7 +686,7 @@ mod tests {
         )
         .unwrap();
         let secrets = SecretResolver::new(None, HashMap::new());
-        let error = open("db", &connection, &secrets, Path::new("."))
+        let error = open("db", &connection, &secrets, Path::new("."), 10)
             .err()
             .expect("refused");
         assert_eq!(error.code, DatabaseErrorCode::Refused);

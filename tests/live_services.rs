@@ -541,6 +541,19 @@ fn postgres_is_listed_described_and_sampled() {
     assert_eq!(sample["files"].as_array().unwrap().len(), 2, "{sample:#}");
     assert_sample_joins(&server, &sample, &orders, &customers);
 
+    // A database that is not there is told apart from a server that is not.
+    let mut elsewhere: Value = serde_json::from_str(&server.connection()).unwrap();
+    elsewhere["database"] = json!("no_such_database");
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["database", "tables", "--json", "--connection-json"])
+        .arg(elsewhere.to_string())
+        .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+        .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"))
+        .output()
+        .unwrap();
+    let refused: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(refused["error"], "not_found", "{refused:#}");
+
     // Types DuckDB has no like for are described by the server's names, and sampled.
     let odd = server.arc(&["describe", &format!("{schema}.odd")]);
     let kind = |name: &str| one(&odd["columns"], "name", name)["type"].clone();
@@ -717,6 +730,40 @@ fn mysql_is_listed_described_and_sampled() {
         "glad,\"it's\""
     );
 
+    // A key held as bytes still finds its parents: it is sent to the server as bytes.
+    let (devices, readings) = (unique("devices"), unique("readings"));
+    server.execute(&[
+        &format!("CREATE TABLE {devices}(id BINARY(16) PRIMARY KEY, label VARCHAR(10))"),
+        &format!(
+            "CREATE TABLE {readings}(id INT PRIMARY KEY, device_id BINARY(16),
+             FOREIGN KEY (device_id) REFERENCES {devices}(id))"
+        ),
+        &format!(
+            "INSERT INTO {devices} VALUES
+             (UNHEX('00112233445566778899AABBCCDDEEFF'), 'a'),
+             (UNHEX('FFEEDDCCBBAA99887766554433221100'), 'b'),
+             (UNHEX('27005C3B2D2D0A0D1A00FF80C3A9E282'), 'c'),
+             (UNHEX('0102030405060708090A0B0C0D0E0F10'), 'unused')"
+        ),
+        &format!(
+            "INSERT INTO {readings} VALUES
+             (1, UNHEX('00112233445566778899AABBCCDDEEFF')),
+             (2, UNHEX('FFEEDDCCBBAA99887766554433221100')),
+             (3, UNHEX('27005C3B2D2D0A0D1A00FF80C3A9E282')),
+             (4, UNHEX('00112233445566778899AABBCCDDEEFF')), (5, NULL)"
+        ),
+    ]);
+    let sample = server.arc(&["sample", &readings, "--into", dir]);
+    let parents = one(&sample["files"], "table", &named(&devices));
+    assert_eq!(parents["rows"], 3, "{sample:#}");
+    assert_eq!(
+        server.duckdb(&format!(
+            "SELECT string_agg(label, ',' ORDER BY label) FROM read_parquet('{}')",
+            parents["path"].as_str().unwrap()
+        )),
+        "a,b,c"
+    );
+
     // The wrong password is a sign-in error.
     let (ok, refused) = server.arc_as(&setting("ARC_TEST_USER"), "not-the-password", &["tables"]);
     assert!(!ok);
@@ -740,6 +787,8 @@ fn mysql_is_listed_described_and_sampled() {
 
     server.execute(&[
         &format!("DROP VIEW {slow}"),
+        &format!("DROP TABLE {readings}"),
+        &format!("DROP TABLE {devices}"),
         &format!("DROP TABLE {odd}"),
         &format!("DROP TABLE {orders}"),
         &format!("DROP TABLE {customers}"),

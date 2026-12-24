@@ -3172,6 +3172,10 @@ fn dispatch_database(
             target.connection_json.as_deref(),
             target.dir.as_deref(),
             secrets,
+            match &cmd {
+                DatabaseCmd::Sample { seconds, .. } => *seconds,
+                _ => Limits::default().seconds,
+            },
         )?;
         let encode = |value: serde_json::Value| format!("{value:#}");
         let encoded = |value: serde_json::Result<serde_json::Value>| {

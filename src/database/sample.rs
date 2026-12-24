@@ -3,7 +3,7 @@
 //!
 //! | Database | How the rows are chosen |
 //! |---|---|
-//! | PostgreSQL | `TABLESAMPLE SYSTEM`, at a percentage worked out from the table's estimated rows; the first rows for a view, a foreign table or a table never analysed |
+//! | PostgreSQL | `TABLESAMPLE SYSTEM`, at a percentage worked out from the table's estimated rows, and of the rows on those pages a random draw; the first rows for a view, a foreign table or a table never analysed |
 //! | MySQL | rows at even intervals along a whole-number primary key; the first rows without one |
 //! | SQLite, DuckDB file | DuckDB's reservoir sample |
 //!
@@ -53,7 +53,8 @@ impl Attached {
         into: &Path,
         limits: &Limits,
     ) -> Result<Sample, DatabaseError> {
-        let clock = Clock::new(limits.seconds);
+        let clock = self.clock(limits.seconds);
+        self.within(&clock)?;
         let facts = self.facts(&clock, table)?;
         let into = prepare(into)?;
         let mut names = FileNames::default();
@@ -67,8 +68,13 @@ impl Attached {
             Ok(sample)
         };
 
+        // Before each statement that may run long, the server is given the time that is
+        // left as its own limit: see `within`.
         let path = into.join(names.next(facts.schema(), &facts.description.name));
-        match self.take(&clock, &facts, limits, &path) {
+        match self
+            .within(&clock)
+            .and_then(|()| self.take(&clock, &facts, limits, &path))
+        {
             Ok((rows, method)) => {
                 sample.method = method.to_string();
                 sample.files.push(SampleFile {
@@ -84,7 +90,7 @@ impl Attached {
 
         let mut links = declared_links(&facts);
         for other in also {
-            let other = match self.facts(&clock, other) {
+            let other = match self.within(&clock).and_then(|()| self.facts(&clock, other)) {
                 Ok(other) => other,
                 Err(e) if e.code == DatabaseErrorCode::TimeLimit => return stopped(sample),
                 Err(e) => return Err(e),
@@ -99,7 +105,10 @@ impl Attached {
         for link in links {
             let parent_schema = link.parent.schema.as_deref().unwrap_or_default();
             let file = into.join(names.next(parent_schema, &link.parent.name));
-            match self.take_parents(&clock, &facts, &link, &path, &file, limits) {
+            match self
+                .within(&clock)
+                .and_then(|()| self.take_parents(&clock, &facts, &link, &path, &file, limits))
+            {
                 Ok(Some(rows)) => sample.files.push(SampleFile {
                     table: link.parent.to_string(),
                     path: file,
@@ -144,10 +153,14 @@ impl Attached {
                     .filter(|percent| *percent < 100.0);
                 if let Some(percent) = share {
                     let percent = percent.max(0.000_001);
+                    // The pages come back in the order they are stored and hold more
+                    // rows than were asked for, so the rows kept are drawn from all of
+                    // them: the first of them would leave the end of the table out.
                     let taken = self.copy_remote(
                         clock,
                         &format!(
-                            "SELECT * FROM {table} TABLESAMPLE SYSTEM ({percent:.6}) LIMIT {rows}"
+                            "SELECT * FROM (SELECT * FROM {table} TABLESAMPLE SYSTEM \
+                             ({percent:.6})) s ORDER BY random() LIMIT {rows}"
                         ),
                         path,
                     )?;
@@ -190,10 +203,7 @@ impl Attached {
         if let Some(key) = key.filter(|_| rows <= MOST_KEY_POINTS) {
             let ends = self.remote_rows(
                 clock,
-                &format!(
-                    "SELECT {} CAST(MIN({key}) AS CHAR), CAST(MAX({key}) AS CHAR) FROM {table}",
-                    stop_hint(clock)
-                ),
+                &format!("SELECT CAST(MIN({key}) AS CHAR), CAST(MAX({key}) AS CHAR) FROM {table}"),
             )?;
             let end =
                 |at: usize| -> Option<i128> { ends.first()?.get(at)?.as_deref()?.parse().ok() };
@@ -216,21 +226,17 @@ impl Attached {
                 let taken = self.copy_remote(
                     clock,
                     &format!(
-                        "SELECT {} t.* FROM (SELECT DISTINCT (SELECT {key} FROM {table} \
+                        "SELECT t.* FROM (SELECT DISTINCT (SELECT {key} FROM {table} \
                          WHERE {key} >= p.k ORDER BY {key} LIMIT 1) AS k FROM ({points}) p) ks \
-                         JOIN {table} t ON t.{key} = ks.k",
-                        stop_hint(clock)
+                         JOIN {table} t ON t.{key} = ks.k"
                     ),
                     path,
                 )?;
                 return Ok((taken, "key intervals"));
             }
         }
-        let taken = self.copy_remote(
-            clock,
-            &format!("SELECT {} * FROM {table} LIMIT {rows}", stop_hint(clock)),
-            path,
-        )?;
+        let taken =
+            self.copy_remote(clock, &format!("SELECT * FROM {table} LIMIT {rows}"), path)?;
         Ok((taken, "limit"))
     }
 
@@ -256,7 +262,7 @@ impl Attached {
             .collect::<Vec<_>>()
             .join(" AND ");
         let from = |columns: &[String]| columns.iter().map(|c| ident(c)).collect::<Vec<_>>();
-        // The sample's own keys, each once.
+        // The sample's own keys, each once, as DuckDB compares them.
         let keys = format!(
             "SELECT DISTINCT {} FROM read_parquet({}) WHERE {held}",
             from(&link.columns).join(", "),
@@ -287,8 +293,28 @@ impl Attached {
             }
             // The server is sent the keys themselves, so that it reads only their rows.
             Kind::Postgres | Kind::Mysql => {
-                let values =
-                    self.local_rows(clock, &format!("{keys} LIMIT {}", limits.rows.max(1)))?;
+                // Each key as text, with whether it is bytes before it: bytes are read
+                // as hexadecimal, since their text form is not what a server reads back.
+                let as_text: Vec<String> = link
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        let column = ident(column);
+                        format!(
+                            "typeof({column}) = 'BLOB', CASE WHEN typeof({column}) = 'BLOB' \
+                             THEN hex({column}) ELSE {column}::VARCHAR END"
+                        )
+                    })
+                    .collect();
+                let values = self.local_rows(
+                    clock,
+                    &format!(
+                        "SELECT DISTINCT {} FROM read_parquet({}) WHERE {held} LIMIT {}",
+                        as_text.join(", "),
+                        literal(path_text(child)?),
+                        limits.rows.max(1)
+                    ),
+                )?;
                 if values.is_empty() {
                     return Ok(None);
                 }
@@ -297,13 +323,23 @@ impl Attached {
                     .iter()
                     .map(|key| {
                         row(key
-                            .iter()
+                            .chunks(2)
                             .zip(&link.columns)
-                            .map(|(value, column)| {
-                                let value = value.as_deref().unwrap_or_default();
+                            .map(|(pair, column)| {
+                                let bytes =
+                                    pair.first().cloned().flatten().as_deref() == Some("true");
+                                let value = pair.get(1).cloned().flatten().unwrap_or_default();
+                                let value = value.as_str();
+                                if bytes && mysql {
+                                    format!("X'{value}'")
+                                } else if bytes {
+                                    format!("decode('{value}', 'hex')")
                                 // MySQL finds a whole number through an index only
                                 // when it is written as one.
-                                if mysql && facts.whole_numbers.contains(column) && whole(value) {
+                                } else if mysql
+                                    && facts.whole_numbers.contains(column)
+                                    && whole(value)
+                                {
                                     value.to_string()
                                 } else if mysql {
                                     my_literal(value)
@@ -314,23 +350,21 @@ impl Attached {
                             .collect())
                     })
                     .collect();
-                let (table, references, hint) = if mysql {
+                let (table, references) = if mysql {
                     (
                         format!("{}.{}", my_ident(schema), my_ident(&link.parent.name)),
                         link.references.iter().map(|c| my_ident(c)).collect(),
-                        format!("{} ", stop_hint(clock)),
                     )
                 } else {
                     (
                         format!("{}.{}", ident(schema), ident(&link.parent.name)),
                         from(&link.references),
-                        String::new(),
                     )
                 };
                 self.copy_remote(
                     clock,
                     &format!(
-                        "SELECT {hint}* FROM {table} WHERE {} IN ({})",
+                        "SELECT * FROM {table} WHERE {} IN ({})",
                         row(references),
                         written.join(", ")
                     ),
@@ -343,9 +377,10 @@ impl Attached {
 
     /// Write the rows of `sql`, run in the database, to `path`.
     fn copy_remote(&self, clock: &Clock, sql: &str, path: &Path) -> Result<u64, DatabaseError> {
+        let sql = self.stoppable(clock, sql);
         self.copy(
             clock,
-            &format!("SELECT * FROM {}", self.remote_call(sql)),
+            &format!("SELECT * FROM {}", self.remote_call(&sql)),
             path,
         )
     }
@@ -384,12 +419,6 @@ impl Attached {
             }
         }
     }
-}
-
-/// MySQL's hint that has the server stop a `SELECT` when `clock` runs out.
-fn stop_hint(clock: &Clock) -> String {
-    let left = clock.left().map_or(1, |left| left.as_millis().max(1));
-    format!("/*+ MAX_EXECUTION_TIME({left}) */")
 }
 
 /// Whether `value` is written as a whole number.

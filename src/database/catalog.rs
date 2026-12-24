@@ -20,7 +20,7 @@ use base64::Engine as _;
 use super::types::{ColumnEntry, ColumnStats, ForeignKey};
 use super::{
     Attached, Clock, DatabaseError, DatabaseErrorCode, Kind, Row, TableDescription, TableEntry,
-    TableKind, TableRef, ident, literal,
+    TableKind, TableRef, literal,
 };
 
 /// How many of a column's most common values are kept.
@@ -200,20 +200,12 @@ impl Attached {
                     break;
                 }
                 let schema = entry.schema.as_deref().unwrap_or("main");
-                let sql = match self.kind {
-                    // SQLite counts from an index; DuckDB would read every row through.
-                    Kind::Sqlite => format!(
-                        "SELECT CAST(n AS BIGINT) FROM {}",
-                        self.remote_call(&format!(
-                            "SELECT count(*) AS n FROM {}",
-                            ident(&entry.name)
-                        ))
-                    ),
-                    _ => format!(
-                        "SELECT count(*) FROM {}",
-                        self.local_name(schema, &entry.name)
-                    ),
-                };
+                // Counted by DuckDB's own scan, for a SQLite file too: SQLite would
+                // count faster from an index, but in one call that cannot be stopped.
+                let sql = format!(
+                    "SELECT count(*) FROM {}",
+                    self.local_name(schema, &entry.name)
+                );
                 entry.estimated_rows = conn
                     .query_row(&sql, [], |row| row.get::<_, i64>(0))
                     .ok()
