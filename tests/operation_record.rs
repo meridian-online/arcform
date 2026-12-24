@@ -4952,13 +4952,13 @@ fn a_table_holding_a_column_a_step_adds_and_drops_fails_the_run_and_names_it() {
         (
             "build-features",
             "",
-            &["mode=bin", "column=id", "bin_strategy=width"],
+            &["mode=bin", "column=id", "bin_strategy=width", "buckets=2"],
             &["src:__arc_min", "src:__arc_max"],
         ),
         (
             "build-features",
             "",
-            &["mode=bin", "column=id"],
+            &["mode=bin", "column=id", "buckets=2"],
             &["src:__arc_rn"],
         ),
         (
