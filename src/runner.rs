@@ -1631,20 +1631,16 @@ pub(crate) fn run_with_overrides_and_scrubber(
 
     // A case collision (two produces:/depends_on: declarations differing only by
     // case) is a manifest defect independent of anything on disk — refused before
-    // anything runs, not tolerated with a warning. Unconditional: the collision
-    // exists in the manifest whether or not `has_assets()` would otherwise gate the
-    // rest of this section.
+    // anything runs, not tolerated with a warning.
     asset_graph.validate_no_case_collisions()?;
 
-    // If the graph has assets, validate step ordering against dependencies.
-    if asset_graph.has_assets() {
-        let step_order: Vec<String> = manifest
-            .top_level_steps()
-            .iter()
-            .map(|s| s.name.clone())
-            .collect();
-        asset_graph.validate_order(&step_order)?;
-    }
+    // Each step comes after the steps that make what it reads.
+    let step_order: Vec<String> = manifest
+        .top_level_steps()
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
+    asset_graph.validate_order(&step_order)?;
 
     // Earlier successful runs' measures are what a check reads as `measure_history`, and
     // are wanted only when a check or measure step could read them. Under `arc test` a CSV
