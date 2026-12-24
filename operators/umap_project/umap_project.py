@@ -712,7 +712,11 @@ def write_persisted_fit(
         fit_path.parent.mkdir(parents=True, exist_ok=True)
         final = os.path.realpath(fit_path)
         part = final + ".part"
-        with open(part, "wb") as handle:  # "wb" truncates a stale .part from a killed run
+        # A killed run can leave a stale .part. A symbolic link left at that name would carry
+        # the write to the file it points to, so whatever is there goes and "x" makes it new.
+        if os.path.lexists(part):
+            os.remove(part)
+        with open(part, "xb") as handle:
             pickle.dump(
                 fit_record(header, fit_id, digests, coordinates, reducer),
                 handle,

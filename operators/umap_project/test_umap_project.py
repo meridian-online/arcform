@@ -728,6 +728,16 @@ class WritePersistedFitTest(unittest.TestCase):
         self.assertTrue(self.fit.is_symlink())
         self.assertEqual(os.listdir(elsewhere), ["real.umap"])
 
+    def test_a_link_left_at_the_part_name_does_not_carry_the_write_elsewhere(self) -> None:
+        victim = self.dir / "victim"
+        victim.write_text("keep me")
+        self.fit.parent.mkdir()
+        self.part.symlink_to(victim)
+        self.write(self.fit)
+        self.assertEqual(victim.read_text(), "keep me")
+        self.assertFalse(self.fit.is_symlink())
+        self.assertEqual(os.listdir(self.fit.parent), ["homes.umap"])
+
 
 if __name__ == "__main__":
     unittest.main()
