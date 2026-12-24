@@ -97,7 +97,8 @@ pub enum StepKind {
     Sql,
     /// An `op:` pipeline step.
     Op,
-    /// A `command:` pipeline step.
+    /// A `command:` pipeline step. A block of steps and a `wait:` step are reported as
+    /// this too, until a reading has a kind for each.
     Command,
     /// A `check:` pipeline step.
     Check,

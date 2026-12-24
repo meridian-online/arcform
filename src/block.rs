@@ -26,16 +26,16 @@ use crate::precondition::Precondition;
 #[serde(deny_unknown_fields)]
 pub struct ForEach {
     /// The items, typed in the Protocol: plain values, or mappings of several fields each.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub values: Option<Vec<serde_yaml::Value>>,
 
     /// A table an earlier step made, one item per row.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub table: Option<String>,
 
     /// A file an earlier step or the author wrote: CSV, JSON or Parquet, one item per
     /// row, or `.txt`, one item per line.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
 
     /// The column that names each item. For plain values and lines of text it is the
@@ -48,7 +48,7 @@ pub struct ForEach {
     pub not_found: Vec<NotFound>,
 
     /// Seconds to pause after an item that ran a step.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pause_sec: Option<f64>,
 }
 
@@ -97,11 +97,11 @@ pub struct Wait {
     pub r#for: WaitFor,
 
     /// Seconds between one look and the next. Unset: 30.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub every_sec: Option<f64>,
 
     /// The longest the wait may take, in seconds. Needed unless the wait is a fixed pause.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub at_most_sec: Option<f64>,
 }
 
@@ -110,15 +110,15 @@ pub struct Wait {
 #[serde(deny_unknown_fields)]
 pub struct WaitFor {
     /// A file that exists, relative to the Protocol's folder.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
 
     /// An address that answers 200.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 
     /// With `url`: a value its JSON answer must hold.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub json: Option<JsonMatch>,
 
     /// With `url`: request headers whose values come from environment variables, as
@@ -127,11 +127,11 @@ pub struct WaitFor {
     pub headers_env: IndexMap<String, serde_yaml::Value>,
 
     /// A read-only query that answers yes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
 
     /// A fixed pause, in seconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sec: Option<f64>,
 }
 

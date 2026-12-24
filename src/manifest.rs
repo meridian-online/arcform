@@ -871,22 +871,22 @@ pub struct Step {
     /// this is a block: it runs nothing itself, and takes at least one of `for_each`,
     /// `only_if` and `retry`. `None` for an ordinary step, so `steps: []` is told from no
     /// `steps:` and refused. Left out of a manifest serialised from this struct when unset.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<Step>>,
 
     /// On a block: the list whose items its steps run for, one after another. Refused on
     /// an ordinary step.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub for_each: Option<crate::block::ForEach>,
 
     /// On a block: one read-only query that answers yes or no, asked when the run reaches
     /// the block. The block's steps run only on a yes. Refused on an ordinary step.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub only_if: Option<String>,
 
     /// What the step waits for: a file, an address, a query or a time. A step with `wait`
     /// runs nothing else. Mutually exclusive with the other step arms.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub wait: Option<crate::block::Wait>,
 }
 
