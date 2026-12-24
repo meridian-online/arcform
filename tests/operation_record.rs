@@ -5121,6 +5121,34 @@ fn a_working_column_only_the_other_table_would_clash_on_is_kept() {
 }
 
 #[test]
+fn compare_tables_reads_its_own_columns_where_both_tables_have_ones_of_those_names() {
+    let table = |name: &str, rows: &str| {
+        format!(
+            "CREATE OR REPLACE TABLE {name} AS SELECT *, NULL::INTEGER AS __arc_present, NULL::INTEGER AS __arc_row FROM (VALUES {rows}) t(id, v);\n"
+        )
+    };
+    let protocol = protocol_with_tables(&[
+        ("src", &table("src", "(1, 'a'), (2, 'b'), (3, 'c')")),
+        ("second", &table("second", "(1, 'a'), (2, 'x'), (4, 'd')")),
+    ]);
+    record_out(
+        &protocol,
+        "compare-tables",
+        "src",
+        Some("second"),
+        &["keys=id", "include_same=true"],
+    );
+    ok(&protocol.arc(&["run"]), "arc run compare-tables");
+    assert_eq!(
+        answer::<String>(
+            &protocol,
+            "SELECT string_agg(id || ' ' || status, '; ' ORDER BY id) FROM out"
+        ),
+        "1 same; 2 changed; 3 removed; 4 added"
+    );
+}
+
+#[test]
 fn merge_history_refuses_a_null_effective_date_for_a_row_it_would_write() {
     let dim = (
         "dim",
