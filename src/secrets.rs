@@ -903,8 +903,8 @@ pub(crate) fn validate_sql_step_secrets(
 ///
 /// - On `sql:`, `check:`, and `measure:` steps (and SQL hooks): every entry must match a
 ///   declared top-level `manifest.secrets` key.
-/// - On `command:` steps (and command hooks) and `op: uv@1` steps: every entry must be a
-///   valid environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`).
+/// - On `command:` steps (and command hooks) and `uv@1`, `bun@1` and `uvr@1` steps:
+///   every entry must be a valid environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`).
 /// - On every other `op:` step: `step.secrets` is refused (typed operators declare secrets
 ///   through their `with:` block).
 pub(crate) fn validate_step_secrets(
@@ -920,12 +920,12 @@ pub(crate) fn validate_step_secrets(
         return validate_sql_step_secrets(context, &step.secrets, manifest_secrets);
     }
 
-    let is_uv_op = step
-        .op
-        .as_deref()
-        .is_some_and(|op_ref| crate::operator::resolve(op_ref).is_ok_and(|op| op.name() == "uv"));
+    let runs_a_script = step.op.as_deref().is_some_and(|op_ref| {
+        crate::operator::resolve(op_ref)
+            .is_ok_and(|op| crate::operator::pinned_script::runs_a_carried_script(op.name()))
+    });
 
-    if step.command.is_some() || is_uv_op {
+    if step.command.is_some() || runs_a_script {
         let mut seen = BTreeSet::new();
         for (idx, entry) in step.secrets.iter().enumerate() {
             if !is_env_var_name(entry) {
@@ -1009,7 +1009,7 @@ where
         };
 
     // 1. Pipeline steps in manifest order (filtered by `runnable_steps` when provided).
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         if let Some(active) = runnable_steps
             && !active.contains(&step.name)
         {
@@ -1230,7 +1230,7 @@ pub(crate) fn manifest_secret_extensions(manifest: &Manifest) -> Vec<RequiredSec
         manifest.hooks.on_exit.as_ref(),
     ];
     let sql_steps = manifest
-        .steps
+        .top_level_steps()
         .iter()
         .chain(hooks.into_iter().flatten())
         .filter(|step| step.sql_file().is_some());
@@ -1700,6 +1700,9 @@ impl SecretScrubber {
                         collected.extend(crate::storage::extract_azure_connection_string_secrets(
                             &val,
                         ));
+                    }
+                    if item.consumers.iter().any(|c| c.slot == "token") {
+                        collected.push(crate::storage::in_a_query(&val));
                     }
                     collected.push(val);
                 }
@@ -2866,11 +2869,11 @@ steps:
             ServiceSecretType::Bearer
         );
         assert_eq!(
-            manifest.steps[0].secrets,
+            manifest.top_level_steps()[0].secrets,
             vec!["private_lake", "sheets_api"]
         );
-        assert_eq!(manifest.steps[3].secrets, vec!["CMD_TOKEN"]);
-        assert_eq!(manifest.steps[4].secrets, vec!["UV_API_KEY"]);
+        assert_eq!(manifest.top_level_steps()[3].secrets, vec!["CMD_TOKEN"]);
+        assert_eq!(manifest.top_level_steps()[4].secrets, vec!["UV_API_KEY"]);
         assert_eq!(
             manifest.hooks.on_init.as_ref().unwrap().secrets,
             vec!["private_lake"]
@@ -3042,7 +3045,7 @@ secrets:
 
     #[test]
     fn manifest_refuses_step_secrets_on_typed_operators_and_unknown_sql_secrets() {
-        // Typed operator other than uv@1 refuses step.secrets.
+        // Typed operator other than uv@1, bun@1 and uvr@1 refuses step.secrets.
         let typed_op = r#"
 name: typed_op_secret
 steps:
@@ -4052,6 +4055,37 @@ steps:
             err.to_string().contains("nonexistent_operator"),
             "unexpected error: {err}"
         );
+    }
+
+    /// A WebHDFS token travels in the URL, which a failed request's error quotes.
+    #[cfg(feature = "opendal")]
+    #[test]
+    fn a_token_opendal_puts_in_a_url_is_scrubbed_as_the_url_holds_it() {
+        let manifest: Manifest = serde_yaml::from_str(
+            r#"
+name: hdfs
+steps:
+  - name: fetch
+    op: opendal_fetch@1
+    with:
+      from: webhdfs://files.example/a.csv
+      to: a.csv
+      credential: { type: webhdfs, env: { token: HDFS_TOKEN } }
+"#,
+        )
+        .unwrap();
+        let token = "ab+cd/ef~gh==";
+        let resolver = SecretResolver::with_process_env(
+            BTreeMap::from([("HDFS_TOKEN".to_string(), token.to_string())]),
+            None,
+            HashMap::new(),
+        );
+        let scrubber = SecretScrubber::from_run(&manifest, &HashMap::new(), &resolver).unwrap();
+        assert_eq!(
+            scrubber.scrub("GET http://files.example/a?delegation=ab%2Bcd%2Fef%7Egh%3D%3D&op=OPEN"),
+            "GET http://files.example/a?delegation=***REDACTED***&op=OPEN"
+        );
+        assert_eq!(scrubber.scrub(token), "***REDACTED***");
     }
 
     #[test]

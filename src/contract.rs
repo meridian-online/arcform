@@ -1018,7 +1018,7 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
     let assets = build_assets(inp.manifest, inp.dir, inp.graph, conn.as_ref());
     let steps = inp
         .manifest
-        .steps
+        .top_level_steps()
         .iter()
         .map(|s| build_step(s, inp.dir, inp.graph, inp.manifest, inp.step_outcomes))
         .collect();
@@ -1286,7 +1286,7 @@ fn build_assets(
     let mut consumers: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut universe: BTreeSet<String> = BTreeSet::new();
 
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         let Some(sa) = graph.steps.get(&step.name) else {
             continue;
         };
@@ -1306,7 +1306,7 @@ fn build_assets(
     }
 
     let tilde_steps: BTreeSet<&str> = manifest
-        .steps
+        .top_level_steps()
         .iter()
         .filter(|s| crate::runner::step_expands_tilde(s))
         .map(|s| s.name.as_str())
@@ -2076,7 +2076,13 @@ steps:
         };
 
         let with = HashMap::from([("export".to_string(), outcome(vec![usage.clone()]))]);
-        let entry = build_step(&manifest.steps[0], dir.path(), &graph, &manifest, &with);
+        let entry = build_step(
+            &manifest.top_level_steps()[0],
+            dir.path(),
+            &graph,
+            &manifest,
+            &with,
+        );
         let json = serde_json::to_value(&entry).unwrap();
         assert_eq!(
             json["packs"],
@@ -2089,7 +2095,13 @@ steps:
         );
 
         let without = HashMap::from([("export".to_string(), outcome(Vec::new()))]);
-        let entry = build_step(&manifest.steps[0], dir.path(), &graph, &manifest, &without);
+        let entry = build_step(
+            &manifest.top_level_steps()[0],
+            dir.path(),
+            &graph,
+            &manifest,
+            &without,
+        );
         let mut json = serde_json::to_value(&entry).unwrap();
         assert!(json.get("packs").is_none(), "{json}");
 
@@ -2114,7 +2126,7 @@ steps:
             crate::introspect::test_reading::recorded,
             || {
                 build_step(
-                    &manifest.steps[0],
+                    &manifest.top_level_steps()[0],
                     dir.path(),
                     &graph,
                     &manifest,
@@ -2142,7 +2154,7 @@ steps:
             || {
                 let graph = AssetGraph::build(&manifest, dir.path());
                 build_step(
-                    &manifest.steps[0],
+                    &manifest.top_level_steps()[0],
                     dir.path(),
                     &graph,
                     &manifest,
@@ -2168,7 +2180,7 @@ steps:
         .unwrap();
         let graph = AssetGraph::build(&manifest, dir.path());
         let entry = build_step(
-            &manifest.steps[0],
+            &manifest.top_level_steps()[0],
             dir.path(),
             &graph,
             &manifest,
@@ -2198,7 +2210,7 @@ steps:
             || {
                 let graph = AssetGraph::build(&manifest, dir.path());
                 build_step(
-                    &manifest.steps[0],
+                    &manifest.top_level_steps()[0],
                     dir.path(),
                     &graph,
                     &manifest,
@@ -3491,7 +3503,7 @@ steps:
         let graph = AssetGraph::build(&manifest, dir.path());
         let entry = |i: usize| {
             build_step(
-                &manifest.steps[i],
+                &manifest.top_level_steps()[i],
                 dir.path(),
                 &graph,
                 &manifest,
@@ -3543,7 +3555,7 @@ steps:
                 .unwrap();
         let graph = AssetGraph::build(&manifest, dir.path());
         let entry = build_step(
-            &manifest.steps[0],
+            &manifest.top_level_steps()[0],
             dir.path(),
             &graph,
             &manifest,

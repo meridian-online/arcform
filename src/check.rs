@@ -652,10 +652,10 @@ pub(crate) fn refuse_check_shapes_with_sql(
 ) -> Result<()> {
     // A Protocol with no check or measure may keep any table it likes, `measures` included.
     let has_checks = manifest
-        .steps
+        .top_level_steps()
         .iter()
         .any(|s| s.is_check() || s.is_measure());
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         if has_checks
             && let Some(assets) = graph.steps.get(&step.name)
             && let Some(reserved) = assets.produces.iter().find(|t| is_reserved_table(t))
@@ -788,7 +788,7 @@ fn query_at(text: &str, start: usize, end: usize) -> StepQuery {
 /// True when a SQL step creates at least one remote URL output (such as `s3://`,
 /// `r2://`, `gs://`, or `azblob://`), excluding local `file://` URLs and remote
 /// connection tables.
-fn creates_remote_url(assets: &crate::asset::StepAssets) -> bool {
+pub(crate) fn creates_remote_url(assets: &crate::asset::StepAssets) -> bool {
     assets.creates.iter().any(|name| {
         assets.declared_kind.get(name) == Some(&AssetKind::Remote)
             && crate::asset_kind::is_remote(name)
@@ -807,7 +807,7 @@ pub(crate) fn refuse_publish_before_error_check(
     manifest: &Manifest,
     graph: &AssetGraph,
 ) -> Result<()> {
-    for (at, publish) in manifest.steps.iter().enumerate() {
+    for (at, publish) in manifest.top_level_steps().iter().enumerate() {
         let step_assets = graph.steps.get(&publish.name);
         let publishes_op = publish
             .op
@@ -820,7 +820,7 @@ pub(crate) fn refuse_publish_before_error_check(
             continue;
         };
         let guarded: BTreeSet<String> = graph.upstream_assets(&published.reads);
-        for check in manifest.steps[at + 1..]
+        for check in manifest.top_level_steps()[at + 1..]
             .iter()
             .filter(|s| s.is_check() && s.severity_or_default() == crate::manifest::Severity::Error)
         {
@@ -857,7 +857,14 @@ mod tests {
         .unwrap();
         let query = crate::introspect::test_reading::with(
             |_| panic!("a step of another engine must not be read by DuckDB"),
-            || check_query(dir.path(), &manifest, &manifest.steps[0], "local"),
+            || {
+                check_query(
+                    dir.path(),
+                    &manifest,
+                    &manifest.top_level_steps()[0],
+                    "local",
+                )
+            },
         )
         .unwrap();
         assert_eq!(
@@ -868,7 +875,13 @@ mod tests {
         assert_eq!((query.before.as_str(), query.after.as_str()), ("", ""));
 
         std::fs::write(dir.path().join("c.sql"), "SELECT 1; SELECT 2;").unwrap();
-        let err = check_query(dir.path(), &manifest, &manifest.steps[0], "local").unwrap_err();
+        let err = check_query(
+            dir.path(),
+            &manifest,
+            &manifest.top_level_steps()[0],
+            "local",
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("holds 2 statements"), "{err}");
     }
 
@@ -894,7 +907,7 @@ mod tests {
         let manifest = postgres_check(true);
         let query = crate::introspect::test_reading::with(
             |_| panic!("a query on a connection must not be read by DuckDB"),
-            || read_check_query(dir.path(), &manifest, &manifest.steps[0]),
+            || read_check_query(dir.path(), &manifest, &manifest.top_level_steps()[0]),
         )
         .unwrap();
         assert_eq!(
@@ -916,7 +929,7 @@ mod tests {
         )
         .unwrap();
         let manifest = postgres_check(true);
-        let q = check_query(dir.path(), &manifest, &manifest.steps[0], "t").unwrap();
+        let q = check_query(dir.path(), &manifest, &manifest.top_level_steps()[0], "t").unwrap();
         assert_eq!(
             q.query.sql,
             "SELECT * FROM postgres_query('app_db', 'SELECT * FROM events\nWHERE k IS NULL')"
@@ -939,7 +952,7 @@ mod tests {
         let local = check_query(
             dir.path(),
             &postgres_check(false),
-            &postgres_check(false).steps[0],
+            &postgres_check(false).top_level_steps()[0],
             "local",
         )
         .unwrap();
@@ -950,7 +963,14 @@ mod tests {
         let asked = std::panic::catch_unwind(|| {
             crate::introspect::test_reading::with(
                 |_| panic!("DuckDB was asked"),
-                || check_query(dir.path(), &manifest, &manifest.steps[0], "local"),
+                || {
+                    check_query(
+                        dir.path(),
+                        &manifest,
+                        &manifest.top_level_steps()[0],
+                        "local",
+                    )
+                },
             )
         });
         assert!(
@@ -964,7 +984,13 @@ mod tests {
         )
         .unwrap();
         let manifest = postgres_check(true);
-        let remote = check_query(dir.path(), &manifest, &manifest.steps[0], "local").unwrap();
+        let remote = check_query(
+            dir.path(),
+            &manifest,
+            &manifest.top_level_steps()[0],
+            "local",
+        )
+        .unwrap();
         assert_eq!(
             remote.query.sql,
             "SELECT * FROM postgres_query('app_db', 'SELECT id FROM orders WHERE total < 0')"
@@ -1000,7 +1026,13 @@ mod tests {
              - name: c\n    check: c.sql\n    risk: rows go missing\n    connection: crm\n",
         )
         .unwrap();
-        let q = check_query(dir.path(), &manifest, &manifest.steps[0], "my db").unwrap();
+        let q = check_query(
+            dir.path(),
+            &manifest,
+            &manifest.top_level_steps()[0],
+            "my db",
+        )
+        .unwrap();
         let sql = wrapper_around(
             Path::new("/tmp/a"),
             &q.query,
@@ -1033,7 +1065,7 @@ mod tests {
              - name: c\n    check: c.sql\n    risk: rows go missing\n    connection: crm\n",
         )
         .unwrap();
-        let q = check_query(dir.path(), &manifest, &manifest.steps[0], "t").unwrap();
+        let q = check_query(dir.path(), &manifest, &manifest.top_level_steps()[0], "t").unwrap();
         let sql = wrapper_around(
             Path::new("/tmp/a"),
             &q.query,
@@ -1669,7 +1701,10 @@ mod tests {
 
     fn measure_step() -> Step {
         let yaml = "name: t\nsteps:\n  - name: m\n    measure: m.sql\n";
-        Manifest::from_yaml_str(yaml).unwrap().steps.remove(0)
+        Manifest::from_yaml_str(yaml)
+            .unwrap()
+            .top_level_steps_mut()
+            .remove(0)
     }
 
     fn answer(rows: u64, columns: &[(&str, &str)], first: &[Option<&str>]) -> MeasureAnswer {

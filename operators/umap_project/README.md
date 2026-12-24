@@ -84,7 +84,7 @@ Places each row of a Parquet file on a two-dimensional map with UMAP, from the n
 ## What each knob is proven to do, and what it is not
 
 `umap_project_invocation_materialises_the_frozen_script_and_names_it`
-(`src/operator.rs`) sets `metric:`, `neighbors:` and `min_dist:` in a manifest and
+(`src/operator/tests/umap_and_text_embed.rs`) sets `metric:`, `neighbors:` and `min_dist:` in a manifest and
 asserts the built `uv run` invocation carries each value verbatim. That closes a real
 gap: it used to be possible for a knob to be silently dropped between the manifest and
 the subprocess argv **with every test still green on a machine with no `uv`**. With a
@@ -440,7 +440,7 @@ staleness is `hash_stale || !preconditions_fresh`: a precondition can only ADD
 staleness, never suppress a hash-driven one. There is no branch anywhere in that
 function, and no flag on `arc run` (`--force` and `--param` are the only ones; there
 is no per-step selector), that lets a step whose input changed stay un-run pending a
-separate, later user action. `runner::tests::test_glob_read_change_forces_the_reading_step_stale`
+separate, later user action. `runner::tests::step_kinds::test_glob_read_change_forces_the_reading_step_stale`
 pins exactly this: appending bytes to a step's read glob is one of three mutations
 the test proves forces that step stale, and it is asserted, not incidental.
 Building "hold this step's output until the user asks" would be a genuine addition to
@@ -507,6 +507,11 @@ which is precisely the movement `--fit` exists to prevent.
 **The fit is written once and not rewritten.** An append run reads it and leaves the
 bytes alone, so a Protocol hashing that artifact does not see it move on every run.
 
+**A run stopped while it writes the fit leaves no fit, not part of one.** The fit is
+written to `<fit>.part` beside it and renamed into place once whole, so the next run finds
+no fit and makes one. A process that is killed can leave the `.part` file behind; nothing
+reads it, and the next run that writes the fit replaces it.
+
 **A fit that LOADS and is wrong is refused, naming what differs.** This is the part worth
 reading before using the flag, because every one of these cases produces coordinates that
 look like coordinates:
@@ -528,7 +533,7 @@ while this page promised a named line:
 
 | what the file is | what happens |
 |---|---|
-| not a pickle: an empty file from an interrupted write, a Parquet passed to `--fit` by mistake, a truncated or corrupted fit | refused, naming the file and the error that reading it raised |
+| not a pickle: an empty file, a Parquet passed to `--fit` by mistake, a truncated or corrupted fit | refused, naming the file and the error that reading it raised |
 | a fit record missing `base_row_digests`, `base_embedding`, `reducer` or its `fit_id` | refused, naming the field |
 | a fit whose stored positions and row identities disagree in number | refused, naming both counts |
 | a fit whose `reducer` cannot place a row | refused **on the run that reads it**, not on the first run that appends. Such a fit is unusable from the moment it is written; it used to run to completion and say nothing until the first append, which is the one run whose entire purpose was to not move the map |
@@ -581,7 +586,7 @@ it stale and refits; rewrite its bytes and the same thing happens, because a fit
 bytes moved is a different layout. Omit `fit:` and none of that is visible to arc: the
 file on disk is one no step is answerable for, deleting it changes nothing, and a run
 reports clean over a fitted projection that is gone. `a_declared_fit_makes_the_second_run_find_it_and_a_missing_one_refit`
-and `an_undeclared_fit_is_a_file_arc_cannot_see` (`src/runner.rs`) are that pair, and the
+and `an_undeclared_fit_is_a_file_arc_cannot_see` (`src/runner/tests/step_kinds.rs`) are that pair, and the
 second is what makes the first a claim about the declaration rather than about the file.
 
 **Two objections were raised against this field before it was built, and here is what

@@ -1,0 +1,150 @@
+//! Subprocess substrate — the shared spawn/wait/error-map for operators that wrap
+//! an external process: a `uv run` Python script (splink)
+//! or a CLI (datapackage_describe → finetype). One place for the retry taxonomy so
+//! each op doesn't hand-roll a Command block with divergent error handling.
+//! (Wired by those operators in later increments — allow(dead_code) until then.)
+
+use std::time::Duration;
+
+use crate::engine::StepOutput;
+use crate::error::{Error, Result};
+
+use super::OpContext;
+
+/// How a subprocess operator handles its child's output.
+pub(super) enum OutputMode {
+    /// Stream child stdout/stderr live (e.g. `splink`'s refusals), keeping
+    /// the end of stderr for a failure's error. Honours the timeout via
+    /// `wait_with_timeout`.
+    Inherit,
+    /// Capture stdout+stderr into `StepOutput` — for ops that parse stdout
+    /// (`datapackage_describe`) or surface child stderr. Both pipes are read while the
+    /// child runs (no fill-up deadlock). Honours the timeout via `wait_with_timeout`;
+    /// output still held open then, by a process the child left running, is a timeout too.
+    Capture,
+}
+
+/// Spawn `program args…` in `ctx.dir` with `ctx.env`, mapping failures to the engine's
+/// retry taxonomy: a **spawn** failure (missing binary — deterministic) is a
+/// NON-retryable [`Error::StepExecution`] so a bad binary never burns 3 attempts of a
+/// 4 h job; a **non-zero exit** is a retryable [`Error::StepFailed`]; a **deadline** is
+/// [`Error::StepTimeout`] (retryable). `name` labels them, and the runner puts
+/// the step's own name on a failure and a timeout.
+pub(super) fn run_process(
+    program: &str,
+    args: &[String],
+    ctx: &OpContext,
+    mode: OutputMode,
+    name: &str,
+) -> Result<StepOutput> {
+    run_process_within(program, args, ctx, ctx.timeout, mode, name)
+}
+
+/// [`run_process`] with a timeout of its own, for an operator that starts more than one
+/// program within the step's.
+pub(super) fn run_process_within(
+    program: &str,
+    args: &[String],
+    ctx: &OpContext,
+    timeout: Option<Duration>,
+    mode: OutputMode,
+    name: &str,
+) -> Result<StepOutput> {
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(program);
+    crate::secrets::strip_secret_vars(&mut cmd, ctx.strip_env);
+    cmd.args(args).current_dir(ctx.dir).envs(ctx.env);
+
+    match mode {
+        OutputMode::Inherit => {
+            // Stderr streams to the terminal through arc, which scrubs any sensitive values
+            // and keeps its last lines for the error of a process that fails, as a `command:`
+            // step's are. Whenever the run carries sensitive secrets, stdout also streams
+            // through a line-buffered scrubbing pipe.
+            let active_scrubber = (!ctx.scrubber.is_empty()).then_some(ctx.scrubber);
+            let pipe_scrubbed_stdout = active_scrubber.is_some();
+            if pipe_scrubbed_stdout
+                && !ctx.env.contains_key("PYTHONUNBUFFERED")
+                && std::env::var_os("PYTHONUNBUFFERED").is_none()
+            {
+                cmd.env("PYTHONUNBUFFERED", "1");
+            }
+            cmd.stdout(if pipe_scrubbed_stdout {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            })
+            .stderr(Stdio::piped());
+            let mut child = cmd.spawn().map_err(|e| Error::StepExecution {
+                step: name.to_string(),
+                source: e,
+            })?;
+            let scrubbed_stdout = active_scrubber
+                .map(|s| crate::secrets::ScrubbedStdout::start(&mut child, s.clone()));
+            let stderr = crate::engine::StderrTail::start_scrubbed(&mut child, active_scrubber);
+            // uvr runs R as a child and does not pass a signal on to it.
+            let wait = if program == "uvr" {
+                crate::engine::wait_with_timeout_on_all
+            } else {
+                crate::engine::wait_with_timeout
+            };
+            let status = wait(&mut child, timeout, name)?;
+            if !status.success() {
+                if let Some(out) = scrubbed_stdout {
+                    out.wait(crate::engine::STDERR_GRACE);
+                }
+                return Err(Error::StepFailed {
+                    step: String::new(), // runner rewrites with the step name
+                    code: status.code().unwrap_or(1),
+                    stderr: stderr.finish(),
+                });
+            }
+            if let Some(out) = scrubbed_stdout {
+                out.wait(crate::engine::STDERR_SETTLE);
+            }
+            stderr.settle();
+            Ok(StepOutput {
+                stderr: String::new(),
+                stdout: None,
+                report: None,
+                child_run: None,
+            })
+        }
+        OutputMode::Capture => {
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().map_err(|e| Error::StepExecution {
+                step: name.to_string(),
+                source: e,
+            })?;
+            let started = std::time::Instant::now();
+            let stdout = crate::engine::CapturedPipe::start(child.stdout.take());
+            let stderr = crate::engine::CapturedPipe::start(child.stderr.take());
+            let status = crate::engine::wait_with_timeout(&mut child, timeout, name)?;
+            if !status.success() {
+                let stderr = stderr.finish_failed();
+                return Err(Error::StepFailed {
+                    step: String::new(),
+                    code: status.code().unwrap_or(1),
+                    stderr: ctx.scrubber.scrub(&String::from_utf8_lossy(&stderr)),
+                });
+            }
+            let whole = |pipe: crate::engine::CapturedPipe| {
+                let left = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
+                pipe.finish(left).ok_or_else(|| Error::StepTimeout {
+                    step: name.to_string(),
+                })
+            };
+            let stdout = whole(stdout)?;
+            let stderr = whole(stderr)?;
+            Ok(StepOutput {
+                stderr: ctx.scrubber.scrub(&String::from_utf8_lossy(&stderr)),
+                stdout: Some(String::from_utf8_lossy(&stdout).to_string()),
+                report: None,
+                child_run: None,
+            })
+        }
+    }
+}

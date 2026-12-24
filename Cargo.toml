@@ -9,7 +9,7 @@ homepage = "https://meridian.online"
 readme = "README.md"
 keywords = ["pipeline", "duckdb", "sql", "data", "etl"]
 categories = ["command-line-utilities", "database"]
-# What crates.io receives: the source, the operator scripts `src/operator.rs` embeds
+# What crates.io receives: the source, the operator scripts `src/operator/` embeds
 # with `include_str!`, `build.rs` and the agent skills under `skills/` it embeds (so
 # `arc skills install` works from the published crate), and the top-level documents.
 # Everything else stays out — the 40 MB examples/brewtrend/trends.db, the test
@@ -24,6 +24,8 @@ include = [
     "/skills/**",
     "/operators/dlt/rest_fetch.py",
     "/operators/frictionless_validate/frictionless_validate.py",
+    "/operators/statsforecast/statsforecast_series.py",
+    "/operators/surprise/surprise_ratings.py",
     "/operators/splink/splink.py",
     "/operators/text_embed/text_embed.py",
     "/operators/umap_project/umap_project.py",
@@ -94,7 +96,7 @@ humantime = "2"
 # Optional + gated behind `http-fetch` (pulled in by `cli`), so a no-CLI consumer
 # drops ureq — and, being ureq's sole runtime consumer, its whole rustls/ring TLS
 # stack — out of the binary. Reachability note lives beside the operator in
-# src/operator.rs.
+# src/operator/http_fetch.rs.
 ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
 # `http_fetch` follows redirects itself (ureq discards every hop's headers but the
 # last), so it needs ureq's own `Url::join` to resolve a relative `Location`, and
@@ -120,18 +122,31 @@ regex = "1"
 # the compressed members). default-features OFF drops the bzip2/zstd/aes C backends.
 # zip 9 or later: zip 6 carries advisories in ZipArchive::extract (arc never calls it).
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
-# opendal_fetch (ingress): one operator, 40+ backends + built-in RetryLayer —
-# the s3://securelake / multi-store lever. HEAVY: +156 crates (tokio, hyper,
+# The opendal_* operators: one client for every store, + built-in RetryLayer —
+# the s3://securelake / multi-store lever. HEAVY: +195 crates (tokio, hyper,
 # tower, reqwest, rustls) that the ureq http_fetch path needs none of. Feature-
 # gated OFF by default so the flagship single binary stays lean; build with
 # `--features opendal` to include it.
-opendal = { version = "0.58", features = ["services-http", "services-s3", "services-gcs", "services-azblob", "blocking"], optional = true }
+opendal = { version = "0.58", features = ["services-http", "services-s3", "services-gcs", "services-azblob", "services-ftp", "services-webhdfs", "blocking"], optional = true }
 # Custom HTTP transport so opendal_fetch can carry request headers (User-Agent) —
 # OpenDAL's Http builder has no header setter; you inject a reqwest client via a
 # ReqwestTransport. reqwest 0.13 is version-matched to OpenDAL's transport.
 opendal-http-transport-reqwest = { version = "0.58", optional = true }
 reqwest = { version = "0.13", default-features = false, optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal"], optional = true }
+# SFTP for the opendal_* operators (src/sftp.rs). OpenDAL's own SFTP service starts the
+# system `ssh` program, which cannot be given a password and is not on every machine, so
+# arc speaks the protocol in-process. `ring` rather than the default aws-lc-rs: it is
+# already linked through rustls, and needs no C toolchain of its own. `hash-sha1` is for
+# reading `known_hosts` files that hash their host names, as Debian and Ubuntu write them;
+# src/sftp.rs lists the signatures it accepts, and SHA-1 is not one.
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"], optional = true }
+russh-sftp = { version = "4", optional = true }
+# Sending a file to an FTP server and fetching one (src/operator/store.rs). OpenDAL lists
+# FTP over this same crate, but its writer sends to the server's root folder first, which
+# few users may write to, and makes no file for one with no bytes; and its reader takes a
+# transfer that broke off for a whole file.
+suppaftp = { version = "8", default-features = false, optional = true }
 # `parse_international_address@1`: libpostal's C source and its bindings, linked
 # statically (MIT, bindings Apache-2.0 OR MIT). Pinned exact because the model the
 # `libpostal` asset pack downloads is read by this version of the library.
@@ -152,6 +167,24 @@ brush-parser = "=0.5.0"
 brush-core = { version = "=0.6.0", optional = true }
 brush-builtins = { version = "=0.3.0", optional = true }
 
+# `polars-readstat-rs` reads the files of `statistics_read` and writes those of
+# `stata_write`. It is held at the newest release that builds with the Rust version CI
+# pins: later ones need 1.95. `polars-core` is the release it uses: `stata_write` builds
+# the frame it takes, and `statistics_read` reads the time columns of the frames it
+# returns past the values marked missing.
+polars-readstat-rs = { version = "=0.21.1", optional = true }
+polars-core = { version = "=0.53.0", default-features = false, features = ["dtype-date", "dtype-datetime", "dtype-time"], optional = true }
+# The other readers behind `file-readers`.
+pdf-extract = { version = "0.12.1", optional = true }
+# `evtx` is held at the last release that leaves `serde_json`'s `preserve_order` off:
+# Cargo would turn it on for all of arc, whose JSON is written with sorted keys.
+# `evtx_read` reads the file's chunks and writes the JSON itself, since this release
+# misses a chunk cut off, can follow a damaged one for ever and joins repeated elements.
+evtx = { version = "=0.8.2", default-features = false, optional = true }
+# `google_sheets_write` signs a service account's request for a token with it. ureq's TLS
+# is built on it already.
+ring = { version = "0.17", optional = true }
+
 # A step's timeout asks its process to stop (SIGTERM) before killing it, so `arc shell`
 # can stop every program its line started rather than leave them running.
 [target.'cfg(unix)'.dependencies]
@@ -166,7 +199,7 @@ default = ["cli"]
 # crate that only wants the spec loader. Pulls in `http-fetch`: the engine only ever
 # runs a pipeline via the CLI, so the ingress operators ride with it and the shipped
 # binary is always whole.
-cli = ["dep:clap", "http-fetch", "dep:brush-core", "dep:brush-builtins", "dep:tokio"]
+cli = ["dep:clap", "http-fetch", "file-readers", "file-writers", "dep:brush-core", "dep:brush-builtins", "dep:tokio"]
 # The ureq-backed HTTP ingress path — the `http_fetch` + `html_link_discover`
 # operators and the `fresh` precondition's HEAD probe — and the lake publish step,
 # `ducklake_write`, whose object store sends its requests with ureq. Enabled via `cli` (never
@@ -176,12 +209,19 @@ cli = ["dep:clap", "http-fetch", "dep:brush-core", "dep:brush-builtins", "dep:to
 # engine-as-library consumer could opt the fetch path back in without the clap
 # argv parser. A build without it still holds these operators in its catalogue, so it
 # validates and describes a manifest naming them; only running one needs the feature.
-http-fetch = ["dep:ureq", "dep:rusty-s3"]
-# Running the OpenDAL-backed opendal_fetch operator and `arc storage ls` bridge
-# (multi-backend ingress and listing across s3://, r2://, gcs://, azblob://).
-# Without it the operator is still validated and described, as above, and
+http-fetch = ["dep:ureq", "dep:rusty-s3", "dep:ring"]
+# Running the file-reading operators `statistics_read`, `pdf_read` and `evtx_read`, whose
+# parsers are among the heaviest crates here. Without it the operators are still validated
+# and described, as above.
+file-readers = ["dep:polars-readstat-rs", "dep:polars-core", "dep:pdf-extract", "dep:evtx"]
+# Running `stata_write`, whose data-frame crates are the heaviest here. Without it the
+# operator is still validated and described, as above.
+file-writers = ["dep:polars-readstat-rs", "dep:polars-core"]
+# Running the opendal_fetch, opendal_list and opendal_put operators (s3://, r2://, gcs://,
+# azblob://, ftp://, sftp://, webhdfs://) and the `arc storage ls` bridge.
+# Without it the operators are still validated and described, as above, and
 # `arc storage ls` reports `missing_feature`.
-opendal = ["dep:opendal", "dep:opendal-http-transport-reqwest", "dep:reqwest", "dep:tokio"]
+opendal = ["dep:opendal", "dep:opendal-http-transport-reqwest", "dep:reqwest", "dep:tokio", "dep:russh", "dep:russh-sftp", "dep:suppaftp"]
 # The `arc mcp` entry point: a Model Context Protocol server over stdio that
 # federates the `finetype` CLI as tools and adds arc's own (the set is in src/mcp).
 # Gated OFF by default (like `opendal`) so the flagship binary stays lean and pulls
@@ -213,3 +253,13 @@ filetime = "0.2"
 # Already a dependency; named here so `tests/uv_operator.rs` can compute the digest a
 # `uv@1` step pins rather than hard-coding one into a fixture that would then rot.
 sha2 = "0.10"
+
+# Off, and not the default, which copies functions between the units a crate is compiled in.
+# LLVM's dead argument elimination passes an undefined value for an argument a function never
+# uses, but leaves another unit's declaration of that function saying the value is defined.
+# Once a caller is copied into that unit, the call reads as impossible and the optimiser can
+# delete the branch that leads to it. It did so in a release build of the tests, where arc then
+# read the SQL of a Protocol on an engine it cannot run as DuckDB's. Rust 1.94.1, 1.98.1
+# and 1.100.1 all do this. Turn it back on only once that pass is fixed.
+[profile.release]
+lto = "off"

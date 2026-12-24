@@ -259,3 +259,6 @@ pub fn finetype_extension_present() -> bool {
     eprintln!("skipping: no local finetype DuckDB extension found");
     false
 }
+
+#[allow(dead_code)]
+pub mod blocks;

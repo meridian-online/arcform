@@ -97,7 +97,8 @@ pub enum StepKind {
     Sql,
     /// An `op:` pipeline step.
     Op,
-    /// A `command:` pipeline step.
+    /// A `command:` pipeline step. A block of steps and a `wait:` step are reported as
+    /// this too, until a reading has a kind for each.
     Command,
     /// A `check:` pipeline step.
     Check,
@@ -123,7 +124,9 @@ pub struct OperatorRole {
     /// The `with:` key (or dotted path into a list or object, such as `inputs.path`
     /// or `tables.from`).
     pub name: String,
-    /// Asset kind: `"file"`, `"directory"`, `"pattern"`, `"table"`, `"column"`, or `"any"`.
+    /// Asset kind: `"file"`, `"directory"`, `"pattern"`, `"table"`, `"remote"`,
+    /// `"column"`, or `"any"`. A `"remote"` role's value may be a short form of the
+    /// asset's name, as a spreadsheet's id is: [`check_operator_with`] gives the name.
     pub kind: String,
     /// Whether the role takes a list rather than a single value.
     pub list: bool,
@@ -233,6 +236,24 @@ pub fn check_operator_with(op_ref: &str, with: &serde_json::Value) -> Result<Che
     crate::operator::check_with_full(op_ref, with)
 }
 
+/// One read-only `SELECT` giving what a step of the operator `op_ref` would write, so a
+/// tool can show it before anything is written: the input table's rows for an operator
+/// that writes a table out, or the name and size of each file one would pack. `None` for
+/// an operator with no such query.
+///
+/// Reads the Protocol's folder `dir` only to list files, and its spec to follow the links
+/// `arc run --input` made, and writes nothing. The query
+/// reads no file and no network, so it runs on a connection with external access off.
+/// Returns `Err` for an unknown operator, a `with:` that [`check_operator_with`] faults,
+/// or a named file that is not there.
+pub fn operator_preview_sql(
+    dir: &Path,
+    op_ref: &str,
+    with: &serde_json::Value,
+) -> Result<Option<String>> {
+    crate::operator::preview_sql(op_ref, with, dir)
+}
+
 /// Every operator name in the built-in operator catalogue, in catalogue order.
 pub fn operator_catalog_names() -> Vec<&'static str> {
     crate::operator::catalog_names()
@@ -331,14 +352,18 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
     crate::check::refuse_publish_before_error_check(&manifest, &graph)?;
     graph.validate_no_input_writes(&manifest, dir, options.duckdb.as_deref())?;
     graph.validate_no_case_collisions()?;
-    let step_order: Vec<String> = manifest.steps.iter().map(|s| s.name.clone()).collect();
+    let step_order: Vec<String> = manifest
+        .top_level_steps()
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
     graph.validate_order(&step_order)?;
 
-    let mut steps = Vec::with_capacity(manifest.steps.len() + 4);
+    let mut steps = Vec::with_capacity(manifest.top_level_steps().len() + 4);
     if let Some(ref hook) = manifest.hooks.on_init {
         steps.push(hook_reading(hook));
     }
-    for (idx, step) in manifest.steps.iter().enumerate() {
+    for (idx, step) in manifest.top_level_steps().iter().enumerate() {
         let raw_step = raw_steps.and_then(|seq| seq.get(idx));
         let step_sql = built.sql_steps.get(&step.name);
         let step_assets = graph.steps.get(&step.name);
@@ -425,7 +450,7 @@ pub(crate) fn read_protocol_spec(dir: &Path, include_models: bool) -> Result<Pro
                 .map_err(|e| Error::ManifestValidation(e.to_string()))?;
             let (models, model_errors) = if include_models {
                 let mut paths = BTreeSet::new();
-                for step in &manifest.steps {
+                for step in manifest.top_level_steps() {
                     if let Some(sql) = step.sql_file() {
                         paths.insert(sql.to_string());
                     }
@@ -691,7 +716,7 @@ fn build_asset_readings(manifest: &Manifest, graph: &AssetGraph) -> Vec<AssetRea
     let mut consumed_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut universe: BTreeSet<String> = BTreeSet::new();
 
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         let Some(sa) = graph.steps.get(&step.name) else {
             continue;
         };

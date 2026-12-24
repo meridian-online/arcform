@@ -92,7 +92,7 @@ impl FetchCache {
     ///
     /// `None` is not an error: without a cache every fetch behaves exactly as it did
     /// before this module existed, which is the comparison
-    /// `a_cached_run_and_an_uncached_run_agree` (in `src/operator.rs`) makes.
+    /// `a_cached_run_and_an_uncached_run_agree` (in `src/operator/tests/fetch_cache.rs`) makes.
     pub fn from_env() -> Option<Self> {
         Self::resolve_root(std::env::var_os(CACHE_ENV), dirs::home_dir()).map(Self::at)
     }
@@ -376,11 +376,12 @@ fn not_a_digest(key: &str) -> std::io::Error {
     ))
 }
 
-/// Copy `from` to `to`, returning the SHA-256 hex digest of what was copied. One
-/// read serves both, so verifying a copy costs nothing a copy did not already cost.
+/// Copy `from` to a new file at `to`, following no link there, and return the SHA-256
+/// hex digest of what was copied. One read serves both, so verifying a copy costs
+/// nothing a copy did not already cost.
 fn copy_hashing(from: &Path, to: &Path) -> std::io::Result<String> {
     let mut reader = std::fs::File::open(from)?;
-    let mut file = std::fs::File::create(to)?;
+    let mut file = crate::new_file::create_new_file(to)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {

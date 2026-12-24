@@ -7,7 +7,9 @@ use std::path::{Component, Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
-use crate::manifest::{MANIFEST_FILENAME, Manifest, check_protocol_name, normalize_declared_path};
+use crate::manifest::{
+    InputKind, InputSpec, MANIFEST_FILENAME, Manifest, check_protocol_name, normalize_declared_path,
+};
 
 /// Maximum subflow nesting depth before spawning another child protocol is refused.
 pub(crate) const MAX_SUBFLOW_DEPTH: usize = 16;
@@ -550,6 +552,42 @@ pub(crate) fn is_recorded_staged_entry(
     }
 }
 
+/// Where `rel` leads when it goes through a symbolic link arc itself made for one of
+/// `inputs`, or `None` when no such link is recorded. `rel` is relative to `dir` and
+/// normalised. A link inside the input's own folder may not lead out of that folder.
+pub(crate) fn resolve_staged_input(
+    dir: &Path,
+    inputs: &indexmap::IndexMap<String, InputSpec>,
+    rel: &str,
+) -> Result<Option<PathBuf>> {
+    let Some((slot, slot_rel)) = inputs.iter().find_map(|(slot, spec)| {
+        let slot_rel = normalize_declared_path(&spec.path);
+        let named = !slot_rel.is_empty()
+            && slot_rel != "."
+            && (slot_rel == rel
+                || (spec.kind == InputKind::Directory && rel.starts_with(&format!("{slot_rel}/"))));
+        named.then_some((slot, slot_rel))
+    }) else {
+        return Ok(None);
+    };
+    let slot_path = dir.join(&slot_rel);
+    if !crate::protocol_files::resolves_inside(dir, slot_path.parent().unwrap_or(dir))?
+        || !is_recorded_staged_symlink(&read_staged_inputs(dir), slot, &slot_path)
+    {
+        return Ok(None);
+    }
+    let unreadable = |e: std::io::Error| {
+        Error::ManifestValidation(format!("the input `{slot}` cannot be read at '{rel}': {e}"))
+    };
+    let target = std::fs::canonicalize(&slot_path).map_err(unreadable)?;
+    if rel == slot_rel {
+        return Ok(Some(target));
+    }
+    let resolved = canonicalize_inside(&target, &target.join(&rel[slot_rel.len() + 1..]))?;
+    std::fs::metadata(&resolved).map_err(unreadable)?;
+    Ok(Some(resolved))
+}
+
 /// Return the set of normalised relative paths for declared `manifest.inputs` slots
 /// whose on-disk entry under `protocol_dir` matches `build/.arcform/staged-inputs.json`
 /// (and whose parent directory resolves inside `protocol_dir`).
@@ -1041,7 +1079,7 @@ fn hash_authored_tree_inner(
     }
 
     hasher.update(b"\0subflows\0\n");
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         if !is_run_protocol_step(step) {
             continue;
         }

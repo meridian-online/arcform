@@ -21,6 +21,7 @@ use crate::engine::DuckDbEngine;
 use crate::introspect::{StepSql, engine_is_duckdb};
 use crate::manifest::{Manifest, Severity, Step, normalize_declared_path};
 use crate::operator::RunProtocolConfig;
+use crate::operator::pinned_script::runs_a_carried_script;
 use crate::runner::component_matches;
 use crate::subflow::{MAX_SUBFLOW_DEPTH, ProtocolRef, parse_protocol_ref};
 
@@ -57,7 +58,7 @@ pub(crate) struct Judged {
     /// The published tables it reads, through the steps before it.
     pub tables: BTreeSet<String>,
     /// The files it reads the same way, relative to the Protocol's folder: data, and the
-    /// SQL, `uv` script or child Protocol of the check and of the steps it reads through. A
+    /// SQL, carried script or child Protocol of the check and of the steps it reads through. A
     /// script a `command:` runs is one only when the step's `depends_on:` names it.
     pub files: BTreeSet<String>,
     /// The lines of the manifest that define those steps, 1-based and inclusive. `None`
@@ -126,11 +127,11 @@ fn child_folder(step: &Step) -> Option<String> {
     }
 }
 
-/// Whether a step runs a script, whose own fetches arc cannot see: a `command:` or `uv` step,
-/// or one running a child Protocol that holds such a step or hook. A child that cannot be
-/// read is refused by `inspect`.
+/// Whether a step runs a script, whose own fetches arc cannot see: a `command:` step, one
+/// running a script the Protocol carries, or one running a child Protocol that holds such a
+/// step or hook. A child that cannot be read is refused by `inspect`.
 fn runs_a_script(step: &Step, dir: &Path, depth: usize) -> bool {
-    if step.command.is_some() || operator(step).is_some_and(|op| op.name() == "uv") {
+    if step.command.is_some() || operator(step).is_some_and(|op| runs_a_carried_script(op.name())) {
         return true;
     }
     let Some(folder) = child_folder(step) else {
@@ -143,7 +144,7 @@ fn runs_a_script(step: &Step, dir: &Path, depth: usize) -> bool {
     let hooks = &child.hooks;
     depth >= MAX_SUBFLOW_DEPTH
         || child
-            .steps
+            .top_level_steps()
             .iter()
             .chain(&hooks.on_init)
             .chain(&hooks.on_success)
@@ -207,13 +208,13 @@ fn standings(
     let reach = Reach::new(manifest);
     let none = StepAssets::default();
     let before = manifest
-        .steps
+        .top_level_steps()
         .iter()
         .rposition(|s| operator(s).is_some_and(|op| op.publishes()))
-        .unwrap_or(manifest.steps.len());
+        .unwrap_or(manifest.top_level_steps().len());
     let mut makers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut out: Vec<Standing> = Vec::with_capacity(before);
-    for (at, step) in manifest.steps[..before].iter().enumerate() {
+    for (at, step) in manifest.top_level_steps()[..before].iter().enumerate() {
         let assets = graph.steps.get(&step.name).unwrap_or(&none);
         let mut standing = Standing {
             unseen: makes_the_unseen(step, sql.get(&step.name), dir),
@@ -226,7 +227,7 @@ fn standings(
         if let Some(folder) = child_folder(step) {
             standing.files.insert(normalize_declared_path(&folder));
         }
-        if operator(step).is_some_and(|op| op.name() == "uv")
+        if operator(step).is_some_and(|op| runs_a_carried_script(op.name()))
             && let Some(script) = step.with.as_ref().and_then(|w| w.get("script")?.as_str())
         {
             standing.files.insert(normalize_declared_path(script));
@@ -271,7 +272,9 @@ fn standings(
             let text = file.and_then(|f| std::fs::read_to_string(f).ok());
             let text = text.unwrap_or_default().to_lowercase();
             measured = (0..at)
-                .filter(|earlier| names_a_measure(&manifest.steps[*earlier], graph, &text))
+                .filter(|earlier| {
+                    names_a_measure(&manifest.top_level_steps()[*earlier], graph, &text)
+                })
                 .collect();
             if measured.is_empty() {
                 why.push("read measures without naming one taken here".to_string());
@@ -393,7 +396,7 @@ fn lacks_left_out(
         Some(table) => made == table || made.rsplit('.').next() == Some(table),
         None => made.contains(['/', '.']) && !given.contains(made) && names_path(missing, made),
     };
-    manifest.steps[..standings.len()]
+    manifest.top_level_steps()[..standings.len()]
         .iter()
         .zip(standings)
         .filter(|(step, standing)| {
@@ -431,7 +434,7 @@ fn inspect(
     keep: &dyn Fn(&str) -> bool,
 ) -> std::result::Result<TestPlan, String> {
     let left: IndexMap<&str, BTreeSet<String>> = manifest
-        .steps
+        .top_level_steps()
         .iter()
         .filter(|s| !keep(&s.name))
         .map(|s| (s.name.as_str(), BTreeSet::new()))
@@ -456,7 +459,7 @@ fn inspect(
     let engine_to_duckdb = engine_is_runnable(&manifest.engine)
         && !engine_is_duckdb(&manifest.engine)
         && !manifest
-            .steps
+            .top_level_steps()
             .iter()
             .any(|s| keep(&s.name) && resolved_step_connection(manifest, s).is_some());
     Ok(TestPlan {
@@ -500,8 +503,8 @@ pub(crate) fn run_over_served(
         .map(|p| key(&p.path))
         .collect();
     let text = std::fs::read_to_string(dir.join("arcform.yaml")).unwrap_or_default();
-    let defined = crate::edit::step_lines(&text, manifest.steps.len());
-    for step in &manifest.steps[standings.len()..] {
+    let defined = crate::edit::step_lines(&text, manifest.top_level_steps().len());
+    for step in &manifest.top_level_steps()[standings.len()..] {
         if is_gate(step, graph.steps.get(&step.name).unwrap_or(&none)) {
             let why = "run only after the publish".to_string();
             let steps = served.left_out.entry(why).or_default();
@@ -512,7 +515,7 @@ pub(crate) fn run_over_served(
     let mut kept: BTreeSet<usize> = BTreeSet::new();
     let mut queue: Vec<usize> = Vec::new();
     for (at, standing) in standings.iter().enumerate() {
-        let step = &manifest.steps[at];
+        let step = &manifest.top_level_steps()[at];
         let assets = graph.steps.get(&step.name).unwrap_or(&none);
         if standing.blocked.is_none()
             && (!standing.tables.is_empty() || !standing.unseen.is_empty())
@@ -537,7 +540,7 @@ pub(crate) fn run_over_served(
     while kept.iter().any(|at| !standings[*at].tables.is_empty()) {
         let names: BTreeSet<&str> = kept
             .iter()
-            .map(|at| manifest.steps[*at].name.as_str())
+            .map(|at| manifest.top_level_steps()[*at].name.as_str())
             .collect();
         let mut plan = inspect(&manifest, &graph, dir, &|name| names.contains(name))?;
         plan.placements = placements(placed);
@@ -552,7 +555,7 @@ pub(crate) fn run_over_served(
                 through.extend(with_needs(&standings, *unseen));
             }
             Judged {
-                step: manifest.steps[at].name.clone(),
+                step: manifest.top_level_steps()[at].name.clone(),
                 detail,
                 crash,
                 tables: standings[at].tables.clone(),
@@ -569,7 +572,7 @@ pub(crate) fn run_over_served(
                 .log
                 .ok_or("the run of its checks left no run log".to_string())?;
             for at in &kept {
-                let step = &manifest.steps[*at];
+                let step = &manifest.top_level_steps()[*at];
                 served.ran.push(step.name.clone());
                 if !step.is_check() {
                     continue;
@@ -589,7 +592,7 @@ pub(crate) fn run_over_served(
             let at = kept
                 .iter()
                 .copied()
-                .find(|at| manifest.steps[*at].name == entry.name)?;
+                .find(|at| manifest.top_level_steps()[*at].name == entry.name)?;
             Some((at, entry))
         });
         let Some((at, entry)) = failed else {
@@ -597,7 +600,7 @@ pub(crate) fn run_over_served(
         };
         let error = entry.status.error.clone().unwrap_or(message);
         let lacks = lacks_left_out(&manifest, &graph, &standings, &given, &error);
-        let crash = !is_verdict(&manifest.steps[at], &error);
+        let crash = !is_verdict(&manifest.top_level_steps()[at], &error);
         // A needed step reading no published table is still what kept those checks from
         // running, so it is filed under the tables they read.
         let mut out = judged(at, error, crash);
@@ -610,7 +613,7 @@ pub(crate) fn run_over_served(
             // What a later step lacks of this one's, out of the graph's sight, is lacked for
             // the same reason.
             standings[*other].blocked = Some(why.clone());
-            let step = &manifest.steps[*other];
+            let step = &manifest.top_level_steps()[*other];
             let reported = *other == at && lacks.is_none();
             if !reported && is_gate(step, graph.steps.get(&step.name).unwrap_or(&none)) {
                 let steps = served.left_out.entry(why.clone()).or_default();
@@ -733,12 +736,9 @@ mod tests {
              produces: [build/b.parquet]}",
         )
         .unwrap();
-        let manifest: Manifest =
+        let mut manifest: Manifest =
             serde_yaml::from_str("name: p\nengine: duckdb\nsteps: []").unwrap();
-        let manifest = Manifest {
-            steps: vec![step],
-            ..manifest
-        };
+        *manifest.top_level_steps_mut() = vec![step];
         let dir = Path::new("no-such-folder");
         let BuiltAssetGraph { graph, sql_steps } = AssetGraph::build_with_sql(&manifest, dir, None);
         let placed = Placed {
@@ -750,7 +750,7 @@ mod tests {
         let standings = standings(&manifest, &graph, &sql_steps, dir, &[placed]);
         assert!(standings[0].files.contains("scripts/shape.py"));
         assert_eq!(standings[0].tables, BTreeSet::from(["s.a".to_string()]));
-        assert!(runs_a_script(&manifest.steps[0], dir, 0));
+        assert!(runs_a_script(&manifest.top_level_steps()[0], dir, 0));
     }
 
     #[test]

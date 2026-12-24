@@ -4,15 +4,6 @@ Local-first data pipeline engine for analytical workflows. Part of the [Meridian
 
 **Binary:** `arc` | **Version:** 0.3.0 | **Language:** Rust (edition 2024)
 
-## Sprint goal
-
-**Content before catalogue.** Re-anchored 2026-06-21. The registry CLI/index/transport is scaffolded, but a catalogue is the *distribution* layer and must follow *content*. Near-term focus:
-
-- **M0:** adopt Frictionless Data Package as meridian's data-*description* standard (Table Schema, `foreignKeys`, provenance). A Data Package describes data; it does **not** execute — the pipeline stays arcform yaml+sql. Aligns with the dovetail modelling layer.
-- **M1:** ship `brewtrend` as one real, runnable `examples/` pipeline (fetch → load → transform → analyse → export), shipping a `datapackage.json` that dogfoods the Data Package standard and doubling as an integration fixture.
-
-Catalogue path beyond M1: M2 (3–5 pipelines + settled entry convention) → M3 (fetch+run distribution, finishing the registry transport) → M4 (read-only web catalogue, reuse finetype's types-registry pattern) → M5 (contribution flywheel). A registry entry is a *pipeline*, not a Data Package.
-
 ## Design principles
 
 1. **Asset-centric, not step-centric.** Nodes are data outputs; edges are data dependencies. The engine understands what data flows where, not just what commands run when.
@@ -29,8 +20,7 @@ Design decisions and their rationale live in the project's private planning repo
 The build track is maintained in the project's private planning repo. In plain terms:
 
 - **Shipped:** scaffolding, step execution, manifest validation, engine preflight, SQL passthrough, shell commands, progress feedback, assets, SQL introspection, run state, local-remote parity, step preconditions, execution resilience, parameterisation, lifecycle hooks, connections to other databases (run through DuckDB), local secrets management (manifest declarations, DuckDB secret preludes, per-step isolation, central scrubbing, and operator auth).
-- **Sprint focus:** the `brewtrend` reference pipeline (M1) on the Data Package standard (M0).
-- **Resequenced:** the registry — scaffolding merged; the distribution phase (M3+) is deferred behind content.
+- **Resequenced:** the registry — scaffolding merged; the distribution phase (fetching and running a registry pipeline, and a web catalogue) is deferred behind content.
 - **Planned:** extract operators for databases DuckDB has no extension for, transforms run inside another database, lineage visualisation, parallel execution, typed executors, scheduling.
 
 ## Known issues
@@ -53,6 +43,8 @@ Reviews of this repository fail on the same few defects again and again. Get the
 
 **Before changing `connections:`, the connection prelude, passthrough steps or how a connection is inspected or tested:** Read the "Connections to other databases" section of `docs/ARCHITECTURE.md`, including its design decisions.
 
+**Before changing blocks of steps (`for_each`, `only_if`, a block's `retry`), `wait:` steps, how a list's steps are checked before its items are known, or which steps a reader of the manifest sees:** Read the "Blocks of steps and waits" section of `docs/ARCHITECTURE.md`.
+
 **Before changing manifest `secrets:`, secret resolution, DuckDB secret preludes, `SecretScrubber`, or operator authentication:** Read the "Local secrets management" section of `docs/ARCHITECTURE.md`.
 
 **Before changing targets, retries, or what a run records for a scheduler:** Read `docs/PRODUCTION.md`.
@@ -60,6 +52,12 @@ Reviews of this repository fail on the same few defects again and again. Get the
 **Before changing `arc lake check`, `arc lake row-counts` or how their findings sort:** Read `docs/LAKE_CHECK.md`.
 
 **Before changing who can extend arc or how (operator proposals, the vetted list's nomination route, editor support), `CONTRIBUTING.md` or an issue template:** Read `docs/EXTENDING.md`.
+
+**Before cutting a release, or changing `release.yml`:** Read `docs/RELEASE.md`.
+
+**Before adding or changing a vetted DuckDB extension:** Read `docs/VETTED_EXTENSIONS.md`.
+
+**Before linking a machine learning library into arc, or replacing a modelling operator's Python script with one:** Read `docs/NATIVE_ML.md`.
 
 **Before changing how a `command:` line runs, or moving the pinned brush version:** Read `docs/COMMAND_SHELL.md`. Unit tests that run a command start the `arc` binary Cargo builds beside the test harness, so run them through `cargo test`, which builds it, rather than `cargo test --lib` alone.
 

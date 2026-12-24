@@ -17,7 +17,9 @@ use serde_json::{Map, Value as Json, json};
 use serde_yaml::Value;
 use sha2::{Digest, Sha256};
 
-use super::{ExtraConfigHash, OpAssets, OpContext, Operator, OutputMode, run_process};
+use super::finetype_validate::{DRIFT_MESSAGE_WIDTH, elide};
+use super::process::{OutputMode, run_process};
+use super::{ExtraConfigHash, OpAssets, OpContext, Operator};
 use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
@@ -582,7 +584,7 @@ fn hold(
                         column.rejects,
                         column.total,
                         column.column,
-                        super::elide(&column.message, super::DRIFT_MESSAGE_WIDTH)
+                        elide(&column.message, DRIFT_MESSAGE_WIDTH)
                     ),
                 );
             }

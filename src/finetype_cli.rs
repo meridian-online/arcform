@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 /// corrupted column rather than a wrong name for a correct one.
 ///
 /// Kept in lockstep with `MIN_FINETYPE_VERSION` in the `datapackage_describe` operator
-/// (`src/operator.rs`) — both gate the same binary on PATH.
+/// (`src/operator/datapackage_describe.rs`) — both gate the same binary on PATH.
 pub(crate) const MIN_VERSION: (u64, u64, u64) = (0, 6, 54);
 
 /// The first `finetype` release whose `profile` takes `--nominations <FILE>`. A call
@@ -24,7 +24,7 @@ pub(crate) const MIN_VERSION: (u64, u64, u64) = (0, 6, 54);
 /// release to install. 0.6.59 has no such flag and 0.6.60 is the tag that added it.
 ///
 /// Kept in lockstep with `MIN_FINETYPE_NOMINATIONS_VERSION` in the
-/// `datapackage_describe` operator (`src/operator.rs`).
+/// `datapackage_describe` operator (`src/operator/datapackage_describe.rs`).
 #[cfg(feature = "mcp")]
 pub(crate) const NOMINATIONS_MIN_VERSION: (u64, u64, u64) = (0, 6, 60);
 

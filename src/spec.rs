@@ -56,7 +56,13 @@
 //! Exported types (the spec schema, exactly as `arc` parses it):
 //!
 //! - [`Manifest`] — the top-level `arcform.yaml`
-//! - [`Step`] — one pipeline step
+//! - [`Step`] — one pipeline step, or a block that holds steps of its own. A Protocol's steps
+//!   are read through `Manifest::top_level_steps` (the entries as written),
+//!   `Manifest::leaves` (each step that runs something, inside blocks and out) or
+//!   `Manifest::in_run_order` (both, a block just before its steps)
+//! - [`ForEach`], [`NotFound`]: the list a block's steps run for, and the answers from a fetch it
+//!   reads as "the item isn't there"
+//! - [`Wait`], [`WaitFor`], [`JsonMatch`]: a step that waits, and what it waits for
 //! - [`Param`] — a declared runtime parameter
 //! - [`InputSpec`], [`InputKind`] — an entry in the top-level `inputs:` block
 //! - [`Defaults`] — manifest-level step defaults
@@ -198,6 +204,8 @@
 //!   operator names and validate an operator `with:` block in memory against
 //!   both its JSON Schema and its typed config parser, returning resolved assets
 //!   on success
+//! - [`operator_preview_sql`]: the read-only query giving what an operator step that
+//!   writes a file or to another service would write
 //!
 //! Parsing a Protocol-bound Markdown report (the `report_parse` module's docs
 //! carry the detail; reads the manifest/filesystem only in [`report_path`]):
@@ -312,7 +320,7 @@
 //! // Load and validate a spec that is on disk.
 //! let dir = std::path::Path::new("examples/almanac");
 //! let manifest = Manifest::load(dir)?;
-//! println!("{} — {} steps", manifest.name, manifest.steps.len());
+//! println!("{} — {} steps", manifest.name, manifest.top_level_steps().len());
 //!
 //! // Edit it through the write path: the change is applied to the original
 //! // bytes, validated by the same loader, and written atomically — or refused
@@ -371,6 +379,7 @@ pub use crate::author::{
     AUTHOR_ENV, AUTHOR_MAX_CHARS, CONFIG_ENV, HistoryAuthor, config_path, configured_author,
     set_configured_author,
 };
+pub use crate::block::{ForEach, JsonMatch, NotFound, Wait, WaitFor};
 pub use crate::chart_check::{
     ChartFinding, CheckedCharts, chart_tables, check_chart, check_charts, check_charts_for_target,
 };
@@ -407,7 +416,7 @@ pub use crate::protocol_reading::{
     AssetReading, CheckWithResult, Declared, OperatorRef, OperatorRole, OperatorRoles,
     OperatorStepAsset, OperatorStepAssets, ProtocolReading, ReadOptions, StatementReading,
     StepKind, StepReading, WithFault, check_operator_with, default_stage_for_operator,
-    operator_catalog_names, operator_roles, read_protocol,
+    operator_catalog_names, operator_preview_sql, operator_roles, read_protocol,
 };
 pub use crate::record::{
     DeclaredOutput, GENERATED_MARKER, OperationModel, OperationRequest, OutputKind,

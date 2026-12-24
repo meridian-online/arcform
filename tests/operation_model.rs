@@ -72,14 +72,22 @@ impl Protocol {
     /// The bytes of the model the manifest's step `name` cites.
     fn model_of(&self, name: &str) -> String {
         let manifest = arcform::spec::Manifest::load(&self.dir).unwrap();
-        let step = manifest.steps.iter().find(|s| s.name == name).unwrap();
+        let step = manifest
+            .top_level_steps()
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap();
         std::fs::read_to_string(self.dir.join(step.sql.as_deref().unwrap())).unwrap()
     }
 
     /// The `extensions:` declared on the manifest's step `name`.
     fn extensions_of(&self, name: &str) -> Vec<String> {
         let manifest = arcform::spec::Manifest::load(&self.dir).unwrap();
-        let step = manifest.steps.iter().find(|s| s.name == name).unwrap();
+        let step = manifest
+            .top_level_steps()
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap();
         step.extensions.clone()
     }
 }
@@ -933,6 +941,24 @@ fn cases() -> Vec<Case> {
                 "--arg",
                 "keep_empty=true",
             ],
+        },
+        Case {
+            long_name: "grid-cell",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "cells",
+            arguments: json!({ "geometry": "id", "resolution": 7 }),
+            description: None,
+            flags: &["--arg", "geometry=id", "--arg", "resolution=7"],
+        },
+        Case {
+            long_name: "buffer-geometry",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "zones",
+            arguments: json!({ "geometry": "id", "distance": -2.5 }),
+            description: None,
+            flags: &["--arg", "geometry=id", "--arg", "distance=-2.5"],
         },
     ]
 }

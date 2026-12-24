@@ -5224,6 +5224,31 @@
   {
    "aliases": [
     {
+     "source": "Apache NiFi",
+     "word": "GetHTMLElement"
+    },
+    {
+     "source": "KNIME",
+     "word": "HTML Parser"
+    },
+    {
+     "word": "HTML scraping"
+    },
+    {
+     "word": "Web scraping"
+    },
+    {
+     "source": "KNIME",
+     "word": "XML Reader"
+    }
+   ],
+   "long_name": "read-elements",
+   "sentence": "Read the elements an XPath picks out of a saved web page or XML file into a table, one row each.",
+   "title": "Read elements from HTML or XML"
+  },
+  {
+   "aliases": [
+    {
      "word": "Extract XML"
     },
     {
@@ -5643,6 +5668,620 @@
   {
    "aliases": [
     {
+     "word": "Import YAML"
+    },
+    {
+     "word": "Parse YAML"
+    },
+    {
+     "word": "read_yaml"
+    },
+    {
+     "word": "YAML"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "YAML Input"
+    },
+    {
+     "word": "yml"
+    }
+   ],
+   "long_name": "read-yaml",
+   "sentence": "Read the documents or list items of a YAML file into a table.",
+   "title": "Read a YAML file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "access log"
+    },
+    {
+     "word": "Apache log"
+    },
+    {
+     "word": "Combined Log Format"
+    },
+    {
+     "word": "Common Log Format"
+    },
+    {
+     "word": "log parser"
+    },
+    {
+     "word": "nginx log"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ParseSyslog"
+    },
+    {
+     "word": "server log"
+    },
+    {
+     "word": "syslog"
+    },
+    {
+     "source": "KNIME",
+     "word": "Web Log Reader"
+    }
+   ],
+   "long_name": "read-log",
+   "sentence": "Read web-server access logs or syslog files into a table with a row for each line.",
+   "title": "Read a log file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "LibreOffice Calc"
+    },
+    {
+     "word": "ods"
+    },
+    {
+     "word": "OpenDocument"
+    },
+    {
+     "word": "OpenOffice"
+    },
+    {
+     "word": "read_ods"
+    },
+    {
+     "word": "read_sheet"
+    }
+   ],
+   "long_name": "read-ods",
+   "sentence": "Read one sheet of an OpenDocument spreadsheet into a table.",
+   "title": "Read an OpenDocument spreadsheet"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Google Sheets"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Google Sheets Input"
+    },
+    {
+     "source": "KNIME",
+     "word": "Google Sheets Reader"
+    },
+    {
+     "word": "Google Spreadsheet"
+    },
+    {
+     "word": "gsheet"
+    }
+   ],
+   "long_name": "read-google-sheet",
+   "sentence": "Read one tab of a Google Sheet into a table.",
+   "title": "Read a Google Sheet"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Apache Hop",
+     "word": "Get data from XML"
+    },
+    {
+     "word": "Import XML"
+    },
+    {
+     "word": "read_xml"
+    },
+    {
+     "word": "XML file"
+    },
+    {
+     "source": "KNIME",
+     "word": "XML Reader"
+    },
+    {
+     "word": "XML records"
+    }
+   ],
+   "long_name": "read-xml",
+   "sentence": "Read the repeating records of an XML file into a table.",
+   "title": "Read an XML file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "HTML"
+    },
+    {
+     "word": "HTML table"
+    },
+    {
+     "word": "read_html"
+    },
+    {
+     "word": "scrape a table"
+    },
+    {
+     "word": "web page table"
+    },
+    {
+     "word": "web scraping"
+    },
+    {
+     "word": "web table"
+    }
+   ],
+   "long_name": "read-html-table",
+   "sentence": "Read one table of an HTML page into a table.",
+   "title": "Read a table from a web page"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Excel"
+    },
+    {
+     "word": "Excel Output"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Excel writer"
+    },
+    {
+     "source": "KNIME",
+     "word": "Excel Writer (XLSX)"
+    },
+    {
+     "word": "tFileOutputExcel"
+    },
+    {
+     "word": "Write Excel"
+    },
+    {
+     "source": "Polars",
+     "word": "write_excel"
+    },
+    {
+     "word": "xlsx"
+    }
+   ],
+   "long_name": "write-xlsx",
+   "sentence": "Write a table to one sheet of a new Excel workbook.",
+   "title": "Write an Excel workbook"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Export to XML"
+    },
+    {
+     "word": "tFileOutputXML"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "XML Output"
+    },
+    {
+     "source": "KNIME",
+     "word": "XML Writer"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "XMLRecordSetWriter"
+    }
+   ],
+   "long_name": "write-xml",
+   "sentence": "Write a table to an XML file, one element for each row.",
+   "title": "Write an XML file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Export to HTML"
+    },
+    {
+     "word": "HTML"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "HTML-formatted table"
+    },
+    {
+     "word": "Web page"
+    }
+   ],
+   "long_name": "write-html-table",
+   "sentence": "Write a table as an HTML table, in a web page of its own or as a fragment.",
+   "title": "Write an HTML table"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Atom"
+    },
+    {
+     "word": "News feed"
+    },
+    {
+     "word": "RSS"
+    },
+    {
+     "word": "RSS Output"
+    },
+    {
+     "word": "tRSSOutput"
+    }
+   ],
+   "long_name": "write-feed",
+   "sentence": "Write a table as an RSS or Atom feed, one item for each row.",
+   "title": "Write an RSS or Atom feed"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Esri file geodatabase"
+    },
+    {
+     "word": "FlatGeobuf"
+    },
+    {
+     "word": "GeoJSON"
+    },
+    {
+     "word": "GeoPackage"
+    },
+    {
+     "word": "Geospatial"
+    },
+    {
+     "word": "GML"
+    },
+    {
+     "word": "KML"
+    },
+    {
+     "word": "Shapefile"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_Write"
+    }
+   ],
+   "long_name": "write-map",
+   "sentence": "Write a table with a geometry column to a map file, such as GeoJSON, GeoPackage or Shapefile.",
+   "title": "Write a map file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Create Geometry"
+    },
+    {
+     "word": "Create Points"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoPoint"
+    },
+    {
+     "word": "Points from coordinates"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_GeomFromText"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_Point"
+    }
+   ],
+   "long_name": "make-geometry",
+   "sentence": "Turn coordinate columns, well-known text, well-known binary or GeoJSON into a column of map shapes.",
+   "title": "Make shapes from coordinates or text"
+  },
+  {
+   "aliases": [
+    {
+     "source": "SQLMesh",
+     "word": "@HAVERSINE_DISTANCE"
+    },
+    {
+     "word": "Distance"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoArea"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoDistance"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoLength"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoPerimeter"
+    },
+    {
+     "source": "dbt",
+     "word": "haversine_distance"
+    },
+    {
+     "word": "Spatial Area"
+    },
+    {
+     "word": "Spatial Distance"
+    },
+    {
+     "word": "Spatial Info"
+    },
+    {
+     "word": "Spatial Length"
+    },
+    {
+     "word": "Spatial Perimeter"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_Area"
+    }
+   ],
+   "long_name": "measure-geometry",
+   "sentence": "Get the area, length or perimeter of each shape, or the distance between two, on a flat plane or in metres on the earth.",
+   "title": "Measure shapes"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Buffer"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoBuffer"
+    },
+    {
+     "word": "Spatial Buffer"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_Buffer"
+    },
+    {
+     "word": "Trade Area"
+    }
+   ],
+   "long_name": "buffer-geometry",
+   "sentence": "Grow each shape by a distance to make a buffer or trade area, or shrink it inward.",
+   "title": "Draw an area around each shape"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Define Projection"
+    },
+    {
+     "word": "Flip Coordinates"
+    },
+    {
+     "word": "Generalize"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoCentroid"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoConvert"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoEnvelope"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoFlipCoordinates"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoSimplify"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoTransform"
+    },
+    {
+     "word": "Repair Geometry"
+    },
+    {
+     "word": "Reproject Geometry"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_Transform"
+    }
+   ],
+   "long_name": "transform-geometry",
+   "sentence": "Move shapes to another coordinate system, simplify or repair them, or take their centre or bounding box.",
+   "title": "Change shapes"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Clip Geometry"
+    },
+    {
+     "word": "Erase Geometry"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoDifference"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoIntersection"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoUnion"
+    },
+    {
+     "word": "Spatial Process"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_Intersection"
+    }
+   ],
+   "long_name": "overlay-geometry",
+   "sentence": "Keep the parts two tables of shapes share, the parts that lie outside, or every piece.",
+   "title": "Cut shapes by another table's shapes"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Ibis",
+     "word": "GeoContains"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoDWithin"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoIntersects"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoTouches"
+    },
+    {
+     "source": "Ibis",
+     "word": "GeoWithin"
+    },
+    {
+     "word": "Spatial Intersects"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_Intersects"
+    }
+   ],
+   "long_name": "test-geometry-relation",
+   "sentence": "Flag whether two shapes in a row intersect, contain, lie within or touch each other, or lie within a distance.",
+   "title": "Test how two shapes relate"
+  },
+  {
+   "aliases": [
+    {
+     "source": "VisiData",
+     "word": "addcol-geocode"
+    },
+    {
+     "word": "Geocode"
+    },
+    {
+     "word": "Reverse Geocoder"
+    },
+    {
+     "word": "Street Geocoder"
+    },
+    {
+     "word": "tGoogleGeocoder"
+    }
+   ],
+   "long_name": "geocode-address",
+   "sentence": "Look each written address up in a table of known addresses to get its point, or find the nearest address to each point.",
+   "title": "Find addresses on the map"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Apache NiFi",
+     "word": "GeohashRecord"
+    },
+    {
+     "word": "H3"
+    },
+    {
+     "word": "Heat Map"
+    },
+    {
+     "word": "Hexbin"
+    },
+    {
+     "word": "Make Grid"
+    }
+   ],
+   "long_name": "grid-cell",
+   "sentence": "Assign each point to a hexagonal H3 cell, to count or compare places of the same size.",
+   "title": "Put points in grid cells"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Dijkstra"
+    },
+    {
+     "word": "Drive time"
+    },
+    {
+     "word": "Route"
+    },
+    {
+     "word": "Shortest path"
+    }
+   ],
+   "long_name": "route-network",
+   "sentence": "Find the cheapest path between two places over a table of links, or every place within a cost of one.",
+   "title": "Find the shortest path"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Find Nearest"
+    },
+    {
+     "word": "Spatial Join"
+    },
+    {
+     "word": "Spatial join (Intersects)"
+    },
+    {
+     "word": "Spatial Match"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ST_DWithin"
+    }
+   ],
+   "long_name": "join-spatial",
+   "sentence": "Match rows of two tables whose shapes intersect, contain, lie within or touch each other, or lie within a distance.",
+   "title": "Join by location"
+  },
+  {
+   "aliases": [
+    {
      "source": "curl",
      "word": "curl"
     },
@@ -5658,19 +6297,29 @@
      "word": "HTTP GET"
     },
     {
+     "source": "HTTP",
+     "word": "HTTP POST"
+    },
+    {
      "source": "Apache NiFi",
      "word": "InvokeHTTP"
+    },
+    {
+     "word": "SOAP call"
     },
     {
      "word": "Web download"
     },
     {
      "word": "wget"
+    },
+    {
+     "word": "XML-RPC call"
     }
    ],
    "kind": "operator",
    "long_name": "http_fetch",
-   "sentence": "Download a file from an HTTP or HTTPS address and write it into the protocol directory.",
+   "sentence": "Download a file from an HTTP or HTTPS address, or send a request with a body, such as a POST or a SOAP call, and keep the reply.",
    "title": "Fetch a file over HTTP"
   },
   {
@@ -5683,10 +6332,28 @@
     },
     {
      "source": "Apache NiFi",
+     "word": "FetchFTP"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "FetchHDFS"
+    },
+    {
+     "source": "Apache NiFi",
      "word": "FetchS3Object"
     },
     {
+     "source": "Apache NiFi",
+     "word": "FetchSFTP"
+    },
+    {
+     "word": "FTP download"
+    },
+    {
      "word": "GCS"
+    },
+    {
+     "word": "HDFS"
     },
     {
      "source": "Apache OpenDAL",
@@ -5697,12 +6364,82 @@
     },
     {
      "word": "S3 download"
+    },
+    {
+     "word": "SFTP download"
     }
    ],
    "kind": "operator",
    "long_name": "opendal_fetch",
-   "sentence": "Copy an object from S3, Cloudflare R2, Google Cloud Storage, Azure Blob or HTTPS into the protocol directory.",
-   "title": "Fetch from cloud storage"
+   "sentence": "Copy a file from S3, Cloudflare R2, Google Cloud Storage, Azure Blob, FTP, SFTP, HDFS or HTTPS into the protocol directory.",
+   "title": "Fetch from a store or file server"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Apache NiFi",
+     "word": "ListFTP"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ListHDFS"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ListS3"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ListSFTP"
+    },
+    {
+     "word": "Bucket listing"
+    },
+    {
+     "word": "Remote directory listing"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "opendal_list",
+   "sentence": "List the files in a bucket, on a file server or in HDFS, one row each with its size, date and address.",
+   "title": "List stored files"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Apache NiFi",
+     "word": "PutAzureBlobStorage"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "PutFTP"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "PutHDFS"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "PutS3Object"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "PutSFTP"
+    },
+    {
+     "word": "FTP upload"
+    },
+    {
+     "word": "S3 upload"
+    },
+    {
+     "word": "SFTP upload"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "opendal_put",
+   "sentence": "Copy a file as it is to S3, Cloudflare R2, Google Cloud Storage, Azure Blob, FTP, SFTP or HDFS.",
+   "title": "Send a file to a store"
   },
   {
    "aliases": [
@@ -5737,8 +6474,23 @@
      "word": "Extract zip"
     },
     {
+     "word": "gunzip"
+    },
+    {
+     "word": "gzip"
+    },
+    {
+     "word": "tar"
+    },
+    {
+     "word": "tar.gz"
+    },
+    {
      "source": "Apache NiFi",
      "word": "UnpackContent"
+    },
+    {
+     "word": "untar"
     },
     {
      "word": "Unzip"
@@ -5750,8 +6502,115 @@
    ],
    "kind": "operator",
    "long_name": "archive_extract",
-   "sentence": "Extract selected or matching files from a zip archive into a directory.",
-   "title": "Unpack a zip archive"
+   "sentence": "Extract selected or matching files from a zip, tar or gzip archive into a directory.",
+   "title": "Unpack an archive"
+  },
+  {
+   "aliases": [
+    {
+     "word": "dta"
+    },
+    {
+     "word": "haven"
+    },
+    {
+     "word": "read_sas"
+    },
+    {
+     "word": "read_spss"
+    },
+    {
+     "word": "read_stata"
+    },
+    {
+     "word": "SAS"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "SAS Input"
+    },
+    {
+     "word": "sas7bdat"
+    },
+    {
+     "source": "KNIME",
+     "word": "SAS7BDAT Reader"
+    },
+    {
+     "word": "sav"
+    },
+    {
+     "word": "SPSS"
+    },
+    {
+     "source": "KNIME",
+     "word": "SPSS Reader"
+    },
+    {
+     "word": "Stata"
+    },
+    {
+     "word": "value labels"
+    },
+    {
+     "word": "xpt"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "statistics_read",
+   "sentence": "Load a statistics package's data file into a table, with its variable and value labels.",
+   "title": "Read a SAS, SPSS or Stata file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "extract PDF text"
+    },
+    {
+     "word": "PDF"
+    },
+    {
+     "word": "PDF metadata"
+    },
+    {
+     "source": "KNIME",
+     "word": "PDF Parser"
+    },
+    {
+     "word": "pdf to text"
+    },
+    {
+     "word": "pdftotext"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "pdf_read",
+   "sentence": "Load the text and metadata of a PDF into a table with a row for each page.",
+   "title": "Read the text of a PDF"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Event Viewer"
+    },
+    {
+     "word": "evtx"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ParseEvtx"
+    },
+    {
+     "word": "security log"
+    },
+    {
+     "word": "Windows logs"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "evtx_read",
+   "sentence": "Load a Windows event log into a table with a row for each event.",
+   "title": "Read a Windows event log"
   },
   {
    "aliases": [
@@ -5775,6 +6634,46 @@
    "long_name": "uv",
    "sentence": "Execute a digest-pinned Python script in an isolated uv environment with declared dependencies and assets.",
    "title": "Run a Python script"
+  },
+  {
+   "aliases": [
+    {
+     "word": "JavaScript"
+    },
+    {
+     "word": "Node.js"
+    },
+    {
+     "word": "TypeScript"
+    },
+    {
+     "source": "bun",
+     "word": "bun run"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "bun",
+   "sentence": "Execute a digest-pinned JavaScript or TypeScript file with Bun, its npm packages pinned and its assets declared.",
+   "title": "Run a JavaScript or TypeScript script"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "R Snippet"
+    },
+    {
+     "word": "Rscript"
+    },
+    {
+     "source": "uvr",
+     "word": "uvr run"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "uvr",
+   "sentence": "Execute a digest-pinned R script with uvr, its R version and CRAN packages pinned and its assets declared.",
+   "title": "Run an R script"
   },
   {
    "aliases": [
@@ -6039,6 +6938,69 @@
   {
    "aliases": [
     {
+     "word": "ARIMA"
+    },
+    {
+     "word": "Exponential smoothing"
+    },
+    {
+     "word": "Forecast"
+    },
+    {
+     "word": "Predict future values"
+    },
+    {
+     "word": "Prediction intervals"
+    },
+    {
+     "word": "Seasonal naive"
+    },
+    {
+     "word": "Theta method"
+    },
+    {
+     "source": "statsforecast",
+     "word": "statsforecast"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "statsforecast",
+   "sentence": "Forecast the next periods of each time series in a Parquet file with ARIMA, ETS, Theta or a baseline, with prediction intervals.",
+   "title": "Forecast a time series with statsforecast"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Collaborative filtering"
+    },
+    {
+     "word": "Matrix completion"
+    },
+    {
+     "word": "Matrix factorisation"
+    },
+    {
+     "word": "Predict ratings"
+    },
+    {
+     "word": "Recommend"
+    },
+    {
+     "word": "Recommender system"
+    },
+    {
+     "source": "Surprise",
+     "word": "Surprise"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "surprise",
+   "sentence": "Recommend the top items for each user from a Parquet file of their ratings, and write predicted ratings when asked.",
+   "title": "Recommend items to users with Surprise"
+  },
+  {
+   "aliases": [
+    {
      "word": "2D projection"
     },
     {
@@ -6162,6 +7124,79 @@
    "long_name": "describe_write",
    "sentence": "Write what each column of a table holds, a JSON Schema its rows pass, and which tables and files each step reads and makes.",
    "title": "Write a data dictionary, schema or lineage"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Compress files"
+    },
+    {
+     "word": "Create Archive File"
+    },
+    {
+     "word": "Tar"
+    },
+    {
+     "word": "tFileArchive"
+    },
+    {
+     "word": "Zip"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Zip File"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "archive_create",
+   "sentence": "Pack named or matched files into a zip, tar or gzipped tar archive.",
+   "title": "Pack files into an archive"
+  },
+  {
+   "aliases": [
+    {
+     "word": "dta"
+    },
+    {
+     "word": "Export to Stata"
+    },
+    {
+     "word": "Stata"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "stata_write",
+   "sentence": "Write a table to a Stata data file.",
+   "title": "Write a Stata file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Google Sheets"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Google Sheets output"
+    },
+    {
+     "source": "KNIME",
+     "word": "Google Sheets Updater"
+    },
+    {
+     "source": "KNIME",
+     "word": "Google Sheets Writer"
+    },
+    {
+     "word": "Upload to Google Sheets"
+    },
+    {
+     "word": "Write Google Sheets"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "google_sheets_write",
+   "sentence": "Replace what a sheet of a Google Sheets spreadsheet holds with a table.",
+   "title": "Write to Google Sheets"
   }
  ],
  "version": 1

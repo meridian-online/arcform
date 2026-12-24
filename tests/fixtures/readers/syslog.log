@@ -1,0 +1,7 @@
+<34>1 2026-10-11T22:14:15.003Z web1 su 842 ID47 - 'su root' failed on /dev/pts/8
+<165>1 2026-10-11T22:14:16Z web2 app - - [ex@32473 iut="3" src="a]b"] started
+Oct  1 22:14:15 web1 sshd[2211]: Accepted publickey for ada
+
+<13>Oct 11 22:14:15 web1 cron: job done
+2026-10-12T08:00:00.120000+10:00 web3 systemd[1]: Started backup.service
+not a syslog line
