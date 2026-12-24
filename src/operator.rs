@@ -15720,7 +15720,7 @@ out: build/records.jsonl
     fn umap_project_is_in_catalog_and_versioned() {
         let op = resolve("umap_project@1").expect("umap_project is in the catalog");
         assert_eq!(op.name(), "umap_project");
-        assert_eq!(op.version(), semver::Version::new(1, 2, 0));
+        assert_eq!(op.version(), semver::Version::new(1, 2, 1));
         // No feature gate: a consumer built without `http-fetch` still resolves it.
         assert!(
             catalog().iter().any(|o| o.name() == "umap_project"),
