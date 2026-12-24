@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_yaml::Value;
 
-use super::{HeaderSecret, headers_env_requirements, validate_headers_and_env};
+use super::headers_env::{HeaderSecret, headers_env_requirements, validate_headers_and_env};
 use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
@@ -466,8 +466,8 @@ impl Operator for Reconcile {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         use duckdb::types::Value as Cell;
         let cfg = ReconcileConfig::parse(with)?;
-        let secrets = super::resolve_headers_env(&cfg.headers_env, ctx)?;
-        let headers = super::request_headers(&cfg.headers, &secrets, true);
+        let secrets = super::headers_env::resolve_headers_env(&cfg.headers_env, ctx)?;
+        let headers = super::http_fetch::request_headers(&cfg.headers, &secrets, true);
         let deadline = ctx.timeout.map(|limit| std::time::Instant::now() + limit);
 
         // Every answer is in hand before anything is written, so a service that fails part
@@ -546,7 +546,7 @@ pub(crate) fn plan(with: &Value) -> Result<serde_json::Value> {
         "queries": cfg.queries(&["value".to_string()]),
         "batch_size": cfg.batch_size,
         "added": cfg.added().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
-        "headers": super::request_headers(&cfg.headers, &[], true),
+        "headers": super::http_fetch::request_headers(&cfg.headers, &[], true),
         "headers_env": secrets,
     }))
 }

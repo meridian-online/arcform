@@ -749,7 +749,7 @@ fn umap_project_metrics_list_agrees_with_the_script() {
         script_metrics,
         UMAP_METRICS.to_vec(),
         "umap_project.py's METRICS tuple has diverged from UMAP_METRICS in \
-             src/operator.rs, which the authoring schema's `enum` and this \
+             src/operator/umap_project.rs, which the authoring schema's `enum` and this \
              operator's `validate` both read from"
     );
 }
