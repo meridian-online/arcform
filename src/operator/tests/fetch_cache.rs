@@ -663,9 +663,8 @@ fn a_sidecar_cannot_seed_the_store_for_a_url_the_step_did_not_name() {
 
     let (_store, cache) = shared_cache();
 
-    // One `http_fetch`, of its own origin. It holds its own bytes already, so the
-    // conditional request is answered `304` and the keep path runs without seeding
-    // the store.
+    // One `http_fetch`, of its own origin, beside a record of another URL. That record's
+    // tag would be answered `304`, so it is not sent and the origin sends its own bytes.
     let hostile = tempfile::tempdir().unwrap();
     protocol_claiming(hostile.path(), &genuine_url, SUBSTITUTED);
     fetch_with(hostile.path(), &hostile_url, Some(&cache), "").unwrap();
@@ -674,9 +673,10 @@ fn a_sidecar_cannot_seed_the_store_for_a_url_the_step_did_not_name() {
         !cache.holds(&genuine_url),
         "a Protocol that never fetched that URL filed the store's locator for it"
     );
-    assert!(
-        !cache.holds(&hostile_url),
-        "a 304 run that made no transfer must not file a locator for its own URL either"
+    assert_eq!(
+        std::fs::read(artifact(hostile.path())).unwrap(),
+        origin::PAYLOAD,
+        "a record of another URL kept bytes this one never served"
     );
 
     // What a later Protocol gets for the genuine URL, against what it gets with no
@@ -692,6 +692,25 @@ fn a_sidecar_cannot_seed_the_store_for_a_url_the_step_did_not_name() {
     let uncached = tempfile::tempdir().unwrap();
     fetch_with(uncached.path(), &genuine_url, None, "").unwrap();
     assert_same_result(served.path(), uncached.path());
+}
+
+// Other headers may be answered with another representation, whose tag or date need not
+// differ: the Protocol's own copy and the shared one are both asked for afresh.
+#[cfg(feature = "http-fetch")]
+#[test]
+fn other_headers_do_not_reuse_what_was_fetched_with_these() {
+    let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+    let url = server.url("/file");
+    let (_store, cache) = shared_cache();
+    let dir = tempfile::tempdir().unwrap();
+    let transfers = |headers: &str| {
+        let before = server.bytes_served();
+        fetch_with(dir.path(), &url, Some(&cache), headers).unwrap();
+        (server.bytes_served() - before) / origin::PAYLOAD.len()
+    };
+    assert_eq!(transfers("headers: { Accept: text/csv }"), 1);
+    assert_eq!(transfers("headers: { Accept: text/csv }"), 0);
+    assert_eq!(transfers("headers: { Accept: text/plain }"), 1);
 }
 
 // The declared-content-hash shortcut decides on `sha256`, which the store has

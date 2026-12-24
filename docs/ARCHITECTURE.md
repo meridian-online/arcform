@@ -574,9 +574,9 @@ It fails, exiting 1 with one line and writing nothing, on an HTTP error dlt's re
 `http_fetch`, `opendal_fetch` and `dlt` report a refusal by their source as `Error::SourceAnswered`, which carries an `Answer`: the HTTP status with any `Retry-After`, or `Missing` for a store that holds no such object. `Operator::reports_answer` names the operators that do. The error prints, exits and sets `ARC_EXIT_CODE` as a failed step with exit code 1 does, so only code that asks can tell them apart: `retry.on: [http]` matches it, and the wait before the next attempt follows `Retry-After`.
 
 - **`opendal_fetch` reports `Missing` for every address OpenDAL reads, `https://` included,** and any other refusal as a plain failure, since OpenDAL's error gives no status. FTP and SFTP servers only fail, since what one says of a missing file it may also say of one it will not show.
-- **`opendal_fetch` asks a bucket or web server for the object's tag before its bytes,** and keeps the tag in the same `<out>.arcmeta` record `http_fetch` writes. When the tag, the address and the copy's own hash all match, nothing is downloaded. A file server has no tag, so it is read each time.
+- **`opendal_fetch` asks a bucket or web server for the object's tag before its bytes,** and keeps the tag in the same `<out>.arcmeta` record `http_fetch` writes. When the tag, the address, the step's `headers` and the copy's own hash all match, nothing is downloaded. A file server has no tag, so it is read each time.
 - **`asked_unix` in that record is when the source was last asked,** a "nothing changed" answer included. `modified_after` counts from it when it is later than the file's date. It stays out of the run log.
-- **The hash of a folder, a pattern or a child Protocol's files leaves these records out.** They change each time a source is asked, so counting them would make every step that reads the folder run again when no data had changed.
+- **The hash of a folder, a pattern or a child Protocol's files leaves these records out.** They change each time a source is asked, so counting them would make every step that reads the folder run again when no data had changed. A pattern that ends in `.arcmeta` asks for them and is hashed with them, and the check made before arc replaces a folder it wrote counts every file.
 
 Rulings behind it:
 

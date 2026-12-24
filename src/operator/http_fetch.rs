@@ -707,7 +707,11 @@ impl Operator for HttpFetch {
         // takes exactly the path this operator took before the cache existed.
         let cache = ctx.cache.filter(|_| !cfg.is_credentialed());
 
-        let prior = ingress_meta::read(&out).filter(|_| out.exists());
+        // A record of another address or other headers says nothing about what this request
+        // would get, so its validators are not sent.
+        let asks_the_same =
+            |held: &FetchMeta| held.url == cfg.url && held.request_headers == cfg.headers;
+        let prior = ingress_meta::read(&out).filter(|held| out.exists() && asks_the_same(held));
         let on_disk_hash = pin
             .as_ref()
             .and_then(|_| crate::fetch_cache::hash_file(&out).ok());
@@ -759,7 +763,7 @@ impl Operator for HttpFetch {
             prior
         };
         let shared = match (&prior, cache) {
-            (None, Some(c)) => c.lookup(&cfg.url),
+            (None, Some(c)) => c.lookup(&cfg.url).filter(asks_the_same),
             _ => None,
         };
         let known = prior.as_ref().or(shared.as_ref());
