@@ -1,4 +1,4 @@
-//! End to end for the `forecast` and `recommend` operators: a real `arc run` of a
+//! End to end for the `statsforecast` and `surprise` operators: a real `arc run` of a
 //! two-step Protocol, so the whole route is exercised, arc to `uv` to the frozen scripts
 //! to statsforecast and Surprise. The unit tests in `src/operator.rs` read the argv, and
 //! the scripts' own suites in `operators/` test the results; this is the test that would
@@ -17,7 +17,7 @@ db: build/fixture.duckdb
 
 steps:
   - name: forecast_sales
-    op: forecast@1
+    op: statsforecast@1
     with:
       input: build/sales.parquet
       series: shop
@@ -28,7 +28,7 @@ steps:
       levels: [90]
       out: build/forecast/sales.parquet
   - name: recommend_films
-    op: recommend@1
+    op: surprise@1
     with:
       ratings: build/ratings.parquet
       user: viewer

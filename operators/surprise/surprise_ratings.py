@@ -7,13 +7,13 @@
 #   "scipy==1.18.1",
 # ]
 # ///
-"""recommend -- arcform operator `recommend@1`: predict ratings and recommend items.
+"""surprise -- arcform operator `surprise@1`: predict ratings and recommend items.
 
 Everything dataset-specific arrives from the Protocol's `with:`: the ratings table, the
 columns that hold the user, the item and the rating, and the algorithm. The script holds
 no source's columns.
 
-    recommend.py --ratings PATH --user COL --item COL --rating COL
+    surprise_ratings.py --ratings PATH --user COL --item COL --rating COL
                  [--algorithm A] [--factors N] [--epochs N] [--seed N]
                  [--top-n N] --out PATH
                  [--pairs PATH] [--predictions PATH]
@@ -332,7 +332,7 @@ def _write(pq, writes: list[tuple]) -> None:
     staged = []
     try:
         for path, table in writes:
-            fd, temp = tempfile.mkstemp(prefix=".recommend-", suffix=".parquet",
+            fd, temp = tempfile.mkstemp(prefix=".surprise-", suffix=".parquet",
                                         dir=os.path.dirname(os.path.abspath(path)))
             os.close(fd)
             staged.append((temp, path))
@@ -347,12 +347,12 @@ def _write(pq, writes: list[tuple]) -> None:
 
 def _refuse(lines: list[str]) -> int:
     for line in lines:
-        print(f"recommend: {line}", file=sys.stderr)
+        print(f"surprise: {line}", file=sys.stderr)
     return 2
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(prog="recommend.py")
+    p = argparse.ArgumentParser(prog="surprise_ratings.py")
     p.add_argument("--ratings", required=True)
     p.add_argument("--user", required=True)
     p.add_argument("--item", required=True)

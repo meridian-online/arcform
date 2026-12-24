@@ -11,13 +11,13 @@
 #   "utilsforecast==0.2.17",
 # ]
 # ///
-"""forecast -- arcform operator `forecast@1`: forecast the next periods of time series.
+"""statsforecast -- arcform operator `statsforecast@1`: forecast the next periods of time series.
 
 Everything dataset-specific arrives from the Protocol's `with:`: the table, the columns
 that hold the series, the time and the value, how far to forecast and the model. The
 script holds no source's columns.
 
-    forecast.py --input PATH [--series COL] --time COL --value COL --horizon N
+    statsforecast_series.py --input PATH [--series COL] --time COL --value COL --horizon N
                 [--model M] [--season-length N] [--level N ...] --out PATH
 
 It writes to `--out` one row for each series and future period: the series, the time,
@@ -420,7 +420,7 @@ def run(*, input_path, series, time, value, horizon, model, season_length, level
 
 def _write(pq, table, out: str) -> None:
     """Write beside `out` and rename into place, so a failure leaves the old file."""
-    fd, staged = tempfile.mkstemp(prefix=".forecast-", suffix=".parquet",
+    fd, staged = tempfile.mkstemp(prefix=".statsforecast-", suffix=".parquet",
                                   dir=os.path.dirname(os.path.abspath(out)))
     os.close(fd)
     try:
@@ -434,12 +434,12 @@ def _write(pq, table, out: str) -> None:
 
 def _refuse(lines: list[str]) -> int:
     for line in lines:
-        print(f"forecast: {line}", file=sys.stderr)
+        print(f"statsforecast: {line}", file=sys.stderr)
     return 2
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(prog="forecast.py")
+    p = argparse.ArgumentParser(prog="statsforecast_series.py")
     p.add_argument("--input", required=True)
     p.add_argument("--series")
     p.add_argument("--time", required=True)

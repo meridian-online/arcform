@@ -1,6 +1,6 @@
-# recommend
+# surprise
 
-Recommends items to users from the ratings they have already given. `op: recommend@1` reads a Parquet file of user, item and rating rows, learns from it with [Surprise](https://surpriselib.com), and writes the items each user has not rated that the model expects them to rate highest. With `predictions` it also writes a predicted rating for each row of a table of `pairs`, or, without `pairs`, for every user and item that have no rating together.
+Recommends items to users from the ratings they have already given. `op: surprise@1` reads a Parquet file of user, item and rating rows, learns from it with [Surprise](https://surpriselib.com), and writes the items each user has not rated that the model expects them to rate highest. With `predictions` it also writes a predicted rating for each row of a table of `pairs`, or, without `pairs`, for every user and item that have no rating together.
 
 The ratings are what people said on a scale, such as one to five stars. Clicks, views or purchases with no score are a different problem, which these algorithms do not fit.
 
@@ -56,7 +56,7 @@ Learns from users' ratings of items in a Parquet file with Surprise and writes t
 
 ```yaml
 - name: recommend_films
-  op: recommend@1
+  op: surprise@1
   with:
     ratings: build/film_ratings.parquet
     user: viewer

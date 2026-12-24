@@ -7,7 +7,7 @@
 #   "scipy==1.18.1",
 # ]
 # ///
-"""Run recommend.py end to end over a public ratings table: `uv run operators/recommend/test_recommend_e2e.py`."""
+"""Run surprise_ratings.py end to end over a public ratings table: `uv run operators/surprise/test_surprise_e2e.py`."""
 from __future__ import annotations
 
 import contextlib
@@ -24,7 +24,7 @@ import pyarrow.parquet as pq
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import recommend as script
+import surprise_ratings as script
 
 with open(HERE / "testdata" / "restaurant_ratings.csv", newline="") as f:
     RATINGS = [(r["userID"], int(r["placeID"]), int(r["rating"])) for r in csv.DictReader(f)]
@@ -62,7 +62,7 @@ class EndToEnd(unittest.TestCase):
                 "--user", "person", "--item", "place", "--rating", "score",
                 "--out", str(self.out), "--predictions", str(self.predictions), *argv)
         if apart:
-            done = subprocess.run([sys.executable, str(HERE / "recommend.py"), *argv],
+            done = subprocess.run([sys.executable, str(HERE / "surprise_ratings.py"), *argv],
                                   capture_output=True, text=True)
             return done.returncode, done.stderr
         said = io.StringIO()

@@ -1,6 +1,6 @@
-# forecast
+# statsforecast
 
-Forecasts the next periods of one or many time series. `op: forecast@1` reads a Parquet file with a row for each series and period, fits a model to each series with [statsforecast](https://nixtlaverse.nixtla.io/statsforecast/), and writes a row for each future period: the forecast, and the range it is expected to fall in at each level asked for (80% and 95% unless the step says otherwise).
+Forecasts the next periods of one or many time series. `op: statsforecast@1` reads a Parquet file with a row for each series and period, fits a model to each series with [statsforecast](https://nixtlaverse.nixtla.io/statsforecast/), and writes a row for each future period: the forecast, and the range it is expected to fall in at each level asked for (80% and 95% unless the step says otherwise).
 
 The model is ARIMA, ETS (exponential smoothing), Theta, or a baseline: the last value, the last season, the average, or the line from the first value to the last. Name one, or leave `model` out: `auto` holds back the last periods of each series, forecasts them with each candidate, and uses the one with the smallest mean absolute error. The `model` column of the output says which was used.
 
@@ -53,7 +53,7 @@ Forecasts the next periods of each time series in a Parquet file with statsforec
 
 ```yaml
 - name: forecast_sales
-  op: forecast@1
+  op: statsforecast@1
   with:
     input: build/monthly_sales.parquet
     series: shop

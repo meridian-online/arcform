@@ -11,7 +11,7 @@
 #   "utilsforecast==0.2.17",
 # ]
 # ///
-"""Run forecast.py end to end over small Parquet tables: `uv run operators/forecast/test_forecast_e2e.py`."""
+"""Run statsforecast_series.py end to end over small Parquet tables: `uv run operators/statsforecast/test_statsforecast_e2e.py`."""
 from __future__ import annotations
 
 import contextlib
@@ -30,7 +30,7 @@ from statsforecast.utils import AirPassengers
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import forecast as script
+import statsforecast_series as script
 
 # Box and Jenkins' monthly airline passengers, 1949 to 1960, which statsforecast ships.
 PASSENGERS = [float(v) for v in AirPassengers]
@@ -110,7 +110,7 @@ class EndToEnd(unittest.TestCase):
         for order in (rows, rows[::-1]):
             pq.write_table(table(order), self.input)
             done = subprocess.run(
-                [sys.executable, str(HERE / "forecast.py"), "--input", str(self.input),
+                [sys.executable, str(HERE / "statsforecast_series.py"), "--input", str(self.input),
                  "--out", str(self.out), *args], capture_output=True, text=True)
             self.assertEqual((done.returncode, done.stderr), (0, ""))
             written.append(self.out.read_bytes())

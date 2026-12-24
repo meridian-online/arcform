@@ -5925,6 +5925,9 @@
      "word": "Exponential smoothing"
     },
     {
+     "word": "Forecast"
+    },
+    {
      "word": "Predict future values"
     },
     {
@@ -5942,9 +5945,9 @@
     }
    ],
    "kind": "operator",
-   "long_name": "forecast",
+   "long_name": "statsforecast",
    "sentence": "Forecast the next periods of each time series in a Parquet file with ARIMA, ETS, Theta or a baseline, with prediction intervals.",
-   "title": "Forecast a time series"
+   "title": "Forecast a time series with statsforecast"
   },
   {
    "aliases": [
@@ -5961,6 +5964,9 @@
      "word": "Predict ratings"
     },
     {
+     "word": "Recommend"
+    },
+    {
      "word": "Recommender system"
     },
     {
@@ -5969,9 +5975,9 @@
     }
    ],
    "kind": "operator",
-   "long_name": "recommend",
+   "long_name": "surprise",
    "sentence": "Learn from users' ratings of items in a Parquet file and write the top items for each user, and predicted ratings when asked.",
-   "title": "Recommend items to users"
+   "title": "Recommend items to users with Surprise"
   },
   {
    "aliases": [

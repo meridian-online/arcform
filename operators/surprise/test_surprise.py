@@ -1,4 +1,4 @@
-"""recommend.py's refusals, with the standard library alone: `python3 operators/recommend/test_recommend.py`."""
+"""surprise_ratings.py's refusals, with the standard library alone: `python3 operators/surprise/test_surprise.py`."""
 from __future__ import annotations
 
 import contextlib
@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import recommend as r
+import surprise_ratings as r
 
 
 class Options(unittest.TestCase):
@@ -45,7 +45,7 @@ class Options(unittest.TestCase):
             code = r.main(["--ratings", "absent", "--user", "u", "--item", "i", "--rating", "r",
                            "--top-n", "0", "--out", "o"])
         self.assertEqual(code, 2)
-        self.assertEqual(said.getvalue(), "recommend: top_n 0 must be at least 1\n")
+        self.assertEqual(said.getvalue(), "surprise: top_n 0 must be at least 1\n")
 
 
 class Tables(unittest.TestCase):

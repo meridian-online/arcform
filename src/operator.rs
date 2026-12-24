@@ -335,8 +335,8 @@ static FINETYPE_VALIDATE: FinetypeValidate = FinetypeValidate;
 static FRICTIONLESS_VALIDATE: FrictionlessValidate = FrictionlessValidate;
 static SPLINK: Splink = Splink;
 static YDF: Ydf = Ydf;
-static FORECAST: Forecast = Forecast;
-static RECOMMEND: Recommend = Recommend;
+static STATSFORECAST: Statsforecast = Statsforecast;
+static SURPRISE: Surprise = Surprise;
 static DLT: Dlt = Dlt;
 static UMAP_PROJECT: UmapProject = UmapProject;
 static TEXT_EMBED: TextEmbed = TextEmbed;
@@ -370,8 +370,8 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &FRICTIONLESS_VALIDATE,
         &SPLINK,
         &YDF,
-        &FORECAST,
-        &RECOMMEND,
+        &STATSFORECAST,
+        &SURPRISE,
         &DLT,
         &UMAP_PROJECT,
         &TEXT_EMBED,
@@ -513,7 +513,7 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
     match name {
         "http_fetch" | "opendal_fetch" | "html_link_discover" | "dlt" => Some("acquire"),
         "archive_extract" | "uv" | "convert_charset" | "encrypt_column" => Some("shape"),
-        "splink" | "ydf" | "forecast" | "recommend" | "umap_project" | "text_embed" => {
+        "splink" | "ydf" | "statsforecast" | "surprise" | "umap_project" | "text_embed" => {
             Some("model")
         }
         "parquet_export"
@@ -843,27 +843,27 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             }),
             &["train", "label", "out"],
         ),
-        "forecast" => object(
+        "statsforecast" => object(
             json!({
                 "input": { "type": "string", "description": "The Parquet file of known values, one row for each series and period, relative to the protocol directory. The periods of a series must be evenly spaced, with none missing or repeated, and every series must have the same step." },
                 "series": { "type": "string", "description": "The column that says which series a row belongs to: text, an integer or another type that is not a floating-point number. Leave it out when the whole table is one series." },
                 "time": { "type": "string", "description": "The column that orders a series: a date, a timestamp or an integer. The step between periods is read from it, by calendar months where every date falls on the same day of the month (or on its last day), and otherwise as a fixed length." },
                 "value": { "type": "string", "description": "The numeric column to forecast. A NULL, NaN or infinite value is refused: filter or fill it in a SQL step first." },
                 "horizon": { "type": "integer", "minimum": 1, "description": "How many periods to forecast after each series' last one." },
-                "model": { "type": "string", "enum": FORECAST_MODELS, "default": "auto", "description": "The model. `arima`, `ets` and `theta` each select their own form for a series. `naive` repeats the last value, `seasonal_naive` the last season, `mean` the average, and `drift` carries on the line from the first value to the last. `auto` chooses for each series between `arima` (with a season of 12 or less, since it is slow on a longer one), `ets`, `theta`, `seasonal_naive` (with a season) and `naive`, by the smallest mean absolute error over up to three of the series' own last horizons; a series too short to test on gets `seasonal_naive`, or `naive` when it has no season or too few rows for one." },
+                "model": { "type": "string", "enum": STATSFORECAST_MODELS, "default": "auto", "description": "The model. `arima`, `ets` and `theta` each select their own form for a series. `naive` repeats the last value, `seasonal_naive` the last season, `mean` the average, and `drift` carries on the line from the first value to the last. `auto` chooses for each series between `arima` (with a season of 12 or less, since it is slow on a longer one), `ets`, `theta`, `seasonal_naive` (with a season) and `naive`, by the smallest mean absolute error over up to three of the series' own last horizons; a series too short to test on gets `seasonal_naive`, or `naive` when it has no season or too few rows for one." },
                 "season_length": { "type": "integer", "minimum": 1, "description": "How many periods make a season; 1 is no season. Unset, it follows the time step: 12 for months, 4 for quarters, 7 for days, 24 for hours, and 1 for any other step or an integer time." },
                 "levels": { "type": "array", "items": { "type": "integer", "minimum": 1, "exclusiveMaximum": 100 }, "minItems": 1, "description": "The prediction intervals to write, as percentages. Unset, 80 and 95. `95` writes `lower_95` and `upper_95`, the range the model expects to hold the value 95 times in 100." },
                 "out": { "type": "string", "description": "The Parquet file forecasts are written to: one row for each series and future period, sorted by both, with the series and time columns under their own names and types, `model` (the model used), `forecast`, and `lower_<level>` and `upper_<level>` for each level. Two runs on the same input write the same bytes; no model draws on a random seed the step could set." }
             }),
             &["input", "time", "value", "horizon", "out"],
         ),
-        "recommend" => object(
+        "surprise" => object(
             json!({
                 "ratings": { "type": "string", "description": "The Parquet file of known ratings, one row for each user and item, relative to the protocol directory. A NULL, or a second rating of one item by one user, is refused: filter or aggregate it in a SQL step first." },
                 "user": { "type": "string", "description": "The column that names the user: text, an integer or another type that is not a floating-point number." },
                 "item": { "type": "string", "description": "The column that names the item, of a type `user` could have." },
                 "rating": { "type": "string", "description": "The numeric column holding the rating. Predicted ratings are held between the lowest and highest rating in the table." },
-                "algorithm": { "type": "string", "enum": RECOMMEND_ALGORITHMS, "default": "svd", "description": "How to learn from the ratings. `svd`: matrix factorisation with a bias for each user and item. `nmf`: matrix factorisation with factors that are never negative, which refuses a negative rating. `knn`: a weighted average of the user's ratings of the 40 most similar items, the slowest of the three on a large table." },
+                "algorithm": { "type": "string", "enum": SURPRISE_ALGORITHMS, "default": "svd", "description": "How to learn from the ratings. `svd`: matrix factorisation with a bias for each user and item. `nmf`: matrix factorisation with factors that are never negative, which refuses a negative rating. `knn`: a weighted average of the user's ratings of the 40 most similar items, the slowest of the three on a large table." },
                 "factors": { "type": "integer", "minimum": 1, "description": "How many factors describe each user and item. Unset, Surprise's default (100 for `svd`, 15 for `nmf`). Refused with `knn`." },
                 "epochs": { "type": "integer", "minimum": 1, "description": "How many passes training makes over the ratings. Unset, Surprise's default (20 for `svd`, 50 for `nmf`). Refused with `knn`." },
                 "seed": { "type": "integer", "minimum": 0, "exclusiveMaximum": 4294967296u64, "default": 123456, "description": "The random seed the factors start from. The same seed and ratings write the same bytes, whatever order the ratings are in. `knn` draws nothing at random, so the seed does not change it." },
@@ -2000,7 +2000,7 @@ const DESCRIBED: &[Described] = &[
         sources: &[],
     },
     Described {
-        name: "forecast",
+        name: "statsforecast",
         stage: crate::words::Stage::Model,
         explorer_facing: true,
         summary: "Forecasts the next periods of each time series in a Parquet file with statsforecast, with prediction intervals.",
@@ -2019,7 +2019,7 @@ const DESCRIBED: &[Described] = &[
             },
         ],
         example: r#"- name: forecast_sales
-  op: forecast@1
+  op: statsforecast@1
   with:
     input: build/monthly_sales.parquet
     series: shop
@@ -2046,7 +2046,7 @@ const DESCRIBED: &[Described] = &[
         sources: &[],
     },
     Described {
-        name: "recommend",
+        name: "surprise",
         stage: crate::words::Stage::Model,
         explorer_facing: true,
         summary: "Learns from users' ratings of items in a Parquet file with Surprise and writes the top items for each user, and predicted ratings when asked.",
@@ -2065,7 +2065,7 @@ const DESCRIBED: &[Described] = &[
             },
         ],
         example: r#"- name: recommend_films
-  op: recommend@1
+  op: surprise@1
   with:
     ratings: build/film_ratings.parquet
     user: viewer
@@ -3246,8 +3246,8 @@ mod with_schema_tests {
             "frictionless_validate" => configuration_fields::<FrictionlessValidateConfig>(),
             "splink" => configuration_fields::<SplinkConfig>(),
             "ydf" => configuration_fields::<YdfConfig>(),
-            "forecast" => configuration_fields::<ForecastConfig>(),
-            "recommend" => configuration_fields::<RecommendConfig>(),
+            "statsforecast" => configuration_fields::<StatsforecastConfig>(),
+            "surprise" => configuration_fields::<SurpriseConfig>(),
             "dlt" => configuration_fields::<DltConfig>(),
             "umap_project" => configuration_fields::<UmapProjectConfig>(),
             "text_embed" => configuration_fields::<TextEmbedConfig>(),
@@ -4261,8 +4261,8 @@ mod with_schema_tests {
         "frictionless_validate",
         "splink",
         "ydf",
-        "forecast",
-        "recommend",
+        "statsforecast",
+        "surprise",
         "dlt",
         "umap_project",
         "text_embed",
@@ -4290,15 +4290,15 @@ mod with_schema_tests {
                 cfg.validate()?;
                 ydf_invocation(&cfg, dir)
             }
-            "forecast" => {
-                let cfg = ForecastConfig::parse(with)?;
+            "statsforecast" => {
+                let cfg = StatsforecastConfig::parse(with)?;
                 cfg.validate()?;
-                forecast_invocation(&cfg, dir)
+                statsforecast_invocation(&cfg, dir)
             }
-            "recommend" => {
-                let cfg = RecommendConfig::parse(with)?;
+            "surprise" => {
+                let cfg = SurpriseConfig::parse(with)?;
                 cfg.validate()?;
-                recommend_invocation(&cfg, dir)
+                surprise_invocation(&cfg, dir)
             }
             "dlt" => {
                 let cfg = DltConfig::parse(with)?;
@@ -5818,8 +5818,8 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "frictionless_validate" => read_as::<FrictionlessValidateConfig>(with),
             "splink" => read_as::<SplinkConfig>(with),
             "ydf" => read_as::<YdfConfig>(with),
-            "forecast" => read_as::<ForecastConfig>(with),
-            "recommend" => read_as::<RecommendConfig>(with),
+            "statsforecast" => read_as::<StatsforecastConfig>(with),
+            "surprise" => read_as::<SurpriseConfig>(with),
             "dlt" => read_as::<DltConfig>(with),
             "umap_project" => read_as::<UmapProjectConfig>(with),
             "text_embed" => read_as::<TextEmbedConfig>(with),
@@ -10910,26 +10910,30 @@ fn ydf_invocation(cfg: &YdfConfig, dir: &Path) -> Result<Vec<String>> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// forecast (model) — forecast the next periods of time series with statsforecast. The
+// statsforecast (model) — forecast the next periods of time series with statsforecast. The
 // table, its series, time and value columns, the horizon and the model all come from
 // `with:`; the frozen script writes one row for each series and future period, with
-// prediction intervals, to `out`. `op: forecast@1` addresses the exact script bytes
+// prediction intervals, to `out`. `op: statsforecast@1` addresses the exact script bytes
 // embedded below.
 //
 // Why a managed environment: the vetted DuckDB extensions hold no ARIMA, ETS and Theta
 // forecasting, and no one Rust crate offers the three with automatic selection.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The forecast script, pinned into the binary. `@1` == these exact bytes.
-const FORECAST_PY: &str = include_str!("../operators/forecast/forecast.py");
+/// The statsforecast script, pinned into the binary. `@1` == these exact bytes.
+const STATSFORECAST_PY: &str = include_str!("../operators/statsforecast/statsforecast_series.py");
+
+/// The script's file name in its cache directory: never `statsforecast.py`, which would
+/// shadow the `statsforecast` package (see [`materialize_frozen_script_as`]).
+const STATSFORECAST_SCRIPT_FILE: &str = "statsforecast_series.py";
 
 /// The script cache directory `materialize_frozen_script` builds for this operator.
 /// Test-only, for the same reason [`UMAP_PROJECT_CACHE_DIR`] is.
 #[cfg(test)]
-const FORECAST_CACHE_DIR: &str = "arcform-op-forecast-1.0.0";
+const STATSFORECAST_CACHE_DIR: &str = "arcform-op-statsforecast-1.0.0";
 
-/// The models `forecast@1` fits, as the script names them.
-const FORECAST_MODELS: &[&str] = &[
+/// The models `statsforecast@1` fits, as the script names them.
+const STATSFORECAST_MODELS: &[&str] = &[
     "auto",
     "arima",
     "drift",
@@ -10941,14 +10945,14 @@ const FORECAST_MODELS: &[&str] = &[
 ];
 
 /// The prediction intervals written when the step names none, as in the script.
-const FORECAST_LEVELS: &[u64] = &[80, 95];
+const STATSFORECAST_LEVELS: &[u64] = &[80, 95];
 
-struct Forecast;
+struct Statsforecast;
 
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Debug))]
 #[serde(deny_unknown_fields)]
-struct ForecastConfig {
+struct StatsforecastConfig {
     /// The Parquet of known values (a `reads` asset).
     input: String,
     /// The column naming each row's series; the whole table is one series when unset.
@@ -10959,33 +10963,33 @@ struct ForecastConfig {
     value: String,
     /// How many periods to forecast.
     horizon: u64,
-    /// One of [`FORECAST_MODELS`]; the script's default when unset.
+    /// One of [`STATSFORECAST_MODELS`]; the script's default when unset.
     model: Option<String>,
     /// Periods in a season; read from the time step by the script when unset.
     season_length: Option<u64>,
-    /// Prediction interval percentages; [`FORECAST_LEVELS`] when unset.
+    /// Prediction interval percentages; [`STATSFORECAST_LEVELS`] when unset.
     levels: Option<Vec<u64>>,
     /// The forecasts Parquet (a `produces` asset).
     out: String,
 }
 
-impl ForecastConfig {
+impl StatsforecastConfig {
     fn parse(with: &Value) -> Result<Self> {
         serde_yaml::from_value(with.clone()).map_err(|e| {
-            Error::ManifestValidation(format!("forecast: invalid `with:` config: {}", e))
+            Error::ManifestValidation(format!("statsforecast: invalid `with:` config: {}", e))
         })
     }
 
     /// Refuse, at manifest load, what is decidable without reading a file. The script
     /// repeats each rule, so it refuses the same things when run outside arc.
     fn validate(&self) -> Result<()> {
-        let refuse = |why: String| Err(Error::ManifestValidation(format!("forecast: {why}")));
+        let refuse = |why: String| Err(Error::ManifestValidation(format!("statsforecast: {why}")));
         if let Some(model) = &self.model
-            && !FORECAST_MODELS.contains(&model.as_str())
+            && !STATSFORECAST_MODELS.contains(&model.as_str())
         {
             return refuse(format!(
                 "`model: {model}` is not one of {}",
-                FORECAST_MODELS.join(", ")
+                STATSFORECAST_MODELS.join(", ")
             ));
         }
         if self.horizon == 0 {
@@ -11012,7 +11016,7 @@ impl ForecastConfig {
             }
         }
         let mut written = vec!["model".to_string(), "forecast".to_string()];
-        for level in self.levels.as_deref().unwrap_or(FORECAST_LEVELS) {
+        for level in self.levels.as_deref().unwrap_or(STATSFORECAST_LEVELS) {
             written.push(format!("lower_{level}"));
             written.push(format!("upper_{level}"));
         }
@@ -11021,7 +11025,7 @@ impl ForecastConfig {
             ("time", Some(self.time.as_str())),
         ];
         refuse_column_names(
-            "forecast",
+            "statsforecast",
             &[keys[0], keys[1], ("value", Some(self.value.as_str()))],
         )?;
         for (key, column) in keys {
@@ -11035,13 +11039,13 @@ impl ForecastConfig {
                 ));
             }
         }
-        refuse_unsafe_writes("forecast", &[&self.input], &[&self.out])
+        refuse_unsafe_writes("statsforecast", &[&self.input], &[&self.out])
     }
 }
 
-impl Operator for Forecast {
+impl Operator for Statsforecast {
     fn name(&self) -> &'static str {
-        "forecast"
+        "statsforecast"
     }
 
     fn version(&self) -> semver::Version {
@@ -11049,7 +11053,7 @@ impl Operator for Forecast {
     }
 
     fn assets(&self, with: &Value) -> Result<OpAssets> {
-        let cfg = ForecastConfig::parse(with)?;
+        let cfg = StatsforecastConfig::parse(with)?;
         cfg.validate()?;
         let mut assets = OpAssets::default();
         assets.record_reads(cfg.input.clone(), crate::asset_kind::AssetKind::File);
@@ -11058,14 +11062,14 @@ impl Operator for Forecast {
     }
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
-        let cfg = ForecastConfig::parse(with)?;
+        let cfg = StatsforecastConfig::parse(with)?;
         cfg.validate()?;
-        refuse_file_writes_outside("forecast", &[("out", &cfg.out)], ctx.dir)?;
+        refuse_file_writes_outside("statsforecast", &[("out", &cfg.out)], ctx.dir)?;
         if let Some(parent) = ctx.dir.join(&cfg.out).parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let args = forecast_invocation(&cfg, ctx.dir)?;
-        run_process("uv", &args, ctx, OutputMode::Inherit, "forecast")
+        let args = statsforecast_invocation(&cfg, ctx.dir)?;
+        run_process("uv", &args, ctx, OutputMode::Inherit, "statsforecast")
     }
 }
 
@@ -11073,8 +11077,13 @@ impl Operator for Forecast {
 /// arguments. Every optional key only when the manifest set it, so the script's
 /// defaults are the one place they are applied. A value goes in one argument with its
 /// flag, so a column named `-x` is not read as an option.
-fn forecast_invocation(cfg: &ForecastConfig, dir: &Path) -> Result<Vec<String>> {
-    let script = materialize_frozen_script("forecast", "1.0.0", FORECAST_PY)?;
+fn statsforecast_invocation(cfg: &StatsforecastConfig, dir: &Path) -> Result<Vec<String>> {
+    let script = materialize_frozen_script_as(
+        "statsforecast",
+        "1.0.0",
+        STATSFORECAST_SCRIPT_FILE,
+        STATSFORECAST_PY,
+    )?;
     let mut extra = Vec::new();
     let mut option = |flag: &str, value: Option<String>| {
         extra.extend(value.map(|value| format!("{flag}={value}")));
@@ -11094,39 +11103,43 @@ fn forecast_invocation(cfg: &ForecastConfig, dir: &Path) -> Result<Vec<String>> 
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// recommend (model) — learn from users' ratings of items with Surprise, and recommend.
+// surprise (model) — learn from users' ratings of items with Surprise, and recommend.
 // The ratings table, its user, item and rating columns and the algorithm all come from
 // `with:`; the frozen script writes the top items for each user to `out`, and predicted
-// ratings to `predictions` when asked. `op: recommend@1` addresses the exact script
+// ratings to `predictions` when asked. `op: surprise@1` addresses the exact script
 // bytes embedded below.
 //
 // Why a managed environment: none of the vetted DuckDB extensions does collaborative
 // filtering, and no Rust crate in wide use does.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The recommend script, pinned into the binary. `@1` == these exact bytes.
-const RECOMMEND_PY: &str = include_str!("../operators/recommend/recommend.py");
+/// The surprise script, pinned into the binary. `@1` == these exact bytes.
+const SURPRISE_PY: &str = include_str!("../operators/surprise/surprise_ratings.py");
+
+/// The script's file name in its cache directory: never `surprise.py`, which would
+/// shadow the `surprise` package (see [`materialize_frozen_script_as`]).
+const SURPRISE_SCRIPT_FILE: &str = "surprise_ratings.py";
 
 /// The script cache directory `materialize_frozen_script` builds for this operator.
 /// Test-only, for the same reason [`UMAP_PROJECT_CACHE_DIR`] is.
 #[cfg(test)]
-const RECOMMEND_CACHE_DIR: &str = "arcform-op-recommend-1.0.0";
+const SURPRISE_CACHE_DIR: &str = "arcform-op-surprise-1.0.0";
 
-/// The algorithms `recommend@1` learns with, as the script names them.
-const RECOMMEND_ALGORITHMS: &[&str] = &["knn", "nmf", "svd"];
+/// The algorithms `surprise@1` learns with, as the script names them.
+const SURPRISE_ALGORITHMS: &[&str] = &["knn", "nmf", "svd"];
 
-struct Recommend;
+struct Surprise;
 
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Debug))]
 #[serde(deny_unknown_fields)]
-struct RecommendConfig {
+struct SurpriseConfig {
     /// The Parquet of known ratings (a `reads` asset).
     ratings: String,
     user: String,
     item: String,
     rating: String,
-    /// One of [`RECOMMEND_ALGORITHMS`]; the script's default when unset.
+    /// One of [`SURPRISE_ALGORITHMS`]; the script's default when unset.
     algorithm: Option<String>,
     factors: Option<u64>,
     epochs: Option<u64>,
@@ -11140,22 +11153,22 @@ struct RecommendConfig {
     predictions: Option<String>,
 }
 
-impl RecommendConfig {
+impl SurpriseConfig {
     fn parse(with: &Value) -> Result<Self> {
         serde_yaml::from_value(with.clone()).map_err(|e| {
-            Error::ManifestValidation(format!("recommend: invalid `with:` config: {}", e))
+            Error::ManifestValidation(format!("surprise: invalid `with:` config: {}", e))
         })
     }
 
     /// Refuse, at manifest load, what is decidable without reading a file. The script
     /// repeats each rule, so it refuses the same things when run outside arc.
     fn validate(&self) -> Result<()> {
-        let refuse = |why: String| Err(Error::ManifestValidation(format!("recommend: {why}")));
+        let refuse = |why: String| Err(Error::ManifestValidation(format!("surprise: {why}")));
         let algorithm = self.algorithm.as_deref().unwrap_or("svd");
-        if !RECOMMEND_ALGORITHMS.contains(&algorithm) {
+        if !SURPRISE_ALGORITHMS.contains(&algorithm) {
             return refuse(format!(
                 "`algorithm: {algorithm}` is not one of {}",
-                RECOMMEND_ALGORITHMS.join(", ")
+                SURPRISE_ALGORITHMS.join(", ")
             ));
         }
         for (key, value, used) in [
@@ -11182,7 +11195,7 @@ impl RecommendConfig {
             );
         }
         refuse_column_names(
-            "recommend",
+            "surprise",
             &[
                 ("user", Some(&self.user)),
                 ("item", Some(&self.item)),
@@ -11205,13 +11218,13 @@ impl RecommendConfig {
         let writes: Vec<&String> = std::iter::once(&self.out)
             .chain(&self.predictions)
             .collect();
-        refuse_unsafe_writes("recommend", &reads, &writes)
+        refuse_unsafe_writes("surprise", &reads, &writes)
     }
 }
 
-impl Operator for Recommend {
+impl Operator for Surprise {
     fn name(&self) -> &'static str {
-        "recommend"
+        "surprise"
     }
 
     fn version(&self) -> semver::Version {
@@ -11219,7 +11232,7 @@ impl Operator for Recommend {
     }
 
     fn assets(&self, with: &Value) -> Result<OpAssets> {
-        let cfg = RecommendConfig::parse(with)?;
+        let cfg = SurpriseConfig::parse(with)?;
         cfg.validate()?;
         let mut assets = OpAssets::default();
         for read in std::iter::once(&cfg.ratings).chain(&cfg.pairs) {
@@ -11232,24 +11245,25 @@ impl Operator for Recommend {
     }
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
-        let cfg = RecommendConfig::parse(with)?;
+        let cfg = SurpriseConfig::parse(with)?;
         cfg.validate()?;
         let mut writes = vec![("out", cfg.out.as_str())];
         writes.extend(cfg.predictions.as_deref().map(|p| ("predictions", p)));
-        refuse_file_writes_outside("recommend", &writes, ctx.dir)?;
+        refuse_file_writes_outside("surprise", &writes, ctx.dir)?;
         for (_, path) in writes {
             if let Some(parent) = ctx.dir.join(path).parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
-        let args = recommend_invocation(&cfg, ctx.dir)?;
-        run_process("uv", &args, ctx, OutputMode::Inherit, "recommend")
+        let args = surprise_invocation(&cfg, ctx.dir)?;
+        run_process("uv", &args, ctx, OutputMode::Inherit, "surprise")
     }
 }
 
-/// The full argv `run` hands `uv`, built as [`forecast_invocation`] builds its own.
-fn recommend_invocation(cfg: &RecommendConfig, dir: &Path) -> Result<Vec<String>> {
-    let script = materialize_frozen_script("recommend", "1.0.0", RECOMMEND_PY)?;
+/// The full argv `run` hands `uv`, built as [`statsforecast_invocation`] builds its own.
+fn surprise_invocation(cfg: &SurpriseConfig, dir: &Path) -> Result<Vec<String>> {
+    let script =
+        materialize_frozen_script_as("surprise", "1.0.0", SURPRISE_SCRIPT_FILE, SURPRISE_PY)?;
     let mut extra = Vec::new();
     let mut option = |flag: &str, value: Option<String>| {
         extra.extend(value.map(|value| format!("{flag}={value}")));
@@ -14822,16 +14836,16 @@ mod tests {
         );
     }
 
-    // ── forecast and recommend ───────────────────────────────────────────────
+    // ── statsforecast and surprise ─────────────────────────────────────────────
 
-    fn forecast_with(extra: &str) -> Value {
+    fn statsforecast_with(extra: &str) -> Value {
         serde_yaml::from_str(&format!(
             "input: build/in.parquet\ntime: month\nvalue: sales\nhorizon: 3\nout: build/out.parquet\n{extra}"
         ))
         .unwrap()
     }
 
-    fn recommend_with(extra: &str) -> Value {
+    fn surprise_with(extra: &str) -> Value {
         serde_yaml::from_str(&format!(
             "ratings: build/r.parquet\nuser: person\nitem: film\nrating: stars\nout: build/out.parquet\n{extra}"
         ))
@@ -14839,79 +14853,95 @@ mod tests {
     }
 
     #[test]
-    fn forecast_and_recommend_declare_what_they_read_and_write() {
-        let a = assets_for("forecast@1", Some(&forecast_with("series: shop"))).unwrap();
+    fn statsforecast_and_surprise_declare_what_they_read_and_write() {
+        let a = assets_for("statsforecast@1", Some(&statsforecast_with("series: shop"))).unwrap();
         assert_eq!(a.reads, vec!["build/in.parquet"]);
         assert_eq!(a.produces, vec!["build/out.parquet"]);
 
-        let a = assets_for("recommend@1", Some(&recommend_with(""))).unwrap();
+        let a = assets_for("surprise@1", Some(&surprise_with(""))).unwrap();
         assert_eq!(a.reads, vec!["build/r.parquet"]);
         assert_eq!(a.produces, vec!["build/out.parquet"]);
         let a = assets_for(
-            "recommend@1",
-            Some(&recommend_with(
+            "surprise@1",
+            Some(&surprise_with(
                 "pairs: build/p.parquet\npredictions: build/q.parquet",
             )),
         )
         .unwrap();
         assert_eq!(a.reads, vec!["build/r.parquet", "build/p.parquet"]);
         assert_eq!(a.produces, vec!["build/out.parquet", "build/q.parquet"]);
-        assert!(resolve("forecast@2").is_err());
-        assert!(resolve("recommend@2").is_err());
+        assert!(resolve("statsforecast@2").is_err());
+        assert!(resolve("surprise@2").is_err());
     }
 
     #[test]
-    fn forecast_and_recommend_refuse_what_their_scripts_would_before_uv_starts() {
+    fn statsforecast_and_surprise_refuse_what_their_scripts_would_before_uv_starts() {
         for (op, with, says) in [
             (
-                "forecast",
-                forecast_with("model: prophet"),
+                "statsforecast",
+                statsforecast_with("model: prophet"),
                 "`model: prophet`",
             ),
-            ("forecast", forecast_with("season_length: 0"), "at least 1"),
             (
-                "forecast",
-                forecast_with("model: seasonal_naive\nseason_length: 1"),
+                "statsforecast",
+                statsforecast_with("season_length: 0"),
+                "at least 1",
+            ),
+            (
+                "statsforecast",
+                statsforecast_with("model: seasonal_naive\nseason_length: 1"),
                 "2 or more",
             ),
-            ("forecast", forecast_with("levels: []"), "leave it out"),
             (
-                "forecast",
-                forecast_with("levels: [100]"),
+                "statsforecast",
+                statsforecast_with("levels: []"),
+                "leave it out",
+            ),
+            (
+                "statsforecast",
+                statsforecast_with("levels: [100]"),
                 "between 1 and 99",
             ),
             (
-                "forecast",
-                forecast_with("levels: [80, 80]"),
+                "statsforecast",
+                statsforecast_with("levels: [80, 80]"),
                 "more than once",
             ),
-            ("forecast", forecast_with("series: ''"), "`series` is empty"),
             (
-                "forecast",
-                forecast_with("series: month"),
+                "statsforecast",
+                statsforecast_with("series: ''"),
+                "`series` is empty",
+            ),
+            (
+                "statsforecast",
+                statsforecast_with("series: month"),
                 "both name column",
             ),
             (
-                "forecast",
-                forecast_with("series: Upper_95"),
+                "statsforecast",
+                statsforecast_with("series: Upper_95"),
                 "the step writes",
             ),
-            ("forecast", forecast_with("seed: 1"), "unknown field"),
             (
-                "recommend",
-                recommend_with("algorithm: als"),
+                "statsforecast",
+                statsforecast_with("seed: 1"),
+                "unknown field",
+            ),
+            (
+                "surprise",
+                surprise_with("algorithm: als"),
                 "`algorithm: als`",
             ),
             (
-                "recommend",
-                recommend_with("algorithm: knn\nfactors: 5"),
+                "surprise",
+                surprise_with("algorithm: knn\nfactors: 5"),
                 "`knn` does not use it",
             ),
-            ("recommend", recommend_with("top_n: 0"), "`top_n: 0`"),
-            ("recommend", recommend_with("seed: 4294967296"), "at most"),
+            ("surprise", surprise_with("top_n: 0"), "`top_n: 0`"),
+            ("surprise", surprise_with("seed: 4294967296"), "at most"),
             (
-                "recommend",
-                recommend_with("pairs: p.parquet"),
+                "surprise",
+                surprise_with("pairs: p.parquet"),
                 "without `predictions`",
             ),
         ] {
@@ -14920,34 +14950,34 @@ mod tests {
         }
         let no_horizon: Value =
             serde_yaml::from_str("input: i\ntime: t\nvalue: v\nhorizon: 0\nout: o").unwrap();
-        assert!(assets_for("forecast", Some(&no_horizon)).is_err());
+        assert!(assets_for("statsforecast", Some(&no_horizon)).is_err());
         let written_name: Value =
             serde_yaml::from_str("ratings: r\nuser: u\nitem: Rank\nrating: s\nout: o").unwrap();
-        assert!(assets_for("recommend", Some(&written_name)).is_err());
+        assert!(assets_for("surprise", Some(&written_name)).is_err());
         // A level the step does not write frees its column's name.
         assert!(
             assets_for(
-                "forecast",
-                Some(&forecast_with("series: upper_95\nlevels: [80]"))
+                "statsforecast",
+                Some(&statsforecast_with("series: upper_95\nlevels: [80]"))
             )
             .is_ok()
         );
     }
 
     #[test]
-    fn forecast_and_recommend_write_only_inside_the_protocol_and_never_over_what_they_read() {
+    fn statsforecast_and_surprise_write_only_inside_the_protocol_and_never_over_what_they_read() {
         for out in ["../o", "/tmp/o", "build/../..", "./in", "in/x"] {
             for (op, with) in [
                 (
-                    "forecast",
+                    "statsforecast",
                     format!("input: in\ntime: t\nvalue: v\nhorizon: 1\nout: {out}"),
                 ),
                 (
-                    "recommend",
+                    "surprise",
                     format!("ratings: in\nuser: u\nitem: i\nrating: r\nout: {out}"),
                 ),
                 (
-                    "recommend",
+                    "surprise",
                     format!(
                         "ratings: r\npairs: in\nuser: u\nitem: i\nrating: r\nout: o\npredictions: {out}"
                     ),
@@ -14957,14 +14987,14 @@ mod tests {
                 assert!(assets_for(op, Some(&with)).is_err(), "{op} {with:?}");
             }
         }
-        let both = recommend_with("predictions: ./build/out.parquet");
-        assert!(assets_for("recommend", Some(&both)).is_err());
+        let both = surprise_with("predictions: ./build/out.parquet");
+        assert!(assets_for("surprise", Some(&both)).is_err());
     }
 
     /// As for `ydf`: refused before a folder is made or `uv` starts.
     #[cfg(unix)]
     #[test]
-    fn forecast_and_recommend_refuse_a_write_a_symbolic_link_carries_outside() {
+    fn statsforecast_and_surprise_refuse_a_write_a_symbolic_link_carries_outside() {
         let protocol = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), protocol.path().join("away")).unwrap();
@@ -14979,9 +15009,9 @@ mod tests {
         )
         .unwrap();
         for (err, key) in [
-            (Forecast.run(&forecast, &ctx).unwrap_err(), "`out: "),
+            (Statsforecast.run(&forecast, &ctx).unwrap_err(), "`out: "),
             (
-                Recommend.run(&recommend, &ctx).unwrap_err(),
+                Surprise.run(&recommend, &ctx).unwrap_err(),
                 "`predictions: ",
             ),
         ] {
@@ -14996,13 +15026,14 @@ mod tests {
     }
 
     #[test]
-    fn forecast_and_recommend_argv_carries_only_the_keys_set() {
+    fn statsforecast_and_surprise_argv_carries_only_the_keys_set() {
         let dir = Path::new("proto");
         let argv = |with: &Value| {
-            forecast_invocation(&ForecastConfig::parse(with).unwrap(), dir).unwrap()[3..].to_vec()
+            statsforecast_invocation(&StatsforecastConfig::parse(with).unwrap(), dir).unwrap()[3..]
+                .to_vec()
         };
         assert_eq!(
-            argv(&forecast_with(
+            argv(&statsforecast_with(
                 "series: -shop\nmodel: ets\nseason_length: 12\nlevels: [50, 90]"
             )),
             [
@@ -15018,13 +15049,13 @@ mod tests {
                 "--out=proto/build/out.parquet",
             ]
         );
-        assert_eq!(argv(&forecast_with("")).len(), 5);
+        assert_eq!(argv(&statsforecast_with("")).len(), 5);
 
         let argv = |with: &Value| {
-            recommend_invocation(&RecommendConfig::parse(with).unwrap(), dir).unwrap()[3..].to_vec()
+            surprise_invocation(&SurpriseConfig::parse(with).unwrap(), dir).unwrap()[3..].to_vec()
         };
         assert_eq!(
-            argv(&recommend_with(
+            argv(&surprise_with(
                 "algorithm: nmf\nfactors: 4\nepochs: 9\nseed: 7\ntop_n: 2\npairs: p\npredictions: ./q"
             )),
             [
@@ -15042,7 +15073,7 @@ mod tests {
                 "--predictions=proto/q",
             ]
         );
-        assert_eq!(argv(&recommend_with("")).len(), 5);
+        assert_eq!(argv(&surprise_with("")).len(), 5);
     }
 
     // ── dlt ──────────────────────────────────────────────────────────────────
@@ -16196,17 +16227,17 @@ out: build/records.jsonl
                         YDF_CACHE_DIR,
                     )
                 }
-                "forecast" => (
-                    Forecast
-                        .run(&forecast_with(""), &ctx)
+                "statsforecast" => (
+                    Statsforecast
+                        .run(&statsforecast_with(""), &ctx)
                         .expect_err("a script cache that cannot be written must stop the step"),
-                    FORECAST_CACHE_DIR,
+                    STATSFORECAST_CACHE_DIR,
                 ),
-                "recommend" => (
-                    Recommend
-                        .run(&recommend_with(""), &ctx)
+                "surprise" => (
+                    Surprise
+                        .run(&surprise_with(""), &ctx)
                         .expect_err("a script cache that cannot be written must stop the step"),
-                    RECOMMEND_CACHE_DIR,
+                    SURPRISE_CACHE_DIR,
                 ),
                 "dlt" => {
                     let with: Value = serde_yaml::from_str(
@@ -16256,8 +16287,12 @@ out: build/records.jsonl
             ("text_embed", TEXT_EMBED_CACHE_DIR, "text_embed.py"),
             ("splink", SPLINK_CACHE_DIR, "splink.py"),
             ("ydf", YDF_CACHE_DIR, YDF_SCRIPT_FILE),
-            ("forecast", FORECAST_CACHE_DIR, "forecast.py"),
-            ("recommend", RECOMMEND_CACHE_DIR, "recommend.py"),
+            (
+                "statsforecast",
+                STATSFORECAST_CACHE_DIR,
+                STATSFORECAST_SCRIPT_FILE,
+            ),
+            ("surprise", SURPRISE_CACHE_DIR, SURPRISE_SCRIPT_FILE),
             ("dlt", DLT_CACHE_DIR, DLT_SCRIPT_FILE),
             (
                 "frictionless_validate",

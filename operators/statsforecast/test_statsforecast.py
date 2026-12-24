@@ -1,4 +1,4 @@
-"""forecast.py's decisions, with the standard library alone: `python3 operators/forecast/test_forecast.py`."""
+"""statsforecast_series.py's decisions, with the standard library alone: `python3 operators/statsforecast/test_statsforecast.py`."""
 from __future__ import annotations
 
 import contextlib
@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import forecast as f
+import statsforecast_series as f
 
 D = dt.date
 
@@ -129,7 +129,7 @@ class Options(unittest.TestCase):
             code = f.main(["--input", "absent", "--time", "t", "--value", "v", "--horizon", "0",
                            "--out", "o"])
         self.assertEqual(code, 2)
-        self.assertEqual(said.getvalue(), "forecast: horizon 0 must be at least 1\n")
+        self.assertEqual(said.getvalue(), "statsforecast: horizon 0 must be at least 1\n")
 
 
 if __name__ == "__main__":
