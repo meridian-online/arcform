@@ -648,6 +648,20 @@ fn a_duckdb_file_answers_in_text_follows_with_and_refuses_what_it_cannot_do() {
     let path = sample["files"][0]["path"].as_str().unwrap();
     assert!(path.ends_with("main.Order_Items.parquet"), "{path}");
 
+    // A folder that cannot be made fails the sample, which writes nowhere else.
+    let out = arc(&["sample", "orders", "--into", "shop.duckdb", "--json"]);
+    assert_eq!(out.code, Some(1), "{}", out.both());
+    assert_eq!(out.error()["error"], "failed", "{}", out.both());
+    assert!(
+        out.error()["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not make the folder"),
+        "{}",
+        out.both()
+    );
+    assert!(!shop.root.path().join("main.orders.parquet").exists());
+
     // Without --json an error is on stderr, and stdout stays empty.
     let out = arc(&["describe", "nope"]);
     assert_eq!(out.code, Some(1), "{}", out.both());
