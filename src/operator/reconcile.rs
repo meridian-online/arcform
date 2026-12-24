@@ -606,6 +606,58 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(20));
     }
 
+    /// Opening a connection for each batch would slow a long column down, so only a request
+    /// near its deadline has one of its own.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn batches_sent_with_time_to_spare_share_a_connection() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let service = format!("http://{}/", listener.local_addr().unwrap());
+        let opened = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&opened);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut length = 0;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let line = line.trim().to_ascii_lowercase();
+                            if line.is_empty() {
+                                break;
+                            }
+                            if let Some(n) = line.strip_prefix("content-length:") {
+                                length = n.trim().parse().unwrap();
+                            }
+                        }
+                        let mut body = vec![0; length];
+                        reader.read_exact(&mut body).unwrap();
+                        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+                        reader.get_mut().write_all(answer).unwrap();
+                    }
+                });
+            }
+        });
+
+        let agent = ureq::builder().redirects(0).build();
+        let ask = |limit| send(&agent, &service, &[], &json!({}), limit).unwrap();
+        ask(None);
+        ask(Some(Instant::now() + Duration::from_secs(3600)));
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+        ask(Some(Instant::now() + Duration::from_secs(20)));
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn a_status_needs_the_score_and_an_outright_best() {
         let at = |scores: &[(Option<f64>, bool)]| {
