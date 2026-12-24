@@ -136,7 +136,8 @@ fn a_wait_longer_than_the_run_may_take_isnt_started() {
     let path = dir.path().join("arcform.yaml");
     let manifest = std::fs::read_to_string(&path).unwrap().replace(
         "steps:\n",
-        "steps:\n  - name: before\n    command: sleep 2\n",
+        "steps:\n  - name: before\n    command: sleep 2\n    \
+         preconditions: [{ tool: { name: sleep, contents: true } }]\n",
     );
     std::fs::write(&path, manifest).unwrap();
     let started = Instant::now();
