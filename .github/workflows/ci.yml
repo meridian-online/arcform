@@ -331,8 +331,9 @@ jobs:
       # `arc table describe` never do, and the SQLite tests in tests/connections.rs make
       # their files with it; they are #[ignore]d and run in the DuckDB step below.
       # tests/database.rs opens a SQLite file through `arc database`, and one of its
-      # tests is refused by a closed PostgreSQL port, which needs the `postgres` extension
-      # to get as far as being refused.
+      # tests connects to a listener that hangs up, to see a password scrubbed from the
+      # PostgreSQL client's error: DuckDB tries that attach only with the `postgres`
+      # extension installed.
       - name: Stage the sqlite and postgres DuckDB extensions
         run: |
           set -euo pipefail

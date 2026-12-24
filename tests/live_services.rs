@@ -541,18 +541,44 @@ fn postgres_is_listed_described_and_sampled() {
     assert_eq!(sample["files"].as_array().unwrap().len(), 2, "{sample:#}");
     assert_sample_joins(&server, &sample, &orders, &customers);
 
+    // `arc database <args> --json` on this server with one of its settings changed.
+    let with = |key: &str, value: &str, args: &[&str]| -> Value {
+        let mut connection: Value = serde_json::from_str(&server.connection()).unwrap();
+        connection[key] = json!(value);
+        let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .arg("database")
+            .args(args)
+            .args(["--json", "--connection-json", &connection.to_string()])
+            .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+            .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"))
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
+    };
     // A database that is not there is told apart from a server that is not.
-    let mut elsewhere: Value = serde_json::from_str(&server.connection()).unwrap();
-    elsewhere["database"] = json!("no_such_database");
-    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
-        .args(["database", "tables", "--json", "--connection-json"])
-        .arg(elsewhere.to_string())
-        .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
-        .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"))
-        .output()
-        .unwrap();
-    let refused: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let refused = with("database", "no_such_database", &["tables"]);
     assert_eq!(refused["error"], "not_found", "{refused:#}");
+    // A connection set to one schema lists and describes that schema, a name with no
+    // schema meaning one there, and says so when asked for a table in another.
+    let listed = with("schema", &schema, &["tables"]);
+    assert!(
+        listed["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["schema"] == schema.as_str()),
+        "{listed:#}"
+    );
+    let described = with("schema", &schema, &["describe", "odd"]);
+    assert_eq!(described["schema"], schema.as_str(), "{described:#}");
+    assert_eq!(one(&described["columns"], "name", "doc")["as_text"], true);
+    let other = with("schema", &schema, &["describe", "public.anything"]);
+    assert_eq!(other["error"], "not_found", "{other:#}");
+    assert!(
+        other["message"].as_str().unwrap().contains(&schema),
+        "{other:#}"
+    );
 
     // Types DuckDB has no like for are described by the server's names, and sampled.
     let odd = server.arc(&["describe", &format!("{schema}.odd")]);
@@ -780,6 +806,24 @@ fn mysql_is_listed_described_and_sampled() {
         "a+b+c"
     );
 
+    // A unique key and a foreign key that share a name are each described, and once.
+    let shared = unique("shared");
+    server.execute(&[&format!(
+        "CREATE TABLE {shared}(id INT PRIMARY KEY, code INT, customer_id BIGINT,
+         UNIQUE KEY same (code), KEY by_customer (customer_id),
+         CONSTRAINT same FOREIGN KEY (customer_id) REFERENCES {customers}(id))"
+    )]);
+    let described = server.arc(&["describe", &shared]);
+    assert_eq!(described["unique_keys"], json!([["code"]]), "{described:#}");
+    assert_eq!(
+        described["foreign_keys"],
+        json!([{
+            "from": named(&shared), "columns": ["customer_id"],
+            "to": named(&customers), "references": ["id"],
+        }]),
+        "{described:#}"
+    );
+
     // The wrong password is a sign-in error.
     let (ok, refused) = server.arc_as(&setting("ARC_TEST_USER"), "not-the-password", &["tables"]);
     assert!(!ok);
@@ -803,6 +847,7 @@ fn mysql_is_listed_described_and_sampled() {
 
     server.execute(&[
         &format!("DROP VIEW {slow}"),
+        &format!("DROP TABLE {shared}"),
         &format!("DROP TABLE {readings}"),
         &format!("DROP TABLE {devices}"),
         &format!("DROP TABLE {odd}"),

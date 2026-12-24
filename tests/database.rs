@@ -3,8 +3,9 @@
 //! `duckdb` on PATH. Nothing here reaches the network.
 //!
 //! The tests that open a SQLite file need DuckDB's `sqlite` extension already installed,
-//! and the one that is refused by a closed PostgreSQL port needs its `postgres`
-//! extension. They are `#[ignore]`d so the default test step skips them; CI runs them in
+//! and the one that checks a password is scrubbed needs its `postgres` extension: a
+//! listener in the test accepts the connection and hangs up, so DuckDB is handed the
+//! password and fails with the PostgreSQL client's own error. They are `#[ignore]`d so the default test step skips them; CI runs them in
 //! its DuckDB step, which stages both. A real PostgreSQL and MySQL are listed, described
 //! and sampled in `tests/live_services.rs`.
 
