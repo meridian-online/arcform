@@ -168,6 +168,39 @@ impl StderrTail {
     }
 }
 
+/// A child's standard output, read to its end by a thread while the child runs.
+struct CapturedStdout {
+    text: std::sync::mpsc::Receiver<String>,
+}
+
+impl CapturedStdout {
+    /// Take `child`'s piped standard output and start reading it.
+    fn start(child: &mut std::process::Child) -> Self {
+        let (text_tx, text) = std::sync::mpsc::channel();
+        let pipe = child.stdout.take();
+        std::thread::spawn(move || {
+            let mut read = String::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_string(&mut read);
+            }
+            let _ = text_tx.send(read);
+        });
+        CapturedStdout { text }
+    }
+
+    /// The whole output, once the child has exited. A process the child left behind can hold
+    /// the output open and still write to it, so this waits for it to close: for `left`, the
+    /// rest of the step's timeout, or as long as it takes when that is `None`. Gives `None`
+    /// when it is still open then. The wait is never shorter than [`STDERR_SETTLE`], so a
+    /// child that exits just inside its timeout has what is still in the pipe read.
+    fn finish(self, left: Option<Duration>) -> Option<String> {
+        match left {
+            None => self.text.recv().ok(),
+            Some(left) => self.text.recv_timeout(left.max(STDERR_SETTLE)).ok(),
+        }
+    }
+}
+
 /// The last `n` lines of `bytes` with text on them, joined by newlines, without trailing
 /// whitespace. `cut` drops the first line, which may have lost its start.
 fn last_lines(bytes: &[u8], cut: bool, n: usize) -> String {
@@ -209,7 +242,8 @@ pub trait Engine {
     /// If `capture_stdout` is true, stdout is piped and captured verbatim for `ARC_PARAM_`
     /// hand-off to downstream steps. Otherwise, when `scrubber` is non-empty, inherited stdout
     /// streams through a line-buffered scrubbing pipe.
-    /// `timeout` is the maximum duration before the step is killed.
+    /// `timeout` is the maximum duration before the step is killed. Captured stdout still held
+    /// open then, by a process the command left running, is a timeout too.
     #[allow(clippy::too_many_arguments)]
     fn execute_command(
         &self,
@@ -1526,21 +1560,14 @@ impl Engine for DuckDbEngine {
         };
         let stderr = StderrTail::start_scrubbed(&mut child, active_scrubber);
 
-        // If capturing, read stdout before wait() to avoid deadlocks.
+        // If capturing, read stdout on its own thread while the command runs: the command
+        // cannot fill the pipe and stall, and its timeout is counted from its start.
         // Keep captured stdout verbatim for `ARC_PARAM_` hand-off between steps: it is not
         // printed or written to the run record, and any later output or error is scrubbed at
-        // its own boundary. Timeout applies to the wait after stdout drain (constraint #10).
-        let captured_stdout = if capture_stdout {
-            let mut stdout_buf = String::new();
-            if let Some(mut stdout) = child.stdout.take() {
-                let _ = stdout.read_to_string(&mut stdout_buf);
-            }
-            let trimmed = stdout_buf.trim_end_matches('\n').to_string();
-            Some(trimmed)
-        } else {
-            None
-        };
+        // its own boundary.
+        let captured = capture_stdout.then(|| CapturedStdout::start(&mut child));
 
+        let started = Instant::now();
         let status = wait_with_timeout(&mut child, timeout, command)?;
 
         // A failure waits up to two seconds for the tail; a step that passed waits only a
@@ -1559,6 +1586,16 @@ impl Engine for DuckDbEngine {
         if let Some(out) = scrubbed_stdout {
             out.wait(STDERR_SETTLE);
         }
+        let captured_stdout = match captured {
+            Some(out) => {
+                let left = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
+                let text = out.finish(left).ok_or_else(|| Error::StepTimeout {
+                    step: command.to_string(),
+                })?;
+                Some(text.trim_end_matches('\n').to_string())
+            }
+            None => None,
+        };
         stderr.settle();
 
         Ok(StepOutput {
@@ -5701,6 +5738,62 @@ mod tests {
                 let _ = Command::new("kill").arg(pid).status();
             }
             assert!(!outlived, "{name}: the line's program outlived its timeout");
+        }
+    }
+
+    fn capture(line: &str, timeout: Duration) -> Result<StepOutput> {
+        DuckDbEngine.execute_command(
+            line,
+            &HashMap::new(),
+            &BTreeSet::new(),
+            &[],
+            true,
+            None,
+            Some(timeout),
+        )
+    }
+
+    #[test]
+    fn a_captured_command_past_its_timeout_is_stopped_and_reported_as_timed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let finished = dir.path().join("finished");
+        let line = format!("echo started; sleep 8; echo x > {}", finished.display());
+        let started = Instant::now();
+        match capture(&line, Duration::from_secs(2)) {
+            Err(Error::StepTimeout { .. }) => {}
+            other => panic!("expected StepTimeout, got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(7));
+        // Past when the line would have finished, had it been left running.
+        std::thread::sleep(Duration::from_secs(10).saturating_sub(started.elapsed()));
+        assert!(!finished.exists(), "the line ran on after its timeout");
+    }
+
+    #[test]
+    fn a_captured_command_within_its_timeout_hands_on_its_whole_output() {
+        // More than a pipe holds, so the line cannot exit unless its output is read as it runs.
+        let out = capture("seq 1 100000", Duration::from_secs(60)).unwrap();
+        let expected: Vec<String> = (1..=100_000).map(|n| n.to_string()).collect();
+        assert!(out.stdout.as_deref() == Some(expected.join("\n").as_str()));
+
+        // What a program the line left running writes after the line exits is output too.
+        let out = capture(
+            "sh -c 'sleep 1; echo late' & echo first",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(out.stdout.as_deref(), Some("first\nlate"));
+    }
+
+    // Output still open at the limit is not whole, so the step does not pass with part of it.
+    // The limit counts from the line's start: `sleep 7` closes the output after the limit, but
+    // sooner than five seconds after the line exits, so a wait counted from there would pass.
+    #[test]
+    fn captured_output_held_open_past_the_timeout_is_a_timeout() {
+        let line = "sleep 7 & sleep 3; echo first";
+        match capture(line, Duration::from_secs(5)) {
+            Err(Error::StepTimeout { step }) => assert_eq!(step, line),
+            other => panic!("expected StepTimeout, got {other:?}"),
         }
     }
 

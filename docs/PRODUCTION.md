@@ -127,8 +127,8 @@ The run log's `attempts` for a step is the attempts it made, which `on:` can end
 
 `timeout_sec` on a step sets how long it may run, and at the top level how long the whole run may take. A step with both gets whichever is less.
 
-- **Stopped at the limit, and failed as timed out:** `sql:`, `check:` and `measure:` steps, `command:` steps without `output:`, and the operators `splink`, `ydf`, `uv`, `reconcile` and `run_protocol`.
-- **Not stopped:** a `command:` step with `output:`, and most other operators, such as `http_fetch` and `ducklake_write`. They run to their end. A run past its own limit then stops before the next step.
+- **Stopped at the limit, and failed as timed out:** `sql:`, `check:` and `measure:` steps, `command:` steps, and the operators `splink`, `ydf`, `uv`, `reconcile` and `run_protocol`.
+- **Not stopped:** most other operators, such as `http_fetch` and `ducklake_write`. They run to their end. A run past its own limit then stops before the next step.
 
 A SQL step is stopped by ending its DuckDB process, so the statement it was running leaves its table as it was. Statements the step's file had already finished stay finished, as when a later statement fails: put `BEGIN;` and `COMMIT;` around them to keep all or none.
 

@@ -6910,8 +6910,8 @@ enum OutputMode {
     Inherit,
     /// Capture stdout+stderr into `StepOutput` — for ops that parse stdout
     /// (`datapackage_describe`) or surface child stderr. `output()` drains the pipes
-    /// (no fill-up deadlock); the timeout is not enforced here (parity with the
-    /// capturing command path today).
+    /// (no fill-up deadlock). The step timeout is not enforced here: the child runs to
+    /// its end, unlike a `command:` step's, whose limit holds with its output captured too.
     Capture,
 }
 
