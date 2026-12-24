@@ -267,10 +267,10 @@ fn read_phone(
 /// The crate takes off a national prefix, or the region's own country code, wherever the
 /// digits start with one, though they can be part of the number: `+7 812 326-00-00` would
 /// lose its 8. Its check that enough digits are left never fails, because its metadata
-/// gives no lengths for a country as a whole. So a number that came out not valid is given
-/// back what was taken off, a whole prefix or country code at a time, until it is valid.
-/// When it never is, it is given back only a national prefix, and only where it then starts
-/// and is as long as its country's numbers can be.
+/// gives no lengths for a country as a whole. So a number that came out not valid is read
+/// again from after its first national prefix, then with that prefix, then with its country
+/// code, until it is valid. When it never is, its country code stays off, and the others
+/// are used only where they start and are as long as the country's numbers can be.
 fn with_lost_digits(raw: &str, number: phonenumber::PhoneNumber) -> phonenumber::PhoneNumber {
     use phonenumber::Type;
     use phonenumber::country::Source;
@@ -620,7 +620,8 @@ mod tests {
             ("DE", "49 151 23456789", "+4915123456789", "true"),
             ("ID", "62 21 5551234", "+62215551234", "true"),
             ("DE", "49 (0)30 123456", "+4930123456", "true"),
-            // Valid once both zeros are off, so not given one back, though that is valid too.
+            // Valid once the code and both zeros are off, so not given them back, though the
+            // crate calls the whole of it valid too.
             ("DE", "49 00 9546 794585", "+499546794585", "true"),
             // A number cut short is not made valid with part of a country code, nor longer
             // with a prefix no number in its country starts with.
@@ -632,6 +633,8 @@ mod tests {
             // Nor with part of a carrier's code: 017 in Bolivia, 0444 in Colombia.
             ("BO", "017 1234567", "+5911234567", "false"),
             ("CO", "0444 6123456", "+576123456", "false"),
+            // This 3 may be a carrier's code or the start of a mobile number, which it fits.
+            ("CO", "0 3 601 234567", "+573601234567", "false"),
             ("IN", "91 98765 4321", "+91987654321", "false"),
             ("RU", "7 495 123-45-6", "+7495123456", "false"),
             ("US", "1 650 253 000", "+1650253000", "false"),
