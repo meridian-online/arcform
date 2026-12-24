@@ -647,7 +647,7 @@ struct ProtocolContext {
 fn load_protocol_context(protocol_dir: &Path) -> Result<ProtocolContext> {
     let manifest = Manifest::load(protocol_dir)?;
     let mut used_pack_ids: HashSet<String> = manifest.packs.keys().cloned().collect();
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         if let Some(ref op_ref) = step.op
             && let Ok(reqs) = crate::operator::required_packs_for(op_ref, step.with.as_ref())
         {

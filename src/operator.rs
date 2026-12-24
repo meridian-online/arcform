@@ -600,7 +600,7 @@ pub(crate) fn transport_missing(step: &str, op: &str, feature: &str) -> Error {
 /// operator; it now loads, validates and is described, and only running it is
 /// refused.
 pub(crate) fn refuse_unrunnable(manifest: &crate::manifest::Manifest) -> Result<()> {
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         let Some(op) = step.op.as_deref().and_then(|op| resolve(op).ok()) else {
             continue;
         };
@@ -7391,12 +7391,12 @@ ap.add_argument("--nowhere", default=NOWHERE)
 /// How a subprocess operator handles its child's output.
 enum OutputMode {
     /// Stream child stdout/stderr live (e.g. `splink`'s refusals), keeping
-    /// the end of stderr for a failure's error. Honours the step timeout via
+    /// the end of stderr for a failure's error. Honours the timeout via
     /// `wait_with_timeout`.
     Inherit,
     /// Capture stdout+stderr into `StepOutput` — for ops that parse stdout
     /// (`datapackage_describe`) or surface child stderr. Both pipes are read while the
-    /// child runs (no fill-up deadlock). Honours the step timeout via `wait_with_timeout`;
+    /// child runs (no fill-up deadlock). Honours the timeout via `wait_with_timeout`;
     /// output still held open then, by a process the child left running, is a timeout too.
     Capture,
 }
@@ -7499,7 +7499,7 @@ fn run_process_within(
             let started = std::time::Instant::now();
             let stdout = crate::engine::CapturedPipe::start(child.stdout.take());
             let stderr = crate::engine::CapturedPipe::start(child.stderr.take());
-            let status = crate::engine::wait_with_timeout(&mut child, ctx.timeout, name)?;
+            let status = crate::engine::wait_with_timeout(&mut child, timeout, name)?;
             if !status.success() {
                 let stderr = stderr.finish_failed();
                 return Err(Error::StepFailed {
@@ -7509,9 +7509,7 @@ fn run_process_within(
                 });
             }
             let whole = |pipe: crate::engine::CapturedPipe| {
-                let left = ctx
-                    .timeout
-                    .map(|limit| limit.saturating_sub(started.elapsed()));
+                let left = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
                 pipe.finish(left).ok_or_else(|| Error::StepTimeout {
                     step: name.to_string(),
                 })
@@ -8406,6 +8404,34 @@ fn validate_headers_and_env(
         secret.validate(op, k)?;
     }
     Ok(())
+}
+
+/// Check a wait's `headers_env:` as `http_fetch` checks its own: each name a header's,
+/// none given twice, and each value an environment variable's name or `{ env, prefix,
+/// suffix }`. A refusal never repeats a value. `label` leads the refusal.
+pub(crate) fn validate_wait_headers_env(
+    label: &str,
+    headers_env: &indexmap::IndexMap<String, serde_yaml::Value>,
+) -> Result<()> {
+    let mut read = BTreeMap::new();
+    for (name, value) in headers_env {
+        let Ok(secret) = serde_yaml::from_value::<HeaderSecret>(value.clone()) else {
+            return Err(Error::ManifestValidation(format!(
+                "{label}: `headers_env` value for `{name}` is the name of an environment variable, or env with a prefix or suffix"
+            )));
+        };
+        let lower = name.to_ascii_lowercase();
+        if read
+            .keys()
+            .any(|seen: &String| seen.to_ascii_lowercase() == lower)
+        {
+            return Err(Error::ManifestValidation(format!(
+                "{label}: duplicate header `{name}` (header names are case-insensitive)"
+            )));
+        }
+        read.insert(name.clone(), secret);
+    }
+    validate_headers_and_env(label, &BTreeMap::new(), &read)
 }
 
 fn headers_env_requirements(
@@ -14872,6 +14898,50 @@ mod tests {
                 ),
             }
             assert!(started.elapsed() < Duration::from_secs(6), "{script}");
+        }
+    }
+
+    // The step allows a minute, so only the shorter timeout passed in can stop these early:
+    // the first while the process runs, the second while its output is held open.
+    #[test]
+    fn a_captured_process_is_stopped_at_a_timeout_shorter_than_its_steps() {
+        let dir = std::env::temp_dir();
+        let env = HashMap::new();
+        let ctx = OpContext {
+            timeout: Some(Duration::from_secs(60)),
+            ..test_ctx(&dir, &env)
+        };
+        for script in ["exec sleep 8", "sleep 8 & echo x"] {
+            let args = ["-c".to_string(), script.to_string()];
+            let limit = Some(Duration::from_secs(1));
+            let started = std::time::Instant::now();
+            match run_process_within("sh", &args, &ctx, limit, OutputMode::Capture, "t") {
+                Err(Error::StepTimeout { step }) => assert_eq!(step, "t"),
+                other => panic!(
+                    "{script}: expected StepTimeout, got {:?}",
+                    other.map(|_| ())
+                ),
+            }
+            assert!(started.elapsed() < Duration::from_secs(6), "{script}");
+        }
+    }
+
+    // What is left of the timeout once the process exits is still allowed for its output.
+    #[test]
+    fn captured_output_that_ends_after_the_process_but_within_the_timeout_is_kept() {
+        let script = "(sleep 2; echo late) & echo early";
+        let out = capture_sh(script, Some(Duration::from_secs(60))).unwrap();
+        assert_eq!(out.stdout.as_deref(), Some("early\nlate\n"));
+    }
+
+    // The process and its output share one timeout: 3 of the 4 seconds go on the process, so
+    // output held open for 3 more is too late, though it would fit in a timeout of its own.
+    #[test]
+    fn time_a_captured_process_took_is_not_given_again_to_its_output() {
+        let script = "sleep 3; sleep 3 & echo x";
+        match capture_sh(script, Some(Duration::from_secs(4))) {
+            Err(Error::StepTimeout { step }) => assert_eq!(step, "t"),
+            other => panic!("expected StepTimeout, got {:?}", other.map(|_| ())),
         }
     }
 

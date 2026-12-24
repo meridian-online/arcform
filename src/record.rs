@@ -288,7 +288,7 @@ fn spliced(
     sql_cited: &str,
     secrets: &[String],
 ) -> Result<ValidatedSpec> {
-    let steps_before = Manifest::from_yaml_str(original)?.steps.len();
+    let steps_before = Manifest::from_yaml_str(original)?.top_level_steps().len();
     let steps_path = vec![PathPart::Key("steps".to_string())];
     let item = |indent: &str| {
         let mut item = format!(
@@ -368,7 +368,11 @@ pub fn amend_step_sql(dir: &Path, step_name: &str, sql: &str, provenance: &str) 
     one_line(provenance)?;
 
     let manifest = Manifest::load(dir)?;
-    let Some(step) = manifest.steps.iter().find(|s| s.name == step_name) else {
+    let Some(step) = manifest
+        .top_level_steps()
+        .iter()
+        .find(|s| s.name == step_name)
+    else {
         return Err(Error::EditTarget {
             path: "steps".to_string(),
             detail: format!("no step named '{step_name}'"),
@@ -541,8 +545,8 @@ fn reads_back(
     sql_cited: &str,
     secrets: &[String],
 ) -> Result<()> {
-    let last = manifest.steps.last();
-    let faithful = manifest.steps.len() == steps_before + 1
+    let last = manifest.top_level_steps().last();
+    let faithful = manifest.top_level_steps().len() == steps_before + 1
         && last
             .is_some_and(|last| last.name == step.name && last.sql.as_deref() == Some(sql_cited));
     if !faithful {
@@ -10501,8 +10505,16 @@ pub(crate) fn recorded_output_folder(step_name: &str, model: &str) -> Option<Str
 /// record line that is not a JSON object naming its operation.
 pub(crate) fn read_step(dir: &Path, step_name: &str) -> Result<serde_json::Value> {
     let manifest = Manifest::load(dir)?;
-    let Some(step) = manifest.steps.iter().find(|s| s.name == step_name) else {
-        let names: Vec<&str> = manifest.steps.iter().map(|s| s.name.as_str()).collect();
+    let Some(step) = manifest
+        .top_level_steps()
+        .iter()
+        .find(|s| s.name == step_name)
+    else {
+        let names: Vec<&str> = manifest
+            .top_level_steps()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
         return Err(refused(format!(
             "no step named `{step_name}`; the protocol's steps are {}",
             names.join(", ")
@@ -10652,8 +10664,16 @@ fn read_step_sql_for_update(
 /// can be typed against that operation before [`update_operation`] runs.
 pub(crate) fn recorded_operation_for_update(dir: &Path, step_name: &str) -> Result<String> {
     let manifest = Manifest::load(dir)?;
-    let Some(step) = manifest.steps.iter().find(|s| s.name == step_name) else {
-        let names: Vec<&str> = manifest.steps.iter().map(|s| s.name.as_str()).collect();
+    let Some(step) = manifest
+        .top_level_steps()
+        .iter()
+        .find(|s| s.name == step_name)
+    else {
+        let names: Vec<&str> = manifest
+            .top_level_steps()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
         let suffix = if names.is_empty() {
             "the protocol has no steps".to_string()
         } else {
@@ -10733,15 +10753,15 @@ fn update_operation_with_catalogue(
         source: e,
     })?;
     let manifest_before = Manifest::from_yaml_str(&original)?;
-    let steps_before = manifest_before.steps.len();
+    let steps_before = manifest_before.top_level_steps().len();
     let Some((step_index, existing)) = manifest_before
-        .steps
+        .top_level_steps()
         .iter()
         .enumerate()
         .find(|(_, s)| s.name == step_name)
     else {
         let names: Vec<&str> = manifest_before
-            .steps
+            .top_level_steps()
             .iter()
             .map(|s| s.name.as_str())
             .collect();
@@ -10890,14 +10910,17 @@ fn update_operation_with_catalogue(
     if !manifest_edits.is_empty() {
         let preview = apply_edits(&original, &manifest_edits)?;
         let reloaded = preview.manifest();
-        let faithful = reloaded.steps.len() == steps_before
-            && reloaded.steps.get(step_index).is_some_and(|updated| {
-                updated.name == step_name
-                    && updated.sql.as_deref() == Some(sql_rel)
-                    && updated.extensions == synced_extensions
-                    && updated.secrets == synced_secrets
-                    && updated.description.as_deref() == expected_description
-            });
+        let faithful = reloaded.top_level_steps().len() == steps_before
+            && reloaded
+                .top_level_steps()
+                .get(step_index)
+                .is_some_and(|updated| {
+                    updated.name == step_name
+                        && updated.sql.as_deref() == Some(sql_rel)
+                        && updated.extensions == synced_extensions
+                        && updated.secrets == synced_secrets
+                        && updated.description.as_deref() == expected_description
+                });
         if !faithful {
             return Err(Error::EditTarget {
                 path: format!("steps[name={step_name}]"),
@@ -11144,7 +11167,7 @@ pub(crate) fn record_operator(
         path: manifest_path.clone(),
         source: e,
     })?;
-    let steps_before = Manifest::from_yaml_str(&original)?.steps.len();
+    let steps_before = Manifest::from_yaml_str(&original)?.top_level_steps().len();
 
     // `with` as a block mapping, every line pushed in under the step's keys. An
     // empty object has no block form and is written inline.
@@ -11190,8 +11213,8 @@ pub(crate) fn record_operator(
     // The reloaded document is the arbiter, as it is for [`record_step`].
     let manifest = validated.manifest();
     let wanted = serde_yaml::to_value(with).ok();
-    let faithful = manifest.steps.len() == steps_before + 1
-        && manifest.steps.last().is_some_and(|last| {
+    let faithful = manifest.top_level_steps().len() == steps_before + 1
+        && manifest.top_level_steps().last().is_some_and(|last| {
             last.name == name
                 && last.op.as_deref() == Some(operator)
                 && last.with == wanted
@@ -11256,10 +11279,14 @@ pub(crate) fn update_operator(
         source: e,
     })?;
     let manifest_before = Manifest::from_yaml_str(&original)?;
-    let steps_before = manifest_before.steps.len();
-    let Some(existing) = manifest_before.steps.iter().find(|s| s.name == step_name) else {
+    let steps_before = manifest_before.top_level_steps().len();
+    let Some(existing) = manifest_before
+        .top_level_steps()
+        .iter()
+        .find(|s| s.name == step_name)
+    else {
         let names: Vec<&str> = manifest_before
-            .steps
+            .top_level_steps()
             .iter()
             .map(|s| s.name.as_str())
             .collect();
@@ -11304,9 +11331,9 @@ pub(crate) fn update_operator(
         DescriptionUpdate::Clear => None,
     };
     let reloaded = preview.manifest();
-    let faithful = reloaded.steps.len() == steps_before
+    let faithful = reloaded.top_level_steps().len() == steps_before
         && reloaded
-            .steps
+            .top_level_steps()
             .iter()
             .find(|s| s.name == step_name)
             .is_some_and(|updated| {
@@ -11622,8 +11649,16 @@ fn rewrite_sql_with_catalogue(
     };
 
     let manifest = Manifest::load(dir)?;
-    let Some(step) = manifest.steps.iter().find(|s| s.name == step_name) else {
-        let names: Vec<&str> = manifest.steps.iter().map(|s| s.name.as_str()).collect();
+    let Some(step) = manifest
+        .top_level_steps()
+        .iter()
+        .find(|s| s.name == step_name)
+    else {
+        let names: Vec<&str> = manifest
+            .top_level_steps()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
         return Err(refused(format!(
             "no step named `{step_name}`; the protocol's steps are {}",
             names.join(", ")
@@ -12896,7 +12931,7 @@ fn made_by_a_step_before(dir: &Path, on: &str, before: Option<&str>) -> Result<(
         eprintln!("warning: {}", unreadable.warning());
     }
     let ahead: Vec<&str> = manifest
-        .steps
+        .top_level_steps()
         .iter()
         .map(|s| s.name.as_str())
         .take_while(|name| Some(*name) != before)
@@ -17952,7 +17987,11 @@ mod tests {
             manifest
         );
         let loaded = Manifest::load(&dir).unwrap();
-        let names: Vec<&str> = loaded.steps.iter().map(|s| s.name.as_str()).collect();
+        let names: Vec<&str> = loaded
+            .top_level_steps()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
         assert_eq!(names, ["orders", "customers", "big"]);
 
         // The analyst's file sent back as it stands is the same bytes again.
@@ -18168,7 +18207,11 @@ mod tests {
             manifest
         );
         let loaded = Manifest::load(&dir).unwrap();
-        let names: Vec<&str> = loaded.steps.iter().map(|s| s.name.as_str()).collect();
+        let names: Vec<&str> = loaded
+            .top_level_steps()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
         assert_eq!(names, ["orders", "customers", "unique_ids", "order_count"]);
     }
 
@@ -19049,7 +19092,10 @@ steps:
         assert_eq!(validated.text(), expected);
 
         let reloaded = Manifest::load(dir).expect("spliced manifest reloads");
-        assert_eq!(reloaded.steps.last().unwrap().extensions, vec!["webbed"]);
+        assert_eq!(
+            reloaded.top_level_steps().last().unwrap().extensions,
+            vec!["webbed"]
+        );
 
         // Empty extensions writes byte-identical YAML to before (no extensions key).
         let plain_root = tempfile::tempdir().unwrap();
@@ -19259,7 +19305,7 @@ steps:
             })
         );
         let manifest_after = Manifest::load(&dir).unwrap();
-        let step_b = manifest_after.steps.last().unwrap();
+        let step_b = manifest_after.top_level_steps().last().unwrap();
         assert_eq!(step_b.description.as_deref(), Some("Parse XML"));
         assert_eq!(step_b.extensions, vec!["webbed"]);
 
@@ -19399,7 +19445,7 @@ steps:
         assert!(r1.changed);
         assert_eq!(r1.operation, Some(("ext-test", Some("orders".to_string()))));
         let m1 = Manifest::load(&dir).unwrap();
-        assert_eq!(m1.steps[1].extensions, vec!["webbed"]);
+        assert_eq!(m1.top_level_steps()[1].extensions, vec!["webbed"]);
         let raw1 = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
         assert!(raw1.contains("# Keep this comment") && raw1.contains("# Keep footer"));
         assert!(raw1.contains("    extensions:\n      - webbed\n"), "{raw1}");
@@ -19412,7 +19458,7 @@ steps:
         assert!(r2.changed);
         assert_eq!(r2.operation, Some(("ext-test", Some("orders".to_string()))));
         let m2 = Manifest::load(&dir).unwrap();
-        assert_eq!(m2.steps[1].extensions, vec!["textplot"]);
+        assert_eq!(m2.top_level_steps()[1].extensions, vec!["textplot"]);
         let model2 = std::fs::read_to_string(dir.join("models/02_parsed.sql")).unwrap();
         assert!(
             model2.contains("LOAD textplot FROM query_farm;\n"),
@@ -19430,7 +19476,7 @@ steps:
         .unwrap();
         assert!(r3.changed);
         let m3 = Manifest::load(&dir).unwrap();
-        assert!(m3.steps[1].extensions.is_empty());
+        assert!(m3.top_level_steps()[1].extensions.is_empty());
         let raw3 = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
         assert!(!raw3.contains("extensions"), "{raw3}");
 
@@ -19461,7 +19507,7 @@ steps:
             manifest_before_arbitrary
         );
         let m4 = Manifest::load(&dir).unwrap();
-        assert_eq!(m4.steps[1].extensions, vec!["webbed"]);
+        assert_eq!(m4.top_level_steps()[1].extensions, vec!["webbed"]);
 
         // 5. User-declared extension not contributed by the operation (spatial) is
         //    preserved while the operation's own extensions cycle b -> c -> a.
@@ -19484,7 +19530,7 @@ steps:
         )
         .unwrap();
         assert_eq!(
-            Manifest::load(&dir).unwrap().steps[1].extensions,
+            Manifest::load(&dir).unwrap().top_level_steps()[1].extensions,
             vec!["spatial", "webbed"]
         );
         rewrite_sql_with_catalogue(
@@ -19496,7 +19542,7 @@ steps:
         )
         .unwrap();
         assert_eq!(
-            Manifest::load(&dir).unwrap().steps[1].extensions,
+            Manifest::load(&dir).unwrap().top_level_steps()[1].extensions,
             vec!["spatial", "textplot"]
         );
         rewrite_sql_with_catalogue(
@@ -19508,7 +19554,7 @@ steps:
         )
         .unwrap();
         assert_eq!(
-            Manifest::load(&dir).unwrap().steps[1].extensions,
+            Manifest::load(&dir).unwrap().top_level_steps()[1].extensions,
             vec!["spatial"]
         );
 
@@ -19524,7 +19570,7 @@ steps:
             format!("{user_script}\n")
         );
         assert_eq!(
-            Manifest::load(&dir).unwrap().steps[1].extensions,
+            Manifest::load(&dir).unwrap().top_level_steps()[1].extensions,
             vec!["spatial"]
         );
 
@@ -19579,7 +19625,7 @@ steps:
             Some(("multi-ext-test", Some("orders".to_string())))
         );
         assert_eq!(
-            Manifest::load(&dir).unwrap().steps[1].extensions,
+            Manifest::load(&dir).unwrap().top_level_steps()[1].extensions,
             vec!["spatial", "fts", "webbed"]
         );
     }
@@ -19638,7 +19684,7 @@ steps:
             tags: &[],
         };
         let validated = record_operator(&dir, &req, &history).expect("op@1 records");
-        let step = validated.manifest().steps.last().unwrap();
+        let step = validated.manifest().top_level_steps().last().unwrap();
         assert_eq!(step.name, "export_orders");
         assert_eq!(step.op.as_deref(), Some("parquet_export@1"));
         assert_eq!(step.description.as_deref(), Some("Write orders Parquet"));
@@ -19785,8 +19831,8 @@ steps:
         );
 
         let manifest = Manifest::load(&dir).expect("reloads cleanly");
-        assert_eq!(manifest.steps.len(), 3);
-        let project = &manifest.steps[1];
+        assert_eq!(manifest.top_level_steps().len(), 3);
+        let project = &manifest.top_level_steps()[1];
         assert_eq!(project.op.as_deref(), Some("umap_project@1"));
         assert_eq!(project.description.as_deref(), Some("Keep existing why"));
         assert_eq!(project.with, serde_yaml::to_value(&next_with).ok());
@@ -19832,7 +19878,10 @@ steps:
             &history,
         )
         .unwrap();
-        assert_eq!(Manifest::load(&dir).unwrap().steps[0].description, None);
+        assert_eq!(
+            Manifest::load(&dir).unwrap().top_level_steps()[0].description,
+            None
+        );
 
         // Set adds description when previously absent (with YAML quoting when needed).
         update_operator(
@@ -19846,7 +19895,7 @@ steps:
         )
         .unwrap();
         assert_eq!(
-            Manifest::load(&dir).unwrap().steps[0]
+            Manifest::load(&dir).unwrap().top_level_steps()[0]
                 .description
                 .as_deref(),
             Some("Export: orders v2")
@@ -19864,7 +19913,7 @@ steps:
         )
         .unwrap();
         assert_eq!(
-            Manifest::load(&dir).unwrap().steps[0]
+            Manifest::load(&dir).unwrap().top_level_steps()[0]
                 .description
                 .as_deref(),
             Some("New why")
@@ -19882,7 +19931,7 @@ steps:
         )
         .unwrap();
         assert_eq!(
-            Manifest::load(&dir).unwrap().steps[0]
+            Manifest::load(&dir).unwrap().top_level_steps()[0]
                 .description
                 .as_deref(),
             Some("New why")
@@ -19899,7 +19948,10 @@ steps:
             &history,
         )
         .unwrap();
-        assert_eq!(Manifest::load(&dir).unwrap().steps[0].description, None);
+        assert_eq!(
+            Manifest::load(&dir).unwrap().top_level_steps()[0].description,
+            None
+        );
         assert!(
             !std::fs::read_to_string(dir.join(MANIFEST_FILENAME))
                 .unwrap()
@@ -19918,7 +19970,10 @@ steps:
             &history,
         )
         .unwrap();
-        assert_eq!(Manifest::load(&dir).unwrap().steps[0].description, None);
+        assert_eq!(
+            Manifest::load(&dir).unwrap().top_level_steps()[0].description,
+            None
+        );
     }
 
     #[test]
@@ -20070,8 +20125,14 @@ steps:
         )
         .expect("flow mapping description with comma and braces succeeds");
         let m = Manifest::load(&dir).unwrap();
-        assert_eq!(m.steps[0].with, serde_yaml::to_value(&next_a).ok());
-        assert_eq!(m.steps[0].description.as_deref(), Some("Export a, b } [c]"));
+        assert_eq!(
+            m.top_level_steps()[0].with,
+            serde_yaml::to_value(&next_a).ok()
+        );
+        assert_eq!(
+            m.top_level_steps()[0].description.as_deref(),
+            Some("Export a, b } [c]")
+        );
 
         update_operator(
             &dir,
@@ -20084,8 +20145,11 @@ steps:
         )
         .expect("flow mapping update clear succeeds");
         let m = Manifest::load(&dir).unwrap();
-        assert_eq!(m.steps[0].with, serde_yaml::to_value(&next_a).ok());
-        assert_eq!(m.steps[0].description, None);
+        assert_eq!(
+            m.top_level_steps()[0].with,
+            serde_yaml::to_value(&next_a).ok()
+        );
+        assert_eq!(m.top_level_steps()[0].description, None);
 
         let next_b = serde_json::json!({
             "input": "orders",
@@ -20102,8 +20166,11 @@ steps:
         )
         .expect("dash-line description clear and inline with rewrite succeed");
         let m = Manifest::load(&dir).unwrap();
-        assert_eq!(m.steps[1].with, serde_yaml::to_value(&next_b).ok());
-        assert_eq!(m.steps[1].description, None);
+        assert_eq!(
+            m.top_level_steps()[1].with,
+            serde_yaml::to_value(&next_b).ok()
+        );
+        assert_eq!(m.top_level_steps()[1].description, None);
     }
 
     // -------------------------------------- a recorded step's stage, group and tags
@@ -20137,7 +20204,7 @@ steps:
             "{text}"
         );
         let manifest = Manifest::load(&dir).unwrap();
-        let step = manifest.steps.last().unwrap();
+        let step = manifest.top_level_steps().last().unwrap();
         assert_eq!(step.stage.as_deref(), Some("Shape"), "written as given");
         assert_eq!(step.resolved_stage(), (Some("shape".to_string()), true));
         assert_eq!(step.group.as_deref(), Some("ingest/orders"));
@@ -20220,7 +20287,7 @@ steps:
         record_operator(&dir, &plain, &history).unwrap();
 
         let manifest = Manifest::load(&dir).unwrap();
-        let [authored, defaulted] = &manifest.steps[..] else {
+        let [authored, defaulted] = manifest.top_level_steps() else {
             panic!("two steps");
         };
         assert_eq!(authored.resolved_stage(), (Some("shape".to_string()), true));
@@ -20302,7 +20369,7 @@ steps:
         };
         record_sql(&dir, &request, &history).unwrap();
         let manifest = Manifest::load(&dir).unwrap();
-        let step = manifest.steps.last().unwrap();
+        let step = manifest.top_level_steps().last().unwrap();
         assert_eq!(step.stage.as_deref(), Some("12"));
         assert_eq!(step.group.as_deref(), Some("a: b"));
         assert_eq!(step.tags, ["true", "#1"]);

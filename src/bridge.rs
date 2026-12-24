@@ -218,8 +218,8 @@ fn generate(name: &str, descriptor: &Descriptor, descriptor_dir: &Path) -> Resul
     }
 
     // Load steps first (in resource order), then the foreign-key checks.
-    manifest.steps = load_steps;
-    manifest.steps.extend(fk_steps);
+    *manifest.top_level_steps_mut() = load_steps;
+    manifest.top_level_steps_mut().extend(fk_steps);
 
     Ok(Generated {
         manifest,
@@ -345,18 +345,18 @@ pub fn init_from_descriptor_at(name: &str, descriptor_path: &Path, base: &Path) 
     // Summary.
     let n_load = generated
         .manifest
-        .steps
+        .top_level_steps()
         .iter()
         .filter(|s| s.name.starts_with("load_"))
         .count();
-    let n_fk = generated.manifest.steps.len() - n_load;
+    let n_fk = generated.manifest.top_level_steps().len() - n_load;
     println!(
         "Generated Protocol '{name}' from {}:",
         descriptor_path.display()
     );
     println!(
         "  arcform.yaml   ({} steps: {n_load} load, {n_fk} foreign-key check(s))",
-        generated.manifest.steps.len()
+        generated.manifest.top_level_steps().len()
     );
     println!("  models/        ({} SQL file(s))", generated.models.len());
     for (_, dest) in &generated.db_sources {
@@ -415,7 +415,12 @@ mod tests {
     fn signups_generates_three_steps_in_order() {
         let d = parse(SIGNUPS_DESCRIPTOR);
         let g = generate("assemble_demo", &d, Path::new("tests/fixtures")).unwrap();
-        let names: Vec<&str> = g.manifest.steps.iter().map(|s| s.name.as_str()).collect();
+        let names: Vec<&str> = g
+            .manifest
+            .top_level_steps()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
         assert_eq!(
             names,
             ["load_accounts", "load_logins", "fk_logins_accounts"]
@@ -433,7 +438,7 @@ mod tests {
         let g = generate("assemble_demo", &d, Path::new("tests/fixtures")).unwrap();
         let fk = g
             .manifest
-            .steps
+            .top_level_steps()
             .iter()
             .find(|s| s.name == "fk_logins_accounts")
             .expect("fk step present");
@@ -483,10 +488,20 @@ mod tests {
         }"#;
         let d = parse(json);
         let g = generate("demo", &d, Path::new("tests/fixtures")).unwrap();
-        let names: Vec<&str> = g.manifest.steps.iter().map(|s| s.name.as_str()).collect();
+        let names: Vec<&str> = g
+            .manifest
+            .top_level_steps()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
         // Only the two load steps — no fk step.
         assert_eq!(names, ["load_accounts", "load_logins"]);
-        assert!(!g.manifest.steps.iter().any(|s| s.name.starts_with("fk_")));
+        assert!(
+            !g.manifest
+                .top_level_steps()
+                .iter()
+                .any(|s| s.name.starts_with("fk_"))
+        );
         assert_eq!(g.review_comments.len(), 1);
         assert!(g.review_comments[0].contains("suggested"));
         assert!(g.review_comments[0].contains("account_id -> accounts.id"));
@@ -511,7 +526,7 @@ mod tests {
         let g = generate("demo", &d, Path::new("tests/fixtures")).unwrap();
         assert!(
             g.manifest
-                .steps
+                .top_level_steps()
                 .iter()
                 .any(|s| s.name == "fk_logins_accounts")
         );

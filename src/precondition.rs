@@ -1666,7 +1666,7 @@ mod tests {
         ))
         .expect("a well-formed tool precondition loads");
         assert!(matches!(
-            accepted.steps[0].preconditions[0],
+            accepted.top_level_steps()[0].preconditions[0],
             Precondition::Tool { .. }
         ));
 

@@ -3623,7 +3623,7 @@ pub(crate) fn protocol_sql(manifest: &Manifest, dir: &Path) -> Vec<ProtocolSql> 
         ("on_exit", &manifest.hooks.on_exit),
     ];
     let steps = manifest
-        .steps
+        .top_level_steps()
         .iter()
         .filter_map(|step| ProtocolSql::step(step, dir));
     let hooks = hooks
