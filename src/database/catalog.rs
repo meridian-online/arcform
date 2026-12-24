@@ -731,19 +731,23 @@ impl Attached {
                  FROM sqlite_master m WHERE {own}"
             ),
         )?;
-        // A view over a table that has gone makes this fail for the whole file, and the
-        // tables are still worth listing without their columns.
-        let columns = match self.remote_rows(
-            clock,
-            &format!(
+        let columns_where = |which: &str| {
+            format!(
                 "SELECT 'main' AS s, m.name AS t, p.cid AS position, p.name AS c \
-                 FROM sqlite_master m, pragma_table_info(m.name) p WHERE {own}"
-            ),
-        ) {
-            Ok(rows) => rows,
-            Err(e) if e.code == DatabaseErrorCode::TimeLimit => return Err(e),
-            Err(_) => Vec::new(),
+                 FROM sqlite_master m, pragma_table_info(m.name) p WHERE {own} AND {which}"
+            )
         };
+        let mut columns = self.remote_rows(clock, &columns_where("m.type = 'table'"))?;
+        // A view over a table that has gone has no columns to read, and asking for them
+        // fails, so each view is asked for by itself and such a view is listed with none.
+        for view in tables.iter().filter(|row| text(row, 2) == "view") {
+            let named = format!("m.name = {}", literal(&text(view, 1)));
+            match self.remote_rows(clock, &columns_where(&named)) {
+                Ok(rows) => columns.extend(rows),
+                Err(e) if e.code == DatabaseErrorCode::TimeLimit => return Err(e),
+                Err(_) => {}
+            }
+        }
         Ok((tables, columns))
     }
 

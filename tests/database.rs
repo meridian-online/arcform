@@ -345,6 +345,30 @@ fn tables_lists_tables_and_views_with_counts() {
     );
 }
 
+/// A view left over a table that has gone costs its own columns and no other table's.
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn a_view_over_a_table_that_has_gone_keeps_the_other_columns() {
+    let shop = sqlite_shop();
+    shop.duckdb(
+        "LOAD sqlite; ATTACH 'shop.db' AS shop (TYPE sqlite); USE shop; \
+         CREATE TABLE gone (x INTEGER); CREATE VIEW lost AS SELECT x FROM gone; DROP TABLE gone;",
+    );
+    let tables = shop
+        .arc(&["tables", "--connection-json", SQLITE, "--json"])
+        .json();
+    assert_eq!(entry(&tables, "lost")["columns"], json!([]));
+    assert!(
+        entry(&tables, "customers")["columns"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("email")),
+        "{tables}"
+    );
+    // A view that can be read still lists its columns.
+    assert_ne!(entry(&tables, "Order Items")["columns"], json!([]));
+}
+
 #[test]
 #[ignore = "needs DuckDB's sqlite extension installed"]
 fn describe_gives_keys_in_both_directions() {

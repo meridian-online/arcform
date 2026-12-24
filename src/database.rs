@@ -98,7 +98,8 @@ fn port_tried(kind: Kind, own: Option<u16>, set: Option<&str>) -> Option<u16> {
 /// also send the first byte of its greeting within `seconds`: something that accepts a
 /// connection and says nothing is not a MySQL server. The host name is looked up within
 /// `seconds` too. A connection that names no host, as a file's does not, or a socket
-/// file, is not checked. The port tried is the one the client will use, which without a
+/// file, is not checked, and nor is MySQL's `localhost`, which its client reaches
+/// through a socket file. The port tried is the one the client will use, which without a
 /// `port:` is `PGPORT` or `MYSQL_TCP_PORT` where arc's own environment sets it.
 fn answers(kind: Kind, connection: &Connection, seconds: u64) -> Result<(), DatabaseError> {
     use std::net::{TcpStream, ToSocketAddrs};
@@ -106,8 +107,9 @@ fn answers(kind: Kind, connection: &Connection, seconds: u64) -> Result<(), Data
     let Some(host) = connection.host.as_deref().filter(|h| !h.starts_with('/')) else {
         return Ok(());
     };
-    // A list of hosts is libpq's to try in turn.
-    if host.contains(',') {
+    // A list of hosts is libpq's to try in turn, and MySQL's client reaches `localhost`
+    // through its socket file, which a TCP connect says nothing about.
+    if host.contains(',') || (kind == Kind::Mysql && host == "localhost") {
         return Ok(());
     }
     let set = std::env::var(ambient_port(kind)).ok();
@@ -829,6 +831,21 @@ mod tests {
                 "{json}"
             );
         }
+        // MySQL's client reaches `localhost` through a socket file, so a port nothing
+        // listens on says nothing there. PostgreSQL's client does use the port.
+        let shut = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let local = |kind: &str| {
+            connection(format!(
+                r#"{{"type": "{kind}", "host": "localhost", "port": {shut}}}"#
+            ))
+        };
+        assert_eq!(answers(Kind::Mysql, &local("mysql"), limit), Ok(()));
+        let error = answers(Kind::Postgres, &local("postgres"), limit).unwrap_err();
+        assert_eq!(error.code, DatabaseErrorCode::Unreachable);
     }
 
     #[test]
