@@ -507,6 +507,11 @@ which is precisely the movement `--fit` exists to prevent.
 **The fit is written once and not rewritten.** An append run reads it and leaves the
 bytes alone, so a Protocol hashing that artifact does not see it move on every run.
 
+**A run stopped while it writes the fit leaves no fit, not part of one.** The fit is
+written to `<fit>.part` beside it and renamed into place once whole, so the next run finds
+no fit and makes one. A process that is killed can leave the `.part` file behind; nothing
+reads it, and the next run that writes the fit replaces it.
+
 **A fit that LOADS and is wrong is refused, naming what differs.** This is the part worth
 reading before using the flag, because every one of these cases produces coordinates that
 look like coordinates:
@@ -528,7 +533,7 @@ while this page promised a named line:
 
 | what the file is | what happens |
 |---|---|
-| not a pickle: an empty file from an interrupted write, a Parquet passed to `--fit` by mistake, a truncated or corrupted fit | refused, naming the file and the error that reading it raised |
+| not a pickle: an empty file, a Parquet passed to `--fit` by mistake, a truncated or corrupted fit | refused, naming the file and the error that reading it raised |
 | a fit record missing `base_row_digests`, `base_embedding`, `reducer` or its `fit_id` | refused, naming the field |
 | a fit whose stored positions and row identities disagree in number | refused, naming both counts |
 | a fit whose `reducer` cannot place a row | refused **on the run that reads it**, not on the first run that appends. Such a fit is unusable from the moment it is written; it used to run to completion and say nothing until the first append, which is the one run whose entire purpose was to not move the map |
