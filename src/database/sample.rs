@@ -18,7 +18,8 @@
 //! read when it runs out is stopped, and the answer lists the files finished before then
 //! and says the limit stopped it. A parent the database says the reader may not read is
 //! left out, so that a table can still be sampled by someone who may not read every
-//! table it points at. Any other failure to fetch a parent fails the sample: a parent
+//! table it points at, and so is one a key names that is no longer there, which SQLite
+//! and MySQL both allow. Any other failure to fetch a parent fails the sample: a parent
 //! missing for a reason nobody was told would read as a sample with no keys for it.
 
 use std::collections::BTreeSet;
@@ -539,10 +540,14 @@ fn prepare(into: &Path) -> Result<PathBuf, DatabaseError> {
 
 /// What a parent that could not be fetched means for the sample: carry on without it
 /// where the database says the reader may not read it, as PostgreSQL ("permission
-/// denied for table") and MySQL ("SELECT command denied to user") do, and fail otherwise.
+/// denied for table") and MySQL ("SELECT command denied to user") do, or that it is not
+/// there ("does not exist", MySQL's "doesn't exist"), and fail otherwise.
 fn without_parent(error: DatabaseError) -> Result<(), DatabaseError> {
     let lower = error.message.to_lowercase();
-    if lower.contains("permission denied") || lower.contains("command denied") {
+    let says = |signs: &[&str]| signs.iter().any(|sign| lower.contains(sign));
+    let forbidden = says(&["permission denied", "command denied"]);
+    let gone = says(&["relation \"", "table"]) && says(&["does not exist", "doesn't exist"]);
+    if forbidden || gone {
         Ok(())
     } else {
         Err(error)
@@ -671,13 +676,18 @@ mod tests {
         for message in [
             "the database refused: ERROR:  permission denied for table customers",
             "Failed to execute MySQL query: SELECT command denied to user 'arc'@'%' for table",
+            // A key may name a table that was dropped, or was never made.
+            "Catalog Error: Table with name gone does not exist!",
+            "ERROR:  relation \"sales.gone\" does not exist",
+            "Failed to execute MySQL query: Table 'shop.gone' doesn't exist",
         ] {
             assert_eq!(without_parent(failed(message)), Ok(()), "{message}");
         }
         for message in [
             "IO Error: No space left on device",
             "server closed the connection unexpectedly",
-            "Binder Error: column \"customer_id\" does not exist",
+            "IO Error: Cannot open file \"out/main.customers.parquet\": Is a directory",
+            "ERROR:  column \"customer_id\" does not exist",
         ] {
             assert_eq!(
                 without_parent(failed(message)),

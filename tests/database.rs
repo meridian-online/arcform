@@ -765,7 +765,14 @@ fn a_key_of_two_columns_is_described_and_followed_in_its_own_order() {
     };
     assert_eq!(unmatched(trips, places), "0");
     assert_eq!(unmatched(places, trips), "0");
-    assert_eq!(file(&sample, "main.places")["rows"], 40, "{sample:#}");
+    // Two trips may share a place, so the places are as many as the sample names.
+    assert_eq!(
+        file(&sample, "main.places")["rows"].to_string(),
+        shop.duckdb(&format!(
+            "SELECT count(DISTINCT (place_region, place_code)) FROM read_parquet('{trips}')"
+        )),
+        "{sample:#}"
+    );
 }
 
 #[test]
