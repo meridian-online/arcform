@@ -1,3 +1,5 @@
+use super::extension_pins::*;
+use super::extension_scan::*;
 use super::*;
 use crate::duckdb_tokens::recorded::{self, record_program};
 use crate::duckdb_tokens::tokenize_file;

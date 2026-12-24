@@ -1,3 +1,5 @@
+use super::extension_pins::*;
+use super::extension_scan::*;
 use super::*;
 
 #[test]
