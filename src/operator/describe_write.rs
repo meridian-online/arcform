@@ -230,7 +230,11 @@ impl Operator for DescribeWrite {
 fn protocol_digest(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).ok()?;
     let manifest = Manifest::from_yaml_str(&text).ok()?;
-    let sql: BTreeSet<&str> = manifest.steps.iter().filter_map(|s| s.sql_file()).collect();
+    let sql: BTreeSet<&str> = manifest
+        .leaves()
+        .into_iter()
+        .filter_map(|s| s.sql_file())
+        .collect();
     let mut digest = Sha256::new();
     let mut add = |bytes: &[u8]| {
         digest.update((bytes.len() as u64).to_le_bytes());
