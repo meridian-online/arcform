@@ -5,14 +5,14 @@ use super::*;
 /// `label` names the value `get_tag` captures and shares no file or table with it.
 /// `after` reads the table `label` makes; `other` has nothing to do with either.
 const UNGATED: &str = "name: t\nengine: duckdb\nsteps:\n\
-         \x20 - name: get_tag\n    command: \"print-tag\"\n    output: tag\n\
+         \x20 - name: get_tag\n    command: \"echo tag\"\n    output: tag\n\
          \x20 - name: label\n    sql: label.sql\n\
          \x20 - name: after\n    sql: after.sql\n\
          \x20 - name: other\n    sql: other.sql\n";
 
 /// As [`UNGATED`], with a command that is skipped while its precondition holds.
 const GATED: &str = "name: t\nengine: duckdb\nsteps:\n\
-         \x20 - name: get_tag\n    command: \"print-tag\"\n    output: tag\n\
+         \x20 - name: get_tag\n    command: \"echo tag\"\n    output: tag\n\
          \x20   preconditions:\n      - modified_after: { path: fresh.txt, period: 24h }\n\
          \x20 - name: label\n    sql: label.sql\n\
          \x20 - name: after\n    sql: after.sql\n\
