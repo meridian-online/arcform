@@ -35,7 +35,7 @@ The build track is maintained in the project's private planning repo. In plain t
 
 ## Known issues
 
-- **Development builds need libduckdb to link** — where the DuckDB shared library is not on the linker search path, `cargo build` and `cargo test` fail with `cannot find -lduckdb`. Point the linker at DuckDB's official v2.0.1 release library: unpack `duckdb-shared-libs-<os>-<arch>.tar.gz` from github.com/duckdb/duckdb/releases/tag/v2.0.1 into a directory and set `DUCKDB_LIB_DIR` (and `DYLD_LIBRARY_PATH` or `LD_LIBRARY_PATH` when running tests) to it, and the suite compiles and runs. Homebrew's library has reported a development version (2.0.0's was `v2.0.0-dev88614`), which fails `the_linked_duckdb_reports_the_release_version`; its `duckdb` command also lacks the tokenizer arc needs, so also unpack `duckdb-cli-<os>-<arch>.tar.gz` from the same release into that directory and put it first on PATH for tests that run one. A `DUCKDB_LIB_DIR` left on a 1.5 library links the wrong library: the build may succeed, and the suite then runs against the wrong DuckDB. Release builds use `--features mcp,bundled-duckdb,opendal`, which compiles DuckDB into the binary and needs no library, but takes tens of minutes from cold; keep it off for everyday work, and run one such build at a time.
+- **Development builds need libduckdb to link** — where the DuckDB shared library is not on the linker search path, `cargo build` and `cargo test` fail with `cannot find -lduckdb`. Point the linker at DuckDB's official v2.0.1 release library: unpack `duckdb-shared-libs-<os>-<arch>.tar.gz` from github.com/duckdb/duckdb/releases/tag/v2.0.1 into a directory and set `DUCKDB_LIB_DIR` (and `DYLD_LIBRARY_PATH` or `LD_LIBRARY_PATH` when running tests) to it, and the suite compiles and runs. Homebrew's library has reported a development version (2.0.0's was `v2.0.0-dev88614`), which fails `the_linked_duckdb_reports_the_release_version`; its `duckdb` command also lacks the tokenizer arc needs, so also unpack `duckdb-cli-<os>-<arch>.tar.gz` from the same release into that directory and put it first on PATH for tests that run one. A `DUCKDB_LIB_DIR` left on a 1.5 library links the wrong library: the build may succeed, and the suite then runs against the wrong DuckDB. Release builds use `--features mcp,bundled-duckdb,opendal,libpostal`, which compiles DuckDB into the binary and needs no library, but takes tens of minutes from cold; keep it off for everyday work, and run one such build at a time.
 
 ## Pitfalls reviews keep finding
 
@@ -60,6 +60,8 @@ Reviews of this repository fail on the same few defects again and again. Get the
 **Before changing `arc lake check`, `arc lake row-counts` or how their findings sort:** Read `docs/LAKE_CHECK.md`.
 
 **Before changing who can extend arc or how (operator proposals, the vetted list's nomination route, editor support), `CONTRIBUTING.md` or an issue template:** Read `docs/EXTENDING.md`.
+
+**Before linking a machine learning library into arc, or replacing a modelling operator's Python script with one:** Read `docs/NATIVE_ML.md`.
 
 **Before changing how a `command:` line runs, or moving the pinned brush version:** Read `docs/COMMAND_SHELL.md`. Unit tests that run a command start the `arc` binary Cargo builds beside the test harness, so run them through `cargo test`, which builds it, rather than `cargo test --lib` alone.
 

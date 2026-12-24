@@ -1,0 +1,8 @@
+- id: 1
+  name: Ada's Books
+  opened: 2021-03-04
+  tags: [books, maps]
+- id: 2
+  name: Bay Cycles
+  opened: 2022-11-30
+  tags: [bikes]

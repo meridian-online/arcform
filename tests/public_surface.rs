@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 159] = [
+const EXPORTED: [(&str, &str); 160] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -183,6 +183,7 @@ const EXPORTED: [(&str, &str); 159] = [
     ("CheckWithResult", "protocol_reading.rs"),
     ("check_operator_with", "protocol_reading.rs"),
     ("operator_catalog_names", "protocol_reading.rs"),
+    ("operator_preview_sql", "protocol_reading.rs"),
     ("default_stage_for_operator", "protocol_reading.rs"),
     ("StatementReading", "protocol_reading.rs"),
     ("Declared", "protocol_reading.rs"),
@@ -253,7 +254,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 105] = [
+const MODULE_FILES: [&str; 125] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -325,6 +326,9 @@ const MODULE_FILES: [&str; 105] = [
     "mcp/finetype.rs",
     "mcp/hero.rs",
     "mcp/mod.rs",
+    // Makes a file new, following no link, for the steps that fetch or extract. Private to
+    // the crate: it exports nothing.
+    "new_file.rs",
     // The end-of-run summary, `arc runs show`, and the signed webhook. Private to the
     // crate: it exports nothing.
     "notify.rs",
@@ -332,6 +336,11 @@ const MODULE_FILES: [&str; 105] = [
     // crate: it exports nothing.
     "object.rs",
     "operator.rs",
+    // `archive_create`, over `zip`, `tar` and `flate2`. Private to the crate: it exports
+    // nothing.
+    "operator/archive_create.rs",
+    // The tar and gzip half of `archive_extract`. Private to the crate: it exports nothing.
+    "operator/archive_stream.rs",
     // Works out a parameter's `x-at-most` bound on the data a step reads, for the run's
     // refusal and for a description. Private to the crate: it exports nothing.
     "operator/bound.rs",
@@ -353,18 +362,51 @@ const MODULE_FILES: [&str; 105] = [
     // `encrypt_column`, deterministic AES-256-SIV column encryption over `aes-siv`.
     // Private to the crate: it exports nothing.
     "operator/encrypt_column.rs",
+    // `evtx_read`, a Windows event log as a table. Private to the crate: it exports nothing.
+    "operator/evtx_read.rs",
+    // `google_sheets_write`, over the Sheets API. Private to the crate: it exports nothing.
+    "operator/google_sheets_write.rs",
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
     // Private to the crate: it exports nothing.
     "operator/lake_descriptor.rs",
+    "operator/opendal_list.rs",
+    "operator/opendal_put.rs",
     // `pack_probe`, a test-only operator that requires the packs its `with:` names.
     // Compiled into debug builds only; it exports nothing.
     "operator/pack_probe.rs",
+    // `parse_international_address`, address parsing over libpostal. Private to the crate:
+    // it exports nothing.
+    "operator/parse_international_address.rs",
+    // `pdf_read`, a PDF's text and metadata as a table. Private to the crate: it exports
+    // nothing.
+    "operator/pdf_read.rs",
+    // `bun` and `uvr`, which run a script the Protocol carries, and the checks they share
+    // with `uv`. Private to the crate: it exports nothing.
+    "operator/pinned_script.rs",
+    // `reconcile`, matching against a reconciliation service over ureq. Private to the
+    // crate: it exports nothing.
+    "operator/reconcile.rs",
     // The generated Reference section of each operator's README, and the test that
     // holds the READMEs to it. Compiled only for tests; it exports nothing.
     "operator/reference.rs",
     // `run_protocol`, subflow execution step in a file of its own. Private to the crate:
     // it exports nothing.
     "operator/run_protocol.rs",
+    // `standardise_contact`, names and phone numbers over `human_name` and `phonenumber`.
+    // Private to the crate: it exports nothing.
+    "operator/standardise_contact.rs",
+    // `stata_write`, over `polars-readstat-rs`. Private to the crate: it exports nothing.
+    "operator/stata_write.rs",
+    // `statistics_read`, a SAS, SPSS or Stata file as a table. Private to the crate: it
+    // exports nothing.
+    "operator/statistics_read.rs",
+    "operator/store.rs",
+    // The rows of a table as the values `stata_write` and `google_sheets_write` can hold.
+    // Private to the crate: it exports nothing.
+    "operator/table_cells.rs",
+    // Loads the rows of a file-reading operator into tables in one transaction. Private to
+    // the crate: it exports nothing.
+    "operator/table_load.rs",
     "owned_folder.rs",
     "precondition.rs",
     "protocol_files.rs",
@@ -385,7 +427,9 @@ const MODULE_FILES: [&str; 105] = [
     "record.rs",
     "record/acquire_ddl_ops.rs",
     "record/extension_ops.rs",
+    "record/format_ops.rs",
     "record/model_ops.rs",
+    "record/reader_ops.rs",
     "record/sink_ops.rs",
     "record/table_ops.rs",
     "registry/cache.rs",
@@ -410,6 +454,7 @@ const MODULE_FILES: [&str; 105] = [
     // Local secrets management: service secret declarations, discovery, and DuckDB
     // CREATE TEMP SECRET prelude builder. Private runtime helpers stay pub(crate).
     "secrets.rs",
+    "sftp.rs",
     // The shell every `command:` runs on (brush, pinned) and `arc shell`. Private to
     // the crate.
     "shell.rs",
@@ -1754,15 +1799,30 @@ fn cargo_toml_gates_the_binary_entry_point() {
     );
     assert!(
         manifest.contains(
-            "\ncli = [\"dep:clap\", \"http-fetch\", \"dep:brush-core\", \
-             \"dep:brush-builtins\", \"dep:tokio\"]"
+            "\ncli = [\"dep:clap\", \"http-fetch\", \"file-readers\", \"file-writers\", \
+             \"dep:brush-core\", \"dep:brush-builtins\", \"dep:tokio\"]"
         ),
         "the `cli` feature must be declared and own `clap`; it also pulls in \
-         `http-fetch` so the CLI-driven engine always ships the ingress operators, and \
-         the shell `arc shell` runs a command line on. With the feature off, neither \
-         the argv parser, nor ureq, nor the shell and its runtime is in a library \
+         `http-fetch`, `file-readers` and `file-writers` so the CLI-driven engine always \
+         ships the ingress, file-reading and file-writing operators, and the shell `arc \
+         shell` runs a command line on. With the feature off, neither the argv parser, nor \
+         ureq, nor the file parsers, nor the shell and its runtime is in a library \
          consumer's dependency graph"
     );
+    let readers = ["polars-readstat-rs", "polars-core", "pdf-extract", "evtx"];
+    let owned = readers.map(|name| format!("\"dep:{name}\"")).join(", ");
+    assert!(
+        manifest.contains(&format!("\nfile-readers = [{owned}]")),
+        "`file-readers` must own the parsers of `statistics_read`, `pdf_read` and `evtx_read`"
+    );
+    for name in readers {
+        assert!(
+            manifest.lines().any(|line| {
+                line.starts_with(&format!("{name} = {{")) && line.contains("optional = true")
+            }),
+            "`{name}` must be optional, or turning `file-readers` off still builds it"
+        );
+    }
     assert!(
         manifest.contains("clap = { version = \"4\", features = [\"derive\"], optional = true }"),
         "`clap` must be optional, or turning `cli` off still builds it"
@@ -1772,11 +1832,24 @@ fn cargo_toml_gates_the_binary_entry_point() {
     // ureq and, as its sole runtime consumer, the whole rustls/ring TLS stack. See
     // src/operator.rs (http_fetch) for the reachability rationale.
     assert!(
-        manifest.contains("\nhttp-fetch = [\"dep:ureq\", \"dep:rusty-s3\"]"),
+        manifest.contains("\nhttp-fetch = [\"dep:ureq\", \"dep:rusty-s3\", \"dep:ring\"]"),
         "`http-fetch` must be declared and own `ureq`, so turning it off (which \
          `default-features = false` does) drops the HTTP client and its TLS stack. \
-         It also owns `rusty-s3`, the request signer the lake publish object store uses"
+         It also owns `rusty-s3`, the request signer the lake publish object store uses, \
+         and `ring`, which signs a Google service account's request for a token"
     );
+    assert!(
+        manifest.contains("\nfile-writers = [\"dep:polars-readstat-rs\", \"dep:polars-core\"]"),
+        "`file-writers` must own the data-frame crates `stata_write` runs on, so a \
+         library consumer does not build them"
+    );
+    for owned in ["ring", "polars-readstat-rs", "polars-core"] {
+        let line = manifest
+            .lines()
+            .find(|line| line.starts_with(&format!("{owned} = ")))
+            .unwrap_or_else(|| panic!("Cargo.toml has no `{owned}`"));
+        assert!(line.contains("optional = true"), "{line}");
+    }
     assert!(
         manifest.contains(
             "ureq = { version = \"2\", default-features = false, features = [\"tls\"], optional = true }"
@@ -2194,6 +2267,7 @@ fn exported_modules_declare_only_contracted_items() {
             "CheckWithResult",
             "check_operator_with",
             "operator_catalog_names",
+            "operator_preview_sql",
             "default_stage_for_operator",
             "StatementReading",
             "Declared",

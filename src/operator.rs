@@ -27,6 +27,8 @@ use serde_yaml::Value;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 
+mod archive_create;
+mod archive_stream;
 pub(crate) mod bound;
 mod column_transform;
 mod convert_charset;
@@ -34,13 +36,27 @@ pub(crate) mod descriptor_check;
 mod ducklake_publish;
 mod ducklake_write;
 mod encrypt_column;
+mod evtx_read;
+mod google_sheets_write;
 mod lake_descriptor;
+mod opendal_list;
+mod opendal_put;
 #[cfg(debug_assertions)]
 mod pack_probe;
+mod parse_international_address;
+mod pdf_read;
+pub(crate) mod pinned_script;
+mod reconcile;
+mod standardise_contact;
 // Only its test reads it: the generated README sections are checked, not built.
 #[cfg(test)]
 mod reference;
 mod run_protocol;
+mod stata_write;
+mod statistics_read;
+mod store;
+mod table_cells;
+mod table_load;
 pub(crate) use run_protocol::RunProtocolConfig;
 #[cfg(test)]
 pub(crate) use run_protocol::test_run_hook;
@@ -149,7 +165,7 @@ pub struct OpContext<'a> {
     /// credential lookups read `secrets` (process env > explicit `--secrets-stdin` /
     /// `--secrets-file` > `dotenv:`), falling back to process env then `dotenv:` in tests.
     pub dotenv: &'a HashMap<String, String>,
-    /// Step timeout, if any — enforced by `run_process` (Inherit mode).
+    /// Step timeout, if any — enforced by `run_process`, in both output modes.
     pub timeout: Option<Duration>,
     /// The shared fetch cache, when the environment gives the run one. Ingress
     /// operators consult it so the same URL is transferred once however many
@@ -287,14 +303,50 @@ pub trait Operator: Sync {
         self.always_runs()
     }
 
+    /// Whether a step whose hashes all match has to run again for what `inputs` arc linked
+    /// into the run's folder `dir`, which neither its `with:` nor its reads show.
+    fn stale_for_inputs(
+        &self,
+        _with: &Value,
+        _dir: &Path,
+        _inputs: &indexmap::IndexMap<String, crate::manifest::InputSpec>,
+    ) -> bool {
+        false
+    }
+
     /// Additional staleness digest beyond `op` and serialized `with:`, resolved against `source_dir`.
     fn extra_config_hash(&self, _with: &Value, _source_dir: &Path) -> ExtraConfigHash {
         ExtraConfigHash::None
     }
 
+    /// One read-only `SELECT` giving what the step would write, for an operator that
+    /// writes a file or to another service, or `None` for one with no such query. It
+    /// reads only the step's own input tables, so it can run on a connection shut off
+    /// from files and the network; whatever it needs from the Protocol's folder `dir`
+    /// is read here and written into it.
+    fn preview_sql(&self, _with: &Value, _dir: &Path) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Whether the step publishes what it reads to somewhere other people read it, so a
     /// check on that data has to come before it. See `check::refuse_publish_before_error_check`.
     fn publishes(&self) -> bool {
+        false
+    }
+
+    /// Whether asking for the headers of a URL the step writes says if that output has
+    /// changed since. `false` for an address in a web app, whose headers say nothing
+    /// of the data behind it: the step then runs again on its inputs alone, the URLs it
+    /// reads included.
+    fn outputs_have_validators(&self) -> bool {
+        true
+    }
+
+    /// Whether the step leaves out the hidden files `pattern`, one of its own reads,
+    /// matches (see `drop_hidden_matches` in `src/runner.rs`), so a change to one of them
+    /// does not make the step stale. `pattern` is spelled as the asset graph names it,
+    /// in lower case.
+    fn skips_hidden_matches(&self, _with: &Value, _pattern: &str) -> bool {
         false
     }
 
@@ -341,25 +393,37 @@ static DLT: Dlt = Dlt;
 static UMAP_PROJECT: UmapProject = UmapProject;
 static TEXT_EMBED: TextEmbed = TextEmbed;
 static UV: Uv = Uv;
+static BUN: pinned_script::Bun = pinned_script::Bun;
+static UVR: pinned_script::Uvr = pinned_script::Uvr;
 static DUCKLAKE_PUBLISH: ducklake_publish::DucklakePublish = ducklake_publish::DucklakePublish;
 static DUCKLAKE_WRITE: ducklake_write::DucklakeWrite = ducklake_write::DucklakeWrite;
 static LAKE_DESCRIPTOR: lake_descriptor::LakeDescriptor = lake_descriptor::LakeDescriptor;
 static OPENDAL_FETCH: OpendalFetch = OpendalFetch;
+static OPENDAL_LIST: opendal_list::OpendalList = opendal_list::OpendalList;
+static OPENDAL_PUT: opendal_put::OpendalPut = opendal_put::OpendalPut;
 static RUN_PROTOCOL: run_protocol::RunProtocol = run_protocol::RunProtocol;
 static CONVERT_CHARSET: convert_charset::ConvertCharset = convert_charset::ConvertCharset;
 static ENCRYPT_COLUMN: encrypt_column::EncryptColumn = encrypt_column::EncryptColumn;
+static STATISTICS_READ: statistics_read::StatisticsRead = statistics_read::StatisticsRead;
+static PDF_READ: pdf_read::PdfRead = pdf_read::PdfRead;
+static EVTX_READ: evtx_read::EvtxRead = evtx_read::EvtxRead;
+static STANDARDISE_CONTACT: standardise_contact::StandardiseContact =
+    standardise_contact::StandardiseContact;
+static PARSE_INTERNATIONAL_ADDRESS: parse_international_address::ParseInternationalAddress =
+    parse_international_address::ParseInternationalAddress;
+static RECONCILE: reconcile::Reconcile = reconcile::Reconcile;
+static ARCHIVE_CREATE: archive_create::ArchiveCreate = archive_create::ArchiveCreate;
+static STATA_WRITE: stata_write::StataWrite = stata_write::StataWrite;
+static GOOGLE_SHEETS_WRITE: google_sheets_write::GoogleSheetsWrite =
+    google_sheets_write::GoogleSheetsWrite;
 
 /// The built-in operator catalog: every operator, in every build.
 ///
-/// A transport feature gates only an operator's `run`, never its name, version,
-/// `with:` config or the assets it declares, so a build without the transport still
-/// validates and describes a manifest that names the operator. The ureq-backed ops
-/// (`http_fetch`, `html_link_discover`, and the lake's `ducklake_write` and
-/// `lake_descriptor`) run only under `http-fetch` (enabled via `cli`; a
-/// `default-features = false` library consumer builds without ureq, see Cargo.toml),
-/// and `opendal_fetch` runs only under `opendal` (off by default to keep the single
-/// binary lean). Run without its feature, each fails naming the feature it needs:
-/// see [`transport_missing`].
+/// A cargo feature gates only an operator's `run`, never its name, version,
+/// `with:` config or the assets it declares, so a build without the feature still
+/// validates and describes a manifest that names the operator. Each operator that
+/// needs a feature names it in [`Operator::missing_feature`], and a run without that
+/// feature is refused, naming it (see [`refuse_unrunnable`]).
 fn catalog() -> Vec<&'static dyn Operator> {
     #[allow(unused_mut)]
     let mut ops: Vec<&'static dyn Operator> = vec![
@@ -376,24 +440,143 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &UMAP_PROJECT,
         &TEXT_EMBED,
         &UV,
+        &BUN,
+        &UVR,
         &DUCKLAKE_PUBLISH,
         &HTTP_FETCH,
         &HTML_LINK_DISCOVER,
         &DUCKLAKE_WRITE,
         &LAKE_DESCRIPTOR,
         &OPENDAL_FETCH,
+        &OPENDAL_LIST,
+        &OPENDAL_PUT,
         &RUN_PROTOCOL,
         &CONVERT_CHARSET,
         &ENCRYPT_COLUMN,
+        &STATISTICS_READ,
+        &PDF_READ,
+        &EVTX_READ,
+        &STANDARDISE_CONTACT,
+        &PARSE_INTERNATIONAL_ADDRESS,
+        &RECONCILE,
+        &ARCHIVE_CREATE,
+        &STATA_WRITE,
+        &GOOGLE_SHEETS_WRITE,
     ];
     // A test-only operator that requires the packs its `with:` names, so the run's pack
-    // handling can be tested end to end before a shipped operator needs a pack. Present
-    // only in a debug build, and only when the tests ask for it.
+    // handling can be tested end to end with small packs a test makes. Present only in a debug build, and only when the tests ask for it.
     #[cfg(debug_assertions)]
     if pack_probe::enabled() {
         ops.push(&pack_probe::PACK_PROBE);
     }
     ops
+}
+
+/// The JSON Schema of the `credential:` block the `opendal_*` operators take; `http` adds
+/// the type only `opendal_fetch` can use.
+fn store_credential_schema(http: bool) -> serde_json::Value {
+    use serde_json::json;
+
+    let text = |names: &[&str]| -> serde_json::Map<String, serde_json::Value> {
+        names
+            .iter()
+            .map(|name| (name.to_string(), json!({ "type": "string" })))
+            .collect()
+    };
+    let kind = |name: &str, settings: &[&str], env: &[&str], required: &[&str]| {
+        let mut properties = text(settings);
+        properties.insert(
+            "type".to_string(),
+            json!({ "type": "string", "enum": [name] }),
+        );
+        let mut slots = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": text(env)
+        });
+        if !required.is_empty() {
+            slots["required"] = json!(required);
+        }
+        properties.insert("env".to_string(), slots);
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": properties,
+            "required": ["type", "env"]
+        })
+    };
+    let keys = ["key_id", "secret"];
+    let mut kinds = vec![
+        kind(
+            "s3",
+            &["region", "endpoint"],
+            &["key_id", "secret", "session_token", "region", "endpoint"],
+            &keys,
+        ),
+        kind(
+            "r2",
+            &["region", "endpoint", "account_id"],
+            &["key_id", "secret", "account_id", "endpoint", "region"],
+            &keys,
+        ),
+        kind(
+            "gcs",
+            &["endpoint"],
+            &[
+                "key_id",
+                "secret",
+                "credential",
+                "credential_path",
+                "token",
+                "endpoint",
+            ],
+            &[],
+        ),
+        kind(
+            "azure",
+            &["endpoint", "account_name"],
+            &[
+                "connection_string",
+                "account_name",
+                "account_key",
+                "sas_token",
+                "endpoint",
+            ],
+            &[],
+        ),
+        kind(
+            "ftp",
+            &[],
+            &["username", "password"],
+            &["username", "password"],
+        ),
+        kind(
+            "sftp",
+            &["host_key"],
+            &[
+                "username",
+                "password",
+                "private_key",
+                "private_key_path",
+                "passphrase",
+            ],
+            &["username"],
+        ),
+        kind("webhdfs", &[], &["username", "token"], &[]),
+    ];
+    let mut description = "Explicit credential, naming the environment variables that hold it. Required for `r2://`, `azblob://` / `az://` / `azure://` and `sftp://` URLs. Optional elsewhere: `s3://` then uses the ambient AWS environment, and `ftp://` signs in as `anonymous`. Type `sftp` needs a username and one of a password, a private key's text (`private_key`) or the path of its file (`private_key_path`), and trusts a server whose key is in `~/.ssh/known_hosts` or is the `host_key` given, a fingerprint as `ssh-keygen -l` prints it (`SHA256:…`). Type `webhdfs` takes a username or a delegation `token`. FTP and `webhdfs://` send what they carry unencrypted.".to_string();
+    if http {
+        kinds.push(kind(
+            "http",
+            &["endpoint"],
+            &["token", "username", "password"],
+            &[],
+        ));
+        description.push_str(
+            " Credentialed http/https fetches refuse redirects and fail on 3xx responses.",
+        );
+    }
+    json!({ "type": "object", "description": description, "oneOf": kinds })
 }
 
 /// The error for an operator step this build cannot run, because it leaves out
@@ -511,18 +694,29 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         .map_or(op_ref, |(name, _)| name)
         .trim();
     match name {
-        "http_fetch" | "opendal_fetch" | "html_link_discover" | "dlt" => Some("acquire"),
-        "archive_extract" | "uv" | "convert_charset" | "encrypt_column" => Some("shape"),
-        "splink" | "ydf" | "statsforecast" | "surprise" | "umap_project" | "text_embed" => {
-            Some("model")
-        }
+        "http_fetch" | "opendal_fetch" | "opendal_list" | "html_link_discover" | "dlt"
+        | "statistics_read" | "pdf_read" | "evtx_read" => Some("acquire"),
+        "archive_extract"
+        | "uv"
+        | "bun"
+        | "uvr"
+        | "convert_charset"
+        | "encrypt_column"
+        | "standardise_contact"
+        | "parse_international_address" => Some("shape"),
+        "splink" | "ydf" | "statsforecast" | "surprise" | "umap_project" | "text_embed"
+        | "reconcile" => Some("model"),
         "parquet_export"
         | "datapackage_describe"
         | "finetype_validate"
         | "frictionless_validate"
         | "ducklake_write"
         | "ducklake_publish"
-        | "lake_descriptor" => Some("publish"),
+        | "opendal_put"
+        | "lake_descriptor"
+        | "archive_create"
+        | "stata_write"
+        | "google_sheets_write" => Some("publish"),
         _ => None,
     }
 }
@@ -574,6 +768,13 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             "description": "An environment-variable name string or an object `{ env, prefix?, suffix? }`."
         }
     });
+    let header_env_secrets_reconcile = json!({
+        "type": "object",
+        "description": "Secret-backed request headers, for a service that needs a key. Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`.",
+        "additionalProperties": {
+            "description": "An environment-variable name string or an object `{ env, prefix?, suffix? }`."
+        }
+    });
     let header_env_secrets_opendal = json!({
         "type": "object",
         "description": "Secret-backed request headers (http/https only). Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`. Credentialed http/https fetches refuse redirects and fail on 3xx responses.",
@@ -602,133 +803,47 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             }),
             &["input", "dest"],
         ),
-        "http_fetch" => object(
-            json!({
-                "url": { "type": "string", "description": "Source URL (http/https)." },
-                "out": { "type": "string", "description": "Destination path, relative to the protocol directory. Written atomically." },
-                "headers": str_headers,
-                "headers_env": header_env_secrets_http_fetch,
-                "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$", "description": "Pin the artifact's SHA-256. Pinned bytes are taken from the shared fetch cache without asking the origin, and a transfer that does not match is refused." }
-            }),
-            &["url", "out"],
-        ),
+        "http_fetch" => {
+            let mut schema = object(
+                json!({
+                    "url": { "type": "string", "description": "Source URL (http/https)." },
+                    "out": { "type": "string", "description": "Destination path, relative to the protocol directory. Written atomically." },
+                    "headers": str_headers,
+                    "headers_env": header_env_secrets_http_fetch,
+                    "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$", "description": "Pin the artifact's SHA-256. Pinned bytes are taken from the shared fetch cache without asking the origin, and a transfer that does not match is refused. The reply to any other method is checked against it too, but the request is always sent." },
+                    "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH"], "default": "GET", "description": "The request method. Any but `GET` sends the body, keeps the reply in `out` without the shared fetch cache, and fails if it is redirected." },
+                    "body": { "type": "string", "description": "The request body, sent as written: a JSON document, a form, or a SOAP or XML-RPC envelope. Say what it is with a `Content-Type` in `headers`. It is part of the Protocol, so keep secrets out of it; send them with `headers_env`. Not with `GET` or `body_file`." },
+                    "body_file": { "type": "string", "description": "A file whose bytes are the request body, relative to the protocol directory. Not with `GET` or `body`." }
+                }),
+                &["url", "out"],
+            );
+            schema["x-at-most-one-of"] = json!(["body", "body_file"]);
+            schema
+        }
         "opendal_fetch" => object(
             json!({
-                "from": { "type": "string", "description": "Scheme-dispatched source: https://host/key, s3://bucket/key, r2://bucket/key, gcs://bucket/key, azblob://container/key." },
+                "from": { "type": "string", "description": "Scheme-dispatched source: https://host/key, s3://bucket/key, r2://bucket/key, gcs://bucket/key, azblob://container/key, ftp://host/path, sftp://host/path, webhdfs://host/path (HDFS over HTTP) or swebhdfs://host/path (over HTTPS). A host may give a port. The path on a file server or HDFS is from its root folder, not the folder the user signs in to." },
                 "to": { "type": "string", "description": "Destination path, relative to the protocol directory. Written atomically." },
                 "headers": str_headers,
                 "headers_env": header_env_secrets_opendal,
-                "credential": {
-                    "type": "object",
-                    "description": "Explicit storage or HTTP credential referencing environment-variable names. Required at manifest load for `r2://` and `azblob://` / `az://` / `azure://` URLs; optional on `s3://` (keeps the ambient AWS environment fallback), `gcs://` / `gs://`, and `http://` / `https://`. Credentialed http/https fetches refuse redirects and fail on 3xx responses.",
-                    "oneOf": [
-                        {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": {
-                                "type": { "type": "string", "enum": ["s3"] },
-                                "region": { "type": "string" },
-                                "endpoint": { "type": "string" },
-                                "env": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "properties": {
-                                        "key_id": { "type": "string" },
-                                        "secret": { "type": "string" },
-                                        "session_token": { "type": "string" },
-                                        "region": { "type": "string" },
-                                        "endpoint": { "type": "string" }
-                                    },
-                                    "required": ["key_id", "secret"]
-                                }
-                            },
-                            "required": ["type", "env"]
-                        },
-                        {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": {
-                                "type": { "type": "string", "enum": ["r2"] },
-                                "region": { "type": "string" },
-                                "endpoint": { "type": "string" },
-                                "account_id": { "type": "string" },
-                                "env": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "properties": {
-                                        "key_id": { "type": "string" },
-                                        "secret": { "type": "string" },
-                                        "account_id": { "type": "string" },
-                                        "endpoint": { "type": "string" },
-                                        "region": { "type": "string" }
-                                    },
-                                    "required": ["key_id", "secret"]
-                                }
-                            },
-                            "required": ["type", "env"]
-                        },
-                        {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": {
-                                "type": { "type": "string", "enum": ["gcs"] },
-                                "endpoint": { "type": "string" },
-                                "env": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "properties": {
-                                        "key_id": { "type": "string" },
-                                        "secret": { "type": "string" },
-                                        "credential": { "type": "string" },
-                                        "credential_path": { "type": "string" },
-                                        "token": { "type": "string" },
-                                        "endpoint": { "type": "string" }
-                                    }
-                                }
-                            },
-                            "required": ["type", "env"]
-                        },
-                        {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": {
-                                "type": { "type": "string", "enum": ["azure"] },
-                                "endpoint": { "type": "string" },
-                                "account_name": { "type": "string" },
-                                "env": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "properties": {
-                                        "connection_string": { "type": "string" },
-                                        "account_name": { "type": "string" },
-                                        "account_key": { "type": "string" },
-                                        "sas_token": { "type": "string" },
-                                        "endpoint": { "type": "string" }
-                                    }
-                                }
-                            },
-                            "required": ["type", "env"]
-                        },
-                        {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": {
-                                "type": { "type": "string", "enum": ["http"] },
-                                "endpoint": { "type": "string" },
-                                "env": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "properties": {
-                                        "token": { "type": "string" },
-                                        "username": { "type": "string" },
-                                        "password": { "type": "string" }
-                                    }
-                                }
-                            },
-                            "required": ["type", "env"]
-                        }
-                    ]
-                }
+                "credential": store_credential_schema(true),
+            }),
+            &["from", "to"],
+        ),
+        "opendal_list" => object(
+            json!({
+                "from": { "type": "string", "examples": ["s3://example-bucket/raw/2026-"], "description": "Where to look, as `opendal_fetch` addresses a store. In a bucket, the path is the start of a key: `s3://bucket/raw/2026-` lists every key starting so, and a folder ends in `/`. On a file server or HDFS it is a folder. `http://` and `https://` have no listing." },
+                "to": { "type": "string", "description": "The Parquet file to write, relative to the protocol directory: one row per file, with its `uri`, `path`, `name`, `size` in bytes, `last_modified` and `etag`. A column the store does not report is null." },
+                "recursive": { "type": "boolean", "default": true, "description": "Whether to list the files in the folders below too." },
+                "credential": store_credential_schema(false)
+            }),
+            &["from", "to"],
+        ),
+        "opendal_put" => object(
+            json!({
+                "from": { "type": "string", "description": "The file to copy, relative to the protocol directory. It is sent byte for byte." },
+                "to": { "type": "string", "examples": ["s3://example-bucket/published/breweries.parquet"], "description": "Where to put it, as `opendal_fetch` addresses a store: a file, not a folder. A file already there is replaced, and missing folders are made. `http://` and `https://` cannot be written to." },
+                "credential": store_credential_schema(false)
             }),
             &["from", "to"],
         ),
@@ -744,15 +859,15 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         ),
         "archive_extract" => object(
             json!({
-                "archive": { "type": "string", "description": "Source .zip, relative to the protocol dir." },
+                "archive": { "type": "string", "description": "Source archive, relative to the protocol dir: zip, tar, gzipped tar or a single gzipped file, told apart by content." },
                 "members": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Explicit member names to extract (exact match). Supply this or `pattern`."
+                    "description": "Explicit member names to extract (exact match). Supply this or `pattern`. A gzipped file's one member is the archive's name without `.gz`."
                 },
                 "pattern": { "type": "string", "description": "Regex tested (unanchored) against each member name; matches are extracted. Supply this or `members`." },
                 "dest": { "type": "string", "description": "Destination directory, relative to the protocol dir." },
-                "dates": { "type": "string", "description": "Optional JSON file path, relative to the protocol dir, recording each extracted member's zip-recorded date (local YYYY-MM-DD with no time zone) as `{\"member\", \"date\"}` rows." },
+                "dates": { "type": "string", "description": "Optional JSON file path, relative to the protocol dir, recording each extracted member's date in the archive (YYYY-MM-DD: local with no time zone in a zip, UTC in a tar or gzip) as `{\"member\", \"date\"}` rows." },
                 "remove_stale": {
                     "type": "boolean",
                     "default": false,
@@ -975,6 +1090,29 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             }),
             &["script", "sha256", "reads", "produces"],
         ),
+        "bun" => object(
+            json!({
+                "script": { "type": "string", "pattern": "\\.(js|mjs|cjs|jsx|ts|mts|cts|tsx)$", "description": "The JavaScript or TypeScript file to run, relative to the protocol directory. The Protocol carries it; this operator never fetches one. Bun runs a copy of this one file, in a temporary directory, so an import of another file beside it is not found: bundle such a script into one file first." },
+                "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "The script's SHA-256, lowercase hex. Checked against the bytes on disk before Bun is started. Editing the script is therefore a manifest edit too; the refusal prints the digest it found." },
+                "deps": { "type": "array", "items": { "type": "string", "pattern": "^(@[A-Za-z0-9][A-Za-z0-9._-]*/)?[A-Za-z0-9][A-Za-z0-9._-]*@[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$" }, "description": "npm packages, each pinned `name@version`. A range, a tag or an address is refused at manifest load, since any of them can install different code later. The packages these need in turn are not pinned: list one here to fix the version the script imports. A package the script imports and this leaves out is not installed." },
+                "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments passed to the script, verbatim and in order." },
+                "reads": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step consumes. Required and non-empty — this is what puts the step in the asset graph, so a changed input marks it stale instead of being silently skipped. Names follow the same rule as a manifest `depends_on:`: a trailing separator is a directory, a glob metacharacter is a pattern." },
+                "produces": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step writes. Required and non-empty, so a step downstream of this one can go stale in turn." }
+            }),
+            &["script", "sha256", "reads", "produces"],
+        ),
+        "uvr" => object(
+            json!({
+                "script": { "type": "string", "description": "The R script to run, relative to the protocol directory. The Protocol carries it; this operator never fetches one. It is UTF-8 text with no `# /// script` header of its own, since `r` and `deps` take that header's place. R runs a copy of this one file, in a temporary directory, with the protocol directory as its working directory." },
+                "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "The script's SHA-256, lowercase hex. Checked against the bytes on disk before uvr is started. Editing the script is therefore a manifest edit too; the refusal prints the digest it found." },
+                "r": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$", "description": "The exact R version to run, such as `4.5.1`. uvr downloads it the first time, unless UVR_R_DOWNLOADS is `never`." },
+                "deps": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9.]*[A-Za-z0-9]==[0-9]+([.-][0-9]+)+$" }, "description": "CRAN packages, each pinned `package==version`. A range, a Bioconductor package or a git address is refused at manifest load. The packages these need in turn are not pinned: list one here to pin it. A package the script loads and this leaves out is not found, even when the machine has it. An older version may have to be compiled, which needs the machine's build tools." },
+                "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments passed to the script, verbatim and in order; `commandArgs(trailingOnly = TRUE)` reads them." },
+                "reads": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step consumes. Required and non-empty — this is what puts the step in the asset graph, so a changed input marks it stale instead of being silently skipped. Names follow the same rule as a manifest `depends_on:`: a trailing separator is a directory, a glob metacharacter is a pattern." },
+                "produces": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What the step writes. Required and non-empty, so a step downstream of this one can go stale in turn." }
+            }),
+            &["script", "sha256", "r", "reads", "produces"],
+        ),
         "ducklake_publish" => object(
             json!({
                 "file": { "type": "string", "description": "The built Parquet to publish, relative to the protocol directory. Declared as a read, so the step runs after whatever produces it and re-runs only when it was rebuilt. A byte-for-byte copy is registered, never the file itself: a build rewrites its output in place, and a registered file must never change." },
@@ -1110,6 +1248,46 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             }),
             &["protocol"],
         ),
+        "statistics_read" => object(
+            json!({
+                "path": { "type": "string", "description": "The data file, relative to the protocol dir. Its extension names its format: `.sas7bdat` or `.xpt` (SAS), `.sav`, `.zsav` or `.por` (SPSS), or `.dta` (Stata)." },
+                "output": { "type": "string", "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`)." },
+                "variables": { "type": "string", "description": "Optional second table with a row for each variable: its position, column name, label, format and value labels." },
+                "values": {
+                    "type": "string",
+                    "enum": ["codes", "labels"],
+                    "default": "codes",
+                    "description": "What a value with a label is loaded as: `codes` keeps the stored value and the column's type; `labels` loads the label, which makes the column text (`.sav`, `.zsav` and `.dta` only)."
+                }
+            }),
+            &["path", "output"],
+        ),
+        "pdf_read" => object(
+            json!({
+                "path": { "type": "string", "description": "The PDF, relative to the protocol dir." },
+                "output": { "type": "string", "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`)." },
+                "on_error": {
+                    "type": "string",
+                    "enum": ["fail", "skip"],
+                    "default": "fail",
+                    "description": "What to do with a page whose text cannot be read: `fail` the step, or `skip` it, leaving its `text` NULL and naming the page in the step's output."
+                }
+            }),
+            &["path", "output"],
+        ),
+        "evtx_read" => object(
+            json!({
+                "path": { "type": "string", "description": "The `.evtx` event log, relative to the protocol dir." },
+                "output": { "type": "string", "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`)." },
+                "on_error": {
+                    "type": "string",
+                    "enum": ["fail", "skip"],
+                    "default": "fail",
+                    "description": "What to do with a part of the log that cannot be read: `fail` the step, or `skip` it, counting the parts left out in the step's output."
+                }
+            }),
+            &["path", "output"],
+        ),
         "convert_charset" => object(
             json!({
                 "input": {
@@ -1192,6 +1370,150 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 }
             }),
             &["input", "output", "column", "key_env"],
+        ),
+        "standardise_contact" => object(
+            json!({
+                "input": {
+                    "type": "string",
+                    "description": "Source table or view in the pipeline database (`table` or `schema.table`)."
+                },
+                "output": {
+                    "type": "string",
+                    "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`; must name a different table from `input`)."
+                },
+                "name_column": {
+                    "type": "string",
+                    "description": "Column of `input` holding people's names. Give this, `phone_column` or both."
+                },
+                "phone_column": {
+                    "type": "string",
+                    "description": "Column of `input` holding phone numbers. Give this, `name_column` or both."
+                },
+                "phone_region": {
+                    "type": "string",
+                    "enum": standardise_contact::PHONE_REGIONS,
+                    "description": "Country a phone number written without `+` and a country code is read in, as a two-letter ISO 3166-1 code such as `AU`. Omitted, only numbers in international form can be read, and any other is marked not valid."
+                },
+                "name_prefix": {
+                    "type": "string",
+                    "default": "name_",
+                    "description": "Text put before the name columns `title`, `given`, `middle`, `family`, `suffix` and `full`. A name already in `input` is refused."
+                },
+                "phone_prefix": {
+                    "type": "string",
+                    "default": "phone_",
+                    "description": "Text put before the phone columns `e164`, `national`, `extension`, `region` and `valid`. A name already in `input` is refused."
+                }
+            }),
+            &["input", "output"],
+        ),
+        "parse_international_address" => object(
+            json!({
+                "input": {
+                    "type": "string",
+                    "description": "Source table or view in the pipeline database (`table` or `schema.table`)."
+                },
+                "output": {
+                    "type": "string",
+                    "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`; must name a different table from `input`)."
+                },
+                "column": {
+                    "type": "string",
+                    "description": "Column of `input` holding addresses, each written on one line."
+                },
+                "prefix": {
+                    "type": "string",
+                    "default": "address_",
+                    "description": "Text put before each new column's name: `house`, `category`, `near`, `house_number`, `road`, `unit`, `level`, `staircase`, `entrance`, `po_box`, `postcode`, `suburb`, `city_district`, `city`, `island`, `state_district`, `state`, `country_region`, `country` and `world_region`. A name already in `input` is refused."
+                }
+            }),
+            &["input", "output", "column"],
+        ),
+        "reconcile" => object(
+            json!({
+                "input": {
+                    "type": "string",
+                    "description": "Source table or view in the pipeline database (`table` or `schema.table`)."
+                },
+                "output": {
+                    "type": "string",
+                    "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`; must name a different table from `input`)."
+                },
+                "column": {
+                    "type": "string",
+                    "description": "Column of `input` whose values are matched. Each distinct value is sent to `service` once, with the spaces around it removed."
+                },
+                "service": {
+                    "type": "string",
+                    "pattern": "^https?://",
+                    "description": "Address of a service that answers the reconciliation API, such as `https://wikidata-reconciliation.wmcloud.org/en/api`. It receives the column's values. A redirect is refused, not followed."
+                },
+                "threshold": {
+                    "type": "number",
+                    "description": "Lowest score at which the best candidate counts as `matched`. Each service sets its own scale, often 0 to 100, so this has no default."
+                },
+                "candidates": {
+                    "type": "string",
+                    "description": "Optional table (`table` or `schema.table`) the best `limit` candidates for each value are written to: `value`, `rank`, `id`, `name`, `description`, `types`, `score` and `service_match`."
+                },
+                "type": {
+                    "type": "string",
+                    "description": "Optional id of the entity type to limit candidates to, as the service names it (`Q43229` is an organisation in Wikidata)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 5,
+                    "description": "Most candidates kept for each value. At least two are asked for, so that a tie for the best is seen."
+                },
+                "batch_size": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 10,
+                    "description": "Values sent in one request. Lower it for a service that refuses large batches."
+                },
+                "prefix": {
+                    "type": "string",
+                    "default": "match_",
+                    "description": "Text put before the columns `status`, `id`, `name` and `score`. A name already in `input` is refused."
+                },
+                "headers": str_headers,
+                "headers_env": header_env_secrets_reconcile
+            }),
+            &["input", "output", "column", "service", "threshold"],
+        ),
+        "archive_create" => object(
+            json!({
+                "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string" },
+                    "description": "Files to pack, each a path or a pattern (`*`, `?`, `[a-z]`, and `**` for any depth of folders), relative to the protocol dir. A pattern passes over hidden files and folders, whose names start with `.`, unless it names one itself, and one that matches no file fails the step."
+                },
+                "dest": { "type": "string", "x-kind": "output_path", "pattern": "\\.(zip|tar|tar\\.gz|tgz)$", "description": "Archive to write, relative to the protocol dir. Its ending picks the format: `.zip`, `.tar`, `.tar.gz` or `.tgz`." },
+                "relative_to": { "type": "string", "description": "Folder the names inside the archive start from, which every file must be under. Omit for the protocol dir, so `build/a.csv` is packed as `build/a.csv`." }
+            }),
+            &["files", "dest"],
+        ),
+        "stata_write" => object(
+            json!({
+                "input": { "type": "string", "description": "Table or view in the pipeline database (`table` or `schema.table`). Column names must be ones Stata allows: up to 32 letters, digits and `_`, not starting with a digit." },
+                "dest": { "type": "string", "x-kind": "output_path", "pattern": "\\.dta$", "description": "Stata file to write, ending in `.dta`, relative to the protocol dir." }
+            }),
+            &["input", "dest"],
+        ),
+        "google_sheets_write" => object(
+            json!({
+                "input": { "type": "string", "description": "Table or view in the pipeline database (`table` or `schema.table`)." },
+                "spreadsheet": { "type": "string", "description": "The spreadsheet's id, or its address in the browser. It must exist, and be shared with the service account when the credential is a service account's key." },
+                "sheet": { "type": "string", "description": "Name of the sheet (tab) to write. Everything it holds is replaced; its formatting is kept, apart from date columns, which are set to show dates. It is added when the spreadsheet has none of that name." },
+                "credentials_env": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                    "description": "Environment variable holding the credential, supplied through local secrets management and never stored in `arcform.yaml`: a Google service account's JSON key, or an OAuth access token for the Sheets API, which lasts about an hour."
+                }
+            }),
+            &["input", "spreadsheet", "sheet", "credentials_env"],
         ),
         _ => return None,
     };
@@ -1326,6 +1648,17 @@ pub(crate) fn check_with_full(
     }
 }
 
+/// The query [`Operator::preview_sql`] gives for a step of `op_ref`, whose `with`
+/// must pass [`check_with_full`].
+pub(crate) fn preview_sql(op_ref: &str, with: &Json, dir: &Path) -> Result<Option<String>> {
+    let checked = check_with_full(op_ref, with)?;
+    if !checked.valid {
+        let faults: Vec<String> = checked.faults.into_iter().map(|f| f.message).collect();
+        return Err(Error::ManifestValidation(faults.join("; ")));
+    }
+    resolve(op_ref)?.preview_sql(&serde_yaml::to_value(with)?, dir)
+}
+
 /// The keywords [`check_against`] reads, and the ones a schema carries that
 /// say nothing about the value's shape.
 #[cfg(test)]
@@ -1349,6 +1682,7 @@ const IGNORED_KEYWORDS: &[&str] = &[
     "title",
     "description",
     "default",
+    "examples",
     "x-at-most",
     "x-at-most-one-of",
     "x-ends",
@@ -1563,6 +1897,26 @@ pub(crate) struct Wraps {
     pub(crate) use_: &'static str,
 }
 
+/// What the `opendal_*` operators reach a store through.
+const OPENDAL: Wraps = Wraps {
+    id: "opendal",
+    name: "Apache OpenDAL",
+    url: "https://opendal.apache.org",
+    use_: "Reaches the storage service its address names, such as S3, Azure or HDFS.",
+};
+const RUSSH: Wraps = Wraps {
+    id: "russh",
+    name: "russh",
+    url: "https://github.com/Eugeny/russh",
+    use_: "The SSH client that carries SFTP.",
+};
+const SUPPAFTP: Wraps = Wraps {
+    id: "suppaftp",
+    name: "suppaftp",
+    url: "https://github.com/veeso/suppaftp",
+    use_: "The FTP client that sends a file to an FTP server or fetches one.",
+};
+
 /// What an operator's description says beyond its `with:` schema: one sentence
 /// saying what it does, the projects it stands on (none when arc does the work
 /// itself), an example step as manifest YAML, and the keys its step reads and
@@ -1665,7 +2019,7 @@ const DESCRIBED: &[Described] = &[
         name: "http_fetch",
         stage: crate::words::Stage::Connect,
         explorer_facing: true,
-        summary: "Downloads the file at one HTTP or HTTPS address.",
+        summary: "Downloads the file at one HTTP or HTTPS address, or sends a request with a body and keeps the reply.",
         wraps: &[Wraps {
             id: "ureq",
             name: "ureq",
@@ -1678,7 +2032,11 @@ const DESCRIBED: &[Described] = &[
     url: https://openlake.meridian.online/sec/company_tickers_exchange.parquet
     out: raw/company_tickers_exchange.parquet
 "#,
-        reads: &[],
+        reads: &[role(
+            "body_file",
+            "file",
+            "The file sent as the request body, relative to the protocol directory.",
+        )],
         writes: &[role(
             "out",
             "file",
@@ -1690,13 +2048,8 @@ const DESCRIBED: &[Described] = &[
         name: "opendal_fetch",
         stage: crate::words::Stage::Connect,
         explorer_facing: true,
-        summary: "Copies one object from a storage backend, such as S3 or HTTPS, to a file.",
-        wraps: &[Wraps {
-            id: "opendal",
-            name: "Apache OpenDAL",
-            url: "https://opendal.apache.org",
-            use_: "Reads the object through the storage service its address names, such as S3 or HTTP.",
-        }],
+        summary: "Copies one file from a storage service, a file server, HDFS or an HTTPS address.",
+        wraps: &[OPENDAL, RUSSH, SUPPAFTP],
         example: r#"- name: fetch_breweries
   op: opendal_fetch@1
   with:
@@ -1710,6 +2063,46 @@ const DESCRIBED: &[Described] = &[
             "The file the object is written to, relative to the protocol directory.",
         )],
         sources: &["from"],
+    },
+    Described {
+        name: "opendal_list",
+        stage: crate::words::Stage::Connect,
+        explorer_facing: true,
+        summary: "Lists the files a storage service, file server or HDFS holds, one row each, with their size and date.",
+        wraps: &[OPENDAL, RUSSH],
+        example: r#"- name: list_deliveries
+  op: opendal_list@1
+  with:
+    from: s3://example-bucket/raw/
+    to: raw/deliveries.parquet
+"#,
+        reads: &[],
+        writes: &[role(
+            "to",
+            "file",
+            "The Parquet file with a row per stored file, relative to the protocol directory, whose columns are `uri`, `path`, `name`, `size` in bytes, `last_modified` and `etag`, the last three null where the store does not give them.",
+        )],
+        sources: &["from"],
+    },
+    Described {
+        name: "opendal_put",
+        stage: crate::words::Stage::Publish,
+        explorer_facing: true,
+        summary: "Copies a file, as it is, to a storage service, a file server or HDFS.",
+        wraps: &[OPENDAL, RUSSH, SUPPAFTP],
+        example: r#"- name: send_breweries
+  op: opendal_put@1
+  with:
+    from: build/breweries.parquet
+    to: s3://example-bucket/published/breweries.parquet
+"#,
+        reads: &[role(
+            "from",
+            "file",
+            "The file to copy, relative to the protocol directory.",
+        )],
+        writes: &[],
+        sources: &[],
     },
     Described {
         name: "html_link_discover",
@@ -1749,13 +2142,27 @@ const DESCRIBED: &[Described] = &[
         name: "archive_extract",
         stage: crate::words::Stage::Connect,
         explorer_facing: true,
-        summary: "Extracts members of a zip archive into a directory.",
-        wraps: &[Wraps {
-            id: "zip",
-            name: "zip",
-            url: "https://github.com/zip-rs/zip2",
-            use_: "Reads the zip archive and inflates the members the step names or matches.",
-        }],
+        summary: "Extracts members of a zip, tar or gzip archive into a directory.",
+        wraps: &[
+            Wraps {
+                id: "zip",
+                name: "zip",
+                url: "https://github.com/zip-rs/zip2",
+                use_: "Reads a zip archive and inflates the members the step names or matches.",
+            },
+            Wraps {
+                id: "tar",
+                name: "tar",
+                url: "https://github.com/alexcrichton/tar-rs",
+                use_: "Reads a tar archive's files; its links and devices are passed over.",
+            },
+            Wraps {
+                id: "flate2",
+                name: "flate2",
+                url: "https://github.com/rust-lang/flate2-rs",
+                use_: "Inflates a gzipped tar or a single gzipped file.",
+            },
+        ],
         example: r#"- name: unzip
   op: archive_extract@1
   with:
@@ -1766,7 +2173,7 @@ const DESCRIBED: &[Described] = &[
         reads: &[role(
             "archive",
             "file",
-            "The zip archive to extract, relative to the protocol directory.",
+            "The archive to extract, relative to the protocol directory.",
         )],
         writes: &[
             role(
@@ -1777,7 +2184,7 @@ const DESCRIBED: &[Described] = &[
             role(
                 "dates",
                 "file",
-                "Optional JSON file recording each extracted member's zip-recorded date (local `YYYY-MM-DD`, no time zone) as `{\"member\", \"date\"}` rows for a `sql:` step to read.",
+                "Optional JSON file recording each extracted member's date in the archive (`YYYY-MM-DD`: local with no time zone in a zip, UTC in a tar or gzip) as `{\"member\", \"date\"}` rows for a `sql:` step to read.",
             ),
         ],
         sources: &[],
@@ -2288,6 +2695,71 @@ const DESCRIBED: &[Described] = &[
         sources: &[],
     },
     Described {
+        name: "bun",
+        stage: crate::words::Stage::Shape,
+        explorer_facing: true,
+        summary: "Runs a JavaScript or TypeScript file pinned by its digest with Bun.",
+        wraps: &[Wraps {
+            id: "bun",
+            name: "Bun",
+            url: "https://bun.com/docs",
+            use_: "Installs the pinned npm packages and runs the script with them.",
+        }],
+        example: r#"- name: summarise
+  op: bun@1
+  with:
+    script: scripts/summarise.ts
+    sha256: 9f2c4e8b1a7d3f6e0c5b8a2d4f1e7c9b3a6d0f8e2c5b7a1d4f9e3c6b0a8d2f5e
+    deps: ["d3-array@3.2.4"]
+    reads: [build/breweries.json]
+    produces: [build/summary.json]
+"#,
+        reads: &[role(
+            "reads",
+            "any",
+            "What the script consumes, each name's kind read from how it is written.",
+        )],
+        writes: &[role(
+            "produces",
+            "any",
+            "What the script writes, each name's kind read from how it is written.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "uvr",
+        stage: crate::words::Stage::Shape,
+        explorer_facing: true,
+        summary: "Runs an R script pinned by its digest with uvr.",
+        wraps: &[Wraps {
+            id: "uvr",
+            name: "uvr",
+            url: "https://github.com/nbafrank/uvr",
+            use_: "Installs the pinned R and CRAN packages, and runs the script with them as a separate program.",
+        }],
+        example: r#"- name: summarise
+  op: uvr@1
+  with:
+    script: scripts/summarise.R
+    sha256: 9f2c4e8b1a7d3f6e0c5b8a2d4f1e7c9b3a6d0f8e2c5b7a1d4f9e3c6b0a8d2f5e
+    r: "4.5.1"
+    deps: ["jsonlite==2.0.0"]
+    reads: [build/breweries.json]
+    produces: [build/summary.json]
+"#,
+        reads: &[role(
+            "reads",
+            "any",
+            "What the script consumes, each name's kind read from how it is written.",
+        )],
+        writes: &[role(
+            "produces",
+            "any",
+            "What the script writes, each name's kind read from how it is written.",
+        )],
+        sources: &[],
+    },
+    Described {
         name: "ducklake_publish",
         stage: crate::words::Stage::Publish,
         explorer_facing: true,
@@ -2539,6 +3011,414 @@ const DESCRIBED: &[Described] = &[
             "output",
             "table",
             "The table written in the pipeline's database with the encrypted or decrypted column.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "statistics_read",
+        stage: crate::words::Stage::Connect,
+        explorer_facing: true,
+        summary: "Reads a SAS, SPSS or Stata data file into a table, with its variables' labels and formats as a second table when asked.",
+        wraps: &[
+            Wraps {
+                id: "polars-readstat-rs",
+                name: "polars-readstat-rs",
+                url: "https://github.com/jrothbaum/polars_readstat",
+                use_: "Reads the rows, labels and formats of `.sas7bdat`, `.xpt`, `.sav`, `.zsav`, `.por` and `.dta` files.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Holds the tables written, all of them replaced in one transaction.",
+            },
+        ],
+        example: r#"- name: load_survey
+  op: statistics_read@1
+  with:
+    path: raw/survey.sav
+    output: survey
+    variables: survey_variables
+    values: labels
+"#,
+        reads: &[role(
+            "path",
+            "file",
+            "The SAS, SPSS or Stata data file, its format told by its extension.",
+        )],
+        writes: &[
+            role(
+                "output",
+                "table",
+                "The table written in the pipeline's database, a row for each case and a column for each variable.",
+            ),
+            role(
+                "variables",
+                "table",
+                "Optional table with a row for each variable: `position`, `column_name`, `label`, `format` and `value_labels`, a JSON object from each code to its label.",
+            ),
+        ],
+        sources: &[],
+    },
+    Described {
+        name: "pdf_read",
+        stage: crate::words::Stage::Connect,
+        explorer_facing: true,
+        summary: "Reads the text of a PDF into a table, a row for each page with the document's title, author and dates beside it.",
+        wraps: &[
+            Wraps {
+                id: "pdf-extract",
+                name: "pdf-extract",
+                url: "https://github.com/jrmuizel/pdf-extract",
+                use_: "Turns each page's drawing instructions into plain text.",
+            },
+            Wraps {
+                id: "lopdf",
+                name: "lopdf",
+                url: "https://github.com/J-F-Liu/lopdf",
+                use_: "Opens the document and reads its pages and metadata.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Holds the table written, replaced in one transaction.",
+            },
+        ],
+        example: r#"- name: report_pages
+  op: pdf_read@1
+  with:
+    path: raw/annual-report.pdf
+    output: report_pages
+"#,
+        reads: &[role(
+            "path",
+            "file",
+            "The PDF, which must open without a password.",
+        )],
+        writes: &[role(
+            "output",
+            "table",
+            "The table written in the pipeline's database: `page` (from 1), `text`, `page_count`, `title`, `author`, `subject`, `keywords`, `creator`, `producer`, `created_at` and `modified_at` (UTC), with empty `text` for a page with no text layer, such as a scan.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "evtx_read",
+        stage: crate::words::Stage::Connect,
+        explorer_facing: true,
+        summary: "Reads a Windows event log into a table, a row for each event.",
+        wraps: &[
+            Wraps {
+                id: "evtx",
+                name: "evtx",
+                url: "https://github.com/omerbenamram/evtx",
+                use_: "Parses the log's binary records.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Holds the table written, replaced in one transaction.",
+            },
+        ],
+        example: r#"- name: security_events
+  op: evtx_read@1
+  with:
+    path: raw/Security.evtx
+    output: security_events
+"#,
+        reads: &[role("path", "file", "The Windows event log.")],
+        writes: &[role(
+            "output",
+            "table",
+            "The table written in the pipeline's database: `record_id`, `logged_at` (UTC), `event_id`, `level`, `provider`, `channel`, `computer` and `event`, the whole event as JSON.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "standardise_contact",
+        stage: crate::words::Stage::Shape,
+        explorer_facing: true,
+        summary: "Splits people's names into their parts and writes phone numbers in one form, marking each number valid or not.",
+        wraps: &[
+            Wraps {
+                id: "human-name",
+                name: "human_name",
+                url: "https://github.com/djudd/human-name",
+                use_: "Splits a person's name into its parts, whatever its order and capitals.",
+            },
+            Wraps {
+                id: "phonenumber",
+                name: "phonenumber",
+                url: "https://github.com/whisperfish/rust-phonenumber",
+                use_: "Reads and writes phone numbers by each country's numbering plan, from libphonenumber's data.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Reads the source table and writes it with the new columns inside a single transaction.",
+            },
+        ],
+        example: r#"- name: tidy_contacts
+  op: standardise_contact@1
+  with:
+    input: contacts
+    output: contacts_tidy
+    name_column: full_name
+    phone_column: phone
+    phone_region: AU
+"#,
+        reads: &[
+            role(
+                "input",
+                "table",
+                "The table or view in the pipeline's database holding names, phone numbers or both.",
+            ),
+            column_of(
+                "name_column",
+                "input",
+                "The column of `input` holding people's names.",
+            ),
+            column_of(
+                "phone_column",
+                "input",
+                "The column of `input` holding phone numbers.",
+            ),
+        ],
+        writes: &[role(
+            "output",
+            "table",
+            "The table written in the pipeline's database: every column of `input`, then the parts of each name and phone number.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "parse_international_address",
+        stage: crate::words::Stage::Shape,
+        explorer_facing: true,
+        summary: "Splits addresses from any country into house number, road, city, postcode and other parts with libpostal.",
+        wraps: &[
+            Wraps {
+                id: "libpostal",
+                name: "libpostal",
+                url: "https://github.com/openvenues/libpostal",
+                use_: "Labels each part of an address with a model trained on OpenStreetMap and OpenAddresses data, downloaded once for the machine.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Reads the source table and writes it with the new columns inside a single transaction.",
+            },
+        ],
+        example: r#"- name: split_addresses
+  op: parse_international_address@1
+  with:
+    input: suppliers
+    output: suppliers_addressed
+    column: address
+"#,
+        reads: &[
+            role(
+                "input",
+                "table",
+                "The table or view in the pipeline's database holding the addresses.",
+            ),
+            column_of(
+                "column",
+                "input",
+                "The column of `input` holding addresses, each written on one line.",
+            ),
+        ],
+        writes: &[role(
+            "output",
+            "table",
+            "The table written in the pipeline's database: every column of `input`, then one column for each part of an address.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "reconcile",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Matches a column's values to entities held by a reference service, keeping the best match, its score and whether it needs review.",
+        wraps: &[
+            Wraps {
+                id: "reconciliation-api",
+                name: "Reconciliation Service API",
+                url: "https://www.w3.org/community/reports/reconciliation/CG-FINAL-specs-0.2-20230410/",
+                use_: "The interface each batch of values is sent to, which OpenRefine, Wikidata and other services share.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Reads the source table and writes it with the new columns inside a single transaction.",
+            },
+        ],
+        example: r#"- name: match_banks
+  op: reconcile@1
+  with:
+    input: banks
+    output: banks_matched
+    candidates: bank_candidates
+    column: bank_name
+    service: https://wikidata-reconciliation.wmcloud.org/en/api
+    type: Q43229
+    threshold: 90
+"#,
+        reads: &[
+            role(
+                "input",
+                "table",
+                "The table or view in the pipeline's database holding the values to match.",
+            ),
+            column_of(
+                "column",
+                "input",
+                "The column of `input` whose values are matched.",
+            ),
+        ],
+        writes: &[
+            role(
+                "output",
+                "table",
+                "The table written in the pipeline's database: every column of `input`, then the best match's id, name and score, and its status: `matched`, `review` or `none`.",
+            ),
+            role(
+                "candidates",
+                "table",
+                "The table the best `limit` candidates for each value are written to, ranked.",
+            ),
+        ],
+        sources: &["service"],
+    },
+    Described {
+        name: "archive_create",
+        stage: crate::words::Stage::Publish,
+        explorer_facing: true,
+        summary: "Packs named or matched files into a zip, tar or gzipped tar archive.",
+        wraps: &[
+            Wraps {
+                id: "zip",
+                name: "zip",
+                url: "https://github.com/zip-rs/zip2",
+                use_: "Writes a zip archive, each file deflated.",
+            },
+            Wraps {
+                id: "tar",
+                name: "tar",
+                url: "https://github.com/alexcrichton/tar-rs",
+                use_: "Writes a tar archive.",
+            },
+            Wraps {
+                id: "flate2",
+                name: "flate2",
+                url: "https://github.com/rust-lang/flate2-rs",
+                use_: "Gzips a tar archive.",
+            },
+        ],
+        example: r#"- name: pack_extracts
+  op: archive_create@1
+  with:
+    files:
+      - build/extracts/*.csv
+      - README.md
+    dest: build/extracts.zip
+"#,
+        reads: &[role(
+            "files",
+            "file",
+            "The files to pack, each named or matched by a pattern, relative to the protocol directory.",
+        )],
+        writes: &[role(
+            "dest",
+            "file",
+            "The archive written, byte for byte the same whenever the files are.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "stata_write",
+        stage: crate::words::Stage::Publish,
+        explorer_facing: true,
+        summary: "Writes a table to a Stata data file.",
+        wraps: &[
+            Wraps {
+                id: "polars-readstat-rs",
+                name: "polars-readstat-rs",
+                url: "https://github.com/jrothbaum/polars_readstat",
+                use_: "Writes the file, in the format Stata 14 and later read.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Reads the table.",
+            },
+        ],
+        example: r#"- name: export_survey
+  op: stata_write@1
+  with:
+    input: survey_clean
+    dest: build/survey.dta
+"#,
+        reads: &[role(
+            "input",
+            "table",
+            "The table or view in the pipeline's database to write, each of whose columns must have a name and type Stata can hold.",
+        )],
+        writes: &[role(
+            "dest",
+            "file",
+            "The Stata file, where missing text becomes empty text, a boolean 0 or 1, and a timestamp is kept to the millisecond, in UTC when it has a time zone.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "google_sheets_write",
+        stage: crate::words::Stage::Publish,
+        explorer_facing: true,
+        summary: "Replaces what a sheet of a Google Sheets spreadsheet holds with a table.",
+        wraps: &[
+            Wraps {
+                id: "google-sheets",
+                name: "Google Sheets API",
+                url: "https://developers.google.com/workspace/sheets/api",
+                use_: "Holds the spreadsheet, and takes the table's cells.",
+            },
+            Wraps {
+                id: "ureq",
+                name: "ureq",
+                url: "https://github.com/algesten/ureq",
+                use_: "The HTTP client that sends the cells.",
+            },
+            Wraps {
+                id: "ring",
+                name: "ring",
+                url: "https://github.com/briansmith/ring",
+                use_: "Signs a service account's request for an access token.",
+            },
+        ],
+        example: r#"- name: share_totals
+  op: google_sheets_write@1
+  with:
+    input: monthly_totals
+    spreadsheet: https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/edit
+    sheet: Totals
+    credentials_env: GOOGLE_SHEETS_KEY
+"#,
+        reads: &[role(
+            "input",
+            "table",
+            "The table or view in the pipeline's database to write.",
+        )],
+        writes: &[role(
+            "spreadsheet",
+            "remote",
+            "The spreadsheet holding the sheet that is replaced, as its id or its address in the browser.",
         )],
         sources: &[],
     },
@@ -3239,6 +4119,8 @@ mod with_schema_tests {
             "parquet_export" => configuration_fields::<ParquetExportConfig>(),
             "http_fetch" => configuration_fields::<HttpFetchConfig>(),
             "opendal_fetch" => configuration_fields::<OpendalFetchConfig>(),
+            "opendal_list" => configuration_fields::<opendal_list::OpendalListConfig>(),
+            "opendal_put" => configuration_fields::<opendal_put::OpendalPutConfig>(),
             "html_link_discover" => configuration_fields::<HtmlLinkDiscoverConfig>(),
             "archive_extract" => configuration_fields::<ArchiveExtractConfig>(),
             "datapackage_describe" => configuration_fields::<DatapackageDescribeConfig>(),
@@ -3252,12 +4134,29 @@ mod with_schema_tests {
             "umap_project" => configuration_fields::<UmapProjectConfig>(),
             "text_embed" => configuration_fields::<TextEmbedConfig>(),
             "uv" => configuration_fields::<UvConfig>(),
+            "bun" => configuration_fields::<pinned_script::BunConfig>(),
+            "uvr" => configuration_fields::<pinned_script::UvrConfig>(),
             "ducklake_publish" => configuration_fields::<ducklake_publish::DucklakePublishConfig>(),
             "ducklake_write" => configuration_fields::<ducklake_write::DucklakeWriteConfig>(),
             "lake_descriptor" => configuration_fields::<lake_descriptor::LakeDescriptorConfig>(),
             "run_protocol" => configuration_fields::<run_protocol::RunProtocolConfig>(),
             "convert_charset" => configuration_fields::<convert_charset::ConvertCharsetConfig>(),
             "encrypt_column" => configuration_fields::<encrypt_column::EncryptColumnConfig>(),
+            "statistics_read" => configuration_fields::<statistics_read::StatisticsReadConfig>(),
+            "pdf_read" => configuration_fields::<pdf_read::PdfReadConfig>(),
+            "evtx_read" => configuration_fields::<evtx_read::EvtxReadConfig>(),
+            "standardise_contact" => {
+                configuration_fields::<standardise_contact::StandardiseContactConfig>()
+            }
+            "parse_international_address" => configuration_fields::<
+                parse_international_address::ParseInternationalAddressConfig,
+            >(),
+            "reconcile" => configuration_fields::<reconcile::ReconcileConfig>(),
+            "archive_create" => configuration_fields::<archive_create::ArchiveCreateConfig>(),
+            "stata_write" => configuration_fields::<stata_write::StataWriteConfig>(),
+            "google_sheets_write" => {
+                configuration_fields::<google_sheets_write::GoogleSheetsWriteConfig>()
+            }
             other => panic!(
                 "operator `{other}` is in the catalogue, but configuration_fields_of does \
                  not name its configuration struct — add it there"
@@ -3496,6 +4395,12 @@ mod with_schema_tests {
                 .cloned()
                 .expect("an empty enum admits nothing");
         }
+        // An address whose rules only the operator's own configuration states. A pattern
+        // would have the schema check refuse a bad one first, and quote it back with any
+        // password it holds.
+        if let Some(example) = prop["examples"].get(0) {
+            return example.clone();
+        }
         match prop["type"].as_str() {
             Some("string") => {
                 let candidates = [
@@ -3506,6 +4411,12 @@ mod with_schema_tests {
                     "https://probe.example/".to_string(),
                     format!("probe.{key}"),
                     format!("./probe_{key}"),
+                    format!("probe_{key}.zip"),
+                    format!("probe_{key}.dta"),
+                    format!("probe_{key}.ts"),
+                    format!("probe_{key}@1.0.0"),
+                    format!("probe.{}==1.0", key.replace('_', ".")),
+                    "4.5.1".to_string(),
                 ];
                 let Some(pattern) = prop["pattern"].as_str() else {
                     return json!(candidates[0]);
@@ -4066,6 +4977,20 @@ mod with_schema_tests {
         assert!(faults.is_empty(), "{faults:?}");
     }
 
+    /// Without its output probed, a step passes over a change someone else made there, so
+    /// the one operator that goes without is named.
+    #[test]
+    fn only_a_google_sheet_is_an_address_whose_headers_say_nothing() {
+        for op in catalog() {
+            assert_eq!(
+                op.outputs_have_validators(),
+                op.name() != "google_sheets_write",
+                "{}",
+                op.name()
+            );
+        }
+    }
+
     /// Every name `assets()` records comes from a key the description lists in the
     /// same direction, with the kind the role states or any kind for `any`; and every
     /// role other than a column is one `assets()` records from when it is set. Read on
@@ -4073,7 +4998,8 @@ mod with_schema_tests {
     /// load admits, so each optional role is read set and unset, and `archive_extract`
     /// with `members` and with `pattern`. A file recorded under the directory a
     /// `directory` role names counts as that role: `archive_extract`'s `dest` with
-    /// `members` set.
+    /// `members` set. A sheet counts as the spreadsheet a `remote` role names:
+    /// `google_sheets_write`'s `spreadsheet`.
     #[test]
     fn every_operators_roles_are_the_keys_its_assets_record_from() {
         let mut faults = Vec::new();
@@ -4118,6 +5044,9 @@ mod with_schema_tests {
                                             "{}/",
                                             value.trim_end_matches('/')
                                         )))
+                                    || (role_kind == "remote"
+                                        && kind == "remote"
+                                        && name.contains(&format!("/{value}/edit#")))
                             }
                             Json::Array(values) => kind_holds && values.iter().any(|v| v == name),
                             Json::Object(map) => kind_holds && map.values().any(|v| v == name),
@@ -5811,6 +6740,8 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "parquet_export" => read_as::<ParquetExportConfig>(with),
             "http_fetch" => read_as::<HttpFetchConfig>(with),
             "opendal_fetch" => read_as::<OpendalFetchConfig>(with),
+            "opendal_list" => read_as::<opendal_list::OpendalListConfig>(with),
+            "opendal_put" => read_as::<opendal_put::OpendalPutConfig>(with),
             "html_link_discover" => read_as::<HtmlLinkDiscoverConfig>(with),
             "archive_extract" => read_as::<ArchiveExtractConfig>(with),
             "datapackage_describe" => read_as::<DatapackageDescribeConfig>(with),
@@ -5824,12 +6755,25 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "umap_project" => read_as::<UmapProjectConfig>(with),
             "text_embed" => read_as::<TextEmbedConfig>(with),
             "uv" => read_as::<UvConfig>(with),
+            "bun" => read_as::<pinned_script::BunConfig>(with),
+            "uvr" => read_as::<pinned_script::UvrConfig>(with),
             "ducklake_publish" => read_as::<ducklake_publish::DucklakePublishConfig>(with),
             "ducklake_write" => read_as::<ducklake_write::DucklakeWriteConfig>(with),
             "lake_descriptor" => read_as::<lake_descriptor::LakeDescriptorConfig>(with),
             "run_protocol" => read_as::<run_protocol::RunProtocolConfig>(with),
             "convert_charset" => read_as::<convert_charset::ConvertCharsetConfig>(with),
             "encrypt_column" => read_as::<encrypt_column::EncryptColumnConfig>(with),
+            "statistics_read" => read_as::<statistics_read::StatisticsReadConfig>(with),
+            "pdf_read" => read_as::<pdf_read::PdfReadConfig>(with),
+            "evtx_read" => read_as::<evtx_read::EvtxReadConfig>(with),
+            "standardise_contact" => read_as::<standardise_contact::StandardiseContactConfig>(with),
+            "parse_international_address" => {
+                read_as::<parse_international_address::ParseInternationalAddressConfig>(with)
+            }
+            "reconcile" => read_as::<reconcile::ReconcileConfig>(with),
+            "archive_create" => read_as::<archive_create::ArchiveCreateConfig>(with),
+            "stata_write" => read_as::<stata_write::StataWriteConfig>(with),
+            "google_sheets_write" => read_as::<google_sheets_write::GoogleSheetsWriteConfig>(with),
             other => panic!(
                 "operator `{other}` is in the catalogue, but configured does not name its \
                  configuration struct — add it there"
@@ -5930,6 +6874,18 @@ ap.add_argument("--nowhere", default=NOWHERE)
         );
     }
 
+    fn credential_plan(c: &OpendalCredential) -> Json {
+        json!({
+            "type": c.kind.as_str(),
+            "region": c.region,
+            "endpoint": c.endpoint,
+            "account_id": c.account_id,
+            "account_name": c.account_name,
+            "host_key": c.host_key,
+            "env": c.env,
+        })
+    }
+
     /// What a step from `with` acts on for each of its keys, built by the functions
     /// its `run` builds it with: the SQL it runs, the argv it spawns, the headers it
     /// sends, and the paths it reads and writes. `Err` when the operator refuses
@@ -5937,9 +6893,9 @@ ap.add_argument("--nowhere", default=NOWHERE)
     /// primary key as `primary_key`, and no `FINETYPE_DUCKDB_EXT` is set.
     fn plan_of(op: &str, with: &Json, dir: &Path) -> std::result::Result<Json, String> {
         let mut with = with.clone();
-        if op == "uv" {
+        if pinned_script::runs_a_carried_script(op) {
             // The argv is built only once the script's bytes match the pin.
-            let script = dir.join(with["script"].as_str().expect("uv names its script"));
+            let script = dir.join(with["script"].as_str().expect("the step names its script"));
             std::fs::write(&script, b"print('probe')\n").expect("write the probe script");
             with["sha256"] = json!(crate::state::content_hash(b"print('probe')\n"));
         }
@@ -5970,6 +6926,9 @@ ap.add_argument("--nowhere", default=NOWHERE)
                     "headers_env": secret_headers,
                     "headers_after_a_redirect": request_headers(&cfg.headers, &secret_headers, false),
                     "pin": cfg.pinned_digest().map_err(refused)?,
+                    "method": cfg.method.as_str(),
+                    "body": cfg.body,
+                    "body_file": cfg.body_file,
                 })
             }
             "opendal_fetch" => {
@@ -5979,20 +6938,27 @@ ap.add_argument("--nowhere", default=NOWHERE)
                     .iter()
                     .map(|(k, s)| (k.clone(), s.format_value(s.env_var())))
                     .collect();
-                let credential = cfg.credential.as_ref().map(|c| {
-                    json!({
-                        "type": c.kind.as_str(),
-                        "region": c.region,
-                        "endpoint": c.endpoint,
-                        "account_id": c.account_id,
-                        "account_name": c.account_name,
-                        "env": c.env,
-                    })
-                });
+                let credential = cfg.credential.as_ref().map(credential_plan);
                 json!({
                     "headers": cfg.request_headers(),
                     "headers_env": secret_headers,
                     "credential": credential,
+                })
+            }
+            "opendal_list" => {
+                let (cfg, place) =
+                    opendal_list::OpendalListConfig::parse(&with).map_err(refused)?;
+                json!({
+                    "from": place.canonical_uri,
+                    "recursive": cfg.recursive,
+                    "credential": cfg.credential.as_ref().map(credential_plan),
+                })
+            }
+            "opendal_put" => {
+                let (cfg, place) = opendal_put::OpendalPutConfig::parse(&with).map_err(refused)?;
+                json!({
+                    "to": place.canonical_uri,
+                    "credential": cfg.credential.as_ref().map(credential_plan),
                 })
             }
             "html_link_discover" => {
@@ -6045,6 +7011,8 @@ ap.add_argument("--nowhere", default=NOWHERE)
                 let cfg = UvConfig::parse(&with).map_err(refused)?;
                 json!({ "argv": uv_invocation(&cfg, dir).map_err(refused)? })
             }
+            "bun" => pinned_script::bun_plan(&with, dir).map_err(refused)?,
+            "uvr" => pinned_script::uvr_plan(&with, dir).map_err(refused)?,
             "ducklake_publish" => ducklake_publish::plan(&with, dir, lookup).map_err(refused)?,
             "ducklake_write" => {
                 ducklake_write::plan(&with, dir, &["primary_key".to_string()], lookup)
@@ -6054,6 +7022,17 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "run_protocol" => run_protocol::plan(&with, dir).map_err(refused)?,
             "convert_charset" => convert_charset::plan(&with).map_err(refused)?,
             "encrypt_column" => encrypt_column::plan(&with).map_err(refused)?,
+            "statistics_read" => statistics_read::plan(&with).map_err(refused)?,
+            "pdf_read" => pdf_read::plan(&with).map_err(refused)?,
+            "evtx_read" => evtx_read::plan(&with).map_err(refused)?,
+            "standardise_contact" => standardise_contact::plan(&with).map_err(refused)?,
+            "parse_international_address" => {
+                parse_international_address::plan(&with).map_err(refused)?
+            }
+            "reconcile" => reconcile::plan(&with).map_err(refused)?,
+            "archive_create" => archive_create::plan(&with).map_err(refused)?,
+            "stata_write" => stata_write::plan(&with).map_err(refused)?,
+            "google_sheets_write" => google_sheets_write::plan(&with).map_err(refused)?,
             other => panic!(
                 "operator `{other}` is in the catalogue, but plan_of does not build its plan \
                  — add it there"
@@ -6285,7 +7264,18 @@ ap.add_argument("--nowhere", default=NOWHERE)
                     }
                     let name = joined(&path, key);
                     let value = marked(key, prop);
-                    let set_full = with_key_at(&full, &path, key, value.clone());
+                    // A key the probe leaves out for another it may not be set with
+                    // gets a manifest without that other.
+                    let rivals = object["x-at-most-one-of"]
+                        .as_array()
+                        .filter(|keys| keys.iter().any(|k| k == key.as_str()));
+                    let set_full = rivals
+                        .into_iter()
+                        .flatten()
+                        .filter(|k| *k != key.as_str())
+                        .fold(with_key_at(&full, &path, key, value.clone()), |m, k| {
+                            without_key_at(&m, &path, k.as_str().expect("a key's name"))
+                        });
                     if let Err(e) = plan_of(op, &set_full, dir) {
                         faults.push(format!(
                             "{op}: a manifest setting `{name}` to {value} is refused: {e}"
@@ -6405,9 +7395,9 @@ enum OutputMode {
     /// `wait_with_timeout`.
     Inherit,
     /// Capture stdout+stderr into `StepOutput` — for ops that parse stdout
-    /// (`datapackage_describe`) or surface child stderr. `output()` drains the pipes
-    /// (no fill-up deadlock); the timeout is not enforced here (parity with the
-    /// capturing command path today).
+    /// (`datapackage_describe`) or surface child stderr. Both pipes are read while the
+    /// child runs (no fill-up deadlock). Honours the step timeout via `wait_with_timeout`;
+    /// output still held open then, by a process the child left running, is a timeout too.
     Capture,
 }
 
@@ -6415,12 +7405,25 @@ enum OutputMode {
 /// retry taxonomy: a **spawn** failure (missing binary — deterministic) is a
 /// NON-retryable [`Error::StepExecution`] so a bad binary never burns 3 attempts of a
 /// 4 h job; a **non-zero exit** is a retryable [`Error::StepFailed`]; a **deadline** is
-/// [`Error::StepTimeout`] (retryable). `name` labels timeout/exec errors (the runner
-/// rewrites only `StepFailed.step`).
+/// [`Error::StepTimeout`] (retryable). `name` labels them, and the runner puts
+/// the step's own name on a failure and a timeout.
 fn run_process(
     program: &str,
     args: &[String],
     ctx: &OpContext,
+    mode: OutputMode,
+    name: &str,
+) -> Result<StepOutput> {
+    run_process_within(program, args, ctx, ctx.timeout, mode, name)
+}
+
+/// [`run_process`] with a timeout of its own, for an operator that starts more than one
+/// program within the step's.
+fn run_process_within(
+    program: &str,
+    args: &[String],
+    ctx: &OpContext,
+    timeout: Option<Duration>,
     mode: OutputMode,
     name: &str,
 ) -> Result<StepOutput> {
@@ -6457,7 +7460,13 @@ fn run_process(
             let scrubbed_stdout = active_scrubber
                 .map(|s| crate::secrets::ScrubbedStdout::start(&mut child, s.clone()));
             let stderr = crate::engine::StderrTail::start_scrubbed(&mut child, active_scrubber);
-            let status = crate::engine::wait_with_timeout(&mut child, ctx.timeout, name)?;
+            // uvr runs R as a child and does not pass a signal on to it.
+            let wait = if program == "uvr" {
+                crate::engine::wait_with_timeout_on_all
+            } else {
+                crate::engine::wait_with_timeout
+            };
+            let status = wait(&mut child, timeout, name)?;
             if !status.success() {
                 if let Some(out) = scrubbed_stdout {
                     out.wait(crate::engine::STDERR_GRACE);
@@ -6480,21 +7489,38 @@ fn run_process(
             })
         }
         OutputMode::Capture => {
-            let out = cmd.output().map_err(|e| Error::StepExecution {
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().map_err(|e| Error::StepExecution {
                 step: name.to_string(),
                 source: e,
             })?;
-            let stderr = ctx.scrubber.scrub(&String::from_utf8_lossy(&out.stderr));
-            if !out.status.success() {
+            let started = std::time::Instant::now();
+            let stdout = crate::engine::CapturedPipe::start(child.stdout.take());
+            let stderr = crate::engine::CapturedPipe::start(child.stderr.take());
+            let status = crate::engine::wait_with_timeout(&mut child, ctx.timeout, name)?;
+            if !status.success() {
+                let stderr = stderr.finish_failed();
                 return Err(Error::StepFailed {
                     step: String::new(),
-                    code: out.status.code().unwrap_or(1),
-                    stderr,
+                    code: status.code().unwrap_or(1),
+                    stderr: ctx.scrubber.scrub(&String::from_utf8_lossy(&stderr)),
                 });
             }
+            let whole = |pipe: crate::engine::CapturedPipe| {
+                let left = ctx
+                    .timeout
+                    .map(|limit| limit.saturating_sub(started.elapsed()));
+                pipe.finish(left).ok_or_else(|| Error::StepTimeout {
+                    step: name.to_string(),
+                })
+            };
+            let stdout = whole(stdout)?;
+            let stderr = whole(stderr)?;
             Ok(StepOutput {
-                stderr,
-                stdout: Some(String::from_utf8_lossy(&out.stdout).to_string()),
+                stderr: ctx.scrubber.scrub(&String::from_utf8_lossy(&stderr)),
+                stdout: Some(String::from_utf8_lossy(&stdout).to_string()),
                 report: None,
                 child_run: None,
             })
@@ -7412,6 +8438,30 @@ fn resolve_headers_env(
 
 struct HttpFetch;
 
+/// The request `http_fetch` makes. `GET` downloads a file under the freshness contract;
+/// every other method sends a body to be answered, and its reply is kept as it comes.
+#[derive(Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+#[serde(rename_all = "UPPERCASE")]
+enum HttpMethod {
+    #[default]
+    Get,
+    Post,
+    Put,
+    Patch,
+}
+
+impl HttpMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            HttpMethod::Get => "GET",
+            HttpMethod::Post => "POST",
+            HttpMethod::Put => "PUT",
+            HttpMethod::Patch => "PATCH",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Debug))]
 #[serde(deny_unknown_fields)]
@@ -7431,6 +8481,15 @@ struct HttpFetchConfig {
     /// origin it never asks, and the manifest has said which bytes it wants.
     #[serde(default)]
     sha256: Option<String>,
+    /// The request method.
+    #[serde(default)]
+    method: HttpMethod,
+    /// The request body, sent as written.
+    #[serde(default)]
+    body: Option<String>,
+    /// A file whose bytes are the request body, relative to the manifest directory.
+    #[serde(default)]
+    body_file: Option<String>,
 }
 
 impl HttpFetchConfig {
@@ -7439,7 +8498,31 @@ impl HttpFetchConfig {
             Error::ManifestValidation(format!("http_fetch: invalid `with:` config: {}", e))
         })?;
         validate_headers_and_env("http_fetch", &cfg.headers, &cfg.headers_env)?;
+        let refused = |why: &str| Err(Error::ManifestValidation(format!("http_fetch: {why}")));
+        if cfg.body.is_some() && cfg.body_file.is_some() {
+            return refused("give the request `body` or `body_file`, not both");
+        }
+        if cfg.method == HttpMethod::Get && (cfg.body.is_some() || cfg.body_file.is_some()) {
+            return refused("a GET request carries no body; set `method: POST` to send one");
+        }
+        if let Some(file) = &cfg.body_file {
+            table_cells::check_relative_path("http_fetch", "body_file", file)?;
+        }
         Ok(cfg)
+    }
+
+    /// The bytes sent as the request body, read from `body_file` when it names them.
+    #[cfg(any(feature = "http-fetch", test))]
+    fn body_bytes(&self, ctx: &OpContext) -> Result<Vec<u8>> {
+        match (&self.body, &self.body_file) {
+            (Some(text), _) => Ok(text.clone().into_bytes()),
+            (None, Some(file)) => {
+                let from = table_cells::ready_source("http_fetch", "body_file", ctx, file)?;
+                std::fs::read(from)
+                    .map_err(|e| fetch_failed(format!("http_fetch: read `body_file` {file}: {e}")))
+            }
+            (None, None) => Ok(Vec::new()),
+        }
     }
 
     /// The pinned digest, normalised, or a manifest error naming the bad value — a
@@ -7661,6 +8744,107 @@ fn serve_from_cache(
     Ok(unchanged())
 }
 
+/// Stream a response to a `.part` file beside `out`, hashing as it goes. The caller
+/// renames it, so a killed run never leaves a truncated artifact that looks complete.
+#[cfg(feature = "http-fetch")]
+fn stream_to_part(resp: ureq::Response, url: &str, out: &Path) -> Result<(PathBuf, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+
+    let tmp = out.with_extension("part");
+    let mut reader = resp.into_reader();
+    let mut file = crate::new_file::create_new_file(&tmp)
+        .map_err(|e| fetch_failed(format!("http_fetch: create {}: {}", tmp.display(), e)))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| fetch_failed(format!("http_fetch: read body {url}: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| fetch_failed(format!("http_fetch: write {}: {}", tmp.display(), e)))?;
+        hasher.update(&buf[..n]);
+    }
+    let _ = file.sync_all();
+    Ok((tmp, format!("{:x}", hasher.finalize())))
+}
+
+/// How much of a refusal's body an error quotes: a SOAP fault or a JSON API's message
+/// arrives with the 4xx or 5xx, and says what the status alone does not.
+#[cfg(feature = "http-fetch")]
+const ERROR_BODY_BYTES: u64 = 2048;
+
+/// Make a request that sends a body, and keep its reply in `out`.
+///
+/// None of a GET's shortcuts apply, because the reply answers the body and not the URL
+/// alone: the shared cache is neither read nor written, no validator is sent, and any
+/// sidecar an earlier GET left beside `out` goes, so no later run revalidates this reply
+/// against that address. A redirect is refused rather than followed: it would send the
+/// body, and whatever it holds, to a host the Protocol does not name.
+#[cfg(feature = "http-fetch")]
+fn send_request(
+    cfg: &HttpFetchConfig,
+    secret_headers: &[(String, String)],
+    pin: Option<&str>,
+    ctx: &OpContext,
+    out: &Path,
+) -> Result<StepOutput> {
+    use std::io::Read;
+
+    let verb = cfg.method.as_str();
+    let body = cfg.body_bytes(ctx)?;
+    let mut req = ureq::builder().redirects(0).build().request(verb, &cfg.url);
+    for (k, v) in request_headers(&cfg.headers, secret_headers, true) {
+        req = req.set(&k, &v);
+    }
+    let resp = match req.send_bytes(&body) {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(code, resp)) => {
+            let mut said = Vec::new();
+            let _ = resp
+                .into_reader()
+                .take(ERROR_BODY_BYTES)
+                .read_to_end(&mut said);
+            let said = String::from_utf8_lossy(&said);
+            return Err(fetch_failed(format!(
+                "http_fetch: {verb} {}: status code {code}: {}",
+                cfg.url,
+                said.trim()
+            )));
+        }
+        Err(e) => {
+            return Err(fetch_failed(format!("http_fetch: {verb} {}: {e}", cfg.url)));
+        }
+    };
+    if (300..400).contains(&resp.status()) {
+        return Err(Error::StepExecution {
+            step: "http_fetch".to_string(),
+            source: std::io::Error::other(format!(
+                "{verb} {} was redirected ({}) to {}, and a request with a body is not sent on; \
+                 set `url` to the address that answers it",
+                cfg.url,
+                resp.status(),
+                resp.header("Location")
+                    .unwrap_or("an address it does not name"),
+            )),
+        });
+    }
+    let (tmp, digest) = stream_to_part(resp, &cfg.url, out)?;
+    if let Some(want) = pin
+        && !digest.eq_ignore_ascii_case(want)
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(pin_mismatch(&cfg.url, &digest, want));
+    }
+    crate::ingress_meta::remove(out)
+        .and_then(|()| std::fs::rename(&tmp, out))
+        .map_err(|e| fetch_failed(format!("http_fetch: rename {}: {}", out.display(), e)))?;
+    Ok(unchanged())
+}
+
 /// Non-retryable refusal when the bytes a fetch would land, keep or materialise
 /// do not match the Protocol's `sha256:` pin.
 #[cfg(feature = "http-fetch")]
@@ -7735,6 +8919,9 @@ impl Operator for HttpFetch {
         cfg.pinned_digest()?;
         // The network source is not a graph node; only the local artifact is.
         let mut assets = OpAssets::default();
+        if let Some(ref file) = cfg.body_file {
+            assets.record_reads(file.clone(), crate::asset_kind::AssetKind::File);
+        }
         assets.record_produces(cfg.out.clone(), crate::asset_kind::AssetKind::File);
         Ok(assets)
     }
@@ -7756,10 +8943,6 @@ impl Operator for HttpFetch {
 
     #[cfg(feature = "http-fetch")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
-        use std::io::{Read, Write};
-
-        use sha2::{Digest, Sha256};
-
         use crate::ingress_meta::{self, FetchMeta};
 
         let cfg = HttpFetchConfig::parse(with)?;
@@ -7768,6 +8951,10 @@ impl Operator for HttpFetch {
         let out = ctx.dir.join(&cfg.out);
         if let Some(parent) = out.parent() {
             let _ = std::fs::create_dir_all(parent);
+        }
+
+        if cfg.method != HttpMethod::Get {
+            return send_request(&cfg, &secret_headers, pin.as_deref(), ctx, &out);
         }
 
         // The shared cache, unless this fetch carries a credential — see
@@ -7962,28 +9149,7 @@ impl Operator for HttpFetch {
             identity = RemoteIdentity::read(&resp);
         }
 
-        // Stream to a sibling `.part` file, hashing as we go, then atomically rename —
-        // a killed run never leaves a truncated artifact that looks complete.
-        let tmp = out.with_extension("part");
-        let mut reader = resp.into_reader();
-        let mut file = std::fs::File::create(&tmp)
-            .map_err(|e| fetch_failed(format!("http_fetch: create {}: {}", tmp.display(), e)))?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 65536];
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| fetch_failed(format!("http_fetch: read body {}: {}", cfg.url, e)))?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n])
-                .map_err(|e| fetch_failed(format!("http_fetch: write {}: {}", tmp.display(), e)))?;
-            hasher.update(&buf[..n]);
-        }
-        let _ = file.sync_all();
-        drop(file);
-        let digest = format!("{:x}", hasher.finalize());
+        let (tmp, digest) = stream_to_part(resp, &cfg.url, &out)?;
 
         // A pin the transfer does not satisfy is refused before the bytes land: the
         // manifest said which artifact it wanted and this is not it. Non-retryable —
@@ -8057,7 +9223,8 @@ use crate::storage::OpendalCredentialKind;
 #[cfg_attr(not(feature = "opendal"), allow(dead_code))]
 #[serde(deny_unknown_fields)]
 struct OpendalFetchConfig {
-    /// Scheme-dispatched source: `https://host/key`, `s3://bucket/key`, `r2://…`, `gcs://…`, `azblob://…`
+    /// Scheme-dispatched source: `https://host/key`, `s3://bucket/key`, `r2://…`, `gcs://…`, `azblob://…`,
+    /// `ftp://…`, `sftp://…`, `webhdfs://…`, `swebhdfs://…`
     from: String,
     /// Destination path, relative to the manifest directory. Written atomically.
     to: String,
@@ -8078,31 +9245,25 @@ impl OpendalFetchConfig {
             Error::ManifestValidation(format!("opendal_fetch: invalid `with:` config: {}", e))
         })?;
         validate_headers_and_env("opendal_fetch", &cfg.headers, &cfg.headers_env)?;
-        if let Some(ref cred) = cfg.credential {
-            cred.validate("opendal_fetch")?;
-        }
         if let Some((scheme, _)) = cfg.from.split_once("://") {
             if !cfg.headers_env.is_empty() && !matches!(scheme, "http" | "https") {
                 return Err(Error::ManifestValidation(format!(
                     "opendal_fetch: `headers_env` is only supported for http/https URLs, not '{scheme}://'"
                 )));
             }
-            if let Some(ref cred) = cfg.credential {
-                if !cred.scheme_matches(scheme) {
-                    return Err(Error::ManifestValidation(format!(
-                        "opendal_fetch: `credential.type: {}` does not match URL scheme '{scheme}://'",
-                        cred.kind.as_str()
-                    )));
-                }
-            } else if scheme == "r2" {
-                return Err(Error::ManifestValidation(
-                    "opendal_fetch: `r2://` URLs require a `credential:` block".to_string(),
-                ));
-            } else if matches!(scheme, "azblob" | "az" | "azure") {
-                return Err(Error::ManifestValidation(format!(
-                    "opendal_fetch: `{scheme}://` URLs require a `credential:` block (type `azure`)"
-                )));
+            if store::has_folders(scheme) {
+                let place = store::parse_place(
+                    "opendal_fetch",
+                    "from",
+                    &cfg.from,
+                    cfg.credential.as_ref(),
+                )?;
+                store::require_file("opendal_fetch", "from", &place)?;
+            } else {
+                store::check_credential("opendal_fetch", scheme, cfg.credential.as_ref())?;
             }
+        } else if let Some(ref cred) = cfg.credential {
+            cred.validate("opendal_fetch")?;
         }
         Ok(cfg)
     }
@@ -8163,8 +9324,6 @@ impl Operator for OpendalFetch {
 
     #[cfg(feature = "opendal")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
-        use opendal::layers::RetryLayer;
-
         let cfg = OpendalFetchConfig::parse(with)?;
         let out = ctx.dir.join(&cfg.to);
         if let Some(parent) = out.parent() {
@@ -8173,7 +9332,7 @@ impl Operator for OpendalFetch {
 
         let (scheme, rest) = cfg.from.split_once("://").ok_or_else(|| {
             Error::ManifestValidation(format!(
-                "opendal_fetch: `from` must be a scheme URL (https://…, s3://…, r2://…, gcs://…, azblob://…), got '{}'",
+                "opendal_fetch: `from` must be a scheme URL (https://…, s3://…, r2://…, gcs://…, azblob://…, ftp://…, sftp://…, webhdfs://…, swebhdfs://…), got '{}'",
                 cfg.from
             ))
         })?;
@@ -8196,37 +9355,27 @@ impl Operator for OpendalFetch {
             None
         };
 
-        let op = crate::storage::build_operator(
+        let store = store::Store::open(
             "opendal_fetch",
             scheme,
             authority,
             cfg.credential.as_ref(),
             http_opts,
-            None,
-            |var| ctx.secret(var).map(str::to_string),
-            |var| ctx.optional_secret(var).map(str::to_string),
-            fetch_failed,
+            ctx,
         )?;
-        let op = op.layer(RetryLayer::new());
-
-        // OpenDAL's blocking bridge requires an entered tokio runtime.
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|e| fetch_failed(format!("opendal_fetch: tokio runtime: {}", e)))?;
-        let _guard = rt.enter();
-        let bop = opendal::blocking::Operator::new(op)
-            .map_err(|e| fetch_failed(format!("opendal_fetch: blocking bridge: {}", e)))?;
-        let buf = bop
-            .read(path)
-            .map_err(|e| fetch_failed(format!("opendal_fetch: read {}: {}", cfg.from, e)))?;
-
         let tmp = out.with_extension("part");
-        std::fs::write(&tmp, buf.to_vec())
+        let mut file = crate::new_file::create_new_file(&tmp)
             .map_err(|e| fetch_failed(format!("opendal_fetch: write {}: {}", tmp.display(), e)))?;
-        std::fs::rename(&tmp, &out)
-            .map_err(|e| fetch_failed(format!("opendal_fetch: rename {}: {}", out.display(), e)))?;
+        let read = store.read(path, &mut file);
+        drop(file);
+        read.and_then(|()| {
+            std::fs::rename(&tmp, &out).map_err(|e| {
+                fetch_failed(format!("opendal_fetch: rename {}: {}", out.display(), e))
+            })
+        })
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
 
         Ok(StepOutput {
             stderr: String::new(),
@@ -9792,13 +10941,15 @@ impl Operator for HtmlLinkDiscover {
         let mut tmp_os = out.clone().into_os_string();
         tmp_os.push(".part");
         let tmp = PathBuf::from(tmp_os);
-        std::fs::write(&tmp, payload.as_bytes()).map_err(|e| {
-            fetch_failed(format!(
-                "html_link_discover: write {}: {}",
-                tmp.display(),
-                e
-            ))
-        })?;
+        crate::new_file::create_new_file(&tmp)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, payload.as_bytes()))
+            .map_err(|e| {
+                fetch_failed(format!(
+                    "html_link_discover: write {}: {}",
+                    tmp.display(),
+                    e
+                ))
+            })?;
         std::fs::rename(&tmp, &out).map_err(|e| {
             fetch_failed(format!(
                 "html_link_discover: rename {}: {}",
@@ -9843,7 +10994,7 @@ struct ArchiveExtract;
 #[cfg_attr(test, derive(Debug))]
 #[serde(deny_unknown_fields)]
 struct ArchiveExtractConfig {
-    /// Source `.zip`, relative to the manifest dir (a `reads` asset).
+    /// Source archive, relative to the manifest dir (a `reads` asset).
     archive: String,
     /// Explicit member names to extract (exact match on the zip-internal name).
     #[serde(default)]
@@ -10210,10 +11361,77 @@ fn remove_files_except(dir: &Path, keep: &std::collections::BTreeSet<PathBuf>) -
     Ok(removed)
 }
 
+/// Begin putting one extracted member on disk, before it is renamed into place.
+/// [`finish_member_sync`] completes the work for every member at once.
+///
+/// `File::sync_all` is a full flush of the drive's own cache on macOS (`F_FULLFSYNC`),
+/// at about 4 ms a file, which took hours over a million members. A plain `fsync` there
+/// hands the file to the drive without that flush. Linux needs nothing for each file,
+/// because `syncfs` waits for them all at the end. Elsewhere each file is synced in full.
+///
+/// Best-effort, as some filesystems refuse to sync.
+fn start_member_sync(file: &std::fs::File) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` is open for the whole call.
+        let _ = unsafe { libc::fsync(file.as_raw_fd()) };
+    }
+    #[cfg(target_os = "linux")]
+    let _ = file;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = file.sync_all();
+}
+
+/// Put every extracted member, and the names they were renamed to, on disk before the
+/// step is recorded as done. `dirs` is every directory written to. Returns how many
+/// filesystems took a full sync, which is always 0 where each file was synced in full.
+///
+/// A crash before this returns can leave a member incomplete under its own name. The
+/// step was not recorded as done, and arc hashes what a step wrote before it skips one,
+/// so the next run extracts again.
+fn finish_member_sync(dirs: &std::collections::BTreeSet<PathBuf>) -> usize {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // One full sync for each filesystem: a linked subdirectory can be on another.
+        let mut filesystems = std::collections::BTreeMap::new();
+        for dir in dirs {
+            if let Ok(dir) = std::fs::File::open(dir)
+                && let Ok(meta) = dir.metadata()
+            {
+                start_member_sync(&dir);
+                filesystems.insert(meta.dev(), dir);
+            }
+        }
+        filesystems.values().filter(|dir| sync_drive(dir)).count()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = dirs;
+        0
+    }
+}
+
+/// Flush the drive's own cache, which covers every file already handed to that drive.
+#[cfg(target_os = "macos")]
+fn sync_drive(dir: &std::fs::File) -> bool {
+    dir.sync_all().is_ok()
+}
+
+/// Write out everything waiting on the filesystem `dir` is on.
+#[cfg(target_os = "linux")]
+fn sync_drive(dir: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `dir` is open for the whole call.
+    unsafe { libc::syncfs(dir.as_raw_fd()) == 0 }
+}
+
 /// Extract the selected members of a zip `reader` into `dest`: case-preserving on
-/// disk, zip-slip guarded, atomic per-file write. When `dates_out` is set, also writes
-/// each extracted member's zip-recorded local date (`YYYY-MM-DD`, no time zone) as a
-/// JSON array of `{"member", "date"}` objects sorted by `member`.
+/// disk, zip-slip guarded, atomic per-file write, with one full sync to disk after the
+/// last member. When `dates_out` is set, also writes each extracted member's
+/// zip-recorded local date (`YYYY-MM-DD`, no time zone) as a JSON array of
+/// `{"member", "date"}` objects sorted by `member`.
 ///
 /// Validates all selected members before creating or writing any output: every explicit
 /// entry in `members` must appear in the archive exactly once, no selected member may
@@ -10226,6 +11444,21 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
     members: &[String],
     pattern: Option<&regex::Regex>,
     dates_out: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    extract_members_then(reader, dest, members, pattern, dates_out, |dirs| {
+        finish_member_sync(dirs);
+    })
+}
+
+/// [`extract_members`], with `finish` called once every member is in place, on every
+/// directory written to, `dest` included.
+fn extract_members_then<R: std::io::Read + std::io::Seek>(
+    reader: R,
+    dest: &Path,
+    members: &[String],
+    pattern: Option<&regex::Regex>,
+    dates_out: Option<&Path>,
+    finish: impl FnOnce(&std::collections::BTreeSet<PathBuf>),
 ) -> Result<Vec<PathBuf>> {
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -10335,41 +11568,13 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
 
     let mut written = Vec::with_capacity(plan.len());
     let mut recorded_dates = Vec::with_capacity(plan.len());
+    let mut dirs = BTreeSet::from([dest.to_path_buf()]);
     for item in plan {
         let mut entry = archive.by_index(item.index).map_err(|e| {
             fetch_failed(format!("archive_extract: read entry {}: {}", item.index, e))
         })?;
         let target = dest.join(&item.rel);
-        if let Some(parent) = target.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                fetch_failed(format!(
-                    "archive_extract: mkdir {}: {}",
-                    parent.display(),
-                    e
-                ))
-            })?;
-        }
-        // Atomic per-file write: sibling `<target>.part`, then rename.
-        let mut tmp_os = target.clone().into_os_string();
-        tmp_os.push(".part");
-        let tmp = PathBuf::from(tmp_os);
-        let mut f = std::fs::File::create(&tmp).map_err(|e| {
-            fetch_failed(format!("archive_extract: create {}: {}", tmp.display(), e))
-        })?;
-        std::io::copy(&mut entry, &mut f).map_err(|e| {
-            fetch_failed(format!("archive_extract: extract '{}': {}", item.name, e))
-        })?;
-        let _ = f.sync_all();
-        drop(f);
-        std::fs::rename(&tmp, &target).map_err(|e| {
-            fetch_failed(format!(
-                "archive_extract: rename {}: {}",
-                target.display(),
-                e
-            ))
-        })?;
+        write_member(&mut entry, dest, &item.rel, &item.name, &mut dirs)?;
         written.push(target);
         if let Some(date) = item.date {
             recorded_dates.push(ExtractedMemberDate {
@@ -10379,43 +11584,79 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
         }
     }
 
+    finish(&dirs);
+
     if let Some(dates_path) = dates_out {
-        recorded_dates.sort_by(|a, b| a.member.cmp(&b.member));
-        let mut payload = serde_json::to_string_pretty(&recorded_dates)
-            .map_err(|e| fetch_failed(format!("archive_extract: serialize dates: {}", e)))?;
-        payload.push('\n');
-        if let Some(parent) = dates_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                fetch_failed(format!(
-                    "archive_extract: mkdir {}: {}",
-                    parent.display(),
-                    e
-                ))
-            })?;
-        }
-        let mut tmp_os = dates_path.as_os_str().to_os_string();
-        tmp_os.push(".part");
-        let tmp = PathBuf::from(tmp_os);
-        let mut f = std::fs::File::create(&tmp).map_err(|e| {
-            fetch_failed(format!("archive_extract: create {}: {}", tmp.display(), e))
-        })?;
-        std::io::Write::write_all(&mut f, payload.as_bytes()).map_err(|e| {
-            fetch_failed(format!("archive_extract: write {}: {}", tmp.display(), e))
-        })?;
-        let _ = f.sync_all();
-        drop(f);
-        std::fs::rename(&tmp, dates_path).map_err(|e| {
+        write_member_dates(recorded_dates, dates_path)?;
+    }
+
+    Ok(written)
+}
+
+/// Write one member's `content` to `rel` under `dest`, adding to `dirs` every directory
+/// written to, for [`finish_member_sync`] once every member is in place.
+fn write_member(
+    content: &mut dyn std::io::Read,
+    dest: &Path,
+    rel: &Path,
+    name: &str,
+    dirs: &mut std::collections::BTreeSet<PathBuf>,
+) -> Result<()> {
+    let target = dest.join(rel);
+    write_beside(content, &target, name, start_member_sync)?;
+    // Every directory from the member's own up to `dest`, since any of them may be new.
+    let above = target.ancestors().skip(1).take_while(|dir| *dir != dest);
+    dirs.extend(above.map(Path::to_path_buf));
+    Ok(())
+}
+
+/// Write `content` to `target` through a sibling `.part` and a rename, so a killed run
+/// leaves no half-written file that looks complete. `sync` is called on the written file
+/// before the rename.
+fn write_beside(
+    content: &mut dyn std::io::Read,
+    target: &Path,
+    name: &str,
+    sync: impl FnOnce(&std::fs::File),
+) -> Result<()> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
             fetch_failed(format!(
-                "archive_extract: rename {}: {}",
-                dates_path.display(),
+                "archive_extract: mkdir {}: {}",
+                parent.display(),
                 e
             ))
         })?;
     }
+    let mut tmp_os = target.to_path_buf().into_os_string();
+    tmp_os.push(".part");
+    let tmp = PathBuf::from(tmp_os);
+    let mut f = crate::new_file::create_new_file(&tmp)
+        .map_err(|e| fetch_failed(format!("archive_extract: create {}: {}", tmp.display(), e)))?;
+    std::io::copy(content, &mut f)
+        .map_err(|e| fetch_failed(format!("archive_extract: extract '{}': {}", name, e)))?;
+    sync(&f);
+    drop(f);
+    std::fs::rename(&tmp, target).map_err(|e| {
+        fetch_failed(format!(
+            "archive_extract: rename {}: {}",
+            target.display(),
+            e
+        ))
+    })
+}
 
-    Ok(written)
+/// Write the `dates` file: a JSON array of `{"member", "date"}` objects sorted by member.
+fn write_member_dates(mut dates: Vec<ExtractedMemberDate>, path: &Path) -> Result<()> {
+    dates.sort_by(|a, b| a.member.cmp(&b.member));
+    let mut payload = serde_json::to_string_pretty(&dates)
+        .map_err(|e| fetch_failed(format!("archive_extract: serialize dates: {}", e)))?;
+    payload.push('\n');
+    write_beside(&mut payload.as_bytes(), path, "dates", |file| {
+        let _ = file.sync_all();
+    })
 }
 
 impl Operator for ArchiveExtract {
@@ -10472,9 +11713,13 @@ impl Operator for ArchiveExtract {
                 e
             ))
         })?;
+        let packing = archive_stream::packing(&plan.archive)?;
         let (held, file) = if plan.remove_stale {
             check_dest_can_be_cleared(&plan, ctx)?;
-            let (held, file) = archive_file_names(file)?;
+            let (held, file) = match packing {
+                Some(packing) => (archive_stream::names(&plan.archive, packing)?, file),
+                None => archive_file_names(file)?,
+            };
             if !held
                 .iter()
                 .any(|name| member_selected(name, &plan.members, plan.pattern.as_ref()))
@@ -10489,13 +11734,30 @@ impl Operator for ArchiveExtract {
         } else {
             (Vec::new(), file)
         };
-        extract_members(
-            file,
-            &plan.dest,
-            &plan.members,
-            plan.pattern.as_ref(),
-            plan.dates.as_deref(),
-        )?;
+        match packing {
+            Some(packing) => {
+                let dates = archive_stream::extract(
+                    &plan.archive,
+                    packing,
+                    &plan.dest,
+                    &plan.members,
+                    plan.pattern.as_ref(),
+                    plan.dates.as_deref(),
+                )?;
+                if let Some(path) = &plan.dates {
+                    write_member_dates(dates, path)?;
+                }
+            }
+            None => {
+                extract_members(
+                    file,
+                    &plan.dest,
+                    &plan.members,
+                    plan.pattern.as_ref(),
+                    plan.dates.as_deref(),
+                )?;
+            }
+        }
         // Last, so a failed extraction leaves the earlier files in place.
         let mut stderr = String::new();
         if plan.remove_stale {
@@ -12062,7 +13324,7 @@ const UMAP_PROJECT_PY: &str = include_str!("../operators/umap_project/umap_proje
 /// differently the trap stops biting, materialising succeeds, and the test goes RED on
 /// its own `expect_err`. It cannot drift quietly.
 #[cfg(test)]
-const UMAP_PROJECT_CACHE_DIR: &str = "arcform-op-umap_project-1.2.0";
+const UMAP_PROJECT_CACHE_DIR: &str = "arcform-op-umap_project-1.2.1";
 
 /// The metrics a manifest may ask for, and the single place they are written down:
 /// [`with_schema`] emits this array as the field's `enum`, so an authoring form and
@@ -12273,9 +13535,10 @@ impl Operator for UmapProject {
     // that sets no `fit:` gets exactly the argv, the assets and the map it got at
     // 1.1.0 — so a minor bump; `@1` in a manifest still resolves it. 1.1.0 was the
     // bump for `projection_fit_id`, the output column that says WHICH fit a file was
-    // drawn from; this one is the fit itself.
+    // drawn from; this one is the fit itself. 1.2.1 changes no option or output: the
+    // script writes the fit to `<fit>.part` and renames it into place.
     fn version(&self) -> semver::Version {
-        semver::Version::new(1, 2, 0)
+        semver::Version::new(1, 2, 1)
     }
 
     fn assets(&self, with: &Value) -> Result<OpAssets> {
@@ -12346,7 +13609,7 @@ fn umap_project_invocation(cfg: &UmapProjectConfig, dir: &Path) -> Result<Vec<St
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let script = materialize_frozen_script("umap_project", "1.2.0", UMAP_PROJECT_PY)?;
+    let script = materialize_frozen_script("umap_project", "1.2.1", UMAP_PROJECT_PY)?;
     let extra = umap_project_args(
         &input.display().to_string(),
         &cfg.columns,
@@ -12913,57 +14176,18 @@ impl UvConfig {
             .map_err(|e| Error::ManifestValidation(format!("uv: invalid `with:` config: {}", e)))
     }
 
+    fn declared(&self) -> pinned_script::CarriedScript<'_> {
+        pinned_script::CarriedScript {
+            op: "uv",
+            script: &self.script,
+            sha256: &self.sha256,
+            reads: &self.reads,
+            produces: &self.produces,
+        }
+    }
+
     fn validate(&self) -> Result<()> {
-        if self.script.trim().is_empty() {
-            return Err(Error::ManifestValidation(
-                "uv: `script:` is blank — it names the Python file this step runs, \
-                 relative to the protocol directory."
-                    .to_string(),
-            ));
-        }
-        // The two declarations that make this an operator rather than a `command:`.
-        // Absent and empty are refused identically because they cost the same thing:
-        // a step with no edges is a graph island either way.
-        for (field, values, what) in [
-            (
-                "reads",
-                &self.reads,
-                "what it consumes, so a changed input marks it stale",
-            ),
-            (
-                "produces",
-                &self.produces,
-                "what it writes, so a step downstream of it can go stale in turn",
-            ),
-        ] {
-            if values.iter().all(|v| v.trim().is_empty()) {
-                return Err(Error::ManifestValidation(format!(
-                    "uv: `{}:` declares nothing. A `uv@1` step must name {} — that \
-                     declaration is what puts it in the asset graph, and a Python \
-                     step the graph cannot see is the defect this operator exists to \
-                     close. Use `command:` if you genuinely want a step nothing \
-                     tracks.",
-                    field, what
-                )));
-            }
-        }
-        let d = self.sha256.trim();
-        if d.len() != 64 || !d.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(Error::ManifestValidation(format!(
-                "uv: `sha256:` must be 64 hex characters — the SHA-256 of {}. Got \
-                 {} character(s). `shasum -a 256 {}` prints it.",
-                self.script,
-                d.len(),
-                self.script
-            )));
-        }
-        if d.chars().any(|c| c.is_ascii_uppercase()) {
-            return Err(Error::ManifestValidation(format!(
-                "uv: `sha256:` is compared as text against a lowercase hex digest, so \
-                 write it lowercase: {}",
-                d.to_ascii_lowercase()
-            )));
-        }
+        self.declared().validate()?;
         for dep in &self.deps {
             if let Some(why) = unpinned_dependency(dep) {
                 return Err(Error::ManifestValidation(format!(
@@ -13006,36 +14230,7 @@ fn uv_op_args(script: &str, deps: &[String], args: &[String]) -> Vec<String> {
 /// thing.
 fn uv_invocation(cfg: &UvConfig, dir: &Path) -> Result<Vec<String>> {
     let script = dir.join(cfg.script.trim());
-    let bytes = std::fs::read(&script).map_err(|e| Error::StepExecution {
-        step: "uv".to_string(),
-        source: std::io::Error::new(
-            e.kind(),
-            format!(
-                "the script {} is not readable at {}: {}. `uv@1` runs a file the \
-                 Protocol carries; it does not fetch one.",
-                cfg.script,
-                script.display(),
-                e
-            ),
-        ),
-    })?;
-    let found = crate::state::content_hash(&bytes);
-    let expected = cfg.sha256.trim().to_ascii_lowercase();
-    if found != expected {
-        return Err(Error::StepExecution {
-            step: "uv".to_string(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "the script {} does not match the digest this step pins.\n  \
-                     expected  {}\n  found     {}\nA `uv@1` step addresses exact \
-                     bytes, so editing the script is a manifest edit as well. If the \
-                     new bytes are the ones you want, set `sha256: {}`.",
-                    cfg.script, expected, found, found
-                ),
-            ),
-        });
-    }
+    let bytes = cfg.declared().pinned_bytes(dir)?;
     // EVERY DEPENDENCY REACHING `uv` IS PINNED, WHEREVER IT IS DECLARED. The digest
     // above secures the script's bytes; it says nothing about what those bytes ask
     // `uv` to fetch. `uv run --script` reads the file's own PEP 723 header and
@@ -13088,25 +14283,7 @@ impl Operator for Uv {
     fn assets(&self, with: &Value) -> Result<OpAssets> {
         let cfg = UvConfig::parse(with)?;
         cfg.validate()?;
-        let mut assets = OpAssets::default();
-        // `default_kind_for_declared_name` and nothing else. These are strings a
-        // human wrote with no parser behind them — the one declaration site that
-        // function exists for — so the rule that reads a trailing separator and a
-        // glob metacharacter is the rule that applies here too.
-        for name in cfg.reads.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
-            let kind = crate::asset_kind::default_kind_for_declared_name(name);
-            assets.record_reads(name.to_string(), kind);
-        }
-        for name in cfg
-            .produces
-            .iter()
-            .map(|n| n.trim())
-            .filter(|n| !n.is_empty())
-        {
-            let kind = crate::asset_kind::default_kind_for_declared_name(name);
-            assets.record_produces(name.to_string(), kind);
-        }
-        Ok(assets)
+        Ok(cfg.declared().assets())
     }
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
@@ -13114,8 +14291,7 @@ impl Operator for Uv {
         cfg.validate()?;
         let args = uv_invocation(&cfg, ctx.dir)?;
         // Inherit, not Capture: a Protocol's own script is the one place a person
-        // put print statements on purpose, and Inherit is also the mode that honours
-        // the step timeout.
+        // put print statements on purpose, and Inherit shows them as they are printed.
         run_process("uv", &args, ctx, OutputMode::Inherit, "uv")
     }
 }
@@ -13636,6 +14812,82 @@ mod tests {
         // Capture: stdout is returned.
         let out = run_process("echo", &["hi".to_string()], &ctx, OutputMode::Capture, "t").unwrap();
         assert!(out.stdout.unwrap().contains("hi"));
+    }
+
+    fn capture_sh(script: &str, timeout: Option<Duration>) -> Result<StepOutput> {
+        let dir = std::env::temp_dir();
+        let env = HashMap::new();
+        let ctx = OpContext {
+            timeout,
+            ..test_ctx(&dir, &env)
+        };
+        let args = ["-c".to_string(), script.to_string()];
+        run_process("sh", &args, &ctx, OutputMode::Capture, "t")
+    }
+
+    #[test]
+    fn a_captured_process_past_its_timeout_is_stopped_and_reported_as_timed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let finished = dir.path().join("finished");
+        let script = format!("echo started; sleep 6; echo x > '{}'", finished.display());
+        let started = std::time::Instant::now();
+        match capture_sh(&script, Some(Duration::from_secs(1))) {
+            Err(Error::StepTimeout { step }) => assert_eq!(step, "t"),
+            other => panic!("expected StepTimeout, got {:?}", other.map(|_| ())),
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Past when the script would have finished, had it been left running.
+        std::thread::sleep(Duration::from_secs(8).saturating_sub(started.elapsed()));
+        assert!(
+            !finished.exists(),
+            "the process ran on after its step's timeout"
+        );
+    }
+
+    #[test]
+    fn a_captured_process_within_its_timeout_hands_on_its_whole_output_and_stderr() {
+        // Each is more than a pipe holds, so the process cannot exit unless both are read
+        // while it runs.
+        let numbers: String = (1..=50_000).map(|n| format!("{n}\n")).collect();
+        for timeout in [None, Some(Duration::from_secs(60))] {
+            let out = capture_sh("seq 1 50000 >&2; seq 1 50000", timeout).unwrap();
+            assert!(out.stdout.as_deref() == Some(numbers.as_str()));
+            assert!(out.stderr == numbers);
+        }
+    }
+
+    // Output still open at the limit is not whole, so the step does not pass with part of it.
+    #[test]
+    fn captured_output_or_stderr_held_open_past_the_timeout_is_a_timeout() {
+        for script in [
+            "sleep 8 2>/dev/null & echo x",
+            "sleep 8 >/dev/null & echo x",
+        ] {
+            let started = std::time::Instant::now();
+            match capture_sh(script, Some(Duration::from_secs(1))) {
+                Err(Error::StepTimeout { .. }) => {}
+                other => panic!(
+                    "{script}: expected StepTimeout, got {:?}",
+                    other.map(|_| ())
+                ),
+            }
+            assert!(started.elapsed() < Duration::from_secs(6), "{script}");
+        }
+    }
+
+    // A process that failed says so, even when one it left running holds its output open.
+    #[test]
+    fn a_captured_process_that_fails_keeps_its_exit_code_and_stderr() {
+        let started = std::time::Instant::now();
+        let script = "sleep 12 & echo 'refused: bad codes' >&2; exit 3";
+        match capture_sh(script, Some(Duration::from_secs(1))) {
+            Err(Error::StepFailed { code, stderr, .. }) => {
+                assert_eq!(code, 3);
+                assert_eq!(stderr, "refused: bad codes\n");
+            }
+            other => panic!("expected StepFailed, got {:?}", other.map(|_| ())),
+        }
+        assert!(started.elapsed() < Duration::from_secs(9));
     }
 
     #[test]
@@ -15661,7 +16913,7 @@ out: build/records.jsonl
     fn umap_project_is_in_catalog_and_versioned() {
         let op = resolve("umap_project@1").expect("umap_project is in the catalog");
         assert_eq!(op.name(), "umap_project");
-        assert_eq!(op.version(), semver::Version::new(1, 2, 0));
+        assert_eq!(op.version(), semver::Version::new(1, 2, 1));
         // No feature gate: a consumer built without `http-fetch` still resolves it.
         assert!(
             catalog().iter().any(|o| o.name() == "umap_project"),
@@ -17852,7 +19104,7 @@ out: build/records.jsonl
     }
 
     /// Each operator a transport feature carries, with a `with:` block it accepts.
-    const TRANSPORT_OPERATORS: [(&str, &str, bool, &str); 5] = [
+    const TRANSPORT_OPERATORS: [(&str, &str, bool, &str); 10] = [
         (
             "http_fetch",
             "http-fetch",
@@ -17885,6 +19137,36 @@ out: build/records.jsonl
             "opendal",
             cfg!(feature = "opendal"),
             "from: s3://bucket/a.parquet\nto: build/a.parquet",
+        ),
+        (
+            "opendal_list",
+            "opendal",
+            cfg!(feature = "opendal"),
+            "from: s3://bucket/raw/\nto: build/files.parquet",
+        ),
+        (
+            "opendal_put",
+            "opendal",
+            cfg!(feature = "opendal"),
+            "from: build/a.parquet\nto: s3://bucket/a.parquet",
+        ),
+        (
+            "statistics_read",
+            "file-readers",
+            cfg!(feature = "file-readers"),
+            "path: raw/a.sav\noutput: t",
+        ),
+        (
+            "pdf_read",
+            "file-readers",
+            cfg!(feature = "file-readers"),
+            "path: raw/a.pdf\noutput: t",
+        ),
+        (
+            "evtx_read",
+            "file-readers",
+            cfg!(feature = "file-readers"),
+            "path: raw/a.evtx\noutput: t",
         ),
     ];
 
@@ -18347,6 +19629,54 @@ out: build/records.jsonl
         run("build/daily").unwrap();
         assert!(root.join("build/daily/a.csv").exists());
         assert!(!root.join("build/daily/old.csv").exists());
+    }
+
+    #[test]
+    fn extraction_syncs_once_over_every_directory_it_wrote_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("out");
+        let zip_bytes = build_zip(
+            &[
+                ("top.txt", b"a"),
+                ("a/b/deep.txt", b"b"),
+                ("a/b/other.txt", b"c"),
+                ("skipped/not.json", b"d"),
+            ],
+            zip::CompressionMethod::Deflated,
+        );
+        let re = regex::Regex::new(r"\.txt$").unwrap();
+        let mut synced = Vec::new();
+        extract_members_then(
+            std::io::Cursor::new(&zip_bytes),
+            &dest,
+            &[],
+            Some(&re),
+            None,
+            |dirs| {
+                assert_eq!(std::fs::read(dest.join("top.txt")).unwrap(), b"a");
+                assert_eq!(std::fs::read(dest.join("a/b/other.txt")).unwrap(), b"c");
+                synced.push(dirs.iter().cloned().collect::<Vec<_>>());
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            synced,
+            [[dest.clone(), dest.join("a"), dest.join("a/b")].to_vec()]
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn the_last_sync_runs_once_for_each_filesystem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let missing = tmp.path().join("missing");
+        assert_eq!(finish_member_sync(&[missing.clone()].into()), 0);
+        assert_eq!(
+            finish_member_sync(&[tmp.path().to_path_buf(), sub, missing].into()),
+            1
+        );
     }
 
     #[test]
@@ -19033,6 +20363,267 @@ out: build/records.jsonl
         HttpFetch.run(&with, &test_ctx(dir, &env))
     }
 
+    /// An origin that gives every request `answer`, and what each one sent, body and all.
+    #[cfg(feature = "http-fetch")]
+    fn answering(answer: &str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/rpc", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (heard, answer) = (requests.clone(), answer.to_string());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                while reader.read_line(&mut request).is_ok_and(|n| n > 2) {}
+                let length = request
+                    .lines()
+                    .find_map(|l| {
+                        l.to_lowercase()
+                            .strip_prefix("content-length: ")?
+                            .parse()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                request.push_str(std::str::from_utf8(&body).unwrap());
+                heard.lock().unwrap().push(request);
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        (url, requests)
+    }
+
+    /// `HTTP/1.1 <status>` with `body`, as [`answering`] takes it.
+    #[cfg(feature = "http-fetch")]
+    fn reply(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    // The reply answers the body, so neither the copy on disk, its sidecar nor a matching
+    // pin may stand in for asking.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_post_is_sent_every_time_and_leaves_no_sidecar() {
+        let (url, requests) = answering(&reply("200 OK", "the price is 3"));
+        let dir = tempfile::tempdir().unwrap();
+        let out = artifact(dir.path());
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::fs::write(dir.path().join("ask.xml"), "<ask/>").unwrap();
+        let earlier = crate::ingress_meta::FetchMeta {
+            url: url.clone(),
+            ..Default::default()
+        };
+        crate::ingress_meta::write(&out, &earlier).unwrap();
+
+        let pin = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest("the price is 3"))
+        };
+        for body in ["body: '{\"item\": 1}'", "body_file: ask.xml"] {
+            fetch_with(
+                dir.path(),
+                &url,
+                None,
+                &format!("method: POST\n{body}\nsha256: {pin}"),
+            )
+            .unwrap();
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), "the price is 3");
+            assert!(crate::ingress_meta::read(&out).is_none());
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("POST /rpc ") && requests[0].ends_with("{\"item\": 1}"));
+        assert!(requests[1].ends_with("<ask/>"));
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_post_that_is_refused_or_answers_the_wrong_bytes_writes_nothing() {
+        let wrong_pin = format!("sha256: {}", "0".repeat(64));
+        let moved = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://elsewhere.invalid/\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n";
+        for (answer, more, says) in [
+            (
+                reply("500 Internal Server Error", "<Fault>no such item</Fault>"),
+                "",
+                "no such item",
+            ),
+            (
+                moved.to_string(),
+                "",
+                "redirected (307) to http://elsewhere.invalid/",
+            ),
+            (reply("200 OK", "other bytes"), wrong_pin.as_str(), "0000"),
+        ] {
+            let (url, requests) = answering(&answer);
+            let dir = tempfile::tempdir().unwrap();
+            let said = fetch_with(
+                dir.path(),
+                &url,
+                None,
+                &format!("method: POST\nbody: ask\n{more}"),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(said.contains(says), "{said}");
+            assert!(!artifact(dir.path()).exists(), "{says}");
+            assert_eq!(requests.lock().unwrap().len(), 1, "{says}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_is_in_the_folder_or_in_an_input_arc_linked() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let parts = outside.path().join("parts");
+        std::fs::create_dir(&parts).unwrap();
+        std::fs::write(parts.join("a.csv"), "given").unwrap();
+        std::fs::write(outside.path().join("b.csv"), "private").unwrap();
+        symlink(outside.path().join("b.csv"), parts.join("b.csv")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("in")).unwrap();
+        std::fs::write(dir.path().join("in/a.csv"), "ours").unwrap();
+        symlink(dir.path().join("in/a.csv"), dir.path().join("ours.csv")).unwrap();
+        for link in ["given", "planted"] {
+            symlink(&parts, dir.path().join(link)).unwrap();
+        }
+        symlink(outside.path().join("gone"), dir.path().join("gone")).unwrap();
+        let inputs = crate::manifest::Manifest::from_yaml_str(
+            "name: p\ninputs:\n  given:\n    path: given/\n    kind: directory\n  \
+             planted:\n    path: planted/\n    kind: directory\n  gone:\n    path: gone\n\
+             steps:\n  - name: s\n    command: echo ok\n",
+        )
+        .unwrap()
+        .inputs;
+        let made = ["given", "gone"].map(|link| {
+            let entry = crate::subflow::record_staged_entry(&dir.path().join(link)).unwrap();
+            (link.to_string(), entry)
+        });
+        let made = std::collections::BTreeMap::from(made);
+        crate::subflow::write_staged_inputs(dir.path(), &made).unwrap();
+
+        let env = HashMap::new();
+        let mut ctx = test_ctx(dir.path(), &env);
+        ctx.parent_inputs = &inputs;
+        let read = |path: &str| {
+            table_cells::ready_source("op", "from", &ctx, path)
+                .map(|file| std::fs::read_to_string(file).unwrap())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(read("in/a.csv").unwrap(), "ours");
+        assert_eq!(read("ours.csv").unwrap(), "ours");
+        assert_eq!(read("given/a.csv").unwrap(), "given");
+        for (path, says) in [
+            ("planted/a.csv", "outside"),
+            ("given/b.csv", "outside"),
+            ("given/c.csv", "cannot be read"),
+            ("gone", "cannot be read"),
+            ("given", "is not a file"),
+            ("in", "is not a file"),
+            ("c.csv", "is not a file"),
+        ] {
+            let said = read(path).unwrap_err();
+            assert!(said.contains(says), "{path}: {said}");
+        }
+        let nowhere = dir.path().join("nowhere");
+        assert!(crate::subflow::resolve_staged_input(&nowhere, &inputs, "given").is_err());
+    }
+
+    /// What a link names is outside the folder, so nothing is sent, and nothing written.
+    #[cfg(all(unix, feature = "http-fetch"))]
+    #[test]
+    fn a_step_sends_and_writes_only_inside_the_protocols_folder() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("a.csv"), "private").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("out")).unwrap();
+
+        let (url, requests) = answering(&reply("200 OK", "sent"));
+        let said = fetch_with(dir.path(), &url, None, "method: POST\nbody_file: out/a.csv")
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("body_file"), "{said}");
+        assert!(requests.lock().unwrap().is_empty());
+
+        #[cfg(feature = "opendal")]
+        {
+            let env = HashMap::new();
+            let run = |op: &dyn Operator, with: &str| {
+                op.run(
+                    &serde_yaml::from_str(with).unwrap(),
+                    &test_ctx(dir.path(), &env),
+                )
+                .unwrap_err()
+                .to_string()
+            };
+            let said = run(
+                &opendal_put::OpendalPut,
+                "from: out/a.csv\nto: ftp://127.0.0.1:1/a.csv",
+            );
+            assert!(said.contains("`from`"), "{said}");
+            let said = run(
+                &opendal_list::OpendalList,
+                "from: ftp://127.0.0.1:1/\nto: out/made/files.parquet",
+            );
+            assert!(said.contains("`to`"), "{said}");
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[cfg(feature = "opendal")]
+    #[test]
+    fn an_opendal_fetch_that_fails_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let with = "from: ftp://127.0.0.1:1/a.csv\nto: build/a.csv";
+        let said = OpendalFetch
+            .run(
+                &serde_yaml::from_str(with).unwrap(),
+                &test_ctx(dir.path(), &env),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("a.csv"), "{said}");
+        let left = std::fs::read_dir(dir.path().join("build")).unwrap();
+        assert_eq!(left.count(), 0);
+    }
+
+    #[test]
+    fn a_get_carries_no_body_and_a_request_has_one_body() {
+        for (with, says) in [
+            ("body: a", "a GET request carries no body"),
+            ("body_file: a.xml", "a GET request carries no body"),
+            ("method: POST\nbody: a\nbody_file: a.xml", "not both"),
+            ("method: DELETE", "unknown variant"),
+            (
+                "method: POST\nbody_file: /etc/hosts",
+                "inside the Protocol's folder",
+            ),
+            (
+                "method: POST\nbody_file: ../.env",
+                "inside the Protocol's folder",
+            ),
+        ] {
+            let with = serde_yaml::from_str(&format!("url: https://x.invalid/\nout: a\n{with}"));
+            let said = HttpFetchConfig::parse(&with.unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(said.contains(says), "{said}");
+        }
+        let with = "url: https://x.invalid/\nout: a\nmethod: POST\nbody_file: ask.xml";
+        let assets = HttpFetch
+            .assets(&serde_yaml::from_str(with).unwrap())
+            .unwrap();
+        assert_eq!(assets.reads, ["ask.xml"]);
+    }
+
     // The sidecar records the validator the REDIRECT offered, not the one
     // the redirect target answered under. Reverting to the final hop's `ETag` puts
     // `STORAGE_VALIDATOR` in the sidecar and reddens this.
@@ -19383,6 +20974,232 @@ out: build/records.jsonl
             assert!(
                 head.to_ascii_lowercase().contains("x-probe: probe"),
                 "{head}"
+            );
+        }
+    }
+
+    /// A file outside a Protocol's folder, with a link to it at each of `names` inside.
+    #[cfg(unix)]
+    struct PlantedLinks {
+        protocol: tempfile::TempDir,
+        outside: tempfile::TempDir,
+        names: Vec<&'static str>,
+    }
+
+    #[cfg(unix)]
+    impl PlantedLinks {
+        fn at(names: &[&'static str]) -> Self {
+            let planted = PlantedLinks {
+                protocol: tempfile::tempdir().unwrap(),
+                outside: tempfile::tempdir().unwrap(),
+                names: names.to_vec(),
+            };
+            std::fs::write(planted.kept(), "kept").unwrap();
+            for name in names {
+                let link = planted.dir().join(name);
+                std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(planted.kept(), link).unwrap();
+            }
+            planted
+        }
+
+        fn dir(&self) -> &Path {
+            self.protocol.path()
+        }
+
+        fn kept(&self) -> PathBuf {
+            self.outside.path().join("kept.txt")
+        }
+
+        /// The outside file is as it was, no link is left, and `out` is a plain file.
+        fn assert_not_followed(&self, out: &str) {
+            assert_eq!(std::fs::read_to_string(self.kept()).unwrap(), "kept");
+            for name in &self.names {
+                assert!(
+                    !self.dir().join(name).is_symlink(),
+                    "{name} is still a link"
+                );
+            }
+            let out = std::fs::symlink_metadata(self.dir().join(out)).unwrap();
+            assert!(out.is_file(), "{out:?}");
+        }
+    }
+
+    // A transfer writes `.part` and `.arcmeta` beside its artifact, and a second Protocol
+    // fetching the same URL writes both from the shared cache instead.
+    #[cfg(all(unix, feature = "http-fetch"))]
+    #[test]
+    fn http_fetch_follows_no_link_left_beside_its_output() {
+        let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+        let (_store, cache) = shared_cache();
+        for source in ["the origin", "the shared cache"] {
+            let served = server.bytes_served();
+            let planted = PlantedLinks::at(&["build/artifact.part", "build/artifact.bin.arcmeta"]);
+            fetch_with(planted.dir(), &server.url("/file"), Some(&cache), "").unwrap();
+            planted.assert_not_followed("build/artifact.bin");
+            assert_eq!(
+                std::fs::read(artifact(planted.dir())).unwrap(),
+                origin::PAYLOAD,
+                "from {source}"
+            );
+            assert!(crate::ingress_meta::read(&artifact(planted.dir())).is_some());
+            assert_eq!(
+                server.bytes_served() > served,
+                source == "the origin",
+                "from {source}"
+            );
+        }
+    }
+
+    #[cfg(all(unix, feature = "http-fetch"))]
+    #[test]
+    fn a_post_follows_no_link_left_beside_its_output() {
+        let (url, _requests) = answering(&reply("200 OK", "the price is 3"));
+        let planted = PlantedLinks::at(&["build/artifact.part", "build/artifact.bin.arcmeta"]);
+        fetch_with(planted.dir(), &url, None, "method: POST\nbody: ask").unwrap();
+        planted.assert_not_followed("build/artifact.bin");
+        assert_eq!(
+            std::fs::read_to_string(artifact(planted.dir())).unwrap(),
+            "the price is 3"
+        );
+    }
+
+    #[cfg(all(unix, feature = "http-fetch"))]
+    #[test]
+    fn html_link_discover_follows_no_link_left_beside_its_output() {
+        let server = origin::Origin::start(origin::Spec::default());
+        let planted = PlantedLinks::at(&["links.txt.part"]);
+        let env = HashMap::new();
+        let with: Value = serde_yaml::from_str(&format!(
+            "url: {}\npattern: x\nout: links.txt",
+            server.url("/blob")
+        ))
+        .unwrap();
+        HtmlLinkDiscover
+            .run(&with, &test_ctx(planted.dir(), &env))
+            .unwrap();
+        planted.assert_not_followed("links.txt");
+    }
+
+    // A folder at the `.part` name cannot be written, and renaming it would make it the output.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn html_link_discover_fails_when_its_part_file_cannot_be_written() {
+        let server = origin::Origin::start(origin::Spec::default());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("links.txt.part")).unwrap();
+        let env = HashMap::new();
+        let with: Value = serde_yaml::from_str(&format!(
+            "url: {}\npattern: x\nout: links.txt",
+            server.url("/blob")
+        ))
+        .unwrap();
+        let err = HtmlLinkDiscover
+            .run(&with, &test_ctx(dir.path(), &env))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("html_link_discover: write"), "{err}");
+        assert!(!dir.path().join("links.txt").exists());
+    }
+
+    #[cfg(all(unix, feature = "http-fetch", feature = "opendal"))]
+    #[test]
+    fn opendal_fetch_follows_no_link_left_beside_its_output() {
+        let server = origin::Origin::start(origin::Spec::default());
+        let planted = PlantedLinks::at(&["out.part"]);
+        let env = HashMap::new();
+        let with: Value =
+            serde_yaml::from_str(&format!("from: {}\nto: out.bin", server.url("/blob"))).unwrap();
+        OpendalFetch
+            .run(&with, &test_ctx(planted.dir(), &env))
+            .unwrap();
+        planted.assert_not_followed("out.bin");
+    }
+
+    /// A zip and a tar that each hold `member`, whose content is `new`.
+    fn zip_and_tar_of(member: &str) -> [(&'static str, Vec<u8>); 2] {
+        let zip = build_zip(&[(member, b"new")], zip::CompressionMethod::Stored);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(3);
+        header.set_mode(0o644);
+        header.set_mtime(1_767_225_600);
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.append_data(&mut header, member, &b"new"[..]).unwrap();
+        [("a.zip", zip), ("a.tar", tar.into_inner().unwrap())]
+    }
+
+    #[test]
+    fn archive_extract_fails_when_a_member_or_the_dates_cannot_be_written() {
+        let extract = |dir: &Path, archive: &str| {
+            let with: Value = serde_yaml::from_str(&format!(
+                "archive: {archive}\nmembers: [d/a.csv]\ndest: out\ndates: dates.json"
+            ))
+            .unwrap();
+            ArchiveExtract
+                .run(&with, &test_ctx(dir, &HashMap::new()))
+                .unwrap_err()
+                .to_string()
+        };
+        // What stands in the way, whether it is a folder, and the call it stops.
+        for (blocked, is_folder, stopped) in [
+            ("out/d", false, "mkdir"),
+            ("out/d/a.csv.part", true, "create"),
+            ("out/d/a.csv", true, "rename"),
+            ("dates.json", true, "rename"),
+        ] {
+            for (archive, bytes) in zip_and_tar_of("d/a.csv") {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join(archive), bytes).unwrap();
+                let in_the_way = dir.path().join(blocked);
+                std::fs::create_dir_all(in_the_way.parent().unwrap()).unwrap();
+                if is_folder {
+                    std::fs::create_dir(&in_the_way).unwrap();
+                } else {
+                    std::fs::write(&in_the_way, "kept").unwrap();
+                }
+                let refused = extract(dir.path(), archive);
+                assert!(
+                    refused.contains(&format!("archive_extract: {stopped} ")),
+                    "{archive}, {blocked}: {refused}"
+                );
+                assert!(
+                    !dir.path().join("dates.json").is_file(),
+                    "{archive}, {blocked}: a failed step recorded its members"
+                );
+            }
+        }
+
+        // A zip's directory still reads when a member's content is damaged.
+        let [(archive, mut bytes), _] = zip_and_tar_of("d/a.csv");
+        let content = bytes.windows(3).position(|held| held == b"new").unwrap();
+        bytes[content] = b'N';
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(archive), bytes).unwrap();
+        let refused = extract(dir.path(), archive);
+        assert!(refused.contains("extract 'd/a.csv'"), "{refused}");
+        assert!(!dir.path().join("out/d/a.csv").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_extract_follows_no_link_left_beside_its_outputs() {
+        for (archive, bytes) in zip_and_tar_of("a.csv") {
+            let planted = PlantedLinks::at(&["out/a.csv.part", "out/dates.json.part"]);
+            std::fs::write(planted.dir().join(archive), bytes).unwrap();
+            let env = HashMap::new();
+            let with: Value = serde_yaml::from_str(&format!(
+                "archive: {archive}\nmembers: [a.csv]\ndest: out\ndates: out/dates.json"
+            ))
+            .unwrap();
+            ArchiveExtract
+                .run(&with, &test_ctx(planted.dir(), &env))
+                .unwrap();
+            planted.assert_not_followed("out/a.csv");
+            planted.assert_not_followed("out/dates.json");
+            assert_eq!(
+                std::fs::read_to_string(planted.dir().join("out/a.csv")).unwrap(),
+                "new",
+                "{archive}"
             );
         }
     }
@@ -20575,6 +22392,9 @@ out: build/records.jsonl
             headers: BTreeMap::new(),
             headers_env: BTreeMap::new(),
             sha256: Some(want.clone()),
+            method: HttpMethod::Get,
+            body: None,
+            body_file: None,
         };
         let prior = crate::ingress_meta::FetchMeta {
             url: cfg.url.clone(),
