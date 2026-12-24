@@ -529,6 +529,14 @@ fn test_param_strip_sql_comments_reads_strings_as_duckdb_does() {
         assert_eq!(strip_sql_comments(sql), sql);
     }
 
+    // DuckDB reads a no-break space as a space, so the string after it is still a string.
+    for sql in [
+        "SELECT 1 AS a,\u{a0}$$--$$ AS l, getenv('ARC_PARAM_YEAR')",
+        "SELECT 1 AS a,\u{a0}E'\\' --' AS l, getenv('ARC_PARAM_YEAR')",
+    ] {
+        assert_eq!(strip_sql_comments(sql), sql.replace('\u{a0}', " "));
+    }
+
     // A `$` inside a name or a numbered parameter opens no string, and a backslash
     // escapes nothing in a plain string, so each of these comments is a comment.
     for sql in [

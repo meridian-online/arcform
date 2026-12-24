@@ -4281,7 +4281,10 @@ pub(crate) fn check_secrets(
 /// (`E'...'`) strings included, so a comment naming `ARC_PARAM_*` does not make a step
 /// depend on that parameter and a comment marker inside a string hides nothing after it.
 fn strip_sql_comments(sql: &str) -> String {
-    let bytes = sql.as_bytes();
+    // DuckDB reads a no-break space, or another unicode space, as a space, not as part of
+    // the name or string after it.
+    let spaced = crate::engine::strip_unicode_spaces(sql.as_bytes());
+    let bytes = spaced.as_slice();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     // Whether the quote at `i` follows the `E` of an escape string.
