@@ -319,10 +319,11 @@ fn send(
                 .ok_or_else(out_of_time)?
                 .min(REQUEST_TIMEOUT),
         };
-        let mut request = if limit < CONNECT_TIMEOUT {
-            agent(limit).post(service)
-        } else {
+        let connect = limit.min(CONNECT_TIMEOUT);
+        let mut request = if connect == CONNECT_TIMEOUT {
             shared.post(service)
+        } else {
+            agent(connect).post(service)
         }
         .timeout(limit);
         for (name, value) in headers {
