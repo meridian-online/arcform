@@ -7391,12 +7391,12 @@ ap.add_argument("--nowhere", default=NOWHERE)
 /// How a subprocess operator handles its child's output.
 enum OutputMode {
     /// Stream child stdout/stderr live (e.g. `splink`'s refusals), keeping
-    /// the end of stderr for a failure's error. Honours the step timeout via
+    /// the end of stderr for a failure's error. Honours the timeout via
     /// `wait_with_timeout`.
     Inherit,
     /// Capture stdout+stderr into `StepOutput` — for ops that parse stdout
     /// (`datapackage_describe`) or surface child stderr. Both pipes are read while the
-    /// child runs (no fill-up deadlock). Honours the step timeout via `wait_with_timeout`;
+    /// child runs (no fill-up deadlock). Honours the timeout via `wait_with_timeout`;
     /// output still held open then, by a process the child left running, is a timeout too.
     Capture,
 }
@@ -7499,7 +7499,7 @@ fn run_process_within(
             let started = std::time::Instant::now();
             let stdout = crate::engine::CapturedPipe::start(child.stdout.take());
             let stderr = crate::engine::CapturedPipe::start(child.stderr.take());
-            let status = crate::engine::wait_with_timeout(&mut child, ctx.timeout, name)?;
+            let status = crate::engine::wait_with_timeout(&mut child, timeout, name)?;
             if !status.success() {
                 let stderr = stderr.finish_failed();
                 return Err(Error::StepFailed {
@@ -7509,9 +7509,7 @@ fn run_process_within(
                 });
             }
             let whole = |pipe: crate::engine::CapturedPipe| {
-                let left = ctx
-                    .timeout
-                    .map(|limit| limit.saturating_sub(started.elapsed()));
+                let left = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
                 pipe.finish(left).ok_or_else(|| Error::StepTimeout {
                     step: name.to_string(),
                 })
@@ -14872,6 +14870,50 @@ mod tests {
                 ),
             }
             assert!(started.elapsed() < Duration::from_secs(6), "{script}");
+        }
+    }
+
+    // The step allows a minute, so only the shorter timeout passed in can stop these early:
+    // the first while the process runs, the second while its output is held open.
+    #[test]
+    fn a_captured_process_is_stopped_at_a_timeout_shorter_than_its_steps() {
+        let dir = std::env::temp_dir();
+        let env = HashMap::new();
+        let ctx = OpContext {
+            timeout: Some(Duration::from_secs(60)),
+            ..test_ctx(&dir, &env)
+        };
+        for script in ["exec sleep 8", "sleep 8 & echo x"] {
+            let args = ["-c".to_string(), script.to_string()];
+            let limit = Some(Duration::from_secs(1));
+            let started = std::time::Instant::now();
+            match run_process_within("sh", &args, &ctx, limit, OutputMode::Capture, "t") {
+                Err(Error::StepTimeout { step }) => assert_eq!(step, "t"),
+                other => panic!(
+                    "{script}: expected StepTimeout, got {:?}",
+                    other.map(|_| ())
+                ),
+            }
+            assert!(started.elapsed() < Duration::from_secs(6), "{script}");
+        }
+    }
+
+    // What is left of the timeout once the process exits is still allowed for its output.
+    #[test]
+    fn captured_output_that_ends_after_the_process_but_within_the_timeout_is_kept() {
+        let script = "(sleep 2; echo late) & echo early";
+        let out = capture_sh(script, Some(Duration::from_secs(60))).unwrap();
+        assert_eq!(out.stdout.as_deref(), Some("early\nlate\n"));
+    }
+
+    // The process and its output share one timeout: 3 of the 4 seconds go on the process, so
+    // output held open for 3 more is too late, though it would fit in a timeout of its own.
+    #[test]
+    fn time_a_captured_process_took_is_not_given_again_to_its_output() {
+        let script = "sleep 3; sleep 3 & echo x";
+        match capture_sh(script, Some(Duration::from_secs(4))) {
+            Err(Error::StepTimeout { step }) => assert_eq!(step, "t"),
+            other => panic!("expected StepTimeout, got {:?}", other.map(|_| ())),
         }
     }
 
