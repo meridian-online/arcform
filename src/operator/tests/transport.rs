@@ -2022,17 +2022,20 @@ fn only_a_broken_request_at_the_time_limit_is_a_timeout() {
 
 // Each fetch writes one file, and it is a name inside the Protocol's folder.
 #[test]
-fn http_fetch_opendal_fetch_and_dlt_refuse_a_destination_outside_the_protocol() {
+fn opendal_fetch_and_every_other_fetch_refuse_a_destination_outside_the_protocol() {
     let outside = tempfile::tempdir().unwrap();
     let absolute = outside.path().join("a.csv").display().to_string();
     for dest in [absolute.as_str(), "../a.csv", "build/../../a.csv", ""] {
-        for (op, with) in fetches_to("http://127.0.0.1:9/a", dest) {
+        let links = format!("url: http://127.0.0.1:9/a\npattern: a\nout: {dest:?}");
+        let mut fetches = fetches_to("http://127.0.0.1:9/a", dest);
+        fetches.push((&HtmlLinkDiscover, serde_yaml::from_str(&links).unwrap()));
+        for (op, with) in fetches {
             let refused = match op.assets(&with) {
                 Err(e) => e.to_string(),
                 Ok(_) => panic!("{} took {dest:?}", op.name()),
             };
             assert!(
-                refused.contains("inside the Protocol's folder"),
+                refused.contains("a file inside the Protocol's folder"),
                 "{}: {refused}",
                 op.name()
             );

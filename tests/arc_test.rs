@@ -665,7 +665,8 @@ fn a_fixture_landing_above_the_protocol_is_refused_and_writes_nothing() {
     let (code, stdout, stderr) = p.arc_test();
     assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(
-        format!("{stdout}{stderr}").contains("`out` is a path inside the Protocol's folder"),
+        format!("{stdout}{stderr}")
+            .contains("`out` is a path to a file inside the Protocol's folder"),
         "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert_eq!(std::fs::read_to_string(real).unwrap(), "the user's own\n");

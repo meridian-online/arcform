@@ -88,17 +88,23 @@ pub(crate) fn check_relative_path(op: &str, field: &str, path: &str) -> Result<(
 /// taken. Only the path as written is read: a folder in it that is a symbolic link is
 /// followed, since people link `build` to a larger drive.
 pub(crate) fn check_fetch_dest(op: &str, field: &str, path: &str) -> Result<()> {
-    let plain = path
-        .split('/')
-        .filter(|name| !matches!(*name, "" | "."))
-        .collect::<Vec<_>>()
-        .join("/");
-    // Joining the names would hide these from the check: an address's `//` among them.
-    let as_given = crate::asset_kind::is_remote(path)
+    // `./` first would hide an address or a drive from the checks on how a path starts.
+    let named = path.trim_start_matches("./");
+    let drive = named.as_bytes().get(1) == Some(&b':');
+    let last = path.rsplit('/').next().unwrap_or_default();
+    if crate::asset_kind::is_remote(named)
+        || drive
         || path.starts_with('/')
-        || path.ends_with('/')
-        || path.ends_with("/.");
-    check_relative_path(op, field, if as_given { path } else { &plain })
+        || path.contains('\\')
+        || matches!(last, "" | ".")
+        || path.split('/').any(|name| name == "..")
+    {
+        return Err(Error::ManifestValidation(format!(
+            "{op}: `{field}` is a path to a file inside the Protocol's folder, written from \
+             that folder with `/` between its names and no `..`, not `{path}`"
+        )));
+    }
+    Ok(())
 }
 
 /// The file at `path` below `dir`, which the setting `field` names and the operator is
@@ -485,8 +491,10 @@ mod tests {
             "a\\b.csv",
             "C:/a.csv",
             "s3://b/a.csv",
+            "./s3://b/a.csv",
         ] {
-            assert!(check_fetch_dest("op", "out", path).is_err(), "{path}");
+            let refused = check_fetch_dest("op", "out", path).unwrap_err().to_string();
+            assert!(refused.ends_with(&format!("not `{path}`")), "{refused}");
         }
         for path in [
             "a.csv",

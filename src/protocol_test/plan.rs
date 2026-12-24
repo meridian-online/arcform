@@ -1344,8 +1344,9 @@ mod tests {
 
     #[test]
     fn a_fixture_or_a_kept_step_writing_outside_the_folder_is_refused() {
-        // `http_fetch` refuses such a path when the manifest is read; this step does not.
-        let steps = "  - name: fetch\n    op: html_link_discover@1\n    with:\n      url: https://example.com/\n      pattern: a\n      out: ./raw/../../raw/a.csv\n";
+        // A fetch refuses such a path when the manifest is read; a command's `produces:` does not.
+        let steps =
+            "  - name: fetch\n    command: \"true\"\n    produces: [./raw/../../raw/a.csv]\n";
         let err = plan(steps, &[], &test_with(&[("fetch", "a.csv")], &[])).unwrap_err();
         assert_eq!(
             err,
