@@ -261,7 +261,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 126] = [
+const MODULE_FILES: [&str; 175] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -275,6 +275,7 @@ const MODULE_FILES: [&str; 126] = [
     // Reads a check or measure step's file as one query. Private to the crate.
     "check.rs",
     "cli.rs",
+    "cli/tests.rs",
     // The `connections:` schema and its validation: named databases a Protocol reads
     // from, holding the names of credential variables and never their values.
     "connection.rs",
@@ -291,6 +292,8 @@ const MODULE_FILES: [&str; 126] = [
     "duckdb_tokens.rs",
     "edit.rs",
     "engine.rs",
+    "engine/extension_tests.rs",
+    "engine/tests.rs",
     "error.rs",
     // Read-only vetted DuckDB extension metadata and Query.Farm pinned key fingerprints.
     "extension_meta.rs",
@@ -304,6 +307,7 @@ const MODULE_FILES: [&str; 126] = [
     "ingress_meta.rs",
     "inspect.rs",
     "introspect.rs",
+    "introspect/tests.rs",
     "lake/check.rs",
     "lake/commit.rs",
     "lake/descriptor.rs",
@@ -416,6 +420,17 @@ const MODULE_FILES: [&str; 126] = [
     // Loads the rows of a file-reading operator into tables in one transaction. Private to
     // the crate: it exports nothing.
     "operator/table_load.rs",
+    "operator/tests.rs",
+    "operator/tests/datapackage_describe.rs",
+    "operator/tests/fetch_cache.rs",
+    "operator/tests/finetype_validate.rs",
+    "operator/tests/packaged_scripts.rs",
+    "operator/tests/parquet_export.rs",
+    "operator/tests/processes.rs",
+    "operator/tests/step_secrets.rs",
+    "operator/tests/transport.rs",
+    "operator/tests/umap_and_text_embed.rs",
+    "operator/tests/uv_scripts.rs",
     "owned_folder.rs",
     "precondition.rs",
     "protocol_files.rs",
@@ -441,6 +456,20 @@ const MODULE_FILES: [&str; 126] = [
     "record/reader_ops.rs",
     "record/sink_ops.rs",
     "record/table_ops.rs",
+    "record/tests.rs",
+    "record/tests/arguments.rs",
+    "record/tests/basic_operations.rs",
+    "record/tests/catalogue.rs",
+    "record/tests/column_operations.rs",
+    "record/tests/extensions.rs",
+    "record/tests/operator_steps.rs",
+    "record/tests/recording.rs",
+    "record/tests/recording_operations.rs",
+    "record/tests/rewriting.rs",
+    "record/tests/row_operations.rs",
+    "record/tests/sinks.rs",
+    "record/tests/step_details.rs",
+    "record/tests/table_operations.rs",
     "registry/cache.rs",
     "registry/index.rs",
     "registry/mod.rs",
@@ -457,6 +486,26 @@ const MODULE_FILES: [&str; 126] = [
     // Validator, offline RunSummary, and resolver for Protocol-bound Markdown reports.
     "report_resolve.rs",
     "runner.rs",
+    "runner/run_log_upload_tests.rs",
+    "runner/tests.rs",
+    "runner/tests/child_runs.rs",
+    "runner/tests/connections.rs",
+    "runner/tests/directory_assets.rs",
+    "runner/tests/engine_version.rs",
+    "runner/tests/glob_patterns.rs",
+    "runner/tests/hooks.rs",
+    "runner/tests/loaded_extensions.rs",
+    "runner/tests/outputs.rs",
+    "runner/tests/parameters.rs",
+    "runner/tests/preconditions.rs",
+    "runner/tests/preflight.rs",
+    "runner/tests/retries.rs",
+    "runner/tests/run_log.rs",
+    "runner/tests/run_secrets.rs",
+    "runner/tests/staleness.rs",
+    "runner/tests/step_kinds.rs",
+    "runner/tests/steps.rs",
+    "runner/tests/upstream.rs",
     // The in-memory DuckDB the DuckLake code opens, with scan read-ahead off.
     // Private to the crate.
     "scratch_duckdb.rs",
