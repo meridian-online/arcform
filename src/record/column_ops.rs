@@ -657,7 +657,7 @@ pub(super) fn derive_column_parameters() -> serde_json::Value {
                     so a name that needs quotes is given without them. \
                     A name the table already has fails the run. \
                     The step adds the column as `__arc_derived` first and then renames it, \
-                    so a table that already holds a column of that name is not one this operation can add to.",
+                    so a table that already holds a column of that name fails the run.",
                 "x-kind": "column",
                 "x-new": true,
             },
@@ -684,8 +684,9 @@ pub(super) fn derive_column_parameters() -> serde_json::Value {
 /// refusing, and `ALTER TABLE .. RENAME COLUMN` makes DuckDB refuse it when the
 /// step runs. arc does not open the database when it records, so it cannot
 /// refuse the clash then. `__arc_derived` is a name the step reserves: a table
-/// that already holds a column called that is not one this operation can add to,
-/// since the select would suffix the new column and the `ALTER` rename the old.
+/// that already holds a column called that fails the run
+/// ([`refuse_internal_name_clash`](super::refuse_internal_name_clash)), since the
+/// select would suffix the new column and the `ALTER` rename the old.
 ///
 /// The two are one transaction, as [`rename_column_sql`]'s are, so a clash leaves
 /// no table made under the step's name with the column under its temporary name.

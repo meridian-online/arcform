@@ -1384,6 +1384,63 @@ pub(crate) fn leaves_the_folder(path: &str) -> bool {
     false
 }
 
+/// The SQL of a step that adds a column under a name of arc's own (`__arc_…`) and
+/// then renames it, with a statement before the renames that fails the run when
+/// the table read already had a column of that name; any other SQL as it is.
+///
+/// DuckDB does not refuse two columns of one name in a `CREATE TABLE … AS`: it
+/// keeps the first and gives the second a suffix (`__arc_numbered_1`), so the
+/// rename would then take the table's own column for the new one. The statement
+/// looks for that suffixed name in the table just made, inside the step's
+/// transaction, so a refused run leaves no table behind. It names only the
+/// catalogue, so it adds no table to what the step reads.
+///
+/// Every operation's SQL passes through here ([`Operation::model`]), so a writer
+/// needs no check of its own. [`RENAME_COLUMN`] is left out: the column it
+/// renames is the table's, and it is how a clash is put right.
+fn refuse_internal_name_clash(operation: &str, step: &str, sql: String) -> String {
+    if operation == RENAME_COLUMN {
+        return sql;
+    }
+    let rename = format!("ALTER TABLE {} RENAME COLUMN ", quote_ident(step));
+    let Some(body) = sql.strip_suffix("COMMIT;\n") else {
+        return sql;
+    };
+    // The renames are the last statements before the `COMMIT`, a line each. Read
+    // from the end, so text an argument holds is never taken for one.
+    let mut start = body.len();
+    let mut suffixed = Vec::new();
+    for line in body.split_inclusive('\n').rev() {
+        let Some(name) = line
+            .strip_prefix(&rename)
+            .and_then(|rest| rest.split_once(" TO "))
+            .map(|(name, _)| name)
+            .filter(|name| name.starts_with("__arc_"))
+        else {
+            break;
+        };
+        suffixed.push(format!("'{name}_1'"));
+        start -= line.len();
+    }
+    if suffixed.is_empty() {
+        return sql;
+    }
+    suffixed.reverse();
+    let guard = format!(
+        "SELECT CASE WHEN count(*) > 0 THEN error('{operation}: the table read already has a column \
+         called ' || regexp_replace(min(column_name), '_1$', '') || ', a name this step uses for \
+         itself; rename that column first') END\n\
+         FROM duckdb_columns()\n\
+         WHERE database_name = current_database()\n  \
+           AND schema_name = current_schema()\n  \
+           AND lower(table_name) = lower('{}')\n  \
+           AND lower(column_name) IN ({});\n",
+        sql_escape(step),
+        suffixed.join(", "),
+    );
+    format!("{}{guard}{}", &sql[..start], &sql[start..])
+}
+
 /// `name` as a double-quoted SQL identifier, a `"` inside it doubled. The step's
 /// own name is always quoted, so a name arc admits that would otherwise read as
 /// SQL — [`valid_step_name`] admits a `"` — cannot break out of the statement.
@@ -2543,7 +2600,7 @@ impl Operation {
             reads: &reads,
             arguments,
         };
-        let sql = (self.sql)(&recording);
+        let sql = refuse_internal_name_clash(self.long_name, name, (self.sql)(&recording));
         let extensions = self.required_extensions(&recording);
         let preview_sql = match self.preview_sql {
             Some(build_preview) => {
