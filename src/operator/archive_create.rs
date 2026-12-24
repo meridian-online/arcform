@@ -3,7 +3,7 @@
 //! The same files give the same bytes on every run and every machine: members are
 //! sorted by name, and carry one fixed date and permission rather than the files' own.
 //! Matching is the engine's own (`crate::runner::expand_pattern`, then
-//! `crate::runner::drop_hidden_matches`), so the files a pattern packs are the ones the
+//! `crate::runner::drop_hidden_matches`, then `crate::ingress_meta::is_sidecar`), so the files a pattern packs are the ones the
 //! engine hashes to tell whether the step is stale.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -280,7 +280,8 @@ impl ArchiveCreateConfig {
     }
 
     /// The files `pattern` matches, without the hidden ones unless it names one itself:
-    /// a `.env` beside the data is not something a `*` should pack.
+    /// a `.env` beside the data is not something a `*` should pack. Nor is arc's own record
+    /// beside a fetched file, which changes each time its source is asked.
     fn matched(&self, dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
         let components: Vec<&str> = pattern.split('/').collect();
         let mut found = Vec::new();
@@ -291,6 +292,7 @@ impl ArchiveCreateConfig {
             )
         })?;
         drop_hidden_matches(dir, &components, &mut found);
+        found.retain(|path| !crate::ingress_meta::is_sidecar(path));
         Ok(found)
     }
 }
@@ -493,6 +495,24 @@ mod tests {
         ] {
             assert_eq!(names(yaml, dir.path()), expected, "{yaml}");
         }
+    }
+
+    #[test]
+    fn a_pattern_passes_over_the_record_beside_a_fetched_file() {
+        let dir = folder();
+        let names = |yaml: &str| -> Vec<String> {
+            let members = parse(yaml).unwrap().members(dir.path(), &IndexMap::new());
+            members.unwrap().into_keys().collect()
+        };
+        let all = "{files: ['out/*'], dest: a.zip}";
+        let before = names(all);
+        let meta = crate::ingress_meta::FetchMeta::default();
+        crate::ingress_meta::write(&dir.path().join("out/a.csv"), &meta).unwrap();
+        assert_eq!(names(all), before);
+        assert_eq!(
+            names("{files: [out/a.csv.arcmeta], dest: a.zip}"),
+            ["out/a.csv.arcmeta"]
+        );
     }
 
     #[test]
