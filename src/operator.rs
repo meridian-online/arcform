@@ -13431,8 +13431,7 @@ impl Operator for Uv {
         cfg.validate()?;
         let args = uv_invocation(&cfg, ctx.dir)?;
         // Inherit, not Capture: a Protocol's own script is the one place a person
-        // put print statements on purpose, and Inherit is also the mode that honours
-        // the step timeout.
+        // put print statements on purpose, and Inherit shows them as they are printed.
         run_process("uv", &args, ctx, OutputMode::Inherit, "uv")
     }
 }
