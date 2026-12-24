@@ -398,16 +398,11 @@ static GOOGLE_SHEETS_WRITE: google_sheets_write::GoogleSheetsWrite =
 
 /// The built-in operator catalog: every operator, in every build.
 ///
-/// A transport feature gates only an operator's `run`, never its name, version,
-/// `with:` config or the assets it declares, so a build without the transport still
-/// validates and describes a manifest that names the operator. The ureq-backed ops
-/// (`http_fetch`, `html_link_discover`, `google_sheets_write`, and the lake's
-/// `ducklake_write` and `lake_descriptor`) run only under `http-fetch` (enabled via `cli`; a
-/// `default-features = false` library consumer builds without ureq, see Cargo.toml),
-/// `stata_write` runs only under `file-writers` (enabled via `cli`), and
-/// `opendal_fetch`, `opendal_list` and `opendal_put` run only under `opendal` (off by default to keep the single
-/// binary lean). Run without its feature, each fails naming the feature it needs:
-/// see [`transport_missing`].
+/// A cargo feature gates only an operator's `run`, never its name, version,
+/// `with:` config or the assets it declares, so a build without the feature still
+/// validates and describes a manifest that names the operator. Each operator that
+/// needs a feature names it in [`Operator::missing_feature`], and a run without that
+/// feature is refused, naming it (see [`refuse_unrunnable`]).
 fn catalog() -> Vec<&'static dyn Operator> {
     #[allow(unused_mut)]
     let mut ops: Vec<&'static dyn Operator> = vec![
