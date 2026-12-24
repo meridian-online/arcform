@@ -92,7 +92,7 @@ impl FetchCache {
     ///
     /// `None` is not an error: without a cache every fetch behaves exactly as it did
     /// before this module existed, which is the comparison
-    /// `a_cached_run_and_an_uncached_run_agree` (in `src/operator.rs`) makes.
+    /// `a_cached_run_and_an_uncached_run_agree` (in `src/operator/tests/fetch_cache.rs`) makes.
     pub fn from_env() -> Option<Self> {
         Self::resolve_root(std::env::var_os(CACHE_ENV), dirs::home_dir()).map(Self::at)
     }

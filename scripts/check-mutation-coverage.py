@@ -433,6 +433,41 @@ def test_region(lines: list[str], masks: list[list[bool]]) -> set[int]:
     return {i for i, conditions in cfg_regions(lines, masks).items() if "test" in conditions}
 
 
+def is_test_file(root: Path, path: str) -> bool:
+    """Whether a file under `src/` is compiled for tests alone.
+
+    A test module kept in a file of its own says nothing about it there: the
+    `#[cfg(test)]` sits on the `mod name;` that declares the file, in its parent, or
+    on a declaration further up.  Without following those, every line of a moved test
+    module reads as production code.  An `any(...)` does not count, since that module
+    is compiled for another reason too.
+    """
+    file = Path(path)
+    module = file.parent if file.name == "mod.rs" else file.with_suffix("")
+    while len(module.parts) > 1:
+        parent = module.parent
+        if len(parent.parts) == 1:
+            candidates = [parent / "lib.rs", parent / "main.rs"]
+        else:
+            candidates = [parent.with_suffix(".rs"), parent / "mod.rs"]
+        declaration = re.compile(rf"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+{re.escape(module.name)}\s*;")
+        for candidate in candidates:
+            if not (root / candidate).exists():
+                continue
+            lines = (root / candidate).read_text().splitlines()
+            for i, line in enumerate(lines):
+                if not declaration.match(line):
+                    continue
+                above = i - 1
+                while above >= 0 and lines[above].lstrip().startswith(("#[", "//")):
+                    m = CFG_ATTR.match(lines[above])
+                    if m and "any(" not in m.group("pred") and "test" in cfg_conditions(m.group("pred")):
+                        return True
+                    above -= 1
+        module = parent
+    return False
+
+
 def enclosing_function(lines: list[str], index: int) -> str:
     """The name of the `fn` a line sits inside, for the report's benefit."""
     pattern = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
@@ -3616,6 +3651,13 @@ def main(argv: list[str] | None = None) -> int:
                 print("      is invisible here.  Code review is what catches that one.")
             print("(This check is scoped to the diff by design: it does not walk the crate.)")
             return 0
+
+        test_files = [path for path in changed if is_test_file(root, path)]
+        if test_files:
+            # Left out before the features are worked out as well: a test's own `cfg`
+            # does not say what the production code beside it needs.
+            print(f"test files        {len(test_files)} (compiled for tests alone, not mutated)")
+            changed = {path: lines for path, lines in changed.items() if path not in test_files}
 
         mutants: list[Mutant] = []
         for path, lines in sorted(changed.items()):

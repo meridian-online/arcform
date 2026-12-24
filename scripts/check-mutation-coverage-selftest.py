@@ -1597,6 +1597,42 @@ def _() -> None:
     )
 
 
+@case("a file declared by `#[cfg(test)] mod name;` is test code, and so is what it declares")
+def _() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for path, text in {
+            "src/lib.rs": "mod a;\n#[cfg(test)]\nmod fixtures;\nmod plain;\n",
+            "src/a.rs": "mod part;\n\n#[cfg(test)]\n// why it is apart\n#[allow(dead_code)]\nmod tests;\n"
+            '#[cfg(all(test, feature = "mcp"))]\nmod gated_tests;\n'
+            '#[cfg(any(test, feature = "mcp"))]\nmod shared;\n'
+            "#[cfg(not(test))]\nmod real;\n",
+            "src/a/tests.rs": "mod one;\n",
+            "src/plain/mod.rs": "#[cfg(test)]\nmod tests;\n",
+        }.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(text)
+        for path in (
+            "src/fixtures.rs",
+            "src/a/tests.rs",
+            "src/a/tests/one.rs",
+            "src/a/gated_tests.rs",
+            "src/plain/tests.rs",
+            "src/plain/tests/mod.rs",
+        ):
+            check(f"{path} is test code", mc.is_test_file(root, path))
+        for path in (
+            "src/lib.rs",
+            "src/a.rs",
+            "src/a/part.rs",
+            "src/a/shared.rs",
+            "src/a/real.rs",
+            "src/plain/mod.rs",
+            "src/undeclared.rs",
+        ):
+            check(f"{path} is not", not mc.is_test_file(root, path))
+
+
 @case("a hashed raw string masks its own contents and nothing after it")
 def _() -> None:
     # `r#"..."#` was not recognised at all: the mask looked at the character
