@@ -168,24 +168,37 @@ impl StderrTail {
     }
 }
 
-/// A child's standard output, read to its end by a thread while the child runs.
-struct CapturedStdout {
-    text: std::sync::mpsc::Receiver<String>,
+/// One of a child's output pipes, read by a thread while the child runs and kept whole, so
+/// the child cannot fill the pipe and stall.
+pub(crate) struct CapturedPipe {
+    kept: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    done: std::sync::mpsc::Receiver<()>,
 }
 
-impl CapturedStdout {
-    /// Take `child`'s piped standard output and start reading it.
-    fn start(child: &mut std::process::Child) -> Self {
-        let (text_tx, text) = std::sync::mpsc::channel();
-        let pipe = child.stdout.take();
+impl CapturedPipe {
+    /// Start reading `pipe`. `None`, a child with no such pipe, gives no output.
+    pub(crate) fn start(pipe: Option<impl Read + Send + 'static>) -> Self {
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shared = std::sync::Arc::clone(&kept);
+        let (done_tx, done) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut read = String::new();
             if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_string(&mut read);
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend_from_slice(&chunk[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
             }
-            let _ = text_tx.send(read);
+            let _ = done_tx.send(());
         });
-        CapturedStdout { text }
+        CapturedPipe { kept, done }
     }
 
     /// The whole output, once the child has exited. A process the child left behind can hold
@@ -193,11 +206,23 @@ impl CapturedStdout {
     /// rest of the step's timeout, or as long as it takes when that is `None`. Gives `None`
     /// when it is still open then. The wait is never shorter than [`STDERR_SETTLE`], so a
     /// child that exits just inside its timeout has what is still in the pipe read.
-    fn finish(self, left: Option<Duration>) -> Option<String> {
+    pub(crate) fn finish(self, left: Option<Duration>) -> Option<Vec<u8>> {
         match left {
-            None => self.text.recv().ok(),
-            Some(left) => self.text.recv_timeout(left.max(STDERR_SETTLE)).ok(),
+            None => self.done.recv().ok()?,
+            Some(left) => self.done.recv_timeout(left.max(STDERR_SETTLE)).ok()?,
         }
+        Some(self.take())
+    }
+
+    /// What came, once the child has exited and failed: waits up to [`STDERR_GRACE`] for the
+    /// output to close, whole or not.
+    pub(crate) fn finish_failed(self) -> Vec<u8> {
+        let _ = self.done.recv_timeout(STDERR_GRACE);
+        self.take()
+    }
+
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.kept.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -1565,7 +1590,7 @@ impl Engine for DuckDbEngine {
         // Keep captured stdout verbatim for `ARC_PARAM_` hand-off between steps: it is not
         // printed or written to the run record, and any later output or error is scrubbed at
         // its own boundary.
-        let captured = capture_stdout.then(|| CapturedStdout::start(&mut child));
+        let captured = capture_stdout.then(|| CapturedPipe::start(child.stdout.take()));
 
         let started = Instant::now();
         let status = wait_with_timeout(&mut child, timeout, command)?;
@@ -1589,9 +1614,10 @@ impl Engine for DuckDbEngine {
         let captured_stdout = match captured {
             Some(out) => {
                 let left = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
-                let text = out.finish(left).ok_or_else(|| Error::StepTimeout {
+                let bytes = out.finish(left).ok_or_else(|| Error::StepTimeout {
                     step: command.to_string(),
                 })?;
+                let text = String::from_utf8(bytes).unwrap_or_default();
                 Some(text.trim_end_matches('\n').to_string())
             }
             None => None,
