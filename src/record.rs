@@ -1396,8 +1396,8 @@ pub(crate) fn leaves_the_folder(path: &str) -> bool {
 /// holds only `__arc_numbered_1` is no clash: the new column comes after it, under
 /// the plain name. (`map-schema`, which puts its columns first, refuses that table
 /// too.) A writer therefore names the column in its outermost `SELECT`, after the
-/// table's own. The statement names only the catalogue, so it adds no table to what
-/// the step reads.
+/// table's own. The statement reads only `duckdb_columns()`, which arc does not
+/// take for a table the step reads.
 ///
 /// Every operation's SQL passes through here ([`Operation::model`]), so a writer
 /// needs no check of its own for the names it renames; one it only works with and
