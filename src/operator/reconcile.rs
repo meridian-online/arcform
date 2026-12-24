@@ -279,6 +279,10 @@ fn refused(message: String) -> Error {
 ///
 /// A redirect is refused with the address it names, not followed: the request carries the
 /// column's values and perhaps a credential, and the step names where those go.
+///
+/// `agent` keeps the connection from one batch to the next. Near the deadline the request
+/// has an agent of its own, since ureq takes the limit on connecting from the agent and
+/// not from the request.
 #[cfg(feature = "http-fetch")]
 fn send(
     agent: &ureq::Agent,
@@ -294,14 +298,25 @@ fn send(
     let queries = queries.to_string();
     let mut attempt = 1;
     loop {
-        let mut request = agent.post(service).timeout(match deadline {
+        let left = match deadline {
             None => REQUEST_TIMEOUT,
             Some(at) => at
                 .checked_duration_since(Instant::now())
                 .filter(|left| !left.is_zero())
                 .ok_or_else(out_of_time)?
                 .min(REQUEST_TIMEOUT),
-        });
+        };
+        let connect = super::connect_limit(Some(left));
+        let mut request = if connect < super::connect_limit(None) {
+            ureq::builder()
+                .redirects(0)
+                .timeout_connect(connect)
+                .build()
+                .post(service)
+        } else {
+            agent.post(service)
+        }
+        .timeout(left);
         for (name, value) in headers {
             request = request.set(name, value);
         }
@@ -472,7 +487,10 @@ impl Operator for Reconcile {
         // way leaves the last run's tables as they were.
         let added = cfg.added();
         let values = distinct_values(NAME, ctx.db_path, &cfg.input, &cfg.column, &added)?;
-        let agent = ureq::builder().redirects(0).build();
+        let agent = ureq::builder()
+            .redirects(0)
+            .timeout_connect(super::connect_limit(None))
+            .build();
         let mut found: BTreeMap<&str, Vec<Candidate>> = BTreeMap::new();
         for batch in values.chunks(cfg.batch_size as usize) {
             let queries = cfg.queries(batch);
@@ -573,6 +591,19 @@ mod tests {
         let required = Reconcile.required_secrets(&with).unwrap();
         let names: Vec<&str> = required.iter().map(|s| s.env_var.as_str()).collect();
         assert_eq!(names, ["BANK_KEY"]);
+    }
+
+    /// 192.0.2.1 is set aside for documentation, so nothing answers there.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_service_that_never_answers_ends_at_the_time_limit() {
+        use std::time::{Duration, Instant};
+        let agent = ureq::builder().redirects(0).build();
+        let started = Instant::now();
+        let limit = Some(started + Duration::from_secs(1));
+        let sent = send(&agent, "http://192.0.2.1/", &[], &json!({}), limit);
+        assert!(matches!(sent, Err(Error::StepTimeout { .. })), "{sent:?}");
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[test]
