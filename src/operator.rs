@@ -20258,17 +20258,74 @@ out: build/records.jsonl
         planted.assert_not_followed("out.bin");
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn archive_extract_follows_no_link_left_beside_its_outputs() {
-        let zip = build_zip(&[("a.csv", b"new")], zip::CompressionMethod::Stored);
+    /// A zip and a tar that each hold `member`, whose content is `new`.
+    fn zip_and_tar_of(member: &str) -> [(&'static str, Vec<u8>); 2] {
+        let zip = build_zip(&[(member, b"new")], zip::CompressionMethod::Stored);
         let mut header = tar::Header::new_gnu();
         header.set_size(3);
         header.set_mode(0o644);
         header.set_mtime(1_767_225_600);
         let mut tar = tar::Builder::new(Vec::new());
-        tar.append_data(&mut header, "a.csv", &b"new"[..]).unwrap();
-        for (archive, bytes) in [("a.zip", zip), ("a.tar", tar.into_inner().unwrap())] {
+        tar.append_data(&mut header, member, &b"new"[..]).unwrap();
+        [("a.zip", zip), ("a.tar", tar.into_inner().unwrap())]
+    }
+
+    #[test]
+    fn archive_extract_fails_when_a_member_or_the_dates_cannot_be_written() {
+        let extract = |dir: &Path, archive: &str| {
+            let with: Value = serde_yaml::from_str(&format!(
+                "archive: {archive}\nmembers: [d/a.csv]\ndest: out\ndates: dates.json"
+            ))
+            .unwrap();
+            ArchiveExtract
+                .run(&with, &test_ctx(dir, &HashMap::new()))
+                .unwrap_err()
+                .to_string()
+        };
+        // What stands in the way, whether it is a folder, and the call it stops.
+        for (blocked, is_folder, stopped) in [
+            ("out/d", false, "mkdir"),
+            ("out/d/a.csv.part", true, "create"),
+            ("out/d/a.csv", true, "rename"),
+            ("dates.json", true, "rename"),
+        ] {
+            for (archive, bytes) in zip_and_tar_of("d/a.csv") {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join(archive), bytes).unwrap();
+                let in_the_way = dir.path().join(blocked);
+                std::fs::create_dir_all(in_the_way.parent().unwrap()).unwrap();
+                if is_folder {
+                    std::fs::create_dir(&in_the_way).unwrap();
+                } else {
+                    std::fs::write(&in_the_way, "kept").unwrap();
+                }
+                let refused = extract(dir.path(), archive);
+                assert!(
+                    refused.contains(&format!("archive_extract: {stopped} ")),
+                    "{archive}, {blocked}: {refused}"
+                );
+                assert!(
+                    !dir.path().join("dates.json").is_file(),
+                    "{archive}, {blocked}: a failed step recorded its members"
+                );
+            }
+        }
+
+        // A zip's directory still reads when a member's content is damaged.
+        let [(archive, mut bytes), _] = zip_and_tar_of("d/a.csv");
+        let content = bytes.windows(3).position(|held| held == b"new").unwrap();
+        bytes[content] = b'N';
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(archive), bytes).unwrap();
+        let refused = extract(dir.path(), archive);
+        assert!(refused.contains("extract 'd/a.csv'"), "{refused}");
+        assert!(!dir.path().join("out/d/a.csv").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_extract_follows_no_link_left_beside_its_outputs() {
+        for (archive, bytes) in zip_and_tar_of("a.csv") {
             let planted = PlantedLinks::at(&["out/a.csv.part", "out/dates.json.part"]);
             std::fs::write(planted.dir().join(archive), bytes).unwrap();
             let env = HashMap::new();
