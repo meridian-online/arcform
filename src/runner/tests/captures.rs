@@ -275,6 +275,26 @@ fn a_step_that_reads_a_file_and_a_value_from_a_command_is_held_to_both() {
     assert_eq!(executed(dir.path()), ["fetch", "get_tag", "label"]);
 }
 
+/// A step whose value is no longer captured, or is captured under another name, runs once
+/// without it rather than keeping what it built from the old value.
+#[test]
+fn a_step_whose_value_is_no_longer_captured_runs_once() {
+    for output in ["", "    output: renamed\n"] {
+        let dir = project(UNGATED);
+        let state = MockStateBackend::new();
+        run_printing(dir.path(), &state, "one");
+        executed(dir.path());
+
+        let yaml = UNGATED.replace("    output: tag\n", output);
+        assert_ne!(yaml, UNGATED);
+        fs::write(dir.path().join("arcform.yaml"), yaml).unwrap();
+        run_printing(dir.path(), &state, "one");
+        assert_eq!(executed(dir.path()), ["get_tag", "label", "after"]);
+        run_printing(dir.path(), &state, "one");
+        assert_eq!(executed(dir.path()), ["get_tag"]);
+    }
+}
+
 /// State written before captured values were recorded says nothing either way: a skipped
 /// command leaves the step skipped, and the next capture runs it once.
 #[test]

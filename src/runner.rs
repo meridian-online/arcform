@@ -4575,6 +4575,7 @@ fn recorded_params(
 /// Why a captured value `step` names is not the one it read at its last success, or `None`
 /// when each is. The value now is the last one its step captured, in this run or an
 /// earlier one. A step that last ran before arc recorded what it captured is not compared.
+/// A value the step read that no earlier step captures any more is a change too.
 fn capture_staleness(
     step: &crate::manifest::Step,
     steps: &[crate::manifest::Step],
@@ -4586,10 +4587,17 @@ fn capture_staleness(
             "step source could not be read for parameters".to_string(),
         ));
     };
-    if named.is_empty() {
-        return Ok(None);
-    }
     let read = recorded_params(&step.name, state)?;
+    if let Some(gone) = read
+        .keys()
+        .filter_map(|key| key.strip_prefix(CAPTURE_READ_KEY))
+        .find(|name| !named.contains_key(*name))
+    {
+        return Ok(Some(format!(
+            "output '{}' is no longer captured",
+            gone.to_lowercase()
+        )));
+    }
     for (name, by) in &named {
         let Some(now) = recorded_params(&by.name, state)?.remove(CAPTURED_KEY) else {
             continue;
