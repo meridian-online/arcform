@@ -9,9 +9,10 @@
 //! Nothing here writes to the database it reads.
 //!
 //! Each request runs under a time limit ([`Limits::seconds`], ten seconds unless the
-//! caller asks for another). A PostgreSQL server is told the limit itself, as its
-//! `statement_timeout`, so a statement that runs over is stopped in the server. The rest
-//! are stopped by interrupting DuckDB. A message from the database is scrubbed of every
+//! caller asks for another). A server is told the limit itself, so that a statement
+//! which runs over is stopped there: PostgreSQL as its `statement_timeout`, MySQL as a
+//! `MAX_EXECUTION_TIME` hint on every query. DuckDB is interrupted at the limit too,
+//! which is all that stops a read of a SQLite or DuckDB file. A message from the database is scrubbed of every
 //! credential the connection was given before it leaves this module.
 
 use std::cell::{Cell, RefCell};

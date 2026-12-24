@@ -477,12 +477,13 @@ fn candidate_link(table: &Facts, other: &Facts) -> Option<Link> {
         _ => None,
     };
     let key_lower = key.to_lowercase();
-    let mut wanted = vec![key_lower.clone()];
-    wanted.extend(
-        forms(&other.description.name.to_lowercase())
-            .into_iter()
-            .map(|form| format!("{form}_{key_lower}")),
-    );
+    // The name that carries the other table's comes first: a view or a table with no
+    // key of its own may hold both `id` and `customer_id`, and only the second points.
+    let mut wanted: Vec<String> = forms(&other.description.name.to_lowercase())
+        .into_iter()
+        .map(|form| format!("{form}_{key_lower}"))
+        .collect();
+    wanted.push(key_lower);
     let column = wanted.iter().find_map(|name| {
         table
             .description
@@ -641,6 +642,22 @@ mod tests {
         assert_eq!(
             candidate_link(&orders, &facts("Products", &["SKU"], &["SKU"])),
             Some(link("Product_SKU", "Products", "SKU"))
+        );
+    }
+
+    #[test]
+    fn a_column_named_for_the_other_table_is_chosen_before_its_bare_key() {
+        // A view has no key of its own, so nothing rules its `id` out as the link.
+        let recent = facts("recent_orders", &["id", "customer_id", "amount"], &[]);
+        assert_eq!(
+            candidate_link(&recent, &facts("customers", &["id", "email"], &["id"])),
+            Some(link("customer_id", "customers", "id"))
+        );
+        // With no such column, the key's own name is still a link.
+        let visits = facts("visits", &["sku", "at"], &[]);
+        assert_eq!(
+            candidate_link(&visits, &facts("products", &["sku"], &["sku"])),
+            Some(link("sku", "products", "sku"))
         );
     }
 
