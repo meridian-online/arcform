@@ -1126,16 +1126,25 @@ fn compare_tables_sql(recording: &Recording) -> String {
         )
     };
 
-    let working: &[&str] = if raw_cols.is_empty() {
-        &["__arc_present", "__arc_row", "__arc_src"]
-    } else {
-        &["__arc_present"]
+    // With no `columns` the whole row is read as `__arc_src`. The step's other columns
+    // come before the table's, so they are misread only where a key or column names one.
+    let whole = raw_cols.is_empty();
+    let mut working: Vec<&str> = if whole { vec!["__arc_src"] } else { Vec::new() };
+    let named = |name: &str| {
+        let mut asked = raw_keys.iter().chain(&raw_cols);
+        asked.any(|column| column.eq_ignore_ascii_case(name))
     };
+    if named("__arc_present") {
+        working.push("__arc_present");
+    }
+    if whole && named("__arc_row") {
+        working.push("__arc_row");
+    }
     let guard = refuse_working_columns(
         COMPARE_TABLES,
         &[
-            (recording.on, working),
-            (recording.reads.one("other"), working),
+            (recording.on, &working),
+            (recording.reads.one("other"), &working),
         ],
     );
 

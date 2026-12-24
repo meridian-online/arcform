@@ -1019,10 +1019,20 @@ fn overlay_geometry_sql(recording: &Recording) -> String {
         ),
         _ => unreachable!("admitted overlay enum"),
     };
-    let working: &[&str] = &["__arc_row", "__arc_cover", "__arc_least"];
+    // What is added beside each table's own columns: `other`'s are prefixed by the time
+    // the least dimension joins them.
+    let (on_table, on_other): (&[&str], &[&str]) = match choice(arguments, "kind", &OVERLAYS) {
+        "intersection" => (&["__arc_row", "__arc_least"], &["__arc_row"]),
+        "clip" => (&["__arc_row", "__arc_cover", "__arc_least"], &["__arc_row"]),
+        "difference" => (&["__arc_row", "__arc_cover"], &["__arc_row"]),
+        _ => (
+            &["__arc_row", "__arc_cover", "__arc_least"],
+            &["__arc_row", "__arc_cover"],
+        ),
+    };
     let guard = refuse_working_columns(
         OVERLAY_GEOMETRY,
-        &[(recording.on, working), (other, working)],
+        &[(recording.on, on_table), (other, on_other)],
     );
     format!(
         "{}{guard}CREATE OR REPLACE TABLE {step} AS\n{query};\n",

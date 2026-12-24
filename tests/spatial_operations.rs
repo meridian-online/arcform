@@ -1316,4 +1316,14 @@ fn a_table_holding_a_column_a_step_adds_and_drops_fails_the_run_and_names_it() {
             "the table {holder} already has a column called {column},"
         ));
     }
+
+    // The second table's columns are prefixed by the time this one is added.
+    let shape = "SELECT 'POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))'::GEOMETRY AS geom";
+    let p = Protocol::live(&[
+        ("one", shape),
+        ("two", &format!("{shape}, 'kept' AS __arc_least")),
+    ]);
+    p.record("overlay-geometry", "out", "table=one other=two", overlay);
+    p.run();
+    assert_eq!(p.rows("SELECT two___arc_least FROM out"), ["kept"]);
 }

@@ -5038,6 +5038,12 @@ fn a_table_holding_a_column_a_step_adds_and_drops_fails_the_run_and_names_it() {
             &["keys=id", "mode=summary"],
             &["second:__arc_src"],
         ),
+        (
+            "compare-tables",
+            "other=second",
+            &["keys=id", "columns=__arc_present"],
+            &["src:__arc_present"],
+        ),
     ];
     let made = |table: &str, holder: &str, column: &str| {
         let extra = if table == holder { column } else { "note" };
