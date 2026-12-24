@@ -237,6 +237,44 @@ fn a_step_made_stale_from_upstream_finds_every_value_it_names() {
     assert_eq!(env.get("ARC_PARAM_OTHER").map(String::as_str), Some("one"));
 }
 
+/// A step that reads a file from the command as well as its value is held to both, and not to
+/// whether the command ran: it stays skipped while they are the same, however often a step
+/// before it brings the command in.
+#[test]
+fn a_step_that_reads_a_file_and_a_value_from_a_command_is_held_to_both() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/a.txt]\n\
+         \x20 - name: get_tag\n    command: \"echo tag\"\n    output: tag\n    produces: [build/b.txt]\n\
+         \x20   preconditions:\n      - modified_after: { path: fresh.txt, period: 24h }\n\
+         \x20 - name: label\n    sql: label.sql\n    depends_on: [build/a.txt, build/b.txt]\n",
+        &[
+            ("fresh.txt", "ok"),
+            ("build/a.txt", "a\n"),
+            ("build/b.txt", "b\n"),
+            ("label.sql", LABEL),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run_printing(dir.path(), &state, "one");
+    executed(dir.path());
+    for _ in 0..2 {
+        run_printing(dir.path(), &state, "one");
+        assert_eq!(executed(dir.path()), ["fetch", "get_tag"]);
+    }
+
+    run_printing(dir.path(), &state, "two");
+    assert_eq!(executed(dir.path()), ["fetch", "get_tag", "label"]);
+
+    let engine = MockEngine::new();
+    engine.set_simulated_stdout("two");
+    engine.set_command_writes("echo tag", &dir.path().join("build/b.txt"), b"new\n");
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert_eq!(executed(dir.path()), ["fetch", "get_tag", "label"]);
+}
+
 /// State written before captured values were recorded says nothing either way: a skipped
 /// command leaves the step skipped, and the next capture runs it once.
 #[test]

@@ -4561,6 +4561,17 @@ fn with_captures(
     serde_json::to_string(&map).unwrap_or(param_hash)
 }
 
+/// The `param_hash` map the state holds for the step called `name`: empty when it holds none.
+fn recorded_params(
+    name: &str,
+    state: &dyn StateBackend,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    Ok(state
+        .get_step_state(name)?
+        .and_then(|row| serde_json::from_str(&row.param_hash).ok())
+        .unwrap_or_default())
+}
+
 /// Why a captured value `step` names is not the one it read at its last success, or `None`
 /// when each is. The value now is the last one its step captured, in this run or an
 /// earlier one. A step that last ran before arc recorded what it captured is not compared.
@@ -4570,12 +4581,6 @@ fn capture_staleness(
     dir: &Path,
     state: &dyn StateBackend,
 ) -> Result<Option<String>> {
-    let recorded = |name: &str| -> Result<std::collections::BTreeMap<String, String>> {
-        Ok(state
-            .get_step_state(name)?
-            .and_then(|row| serde_json::from_str(&row.param_hash).ok())
-            .unwrap_or_default())
-    };
     let Some(named) = step_captures(step, steps, dir) else {
         return Ok(Some(
             "step source could not be read for parameters".to_string(),
@@ -4584,9 +4589,9 @@ fn capture_staleness(
     if named.is_empty() {
         return Ok(None);
     }
-    let read = recorded(&step.name)?;
+    let read = recorded_params(&step.name, state)?;
     for (name, by) in &named {
-        let Some(now) = recorded(&by.name)?.remove(CAPTURED_KEY) else {
+        let Some(now) = recorded_params(&by.name, state)?.remove(CAPTURED_KEY) else {
             continue;
         };
         let shown = by.output.as_deref().unwrap_or(name);
@@ -6098,7 +6103,8 @@ fn produced_artifact_hash(
 ///
 /// Every step upstream of this one, directly or through others, that captures its
 /// standard output (`output:`) also enters by its last execution, since what it
-/// captured reaches every later step outside any asset.
+/// captured reaches every later step outside any asset. The exception is a step whose
+/// captured value this one names, which [`capture_staleness`] compares by the value.
 ///
 /// `None` when a hashed asset cannot be read or has an ambiguous spelling: an absence
 /// is never evidence of sameness, so nothing unreadable can certify a skip.
@@ -6208,7 +6214,15 @@ fn upstream_input_hash(
             }
         }
     }
+    // One whose value this step names is compared by that value instead (see
+    // [`capture_staleness`]), once its row holds a hash to compare.
+    let named = step_captures(step, steps, dir).unwrap_or_default();
     for name in upstream {
+        if named.values().any(|by| &by.name == name)
+            && recorded_params(name, state)?.contains_key(CAPTURED_KEY)
+        {
+            continue;
+        }
         if steps.iter().any(|s| &s.name == name && s.output.is_some()) {
             entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
         }
