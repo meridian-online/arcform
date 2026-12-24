@@ -246,6 +246,25 @@ for name, command, want in (
     code, out = grouped(**{"tests__tools.rs": GROUPED["tests__tools.rs"] + "mod plain;\n", "tests__plain.rs": PLAIN,
                            "DOTgithub__workflows__more.yml": f"jobs:\n  a:\n    steps:\n      - run: |\n          {command}\n"})
     expect(name, code, out, want, *(["names no test"] if want else []))
+MORE = "jobs:\n  a:\n    steps:\n      - run: "
+for name, command, want, text in (
+        ("a misspelt filter in a single-quoted run: is refused", "'cargo test --test tools uv_operatr::'", 1, "names no test"),
+        ("a misspelt filter in a double-quoted run: is refused", '"cargo test --test tools uv_operatr::"', 1, "names no test"),
+        ("a quoted run: that names a test passes", '"cargo test --test tools -- --include-ignored uv_operator::"', 0, ""),
+        ("a command whose quotes do not close is an error", "|\n          cargo test --test tools 'uv", 2, "cannot read"),
+        ("--exact with a macro's module names no test", "cargo test --lib -- --exact --include-ignored protocol_test::fixture::tests", 1,
+         "names no test"),
+        ("a name past a macro's module is not taken on trust",
+         "cargo test --lib -- --include-ignored protocol_test::fixture::tests::twoo", 1, "names no test")):
+    code, out = run(**{**GROUPED, "DOTgithub__workflows__ci.yml": WORKFLOW.replace("--test uv_operator", TOOLS),
+                       "DOTgithub__workflows__more.yml": MORE + command + "\n"})
+    expect(name, code, out, want, text)
+AT_PATH = {"tests__tools.rs": GROUPED["tests__tools.rs"] + '#[path = "elsewhere/real.rs"]\nmod named;\n',
+           "tests__elsewhere__real.rs": PLAIN}
+code, out = grouped(**AT_PATH)
+expect("a file a #[path] names is compiled", code, out, 0)
+code, out = grouped(**{**AT_PATH, "tests__named.rs": PLAIN})
+expect("the usual file beside a #[path] is not", code, out, 1, "tests/named.rs", "no test target compiles it")
 code, out = grouped(**{"tests__tools.rs": None})
 expect("a target whose root is missing is refused", code, out, 1, "tests/tools.rs", "not there")
 

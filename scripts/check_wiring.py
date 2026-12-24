@@ -65,6 +65,7 @@ module: some filter must select the whole module it is written in.
 """
 
 import argparse
+import posixpath
 import re
 import shlex
 import sys
@@ -259,6 +260,13 @@ def cfg_features(p):
     return set()
 
 
+def mod_path(tokens):
+    """The file a `path = "..."` attribute names, or None."""
+    if len(tokens) == 3 and tokens[0] == ("ident", "path") and tokens[2][0] == "str":
+        return tokens[2][1]
+    return None
+
+
 def ignore_reason(tokens):
     if tokens and tokens[0][1] == "ignore":
         for k, v, *_ in tokens:
@@ -271,8 +279,8 @@ def scan(path, rel):
     """Walk one Rust file. Returns (tests, embeds, child_mods, process_calls):
     tests as dicts with mods, name (None for a macro's $name), ignored,
     reason, line and cfgs (the gates it sits under); embeds as (macro, literal
-    path, line, cfgs); child_mods as (inline module path, cfgs) for each
-    out-of-line `mod name;`; process_calls as (name, line) for each use of a
+    path, line, cfgs); child_mods as (inline module path, cfgs, the file its
+    `#[path]` names or None) for each out-of-line `mod name;`; process_calls as (name, line) for each use of a
     function in PROCESS_STATE. A file's own `#![cfg(...)]`
     gates are in each of them."""
     toks = lex(path.read_text(encoding="utf-8"))
@@ -280,7 +288,7 @@ def scan(path, rel):
     process_calls = [(v, ln) for k, v, ln in toks if k == "ident" and v in PROCESS_STATE]
     # Each frame: (is_mod, name, cfgs) with cfgs the gates enclosing it.
     stack = [(False, None, ())]
-    pending = []  # attributes waiting for their item: list of (kinds, reason, line, cfg)
+    pending = []  # attributes waiting for their item: list of (kinds, reason, line, cfg, path)
     fn = None  # (name, attrs) between `fn` and its body
     mod = None  # (name, attrs) between `mod NAME` and `{`
     item = None  # (depth, cfgs) of a gated `const`, `static` or `let` until its `;`
@@ -329,7 +337,7 @@ def scan(path, rel):
                         is_mod, name, cfgs = stack[-1]
                         stack[-1] = (is_mod, name, cfgs + (cfg,))
                 else:
-                    pending.append((kinds, ignore_reason(body), ln, cfg))
+                    pending.append((kinds, ignore_reason(body), ln, cfg, mod_path(body)))
                     attr_end = j
                 i = j
                 continue
@@ -414,7 +422,8 @@ def scan(path, rel):
                 item = None
             if mod is not None:
                 cfgs = stack[-1][2] + cfgs_of(mod[1])
-                child_mods.append(([f[1] for f in stack if f[0]] + [mod[0]], cfgs))
+                named = next((a[4] for a in mod[1] if a[4] is not None), None)
+                child_mods.append(([f[1] for f in stack if f[0]] + [mod[0]], cfgs, named))
             pending, fn, mod, header = [], None, None, ()
         i += 1
     if len(stack) != 1:
@@ -429,6 +438,17 @@ def module_dir(rel, roots):
     if rel in roots or p.name in ("lib.rs", "main.rs", "mod.rs", "build.rs"):
         return p.parent
     return p.parent / p.stem
+
+
+def child_files(rel, names, named, roots):
+    """The files the out-of-line `mod` at `names` in `rel` may be in: the one its
+    `#[path]` names, else `name.rs` or `name/mod.rs` in the usual folder."""
+    d = module_dir(rel, roots)
+    if named is None:
+        stem = d.joinpath(*names)
+        return [f"{stem}.rs", f"{stem}/mod.rs"]
+    base = PurePosixPath(rel).parent if len(names) == 1 else d.joinpath(*names[:-1])
+    return [posixpath.normpath((base / named).as_posix())]
 
 
 def test_targets(manifest, files):
@@ -455,10 +475,8 @@ def test_places(roots, children):
 
     def visit(rel, target, mods, cfgs):
         places.setdefault(rel, []).append((target, mods, cfgs))
-        d = module_dir(rel, roots)
-        for names, own in children[rel]:
-            stem = d.joinpath(*names)
-            for child in (f"{stem}.rs", f"{stem}/mod.rs"):
+        for names, own, named in children[rel]:
+            for child in child_files(rel, names, named, roots):
                 if child in children:
                     visit(child, target, mods + names, cfgs + own)
 
@@ -494,17 +512,23 @@ HARNESS_VALUE_FLAGS = {"--skip", "--test-threads", "--format", "--color", "--log
 
 def cargo_test_commands(text):
     """Every `cargo test ...` command in a workflow, continuation lines joined
-    and cut at the first shell operator or redirect."""
+    and cut at the first shell operator or redirect. A command whose quotes do
+    not close is a Fault: one passed over would go unchecked."""
     joined = re.sub(r"\\\n\s*", " ", text)
     cmds = []
     for raw in joined.splitlines():
+        if raw.lstrip().startswith("#"):
+            continue
+        if m := re.match(r"\s*(?:- )?run:\s+(?:'((?:[^']|'')*)'|\"((?:[^\"\\]|\\.)*)\")\s*(?:#.*)?$", raw):
+            # A quoted one-line `run:`: the command is what YAML makes of it.
+            raw = m[1].replace("''", "'") if m[1] is not None else re.sub(r"\\(.)", r"\1", m[2])
         at = raw.find("cargo test")
-        if at < 0 or raw.lstrip().startswith("#"):
+        if at < 0:
             continue
         try:
             words = shlex.split(raw[at:], comments=True)
-        except ValueError:
-            continue
+        except ValueError as e:
+            raise Fault(f"cannot read the command `{raw.strip()}`: {e}")
         cut = []
         for w in words:
             if w in ("|", "||", "&&", ";") or re.match(r"^\d?[<>]", w):
@@ -649,14 +673,12 @@ def builds(cmd, target):
 
 def names_a_test(filt, cmd, target, mods, test):
     """True when `filt` selects this test under `cmd`, which runs it. A macro's
-    tests have no name here, so a filter reaching past their module counts."""
+    tests have no name here, so only a filter that takes their whole module does."""
     if not builds(cmd, target) or (cmd["only_ignored"] if not test["ignored"] else not cmd["ignored"]):
         return False
     if test["name"] is None:
         prefix = "::".join(mods) + "::"
-        if any(s in prefix for s in cmd["skips"]):
-            return False
-        return filt in prefix or filt.startswith(prefix)
+        return not cmd["exact"] and not cmd["skips"] and filt in prefix
     full = "::".join(mods + [test["name"]])
     if any(s == full if cmd["exact"] else s in full for s in cmd["skips"]):
         return False
@@ -777,10 +799,10 @@ def main():
     places = test_places(roots, {s[0]: s[3] for s in scanned})
     declared = []
     for rel, _, _, child_mods, _ in scanned:
-        for mods, cfgs in child_mods:
+        for mods, cfgs, named in child_mods:
             if cfgs:
-                d = module_dir(rel, roots).joinpath(*mods)
-                declared.append((f"{d}.rs", f"{d}/", cfgs))
+                file = child_files(rel, mods, named, roots)[0]
+                declared.append((file, file.removesuffix(".rs") + "/", cfgs))
 
     def places_of(rel):
         place = target_of(rel)
