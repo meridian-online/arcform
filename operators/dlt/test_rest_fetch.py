@@ -229,6 +229,16 @@ class WriteRecordsTest(unittest.TestCase):
         self.assertEqual(self.out.read_bytes(), b'{"a":1}\n')
         self.assertFalse(part.exists())
 
+    def test_write_records_follows_no_link_at_the_part(self) -> None:
+        with tempfile.TemporaryDirectory() as outside:
+            kept = Path(outside) / "kept.txt"
+            kept.write_bytes(b"kept")
+            Path(str(self.out) + ".part").symlink_to(kept)
+            op.write_records([{"a": 1}], str(self.out))
+            self.assertEqual(kept.read_bytes(), b"kept")
+        self.assertFalse(self.out.is_symlink())
+        self.assertEqual(self.out.read_bytes(), b'{"a":1}\n')
+
     def test_write_records_replaces_an_earlier_file(self) -> None:
         self.out.write_bytes(b"old\n")
         op.write_records([{"a": 1}], str(self.out))
