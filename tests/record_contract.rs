@@ -116,7 +116,7 @@ fn recording_appends_the_step_and_preserves_every_other_byte() {
 
     // The loader sees the recorded step last, shaped like a hand-written one.
     let reloaded = Manifest::load(dir.path()).expect("the grown spec loads");
-    let last = reloaded.steps.last().unwrap();
+    let last = reloaded.top_level_steps().last().unwrap();
     assert_eq!(last.name, "dover_tides");
     assert_eq!(last.sql.as_deref(), Some("models/01_dover_tides.sql"));
     assert!(
@@ -149,7 +149,7 @@ fn a_second_recording_takes_the_next_number() {
 
     let names: Vec<&str> = validated
         .manifest()
-        .steps
+        .top_level_steps()
         .iter()
         .map(|s| s.name.as_str())
         .collect();
@@ -379,7 +379,7 @@ fn a_description_is_written_after_sql_and_reads_back_verbatim() {
         record_step(dir.path(), &capture)
             .unwrap_or_else(|e| panic!("{description:?} was refused: {e}"));
         let reloaded = Manifest::load(dir.path()).expect("the grown spec loads");
-        let last = reloaded.steps.last().unwrap();
+        let last = reloaded.top_level_steps().last().unwrap();
         assert_eq!(
             last.description.as_deref(),
             Some(description),
@@ -631,32 +631,9 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
 
     // The seed: one command step that fetches raw data. Everything after it
     // is recorded.
-    let mut manifest = Manifest {
-        name: "grown".into(),
-        engine: "duckdb".into(),
-        engine_version: None,
-        extensions: Default::default(),
-        packs: Default::default(),
-        db: None,
-        secrets: Default::default(),
-        params: Default::default(),
-        inputs: Default::default(),
-        dotenv: Vec::new(),
-        timeout_sec: None,
-        defaults: None,
-        hooks: Default::default(),
-        steps: Vec::new(),
-        assets: Default::default(),
-        outputs: Vec::new(),
-        measure_history: Default::default(),
-        check_samples: true,
-        notify: None,
-        targets: Default::default(),
-        report: None,
-        selected_target: None,
-        connections: Default::default(),
-    };
-    manifest.steps.push(Step {
+    let mut manifest = Manifest::from_yaml_str("name: grown\nengine: duckdb\n")
+        .expect("a Protocol with a name and no steps loads");
+    manifest.top_level_steps_mut().push(Step {
         name: "fetch".into(),
         sql: None,
         description: None,
@@ -682,6 +659,10 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
         stage: None,
         group: None,
         tags: Vec::new(),
+        steps: None,
+        for_each: None,
+        only_if: None,
+        wait: None,
     });
     create_spec(&proto, &manifest).expect("the seed spec is created");
 
@@ -762,6 +743,6 @@ fn recording_with_extensions_splices_sequence_and_preserves_every_other_byte() {
     assert_eq!(on_disk, validated.text());
 
     let reloaded = Manifest::load(dir.path()).expect("reloads cleanly");
-    let last = reloaded.steps.last().unwrap();
+    let last = reloaded.top_level_steps().last().unwrap();
     assert_eq!(last.extensions, vec!["fts", "webbed"]);
 }

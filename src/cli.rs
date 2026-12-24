@@ -5798,7 +5798,7 @@ mod tests {
             db.display()
         );
         assert!(db.ends_with("analytics.duckdb"), "{}", db.display());
-        assert!(manifest.steps.is_empty());
+        assert!(manifest.top_level_steps().is_empty());
     }
 
     // Empty project name is rejected.
@@ -6219,7 +6219,7 @@ mod tests {
 
         let m = Manifest::load(&dir).unwrap();
         assert_eq!(m.name, "notes");
-        assert!(m.steps.is_empty());
+        assert!(m.top_level_steps().is_empty());
 
         // No --db: the file carries no db line, and the database is <name>.duckdb in
         // arc's data folder rather than beside the manifest.

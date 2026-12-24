@@ -158,7 +158,7 @@ struct Attachments {
 /// Whether a `sql:` step of `manifest` runs on the connection its top-level `engine:`
 /// implies, which the prelude then attaches as [`IMPLICIT_ENGINE_ALIAS`].
 fn implies_a_connection(manifest: &crate::manifest::Manifest) -> bool {
-    manifest.steps.iter().any(|step| {
+    manifest.top_level_steps().iter().any(|step| {
         matches!(
             crate::connection::resolved_step_connection(manifest, step),
             Some((IMPLICIT_ENGINE_ALIAS, _))
@@ -184,7 +184,7 @@ fn one_connection_each(
         let mut one = manifest.clone();
         one.connections = [(name.clone(), connection)].into_iter().collect();
         // With no step, no connection is implied by `engine:`.
-        one.steps = Vec::new();
+        *one.top_level_steps_mut() = Vec::new();
         out.push((name.clone(), one));
     }
     if implies_a_connection(manifest) {

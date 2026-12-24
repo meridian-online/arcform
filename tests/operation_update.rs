@@ -89,7 +89,11 @@ impl Protocol {
 
     fn model_text(&self, step: &str) -> String {
         let manifest = self.manifest();
-        let entry = manifest.steps.iter().find(|s| s.name == step).unwrap();
+        let entry = manifest
+            .top_level_steps()
+            .iter()
+            .find(|s| s.name == step)
+            .unwrap();
         std::fs::read_to_string(self.dir.join(entry.sql.as_deref().unwrap())).unwrap()
     }
 
@@ -266,7 +270,7 @@ fn record_operation_with_secret_validates_manifest_and_writes_step_secrets() {
 
     let manifest = proto.manifest();
     let step = manifest
-        .steps
+        .top_level_steps()
         .iter()
         .find(|s| s.name == "big_orders")
         .unwrap();
@@ -345,9 +349,10 @@ fn mcp_operation_record_with_secrets_validates_and_splices() {
     assert_eq!(ok["structuredContent"]["secrets"], json!(["prod_s3"]));
     let step = proto
         .manifest()
-        .steps
-        .into_iter()
+        .top_level_steps()
+        .iter()
         .find(|s| s.name == "mcp_big")
+        .cloned()
         .unwrap();
     assert_eq!(step.secrets, vec!["prod_s3"]);
 }
@@ -429,9 +434,13 @@ fn operation_update_rewrites_generated_model_and_metadata_preserving_comments() 
 
     // Verify step order, metadata, SQL, comments, and local history snapshots.
     let manifest = proto.manifest();
-    let step_names: Vec<&str> = manifest.steps.iter().map(|s| s.name.as_str()).collect();
+    let step_names: Vec<&str> = manifest
+        .top_level_steps()
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
     assert_eq!(step_names, vec!["load_orders", "ingest_data", "downstream"]);
-    let updated_step = &manifest.steps[1];
+    let updated_step = &manifest.top_level_steps()[1];
     assert_eq!(
         updated_step.sql.as_deref(),
         Some("models/02_ingest_data.sql")
@@ -476,7 +485,8 @@ fn operation_update_rewrites_generated_model_and_metadata_preserving_comments() 
         "second update failed:\n{}",
         String::from_utf8_lossy(&upd2.stderr)
     );
-    let step2 = &proto.manifest().steps[1];
+    let step2_manifest = proto.manifest();
+    let step2 = &step2_manifest.top_level_steps()[1];
     assert_eq!(step2.extensions, vec!["avro"]);
     assert_eq!(step2.secrets, vec!["backup_gcs"]);
     assert_eq!(step2.description.as_deref(), Some("Delta ingest"));
@@ -503,7 +513,7 @@ fn operation_update_rewrites_generated_model_and_metadata_preserving_comments() 
         String::from_utf8_lossy(&upd3.stderr)
     );
     let m3 = proto.manifest();
-    let step3 = &m3.steps[1];
+    let step3 = &m3.top_level_steps()[1];
     assert!(step3.extensions.is_empty());
     assert!(step3.secrets.is_empty());
     assert_eq!(step3.description, None);
@@ -572,9 +582,10 @@ fn mcp_operation_update_updates_in_place_and_handles_noop() {
 
     let step = proto
         .manifest()
-        .steps
-        .into_iter()
+        .top_level_steps()
+        .iter()
         .find(|s| s.name == "big_orders")
+        .cloned()
         .unwrap();
     assert!(step.secrets.is_empty());
     assert_eq!(step.description.as_deref(), Some("Tighter filter"));
@@ -892,9 +903,10 @@ fn operation_update_handles_flow_mapping_dash_line_metadata_only_and_user_extens
     );
     let step = proto
         .manifest()
-        .steps
-        .into_iter()
+        .top_level_steps()
+        .iter()
         .find(|s| s.name == "ingest_data")
+        .cloned()
         .unwrap();
     assert_eq!(step.extensions, vec!["httpfs"]);
     assert_eq!(step.secrets, vec!["prod_s3"]);
@@ -975,9 +987,10 @@ fn operation_update_handles_flow_mapping_dash_line_metadata_only_and_user_extens
     assert_eq!(proto.model_text("ingest_data"), sql_before);
     let step_after = proto
         .manifest()
-        .steps
-        .into_iter()
+        .top_level_steps()
+        .iter()
         .find(|s| s.name == "ingest_data")
+        .cloned()
         .unwrap();
     assert!(step_after.secrets.is_empty());
     assert_eq!(
@@ -1035,7 +1048,8 @@ steps:
         "flow clear failed:\n{}",
         String::from_utf8_lossy(&flow_clear.stderr)
     );
-    let flow_step = &flow_proto.manifest().steps[1];
+    let flow_step_manifest = flow_proto.manifest();
+    let flow_step = &flow_step_manifest.top_level_steps()[1];
     assert!(flow_step.secrets.is_empty());
     assert_eq!(flow_step.description, None);
 
@@ -1069,7 +1083,11 @@ steps:
         "dash-line clear failed:\n{}",
         String::from_utf8_lossy(&dash_clear.stderr)
     );
-    assert!(flow_proto.manifest().steps[1].secrets.is_empty());
+    assert!(
+        flow_proto.manifest().top_level_steps()[1]
+            .secrets
+            .is_empty()
+    );
 
     // 4. Outside-Protocol `sql:` path is refused before reading or writing (both with
     // and without `--operation`).

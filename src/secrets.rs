@@ -1009,7 +1009,7 @@ where
         };
 
     // 1. Pipeline steps in manifest order (filtered by `runnable_steps` when provided).
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         if let Some(active) = runnable_steps
             && !active.contains(&step.name)
         {
@@ -1230,7 +1230,7 @@ pub(crate) fn manifest_secret_extensions(manifest: &Manifest) -> Vec<RequiredSec
         manifest.hooks.on_exit.as_ref(),
     ];
     let sql_steps = manifest
-        .steps
+        .top_level_steps()
         .iter()
         .chain(hooks.into_iter().flatten())
         .filter(|step| step.sql_file().is_some());
@@ -2869,11 +2869,11 @@ steps:
             ServiceSecretType::Bearer
         );
         assert_eq!(
-            manifest.steps[0].secrets,
+            manifest.top_level_steps()[0].secrets,
             vec!["private_lake", "sheets_api"]
         );
-        assert_eq!(manifest.steps[3].secrets, vec!["CMD_TOKEN"]);
-        assert_eq!(manifest.steps[4].secrets, vec!["UV_API_KEY"]);
+        assert_eq!(manifest.top_level_steps()[3].secrets, vec!["CMD_TOKEN"]);
+        assert_eq!(manifest.top_level_steps()[4].secrets, vec!["UV_API_KEY"]);
         assert_eq!(
             manifest.hooks.on_init.as_ref().unwrap().secrets,
             vec!["private_lake"]

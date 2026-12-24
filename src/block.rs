@@ -1,0 +1,1789 @@
+//! Blocks of steps, and waits.
+//!
+//! An entry of `steps:` may hold steps of its own. Such a *block* runs its steps for each
+//! item of a list (`for_each:`), only when a query says yes (`only_if:`), or again when a
+//! check inside it fails (`retry:`). A *wait* is a step of its own that holds the run until
+//! a file exists, an address answers, a query says yes or a time has passed.
+//!
+//! This module holds their types, the rules on what a block may hold, and the reading of a
+//! list's steps before its items are known: a step inside a list writes `{{column}}` where
+//! an item's value goes, and [`stand_in`] puts a value the step's operator accepts in its
+//! place so the step can be checked and its files named.
+//!
+//! This version of arc reads and checks blocks and waits and does not run them yet:
+//! [`refuse_unbuilt`] stops a run that holds one, naming the setting it can't run.
+
+use indexmap::IndexMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::asset_kind::AssetKind;
+use crate::error::{Error, Result};
+use crate::manifest::{Manifest, Step};
+use crate::precondition::Precondition;
+
+/// The list a block works through: `for_each:` on a block.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForEach {
+    /// The items, typed in the Protocol: plain values, or mappings of several fields each.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<serde_yaml::Value>>,
+
+    /// A table an earlier step made, one item per row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+
+    /// A file an earlier step or the author wrote: CSV, JSON or Parquet, one item per
+    /// row, or `.txt`, one item per line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+
+    /// The column that names each item. For plain values and lines of text it is the
+    /// name the value goes by.
+    pub key: String,
+
+    /// The answers from a fetch that mean "it isn't there": an HTTP status, or the word
+    /// `missing` for a store's "no such object".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_found: Vec<NotFound>,
+
+    /// Seconds to pause after an item that ran a step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pause_sec: Option<f64>,
+}
+
+/// One answer a list reads as "the item isn't there".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotFound {
+    /// An HTTP status, such as `404`.
+    Status(u16),
+    /// A store's "no such object", written `missing`.
+    Missing,
+}
+
+impl Serialize for NotFound {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            NotFound::Status(status) => serializer.serialize_u16(*status),
+            NotFound::Missing => serializer.serialize_str("missing"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NotFound {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let refusal = || {
+            serde::de::Error::custom(
+                "not_found takes a status from 400 to 599, or the word missing",
+            )
+        };
+        match serde_yaml::Value::deserialize(deserializer)? {
+            serde_yaml::Value::Number(number) => number
+                .as_u64()
+                .filter(|status| (400..=599).contains(status))
+                .map(|status| NotFound::Status(status as u16))
+                .ok_or_else(refusal),
+            serde_yaml::Value::String(word) if word == "missing" => Ok(NotFound::Missing),
+            _ => Err(refusal()),
+        }
+    }
+}
+
+/// A wait: `wait:` on a step of its own.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wait {
+    /// What the step waits for.
+    pub r#for: WaitFor,
+
+    /// Seconds between one look and the next. Unset: 30.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub every_sec: Option<f64>,
+
+    /// The longest the wait may take, in seconds. Needed unless the wait is a fixed pause.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_most_sec: Option<f64>,
+}
+
+/// What a wait is for: exactly one of `file`, `url`, `query` or `sec`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitFor {
+    /// A file that exists, relative to the Protocol's folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+
+    /// An address that answers 200.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+
+    /// With `url`: a value its JSON answer must hold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub json: Option<JsonMatch>,
+
+    /// With `url`: request headers whose values come from environment variables, as
+    /// `http_fetch` takes them.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub headers_env: IndexMap<String, serde_yaml::Value>,
+
+    /// A read-only query that answers yes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+
+    /// A fixed pause, in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sec: Option<f64>,
+}
+
+/// The value a waited-for address must hold: `equals` at `path` of its JSON answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JsonMatch {
+    /// Where the value is, as keys joined by dots.
+    pub path: String,
+    /// The value that ends the wait.
+    pub equals: serde_yaml::Value,
+}
+
+// ------------------------------------------------------------------ placeholders
+
+/// The start of the token [`stand_in`] writes for a `{{column}}`. The column's name follows
+/// in hex and a `z` ends it, so the token is one word in a path, a URL or a table's name and
+/// reads back to the one column it was written for.
+const TOKEN_START: &str = "arcitem";
+
+/// The token standing in for `column`.
+fn token(column: &str) -> String {
+    let mut out = String::from(TOKEN_START);
+    for byte in column.bytes() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out.push('z');
+    out
+}
+
+/// Each `{{column}}` in `text`: where it is and the column it names. A column's name is a
+/// letter or `_`, then letters, digits and `_`; spaces may sit inside the braces.
+fn placeholders(text: &str) -> Vec<(std::ops::Range<usize>, &str)> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(open) = text[from..].find("{{").map(|at| from + at) {
+        let inner_start = open + 2;
+        let Some(close) = text[inner_start..].find("}}").map(|at| inner_start + at) else {
+            break;
+        };
+        let column = text[inner_start..close].trim();
+        let named = column
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && column
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if named {
+            found.push((open..close + 2, column));
+            from = close + 2;
+        } else {
+            // One character on, so the `{{` of `{{{column}}}` is still found.
+            from = open + 1;
+        }
+    }
+    found
+}
+
+/// `text` with each `{{column}}` replaced by its token.
+fn with_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (range, column) in placeholders(text) {
+        out.push_str(&text[at..range.start]);
+        out.push_str(&token(column));
+        at = range.end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// Each token in `text`: where it is and the column it stands for.
+fn tokens(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(start) = text[from..].find(TOKEN_START).map(|at| from + at) {
+        let hex_start = start + TOKEN_START.len();
+        let hex_len = text[hex_start..]
+            .bytes()
+            .take_while(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            .count();
+        let end = hex_start + hex_len;
+        let column = (hex_len > 0 && hex_len % 2 == 0 && text[end..].starts_with('z'))
+            .then(|| {
+                (0..hex_len)
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&text[hex_start + i..hex_start + i + 2], 16).ok())
+                    .collect::<Option<Vec<u8>>>()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+            })
+            .flatten();
+        match column {
+            Some(column) => {
+                found.push((start..end + 1, column));
+                from = end + 1;
+            }
+            None => from = hex_start,
+        }
+    }
+    found
+}
+
+/// `text` with each token written back as the `{{column}}` it stands for, so a refusal of
+/// a list's step names what its author wrote.
+pub(crate) fn restore(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (range, column) in tokens(text) {
+        out.push_str(&text[at..range.start]);
+        out.push_str(&format!("{{{{{column}}}}}"));
+        at = range.end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// A refusal with each token in its words written back as its `{{column}}`.
+pub(crate) fn restore_error(error: Error) -> Error {
+    match error {
+        Error::ManifestValidation(message) => Error::ManifestValidation(restore(&message)),
+        other => other,
+    }
+}
+
+/// Whether `text` holds a `{{column}}` or a token standing in for one.
+#[cfg(test)]
+pub(crate) fn holds_item_value(text: &str) -> bool {
+    !placeholders(text).is_empty() || !tokens(text).is_empty()
+}
+
+/// The path `path` as a pattern over every item: each `{{column}}`, and each token standing
+/// in for one, becomes `*`. A folder's path gains `/**`, since a pattern matches files and
+/// never a folder: `build/files/{{ticker}}/` is `build/files/*/**`.
+// The asset graph reads a list's paths through this once it sees inside a block.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn as_pattern(path: &str, kind: AssetKind) -> String {
+    let tokened = with_tokens(path);
+    let mut out = String::with_capacity(tokened.len());
+    let mut at = 0;
+    for (range, _) in tokens(&tokened) {
+        out.push_str(&tokened[at..range.start]);
+        out.push('*');
+        at = range.end;
+    }
+    out.push_str(&tokened[at..]);
+    if kind == AssetKind::Directory {
+        let trimmed = out.trim_end_matches('/').len();
+        out.truncate(trimmed);
+        out.push_str("/**");
+    }
+    out
+}
+
+// ------------------------------------------------------------------ stand-ins
+
+/// The step with each `{{column}}` in `with:`, `produces:`, `depends_on:` and precondition
+/// paths replaced by a stand-in the operator accepts, for reading a list's steps before its
+/// items are known.
+///
+/// Inside a longer string a `{{column}}` becomes a token of its own, one word that
+/// [`as_pattern`] turns into `*` and [`restore`] writes back. A `with:` value that is only
+/// `{{column}}` takes what its key's schema allows: its default, its first `enum` value, 64
+/// zeros for a digest, 1 or true by its type, and otherwise the token. A key that takes a
+/// list or a set of fields cannot take a `{{column}}`, and neither can one whose operator
+/// refuses every stand-in; either is refused naming the key and the operator.
+pub(crate) fn stand_in(step: &Step) -> Result<Step> {
+    let mut stood = step.clone();
+    for name in stood.produces.iter_mut().chain(stood.depends_on.iter_mut()) {
+        *name = with_tokens(name);
+    }
+    for precondition in &mut stood.preconditions {
+        match precondition {
+            Precondition::ModifiedAfter { modified_after } => {
+                modified_after.path = with_tokens(&modified_after.path);
+            }
+            Precondition::Fresh { fresh } => fresh.path = with_tokens(&fresh.path),
+            Precondition::Tool { tool } => {
+                if let Some(path) = &mut tool.path {
+                    *path = with_tokens(path);
+                }
+            }
+            Precondition::Command { .. } => {}
+        }
+    }
+
+    let (Some(op_ref), Some(serde_yaml::Value::Mapping(with))) = (&step.op, &step.with) else {
+        return Ok(stood);
+    };
+    let op_name = op_ref
+        .split_once('@')
+        .map_or(op_ref.as_str(), |(name, _)| name)
+        .trim();
+    let schema = crate::operator::with_schema(op_name).unwrap_or(serde_json::Value::Null);
+
+    // The top-level keys that hold a `{{column}}`, each with the first column it names.
+    let mut placed: Vec<(String, String)> = Vec::new();
+    // Those of them a refusal can be laid on: a key the operator knows whose whole value
+    // is one `{{column}}`. A refusal of anything else (a key misspelt, a path with the
+    // wrong ending around its column) is the operator's to word.
+    let mut blamable: Vec<(String, String)> = Vec::new();
+    let mut stood_with = serde_yaml::Mapping::new();
+    for (key, value) in with {
+        let key_name = key.as_str().unwrap_or_default().to_string();
+        let key_schema = &schema["properties"][key_name.as_str()];
+        let mut first_column = None;
+        let whole = value.as_str().is_some_and(|text| {
+            matches!(placeholders(text).as_slice(), [(range, _)] if *range == (0..text.len()))
+        });
+        let value = stand_in_value(value, key_schema, &mut first_column)
+            .map_err(|column| cant_be_used(&step.name, &column, &key_name, op_name))?;
+        if let Some(column) = first_column {
+            if whole && !key_schema.is_null() {
+                blamable.push((key_name.clone(), column.clone()));
+            }
+            placed.push((key_name, column));
+        }
+        stood_with.insert(key.clone(), value);
+    }
+    if placed.is_empty() {
+        return Ok(stood);
+    }
+
+    let accepts = |with: &serde_yaml::Mapping| {
+        crate::operator::assets_for(op_ref, Some(&serde_yaml::Value::Mapping(with.clone())))
+    };
+    // What the operator is offered, in turn, until it takes one. First each `{{column}}`
+    // as its bare word. Then, since an operator may want more of a string than one word,
+    // each key's word as the start of an address. Then a whole value of a shape the bare
+    // word hasn't: a file of one kind, a folder beside the Protocol, a table in a schema.
+    let mut offered = vec![stood_with.clone()];
+    for (key_name, _) in &placed {
+        let key = serde_yaml::Value::String(key_name.clone());
+        for lead in std::iter::once("https")
+            .chain(crate::storage::STORE_SCHEMES)
+            .map(|scheme| format!("{scheme}://"))
+        {
+            let mut tried = stood_with.clone();
+            if let Some(value) = tried.get_mut(&key) {
+                lead_tokens(value, &lead);
+            }
+            offered.push(tried);
+        }
+    }
+    for (key_name, column) in &placed {
+        let key = serde_yaml::Value::String(key_name.clone());
+        let word = token(column);
+        if stood_with.get(&key).and_then(|v| v.as_str()) == Some(word.as_str()) {
+            for shaped in whole_value_shapes(&word, op_name, key_name) {
+                let mut tried = stood_with.clone();
+                tried.insert(key.clone(), serde_yaml::Value::String(shaped));
+                offered.push(tried);
+            }
+        }
+    }
+    if let Some(taken) = offered.into_iter().find(|with| accepts(with).is_ok()) {
+        stood.with = Some(serde_yaml::Value::Mapping(taken));
+        return Ok(stood);
+    }
+
+    // Whose fault the refusal is. A key a refusal can be laid on is at fault when the
+    // step loads once the operator's own example stands in its place: then nothing else
+    // in the step is wrong. Any other refusal is the author's own, and the step's usual
+    // check says so in its usual words.
+    let blamed = blamable.iter().find(|(key_name, _)| {
+        example_value(op_name, key_name).is_some_and(|example| {
+            let mut tried = stood_with.clone();
+            tried.insert(serde_yaml::Value::String(key_name.clone()), example);
+            accepts(&tried).is_ok()
+        })
+    });
+    if let Some((key, column)) = blamed {
+        return Err(cant_be_used(&step.name, column, key, op_name));
+    }
+
+    // The fault is elsewhere in the step. So that the step's usual check words that
+    // fault and not the bare word's, give each such key a shape the operator refuses in
+    // the same words as it refuses its own example there.
+    let said = |with: &serde_yaml::Mapping| accepts(with).err().map(|e| e.to_string());
+    for (key_name, column) in &blamable {
+        let key = serde_yaml::Value::String(key_name.clone());
+        let Some(example) = example_value(op_name, key_name) else {
+            continue;
+        };
+        let mut with_example = stood_with.clone();
+        with_example.insert(key.clone(), example);
+        let wanted = said(&with_example);
+        let word = token(column);
+        let shaped = std::iter::once("https")
+            .chain(crate::storage::STORE_SCHEMES)
+            .map(|scheme| format!("{scheme}://{word}"))
+            .chain(whole_value_shapes(&word, op_name, key_name))
+            .find(|shaped| {
+                let mut tried = stood_with.clone();
+                tried.insert(key.clone(), serde_yaml::Value::String(shaped.clone()));
+                said(&tried) == wanted
+            });
+        if let Some(shaped) = shaped {
+            stood_with.insert(key, serde_yaml::Value::String(shaped));
+        }
+    }
+    stood.with = Some(serde_yaml::Value::Mapping(stood_with));
+    Ok(stood)
+}
+
+/// What `word`, a token that is the whole of `key`'s value, is tried as when `op_name`
+/// refuses it bare and as an address: the word with the ending its operator's example
+/// gives that key (`.dta`, `.tar.gz`), then a folder beside the Protocol, a table in a
+/// schema and an address that ends in `/`.
+fn whole_value_shapes(word: &str, op_name: &str, key: &str) -> Vec<String> {
+    let mut shapes = Vec::new();
+    let example = example_value(op_name, key).and_then(|v| v.as_str().map(str::to_string));
+    if let Some(example) = example {
+        let file = example.rsplit('/').next().unwrap_or_default();
+        if let Some(dot) = file.find('.').filter(|dot| *dot > 0) {
+            shapes.push(format!("{word}{}", &file[dot..]));
+        }
+    }
+    shapes.push(format!("./{word}"));
+    shapes.push(format!("{word}.{word}"));
+    shapes.push(format!("https://{word}/"));
+    shapes
+}
+
+/// What `op_name`'s own example gives `key`, a value the operator is known to take.
+fn example_value(op_name: &str, key: &str) -> Option<serde_yaml::Value> {
+    let steps: Vec<serde_yaml::Value> = crate::operator::description(op_name)
+        .as_ref()
+        .and_then(|description| description["example"].as_str())
+        .and_then(|example| serde_yaml::from_str(example).ok())
+        .unwrap_or_default();
+    steps
+        .first()
+        .and_then(|step| step.get("with"))
+        .and_then(|with| with.get(key))
+        .cloned()
+}
+
+fn cant_be_used(step: &str, column: &str, key: &str, op_name: &str) -> Error {
+    Error::ManifestValidation(format!(
+        "step '{step}': {{{{{column}}}}} can't be used in '{key}' of {op_name}"
+    ))
+}
+
+/// Put `lead` in front of each string in `value` that starts with a token.
+fn lead_tokens(value: &mut serde_yaml::Value, lead: &str) {
+    match value {
+        serde_yaml::Value::String(s) => {
+            if tokens(s).first().is_some_and(|(range, _)| range.start == 0) {
+                *s = format!("{lead}{s}");
+            }
+        }
+        serde_yaml::Value::Sequence(items) => items.iter_mut().for_each(|v| lead_tokens(v, lead)),
+        serde_yaml::Value::Mapping(map) => map.values_mut().for_each(|v| lead_tokens(v, lead)),
+        _ => {}
+    }
+}
+
+/// `value` with its `{{column}}`s stood in for, read against `schema`, the schema of the
+/// place it sits. `first_column` takes the first column named. `Err` carries the column
+/// of a `{{column}}` that is the whole of a value whose schema takes a list or a mapping.
+fn stand_in_value(
+    value: &serde_yaml::Value,
+    schema: &serde_json::Value,
+    first_column: &mut Option<String>,
+) -> std::result::Result<serde_yaml::Value, String> {
+    match value {
+        serde_yaml::Value::String(text) => {
+            let found = placeholders(text);
+            let Some((range, column)) = found.first() else {
+                return Ok(value.clone());
+            };
+            first_column.get_or_insert_with(|| column.to_string());
+            if found.len() == 1 && range.start == 0 && range.end == text.len() {
+                return whole_value(column, schema);
+            }
+            Ok(serde_yaml::Value::String(with_tokens(text)))
+        }
+        serde_yaml::Value::Sequence(items) => items
+            .iter()
+            .map(|item| stand_in_value(item, &schema["items"], first_column))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map(serde_yaml::Value::Sequence),
+        serde_yaml::Value::Mapping(map) => {
+            let mut out = serde_yaml::Mapping::new();
+            for (key, inner) in map {
+                let named = key
+                    .as_str()
+                    .map(|name| &schema["properties"][name])
+                    .filter(|found| !found.is_null())
+                    .unwrap_or(&schema["additionalProperties"]);
+                out.insert(key.clone(), stand_in_value(inner, named, first_column)?);
+            }
+            Ok(serde_yaml::Value::Mapping(out))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+/// The stand-in for a value that is only `{{column}}`, by the schema of its place.
+fn whole_value(
+    column: &str,
+    schema: &serde_json::Value,
+) -> std::result::Result<serde_yaml::Value, String> {
+    let scalar = |v: &serde_json::Value| -> Option<serde_yaml::Value> {
+        (v.is_string() || v.is_number() || v.is_boolean())
+            .then(|| serde_yaml::to_value(v).ok())
+            .flatten()
+    };
+    if let Some(default) = schema.get("default").and_then(scalar) {
+        return Ok(default);
+    }
+    if let Some(first) = schema
+        .get("enum")
+        .and_then(|e| e.as_array())
+        .and_then(|e| e.first())
+        .and_then(scalar)
+    {
+        return Ok(first);
+    }
+    if schema
+        .get("pattern")
+        .and_then(|p| p.as_str())
+        .is_some_and(|p| p.contains("{64}"))
+    {
+        return Ok(serde_yaml::Value::String("0".repeat(64)));
+    }
+    let kind = match schema.get("type") {
+        Some(serde_json::Value::String(kind)) => Some(kind.as_str()),
+        Some(serde_json::Value::Array(kinds)) => kinds
+            .iter()
+            .filter_map(|k| k.as_str())
+            .find(|k| *k != "null"),
+        _ => None,
+    };
+    match kind {
+        Some("integer") | Some("number") => Ok(serde_yaml::Value::Number(number_within(
+            schema,
+            kind == Some("integer"),
+        ))),
+        Some("boolean") => Ok(serde_yaml::Value::Bool(true)),
+        Some("array") | Some("object") => Err(column.to_string()),
+        _ => Ok(serde_yaml::Value::String(token(column))),
+    }
+}
+
+/// A number `schema`'s bounds allow: 1 where they allow it, and otherwise the bound
+/// nearest 1, or the middle of the range where that bound is itself left out.
+fn number_within(schema: &serde_json::Value, whole: bool) -> serde_yaml::Number {
+    let bound = |name: &str| schema.get(name).and_then(|v| v.as_f64());
+    let (low, above) = (bound("minimum"), bound("exclusiveMinimum"));
+    let (high, below) = (bound("maximum"), bound("exclusiveMaximum"));
+    let fits = |n: f64| {
+        low.is_none_or(|b| n >= b)
+            && above.is_none_or(|b| n > b)
+            && high.is_none_or(|b| n <= b)
+            && below.is_none_or(|b| n < b)
+    };
+    let floor = low.or(above);
+    let ceiling = high.or(below);
+    let step = if whole { 1.0 } else { 0.5 };
+    let chosen = [
+        Some(1.0),
+        high,
+        low,
+        below.map(|b| b - step),
+        above.map(|b| b + step),
+        floor.zip(ceiling).map(|(a, b)| (a + b) / 2.0),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|n| fits(*n) && (!whole || n.fract() == 0.0))
+    .unwrap_or(1.0);
+    if chosen.fract() == 0.0 {
+        serde_yaml::Number::from(chosen as i64)
+    } else {
+        serde_yaml::Number::from(chosen)
+    }
+}
+
+// ------------------------------------------------------------------ the rules
+
+/// Whether `path` is anything but a path inside the Protocol's folder, by the rule every
+/// other reader of a path shares ([`crate::record::path_place`]: no root, no `~`, no
+/// address, no climbing out), and with no `..` at all. A path padded with spaces, or
+/// with a `\`, a drive letter or a NUL, is not one either: trimmed, or read on another
+/// system, it could be a different path.
+fn leaves_the_folder(path: &str) -> bool {
+    path != path.trim()
+        || path.contains(['\\', '\0'])
+        || path.as_bytes().get(1) == Some(&b':')
+        || !matches!(
+            crate::record::path_place(path),
+            crate::record::PathPlace::Inside
+        )
+        || std::path::Path::new(path)
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+}
+
+/// The setting a step runs by, for a refusal that names it.
+fn arm(step: &Step) -> Option<&'static str> {
+    [
+        (step.sql.is_some(), "sql"),
+        (step.command.is_some(), "command"),
+        (step.op.is_some(), "op"),
+        (step.check.is_some(), "check"),
+        (step.measure.is_some(), "measure"),
+        (step.wait.is_some(), "wait"),
+    ]
+    .into_iter()
+    .find_map(|(set, name)| set.then_some(name))
+}
+
+/// The operator `step` runs, by its name without a version.
+fn op_name(step: &Step) -> Option<&str> {
+    step.op
+        .as_deref()
+        .map(|op| op.split_once('@').map_or(op, |(name, _)| name).trim())
+}
+
+/// A setting of `step`'s `with:`, when it is written.
+fn with_setting<'a>(step: &'a Step, key: &str) -> Option<&'a serde_yaml::Value> {
+    step.with.as_ref()?.as_mapping()?.get(key)
+}
+
+/// Whether `step` publishes: its operator does, or it runs a Protocol that may. A SQL step
+/// that writes to a remote address publishes too, and is found from the SQL's reading:
+/// see [`refuse_publishing_sql`].
+fn publishes(step: &Step) -> bool {
+    let Some(name) = op_name(step) else {
+        return false;
+    };
+    if name == "run_protocol" {
+        // Anything but a plain `false` may come out true for some item.
+        return with_setting(step, "allow_publish")
+            .is_some_and(|allow| allow.as_bool() != Some(false));
+    }
+    step.op
+        .as_deref()
+        .and_then(|op| crate::operator::resolve(op).ok())
+        .is_some_and(|op| op.publishes())
+}
+
+/// Whether `step` sends a request body: an `http_fetch` with a `method` other than `GET`.
+fn sends_a_body(step: &Step) -> bool {
+    op_name(step) == Some("http_fetch")
+        && with_setting(step, "method")
+            .is_some_and(|method| method.as_str().is_none_or(|m| m != "GET"))
+}
+
+/// The operators whose answer a list can read as "the item isn't there".
+const FETCHERS: [&str; 3] = ["http_fetch", "opendal_fetch", "dlt"];
+
+/// The key of item `value` of a list of typed values: the value itself when it is plain,
+/// its `key` field when it is a set of fields. `None` for a value that is neither, and an
+/// empty string for a null or a missing field.
+fn item_key(value: &serde_yaml::Value, key: &str) -> Option<String> {
+    let plain = |v: &serde_yaml::Value| match v {
+        serde_yaml::Value::Null => Some(String::new()),
+        serde_yaml::Value::Bool(b) => Some(b.to_string()),
+        serde_yaml::Value::Number(n) => Some(n.to_string()),
+        serde_yaml::Value::String(s) => Some(s.clone()),
+        _ => None,
+    };
+    match value {
+        serde_yaml::Value::Mapping(fields) => match fields.get(key) {
+            Some(field) => plain(field),
+            None => Some(String::new()),
+        },
+        other => plain(other),
+    }
+}
+
+/// Refuse a block that breaks a rule on what a block is and what it may hold, naming the
+/// block. `block` is an entry of `steps:` that holds steps of its own.
+pub(crate) fn validate_block(block: &Step) -> Result<()> {
+    let refuse = |what: String| {
+        Err(Error::ManifestValidation(format!(
+            "block '{}': {what}",
+            block.name
+        )))
+    };
+    let steps = block.steps.as_deref().unwrap_or_default();
+    if steps.is_empty() {
+        return refuse("has no steps".to_string());
+    }
+    if let Some(arm) = arm(block) {
+        return refuse(format!("holds steps, so it can't also have {arm}"));
+    }
+    if block.for_each.is_none() && block.only_if.is_none() && block.retry.is_none() {
+        return refuse(
+            "needs for_each, only_if or retry; without one, its steps can stand on their own"
+                .to_string(),
+        );
+    }
+    for (set, field) in [
+        (block.with.is_some(), "with"),
+        (!block.produces.is_empty(), "produces"),
+        (!block.depends_on.is_empty(), "depends_on"),
+        (!block.preconditions.is_empty(), "preconditions"),
+        (block.output.is_some(), "output"),
+        (block.timeout_sec.is_some(), "timeout_sec"),
+        (block.risk.is_some(), "risk"),
+        (block.severity.is_some(), "severity"),
+        (block.connection.is_some(), "connection"),
+        (!block.extensions.is_empty(), "extensions"),
+        (!block.secrets.is_empty(), "secrets"),
+    ] {
+        if set {
+            return refuse(format!(
+                "can't have {field}: it goes on a step inside the block"
+            ));
+        }
+    }
+    if let Some(inner) = steps.iter().find(|step| step.is_block()) {
+        return refuse(format!(
+            "can't hold another block ('{}'); an item can run a whole Protocol with run_protocol",
+            inner.name
+        ));
+    }
+    if block
+        .only_if
+        .as_deref()
+        .is_some_and(|q| q.trim().is_empty())
+    {
+        return refuse("only_if is empty: it takes one query that answers yes or no".to_string());
+    }
+
+    if let Some(list) = &block.for_each {
+        let sources = [
+            list.values.is_some(),
+            list.table.is_some(),
+            list.file.is_some(),
+        ];
+        if sources.iter().filter(|set| **set).count() != 1 {
+            return refuse("for_each takes exactly one of values, table or file".to_string());
+        }
+        if list.key.trim().is_empty() {
+            return refuse("for_each needs key, the column that names each item".to_string());
+        }
+        if list.table.as_deref().is_some_and(|t| t.trim().is_empty()) {
+            return refuse("for_each's table is empty".to_string());
+        }
+        if let Some(file) = list.file.as_deref() {
+            if file.trim().is_empty() {
+                return refuse("for_each's file is empty".to_string());
+            }
+            if leaves_the_folder(file) {
+                return refuse(
+                    "for_each's file is a path inside the Protocol's folder, with no leading / and no .."
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(values) = &list.values {
+            let mut seen = std::collections::HashSet::new();
+            for (at, value) in values.iter().enumerate() {
+                let item = at + 1;
+                let Some(key) = item_key(value, &list.key) else {
+                    return refuse(format!(
+                        "item {item} of the list is neither a plain value nor a set of fields"
+                    ));
+                };
+                if key.trim().is_empty() {
+                    return refuse(format!("item {item} of the list has an empty key"));
+                }
+                if !seen.insert(key.clone()) {
+                    return refuse(format!("item {item} of the list repeats the key '{key}'"));
+                }
+            }
+        }
+        if list
+            .pause_sec
+            .is_some_and(|pause| !pause.is_finite() || pause < 0.0)
+        {
+            return refuse("pause_sec is a number of seconds, 0 or more".to_string());
+        }
+        if !list.not_found.is_empty()
+            && !steps
+                .iter()
+                .any(|step| op_name(step).is_some_and(|name| FETCHERS.contains(&name)))
+        {
+            return refuse(
+                "not_found needs a step that fetches: http_fetch, opendal_fetch or dlt".to_string(),
+            );
+        }
+        if let Some(measure) = steps.iter().find(|step| step.measure.is_some()) {
+            return refuse(format!(
+                "can't hold the measure '{}': a measure is one number for the run, so put it after the block",
+                measure.name
+            ));
+        }
+    }
+
+    if let Some(retry) = &block.retry
+        && !retry.on.is_empty()
+    {
+        return refuse(
+            "on isn't used here: only a failed check starts a block's retry".to_string(),
+        );
+    }
+
+    // A list would publish or send once for each item, and a retry once for each try.
+    if block.for_each.is_some() || block.retry.is_some() {
+        for step in steps {
+            if publishes(step) {
+                return refuse(format!(
+                    "'{}' publishes, so it can't be inside a list or a block with a retry: put it after the block",
+                    step.name
+                ));
+            }
+            if sends_a_body(step) {
+                return refuse(format!(
+                    "'{}' sends a request body, so it can't be inside a list or a block with a retry",
+                    step.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a wait that breaks a rule, naming its step. `step` holds a `wait:`.
+pub(crate) fn validate_wait(step: &Step) -> Result<()> {
+    let Some(wait) = &step.wait else {
+        return Ok(());
+    };
+    let refuse = |what: &str| {
+        Err(Error::ManifestValidation(format!(
+            "step '{}': {what}",
+            step.name
+        )))
+    };
+    let what = &wait.r#for;
+    let sources = [
+        what.file.is_some(),
+        what.url.is_some(),
+        what.query.is_some(),
+        what.sec.is_some(),
+    ];
+    if sources.iter().filter(|set| **set).count() != 1 {
+        return refuse("wait takes exactly one of file, url, query or sec");
+    }
+    if what.url.is_none() && (what.json.is_some() || !what.headers_env.is_empty()) {
+        return refuse("wait takes json and headers_env only with url");
+    }
+    for (text, name) in [
+        (&what.file, "file"),
+        (&what.url, "url"),
+        (&what.query, "query"),
+    ] {
+        if text.as_deref().is_some_and(|t| t.trim().is_empty()) {
+            return refuse(&format!("wait's {name} is empty"));
+        }
+    }
+    if what.file.as_deref().is_some_and(leaves_the_folder) {
+        return refuse(
+            "wait's file is a path inside the Protocol's folder, with no leading / and no ..",
+        );
+    }
+    if what
+        .json
+        .as_ref()
+        .is_some_and(|json| json.path.trim().is_empty())
+    {
+        return refuse("wait's json needs path, the keys to the value joined by dots");
+    }
+    crate::operator::validate_wait_headers_env(
+        &format!("step '{}': wait", step.name),
+        &what.headers_env,
+    )?;
+    let positive = |value: Option<f64>| value.is_none_or(|v| v.is_finite() && v > 0.0);
+    if let Some(sec) = what.sec {
+        if !sec.is_finite() || sec < 0.0 {
+            return refuse("wait's sec is a number of seconds, 0 or more");
+        }
+        if wait.every_sec.is_some() || wait.at_most_sec.is_some() {
+            return refuse(
+                "a wait for sec is a fixed pause, so it takes neither every_sec nor at_most_sec",
+            );
+        }
+    } else {
+        if wait.at_most_sec.is_none() {
+            return refuse("wait needs at_most_sec, the longest it may take");
+        }
+        if !positive(wait.at_most_sec) || !positive(wait.every_sec) {
+            return refuse("wait's every_sec and at_most_sec are numbers of seconds above 0");
+        }
+    }
+    for (set, field) in [
+        (step.with.is_some(), "with"),
+        (!step.produces.is_empty(), "produces"),
+        (!step.preconditions.is_empty(), "preconditions"),
+        (step.output.is_some(), "output"),
+        (step.retry.is_some(), "retry"),
+        (step.timeout_sec.is_some(), "timeout_sec"),
+        (step.connection.is_some(), "connection"),
+        (!step.secrets.is_empty(), "secrets"),
+    ] {
+        if set {
+            return refuse(&format!("a wait can't have {field}"));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a SQL step that writes to a remote address from inside a list or a block with a
+/// retry, as [`validate_block`] refuses an operator that publishes. It is asked once the
+/// Protocol's SQL has been read, since only the SQL says where a step writes.
+pub(crate) fn refuse_publishing_sql(
+    manifest: &Manifest,
+    graph: &crate::asset::AssetGraph,
+) -> Result<()> {
+    for block in manifest.blocks() {
+        if block.for_each.is_none() && block.retry.is_none() {
+            continue;
+        }
+        for step in block.steps.as_deref().unwrap_or_default() {
+            if step.sql.is_some()
+                && graph
+                    .steps
+                    .get(&step.name)
+                    .is_some_and(crate::check::creates_remote_url)
+            {
+                return Err(Error::ManifestValidation(format!(
+                    "block '{}': '{}' publishes, so it can't be inside a list or a block with a retry: put it after the block",
+                    block.name, step.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse to run a Protocol that holds a block or a wait, naming the first setting this
+/// version of arc reads and can't run. It is the last check before a run is started, so a
+/// Protocol another check refuses still gets that check's words.
+pub(crate) fn refuse_unbuilt(manifest: &Manifest) -> Result<()> {
+    let unbuilt = |subject: String, setting: &str| {
+        Err(Error::ManifestValidation(format!(
+            "{subject}: this version of arc reads {setting} but can't run it yet"
+        )))
+    };
+    for step in manifest.in_run_order() {
+        if step.is_block() {
+            let setting = if step.for_each.is_some() {
+                "for_each"
+            } else if step.only_if.is_some() {
+                "only_if"
+            } else {
+                "retry"
+            };
+            return unbuilt(format!("block '{}'", step.name), setting);
+        }
+        if step.wait.is_some() {
+            return unbuilt(format!("step '{}'", step.name), "wait");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list_step(yaml: &str) -> Step {
+        serde_yaml::from_str(yaml).expect("a step")
+    }
+
+    /// A Protocol holding one list whose only step is `step`, as YAML.
+    fn in_a_list(step: &str) -> String {
+        let indented: String = step.lines().map(|line| format!("      {line}\n")).collect();
+        format!(
+            "name: p\nsteps:\n  - name: b\n    for_each: {{ values: [a], key: x }}\n    steps:\n{indented}"
+        )
+    }
+
+    #[test]
+    fn not_found_reads_a_status_or_the_word_missing() {
+        let read = |yaml: &str| serde_yaml::from_str::<Vec<NotFound>>(yaml);
+        assert_eq!(
+            read("[404, 410, missing]").unwrap(),
+            [
+                NotFound::Status(404),
+                NotFound::Status(410),
+                NotFound::Missing
+            ]
+        );
+        for bad in ["[200]", "[600]", "[gone]", "[-1]", "[4.5]", "[[404]]"] {
+            let refusal = read(bad).unwrap_err().to_string();
+            assert!(
+                refusal.contains("not_found takes a status from 400 to 599, or the word missing"),
+                "{bad}: {refusal}"
+            );
+        }
+        assert_eq!(
+            serde_yaml::to_string(&vec![NotFound::Status(404), NotFound::Missing]).unwrap(),
+            "- 404\n- missing\n"
+        );
+    }
+
+    #[test]
+    fn a_list_and_a_wait_are_written_as_they_were_read() {
+        // What was left out stays out, so a Protocol written back gains no line.
+        for written in [
+            "values:\n- a\nkey: k\n",
+            "table: companies\nkey: k\n",
+            "file: build/list.csv\nkey: k\n",
+            "values:\n- a\nkey: k\nnot_found:\n- 404\npause_sec: 0.5\n",
+        ] {
+            let read: ForEach = serde_yaml::from_str(written).unwrap();
+            assert_eq!(serde_yaml::to_string(&read).unwrap(), written);
+        }
+        for written in [
+            "for:\n  sec: 1.0\n",
+            "for:\n  file: build/done.txt\nat_most_sec: 900.0\n",
+            "for:\n  query: SELECT true\nevery_sec: 5.0\nat_most_sec: 60.0\n",
+            "for:\n  url: https://example.org/x\n  json:\n    path: status\n    equals: done\n  headers_env:\n    Authorization: TOKEN\nat_most_sec: 60.0\n",
+        ] {
+            let read: Wait = serde_yaml::from_str(written).unwrap();
+            assert_eq!(serde_yaml::to_string(&read).unwrap(), written);
+        }
+        // A key arc doesn't know is refused wherever it sits, not dropped.
+        for (wait, unknown) in [
+            ("{ for: { sec: 1 }, until: 5 }", "until"),
+            ("{ for: { sec: 1, path: x } }", "path"),
+            (
+                "{ for: { url: \"https://example.org/x\", json: { path: a, equals: b, is: c } }, at_most_sec: 5 }",
+                "is",
+            ),
+        ] {
+            let refused = serde_yaml::from_str::<Wait>(wait).unwrap_err().to_string();
+            assert!(
+                refused.contains(&format!("unknown field `{unknown}`")),
+                "{wait}: {refused}"
+            );
+        }
+    }
+
+    /// What arc says of a Protocol whose `steps:` are `steps`, written at two spaces' indent.
+    fn refusal(steps: &str) -> String {
+        Manifest::from_yaml_str(&format!("name: p\nsteps:\n{steps}"))
+            .expect_err("a Protocol that breaks a rule")
+            .to_string()
+    }
+
+    #[test]
+    fn a_block_takes_only_what_a_block_can_use() {
+        let inner = "    steps:\n      - name: s\n        sql: s.sql\n";
+        for (setting, field) in [
+            ("produces: [build/x.csv]", "produces"),
+            ("depends_on: [t]", "depends_on"),
+            ("timeout_sec: 5", "timeout_sec"),
+            ("output: x", "output"),
+            ("extensions: [fts]", "extensions"),
+            ("secrets: [K]", "secrets"),
+            ("with: { a: 1 }", "with"),
+        ] {
+            assert_eq!(
+                refusal(&format!(
+                    "  - name: b\n    only_if: \"SELECT true\"\n    {setting}\n{inner}"
+                )),
+                format!(
+                    "invalid manifest: block 'b': can't have {field}: it goes on a step inside the block"
+                )
+            );
+        }
+        // What a block may carry, as a step does.
+        Manifest::from_yaml_str(&format!(
+            "name: p\nsteps:\n  - name: b\n    only_if: \"SELECT true\"\n    description: Only on a weekday\n    stage: shape\n    group: prices\n    tags: [daily]\n{inner}"
+        ))
+        .expect("a block with a description, a stage, a group and tags");
+
+        for (block, message) in [
+            (
+                "    only_if: \"  \"\n",
+                "block 'b': only_if is empty: it takes one query that answers yes or no",
+            ),
+            (
+                "    for_each: { values: [a], key: \"\" }\n",
+                "block 'b': for_each needs key, the column that names each item",
+            ),
+            (
+                "    for_each: { values: [a, [b]], key: k }\n",
+                "block 'b': item 2 of the list is neither a plain value nor a set of fields",
+            ),
+            (
+                "    for_each: { values: [{ k: a }, { other: b }], key: k }\n",
+                "block 'b': item 2 of the list has an empty key",
+            ),
+            (
+                "    for_each: { values: [{ k: a, n: 1 }, { k: a, n: 2 }], key: k }\n",
+                "block 'b': item 2 of the list repeats the key 'a'",
+            ),
+            (
+                "    for_each: { table: \" \", key: k }\n",
+                "block 'b': for_each's table is empty",
+            ),
+            (
+                "    for_each: { file: \" \", key: k }\n",
+                "block 'b': for_each's file is empty",
+            ),
+            (
+                "    for_each: { file: \" /etc/list.csv\", key: k }\n",
+                "block 'b': for_each's file is a path inside the Protocol's folder, with no leading / and no ..",
+            ),
+            (
+                "    for_each: { file: 'build\\..\\list.csv', key: k }\n",
+                "block 'b': for_each's file is a path inside the Protocol's folder, with no leading / and no ..",
+            ),
+            (
+                "    for_each: { file: \"C:/list.csv\", key: k }\n",
+                "block 'b': for_each's file is a path inside the Protocol's folder, with no leading / and no ..",
+            ),
+            (
+                "    for_each: { file: \"~/list.csv\", key: k }\n",
+                "block 'b': for_each's file is a path inside the Protocol's folder, with no leading / and no ..",
+            ),
+            (
+                "    for_each: { file: \"file:///etc/list.csv\", key: k }\n",
+                "block 'b': for_each's file is a path inside the Protocol's folder, with no leading / and no ..",
+            ),
+            (
+                "    for_each: { file: ../list.csv, key: k }\n",
+                "block 'b': for_each's file is a path inside the Protocol's folder, with no leading / and no ..",
+            ),
+            (
+                "    for_each: { values: [a], key: k, pause_sec: -1 }\n",
+                "block 'b': pause_sec is a number of seconds, 0 or more",
+            ),
+            (
+                "    retry: { max_attempts: 0 }\n",
+                "block 'b': retry max_attempts must be >= 1, got 0",
+            ),
+        ] {
+            assert_eq!(
+                refusal(&format!("  - name: b\n{block}{inner}")),
+                format!("invalid manifest: {message}")
+            );
+        }
+        assert!(
+            refusal(&format!(
+                "  - name: b\n    for_each: {{ values: [a], key: k, not_found: [200] }}\n{inner}"
+            ))
+            .contains("not_found takes a status from 400 to 599, or the word missing")
+        );
+        assert!(
+            refusal(&format!(
+                "  - name: b\n    for_each: {{ values: [a], key: k, each: 2 }}\n{inner}"
+            ))
+            .contains("unknown field `each`")
+        );
+    }
+
+    #[test]
+    fn a_step_inside_a_block_is_checked_as_one_outside() {
+        let twice = "name: p\nsteps:\n  - name: b\n    for_each: { values: [a], key: x }\n    steps:\n      - name: one\n        command: ./a.sh\n        produces: [\"build/{{x}}.csv\"]\n      - name: two\n        command: ./b.sh\n        produces: [\"build/{{x}}.csv\"]\n";
+        let refused = Manifest::from_yaml_str(twice).unwrap_err().to_string();
+        assert!(
+            refused.contains("build/{{x}}.csv") && !refused.contains("arcitem"),
+            "{refused}"
+        );
+        let inner = |connection: &str| {
+            format!(
+                "name: p\nsteps:\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      - name: s\n        sql: s.sql\n        connection: {connection}\n"
+            )
+        };
+        let outer = |connection: &str| {
+            format!("name: p\nsteps:\n  - name: s\n    sql: s.sql\n    connection: {connection}\n")
+        };
+        assert_eq!(
+            Manifest::from_yaml_str(&inner("nowhere"))
+                .unwrap_err()
+                .to_string(),
+            Manifest::from_yaml_str(&outer("nowhere"))
+                .unwrap_err()
+                .to_string()
+        );
+    }
+
+    #[test]
+    fn what_a_protocol_needs_is_read_from_inside_a_block() {
+        let manifest = Manifest::from_yaml_str(
+            "name: p\nsteps:\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      - name: s\n        sql: s.sql\n        extensions: [fts]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::manifest::protocol_declared_extensions(&manifest),
+            ["fts"]
+        );
+        let block_only = Manifest::from_yaml_str(
+            "name: p\nsteps:\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      - name: s\n        command: ./run.sh\n",
+        )
+        .unwrap();
+        assert!(manifest.has_sql_steps());
+        assert!(!block_only.has_sql_steps());
+        Manifest::from_yaml_str(
+            "name: p\nsteps:\n  - name: b\n    for_each: { file: ./build/list.csv, key: k }\n    steps:\n      - name: s\n        sql: s.sql\n",
+        )
+        .expect("a list read from a file in the folder");
+    }
+
+    #[test]
+    fn sql_that_writes_to_an_address_is_refused_in_a_list_or_a_retried_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let with = |setting: &str| {
+            Manifest::from_yaml_str(&format!(
+                "name: p\nsteps:\n  - name: b\n    {setting}\n    steps:\n      - name: s\n        sql: s.sql\n"
+            ))
+            .unwrap()
+        };
+        let graph_writing = |manifest: &Manifest, name: &str| {
+            let mut graph = crate::asset::AssetGraph::build(manifest, dir.path());
+            let mut assets = crate::asset::StepAssets::default();
+            assets.creates.insert(name.to_string());
+            assets.declared_kind.insert(
+                name.to_string(),
+                crate::asset_kind::default_kind_for_declared_name(name),
+            );
+            graph.steps.insert("s".to_string(), assets);
+            graph
+        };
+        let remote = "s3://bucket/out.parquet";
+        for setting in [
+            "for_each: { values: [a], key: k }",
+            "retry: { max_attempts: 2 }",
+        ] {
+            let manifest = with(setting);
+            assert_eq!(
+                refuse_publishing_sql(&manifest, &graph_writing(&manifest, remote))
+                    .unwrap_err()
+                    .to_string(),
+                "invalid manifest: block 'b': 's' publishes, so it can't be inside a list or a block with a retry: put it after the block"
+            );
+            refuse_publishing_sql(&manifest, &graph_writing(&manifest, "build/out.parquet"))
+                .expect("a file in the folder is not published");
+        }
+        let conditional = with("only_if: \"SELECT true\"");
+        refuse_publishing_sql(&conditional, &graph_writing(&conditional, remote))
+            .expect("a condition runs its steps once");
+    }
+
+    #[test]
+    fn a_wait_is_for_one_thing_and_says_how_long() {
+        for (wait, message) in [
+            (
+                "{ for: { url: \"https://example.org/x\" } }",
+                "wait needs at_most_sec, the longest it may take",
+            ),
+            (
+                "{ for: { query: \"SELECT true\" }, at_most_sec: 0 }",
+                "wait's every_sec and at_most_sec are numbers of seconds above 0",
+            ),
+            (
+                "{ for: { query: \"SELECT true\" }, at_most_sec: 60, every_sec: 0 }",
+                "wait's every_sec and at_most_sec are numbers of seconds above 0",
+            ),
+            (
+                "{ for: {} }",
+                "wait takes exactly one of file, url, query or sec",
+            ),
+            (
+                "{ for: { file: build/x, json: { path: status, equals: done } }, at_most_sec: 60 }",
+                "wait takes json and headers_env only with url",
+            ),
+            (
+                "{ for: { query: \" \" }, at_most_sec: 60 }",
+                "wait's query is empty",
+            ),
+            (
+                "{ for: { sec: -1 } }",
+                "wait's sec is a number of seconds, 0 or more",
+            ),
+            (
+                "{ for: { file: ../done.txt }, at_most_sec: 60 }",
+                "wait's file is a path inside the Protocol's folder, with no leading / and no ..",
+            ),
+            (
+                "{ for: { file: /tmp/done.txt }, at_most_sec: 60 }",
+                "wait's file is a path inside the Protocol's folder, with no leading / and no ..",
+            ),
+            (
+                "{ for: { file: \" ../done.txt\" }, at_most_sec: 60 }",
+                "wait's file is a path inside the Protocol's folder, with no leading / and no ..",
+            ),
+            (
+                "{ for: { file: 'build\\..\\done.txt' }, at_most_sec: 60 }",
+                "wait's file is a path inside the Protocol's folder, with no leading / and no ..",
+            ),
+            (
+                "{ for: { file: \"~/done.txt\" }, at_most_sec: 60 }",
+                "wait's file is a path inside the Protocol's folder, with no leading / and no ..",
+            ),
+            (
+                "{ for: { file: \"file:///tmp/done.txt\" }, at_most_sec: 60 }",
+                "wait's file is a path inside the Protocol's folder, with no leading / and no ..",
+            ),
+            (
+                "{ for: { url: \"https://example.org/x\", json: { path: \"\", equals: done } }, at_most_sec: 60 }",
+                "wait's json needs path, the keys to the value joined by dots",
+            ),
+            (
+                "{ for: { url: \"https://example.org/x\", headers_env: { \"Bad Name\": TOKEN } }, at_most_sec: 60 }",
+                "wait: `headers_env` key `Bad Name` is not a valid HTTP header name",
+            ),
+            (
+                "{ for: { url: \"https://example.org/x\", headers_env: { Authorization: { env: TOKEN, extra: x } } }, at_most_sec: 60 }",
+                "wait: `headers_env` value for `Authorization` is the name of an environment variable, or env with a prefix or suffix",
+            ),
+            (
+                "{ for: { sec: 5 }, at_most_sec: 60 }",
+                "a wait for sec is a fixed pause, so it takes neither every_sec nor at_most_sec",
+            ),
+        ] {
+            assert_eq!(
+                refusal(&format!("  - name: w\n    wait: {wait}\n")),
+                format!("invalid manifest: step 'w': {message}")
+            );
+        }
+        for (setting, field) in [
+            ("retry: { max_attempts: 2 }", "retry"),
+            ("timeout_sec: 5", "timeout_sec"),
+            ("produces: [build/x.csv]", "produces"),
+            ("output: x", "output"),
+            ("connection: nowhere", "connection"),
+        ] {
+            assert_eq!(
+                refusal(&format!(
+                    "  - name: w\n    wait:\n      for: {{ sec: 1 }}\n    {setting}\n"
+                )),
+                format!("invalid manifest: step 'w': a wait can't have {field}")
+            );
+        }
+        assert_eq!(
+            refusal("  - name: w\n    sql: s.sql\n    wait:\n      for: { sec: 1 }\n"),
+            "invalid manifest: step 'w': must have exactly one of 'sql', 'command', 'op', 'check', 'measure' or 'wait', not several"
+        );
+        // Each thing a wait can be for.
+        for wait in [
+            "{ for: { file: build/done.txt }, at_most_sec: 900 }",
+            "{ for: { url: \"https://example.org/x\", json: { path: status, equals: done }, headers_env: { Authorization: TOKEN } }, every_sec: 30, at_most_sec: 900 }",
+            "{ for: { query: \"SELECT count(*) > 0 FROM t\" }, at_most_sec: 60 }",
+            "{ for: { sec: 0 } }",
+        ] {
+            Manifest::from_yaml_str(&format!(
+                "name: p\nsteps:\n  - name: w\n    wait: {wait}\n    depends_on: [t]\n"
+            ))
+            .unwrap_or_else(|e| panic!("{wait}: {e}"));
+        }
+        // A hook is one step that runs something.
+        for (hook, what) in [
+            ("wait:\n      for: { sec: 1 }", "be a wait"),
+            ("only_if: \"SELECT true\"\n    sql: s.sql", "have only_if"),
+            (
+                "for_each: { values: [a], key: k }\n    sql: s.sql",
+                "have for_each",
+            ),
+        ] {
+            let refused = Manifest::from_yaml_str(&format!(
+                "name: p\nhooks:\n  on_init:\n    name: h\n    {hook}\nsteps:\n  - name: s\n    sql: s.sql\n"
+            ))
+            .expect_err("a hook that is not one step")
+            .to_string();
+            assert_eq!(
+                refused,
+                format!("invalid manifest: hook on_init can't {what}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_column_reads_back_from_its_token() {
+        for column in ["ticker", "_x9", "a_b_c", "Z"] {
+            let text = format!("build/{}/f.csv", token(column));
+            assert_eq!(restore(&text), format!("build/{{{{{column}}}}}/f.csv"));
+        }
+        assert_eq!(
+            with_tokens("a/{{ ticker }}/{{year}}.csv"),
+            format!("a/{}/{}.csv", token("ticker"), token("year"))
+        );
+        // Braces that name no column are left as written.
+        assert_eq!(
+            with_tokens("{{ 1x }} {{}} {{a b}} {{x"),
+            "{{ 1x }} {{}} {{a b}} {{x"
+        );
+        // A word that only starts like a token is not one.
+        assert_eq!(
+            restore("arcitem arcitemz arcitem7z arcitemzz"),
+            "arcitem arcitemz arcitem7z arcitemzz"
+        );
+    }
+
+    #[test]
+    fn a_path_with_a_column_is_a_pattern_over_every_item() {
+        assert_eq!(
+            as_pattern("build/companies/{{ticker}}.csv", AssetKind::File),
+            "build/companies/*.csv"
+        );
+        assert_eq!(
+            as_pattern("build/files/{{ticker}}/", AssetKind::Directory),
+            "build/files/*/**"
+        );
+        assert_eq!(
+            as_pattern(&format!("build/{}/x", token("t")), AssetKind::Directory),
+            "build/*/x/**"
+        );
+        assert_eq!(
+            as_pattern("build/plain.csv", AssetKind::File),
+            "build/plain.csv"
+        );
+    }
+
+    #[test]
+    fn a_setting_from_the_list_loads() {
+        let fetch = |settings: &str| {
+            in_a_list(&format!(
+                "- name: s\n  op: http_fetch@1\n  with:\n    url: \"https://example.org/{{{{x}}}}.csv\"\n    out: \"build/{{{{x}}}}.csv\"\n{settings}"
+            ))
+        };
+        Manifest::from_yaml_str(&fetch("    sha256: \"{{sha256}}\"\n"))
+            .expect("a digest from the list");
+        let splink = crate::operator::description("splink").expect("splink is described");
+        let example: Vec<serde_yaml::Value> =
+            serde_yaml::from_str(splink["example"].as_str().unwrap()).unwrap();
+        let mut step = example[0].clone();
+        let threshold = step["with"]
+            .as_mapping()
+            .unwrap()
+            .iter()
+            .find_map(|(key, value)| value.is_f64().then(|| key.clone()))
+            .expect("splink's example sets a numeric threshold");
+        step["with"][&threshold] = "{{t}}".into();
+        let step_yaml = serde_yaml::to_string(&vec![step.clone()]).unwrap();
+        Manifest::from_yaml_str(&in_a_list(&step_yaml)).expect("a threshold from the list");
+
+        // What is wrong without a list is refused in the same words inside one.
+        let outside = |step: &str| {
+            let indented: String = step.lines().map(|l| format!("  {l}\n")).collect();
+            Manifest::from_yaml_str(&format!("name: p\nsteps:\n{indented}"))
+                .unwrap_err()
+                .to_string()
+        };
+        let inside = |step: &str| {
+            Manifest::from_yaml_str(&in_a_list(step))
+                .unwrap_err()
+                .to_string()
+        };
+        for settings in [
+            "    url: https://example.org/a.csv\n    out: build/a.csv\n    sha256: abc\n",
+            "    urll: https://example.org/a.csv\n    out: build/a.csv\n",
+        ] {
+            let plain = format!("- name: s\n  op: http_fetch@1\n  with:\n{settings}");
+            let listed = plain.replace("a.csv", "{{x}}.csv");
+            assert_eq!(
+                restore(&inside(&listed)),
+                outside(&plain).replace("a.csv", "{{x}}.csv")
+            );
+        }
+        // A fault that is the author's own is the operator's to word, column or no column.
+        for settings in [
+            "    url: https://example.org/a.csv\n    out: build/a.csv\n    sha2566: \"{{x}}\"\n",
+            "    url: https://example.org/a.csv\n    out: build/a.csv\n    headers:\n      Authorization: \"Bearer {{x}}\"\n",
+        ] {
+            let refused = inside(&format!(
+                "- name: s\n  op: http_fetch@1\n  with:\n{settings}"
+            ));
+            assert!(!refused.contains("can't be used"), "{refused}");
+            assert!(!refused.contains("arcitem"), "{refused}");
+        }
+        // And so is a fault elsewhere in a step whose address comes whole from the list.
+        let elsewhere = "- name: s\n  op: http_fetch@1\n  with:\n    url: \"{{x}}\"\n    out: build/a.csv\n    headers:\n      Authorization: Bearer abc\n";
+        let refused = inside(elsewhere);
+        assert!(refused.contains("Authorization"), "{refused}");
+        assert!(!refused.contains("can't be used"), "{refused}");
+        // A path that is wrong around its column stays wrong: no stand-in replaces it.
+        let stata = crate::operator::description("stata_write").expect("stata_write is described");
+        let example: Vec<serde_yaml::Value> =
+            serde_yaml::from_str(stata["example"].as_str().unwrap()).unwrap();
+        let mut written = example[0].clone();
+        written["with"]["dest"] = "build/{{x}}.csv".into();
+        let refused = inside(&serde_yaml::to_string(&vec![written]).unwrap());
+        assert!(
+            refused.contains("build/{{x}}.csv") || refused.contains("dest"),
+            "{refused}"
+        );
+        assert!(!refused.contains("can't be used"), "{refused}");
+        let reconcile = crate::operator::description("reconcile").expect("reconcile is described");
+        let example: Vec<serde_yaml::Value> =
+            serde_yaml::from_str(reconcile["example"].as_str().unwrap()).unwrap();
+        let mut matching = example[0].clone();
+        matching["with"]["service"] = "{{x}}".into();
+        matching["with"]["headers"] =
+            serde_yaml::from_str("{ Authorization: Bearer abc }").unwrap();
+        let refused = inside(&serde_yaml::to_string(&vec![matching]).unwrap());
+        assert!(refused.contains("Authorization"), "{refused}");
+        assert!(!refused.contains("can't be used"), "{refused}");
+        assert!(!refused.contains("arcitem"), "{refused}");
+        assert_eq!(
+            placeholders("{{{ticker}}}"),
+            vec![(1..11, "ticker")],
+            "a brace too many still names its column"
+        );
+        step["with"][&threshold] = "high".into();
+        let plain = serde_yaml::to_string(&vec![step]).unwrap();
+        assert_eq!(inside(&plain), outside(&plain));
+    }
+
+    #[test]
+    fn an_address_from_the_list_loads_whatever_store_it_is_on() {
+        for credential in [
+            "{ type: gcs, env: { credential: GCS_KEY } }",
+            "{ type: s3, env: { key_id: S3_KEY_ID, secret: S3_SECRET } }",
+        ] {
+            let step = format!(
+                "- name: s\n  op: opendal_list@1\n  with:\n    from: \"{{{{x}}}}\"\n    to: \"build/{{{{x}}}}.parquet\"\n    credential: {credential}\n"
+            );
+            Manifest::from_yaml_str(&in_a_list(&step))
+                .unwrap_or_else(|e| panic!("{credential}: {e}"));
+        }
+    }
+
+    /// The keys of each operator's example `with:` that can't take a `{{column}}` as their
+    /// whole value. A key joins this list by somebody's choice: one that could take an
+    /// item's value and doesn't is a list that can't be written.
+    ///
+    /// Each key here takes a list or a set of fields, apart from two: `opendal_put`'s
+    /// `to`, whose operator publishes, so no list can hold it, and `uvr`'s `r`, an exact
+    /// version of R, which one Protocol pins once.
+    const REFUSED: &[(&str, &[&str])] = &[
+        ("splink", &["inputs"]),
+        ("ydf", &["features"]),
+        ("dlt", &["source", "expect_total"]),
+        ("umap_project", &["columns"]),
+        ("uv", &["deps", "reads", "produces"]),
+        ("bun", &["deps", "reads", "produces"]),
+        ("uvr", &["r", "deps", "reads", "produces"]),
+        ("ducklake_write", &["tables", "credential"]),
+        ("opendal_put", &["to"]),
+        ("run_protocol", &["params", "inputs", "outputs"]),
+        ("archive_create", &["files"]),
+    ];
+
+    #[test]
+    fn each_operator_takes_a_stand_in_or_says_which_key_cant() {
+        let mut unexpected = Vec::new();
+        let mut refused_now: Vec<(String, String)> = Vec::new();
+        for name in crate::operator::catalog_names() {
+            let Some(description) = crate::operator::description(name) else {
+                continue;
+            };
+            let example: Vec<serde_yaml::Value> =
+                serde_yaml::from_str(description["example"].as_str().unwrap()).unwrap();
+            let step: Step = serde_yaml::from_value(example[0].clone()).unwrap();
+            let Some(serde_yaml::Value::Mapping(with)) = &step.with else {
+                continue;
+            };
+            let op_ref = step.op.clone().unwrap();
+            let given = crate::operator::assets_for(&op_ref, step.with.as_ref())
+                .unwrap_or_else(|e| panic!("{name}'s example does not load: {e}"));
+            for key in with.keys() {
+                let key_name = key.as_str().unwrap();
+                let mut placed = step.clone();
+                placed.name = "s".to_string();
+                placed.with.as_mut().unwrap()[key] = "{{x}}".into();
+                match stand_in(&placed) {
+                    Ok(stood) => match crate::operator::assets_for(&op_ref, stood.with.as_ref()) {
+                        Ok(assets) => {
+                            if assets.reads.len() != given.reads.len()
+                                || assets.produces.len() != given.produces.len()
+                            {
+                                unexpected.push(format!(
+                                    "{name}.{key_name}: a stand-in gives {} reads and {} outputs, the example {} and {}",
+                                    assets.reads.len(),
+                                    assets.produces.len(),
+                                    given.reads.len(),
+                                    given.produces.len()
+                                ));
+                            }
+                            for asset in assets.reads.iter().chain(&assets.produces) {
+                                assert!(
+                                    !asset.contains("{{"),
+                                    "{name}.{key_name}: the asset {asset} still holds braces"
+                                );
+                            }
+                        }
+                        Err(e) => unexpected.push(format!(
+                            "{name}.{key_name}: stood in and still refused: {e}"
+                        )),
+                    },
+                    Err(e) => {
+                        let expected = format!(
+                            "invalid manifest: step 's': {{{{x}}}} can't be used in '{key_name}' of {name}"
+                        );
+                        if e.to_string() == expected {
+                            refused_now.push((name.to_string(), key_name.to_string()));
+                        } else {
+                            unexpected.push(format!("{name}.{key_name}: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+        let listed: Vec<(String, String)> = REFUSED
+            .iter()
+            .flat_map(|(op, keys)| keys.iter().map(|key| (op.to_string(), key.to_string())))
+            .collect();
+        let now: String = refused_now
+            .iter()
+            .map(|(op, key)| format!("  {op}.{key}\n"))
+            .collect();
+        assert!(
+            unexpected.is_empty() && refused_now == listed,
+            "a key neither took a stand-in nor said it can't:\n{}\nthe keys that can't take a {{{{column}}}} are now:\n{now}make a key take one, or list it in REFUSED",
+            unexpected.join("\n")
+        );
+    }
+
+    #[test]
+    fn a_stand_in_reaches_what_a_step_declares() {
+        let step = list_step(
+            "name: s\ncommand: ./fetch.sh\nproduces: [\"build/{{t}}.csv\"]\ndepends_on: [\"raw/{{t}}/\"]\npreconditions:\n  - modified_after: { path: \"build/{{t}}.csv\", period: 12h }\n  - fresh: { path: \"build/{{t}}.csv\" }\n",
+        );
+        let stood = stand_in(&step).unwrap();
+        let word = token("t");
+        assert_eq!(stood.produces, [format!("build/{word}.csv")]);
+        assert_eq!(stood.depends_on, [format!("raw/{word}/")]);
+        let yaml = serde_yaml::to_string(&stood).unwrap();
+        assert!(!yaml.contains("{{"), "{yaml}");
+        assert!(holds_item_value(&yaml));
+    }
+
+    /// The YAML each fixture manifest serialises to, as a SHA-256, taken on the commit
+    /// before blocks were read. A Protocol with no block and no wait is written as it was.
+    const SERIALISED: &[(&str, &str)] = &[
+        (
+            "dashboard-from-data/arcform.yaml",
+            "c72b5ce03ea82fb66770b0dbf340daf825cc67ab38cadc53e54f5d4920aef98e",
+        ),
+        (
+            "lake/protocol/arcform.yaml",
+            "53b12a3ec11427a0892f3a0a1d34b11120a41e33a4a77792b50fb5196d522de1",
+        ),
+        (
+            "mcp_stdout/arcform.yaml",
+            "ab2a05834fc6a702218d06f0bdbf618094a417809a531dab64adbbdbac68afb2",
+        ),
+        (
+            "open_analytics/edgar/arcform.yaml",
+            "a46944c8eb38d3d47fffddce3061bcd58d8039e2cd54d7993dec3d0550e4264e",
+        ),
+        (
+            "open_analytics/edgar_gleif/arcform.yaml",
+            "c273fbaaa29c96653dc58092e10859d848cc00bd77699f65a689cdb61cd9d550",
+        ),
+        (
+            "open_analytics/gleif/arcform.yaml",
+            "9fa4b982b7dc1415f21ec35e5b1b77fb517976b55e2c7d5414fe4e657772412f",
+        ),
+        (
+            "open_analytics/naics/arcform.yaml",
+            "fc7e6e68c69b7fa7b5119e34c4accf6b3c0663cbca17ff18f11fb6c702392698",
+        ),
+        (
+            "protocol_reading/change_before_create/arcform.yaml",
+            "deb962e7fe3fdcd5f43ae14758d47b3cdbb3d9232df4eeca7387f5045c2a9c83",
+        ),
+        (
+            "protocol_reading/create_then_upsert/arcform.yaml",
+            "33300d9891aa94042b58593db9a103f7ad246b48adc8d4e37f2a3f79d3dcd3ea",
+        ),
+        (
+            "protocol_reading/declarations/arcform.yaml",
+            "8b45cbdc8e87cda56079fa9ee783a249e496720e4979495019ebe08859242e1c",
+        ),
+        (
+            "protocol_reading/refused_order/arcform.yaml",
+            "48a4a7956ed2bf6830d6345539c1c5c0b338b9ce4fcee6d2ebb85103b8dddf79",
+        ),
+        (
+            "protocol_reading/several_statements/arcform.yaml",
+            "8511df5fbb00809f299c77a81cfa92505b38dfc8913c9930f8ea3011a7a5c458",
+        ),
+        (
+            "protocol_reading/two_creators/arcform.yaml",
+            "81d4f33528fac030604187b51773cc364812b32f9819de562ee1d152ccb91ccc",
+        ),
+        (
+            "skills/arcform.yaml",
+            "48aa609a08f2587b7f9545233ef9dff4237defcb2b3888fc000fb5693cffa216",
+        ),
+        (
+            "skills-empty-filter/arcform.yaml",
+            "d83b3053c5ac3d6b2c809c93ca94922e9895c7ab57dcd69d3c4d07d93916f1f3",
+        ),
+        (
+            "skills-many-series/arcform.yaml",
+            "4de256249cf9c8d6ce0a83c290b6188bd4133314d74c607f4be6829bee640229",
+        ),
+        (
+            "text_embed/arcform.yaml",
+            "532abd7b271d0caf70e0c44fc207de334250b50ec9433f9f8011dd5650f2a01a",
+        ),
+        (
+            "umap_project/arcform.yaml",
+            "5f8369133d53c6de4f52d102e6901ab35f7cbc1bffeb1c66978f203a6ab19ff1",
+        ),
+    ];
+
+    #[test]
+    fn a_protocol_without_blocks_serialises_as_before() {
+        use sha2::{Digest, Sha256};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut found = Vec::new();
+        let mut pending = vec![root.clone()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.file_name().is_some_and(|n| n == "arcform.yaml") {
+                    found.push(path);
+                }
+            }
+        }
+        found.sort();
+        let mut now = Vec::new();
+        for path in found {
+            let Ok(manifest) = Manifest::from_yaml_str(&std::fs::read_to_string(&path).unwrap())
+            else {
+                continue;
+            };
+            let yaml = serde_yaml::to_string(&manifest).unwrap();
+            let digest: String = Sha256::digest(yaml.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let name = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            now.push((name, digest));
+        }
+        let listing: String = now
+            .iter()
+            .map(|(name, digest)| format!("        (\"{name}\", \"{digest}\"),\n"))
+            .collect();
+        let before: Vec<(String, String)> = SERIALISED
+            .iter()
+            .map(|(name, digest)| (name.to_string(), digest.to_string()))
+            .collect();
+        assert_eq!(now, before, "the fixtures now serialise as:\n{listing}");
+    }
+}

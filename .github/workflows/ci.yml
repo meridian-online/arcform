@@ -93,6 +93,13 @@ jobs:
       # here with the standard library alone.
       - name: ydf tests
         run: python3 operators/ydf/test_ydf.py
+      # statsforecast_series.py and surprise_ratings.py import their libraries inside
+      # `run()`, so their refusals, and how a forecast's future dates are worked out, are
+      # tested here with the standard library alone.
+      - name: statsforecast tests
+        run: python3 operators/statsforecast/test_statsforecast.py
+      - name: surprise tests
+        run: python3 operators/surprise/test_surprise.py
       # rest_fetch.py, the dlt operator's script, likewise imports dlt inside `fetch()`,
       # so its refusals and its canonical, atomic write are tested here with the
       # standard library alone.
@@ -488,6 +495,16 @@ jobs:
       - name: ydf end to end
         run: uv run operators/ydf/test_ydf_e2e.py
 
+      # `statsforecast@1` and `surprise@1` end to end, on public data that needs no download
+      # (statsforecast ships the airline passengers; the restaurant ratings are in
+      # operators/surprise/testdata). They pin what the stdlib suites cannot reach: that
+      # each beats a naive baseline on data held back, and that two runs write the same
+      # bytes whatever order the rows are in.
+      - name: statsforecast end to end
+        run: uv run operators/statsforecast/test_statsforecast_e2e.py
+      - name: surprise end to end
+        run: uv run operators/surprise/test_surprise_e2e.py
+
       # `dlt@1` end to end: the script pages a local three-page API through dlt under
       # `uv`, which the `operators` job has none of. It pins what the stdlib suite cannot
       # reach: that bracketed query keys reach the request unchanged, that following
@@ -506,6 +523,10 @@ jobs:
       # directory, where a script named for its package would import itself.
       - name: ydf through arc
         run: cargo test --workspace --test ydf -- --include-ignored
+
+      # `statsforecast@1` and `surprise@1` driven through `arc run`, for the same reason.
+      - name: statsforecast and surprise through arc
+        run: cargo test --workspace --test statsforecast_surprise -- --include-ignored
 
       # `frictionless_validate@1` end to end: real Frictionless validation under `uv`
       # (both standalone and driven through `arc run`).

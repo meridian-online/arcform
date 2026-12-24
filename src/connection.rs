@@ -238,7 +238,7 @@ pub(crate) fn connection_catalog(manifest: &Manifest) -> ConnectionCatalog {
             (name.to_ascii_lowercase(), target)
         })
         .collect();
-    let implicit = manifest.steps.iter().any(|step| {
+    let implicit = manifest.top_level_steps().iter().any(|step| {
         matches!(
             resolved_step_connection(manifest, step),
             Some((IMPLICIT_ENGINE_ALIAS, _))
@@ -387,7 +387,8 @@ pub(crate) fn validate_connections(manifest: &Manifest) -> Result<()> {
         validate_connection(manifest, name, conn)?;
     }
 
-    for step in &manifest.steps {
+    // A block's own `connection:` is refused with the block's other settings.
+    for step in manifest.leaves() {
         validate_step_connection(manifest, step, &format!("step '{}'", step.name))?;
     }
     let hooks = [
@@ -421,6 +422,10 @@ fn validate_step_connection(manifest: &Manifest, step: &Step, label: &str) -> Re
     let Some(name) = step.connection.as_deref() else {
         return Ok(());
     };
+    if step.wait.is_some() {
+        // A wait takes no connection: the wait's own check says so.
+        return Ok(());
+    }
     if step.op.is_some() || step.command.is_some() {
         let kind = if step.op.is_some() { "op" } else { "command" };
         return Err(refuse(format!(
@@ -622,7 +627,10 @@ steps:
         assert_eq!(app.r#type, ConnectionType::Postgres);
         assert_eq!(app.port, Some(5432));
         assert_eq!(app.credentials["password"], "PG_PASSWORD");
-        assert_eq!(manifest.steps[0].connection.as_deref(), Some("app_db"));
+        assert_eq!(
+            manifest.top_level_steps()[0].connection.as_deref(),
+            Some("app_db")
+        );
     }
 
     #[test]

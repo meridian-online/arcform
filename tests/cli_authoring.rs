@@ -283,9 +283,9 @@ fn a_step_named_in_the_path_is_the_step_deleted() {
     let names = || -> Vec<String> {
         Manifest::from_yaml_str(&std::fs::read_to_string(&spec).unwrap())
             .unwrap()
-            .steps
-            .into_iter()
-            .map(|step| step.name)
+            .top_level_steps()
+            .iter()
+            .map(|step| step.name.clone())
             .collect()
     };
     assert_eq!(names()[1], "moon_phases");
@@ -321,9 +321,9 @@ fn a_step_moved_by_name_lands_by_name() {
     let names = || -> Vec<String> {
         Manifest::from_yaml_str(&std::fs::read_to_string(&spec).unwrap())
             .unwrap()
-            .steps
-            .into_iter()
-            .map(|step| step.name)
+            .top_level_steps()
+            .iter()
+            .map(|step| step.name.clone())
             .collect()
     };
     let read = names();
@@ -1279,9 +1279,9 @@ fn described_copy() -> tempfile::TempDir {
 fn descriptions(dir: &Path) -> BTreeMap<String, Option<String>> {
     Manifest::load(dir)
         .expect("the Protocol loads")
-        .steps
-        .into_iter()
-        .map(|step| (step.name, step.description))
+        .top_level_steps()
+        .iter()
+        .map(|step| (step.name.clone(), step.description.clone()))
         .collect()
 }
 

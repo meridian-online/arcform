@@ -39,7 +39,7 @@ fn every_example_spec_loads_and_validates() {
             dir.display()
         );
         assert!(
-            !manifest.steps.is_empty(),
+            !manifest.top_level_steps().is_empty(),
             "{}: a validated manifest has steps",
             dir.display()
         );
@@ -76,19 +76,23 @@ fn the_exported_schema_describes_the_spec_it_loaded() {
     assert_eq!(retry.backoff_sec, 2.0);
 
     // Steps: names, ordering, and the sql/command/op arm each one took.
-    let step_names: Vec<&str> = manifest.steps.iter().map(|s| s.name.as_str()).collect();
+    let step_names: Vec<&str> = manifest
+        .top_level_steps()
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
     assert_eq!(step_names.first(), Some(&"fetch_cask_catalogue"));
     assert!(step_names.contains(&"trending"));
 
     let trending = manifest
-        .steps
+        .top_level_steps()
         .iter()
         .find(|s| s.name == "trending")
         .expect("trending step");
     assert_eq!(trending.sql.as_deref(), Some("models/trending.sql"));
     assert!(trending.command.is_none());
 
-    let fetch = &manifest.steps[0];
+    let fetch = &manifest.top_level_steps()[0];
     assert!(fetch.command.is_none());
     assert_eq!(fetch.op.as_deref(), Some("http_fetch@1"));
     let with = fetch.with.as_ref().expect("an op step carries with:");
