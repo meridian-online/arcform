@@ -41,6 +41,10 @@ const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 #[cfg(feature = "http-fetch")]
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// The longest a request may take to connect, within the time it has in all.
+#[cfg(feature = "http-fetch")]
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn default_prefix() -> String {
     "match_".to_string()
 }
@@ -275,13 +279,26 @@ fn refused(message: String) -> Error {
     }
 }
 
+/// An agent that follows no redirect and gives up connecting after `connect`. ureq takes
+/// that limit from the agent, ahead of the request's own.
+#[cfg(feature = "http-fetch")]
+fn agent(connect: std::time::Duration) -> ureq::Agent {
+    ureq::builder()
+        .redirects(0)
+        .timeout_connect(connect)
+        .build()
+}
+
 /// Send one batch, waiting and sending it again on a 429, a 5xx or a dropped connection.
 ///
 /// A redirect is refused with the address it names, not followed: the request carries the
 /// column's values and perhaps a credential, and the step names where those go.
+///
+/// `shared` keeps its connection open from one batch to the next. With less than
+/// `CONNECT_TIMEOUT` left, a request has an agent of its own instead, limited to that time.
 #[cfg(feature = "http-fetch")]
 fn send(
-    agent: &ureq::Agent,
+    shared: &ureq::Agent,
     service: &str,
     headers: &[(String, String)],
     queries: &serde_json::Value,
@@ -294,14 +311,20 @@ fn send(
     let queries = queries.to_string();
     let mut attempt = 1;
     loop {
-        let mut request = agent.post(service).timeout(match deadline {
+        let limit = match deadline {
             None => REQUEST_TIMEOUT,
             Some(at) => at
                 .checked_duration_since(Instant::now())
                 .filter(|left| !left.is_zero())
                 .ok_or_else(out_of_time)?
                 .min(REQUEST_TIMEOUT),
-        });
+        };
+        let mut request = if limit < CONNECT_TIMEOUT {
+            agent(limit).post(service)
+        } else {
+            shared.post(service)
+        }
+        .timeout(limit);
         for (name, value) in headers {
             request = request.set(name, value);
         }
@@ -472,11 +495,11 @@ impl Operator for Reconcile {
         // way leaves the last run's tables as they were.
         let added = cfg.added();
         let values = distinct_values(NAME, ctx.db_path, &cfg.input, &cfg.column, &added)?;
-        let agent = ureq::builder().redirects(0).build();
+        let shared = agent(CONNECT_TIMEOUT);
         let mut found: BTreeMap<&str, Vec<Candidate>> = BTreeMap::new();
         for batch in values.chunks(cfg.batch_size as usize) {
             let queries = cfg.queries(batch);
-            let response = send(&agent, &cfg.service, &headers, &queries, deadline)?;
+            let response = send(&shared, &cfg.service, &headers, &queries, deadline)?;
             let read = read_response(&response, batch.len())
                 .map_err(|e| refused(format!("{NAME}: {}: {e}", cfg.service)))?;
             found.extend(batch.iter().map(String::as_str).zip(read));
@@ -561,6 +584,53 @@ mod tests {
             score,
             confident,
         }
+    }
+
+    /// Every batch goes over one connection while the step has time enough to share it.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn batches_share_a_connection_while_there_is_time_to_make_another() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let service = format!("http://{}/", listener.local_addr().unwrap());
+        let connections = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&connections);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.unwrap());
+                    loop {
+                        let mut length = 0;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let line = line.trim_end().to_ascii_lowercase();
+                            if line.is_empty() {
+                                break;
+                            }
+                            if let Some(value) = line.strip_prefix("content-length: ") {
+                                length = value.parse().unwrap();
+                            }
+                        }
+                        reader.read_exact(&mut vec![0; length]).unwrap();
+                        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+                        reader.get_mut().write_all(reply).unwrap();
+                    }
+                });
+            }
+        });
+        let shared = agent(CONNECT_TIMEOUT);
+        for deadline in [None, Some(Instant::now() + Duration::from_secs(3600))] {
+            for _ in 0..2 {
+                send(&shared, &service, &[], &serde_json::json!({}), deadline).unwrap();
+            }
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
     }
 
     #[test]

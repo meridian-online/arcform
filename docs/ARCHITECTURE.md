@@ -1101,6 +1101,7 @@ The design decisions behind `reconcile@1`:
 - **`none` means the service answered and had nothing.** A query missing from a reply is an error, so a service's partial failure never reads as a finding about the data. A NULL or blank value is not asked about and has no status.
 - **A redirect is refused, with the address it names.** The request carries the column's values and perhaps a key, and the Protocol states where those go.
 - **All or nothing.** Every batch is answered before a table is written. A 429, a 5xx or a dropped connection is tried again, up to four times in all, waiting as long as `Retry-After` asks to a limit of 60 seconds; any other refusal ends the step.
+- **Connecting counts towards `timeout_sec`.** Batches share one connection, and connecting may take 30 seconds. ureq sets that limit for an agent and not for a request, so once the step has less than 30 seconds left, each request has an agent of its own, limited to the time left, and connects afresh. Looking up the service's address cannot be interrupted.
 - **It is an ingress operator.** `arc test` needs a table fixture in its place, since its answers come from the network: one keyed by the step, or one for each table when it also writes `candidates`. An unchanged step is skipped, so a changed reference service is seen only when the step runs again.
 
 `tests/names_and_addresses.rs` holds all three to known answers: `reconcile` against a service the test runs itself, and libpostal, with its real model, on addresses from ten countries in CI's `libpostal` job.
