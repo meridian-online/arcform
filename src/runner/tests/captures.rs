@@ -1,0 +1,187 @@
+//! A step that names a value an earlier command captured with `output:`.
+
+use super::*;
+
+/// `label` names the value `get_tag` captures and shares no file or table with it.
+/// `after` reads the table `label` makes; `other` has nothing to do with either.
+const UNGATED: &str = "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: get_tag\n    command: \"print-tag\"\n    output: tag\n\
+         \x20 - name: label\n    sql: label.sql\n\
+         \x20 - name: after\n    sql: after.sql\n\
+         \x20 - name: other\n    sql: other.sql\n";
+
+/// As [`UNGATED`], with a command that is skipped while its precondition holds.
+const GATED: &str = "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: get_tag\n    command: \"print-tag\"\n    output: tag\n\
+         \x20   preconditions:\n      - modified_after: { path: fresh.txt, period: 24h }\n\
+         \x20 - name: label\n    sql: label.sql\n\
+         \x20 - name: after\n    sql: after.sql\n\
+         \x20 - name: other\n    sql: other.sql\n";
+
+const LABEL: &str = "CREATE OR REPLACE TABLE labels AS SELECT getenv('ARC_PARAM_TAG') AS tag;";
+
+const FILES: &[(&str, &str)] = &[
+    ("fresh.txt", "ok"),
+    ("label.sql", LABEL),
+    (
+        "after.sql",
+        "CREATE OR REPLACE TABLE after AS SELECT * FROM labels;",
+    ),
+    (
+        "other.sql",
+        "-- ARC_PARAM_TAG is not read here.\nCREATE OR REPLACE TABLE other AS SELECT 1 AS x;",
+    ),
+];
+
+fn project(yaml: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(dir.path(), yaml, FILES);
+    dir
+}
+
+/// Run once with the command printing `tag`.
+fn run_printing(dir: &Path, state: &MockStateBackend, tag: &str) {
+    let engine = MockEngine::new();
+    engine.set_simulated_stdout(tag);
+    run(dir, &engine, state, false).unwrap();
+}
+
+/// The steps the newest run in `dir` executed, in the Protocol's order.
+fn executed(dir: &Path) -> Vec<String> {
+    let mut found: Vec<PathBuf> = fs::read_dir(contract::runs_dir(dir))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    assert_eq!(found.len(), 1, "one record: {found:?}");
+    let path = found.pop().unwrap();
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    // Leave the folder ready for the next run's record.
+    fs::remove_file(&path).unwrap();
+    record["steps"]
+        .as_array()
+        .unwrap_or_else(|| panic!("steps in {record}"))
+        .iter()
+        .filter(|s| s["status"]["state"] != "skipped")
+        .map(|s| s["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A changed value runs the step that names it and the steps after that one; the same
+/// value leaves them skipped, though the command itself runs every time.
+#[test]
+fn a_changed_captured_value_reruns_the_step_that_names_it() {
+    let dir = project(UNGATED);
+    let state = MockStateBackend::new();
+    run_printing(dir.path(), &state, "one");
+    assert_eq!(executed(dir.path()), ["get_tag", "label", "after", "other"]);
+
+    run_printing(dir.path(), &state, "one");
+    assert_eq!(executed(dir.path()), ["get_tag"]);
+
+    run_printing(dir.path(), &state, "two");
+    assert_eq!(executed(dir.path()), ["get_tag", "label", "after"]);
+
+    run_printing(dir.path(), &state, "two");
+    assert_eq!(executed(dir.path()), ["get_tag"]);
+}
+
+/// A run that captured a new value and stopped before the step that names it leaves that
+/// step to run next time, and the skippable command runs with it: the value is not kept,
+/// so without the command the step would read nothing.
+#[test]
+fn a_run_stopped_after_the_capture_leaves_the_step_to_run_with_its_value() {
+    let dir = project(GATED);
+    let state = MockStateBackend::new();
+    run_printing(dir.path(), &state, "one");
+    executed(dir.path());
+    run_printing(dir.path(), &state, "unused");
+    assert!(executed(dir.path()).is_empty());
+
+    // The command's precondition lapses, it captures "two", and the run dies before
+    // `label`, whose row still says it succeeded on "one".
+    let label_before = state.states.borrow().get("label").cloned().unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(48 * 3600);
+    let fresh = fs::File::options()
+        .write(true)
+        .open(dir.path().join("fresh.txt"))
+        .unwrap();
+    fresh.set_modified(old).unwrap();
+    let dying = MockEngine::new();
+    dying.set_simulated_stdout("two");
+    dying.set_fail_on_call(1, 99, "killed");
+    assert!(run(dir.path(), &dying, &state, false).is_err());
+    executed(dir.path());
+    state
+        .states
+        .borrow_mut()
+        .insert("label".to_string(), label_before);
+    fresh.set_modified(std::time::SystemTime::now()).unwrap();
+
+    let engine = MockEngine::new();
+    engine.set_simulated_stdout("two");
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert_eq!(executed(dir.path()), ["get_tag", "label", "after"]);
+    assert!(
+        engine.calls.borrow().iter().any(|c| matches!(
+            c,
+            MockCall::Sql { sql_content, env, .. }
+                if sql_content == LABEL && env.get("ARC_PARAM_TAG").is_some_and(|v| v == "two")
+        )),
+        "label ran without the captured value"
+    );
+
+    run_printing(dir.path(), &state, "unused");
+    assert!(executed(dir.path()).is_empty());
+}
+
+/// Editing the step brings the skippable command it reads from with it.
+#[test]
+fn an_edited_step_brings_the_command_whose_value_it_names() {
+    let dir = project(GATED);
+    let state = MockStateBackend::new();
+    run_printing(dir.path(), &state, "one");
+    executed(dir.path());
+
+    fs::write(dir.path().join("label.sql"), format!("{LABEL}\n-- edited")).unwrap();
+    run_printing(dir.path(), &state, "one");
+    assert_eq!(executed(dir.path()), ["get_tag", "label", "after"]);
+
+    // A step that names no captured value brings nothing with it.
+    fs::write(
+        dir.path().join("other.sql"),
+        "CREATE OR REPLACE TABLE other AS SELECT 2 AS x;",
+    )
+    .unwrap();
+    run_printing(dir.path(), &state, "one");
+    assert_eq!(executed(dir.path()), ["other"]);
+}
+
+/// State written before captured values were recorded says nothing either way: a skipped
+/// command leaves the step skipped, and the next capture runs it once.
+#[test]
+fn state_from_before_captures_were_recorded_waits_for_the_next_capture() {
+    let forget = |state: &MockStateBackend| {
+        for row in state.states.borrow_mut().values_mut() {
+            row.param_hash.clear();
+        }
+    };
+    let dir = project(GATED);
+    let state = MockStateBackend::new();
+    run_printing(dir.path(), &state, "one");
+    executed(dir.path());
+    forget(&state);
+    run_printing(dir.path(), &state, "one");
+    assert!(executed(dir.path()).is_empty());
+
+    let dir = project(UNGATED);
+    let state = MockStateBackend::new();
+    run_printing(dir.path(), &state, "one");
+    executed(dir.path());
+    forget(&state);
+    run_printing(dir.path(), &state, "one");
+    assert_eq!(executed(dir.path()), ["get_tag", "label", "after"]);
+    run_printing(dir.path(), &state, "one");
+    assert_eq!(executed(dir.path()), ["get_tag"]);
+}
