@@ -953,6 +953,20 @@ fn live_write_xml_writes_rows_that_read_back() {
     assert_eq!(written.matches("<?xml").count(), 1);
     // The preview is the file's own lines, as DuckDB's CSV output quotes them.
     assert!(previewed.contains("<region>café's</region>"), "{previewed}");
+
+    // A column under the name the step gives the whole row would be all it wrote.
+    let clash = Protocol::new();
+    clash.write(
+        "models/01_orders.sql",
+        "CREATE OR REPLACE TABLE orders AS SELECT 1 AS id, 'kept' AS __arc_row;\n",
+    );
+    clash.record("write-xml", "x", json!({ "path": "out/a.xml" }));
+    let said = clash.failing_run();
+    assert!(
+        said.contains("the table orders already has a column called __arc_row,"),
+        "{said}"
+    );
+    assert!(!clash.dir().join("out/a.xml").exists());
 }
 
 #[test]
