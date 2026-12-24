@@ -7027,8 +7027,8 @@ enum OutputMode {
 /// retry taxonomy: a **spawn** failure (missing binary — deterministic) is a
 /// NON-retryable [`Error::StepExecution`] so a bad binary never burns 3 attempts of a
 /// 4 h job; a **non-zero exit** is a retryable [`Error::StepFailed`]; a **deadline** is
-/// [`Error::StepTimeout`] (retryable). `name` labels timeout/exec errors (the runner
-/// rewrites only `StepFailed.step`).
+/// [`Error::StepTimeout`] (retryable). `name` labels them, and the runner puts
+/// the step's own name on a failure and a timeout.
 fn run_process(
     program: &str,
     args: &[String],

@@ -342,6 +342,9 @@ fn send(
             }
             Err(ureq::Error::Transport(e)) => e.to_string(),
         };
+        if deadline.is_some_and(|at| at.saturating_duration_since(Instant::now()).is_zero()) {
+            return Err(out_of_time());
+        }
         if attempt == MAX_ATTEMPTS {
             return Err(super::fetch_failed(format!(
                 "{NAME}: {service}: {fault}, after {attempt} attempts"
