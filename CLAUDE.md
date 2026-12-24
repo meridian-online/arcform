@@ -20,7 +20,7 @@ Design decisions and their rationale live in the project's private planning repo
 The build track is maintained in the project's private planning repo. In plain terms:
 
 - **Shipped:** scaffolding, step execution, manifest validation, engine preflight, SQL passthrough, shell commands, progress feedback, assets, SQL introspection, run state, local-remote parity, step preconditions, execution resilience, parameterisation, lifecycle hooks, connections to other databases (run through DuckDB), local secrets management (manifest declarations, DuckDB secret preludes, per-step isolation, central scrubbing, and operator auth).
-- **Resequenced:** the registry — scaffolding merged; the distribution phase (M3+) is deferred behind content.
+- **Resequenced:** the registry — scaffolding merged; the distribution phase (fetching and running a registry pipeline, and a web catalogue) is deferred behind content.
 - **Planned:** extract operators for databases DuckDB has no extension for, transforms run inside another database, lineage visualisation, parallel execution, typed executors, scheduling.
 
 ## Known issues

@@ -2,7 +2,7 @@
 
 > Local-first data analysis in one binary, for people and their agents.
 
-This README describes `main`, which can be ahead of the newest release. For the version the install script gives you, read the README at that version's tag, linked from the [releases page](https://github.com/meridian-online/arcform/releases). The `[Unreleased]` section of [CHANGELOG.md](CHANGELOG.md) lists what is new since.
+On the `main` branch, this README can describe changes that are not in a release yet: the `[Unreleased]` section of [CHANGELOG.md](https://github.com/meridian-online/arcform/blob/main/CHANGELOG.md) lists them. For a released version, read the README at its tag, linked from the [releases page](https://github.com/meridian-online/arcform/releases).
 
 Arcform's command, `arc`, is for anyone working with data, whether it is new or already in place, and whether the job is a quick look or the upkeep of a larger data asset. Batteries are included: one binary fetches data, models it in SQL on DuckDB, runs advanced analytics through its operators, exports the results, and keeps a local history of every change. The work is kept as a Protocol, a folder holding `arcform.yaml` and its SQL, which `arc run` runs again from the top. That makes arc a good framework for agentic data analysis: an agent that explores data through arc leaves behind a versioned Protocol anyone can re-run, not a scratchpad.
 
