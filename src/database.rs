@@ -68,6 +68,29 @@ const CONNECT_TIMEOUT: u64 = 10;
 /// before the connection is attached again with a shorter one.
 const TIMEOUT_SLACK_MS: u64 = 1_000;
 
+/// The environment variable a type's client takes its port from when the connection
+/// names none.
+fn ambient_port(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Postgres => "PGPORT",
+        _ => "MYSQL_TCP_PORT",
+    }
+}
+
+/// The port the client will connect to: the connection's own, else the one `set` in the
+/// client's environment variable, else the type's usual one. None when the variable
+/// holds no port, which is left to the client to report.
+fn port_tried(kind: Kind, own: Option<u16>, set: Option<&str>) -> Option<u16> {
+    match (own, set) {
+        (Some(port), _) => Some(port),
+        (None, Some(set)) => set.trim().parse().ok(),
+        (None, None) => Some(match kind {
+            Kind::Postgres => 5432,
+            _ => 3306,
+        }),
+    }
+}
+
 /// Check that something answers at a PostgreSQL or MySQL connection's address within
 /// `seconds`, so that a host which drops every packet is given up on then and not when
 /// the operating system gives up, which can be minutes. MySQL's client is given no
@@ -75,7 +98,8 @@ const TIMEOUT_SLACK_MS: u64 = 1_000;
 /// also send the first byte of its greeting within `seconds`: something that accepts a
 /// connection and says nothing is not a MySQL server. The host name is looked up within
 /// `seconds` too. A connection that names no host, as a file's does not, or a socket
-/// file, is not checked.
+/// file, is not checked. The port tried is the one the client will use, which without a
+/// `port:` is `PGPORT` or `MYSQL_TCP_PORT` where arc's own environment sets it.
 fn answers(kind: Kind, connection: &Connection, seconds: u64) -> Result<(), DatabaseError> {
     use std::net::{TcpStream, ToSocketAddrs};
 
@@ -86,10 +110,10 @@ fn answers(kind: Kind, connection: &Connection, seconds: u64) -> Result<(), Data
     if host.contains(',') {
         return Ok(());
     }
-    let port = connection.port.unwrap_or(match kind {
-        Kind::Postgres => 5432,
-        _ => 3306,
-    });
+    let set = std::env::var(ambient_port(kind)).ok();
+    let Some(port) = port_tried(kind, connection.port, set.as_deref()) else {
+        return Ok(());
+    };
     let unreachable = |why: &str| {
         DatabaseError::new(
             DatabaseErrorCode::Unreachable,
@@ -709,6 +733,24 @@ mod tests {
         ] {
             assert_eq!(classify(message), code, "{message}");
         }
+    }
+
+    #[test]
+    fn the_port_tried_is_the_one_the_client_will_use() {
+        assert_eq!(ambient_port(Kind::Postgres), "PGPORT");
+        assert_eq!(ambient_port(Kind::Mysql), "MYSQL_TCP_PORT");
+        // The connection's own port wins over the environment's.
+        assert_eq!(
+            port_tried(Kind::Postgres, Some(6000), Some("5433")),
+            Some(6000)
+        );
+        assert_eq!(port_tried(Kind::Postgres, None, Some("5433")), Some(5433));
+        assert_eq!(port_tried(Kind::Mysql, None, Some(" 3307 ")), Some(3307));
+        assert_eq!(port_tried(Kind::Postgres, None, None), Some(5432));
+        assert_eq!(port_tried(Kind::Mysql, None, None), Some(3306));
+        // What is no port is left to the client to report.
+        assert_eq!(port_tried(Kind::Postgres, None, Some("five")), None);
+        assert_eq!(port_tried(Kind::Postgres, None, Some("")), None);
     }
 
     #[test]

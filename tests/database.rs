@@ -21,9 +21,10 @@ use std::time::{Duration, Instant};
 
 /// The variables a test must not inherit from the shell that runs it: each would point a
 /// connection somewhere other than where the test put it.
-const CLEARED: [&str; 8] = [
+const CLEARED: [&str; 9] = [
     "PGHOST",
     "PGPORT",
+    "MYSQL_TCP_PORT",
     "PGDATABASE",
     "PGUSER",
     "PGPASSWORD",
@@ -73,6 +74,11 @@ impl Shop {
 
     /// `arc database <args>` in the folder, with `stdin` written to its standard input.
     fn arc_with_stdin(&self, args: &[&str], stdin: &str) -> Out {
+        self.arc_under(&[], args, stdin)
+    }
+
+    /// `arc database <args>` in the folder with `vars` set in its environment.
+    fn arc_under(&self, vars: &[(&str, &str)], args: &[&str], stdin: &str) -> Out {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_arc"));
         cmd.current_dir(self.dir())
             .arg("database")
@@ -83,6 +89,7 @@ impl Shop {
         for var in CLEARED {
             cmd.env_remove(var);
         }
+        cmd.envs(vars.iter().copied());
         let mut child = cmd.spawn().expect("spawn arc");
         child
             .stdin
@@ -905,6 +912,37 @@ fn a_password_in_an_error_is_scrubbed() {
 
 // A host that drops every packet (a reserved address nothing routes to) is given up on
 // at the request's limit, where the operating system would wait a minute or more.
+/// With no `port:`, the client takes its port from its own environment variable, so that
+/// is the port arc tries first.
+#[test]
+fn a_port_set_in_the_environment_is_the_one_tried() {
+    let shop = Shop {
+        root: tempfile::tempdir().unwrap(),
+    };
+    // A port nothing listens on: bound, read, and let go.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    for (kind, var) in [("postgres", "PGPORT"), ("mysql", "MYSQL_TCP_PORT")] {
+        let connection = format!(r#"{{"type": "{kind}", "host": "127.0.0.1"}}"#);
+        let out = shop.arc_under(
+            &[(var, closed.as_str())],
+            &["tables", "--connection-json", &connection, "--json"],
+            "",
+        );
+        assert_eq!(out.error()["error"], "unreachable", "{}", out.both());
+        assert!(
+            out.both()
+                .contains(&format!("nothing answered at 127.0.0.1:{closed}: ")),
+            "{kind}: {}",
+            out.both()
+        );
+    }
+}
+
 #[test]
 fn a_host_that_never_answers_is_unreachable_within_the_limit() {
     let shop = Shop {
