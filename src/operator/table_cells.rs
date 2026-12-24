@@ -131,9 +131,7 @@ pub(crate) fn write_beside(
     dest: &Path,
     write: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    let mut part = dest.as_os_str().to_os_string();
-    part.push(".part");
-    let part = PathBuf::from(part);
+    let part = crate::new_file::part_beside(dest);
     // Made new, so a symbolic link left at this name is not followed.
     crate::new_file::create_new_file(&part)
         .map_err(|e| failed(op, format!("make {}: {e}", part.display())))?;

@@ -1364,6 +1364,12 @@ fn build_assets(
                     }
                 }
             };
+            // The name on disk, from the step that writes the asset, or one that reads it.
+            let written = produced_by
+                .iter()
+                .chain(&consumed_by)
+                .find_map(|step_name| graph.steps.get(step_name))
+                .map_or(name.as_str(), |sa| sa.as_written(name));
             // Measure the asset net-new. Files and directories are measured on disk;
             // relational assets (table/source) are measured through the engine.
             let (path, bytes, row_count, content_hash) = match kind {
@@ -1372,7 +1378,7 @@ fn build_assets(
                 "file" => {
                     let (bytes, content_hash) = crate::runner::resolve_local_asset_path(
                         dir,
-                        name,
+                        written,
                         home.as_deref(),
                         expand_tilde,
                     )
@@ -1382,7 +1388,7 @@ fn build_assets(
                 "directory" => {
                     let (bytes, content_hash) = crate::runner::resolve_local_asset_path(
                         dir,
-                        name,
+                        written,
                         home.as_deref(),
                         expand_tilde,
                     )
@@ -1642,7 +1648,7 @@ fn build_step(
     let ingress_meta = graph.steps.get(&step.name).and_then(|sa| {
         sa.produces
             .iter()
-            .find_map(|produced| crate::ingress_meta::read(&dir.join(produced)))
+            .find_map(|produced| crate::ingress_meta::read(&dir.join(sa.as_written(produced))))
             // When the source was asked is for arc's own preconditions, not the record.
             .map(|meta| FetchMeta {
                 asked_unix: None,

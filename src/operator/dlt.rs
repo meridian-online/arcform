@@ -336,6 +336,7 @@ impl DltConfig {
         if let Some(ref auth) = cfg.auth {
             auth.validate()?;
         }
+        super::table_cells::check_relative_path("dlt", "out", &cfg.out)?;
         Self::refuse_literal_credential_headers(&Value::Mapping(cfg.source.clone()), "source")?;
         Ok(cfg)
     }
@@ -492,12 +493,9 @@ impl Operator for Dlt {
         } else {
             (None, None)
         };
-        // Built before `out`'s parent, so a refused source creates nothing.
+        // Built before `out`'s folder is made, so a refused source creates nothing.
         let args = dlt_invocation(&cfg, ctx.dir, auth_file.as_deref())?;
-        let out = ctx.dir.join(&cfg.out);
-        if let Some(parent) = out.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        super::table_cells::ready_dest("dlt", "out", ctx.dir, &cfg.out)?;
         run_process("uv", &args, ctx, OutputMode::Capture, "dlt").map_err(dlt_answer)
     }
 }
