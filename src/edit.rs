@@ -2127,20 +2127,35 @@ fn key_is_on_dash_line(text: &str, doc: &yamlpath::Document, resolved_key: &[Pat
         })
 }
 
+/// A step's mapping as the document holds it.
+struct StepNode<'a> {
+    text: &'a str,
+    doc: &'a yamlpath::Document,
+    /// The path the edits and errors name the step by.
+    step_path: &'a [PathPart],
+    /// The path that finds the step in `doc`.
+    resolved_step: &'a [PathPart],
+    step_kind: yamlpath::FeatureKind,
+    /// The indentation of the step's keys; `None` for a flow mapping.
+    block_child_indent: Option<usize>,
+}
+
 /// Push [`SpecEdit`]s bringing a plain-identifier list key (`extensions:` or
-/// `secrets:`) on `step_name` into line with `items`.
-#[allow(clippy::too_many_arguments)]
+/// `secrets:`) on `step` into line with `items`.
 fn push_step_list_edits(
     edits: &mut Vec<SpecEdit>,
-    text: &str,
-    doc: &yamlpath::Document,
-    step_path: &[PathPart],
-    resolved_step: &[PathPart],
-    step_kind: yamlpath::FeatureKind,
-    block_child_indent_val: Option<usize>,
+    step: &StepNode<'_>,
     key_name: &str,
     items: &[String],
 ) -> Result<()> {
+    let StepNode {
+        text,
+        doc,
+        step_path,
+        resolved_step,
+        step_kind,
+        block_child_indent,
+    } = *step;
     let mut resolved_key = resolved_step.to_vec();
     resolved_key.push(PathPart::Key(key_name.to_string()));
     let mut named_key = step_path.to_vec();
@@ -2205,7 +2220,7 @@ fn push_step_list_edits(
             }
         }
         yamlpath::FeatureKind::BlockMapping => {
-            let child_indent = block_child_indent_val.unwrap_or(4);
+            let child_indent = block_child_indent.unwrap_or(4);
             let item_indent = " ".repeat(child_indent + 2);
             let mut value = String::new();
             for item in items {
@@ -2392,32 +2407,20 @@ pub(crate) fn step_operation_update_edits(
         }
     };
 
+    let step = StepNode {
+        text,
+        doc: &doc,
+        step_path: &step_path,
+        resolved_step: &resolved_step,
+        step_kind,
+        block_child_indent: block_indent,
+    };
     let mut edits = Vec::new();
     if let Some(extensions) = extensions {
-        push_step_list_edits(
-            &mut edits,
-            text,
-            &doc,
-            &step_path,
-            &resolved_step,
-            step_kind,
-            block_indent,
-            "extensions",
-            extensions,
-        )?;
+        push_step_list_edits(&mut edits, &step, "extensions", extensions)?;
     }
     if let Some(secrets) = secrets {
-        push_step_list_edits(
-            &mut edits,
-            text,
-            &doc,
-            &step_path,
-            &resolved_step,
-            step_kind,
-            block_indent,
-            "secrets",
-            secrets,
-        )?;
+        push_step_list_edits(&mut edits, &step, "secrets", secrets)?;
     }
     push_step_description_edits(
         &mut edits,

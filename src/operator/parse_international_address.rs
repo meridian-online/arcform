@@ -17,7 +17,7 @@ use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 use crate::operator::{OpAssets, OpContext, Operator};
 use column_transform::{
-    NewColumn, validate_column_name, validate_distinct_tables, validate_table_ref,
+    NewColumn, TableRewrite, validate_column_name, validate_distinct_tables, validate_table_ref,
 };
 
 const NAME: &str = "parse_international_address";
@@ -269,10 +269,12 @@ impl Operator for ParseInternationalAddress {
         }
         let mut timed_out = false;
         let written = column_transform::derive_columns(
-            NAME,
-            ctx.db_path,
-            &cfg.input,
-            &cfg.output,
+            TableRewrite {
+                op: NAME,
+                db_path: ctx.db_path,
+                input: &cfg.input,
+                output: &cfg.output,
+            },
             &[&cfg.column],
             &cfg.added(),
             |given| {

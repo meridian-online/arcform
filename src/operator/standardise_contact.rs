@@ -12,7 +12,7 @@ use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 use crate::operator::column_transform::{
-    NewColumn, derive_columns, text, validate_column_name, validate_distinct_tables,
+    NewColumn, TableRewrite, derive_columns, text, validate_column_name, validate_distinct_tables,
     validate_table_ref,
 };
 use crate::operator::{OpAssets, OpContext, Operator};
@@ -438,10 +438,12 @@ impl Operator for StandardiseContact {
         let region = cfg.region()?;
         let (sources, added) = cfg.columns();
         derive_columns(
-            NAME,
-            ctx.db_path,
-            &cfg.input,
-            &cfg.output,
+            TableRewrite {
+                op: NAME,
+                db_path: ctx.db_path,
+                input: &cfg.input,
+                output: &cfg.output,
+            },
             &sources,
             &added,
             |given| {

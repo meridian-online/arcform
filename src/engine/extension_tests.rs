@@ -1562,16 +1562,22 @@ fn the_local_catalogue_name_is_the_one_duckdb_attaches_the_file_as() {
     }
 }
 
+/// What runs before a step's SQL, with the variables and files it reads and the values
+/// scrubbed from what it prints.
+#[derive(Clone, Copy)]
+struct Prelude<'a> {
+    sql: Option<&'a str>,
+    vars: &'a BTreeMap<String, String>,
+    temp_files: &'a [crate::connection::PreludeTempFile],
+    secrets: &'a [String],
+}
+
 /// Run `sql` through [`DuckDbEngine`] on `db` with `prelude` first, as a step would.
-#[allow(clippy::too_many_arguments)]
 fn run_with_prelude(
     dir: &Path,
     db: &Path,
     sql: &str,
-    prelude: Option<&str>,
-    vars: &BTreeMap<String, String>,
-    temp_files: &[crate::connection::PreludeTempFile],
-    secrets: &[String],
+    prelude: Prelude<'_>,
     loaded: &mut Option<Vec<(String, ReportedExtension)>>,
 ) -> Result<StepOutput> {
     let file = dir.join("step.sql");
@@ -1584,10 +1590,10 @@ fn run_with_prelude(
         None,
         loaded,
         SqlExecutionExtra {
-            prelude_sql: prelude,
-            env_vars: vars,
-            temp_files,
-            secrets_to_scrub: secrets,
+            prelude_sql: prelude.sql,
+            env_vars: prelude.vars,
+            temp_files: prelude.temp_files,
+            secrets_to_scrub: prelude.secrets,
             preload_extensions: &[],
             strip_env_vars: &no_strip,
             scrubber: None,
@@ -1608,10 +1614,12 @@ fn a_prelude_runs_before_the_step_and_a_failing_one_stops_it_with_its_secret_scr
         dir,
         &crm,
         "CREATE TABLE customers AS SELECT 1 AS id UNION ALL SELECT 2;",
-        None,
-        &none,
-        &[],
-        &[],
+        Prelude {
+            sql: None,
+            vars: &none,
+            temp_files: &[],
+            secrets: &[],
+        },
         &mut None,
     )
     .unwrap();
@@ -1623,10 +1631,12 @@ fn a_prelude_runs_before_the_step_and_a_failing_one_stops_it_with_its_secret_scr
         dir,
         &db,
         "CREATE TABLE local_c AS SELECT * FROM crm.customers;",
-        Some(&attach),
-        &none,
-        &[],
-        &secrets,
+        Prelude {
+            sql: Some(&attach),
+            vars: &none,
+            temp_files: &[],
+            secrets: &secrets,
+        },
         &mut loaded,
     )
     .unwrap();
@@ -1641,10 +1651,12 @@ fn a_prelude_runs_before_the_step_and_a_failing_one_stops_it_with_its_secret_scr
         dir,
         &db,
         "CREATE TABLE never AS SELECT 1;",
-        Some(&bad),
-        &none,
-        &[],
-        &secrets,
+        Prelude {
+            sql: Some(&bad),
+            vars: &none,
+            temp_files: &[],
+            secrets: &secrets,
+        },
         &mut None,
     ) {
         Err(Error::StepFailed { stderr, .. }) => {
@@ -1665,10 +1677,12 @@ fn a_prelude_runs_before_the_step_and_a_failing_one_stops_it_with_its_secret_scr
             dir,
             &db,
             "CREATE TABLE never AS SELECT 1;",
-            Some(bad),
-            &none,
-            &[],
-            &quoted,
+            Prelude {
+                sql: Some(bad),
+                vars: &none,
+                temp_files: &[],
+                secrets: &quoted,
+            },
             &mut None,
         ) {
             Err(Error::StepFailed { stderr, .. }) => {
@@ -1688,11 +1702,13 @@ fn a_prelude_runs_before_the_step_and_a_failing_one_stops_it_with_its_secret_scr
             dir,
             &db,
             "CREATE TABLE never AS SELECT 1;",
-            Some(&missing),
-            &none,
-            &[],
-            &secrets,
-            &mut None,
+            Prelude {
+                sql: Some(&missing),
+                vars: &none,
+                temp_files: &[],
+                secrets: &secrets
+            },
+            &mut None
         ),
         Err(Error::StepFailed { .. })
     ));
@@ -1702,10 +1718,12 @@ fn a_prelude_runs_before_the_step_and_a_failing_one_stops_it_with_its_secret_scr
             dir,
             &db,
             "SELECT * FROM never;",
-            None,
-            &none,
-            &[],
-            &[],
+            Prelude {
+                sql: None,
+                vars: &none,
+                temp_files: &[],
+                secrets: &[]
+            },
             &mut None
         ),
         Err(Error::StepFailed { .. })
@@ -1728,19 +1746,10 @@ fn a_failing_step_after_a_prelude_names_its_own_line_and_the_files_are_removed()
         env_var: "ARC_PRELUDE_TEST_FILE".into(),
         contents: "{}".into(),
     }];
-    run_with_prelude(
-        dir,
-        &db,
-        &format!(
+    run_with_prelude(dir, &db, &format!(
             "COPY (SELECT getenv('ARC_PRELUDE_TEST_VAR') AS v, getenv('ARC_PRELUDE_TEST_FILE') AS f) TO '{}' (HEADER false);",
             out.display()
-        ),
-        Some("SELECT 1;"),
-        &vars,
-        &files,
-        &[],
-        &mut None,
-    )
+        ), Prelude { sql: Some("SELECT 1;"), vars: &vars, temp_files: &files, secrets: &[] }, &mut None)
     .unwrap();
     let seen = std::fs::read_to_string(&out).unwrap();
     let (value, file) = seen.trim().split_once(',').unwrap();
@@ -1754,10 +1763,12 @@ fn a_failing_step_after_a_prelude_names_its_own_line_and_the_files_are_removed()
         dir,
         &db,
         "SELECT 1;\nSELECT *\nFROM nonexistent_tbl;\n",
-        Some("SELECT 1;\nSELECT 2;\nSELECT 3;"),
-        &vars,
-        &files,
-        &[],
+        Prelude {
+            sql: Some("SELECT 1;\nSELECT 2;\nSELECT 3;"),
+            vars: &vars,
+            temp_files: &files,
+            secrets: &[],
+        },
         &mut None,
     ) {
         Err(Error::StepFailed { stderr, .. }) => {
