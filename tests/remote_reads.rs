@@ -429,7 +429,7 @@ fn an_unchanged_object_isnt_downloaded_again() {
     let (endpoint, held, sent) = bucket("id\n1\n");
     let dir = tempfile::tempdir().unwrap();
     let copy = dir.path().join("a.csv");
-    let mut fetch = |expected: &str, bodies: usize, why: &str| {
+    let fetch = |expected: &str, bodies: usize, why: &str| {
         let run = fetch_from(dir.path(), &endpoint, "");
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert!(run.status.success(), "{why}: {stderr}");
