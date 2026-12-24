@@ -1076,7 +1076,7 @@ struct CommandLine<'a> {
 /// hook's `command:`, and each precondition's `command:` and tool `version:`.
 fn command_lines(manifest: &Manifest) -> Vec<CommandLine<'_>> {
     let mut lines = Vec::new();
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         let place = format!("step '{}'", step.name);
         let step_tools = step.preconditions.iter().filter_map(|p| match p {
             crate::precondition::Precondition::Tool { tool } => Some(tool),
@@ -1172,7 +1172,7 @@ fn refuse_disallowed_commands(manifest: &Manifest) -> Result<()> {
 fn annotate_declared_extension_refusals(manifest: &Manifest, refusals: Vec<String>) -> Vec<String> {
     let mut places_by_ext: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
-    for step in &manifest.steps {
+    for step in manifest.leaves() {
         for ext in &step.extensions {
             places_by_ext
                 .entry(ext.to_ascii_lowercase())
@@ -1521,7 +1521,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
         extensions.add_declared_extensions(&declared_outcomes, declared_pinned, &declared_warnings);
     }
     let stdout_style = terminal::Style::stdout();
-    if manifest.steps.is_empty() {
+    if manifest.top_level_steps().is_empty() {
         println!("{}", stdout_style.dimmed("No steps defined."));
         return Ok(());
     }
@@ -1545,6 +1545,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
     }
     crate::check::refuse_check_shapes(&manifest, dir, &asset_graph)?;
     crate::check::refuse_publish_before_error_check(&manifest, &asset_graph)?;
+    crate::block::refuse_publishing_sql(&manifest, &asset_graph)?;
     asset_graph.validate_no_input_writes(&manifest, dir, None)?;
 
     // Resolve parameters: dotenv files → manifest defaults → CLI overrides.
@@ -1623,6 +1624,11 @@ pub(crate) fn run_with_overrides_and_scrubber(
     // store before anything is initialised. Touches neither when no step needs a pack.
     let mut pack_plan = PackPlan::build(&manifest)?;
 
+    // A block or a wait is read and checked, and not run yet. Refused here, after each
+    // check above has had its say and before anything is initialised, so the refusal
+    // leaves no run behind.
+    crate::block::refuse_unbuilt(&manifest)?;
+
     // Initialise the state backend (creates tables if needed).
     state.init()?;
 
@@ -1669,7 +1675,11 @@ pub(crate) fn run_with_overrides_and_scrubber(
 
     // If the graph has assets, validate step ordering against dependencies.
     if asset_graph.has_assets() {
-        let step_order: Vec<String> = manifest.steps.iter().map(|s| s.name.clone()).collect();
+        let step_order: Vec<String> = manifest
+            .top_level_steps()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
         asset_graph.validate_order(&step_order)?;
     }
 
@@ -1695,7 +1705,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
     // that may not publish, so it needs neither its secrets nor its packs.
     let will_run: std::collections::HashSet<String> = if overrides.no_publish {
         manifest
-            .steps
+            .top_level_steps()
             .iter()
             .filter(|s| staleness.stale.contains(&s.name) && !step_publishes(s))
             .map(|s| s.name.clone())
@@ -1738,7 +1748,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
     // stands in for them; it is read here, before the run's stream exists, so a CSV that
     // cannot be read fails the run without leaving a partial stream behind.
     let reads_history = manifest
-        .steps
+        .top_level_steps()
         .iter()
         .any(|s| s.is_check() || s.is_measure());
     let history_csv = match std::env::var_os(check::MEASURE_HISTORY_ENV) {
@@ -1841,7 +1851,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
         if let Some(e) = init_error {
             return Err(e);
         }
-        for step in &manifest.steps {
+        for step in manifest.top_level_steps() {
             let (is_stale, skip_reason) = if overrides.no_publish && step_publishes(step) {
                 (false, Some(SkipReason::ChildPublishDisabled))
             } else {
@@ -1853,7 +1863,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                     && let Some(reason) = staleness.propagated.get(&step.name)
                     && upstream_unchanged(
                         step,
-                        &manifest.steps,
+                        manifest.top_level_steps(),
                         dir,
                         state,
                         &asset_graph,
@@ -2511,7 +2521,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                         let input_hash = if step_can_skip(step) {
                             upstream_input_hash(
                                 step,
-                                &manifest.steps,
+                                manifest.top_level_steps(),
                                 dir,
                                 state,
                                 &asset_graph,
@@ -2982,7 +2992,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
     // fails a run that had succeeded, as before), then uploads the published copy, then
     // sends the webhook, so the webhook always reports the final outcome.
     // on_exit runs if on_init was attempted OR if any steps ran (even without on_init).
-    let should_run_exit = init_attempted || !manifest.steps.is_empty();
+    let should_run_exit = init_attempted || !manifest.top_level_steps().is_empty();
     let exit_hook = manifest.hooks.on_exit.as_ref().filter(|_| should_run_exit);
 
     // Declared outputs are hashed after the last hook and the pin recheck, so the record
@@ -3862,7 +3872,7 @@ fn compute_staleness(
 
     if force {
         // Force mode: everything is stale — nothing is skipped, so no reasons.
-        for step in &manifest.steps {
+        for step in manifest.top_level_steps() {
             stale.insert(step.name.clone());
         }
         return Ok(Staleness {
@@ -3883,7 +3893,7 @@ fn compute_staleness(
     let mut reasons: HashMap<String, SkipReason> = HashMap::new();
     let mut op_config_hashes: std::collections::BTreeMap<String, Option<String>> =
         std::collections::BTreeMap::new();
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         // A `command:` step with no `preconditions:` has no skip path at all, so
         // there is nothing for a hash to decide. This is the one branch that reaches
         // a verdict without asking `is_hash_stale`, and the verdict it reaches is
@@ -4033,7 +4043,7 @@ fn compute_staleness(
     let mut pulled_any = true;
     while pulled_any {
         pulled_any = false;
-        for (step_pos, step) in manifest.steps.iter().enumerate() {
+        for (step_pos, step) in manifest.top_level_steps().iter().enumerate() {
             if !stale.contains(&step.name) || reasons.contains_key(&step.name) {
                 continue;
             }
@@ -4055,23 +4065,30 @@ fn compute_staleness(
                 continue;
             };
             let target_lower = target.to_lowercase();
-            let already_rebuilding = manifest.steps[..step_pos].iter().any(|earlier| {
-                stale.contains(&earlier.name)
-                    && !reasons.contains_key(&earlier.name)
-                    && asset_graph
-                        .steps
-                        .get(&earlier.name)
-                        .is_some_and(|sa| sa.creates.contains(&target_lower))
-            });
+            let already_rebuilding = manifest.top_level_steps()[..step_pos]
+                .iter()
+                .any(|earlier| {
+                    stale.contains(&earlier.name)
+                        && !reasons.contains_key(&earlier.name)
+                        && asset_graph
+                            .steps
+                            .get(&earlier.name)
+                            .is_some_and(|sa| sa.creates.contains(&target_lower))
+                });
             if already_rebuilding {
                 continue;
             }
-            if let Some(creator) = manifest.steps[..step_pos].iter().rev().find(|earlier| {
-                asset_graph
-                    .steps
-                    .get(&earlier.name)
-                    .is_some_and(|sa| sa.creates.contains(&target_lower))
-            }) {
+            if let Some(creator) =
+                manifest.top_level_steps()[..step_pos]
+                    .iter()
+                    .rev()
+                    .find(|earlier| {
+                        asset_graph
+                            .steps
+                            .get(&earlier.name)
+                            .is_some_and(|sa| sa.creates.contains(&target_lower))
+                    })
+            {
                 let creator_name = creator.name.clone();
                 stale.insert(creator_name.clone());
                 stale_reasons
@@ -4199,7 +4216,7 @@ pub(crate) fn preflight_assets(
     let packs = PackPlan::build(&manifest)?;
     let mut steps: std::collections::HashSet<String> = std::collections::HashSet::new();
     if force {
-        steps.extend(manifest.steps.iter().map(|s| s.name.clone()));
+        steps.extend(manifest.top_level_steps().iter().map(|s| s.name.clone()));
     } else if !packs.is_empty() {
         let asset_graph = AssetGraph::build(&manifest, dir);
         let would = would_run_with(&manifest, dir, &asset_graph, &packs, cli_params)?;
@@ -4231,7 +4248,13 @@ pub(crate) fn check_secrets(
 
     let runnable_steps = if runnable {
         if force {
-            Some(manifest.steps.iter().map(|s| s.name.clone()).collect())
+            Some(
+                manifest
+                    .top_level_steps()
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect(),
+            )
         } else {
             let packs = PackPlan::build(&manifest)?;
             let asset_graph = AssetGraph::build(&manifest, dir);
@@ -7273,8 +7296,9 @@ mod tests {
         let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
         let graph = AssetGraph::build(&manifest, dir.path());
         let produced = all_produced_assets(&graph);
-        let remote = |i: usize| step_remote_assets(&manifest.steps[i], &graph, &produced);
-        assert!(step_can_skip(&manifest.steps[0]));
+        let remote =
+            |i: usize| step_remote_assets(&manifest.top_level_steps()[i], &graph, &produced);
+        assert!(step_can_skip(&manifest.top_level_steps()[0]));
         assert_eq!(remote(0), remote_freshness::StepRemoteAssets::None);
         assert_eq!(
             remote(1),
@@ -8784,7 +8808,11 @@ mod tests {
             .unwrap()
             .insert("build/DATA.csv".to_string());
 
-        let step = manifest.steps.iter().find(|s| s.name == "s1").unwrap();
+        let step = manifest
+            .top_level_steps()
+            .iter()
+            .find(|s| s.name == "s1")
+            .unwrap();
         let all_produced = all_produced_assets(&asset_graph);
         let result = produced_artifact_hash(
             step,
@@ -9654,7 +9682,7 @@ steps:
 "#;
         setup_project(dir.path(), yaml, &[]);
         let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
-        assert_eq!(manifest.steps[0].preconditions.len(), 2);
+        assert_eq!(manifest.top_level_steps()[0].preconditions.len(), 2);
     }
 
     // YAML without preconditions still works (backwards compat).
@@ -9664,7 +9692,7 @@ steps:
         let yaml = "name: test\nsteps:\n  - name: greet\n    command: echo hello\n";
         setup_project(dir.path(), yaml, &[]);
         let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
-        assert!(manifest.steps[0].preconditions.is_empty());
+        assert!(manifest.top_level_steps()[0].preconditions.is_empty());
     }
 
     // Command step with passing precondition is skipped.
@@ -10811,8 +10839,8 @@ steps:
         );
         setup_project(dir.path(), &yaml, &[]);
         let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
-        let uv_step = &manifest.steps[0];
-        let http_step = &manifest.steps[1];
+        let uv_step = &manifest.top_level_steps()[0];
+        let http_step = &manifest.top_level_steps()[1];
 
         let mut resolved = HashMap::new();
         resolved.insert("ARC_PARAM_AS_OF".to_string(), "2026-01-01".to_string());
@@ -10884,8 +10912,8 @@ steps:
             ],
         );
         let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
-        let uses_year = &manifest.steps[0];
-        let plain = &manifest.steps[1];
+        let uses_year = &manifest.top_level_steps()[0];
+        let plain = &manifest.top_level_steps()[1];
 
         let mut resolved = HashMap::new();
         resolved.insert("ARC_PARAM_YEAR".to_string(), "2026".to_string());
@@ -11094,7 +11122,7 @@ steps:
 "#;
         setup_project(dir.path(), yaml, &[]);
         let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
-        let step = &manifest.steps[0];
+        let step = &manifest.top_level_steps()[0];
         let retry = step.retry.as_ref().unwrap();
         assert_eq!(retry.max_attempts, 5);
         assert_eq!(retry.backoff_sec, 1.5);
@@ -13454,7 +13482,11 @@ steps:
 
         let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
         let asset_graph = AssetGraph::build(&manifest, dir.path());
-        let step = manifest.steps.iter().find(|s| s.name == "s1").unwrap();
+        let step = manifest
+            .top_level_steps()
+            .iter()
+            .find(|s| s.name == "s1")
+            .unwrap();
 
         let missing = missing_declared_produces(step, dir.path(), &asset_graph);
         assert_eq!(
@@ -14921,7 +14953,8 @@ steps:
         let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
         let graph = AssetGraph::build(&manifest, dir.path());
         assert!(
-            missing_declared_produces(&manifest.steps[0], dir.path(), &graph).is_empty(),
+            missing_declared_produces(&manifest.top_level_steps()[0], dir.path(), &graph)
+                .is_empty(),
             "a URL is not a file arc could find missing"
         );
     }
@@ -15291,7 +15324,7 @@ steps:
         let manifest = crate::manifest::Manifest::load(dir).unwrap();
         let asset_graph = AssetGraph::build(&manifest, dir);
         let all_produced = all_produced_assets(&asset_graph);
-        for step in &manifest.steps {
+        for step in manifest.top_level_steps() {
             let artifact = produced_artifact_hash(
                 step,
                 dir,
@@ -15344,7 +15377,7 @@ steps:
         // whose command changed since: hash-stale. `upstream` has no preconditions, so
         // it always runs.
         let state = MockStateBackend::new();
-        for step in &manifest.steps {
+        for step in manifest.top_level_steps() {
             let config = match step.sql_file() {
                 Some(sql) => state::content_hash(&fs::read(dir.path().join(sql)).unwrap()),
                 None if step.name == "edited" => "an earlier command".to_string(),
@@ -15522,7 +15555,11 @@ steps:
         let dir = persisted_fit_project(true);
         let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
         let asset_graph = AssetGraph::build(&manifest, dir.path());
-        let step = manifest.steps.iter().find(|s| s.name == "project").unwrap();
+        let step = manifest
+            .top_level_steps()
+            .iter()
+            .find(|s| s.name == "project")
+            .unwrap();
 
         assert!(
             missing_declared_produces(step, dir.path(), &asset_graph).is_empty(),
@@ -15806,7 +15843,7 @@ steps:
         for d in &dirs {
             let manifest = crate::manifest::Manifest::load(d)
                 .unwrap_or_else(|e| panic!("{} does not load: {e}", d.display()));
-            for step in &manifest.steps {
+            for step in manifest.top_level_steps() {
                 if step.command.is_none() || step.preconditions.is_empty() {
                     continue;
                 }
@@ -17663,10 +17700,10 @@ steps:
         let manifest = crate::manifest::Manifest::load(&parent).unwrap();
         let graph = AssetGraph::build(&manifest, &parent);
         let all_produced = all_produced_assets(&graph);
-        let check_only = &manifest.steps[0];
-        let publisher = &manifest.steps[1];
-        let producer = &manifest.steps[2];
-        let registry_producer = &manifest.steps[3];
+        let check_only = &manifest.top_level_steps()[0];
+        let publisher = &manifest.top_level_steps()[1];
+        let producer = &manifest.top_level_steps()[2];
+        let registry_producer = &manifest.top_level_steps()[3];
 
         // always_runs_for controls always_runs() and step_can_skip().
         assert!(always_runs(check_only));
@@ -17680,7 +17717,7 @@ steps:
 
         // Record a settled prior run for every step.
         let state = MockStateBackend::new();
-        for step in &manifest.steps {
+        for step in manifest.top_level_steps() {
             let artifact = produced_artifact_hash(
                 step,
                 &parent,
@@ -18681,8 +18718,8 @@ steps:
 
         // Settle both steps, then delete step_two's output so compute_staleness hashes both
         // steps during Phase 1 and marks step_two stale via produced_artifact_hash (not config).
-        let hash_before = op_config_hash(&manifest.steps[1], &parent).unwrap();
-        for step in &manifest.steps {
+        let hash_before = op_config_hash(&manifest.top_level_steps()[1], &parent).unwrap();
+        for step in manifest.top_level_steps() {
             let artifact = produced_artifact_hash(
                 step,
                 &parent,
@@ -18962,12 +18999,12 @@ steps:
         )
         .unwrap();
         assert_ne!(
-            command_config_hash(&cmd_plain.steps[0]),
-            command_config_hash(&cmd_secret_a.steps[0])
+            command_config_hash(&cmd_plain.top_level_steps()[0]),
+            command_config_hash(&cmd_secret_a.top_level_steps()[0])
         );
         assert_ne!(
-            command_config_hash(&cmd_secret_a.steps[0]),
-            command_config_hash(&cmd_secret_b.steps[0])
+            command_config_hash(&cmd_secret_a.top_level_steps()[0]),
+            command_config_hash(&cmd_secret_b.top_level_steps()[0])
         );
 
         let sha = "0".repeat(64);
@@ -18980,8 +19017,8 @@ steps:
         ))
         .unwrap();
         assert_ne!(
-            op_config_hash(&uv_plain.steps[0], Path::new(".")),
-            op_config_hash(&uv_secret.steps[0], Path::new("."))
+            op_config_hash(&uv_plain.top_level_steps()[0], Path::new(".")),
+            op_config_hash(&uv_secret.top_level_steps()[0], Path::new("."))
         );
 
         let sql_plain =
@@ -18996,10 +19033,16 @@ steps:
         )
         .unwrap();
         assert_ne!(
-            sql_config_hash(&sql_plain, &sql_plain.steps[0], b"SELECT 1;", None, &[]),
+            sql_config_hash(
+                &sql_plain,
+                &sql_plain.top_level_steps()[0],
+                b"SELECT 1;",
+                None,
+                &[]
+            ),
             sql_config_hash(
                 &sql_secret_a,
-                &sql_secret_a.steps[0],
+                &sql_secret_a.top_level_steps()[0],
                 b"SELECT 1;",
                 None,
                 &[]
@@ -19008,14 +19051,14 @@ steps:
         assert_ne!(
             sql_config_hash(
                 &sql_secret_a,
-                &sql_secret_a.steps[0],
+                &sql_secret_a.top_level_steps()[0],
                 b"SELECT 1;",
                 None,
                 &[]
             ),
             sql_config_hash(
                 &sql_secret_b,
-                &sql_secret_b.steps[0],
+                &sql_secret_b.top_level_steps()[0],
                 b"SELECT 1;",
                 None,
                 &[]
@@ -19030,7 +19073,7 @@ steps:
             "name: parents\nsteps:\n  - name: export\n    sql: models/export.sql\n",
         )
         .unwrap();
-        let step = &manifest.steps[0];
+        let step = &manifest.top_level_steps()[0];
 
         let mut sa = StepAssets::default();
         let mut insert_created = |raw: &str, kind: AssetKind| {
@@ -19087,7 +19130,7 @@ steps:
             "name: parents\nsteps:\n  - name: export_fail\n    sql: models/export.sql\n",
         )
         .unwrap();
-        let step = &manifest.steps[0];
+        let step = &manifest.top_level_steps()[0];
 
         let mut sa = StepAssets::default();
         let lowered = "blocked/nested/out.csv".to_string();
@@ -19122,7 +19165,7 @@ steps:
             "name: parents\nsteps:\n  - name: export\n    sql: models/export.sql\n",
         )
         .unwrap();
-        let step = &manifest.steps[0];
+        let step = &manifest.top_level_steps()[0];
 
         let mut sa = StepAssets::default();
         for (raw, kind) in [
@@ -19298,7 +19341,7 @@ steps:
             "name: written\nsteps:\n  - name: export\n    sql: models/export.sql\n",
         )
         .unwrap();
-        let step = &manifest.steps[0];
+        let step = &manifest.top_level_steps()[0];
         let mut sa = StepAssets::default();
         for (raw, kind) in [
             ("~/exports/out.csv", AssetKind::File),
@@ -19381,8 +19424,8 @@ steps:
         let all_produced = all_produced_assets(&graph);
         let state = crate::state::mock::MockStateBackend::new();
         let hash = upstream_input_hash(
-            &manifest.steps[1],
-            &manifest.steps,
+            &manifest.top_level_steps()[1],
+            manifest.top_level_steps(),
             dir.path(),
             &state,
             &graph,

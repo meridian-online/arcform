@@ -600,7 +600,7 @@ pub(crate) fn transport_missing(step: &str, op: &str, feature: &str) -> Error {
 /// operator; it now loads, validates and is described, and only running it is
 /// refused.
 pub(crate) fn refuse_unrunnable(manifest: &crate::manifest::Manifest) -> Result<()> {
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         let Some(op) = step.op.as_deref().and_then(|op| resolve(op).ok()) else {
             continue;
         };
@@ -8406,6 +8406,34 @@ fn validate_headers_and_env(
         secret.validate(op, k)?;
     }
     Ok(())
+}
+
+/// Check a wait's `headers_env:` as `http_fetch` checks its own: each name a header's,
+/// none given twice, and each value an environment variable's name or `{ env, prefix,
+/// suffix }`. A refusal never repeats a value. `label` leads the refusal.
+pub(crate) fn validate_wait_headers_env(
+    label: &str,
+    headers_env: &indexmap::IndexMap<String, serde_yaml::Value>,
+) -> Result<()> {
+    let mut read = BTreeMap::new();
+    for (name, value) in headers_env {
+        let Ok(secret) = serde_yaml::from_value::<HeaderSecret>(value.clone()) else {
+            return Err(Error::ManifestValidation(format!(
+                "{label}: `headers_env` value for `{name}` is the name of an environment variable, or env with a prefix or suffix"
+            )));
+        };
+        let lower = name.to_ascii_lowercase();
+        if read
+            .keys()
+            .any(|seen: &String| seen.to_ascii_lowercase() == lower)
+        {
+            return Err(Error::ManifestValidation(format!(
+                "{label}: duplicate header `{name}` (header names are case-insensitive)"
+            )));
+        }
+        read.insert(name.clone(), secret);
+    }
+    validate_headers_and_env(label, &BTreeMap::new(), &read)
 }
 
 fn headers_env_requirements(

@@ -351,14 +351,18 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
     crate::check::refuse_publish_before_error_check(&manifest, &graph)?;
     graph.validate_no_input_writes(&manifest, dir, options.duckdb.as_deref())?;
     graph.validate_no_case_collisions()?;
-    let step_order: Vec<String> = manifest.steps.iter().map(|s| s.name.clone()).collect();
+    let step_order: Vec<String> = manifest
+        .top_level_steps()
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
     graph.validate_order(&step_order)?;
 
-    let mut steps = Vec::with_capacity(manifest.steps.len() + 4);
+    let mut steps = Vec::with_capacity(manifest.top_level_steps().len() + 4);
     if let Some(ref hook) = manifest.hooks.on_init {
         steps.push(hook_reading(hook));
     }
-    for (idx, step) in manifest.steps.iter().enumerate() {
+    for (idx, step) in manifest.top_level_steps().iter().enumerate() {
         let raw_step = raw_steps.and_then(|seq| seq.get(idx));
         let step_sql = built.sql_steps.get(&step.name);
         let step_assets = graph.steps.get(&step.name);
@@ -445,7 +449,7 @@ pub(crate) fn read_protocol_spec(dir: &Path, include_models: bool) -> Result<Pro
                 .map_err(|e| Error::ManifestValidation(e.to_string()))?;
             let (models, model_errors) = if include_models {
                 let mut paths = BTreeSet::new();
-                for step in &manifest.steps {
+                for step in manifest.top_level_steps() {
                     if let Some(sql) = step.sql_file() {
                         paths.insert(sql.to_string());
                     }
@@ -711,7 +715,7 @@ fn build_asset_readings(manifest: &Manifest, graph: &AssetGraph) -> Vec<AssetRea
     let mut consumed_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut universe: BTreeSet<String> = BTreeSet::new();
 
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         let Some(sa) = graph.steps.get(&step.name) else {
             continue;
         };
