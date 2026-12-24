@@ -155,6 +155,22 @@ pub(super) fn extract(
     pattern: Option<&regex::Regex>,
     dates_out: Option<&Path>,
 ) -> Result<Vec<ExtractedMemberDate>> {
+    extract_then(path, packing, dest, members, pattern, dates_out, |dirs| {
+        finish_member_sync(dirs);
+    })
+}
+
+/// [`extract`], with `finish` called once every member is in place, on every directory
+/// written to, `dest` included.
+fn extract_then(
+    path: &Path,
+    packing: Packing,
+    dest: &Path,
+    members: &[String],
+    pattern: Option<&regex::Regex>,
+    dates_out: Option<&Path>,
+    finish: impl FnOnce(&BTreeSet<PathBuf>),
+) -> Result<Vec<ExtractedMemberDate>> {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut targets: BTreeSet<PathBuf> = BTreeSet::new();
     let mut dates = Vec::new();
@@ -226,13 +242,46 @@ pub(super) fn extract(
         let rel = safe_relative(&member.name).expect("checked above");
         write_member(content, dest, &rel, &member.name, &mut dirs)
     })?;
-    finish_member_sync(&dirs);
+    finish(&dirs);
     Ok(dates)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tar_is_synced_once_over_every_directory_it_wrote_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("a.tar");
+        let dest = tmp.path().join("out");
+        let mut tar = tar::Builder::new(Vec::new());
+        for name in [
+            "top.txt",
+            "a/b/deep.txt",
+            "a/b/other.txt",
+            "skipped/not.json",
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, name, &b"x"[..]).unwrap();
+        }
+        std::fs::write(&archive, tar.into_inner().unwrap()).unwrap();
+        let packing = packing(&archive).unwrap().expect("a tar");
+        let text = regex::Regex::new(r"\.txt$").unwrap();
+        let mut synced = Vec::new();
+        extract_then(&archive, packing, &dest, &[], Some(&text), None, |dirs| {
+            assert_eq!(std::fs::read(dest.join("top.txt")).unwrap(), b"x");
+            assert_eq!(std::fs::read(dest.join("a/b/other.txt")).unwrap(), b"x");
+            synced.push(dirs.iter().cloned().collect::<Vec<_>>());
+        })
+        .unwrap();
+        assert_eq!(
+            synced,
+            [[dest.clone(), dest.join("a"), dest.join("a/b")].to_vec()]
+        );
+    }
 
     #[test]
     fn a_gzip_files_content_is_named_after_the_archive() {
