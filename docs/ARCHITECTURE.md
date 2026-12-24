@@ -11,6 +11,8 @@ src/
   manifest.rs     # YAML manifest parsing (arcform.yaml)
   block.rs        # Blocks of steps and waits: their types, the rules on what a block may hold, and reading a list's steps before its items are known
   runner.rs       # Step execution engine (~1150 lines, largest module)
+  runner/
+    step_run.rs   #   Running one step: whether it is due, its attempts, and its state row, stream line, printed line and outcome; the run function records the run's own end
   engine.rs       # SQL engine invocation (DuckDB CLI delegation), the engine range, the extension refusals
   asset.rs        # Assets, SQL auto-discovery, dependency validation, case-collision gate
   duckdb_tokens.rs # A SQL file's tokens, asked of the DuckDB that runs it (`sql_tokenize`); the refusals and the asset graph read these
