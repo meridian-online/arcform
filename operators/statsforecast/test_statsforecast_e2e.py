@@ -130,7 +130,7 @@ class EndToEnd(unittest.TestCase):
         # A pattern of seven that repeats exactly: only a seasonal model has no error.
         week = [3.0, 9.0, 1.0, 7.0, 7.5, 0.0, 4.0]
         y = np.array(week * 8)
-        chosen = script.choose(y, 7, 7)
+        chosen = script.ranked(y, 7, 7)[0]
         got = script._fit(chosen, y, 7, 7, None)["mean"]
         self.assertLess(mae(got, week), 0.01, chosen)
 
@@ -140,7 +140,25 @@ class EndToEnd(unittest.TestCase):
             cuts = [len(y) - 12 * w for w in (3, 2, 1)]
             errors[name] = sum(mae(script._fit(name, y[:c], 12, 12, None)["mean"], y[c:c + 12])
                                for c in cuts)
-        self.assertEqual(script.choose(y, 12, 12), min(errors, key=errors.get))
+        self.assertEqual(script.ranked(y, 12, 12)[0], min(errors, key=errors.get))
+
+    def test_auto_moves_on_from_a_model_whose_intervals_overflow(self):
+        import numpy as np
+
+        # One huge last value: `ets` still gives a finite forecast 200 periods out, but
+        # its 95% interval is not a number.
+        y = np.array([3.0] * 33 + [1e9])
+        script._fit("ets", y, 200, 12, None)
+        with self.assertRaises(script.Refusal):
+            script._fit("ets", y, 200, 12, [80, 95])
+        name, got = script.fit_first(["ets", "naive"], y, 200, 12, [80, 95])
+        self.assertEqual((name, got["mean"][0]), ("naive", 1e9))
+        with self.assertRaisesRegex(script.Refusal, "^ets gave"):
+            script.fit_first(["ets"], y, 200, 12, [80, 95])
+
+        # The fallback closes the list, so `auto` always has a model to end on.
+        self.assertEqual(script.ranked(y, 200, 12), ["seasonal_naive"])
+        self.assertIn("naive", script.ranked(np.array(PASSENGERS), 12, 1))
 
     def test_time_and_series_come_back_in_their_own_types(self):
         n = 24

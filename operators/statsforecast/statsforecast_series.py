@@ -328,14 +328,15 @@ def _fit(name: str, y, horizon: int, season: int, levels: list[int] | None) -> d
     return out
 
 
-def choose(y, horizon: int, season: int) -> str:
-    """The candidate with the smallest mean absolute error over the series' last
-    horizons, each forecast from the rows before it. A candidate that cannot be fitted
-    is passed over, and a tie goes to the earlier of CANDIDATES."""
+def ranked(y, horizon: int, season: int) -> list[str]:
+    """The candidates by their mean absolute error over the series' last horizons, each
+    forecast from the rows before it, smallest first. A candidate that cannot be fitted
+    is left out, a tie goes to the earlier of CANDIDATES, and the fallback comes last if
+    it was not ranked."""
     import numpy as np
 
     windows = windows_for(len(y), horizon, season)
-    best, best_error = None, math.inf
+    errors_of = {}
     for name in candidates_for(season) if windows else []:
         errors = []
         try:
@@ -345,10 +346,23 @@ def choose(y, horizon: int, season: int) -> str:
                 errors.append(float(np.abs(got - y[cut:cut + horizon]).mean()))
         except Refusal:
             continue
-        error = sum(errors) / len(errors)
-        if error < best_error:
-            best, best_error = name, error
-    return best or fallback(len(y), season)
+        errors_of[name] = sum(errors) / len(errors)
+    names = sorted(errors_of, key=errors_of.get)
+    last = fallback(len(y), season)
+    return names if last in names else [*names, last]
+
+
+def fit_first(names: list[str], y, horizon: int, season: int, levels: list[int]) -> tuple[str, dict]:
+    """The first of `names` that gives a finite forecast and intervals over the whole
+    series, and what it gave. A model can forecast the held-back periods and still give
+    intervals that overflow here. When none does, the first one's Refusal."""
+    refusals = []
+    for name in names:
+        try:
+            return name, _fit(name, y, horizon, season, levels)
+        except Refusal as e:
+            refusals.append(e)
+    raise refusals[0]
 
 
 def run(*, input_path, series, time, value, horizon, model, season_length, levels, out) -> int:
@@ -389,9 +403,9 @@ def run(*, input_path, series, time, value, horizon, model, season_length, level
         numbers: dict[str, list] = {c: [] for c in output_columns(levels)[1:]}
         for key, points in rows.items():
             y = np.array([v for _, v in points], dtype="float64")
-            name = choose(y, horizon, season) if model == "auto" else model
+            names = ranked(y, horizon, season) if model == "auto" else [model]
             try:
-                got = _fit(name, y, horizon, season, levels)
+                name, got = fit_first(names, y, horizon, season, levels)
             except Refusal as e:
                 raise Refusal(f"{_series_label(key)}: {e}")
             out_keys += [key] * horizon
