@@ -159,7 +159,7 @@ pub struct OpContext<'a> {
     /// credential lookups read `secrets` (process env > explicit `--secrets-stdin` /
     /// `--secrets-file` > `dotenv:`), falling back to process env then `dotenv:` in tests.
     pub dotenv: &'a HashMap<String, String>,
-    /// Step timeout, if any — enforced by `run_process` (Inherit mode).
+    /// Step timeout, if any — enforced by `run_process`, in both output modes.
     pub timeout: Option<Duration>,
     /// The shared fetch cache, when the environment gives the run one. Ingress
     /// operators consult it so the same URL is transferred once however many
@@ -6909,9 +6909,9 @@ enum OutputMode {
     /// `wait_with_timeout`.
     Inherit,
     /// Capture stdout+stderr into `StepOutput` — for ops that parse stdout
-    /// (`datapackage_describe`) or surface child stderr. `output()` drains the pipes
-    /// (no fill-up deadlock). The step timeout is not enforced here: the child runs to
-    /// its end, unlike a `command:` step's, whose limit holds with its output captured too.
+    /// (`datapackage_describe`) or surface child stderr. Both pipes are read while the
+    /// child runs (no fill-up deadlock). Honours the step timeout via `wait_with_timeout`;
+    /// output still held open then, by a process the child left running, is a timeout too.
     Capture,
 }
 
@@ -6984,21 +6984,38 @@ fn run_process(
             })
         }
         OutputMode::Capture => {
-            let out = cmd.output().map_err(|e| Error::StepExecution {
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().map_err(|e| Error::StepExecution {
                 step: name.to_string(),
                 source: e,
             })?;
-            let stderr = ctx.scrubber.scrub(&String::from_utf8_lossy(&out.stderr));
-            if !out.status.success() {
+            let started = std::time::Instant::now();
+            let stdout = crate::engine::CapturedPipe::start(child.stdout.take());
+            let stderr = crate::engine::CapturedPipe::start(child.stderr.take());
+            let status = crate::engine::wait_with_timeout(&mut child, ctx.timeout, name)?;
+            if !status.success() {
+                let stderr = stderr.finish_failed();
                 return Err(Error::StepFailed {
                     step: String::new(),
-                    code: out.status.code().unwrap_or(1),
-                    stderr,
+                    code: status.code().unwrap_or(1),
+                    stderr: ctx.scrubber.scrub(&String::from_utf8_lossy(&stderr)),
                 });
             }
+            let whole = |pipe: crate::engine::CapturedPipe| {
+                let left = ctx
+                    .timeout
+                    .map(|limit| limit.saturating_sub(started.elapsed()));
+                pipe.finish(left).ok_or_else(|| Error::StepTimeout {
+                    step: name.to_string(),
+                })
+            };
+            let stdout = whole(stdout)?;
+            let stderr = whole(stderr)?;
             Ok(StepOutput {
-                stderr,
-                stdout: Some(String::from_utf8_lossy(&out.stdout).to_string()),
+                stderr: ctx.scrubber.scrub(&String::from_utf8_lossy(&stderr)),
+                stdout: Some(String::from_utf8_lossy(&stdout).to_string()),
                 report: None,
                 child_run: None,
             })
@@ -13415,8 +13432,7 @@ impl Operator for Uv {
         cfg.validate()?;
         let args = uv_invocation(&cfg, ctx.dir)?;
         // Inherit, not Capture: a Protocol's own script is the one place a person
-        // put print statements on purpose, and Inherit is also the mode that honours
-        // the step timeout.
+        // put print statements on purpose, and Inherit shows them as they are printed.
         run_process("uv", &args, ctx, OutputMode::Inherit, "uv")
     }
 }
@@ -13937,6 +13953,82 @@ mod tests {
         // Capture: stdout is returned.
         let out = run_process("echo", &["hi".to_string()], &ctx, OutputMode::Capture, "t").unwrap();
         assert!(out.stdout.unwrap().contains("hi"));
+    }
+
+    fn capture_sh(script: &str, timeout: Option<Duration>) -> Result<StepOutput> {
+        let dir = std::env::temp_dir();
+        let env = HashMap::new();
+        let ctx = OpContext {
+            timeout,
+            ..test_ctx(&dir, &env)
+        };
+        let args = ["-c".to_string(), script.to_string()];
+        run_process("sh", &args, &ctx, OutputMode::Capture, "t")
+    }
+
+    #[test]
+    fn a_captured_process_past_its_timeout_is_stopped_and_reported_as_timed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let finished = dir.path().join("finished");
+        let script = format!("echo started; sleep 6; echo x > '{}'", finished.display());
+        let started = std::time::Instant::now();
+        match capture_sh(&script, Some(Duration::from_secs(1))) {
+            Err(Error::StepTimeout { step }) => assert_eq!(step, "t"),
+            other => panic!("expected StepTimeout, got {:?}", other.map(|_| ())),
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Past when the script would have finished, had it been left running.
+        std::thread::sleep(Duration::from_secs(8).saturating_sub(started.elapsed()));
+        assert!(
+            !finished.exists(),
+            "the process ran on after its step's timeout"
+        );
+    }
+
+    #[test]
+    fn a_captured_process_within_its_timeout_hands_on_its_whole_output_and_stderr() {
+        // Each is more than a pipe holds, so the process cannot exit unless both are read
+        // while it runs.
+        let numbers: String = (1..=50_000).map(|n| format!("{n}\n")).collect();
+        for timeout in [None, Some(Duration::from_secs(60))] {
+            let out = capture_sh("seq 1 50000 >&2; seq 1 50000", timeout).unwrap();
+            assert!(out.stdout.as_deref() == Some(numbers.as_str()));
+            assert!(out.stderr == numbers);
+        }
+    }
+
+    // Output still open at the limit is not whole, so the step does not pass with part of it.
+    #[test]
+    fn captured_output_or_stderr_held_open_past_the_timeout_is_a_timeout() {
+        for script in [
+            "sleep 8 2>/dev/null & echo x",
+            "sleep 8 >/dev/null & echo x",
+        ] {
+            let started = std::time::Instant::now();
+            match capture_sh(script, Some(Duration::from_secs(1))) {
+                Err(Error::StepTimeout { .. }) => {}
+                other => panic!(
+                    "{script}: expected StepTimeout, got {:?}",
+                    other.map(|_| ())
+                ),
+            }
+            assert!(started.elapsed() < Duration::from_secs(6), "{script}");
+        }
+    }
+
+    // A process that failed says so, even when one it left running holds its output open.
+    #[test]
+    fn a_captured_process_that_fails_keeps_its_exit_code_and_stderr() {
+        let started = std::time::Instant::now();
+        let script = "sleep 12 & echo 'refused: bad codes' >&2; exit 3";
+        match capture_sh(script, Some(Duration::from_secs(1))) {
+            Err(Error::StepFailed { code, stderr, .. }) => {
+                assert_eq!(code, 3);
+                assert_eq!(stderr, "refused: bad codes\n");
+            }
+            other => panic!("expected StepFailed, got {:?}", other.map(|_| ())),
+        }
+        assert!(started.elapsed() < Duration::from_secs(9));
     }
 
     #[test]
