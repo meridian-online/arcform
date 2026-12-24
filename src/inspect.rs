@@ -417,11 +417,9 @@ fn attach_connections(
 /// reads a database through. `env` is where its credentials are read from. A Postgres
 /// server is told to stop any statement after `statement_timeout_ms`.
 ///
-/// With `install`, an extension the connection needs and DuckDB does not hold is
-/// installed first, where a run would admit it: someone who asks to see a database has
-/// asked for what reaches it, where a Protocol only being read has not. Returns every
-/// credential DuckDB was handed, to scrub from what it says back, or the reason the
-/// connection could not be attached, already scrubbed.
+/// Nothing is installed: see [`install_for_one`]. Returns every credential DuckDB was
+/// handed, to scrub from what it says back, or the reason the connection could not be
+/// attached, already scrubbed.
 pub(crate) fn attach_one_read_only(
     conn: &Connection,
     name: &str,
@@ -429,17 +427,9 @@ pub(crate) fn attach_one_read_only(
     dir: &Path,
     env: &HashMap<String, String>,
     statement_timeout_ms: Option<u64>,
-    install: bool,
 ) -> std::result::Result<Vec<String>, String> {
-    let mut manifest = crate::manifest::Manifest::new_project("arc_database");
-    manifest.connections = [(name.to_string(), connection.clone())]
-        .into_iter()
-        .collect();
-    let mut on_hand = ExtensionsOnHand::read(conn);
-    if install {
-        install_missing(conn, &manifest, dir, env, &on_hand)?;
-        on_hand = ExtensionsOnHand::read(conn);
-    }
+    let manifest = one_connection_manifest(name, connection);
+    let on_hand = ExtensionsOnHand::read(conn);
     let process_env = |var: &str| std::env::var(var).ok();
     let attached = attach_connections(
         conn,
@@ -454,6 +444,33 @@ pub(crate) fn attach_one_read_only(
         Some(skipped) => Err(skipped.reason),
         None => Ok(attached.secrets),
     }
+}
+
+/// A manifest declaring `connection` alone, as `name`.
+fn one_connection_manifest(
+    name: &str,
+    connection: &crate::connection::Connection,
+) -> crate::manifest::Manifest {
+    let mut manifest = crate::manifest::Manifest::new_project("arc_database");
+    manifest.connections = [(name.to_string(), connection.clone())]
+        .into_iter()
+        .collect();
+    manifest
+}
+
+/// Install the extension `connection` needs where DuckDB does not hold it and a run
+/// would admit it, before [`attach_one_read_only`]: someone who asks to see a database
+/// has asked for what reaches it, where a Protocol only being read has not. The reason
+/// it could not be, when arc is offline or the download fails.
+pub(crate) fn install_for_one(
+    conn: &Connection,
+    name: &str,
+    connection: &crate::connection::Connection,
+    dir: &Path,
+    env: &HashMap<String, String>,
+) -> std::result::Result<(), String> {
+    let manifest = one_connection_manifest(name, connection);
+    install_missing(conn, &manifest, dir, env, &ExtensionsOnHand::read(conn))
 }
 
 /// Install each extension `manifest`'s connections need that DuckDB does not hold, where

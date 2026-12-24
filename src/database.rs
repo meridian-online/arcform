@@ -126,7 +126,6 @@ pub(crate) fn open(
     dir: &Path,
     seconds: u64,
 ) -> Result<Box<dyn Remote>, DatabaseError> {
-    let started = Instant::now();
     let kind = match connection.r#type {
         ConnectionType::Postgres => Kind::Postgres,
         ConnectionType::Mysql => Kind::Mysql,
@@ -163,9 +162,6 @@ pub(crate) fn open(
             ),
         ));
     }
-    if matches!(kind, Kind::Postgres | Kind::Mysql) {
-        answers(kind, &connection, Duration::from_secs(seconds.max(1)))?;
-    }
     // A read-only attach of a file that is not there would be refused in DuckDB's words,
     // or, for SQLite, could make the file.
     if let Some(path) = connection.path.as_deref()
@@ -193,9 +189,35 @@ pub(crate) fn open(
         env,
         secrets: RefCell::new(Vec::new()),
         statement_timeout_ms: Cell::new(seconds.max(1).saturating_mul(1_000)),
-        first_deadline: Cell::new(Some(started + Duration::from_secs(seconds))),
+        first_deadline: Cell::new(None),
     };
-    attached.attach(true)?;
+    // A download takes as long as it takes, and is no part of the request's time, which
+    // starts once it is done.
+    crate::inspect::install_for_one(
+        &attached.conn,
+        &attached.alias,
+        &attached.connection,
+        &attached.dir,
+        &attached.env,
+    )
+    .map_err(|reason| {
+        DatabaseError::new(
+            DatabaseErrorCode::Failed,
+            format!("arc could not open the database: {reason}"),
+        )
+    })?;
+    let started = Instant::now();
+    attached
+        .first_deadline
+        .set(Some(started + Duration::from_secs(seconds)));
+    if matches!(kind, Kind::Postgres | Kind::Mysql) {
+        answers(
+            kind,
+            &attached.connection,
+            Duration::from_secs(seconds.max(1)),
+        )?;
+    }
+    attached.attach()?;
     Ok(Box::new(attached))
 }
 
@@ -310,8 +332,8 @@ impl Clock {
 pub(super) type Row = Vec<Option<String>>;
 
 impl Attached {
-    /// Attach the connection, installing its extension first when `install` allows it.
-    fn attach(&self, install: bool) -> Result<(), DatabaseError> {
+    /// Attach the connection.
+    fn attach(&self) -> Result<(), DatabaseError> {
         let timeout = (self.kind == Kind::Postgres).then(|| self.statement_timeout_ms.get());
         match crate::inspect::attach_one_read_only(
             &self.conn,
@@ -320,7 +342,6 @@ impl Attached {
             &self.dir,
             &self.env,
             timeout,
-            install,
         ) {
             Ok(secrets) => {
                 *self.secrets.borrow_mut() = secrets;
@@ -368,7 +389,7 @@ impl Attached {
             ))
             .map_err(|e| self.failure(&e.to_string()))?;
         self.statement_timeout_ms.set(wanted);
-        self.attach(false)
+        self.attach()
     }
 
     /// Run `work` on the connection, interrupting DuckDB when `clock` runs out. An error

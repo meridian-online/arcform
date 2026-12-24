@@ -28,7 +28,7 @@ use super::{
     TableKind, TableRef, ident, literal,
 };
 
-/// The most rows a MySQL sample picks by key: each is one term of its statement.
+/// The most rows a MySQL sample picks by key: each is one term of the statement.
 const MOST_KEY_POINTS: u64 = 10_000;
 
 /// How many times the rows asked for a PostgreSQL block sample aims at, since it picks
@@ -293,25 +293,44 @@ impl Attached {
             }
             // The server is sent the keys themselves, so that it reads only their rows.
             Kind::Postgres | Kind::Mysql => {
-                // Each key as text, with whether it is bytes before it: bytes are read
-                // as hexadecimal, since their text form is not what a server reads back.
+                // Which keys the sample holds as bytes. Those are read as hexadecimal,
+                // since their text form is not what a server reads back; `hex` takes no
+                // UUID, date or decimal, so it is written for those columns alone.
+                let child_file = literal(path_text(child)?);
+                let held_as = self.local_rows(
+                    clock,
+                    &format!(
+                        "DESCRIBE SELECT {} FROM read_parquet({child_file})",
+                        from(&link.columns).join(", ")
+                    ),
+                )?;
+                let bytes: Vec<bool> = (0..link.columns.len())
+                    .map(|at| {
+                        held_as
+                            .get(at)
+                            .and_then(|row| row.get(1).cloned().flatten())
+                            .is_some_and(|ty| ty == "BLOB")
+                    })
+                    .collect();
                 let as_text: Vec<String> = link
                     .columns
                     .iter()
-                    .map(|column| {
+                    .zip(&bytes)
+                    .map(|(column, bytes)| {
                         let column = ident(column);
-                        format!(
-                            "typeof({column}) = 'BLOB', CASE WHEN typeof({column}) = 'BLOB' \
-                             THEN hex({column}) ELSE {column}::VARCHAR END"
-                        )
+                        if *bytes {
+                            format!("hex({column})")
+                        } else {
+                            format!("{column}::VARCHAR")
+                        }
                     })
                     .collect();
                 let values = self.local_rows(
                     clock,
                     &format!(
-                        "SELECT DISTINCT {} FROM read_parquet({}) WHERE {held} LIMIT {}",
+                        "SELECT DISTINCT {} FROM read_parquet({child_file}) WHERE {held} \
+                         LIMIT {}",
                         as_text.join(", "),
-                        literal(path_text(child)?),
                         limits.rows.max(1)
                     ),
                 )?;
@@ -323,16 +342,14 @@ impl Attached {
                     .iter()
                     .map(|key| {
                         row(key
-                            .chunks(2)
+                            .iter()
                             .zip(&link.columns)
-                            .map(|(pair, column)| {
-                                let bytes =
-                                    pair.first().cloned().flatten().as_deref() == Some("true");
-                                let value = pair.get(1).cloned().flatten().unwrap_or_default();
-                                let value = value.as_str();
-                                if bytes && mysql {
+                            .zip(&bytes)
+                            .map(|((value, column), bytes)| {
+                                let value = value.as_deref().unwrap_or_default();
+                                if *bytes && mysql {
                                     format!("X'{value}'")
-                                } else if bytes {
+                                } else if *bytes {
                                     format!("decode('{value}', 'hex')")
                                 // MySQL finds a whole number through an index only
                                 // when it is written as one.

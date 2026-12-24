@@ -574,6 +574,22 @@ fn postgres_is_listed_described_and_sampled() {
         "6f1c1f0e-8a4f-4c3b-9d0a-1b2c3d4e5f60,\"{\"\"a\"\": [1, 2]}\",\"[x, y z]\",glad,10.0.0.1/32"
     );
 
+    // A key of a type with no plain text form (a uuid) still finds its parents.
+    server.execute(&[
+        &format!(
+            "CREATE TABLE {schema}.notes(id int PRIMARY KEY,
+             odd_id uuid REFERENCES {schema}.odd(id), on_day date)"
+        ),
+        &format!(
+            "INSERT INTO {schema}.notes VALUES
+             (1, '6f1c1f0e-8a4f-4c3b-9d0a-1b2c3d4e5f60', '2024-02-29'), (2, NULL, NULL)"
+        ),
+    ]);
+    let sample = server.arc(&["sample", &format!("{schema}.notes"), "--into", dir]);
+    let parents = one(&sample["files"], "table", &format!("{schema}.odd"));
+    assert_eq!(parents["rows"], 1, "{sample:#}");
+    assert_eq!(parents["parents_of"], format!("{schema}.notes"));
+
     // A password that would end a SQL string, a statement and a quoted setting signs in.
     let (ok, as_reader) = server.arc_as(&reader, password, &["describe", &orders]);
     assert!(ok, "{as_reader:#}");
@@ -758,10 +774,10 @@ fn mysql_is_listed_described_and_sampled() {
     assert_eq!(parents["rows"], 3, "{sample:#}");
     assert_eq!(
         server.duckdb(&format!(
-            "SELECT string_agg(label, ',' ORDER BY label) FROM read_parquet('{}')",
+            "SELECT string_agg(label, '+' ORDER BY label) FROM read_parquet('{}')",
             parents["path"].as_str().unwrap()
         )),
-        "a,b,c"
+        "a+b+c"
     );
 
     // The wrong password is a sign-in error.
