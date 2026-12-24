@@ -618,7 +618,8 @@ fn read_xml_parameters() -> serde_json::Value {
                 "description": "Name of the element that repeats, each of which becomes a row \
                     (for example `book`), or a path of names to it. Omitted, each child of the \
                     root element is a row. An XPath, a name with a prefix (`gml:member`) or a \
-                    name with a dot outside a path works on files up to 16 MiB.",
+                    name with a dot (`a.b` or `//a.b`) works on files up to 16 MiB; give a \
+                    dotted name's path from the root (`/root/a.b`) to read a larger one.",
             },
             "columns": columns_parameter(
                 "The columns to read, each a child element or attribute of the record, with its \
@@ -663,7 +664,7 @@ fn xml_inference_options(record: Option<&str>) -> &'static str {
 
 /// Whether `record` is an element's name or a path of names (`book`, `//book`,
 /// `/catalogue/book`), which `webbed` can stream. Anything else counts as an XPath, as
-/// `webbed` counts a name with a prefix, and one with a dot unless it is in a path.
+/// `webbed` counts a name with a prefix, and `a.b` or `//a.b`, though not `/root/a.b`.
 fn is_element_path(record: &str) -> bool {
     let (from_top, names) = match record.strip_prefix("//") {
         Some(names) => (false, names),
