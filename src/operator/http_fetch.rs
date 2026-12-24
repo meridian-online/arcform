@@ -891,6 +891,16 @@ impl Operator for HttpFetch {
             }
         };
 
+        // ureq calls every status below 400 a success, and a redirect that names no address
+        // has not sent the file.
+        if !(200..300).contains(&resp.status()) {
+            return Err(fetch_failed(format!(
+                "http_fetch: GET {}: unexpected status {} (missing Location on redirect)",
+                cfg.url,
+                resp.status()
+            )));
+        }
+
         // An origin whose 3xx carries no `ETag`, `Last-Modified` or `X-Linked-ETag` —
         // the shape of an http→https upgrade or a release redirect — leaves nothing to
         // record, and a sidecar with no validator forfeits the next `304`. Take the

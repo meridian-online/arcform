@@ -96,6 +96,21 @@ fn a_refusal_reads_as_before() {
 }
 
 #[test]
+fn a_redirect_to_nowhere_leaves_the_file_as_it_was() {
+    let site = Site::start();
+    site.page("/a.csv", 302, "moved");
+    let dir = project(&site, "");
+    let file = dir.path().join("build/a.csv");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "good").unwrap();
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("unexpected status 302"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "good");
+    assert!(!dir.path().join("build/a.csv.arcmeta").exists());
+}
+
+#[test]
 fn retry_after_is_waited_for_up_to_the_cap() {
     let took = |asked: &str, more: &str, retry: &str| {
         let site = Site::start();

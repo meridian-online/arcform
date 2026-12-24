@@ -103,6 +103,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Fixed
 
+- **`http_fetch@1` fails on a redirect that names no address.** It saved the redirect's own page over the file and reported success.
 - **`modified_after` counts from when a fetch last asked its source.** Once the period had passed and the source answered that nothing had changed, the file's date stayed old, so each later run asked again.
 - **Release builds no longer risk dropping a branch of arc's own code.** A fault in the Rust compiler's optimiser, still in Rust 1.100.1, can delete a branch when it copies a function between the parts arc is compiled in. It was found in a release build of arc's tests, which read the SQL of a Protocol on an engine arc cannot run as DuckDB's; the same call in released binaries was not affected. Release builds now turn that copying off.
 - **A `umap_project` step stopped while it writes its `fit:` file leaves no fit, not part of one.** The fit was written straight to its path, so a step ended partway through left a truncated file that every retry and later run refused until someone deleted it. It is now written to `<fit>.part` beside it and renamed into place once whole.
