@@ -2709,13 +2709,11 @@ pub(crate) fn run_with_overrides_and_scrubber(
                             break;
                         }
                     }
-                    Err(Error::StepTimeout {
-                        step: timed_out_step,
-                    }) => {
+                    Err(Error::StepTimeout { .. }) => {
                         // A timed-out step counts as a failed attempt — retryable.
                         let retry = effective_retry.is_some_and(|p| p.retries(None, ""));
                         last_error = Some(Error::StepTimeout {
-                            step: timed_out_step,
+                            step: step.name.clone(),
                         });
                         if !retry {
                             break;
