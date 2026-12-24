@@ -1887,10 +1887,10 @@ fn encode_column_sql(recording: &Recording) -> String {
                          {guards}\
                          CREATE OR REPLACE TABLE {table} AS\n\
                          WITH __arc_src AS (\n\
-                           SELECT {base}, row_number() OVER () AS __arc_row_id, {key_expr} AS __arc_key, 1 AS __arc_present, CASE WHEN {col} IS NULL THEN 1 ELSE 0 END AS __arc_null\n\
+                           SELECT {base}, row_number() OVER () AS __arc_row_id, {key_expr} AS __arc_key, 1 AS __arc_present, CASE WHEN {col} IS NULL THEN 1 ELSE 0 END AS __arc_null_flag\n\
                            FROM {from}\n\
                          )\n\
-                         SELECT * EXCLUDE (__arc_row_id, __arc_null), __arc_null\n\
+                         SELECT * EXCLUDE (__arc_row_id, __arc_null_flag), __arc_null_flag AS __arc_null\n\
                          FROM (PIVOT __arc_src ON __arc_key USING coalesce(max(__arc_present), 0))\n\
                          ORDER BY __arc_row_id;\n\
                          ALTER TABLE {table} RENAME COLUMN __arc_null TO {out_null};\n\
