@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use indexmap::IndexMap;
 
 use super::{
-    env_with_step_secrets, load_dotenv_files, process_home_dir, resolve_available_params,
-    resolve_local_asset_path, step_expands_tilde, step_uses_env_secrets,
+    connection_lookup, env_with_step_secrets, load_dotenv_files, process_home_dir,
+    resolve_available_params, resolve_local_asset_path, step_expands_tilde, step_uses_env_secrets,
 };
 use crate::asset::{AssetGraph, StepAssets};
 use crate::asset_kind::AssetKind;

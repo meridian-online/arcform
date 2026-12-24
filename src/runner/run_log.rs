@@ -5,6 +5,8 @@
 use std::path::Path;
 
 use super::strip_ansi;
+#[cfg(feature = "http-fetch")]
+use crate::contract;
 use crate::error::Error;
 #[cfg(feature = "http-fetch")]
 use crate::error::Result;

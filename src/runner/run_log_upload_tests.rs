@@ -1,3 +1,4 @@
+use super::run_log::public_record;
 use super::*;
 use crate::lake::RunLogUpload;
 use crate::lake::store::{DirStore, ObjectStore, PutCondition};

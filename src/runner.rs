@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
 
-use crate::asset::{AssetGraph, StepAssets};
+use crate::asset::AssetGraph;
 use crate::asset_kind::AssetKind;
 use crate::check;
 use crate::contract;
@@ -21,9 +21,8 @@ use crate::manifest::{MANIFEST_FILENAME, Manifest, Param, RetryPolicy};
 use crate::notify;
 use crate::operator;
 use crate::precondition;
-use crate::precondition::Precondition;
 use crate::remote_freshness;
-use crate::state::{self, SkipReason, StateBackend, StepStatus};
+use crate::state::{SkipReason, StateBackend, StepStatus};
 use crate::terminal::{self, VerbTone};
 
 mod run_log;
@@ -34,9 +33,9 @@ use run_log::step_error_text;
 use run_log::upload_run_logs;
 use staleness::{
     ProtocolAssets, StalenessInputs, Unreadable, all_produced_assets, always_runs,
-    compute_staleness, connection_descriptors, missing_declared_produces, op_config_hash,
-    produced_artifact_hash, step_can_skip, step_param_fingerprint, step_remote_assets,
-    upstream_input_hash, upstream_unchanged, would_run_with,
+    command_config_hash, compute_staleness, connection_descriptors, missing_declared_produces,
+    op_config_hash, produced_artifact_hash, sql_config_hash, step_can_skip, step_param_fingerprint,
+    step_remote_assets, upstream_input_hash, upstream_unchanged, would_run_with,
 };
 pub(crate) use staleness::{
     WouldRun, component_matches, drop_hidden_matches, expand_pattern, would_run,
