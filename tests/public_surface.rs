@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 160] = [
+const EXPORTED: [(&str, &str); 165] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -71,6 +71,13 @@ const EXPORTED: [(&str, &str); 160] = [
     ("PackPin", "manifest.rs"),
     ("MANIFEST_FILENAME", "manifest.rs"),
     ("protocol_declared_extensions", "manifest.rs"),
+    // A block of steps and a wait: the list a block works through, the answers it
+    // reads as "not there", and what a wait is for. Each is the type of a `Step` field.
+    ("ForEach", "block.rs"),
+    ("NotFound", "block.rs"),
+    ("Wait", "block.rs"),
+    ("WaitFor", "block.rs"),
+    ("JsonMatch", "block.rs"),
     // Read-only vetted DuckDB extension metadata and Query.Farm pinned key fingerprints.
     ("ExtensionSource", "extension_meta.rs"),
     ("VettedExtensionInfo", "extension_meta.rs"),
@@ -254,11 +261,13 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 125] = [
+const MODULE_FILES: [&str; 126] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
     "author.rs",
+    // Blocks of steps and waits: their types and the rules on what a block may hold.
+    "block.rs",
     "bridge.rs",
     "chart_check.rs",
     // Has Brightfield draw a chart or dashboard to a PNG. Private to the crate.
@@ -503,7 +512,32 @@ const MODULE_FILES: [&str; 125] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 109] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 114] = [
+    (
+        "block.rs",
+        "ForEach",
+        &["Debug", "Clone", "Serialize", "Deserialize"],
+    ),
+    (
+        "block.rs",
+        "NotFound",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
+    ),
+    (
+        "block.rs",
+        "Wait",
+        &["Debug", "Clone", "Serialize", "Deserialize"],
+    ),
+    (
+        "block.rs",
+        "WaitFor",
+        &["Debug", "Clone", "Serialize", "Deserialize"],
+    ),
+    (
+        "block.rs",
+        "JsonMatch",
+        &["Debug", "Clone", "Serialize", "Deserialize"],
+    ),
     (
         "words.rs",
         "Alias",
@@ -2025,8 +2059,26 @@ fn exported_modules_declare_only_contracted_items() {
             // Where the Protocol's database is, so an application that opens one
             // asks arc rather than spelling the rule a second time.
             "db_path",
+            // The Protocol's steps. `steps:` may hold a block, so the list is read through
+            // a method that says which steps are meant: the entries as written, each step
+            // that runs something, or both in run order; and a block is found by itself
+            // or by a step it holds.
+            "top_level_steps",
+            "top_level_steps_mut",
+            "leaves",
+            "in_run_order",
+            "blocks",
+            "block_of",
+            "is_block",
         ]),
         "a `pub` item in `manifest.rs` is public API once its type is re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
+
+    assert_eq!(
+        pub_items(&src("block.rs")),
+        frozen(&["ForEach", "NotFound", "Wait", "WaitFor", "JsonMatch"]),
+        "a `pub` item in `block.rs` is public API once its types are re-exported; \
          use `pub(crate)` unless you mean to promise it"
     );
 
@@ -2381,6 +2433,7 @@ fn exported_modules_declare_only_contracted_items() {
 fn the_schema_types_derive_exactly_what_is_recorded() {
     for owner in [
         "manifest.rs",
+        "block.rs",
         "connection.rs",
         "connection/prelude.rs",
         "precondition.rs",

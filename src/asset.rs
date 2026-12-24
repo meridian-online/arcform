@@ -266,7 +266,11 @@ impl AssetGraph {
     ) -> BuiltAssetGraph {
         let mut graph = AssetGraph {
             steps: BTreeMap::new(),
-            step_order: manifest.steps.iter().map(|s| s.name.clone()).collect(),
+            step_order: manifest
+                .top_level_steps()
+                .iter()
+                .map(|s| s.name.clone())
+                .collect(),
             warnings: Vec::new(),
             unreadable: Vec::new(),
             passthrough_refusals: Vec::new(),
@@ -304,7 +308,7 @@ impl AssetGraph {
         let mut unread_calls: Vec<(&str, String)> = Vec::new();
 
         // Phase 1 & 2: Infer from SQL + merge declared fields.
-        for step in &manifest.steps {
+        for step in manifest.top_level_steps() {
             let mut step_assets = StepAssets::default();
 
             // Phase 1: SQL introspection. Already case-preserved — a path embedded
@@ -501,7 +505,7 @@ impl AssetGraph {
         // `produces:`, or a top-level `assets:` entry it produces — has answered.
         for (step_name, function) in unread_calls {
             let declares = manifest
-                .steps
+                .top_level_steps()
                 .iter()
                 .find(|step| step.name == step_name)
                 .is_some_and(|step| !step.depends_on.is_empty() || !step.produces.is_empty())
@@ -529,7 +533,7 @@ impl AssetGraph {
     pub(crate) fn validate_passthrough_refs(&self, manifest: &Manifest) -> Result<()> {
         // Each local table made so far, lowercased, and the first step that made it.
         let mut local_tables: BTreeMap<String, &str> = BTreeMap::new();
-        for step in &manifest.steps {
+        for step in manifest.top_level_steps() {
             let Some(assets) = self.steps.get(&step.name) else {
                 continue;
             };
@@ -594,7 +598,7 @@ impl AssetGraph {
             })
             .collect();
 
-        for step in &manifest.steps {
+        for step in manifest.top_level_steps() {
             let Some(step_assets) = self.steps.get(&step.name) else {
                 continue;
             };
@@ -1023,6 +1027,10 @@ mod tests {
             connection: None,
             extensions: vec![],
             secrets: vec![],
+            steps: None,
+            for_each: None,
+            only_if: None,
+            wait: None,
         }
     }
 
@@ -1056,6 +1064,10 @@ mod tests {
             connection: None,
             extensions: vec![],
             secrets: vec![],
+            steps: None,
+            for_each: None,
+            only_if: None,
+            wait: None,
         }
     }
 
@@ -1084,6 +1096,10 @@ mod tests {
             connection: None,
             extensions: vec![],
             secrets: vec![],
+            steps: None,
+            for_each: None,
+            only_if: None,
+            wait: None,
         }
     }
 
@@ -1112,6 +1128,10 @@ mod tests {
             connection: None,
             extensions: vec![],
             secrets: vec![],
+            steps: None,
+            for_each: None,
+            only_if: None,
+            wait: None,
         }
     }
 
@@ -1141,31 +1161,11 @@ mod tests {
             fs::write(full, content).unwrap();
         }
 
-        let manifest = Manifest {
-            name: "test".to_string(),
-            engine: engine.to_string(),
-            engine_version: None,
-            extensions: Default::default(),
-            packs: Default::default(),
-            db: None,
-            secrets: indexmap::IndexMap::new(),
-            params: indexmap::IndexMap::new(),
-            inputs: indexmap::IndexMap::new(),
-            dotenv: Vec::new(),
-            timeout_sec: None,
-            defaults: None,
-            hooks: crate::manifest::Hooks::default(),
-            steps,
-            assets,
-            outputs: Vec::new(),
-            measure_history: Default::default(),
-            check_samples: true,
-            notify: None,
-            targets: Default::default(),
-            report: None,
-            selected_target: None,
-            connections: Default::default(),
-        };
+        let mut manifest = Manifest::new_project("test");
+        manifest.engine = engine.to_string();
+        manifest.engine_version = None;
+        *manifest.top_level_steps_mut() = steps;
+        manifest.assets = assets;
 
         AssetGraph::build(&manifest, dir)
     }
@@ -2328,7 +2328,11 @@ steps:
             Some(&AssetKind::Directory)
         );
 
-        let step_order: Vec<String> = manifest.steps.iter().map(|s| s.name.clone()).collect();
+        let step_order: Vec<String> = manifest
+            .top_level_steps()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
         graph
             .validate_order(&step_order)
             .expect("manifest inputs must be accepted as external inputs");

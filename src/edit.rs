@@ -2775,7 +2775,7 @@ steps:
             "the flush header belongs to the deleted item and must go:\n{}",
             out.text()
         );
-        assert_eq!(out.manifest().steps.len(), 1);
+        assert_eq!(out.manifest().top_level_steps().len(), 1);
     }
 
     fn named(name: &str) -> PathPart {
@@ -2790,7 +2790,12 @@ steps:
             path: vec!["steps".into(), named("first")],
         };
         let out = apply_edits(SPEC, &[edit]).unwrap();
-        let names: Vec<_> = out.manifest().steps.iter().map(|s| &s.name).collect();
+        let names: Vec<_> = out
+            .manifest()
+            .top_level_steps()
+            .iter()
+            .map(|s| &s.name)
+            .collect();
         assert_eq!(names, ["second"]);
 
         // The same address, after a step has been put in front of it, still
@@ -2804,7 +2809,12 @@ steps:
             path: vec!["steps".into(), named("first")],
         };
         let out = apply_edits(&moved, &[edit]).unwrap();
-        let names: Vec<_> = out.manifest().steps.iter().map(|s| &s.name).collect();
+        let names: Vec<_> = out
+            .manifest()
+            .top_level_steps()
+            .iter()
+            .map(|s| &s.name)
+            .collect();
         assert_eq!(names, ["zeroth", "second"]);
     }
 
@@ -2939,7 +2949,7 @@ steps:
         let out = apply_edits(SPEC, &[edit]).unwrap();
         let names: Vec<&str> = out
             .manifest()
-            .steps
+            .top_level_steps()
             .iter()
             .map(|s| s.name.as_str())
             .collect();
@@ -2970,9 +2980,9 @@ steps:
     fn step_names(text: &str) -> Vec<String> {
         Manifest::from_yaml_str(text)
             .unwrap()
-            .steps
-            .into_iter()
-            .map(|step| step.name)
+            .top_level_steps()
+            .iter()
+            .map(|step| step.name.clone())
             .collect()
     }
 

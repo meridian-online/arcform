@@ -203,7 +203,7 @@ impl Protocol {
     fn step_sql(&self, name: &str) -> String {
         let manifest = self.manifest();
         let step = manifest
-            .steps
+            .top_level_steps()
             .iter()
             .find(|s| s.name == name)
             .unwrap_or_else(|| panic!("no step named `{name}`"));
@@ -213,7 +213,7 @@ impl Protocol {
     fn step_extensions(&self, name: &str) -> Vec<String> {
         let manifest = self.manifest();
         let step = manifest
-            .steps
+            .top_level_steps()
             .iter()
             .find(|s| s.name == name)
             .unwrap_or_else(|| panic!("no step named `{name}`"));
