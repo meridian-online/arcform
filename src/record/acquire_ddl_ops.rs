@@ -2110,7 +2110,7 @@ pub(super) const READ_FILE_OP: Operation = Operation {
 };
 
 /// The `parameters` schema of [`READ_FILE`]: one required string, `path`,
-/// annotated as a `path`. Closed to any other key, as [`hide_column_parameters`]
+/// annotated as a `path`. Closed to any other key, as [`hide_column_parameters`](super::column_ops::hide_column_parameters)
 /// is.
 ///
 /// The path is written as a single-quoted literal, so [`Operation::admit`]

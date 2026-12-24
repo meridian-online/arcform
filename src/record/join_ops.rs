@@ -504,7 +504,7 @@ const JOIN_KINDS: [&str; 7] = ["left", "inner", "right", "full", "semi", "anti",
 /// `left` by default; `using`, a list of at least one column name; `condition`,
 /// a SQL condition; and `prefix`. None is required, and which of `using` and
 /// `condition` a join takes is [`join_tables_checks`]' to hold. Closed to any
-/// other key, as [`hide_column_parameters`] is.
+/// other key, as [`hide_column_parameters`](super::column_ops::hide_column_parameters) is.
 ///
 /// Each item of `using` is a name, not SQL, written through [`column_ident`],
 /// and [`Operation::admit`] checks it as it checks a `column`. `condition` is

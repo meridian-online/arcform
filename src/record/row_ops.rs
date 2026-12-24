@@ -594,7 +594,7 @@ pub(super) fn sort_rows_sql(recording: &Recording) -> String {
 
 /// The `parameters` schema of [`SUMMARISE_ROWS`]: a required string,
 /// `aggregates`, and an optional one, `group_by`. Closed to any other key, as
-/// [`hide_column_parameters`] is.
+/// [`hide_column_parameters`](super::column_ops::hide_column_parameters) is.
 ///
 /// Both are SQL select lists, recorded as written, so `x-kind` marks each a
 /// `select-list` and [`Operation::admit`] holds it to one: DuckDB must read it, in
@@ -707,14 +707,14 @@ fn summarise_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>)
 
 /// The `parameters` schema of [`DEDUPE_ROWS`]: two optional strings, `key` and
 /// `order_by`, given together or not at all. Closed to any other key, as
-/// [`hide_column_parameters`] is.
+/// [`hide_column_parameters`](super::column_ops::hide_column_parameters) is.
 ///
 /// `dependentRequired` says each needs the other, and [`Operation::admit`] holds
 /// the arguments to it. A key alone would keep an arbitrary row of each key, so
 /// the step's table could differ from one run to the next; an order alone would
 /// be a sort. `key` is SQL, recorded as written, so `x-kind` marks it a
 /// `partition` and [`Operation::admit`] holds it to one: DuckDB must read it, in
-/// the probe [`PARTITION`] writes, as the items of a select that reads no table.
+/// the probe [`PARTITION`](super::arguments::PARTITION) writes, as the items of a select that reads no table.
 /// `order_by` keeps [`sort_rows_parameters`]' annotation, an `order` with its
 /// `x-directions`, and is checked as that clause; [`dedupe_rows_checks`] then
 /// probes the two in the window the step writes.
@@ -786,7 +786,7 @@ fn dedupe_rows_window(key: &str, order_by: &str) -> String {
 /// Whether `key` and `order_by`, each already admitted on its own, read together
 /// as the one window the step writes: DuckDB must read
 /// `SELECT <window> AS __arc_probe`, the [`dedupe_rows_window`] of the two, as a
-/// bare select ([`bare_select`]) of one `WINDOW` item, the function `row_number`,
+/// bare select ([`bare_select`](super::arguments::bare_select)) of one `WINDOW` item, the function `row_number`,
 /// called [`SENTINEL`], over the window's default frame. An alias in the key,
 /// which `PARTITION BY` does not take, does not parse; an order that closes the
 /// window, `amount) = 1 OR (1`, leaves an item that is not the window; and one
@@ -855,7 +855,7 @@ pub(super) fn dedupe_rows_checks(
 /// The `parameters` schema of [`LIMIT_ROWS`]: two optional integers, `count`
 /// and `offset`, each at least `0` and at most the largest `BIGINT`, the type
 /// of DuckDB's `LIMIT` and `OFFSET`, and one optional string, `order_by`.
-/// Closed to any other key, as [`hide_column_parameters`] is.
+/// Closed to any other key, as [`hide_column_parameters`](super::column_ops::hide_column_parameters) is.
 ///
 /// At least one of `count` or `offset` must be given, held by
 /// [`limit_rows_checks`]. Both are JSON integers, and [`Operation::admit`]

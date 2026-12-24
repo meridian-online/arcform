@@ -540,7 +540,7 @@ pub(super) const CLUSTER_VALUES_OP: Operation = Operation {
 };
 
 /// The `parameters` schema of [`HIDE_COLUMN`]: one required string, `column`.
-/// Closed to any other key, as [`filter_rows_parameters`] is.
+/// Closed to any other key, as [`filter_rows_parameters`](super::row_ops::filter_rows_parameters) is.
 ///
 /// `column` is a name, not SQL: `x-kind` says so, and the step writes it through
 /// [`column_ident`], so a name holding a space, a `"` or a reserved word is
@@ -644,7 +644,7 @@ pub(super) fn rename_column_sql(recording: &Recording) -> String {
 /// [`column_ident`] as [`rename_column_parameters`]' names are. `expression` is
 /// SQL, recorded as written, so `x-kind` marks it an expression and
 /// [`Operation::admit`] holds it to one: DuckDB must read it, in the probe
-/// [`EXPRESSION`] writes, as one item of a select that reads no table.
+/// [`EXPRESSION`](super::arguments::EXPRESSION) writes, as one item of a select that reads no table.
 pub(super) fn derive_column_parameters() -> serde_json::Value {
     serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -704,7 +704,7 @@ pub(super) fn derive_column_sql(recording: &Recording) -> String {
 ///
 /// `column` is a name, not SQL, written through [`column_ident`]. `type` is SQL,
 /// recorded as written, so `x-kind` marks it a type and [`Operation::admit`]
-/// holds it to one: DuckDB must read it, in the probe [`TYPE`] writes, as the one
+/// holds it to one: DuckDB must read it, in the probe `TYPE` writes, as the one
 /// type of a `CAST`.
 fn cast_column_parameters() -> serde_json::Value {
     serde_json::json!({
@@ -756,7 +756,7 @@ fn cast_column_sql(recording: &Recording) -> String {
 /// `column` is a name, not SQL, written through [`column_ident`]. `value` is SQL,
 /// recorded as written, so `x-kind` marks it an expression and
 /// [`Operation::admit`] holds it to one, as it holds [`derive_column_parameters`]'
-/// `expression`: DuckDB must read it, in the probe [`EXPRESSION`] writes, as one
+/// `expression`: DuckDB must read it, in the probe [`EXPRESSION`](super::arguments::EXPRESSION) writes, as one
 /// item of a select that reads no table.
 pub(super) fn fill_nulls_parameters() -> serde_json::Value {
     serde_json::json!({

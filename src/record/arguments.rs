@@ -9,7 +9,7 @@ use super::*;
 
 /// Whether `node`, an item of DuckDB's tree, is a literal constant — a number,
 /// a string or `NULL` — which is the same value for every row it is written
-/// into. [`summarise_rows_checks`] and [`dedupe_rows_checks`] refuse one where it
+/// into. `summarise_rows_checks` and [`dedupe_rows_checks`](super::row_ops::dedupe_rows_checks) refuse one where it
 /// would group nothing or tie every row.
 pub(super) fn is_constant(node: &serde_json::Value) -> bool {
     node["class"] == "CONSTANT"
@@ -599,7 +599,7 @@ pub(super) fn one_statement(key: &str, clause: Clause, value: &str) -> Result<()
 /// nothing after it, which in the step would end the statement before the SQL
 /// the step writes after the value. A value with no such `;` does not parse with
 /// the select after it, and counts `0` there. [`probed`] asks it of each probed
-/// fragment after `SELECT `; [`dedupe_rows_checks`] and [`limit_rows_checks`] of
+/// fragment after `SELECT `; [`dedupe_rows_checks`](super::row_ops::dedupe_rows_checks) and `limit_rows_checks` of
 /// an order after `SELECT 1 ORDER BY `, before they probe it where the step
 /// writes it, so `amount desc;` is refused for its `;`.
 pub(super) fn ends_no_statement(opening: &str, noun: &str, key: &str, value: &str) -> Result<()> {
@@ -685,7 +685,7 @@ pub(super) const EXPRESSION: Probe = Probe {
 /// the sentinel item. A star would widen the list to every column of the table,
 /// and an `unnest` would change the number of rows the step groups or
 /// summarises, so each is refused. The number of items DuckDB reads between the
-/// probe's own two is the number [`summarise_rows_sql`] groups by.
+/// probe's own two is the number [`summarise_rows_sql`](super::row_ops::summarise_rows_sql) groups by.
 pub(super) const SELECT_LIST: Probe = Probe {
     noun: "select list",
     probe: |value| format!("SELECT 1, {value}, 1 AS {SENTINEL}"),
@@ -708,7 +708,7 @@ pub(super) const SELECT_LIST: Probe = Probe {
 /// written into does not parse in it, a clause such as `ORDER BY` is not a bare
 /// select, and a star or an `unnest` is refused as in a select list. An alias,
 /// which a select list takes and `PARTITION BY` does not, passes here and is
-/// refused by [`dedupe_rows_checks`], which probes the key in its window.
+/// refused by [`dedupe_rows_checks`](super::row_ops::dedupe_rows_checks), which probes the key in its window.
 pub(super) const PARTITION: Probe = Probe {
     noun: "partition key",
     ..SELECT_LIST

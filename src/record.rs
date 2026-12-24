@@ -811,14 +811,14 @@ pub(crate) struct Operation {
     recognised: Option<fn(&Statement) -> Option<Reading>>,
     /// A check of the arguments taken together, run by [`Operation::admit`] once
     /// each value has passed its own, or `None` when each value checked alone is
-    /// enough. It is for a gate no one value can be held to: [`DEDUPE_ROWS`]'
+    /// enough. It is for a gate no one value can be held to: [`DEDUPE_ROWS`](row_ops::DEDUPE_ROWS)'
     /// `key` and `order_by` are written into one window, and are probed there
-    /// together, and [`LIMIT_ROWS`]' `order_by` is followed by the step's
+    /// together, and [`LIMIT_ROWS`](row_ops::LIMIT_ROWS)' `order_by` is followed by the step's
     /// `LIMIT`, and is probed with it.
     checks: Option<Checks>,
     /// A check of the tables read taken together (with the admitted arguments),
     /// run by the record path once [`Operation::admit_reads`] has admitted them,
-    /// or `None` when each role admitted alone is enough. [`JOIN_TABLES`]
+    /// or `None` when each role admitted alone is enough. [`JOIN_TABLES`](join_ops::JOIN_TABLES)
     /// refuses one table in both its roles.
     reads_checks: Option<ReadsChecks>,
     /// What a person is told once the step is recorded, a sentence each, from
@@ -1183,8 +1183,8 @@ const CATALOGUE: &[Operation] = &[
 ];
 
 /// The [`DIRECTIONS`] an order offers, as an `x-directions` annotation lists them:
-/// each a word and its sign. [`sort_rows_parameters`] and
-/// [`dedupe_rows_parameters`] annotate their `order_by` with it.
+/// each a word and its sign. [`sort_rows_parameters`](row_ops::sort_rows_parameters) and
+/// [`dedupe_rows_parameters`](row_ops::dedupe_rows_parameters) annotate their `order_by` with it.
 fn directions() -> Vec<serde_json::Value> {
     DIRECTIONS
         .iter()
@@ -1263,7 +1263,7 @@ pub(crate) fn path_place(path: &str) -> PathPlace<'_> {
     PathPlace::Inside
 }
 
-/// What is said of a [`READ_FILE`] step once it is recorded: that its `path`
+/// What is said of a [`READ_FILE`](acquire_ddl_ops::READ_FILE) step once it is recorded: that its `path`
 /// is read live, when it is a URL of any scheme but `file` (see
 /// [`is_remote`](crate::asset_kind::is_remote)); or that it is outside the
 /// Protocol's folder, when it is absolute, opens with `~` or `file://` in any
@@ -2202,8 +2202,8 @@ impl Recorded {
 /// missing, one is not taken or one is of the wrong type; an argument given
 /// without the one it depends on; a number beyond its bounds; a condition or an
 /// order DuckDB's own parser reads as more than one statement, or cannot parse at
-/// all (see [`one_statement`]); a SQL fragment its probe refuses (see
-/// [`probed`]); what the operation's own `checks` refuse, such as a dedupe's key
+/// all (see [`one_statement`](arguments::one_statement)); a SQL fragment its probe refuses (see
+/// [`probed`](arguments::probed)); what the operation's own `checks` refuse, such as a dedupe's key
 /// and order that do not read as one window; reads the operation does not admit
 /// (see [`Operation::admit_reads`]), and what its own `reads_checks` refuse,
 /// such as a join of a table to itself; a table, in any role, that no step of the
@@ -4340,7 +4340,7 @@ fn query_of_step_table<'a>(name: &str, sql: &'a str) -> Option<&'a str> {
 /// reads only the count it returns. No extracted statement is prepared, bound or
 /// executed, so a condition carrying `DROP TABLE orders` after a `;` is counted,
 /// never run, by this check. A parse error and a statement count share one
-/// return, `usize`: [`one_statement`] admits only a `1` and refuses both a `0`
+/// return, `usize`: [`one_statement`](arguments::one_statement) admits only a `1` and refuses both a `0`
 /// and a count above one, with a distinct message for each, so the two need not
 /// be told apart by the type.
 pub(crate) fn duckdb_statement_count(sql: &str) -> usize {
