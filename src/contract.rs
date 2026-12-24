@@ -2048,6 +2048,36 @@ steps:
         assert_eq!(by_name["build/out"].kind, "directory");
     }
 
+    /// The graph names an asset in lower case, and the file on disk has the name the step
+    /// gives it. Only a disk that tells the two apart can show the difference.
+    #[test]
+    fn a_fetched_file_is_found_under_its_name_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: test\nsteps:\n  - name: get\n    op: http_fetch\n    with:\n      \
+             url: https://example.org/a\n      out: build/Prices.CSV\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let out = dir.path().join("build/Prices.CSV");
+        std::fs::create_dir(dir.path().join("build")).unwrap();
+        std::fs::write(&out, "a,b").unwrap();
+        let meta = FetchMeta {
+            url: "https://example.org/a".to_string(),
+            sha256: crate::state::content_hash(b"a,b"),
+            ..Default::default()
+        };
+        crate::ingress_meta::write(&out, &meta).unwrap();
+
+        let step = &manifest.top_level_steps()[0];
+        let entry = build_step(step, dir.path(), &graph, &manifest, &HashMap::new());
+        assert_eq!(entry.ingress_meta.map(|m| m.url), Some(meta.url));
+        let assets = build_assets(&manifest, dir.path(), &graph, None);
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].bytes, Some(3));
+        assert_eq!(assets[0].content_hash, Some(meta.sha256));
+    }
+
     /// `steps[i].packs` is additive under `b5/1`: written only for a step that ran with a
     /// pack, absent otherwise, and read back as empty from a record written without it.
     #[test]

@@ -355,7 +355,7 @@ fn a_transfer_that_misses_the_pin_is_refused() {
     );
     assert!(!artifact(dir.path()).exists(), "nothing lands");
     assert!(
-        !dir.path().join("build/artifact.part").exists(),
+        !dir.path().join("build/artifact.bin.part").exists(),
         "and no partial file is left to be read"
     );
 }
@@ -933,7 +933,7 @@ fn a_pinned_fetch_fails_on_304_when_cached_bytes_miss_the_pin_matching_empty_sto
             "{label}: no sidecar may be written"
         );
         assert!(
-            !dir.join("build/artifact.part").exists(),
+            !dir.join("build/artifact.bin.part").exists(),
             "{label}: no partial file may remain"
         );
     }
@@ -1176,4 +1176,26 @@ fn a_pinned_fetch_with_matching_bytes_on_disk_does_not_ask_the_origin() {
         0,
         "a pinned artifact already on disk must not ask the origin"
     );
+}
+
+// The record describes the bytes that were fetched. Once the file has been edited, its tag
+// is not sent, so the source's file comes back instead of a `304` that keeps the edit.
+#[cfg(feature = "http-fetch")]
+#[test]
+fn an_unpinned_fetch_replaces_a_file_edited_since_it_was_fetched() {
+    let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+    let url = server.url("/file");
+    let (_store, cache) = shared_cache();
+    for cache in [None, Some(&cache)] {
+        let dir = tempfile::tempdir().unwrap();
+        fetch_with(dir.path(), &url, cache, "").unwrap();
+        std::fs::write(artifact(dir.path()), "edited by hand").unwrap();
+        fetch_with(dir.path(), &url, cache, "").unwrap();
+        assert_eq!(
+            std::fs::read(artifact(dir.path())).unwrap(),
+            origin::PAYLOAD,
+            "with the shared cache: {}",
+            cache.is_some()
+        );
+    }
 }

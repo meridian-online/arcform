@@ -2738,6 +2738,29 @@ assets:
         );
     }
 
+    #[test]
+    fn a_time_limit_no_clock_can_hold_is_refused() {
+        let step_limit = |limit: &str| {
+            format!("name: p\nsteps:\n  - name: s\n    command: echo\n    timeout_sec: {limit}\n")
+        };
+        let run_limit = |limit: &str| {
+            format!("name: p\ntimeout_sec: {limit}\nsteps:\n  - name: s\n    command: echo\n")
+        };
+        for limit in ["-1", "-0.5", ".nan", ".inf", "-.inf", "1e30", "1.8e19"] {
+            for (yaml, place) in [
+                (step_limit(limit), "step 's': timeout_sec"),
+                (run_limit(limit), "invalid manifest: timeout_sec"),
+            ] {
+                let err = Manifest::from_yaml_str(&yaml).unwrap_err().to_string();
+                assert!(err.contains(place), "{limit}: {err}");
+            }
+        }
+        for limit in ["0", "0.5", "86400"] {
+            Manifest::from_yaml_str(&step_limit(limit)).unwrap();
+            Manifest::from_yaml_str(&run_limit(limit)).unwrap();
+        }
+    }
+
     const PIN: &str = "e097b5dfe9ba6de62b87791857cf7f173049f3dc3ec4ad5b32deeca0d3fddacc";
 
     #[test]
