@@ -546,11 +546,19 @@ BEFORE_COMMAND = re.compile(r"[A-Za-z_]\w*=.*|!|if|then|else|do|time|exec|env|co
 
 def cargo_test_commands(text):
     """The arguments of every `cargo test` the `run:` scripts of a workflow run,
-    each command of a line apart and its redirects left out. A line that names one
+    each command of a line apart and its redirects left out. One that only builds or
+    lists tests, and the text of a heredoc, run none. A line that names one
     and cannot be read is a Fault: passed over, it would go unchecked."""
     cmds = []
     for script in run_scripts(text):
+        heredoc = None  # the word that ends the one being read
         for line in re.sub(r"\\\n\s*", " ", script).splitlines():
+            if heredoc is not None:
+                if line.strip() == heredoc:
+                    heredoc = None
+                continue
+            if m := re.search(r"(?<!<)<<-?\s*(['\"]?)(\w+)\1", line):
+                heredoc = m[2]
             if "cargo test" not in line:
                 continue
             lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
@@ -574,7 +582,7 @@ def cargo_test_commands(text):
             for words in commands:
                 while words and BEFORE_COMMAND.fullmatch(words[0]):
                     words = words[1:]
-                if words[:2] == ["cargo", "test"]:
+                if words[:2] == ["cargo", "test"] and not {"--list", "--no-run"} & set(words):
                     cmds.append(words[2:])
     return cmds
 

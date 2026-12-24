@@ -1,7 +1,8 @@
 //! Helpers shared by the integration tests that drive the real `arc` binary.
 //!
-//! A subdirectory under `tests/`, which each test target that starts `arc` declares as a
-//! module; the files of `tests/` reach it with `use crate::common;`.
+//! A subdirectory under `tests/`. The roots `cli.rs`, `tools.rs` and `live_services.rs`
+//! declare it, and the files `cli.rs` and `tools.rs` name reach it with
+//! `use crate::common;`.
 
 use std::path::Path;
 use std::process::Command;

@@ -268,6 +268,16 @@ for name, command, want, text in (
 code, out = grouped("--test tools common::", **{"DOTgithub__workflows__more.yml":
                     "jobs:\n  a:\n    steps:\n      - name: cargo test --test tools -- --include-ignored\n        run: true\n"})
 expect("a step's name covers nothing", code, out, 1, "uv_operator::a_uv_step_runs")
+for name, script in (
+        ("a command that only lists tests covers none", "cargo test --test tools -- --list --ignored"),
+        ("a command that only builds tests covers none", "cargo test --no-run --test tools -- --ignored"),
+        ("a heredoc's text covers none",
+         "cat <<'EOF' >> log\n          cargo test --test tools -- --ignored\n          EOF")):
+    code, out = grouped("--test tools common::", **{"DOTgithub__workflows__more.yml": MORE + "|\n          " + script + "\n"})
+    expect(name, code, out, 1, "uv_operator::a_uv_step_runs")
+code, out = run(**{"DOTgithub__workflows__more.yml": MORE + "|\n          cat <<EOF\n          text\n          EOF\n"
+                   "          cargo test --lib enginee\n"})
+expect("a command after a heredoc is read", code, out, 1, "the filter enginee")
 AT_PATH = {"tests__tools.rs": GROUPED["tests__tools.rs"] + '#[path = "elsewhere/real.rs"]\nmod named;\n',
            "tests__elsewhere__real.rs": PLAIN}
 code, out = grouped(**AT_PATH)
