@@ -4823,6 +4823,16 @@ fn a_column_named_as_a_step_names_its_own_fails_the_run_and_can_be_renamed() {
             &["column=tags", "method=one_hot", "include_null=true"],
             "__arc_null",
         ),
+        (
+            "encode-column",
+            &["column=tags", "method=one_hot", "include_null=true"],
+            "__arc_null_flag",
+        ),
+        (
+            "encode-column",
+            &["column=tags", "method=one_hot"],
+            "__arc_key",
+        ),
         ("unpivot-table", &["columns=tags"], "__arc_unpivot_name"),
         (
             "map-schema",
