@@ -26,7 +26,7 @@ use extension_scan::query_farm_setup_sql;
 pub(crate) use extension_scan::{
     ExtensionRecheck, Origin, PreparedSql, ProtocolSql, RUNS_SQL, Tok, VETTED_EXTENSIONS_DOC,
     check_extension_installs, check_extension_installs_with_secrets, cli_batches_mapped,
-    protocol_sql, strip_unicode_spaces, strip_unicode_spaces_copies,
+    is_tag_byte, protocol_sql, strip_unicode_spaces, strip_unicode_spaces_copies,
 };
 
 /// Information about the detected engine, returned by preflight.

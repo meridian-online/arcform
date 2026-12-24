@@ -4276,22 +4276,48 @@ pub(crate) fn check_secrets(
     )
 }
 
-/// Strip `--` line comments and `/* ... */` block comments from SQL while keeping single-
-/// and double-quoted literals intact, so a comment naming `ARC_PARAM_*` does not make a
-/// step depend on that parameter.
+/// Strip `--` line comments and `/* ... */` block comments from SQL while keeping quoted
+/// names and strings intact, dollar-quoted (`$$...$$`, `$tag$...$tag$`) and escape
+/// (`E'...'`) strings included, so a comment naming `ARC_PARAM_*` does not make a step
+/// depend on that parameter and a comment marker inside a string hides nothing after it.
 fn strip_sql_comments(sql: &str) -> String {
     let bytes = sql.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
+    // Whether the quote at `i` follows the `E` of an escape string.
+    let mut escapes = false;
     while i < bytes.len() {
+        let backslash_escapes = std::mem::take(&mut escapes);
         match bytes[i] {
+            // A name or a keyword, read whole: a `$` inside one opens no string.
+            b if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 => {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric()
+                        || matches!(bytes[i], b'_' | b'$')
+                        || bytes[i] >= 0x80)
+                {
+                    i += 1;
+                }
+                let word = &bytes[start..i];
+                out.extend_from_slice(word);
+                escapes = word.eq_ignore_ascii_case(b"e") && bytes.get(i) == Some(&b'\'');
+            }
+            b'$' => {
+                let end = crate::introspect::skip_dollar_quote(bytes, i).unwrap_or(i + 1);
+                out.extend_from_slice(&bytes[i..end]);
+                i = end;
+            }
             b'\'' | b'"' => {
                 let quote = bytes[i];
                 out.push(quote);
                 i += 1;
                 while i < bytes.len() {
                     out.push(bytes[i]);
-                    if bytes[i] == quote {
+                    if backslash_escapes && bytes[i] == b'\\' {
+                        out.extend(bytes.get(i + 1));
+                        i += 2;
+                    } else if bytes[i] == quote {
                         i += 1;
                         if i < bytes.len() && bytes[i] == quote {
                             out.push(bytes[i]);

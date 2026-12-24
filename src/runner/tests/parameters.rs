@@ -515,6 +515,81 @@ FROM t -- trailing comment without newline";
 }
 
 #[test]
+fn test_param_strip_sql_comments_reads_strings_as_duckdb_does() {
+    // Each comment marker is inside a string, so the parameter after it is read.
+    for sql in [
+        "SELECT $$--$$ AS l, getenv('ARC_PARAM_YEAR')",
+        "SELECT $$/*$$ AS l, getenv('ARC_PARAM_YEAR')",
+        "SELECT $$it's -- $$ AS l, getenv('ARC_PARAM_YEAR')",
+        "SELECT $t1$ $$ /* $t1$ AS l, getenv('ARC_PARAM_YEAR')",
+        "SELECT $é$--$é$ AS l, getenv('ARC_PARAM_YEAR')",
+        "SELECT E'\\' --' AS l, getenv('ARC_PARAM_YEAR')",
+        "SELECT e'\\' /*' AS l, getenv('ARC_PARAM_YEAR')",
+    ] {
+        assert_eq!(strip_sql_comments(sql), sql);
+    }
+
+    // A `$` inside a name or a numbered parameter opens no string, and a backslash
+    // escapes nothing in a plain string, so each of these comments is a comment.
+    for sql in [
+        "SELECT 1 AS a$$ -- $$ ARC_PARAM_YEAR",
+        "SELECT 1 AS a1$b$ /* $b$ ARC_PARAM_YEAR */",
+        "SELECT $1 -- $1 ARC_PARAM_YEAR",
+        "SELECT '\\' -- ' ARC_PARAM_YEAR",
+        "SELECT $$a$$ -- ARC_PARAM_YEAR",
+    ] {
+        let stripped = strip_sql_comments(sql);
+        assert!(!stripped.contains("ARC_PARAM_YEAR"), "{sql}: {stripped}");
+    }
+
+    // A string left open runs to the end.
+    let open = "SELECT $$ -- ARC_PARAM_YEAR";
+    assert_eq!(strip_sql_comments(open), open);
+}
+
+#[test]
+fn test_param_after_a_dollar_quoted_comment_marker_makes_its_step_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = r#"
+name: test
+params:
+  year:
+    default: "2026"
+steps:
+  - name: label
+    sql: models/label.sql
+"#;
+    setup_project(
+        dir.path(),
+        yaml,
+        &[(
+            "models/label.sql",
+            "CREATE TABLE labelled AS SELECT $$--$$ AS label, getenv('ARC_PARAM_YEAR') AS yr;\n",
+        )],
+    );
+    let state = MockStateBackend::new();
+    let sql_calls = |params: &[(String, String)]| {
+        let engine = MockEngine::new();
+        run_with_params(dir.path(), &engine, &state, false, params).unwrap();
+        let calls = engine.calls.borrow();
+        calls
+            .iter()
+            .filter(|c| matches!(c, MockCall::Sql { .. }))
+            .count()
+    };
+    let cli_2028 = [("year".to_string(), "2028".to_string())];
+
+    assert_eq!(sql_calls(&[]), 1);
+    assert_eq!(sql_calls(&[]), 0);
+    assert_eq!(
+        sql_calls(&cli_2028),
+        1,
+        "a changed parameter reruns its step"
+    );
+    assert_eq!(sql_calls(&cli_2028), 0);
+}
+
+#[test]
 fn test_param_contains_ident_respects_identifier_boundaries() {
     assert!(contains_ident("ARC_PARAM_YEAR", "ARC_PARAM_YEAR"));
     assert!(contains_ident("getenv('ARC_PARAM_YEAR')", "ARC_PARAM_YEAR"));

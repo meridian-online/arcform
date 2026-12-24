@@ -1706,11 +1706,11 @@ fn skip_block_comment(bytes: &[u8], open: usize) -> usize {
 /// If a `$tag$` dollar-quote opens at `open`, return the index just past the matching
 /// `$tag$` close (or the input end if unterminated). Returns `None` if `open` is not a
 /// valid dollar-quote opener, so the caller treats `$` as an ordinary byte.
-fn skip_dollar_quote(bytes: &[u8], open: usize) -> Option<usize> {
+pub(crate) fn skip_dollar_quote(bytes: &[u8], open: usize) -> Option<usize> {
     let n = bytes.len();
-    // Tag runs from just after the opening `$` to the next `$`; tags are [A-Za-z0-9_]*.
+    // The tag runs from just after the opening `$` to the next `$`.
     let mut j = open + 1;
-    while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+    while j < n && crate::engine::is_tag_byte(bytes[j], j == open + 1) {
         j += 1;
     }
     if j >= n || bytes[j] != b'$' {
