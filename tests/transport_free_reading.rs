@@ -53,7 +53,7 @@ steps:
 #[test]
 fn a_manifest_naming_every_transport_operator_loads() {
     let manifest = Manifest::from_yaml_str(MANIFEST).expect("the manifest loads in any build");
-    assert_eq!(manifest.steps.len(), 5);
+    assert_eq!(manifest.top_level_steps().len(), 5);
 }
 
 #[test]

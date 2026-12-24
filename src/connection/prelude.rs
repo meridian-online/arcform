@@ -454,13 +454,12 @@ fn implicit_engine_connection(
     env: &HashMap<String, String>,
 ) -> Option<(Connection, Option<String>)> {
     let kind =
-        manifest
-            .steps
-            .iter()
-            .find_map(|step| match resolved_step_connection(manifest, step) {
+        manifest.top_level_steps().iter().find_map(|step| {
+            match resolved_step_connection(manifest, step) {
                 Some((IMPLICIT_ENGINE_ALIAS, kind)) => Some(kind),
                 _ => None,
-            })?;
+            }
+        })?;
     let var = |name: &str| env.get(name).cloned();
     let mut conn = Connection {
         r#type: kind,
@@ -1567,11 +1566,11 @@ steps:
         let yaml = "name: shop\nengine: postgres\nsteps:\n  - name: a\n    sql: a.sql\n  - name: c\n    check: c.sql\n    risk: drift\n";
         let manifest = load(yaml).expect("loads");
         assert_eq!(
-            resolved_step_connection(&manifest, &manifest.steps[0]),
+            resolved_step_connection(&manifest, &manifest.top_level_steps()[0]),
             Some((IMPLICIT_ENGINE_ALIAS, ConnectionType::Postgres))
         );
         assert_eq!(
-            resolved_step_connection(&manifest, &manifest.steps[1]),
+            resolved_step_connection(&manifest, &manifest.top_level_steps()[1]),
             None,
             "a check runs on the local DuckDB database"
         );
@@ -1620,7 +1619,7 @@ steps:
 ";
         let manifest = load(explicit).expect("loads");
         assert_eq!(
-            resolved_step_connection(&manifest, &manifest.steps[0]),
+            resolved_step_connection(&manifest, &manifest.top_level_steps()[0]),
             Some(("prod", ConnectionType::Postgres))
         );
         let p = prelude(explicit, &[], &strict()).expect("builds");
@@ -1640,7 +1639,7 @@ steps:
 ";
         let manifest = load(named).expect("loads");
         assert_eq!(
-            resolved_step_connection(&manifest, &manifest.steps[0]),
+            resolved_step_connection(&manifest, &manifest.top_level_steps()[0]),
             Some(("postgres", ConnectionType::Postgres))
         );
         let p = prelude(named, &[], &strict()).expect("builds");
@@ -1649,7 +1648,7 @@ steps:
         // A DuckDB Protocol resolves no connection for an unnamed step.
         let manifest = load(HEAD).expect("loads");
         assert_eq!(
-            resolved_step_connection(&manifest, &manifest.steps[0]),
+            resolved_step_connection(&manifest, &manifest.top_level_steps()[0]),
             None
         );
         let p = prelude(HEAD, &[], &strict()).expect("builds");

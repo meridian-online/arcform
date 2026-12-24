@@ -377,7 +377,7 @@ fn example() -> Result<()> {
     // A spec on disk.
     let dir = std::path::Path::new("examples/almanac");
     let manifest = Manifest::load(dir)?;
-    println!("{} — {} steps", manifest.name, manifest.steps.len());
+    println!("{} — {} steps", manifest.name, manifest.top_level_steps().len());
 
     // Edit it through the write path: applied to the original bytes, validated
     // by the same loader, written atomically — or refused with a reason.

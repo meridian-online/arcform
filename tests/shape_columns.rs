@@ -112,7 +112,11 @@ impl Protocol {
     #[cfg(feature = "mcp")]
     fn model_of(&self, step: &str) -> String {
         let manifest = arcform::spec::Manifest::load(&self.dir).unwrap();
-        let found = manifest.steps.iter().find(|s| s.name == step).unwrap();
+        let found = manifest
+            .top_level_steps()
+            .iter()
+            .find(|s| s.name == step)
+            .unwrap();
         std::fs::read_to_string(self.dir.join(found.sql.as_deref().unwrap())).unwrap()
     }
 }

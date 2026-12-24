@@ -599,7 +599,7 @@ fn a_recorded_step_checkpoints_the_manifest_first() {
     };
     let (sql_rel, validated) = record_step_with_history(&dir, &step, &history).unwrap();
     assert!(dir.join(&sql_rel).exists());
-    assert_eq!(validated.manifest().steps.len(), 2);
+    assert_eq!(validated.manifest().top_level_steps().len(), 2);
 
     let entries = history.entries(&dir).unwrap();
     assert_eq!(entries[0].kind, HistoryKind::Checkpoint);

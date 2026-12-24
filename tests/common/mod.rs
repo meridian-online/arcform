@@ -234,3 +234,6 @@ pub fn finetype_cli_present_at(floor: semver::Version) -> bool {
     eprintln!("skipping: {why}");
     false
 }
+
+#[allow(dead_code)]
+pub mod blocks;
