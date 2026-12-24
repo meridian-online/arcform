@@ -74,6 +74,7 @@ use crate::words::Stage;
 
 mod acquire_ddl_ops;
 mod extension_ops;
+mod format_ops;
 mod model_ops;
 mod reader_ops;
 mod sink_ops;
@@ -1113,8 +1114,8 @@ pub(crate) struct Role {
     /// The role's name, unique among what the step reads, and among what it
     /// writes. An operator's is the `with:` key it is set under.
     pub(crate) name: &'static str,
-    /// What kind of thing fills it: `table`, `file`, `directory` or `pattern`,
-    /// the kinds of asset arc records; `column`; or `any`, for a role whose kind
+    /// What kind of thing fills it: `table`, `file`, `directory`, `pattern` or
+    /// `remote`, the kinds of asset arc records; `column`; or `any`, for a role whose kind
     /// each value decides by how its name is written.
     pub(crate) kind: &'static str,
     /// Whether it is filled by a list of values rather than by one.
@@ -2545,8 +2546,10 @@ const CATALOGUE: &[Operation] = &[
     acquire_ddl_ops::GENERATE_ROWS_OP,
     acquire_ddl_ops::MANAGE_DDL_OP,
     extension_ops::READ_COLUMNAR_OP,
+    extension_ops::READ_ELEMENTS_OP,
     extension_ops::PARSE_XML_OP,
     extension_ops::TOKENISE_TEXT_OP,
+    extension_ops::PARSE_ADDRESS_OP,
     sink_ops::WRITE_FILE_OP,
     sink_ops::WRITE_DELIMITED_OP,
     sink_ops::WRITE_JSON_OP,
@@ -2557,6 +2560,11 @@ const CATALOGUE: &[Operation] = &[
     reader_ops::READ_GOOGLE_SHEET_OP,
     reader_ops::READ_XML_OP,
     reader_ops::READ_HTML_TABLE_OP,
+    format_ops::WRITE_XLSX_OP,
+    format_ops::WRITE_XML_OP,
+    format_ops::WRITE_HTML_TABLE_OP,
+    format_ops::WRITE_FEED_OP,
+    format_ops::WRITE_MAP_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -8987,16 +8995,12 @@ pub(crate) fn path_place(path: &str) -> PathPlace<'_> {
 ///
 /// The live note names the fetch operators this build holds that reach the
 /// scheme: `http_fetch` for `http` and `https` in any case, and, in a build
-/// with the `opendal` feature, `opendal_fetch` for `http`, `https`, `s3`, `r2`,
-/// `gcs`, `gs`, `azblob`, `az` and `azure`, lower case, as it compares them.
-/// An opendal-only URL (`s3`, `r2`, `gcs`, `gs`, `azblob`, `az`, `azure`) in a
-/// build without the feature is told that a copy needs one with it; any other
-/// scheme, that no fetch arc holds reaches it.
+/// with the `opendal` feature, `opendal_fetch` for `http`, `https` and every scheme in
+/// [`STORE_SCHEMES`](crate::storage::STORE_SCHEMES), lower case, as it compares them.
+/// One of those in a build without the feature is told that a copy needs one with it;
+/// any other scheme, that no fetch arc holds reaches it.
 fn read_file_notes(arguments: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
-    const OPENDAL_ONLY_SCHEMES: &[&str] = &["s3", "r2", "gcs", "gs", "azblob", "az", "azure"];
-    const OPENDAL_SCHEMES: &[&str] = &[
-        "http", "https", "s3", "r2", "gcs", "gs", "azblob", "az", "azure",
-    ];
+    const OPENDAL_ONLY_SCHEMES: &[&str] = &crate::storage::STORE_SCHEMES;
     let path = arguments
         .get("path")
         .and_then(serde_json::Value::as_str)
@@ -9011,7 +9015,9 @@ fn read_file_notes(arguments: &serde_json::Map<String, serde_json::Value>) -> Ve
             {
                 fetches.push("`http_fetch`");
             }
-            if opendal && OPENDAL_SCHEMES.contains(&scheme) {
+            if opendal
+                && (OPENDAL_ONLY_SCHEMES.contains(&scheme) || matches!(scheme, "http" | "https"))
+            {
                 fetches.push("`opendal_fetch`");
             }
             let snapshot = if !fetches.is_empty() {
@@ -13986,7 +13992,7 @@ mod tests {
             }
         }
         assert_eq!(
-            seen, 132,
+            seen, 143,
             "the column arguments the catalogue holds changed"
         );
         let new_ones = |op: &str| -> Vec<String> {
@@ -14035,11 +14041,13 @@ mod tests {
         assert!(new_ones(acquire_ddl_ops::MANAGE_DDL).is_empty());
         assert!(new_ones(extension_ops::READ_COLUMNAR).is_empty());
         assert!(new_ones(reader_ops::READ_XML).is_empty());
+        assert!(new_ones(extension_ops::READ_ELEMENTS).is_empty());
         assert_eq!(new_ones(extension_ops::PARSE_XML), ["into"]);
         assert_eq!(
             new_ones(extension_ops::TOKENISE_TEXT),
             ["into", "position_column", "token_column"]
         );
+        assert!(new_ones(extension_ops::PARSE_ADDRESS).is_empty());
         assert!(new_ones(HIDE_COLUMN).is_empty());
         assert!(new_ones(FILL_ROWS).is_empty());
         assert!(new_ones(PATCH_ROWS).is_empty());
@@ -16683,6 +16691,8 @@ mod tests {
             ("azblob://c/k.csv", false, true, true),
             ("az://c/k.csv", false, true, true),
             ("azure://c/k.csv", false, true, true),
+            ("sftp://files.example/k.csv", false, true, true),
+            ("webhdfs://files.example/k.csv", false, true, true),
             ("HTTPS://x.org/a.csv", true, false, false),
             ("http://x.org/a.csv", true, true, false),
             ("hf://datasets/x", false, false, false),

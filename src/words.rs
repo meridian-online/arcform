@@ -635,10 +635,11 @@ mod tests {
     fn each_operation_declares_its_stage() {
         for op in crate::record::operations() {
             let expected = match op.long_name {
-                "read-file" | "read-delimited" | "read-columnar" | "list-files"
-                | "generate-rows" | "read-yaml" | "read-log" | "read-ods" | "read-google-sheet"
-                | "read-xml" | "read-html-table" => Stage::Connect,
-                "write-file" | "write-delimited" | "write-json" | "write-columnar" => {
+                "read-file" | "read-delimited" | "read-columnar" | "read-elements"
+                | "read-yaml" | "read-log" | "read-ods" | "read-google-sheet" | "read-xml"
+                | "read-html-table" | "list-files" | "generate-rows" => Stage::Connect,
+                "write-file" | "write-delimited" | "write-json" | "write-columnar"
+                | "write-xlsx" | "write-xml" | "write-html-table" | "write-feed" | "write-map" => {
                     Stage::Publish
                 }
                 "join-tables"
@@ -967,17 +968,24 @@ mod tests {
         let expected_operators = [
             ("http_fetch", Stage::Connect),
             ("opendal_fetch", Stage::Connect),
+            ("opendal_list", Stage::Connect),
+            ("opendal_put", Stage::Publish),
             ("dlt", Stage::Connect),
             ("archive_extract", Stage::Connect),
             ("statistics_read", Stage::Connect),
             ("pdf_read", Stage::Connect),
             ("evtx_read", Stage::Connect),
             ("uv", Stage::Shape),
+            ("bun", Stage::Shape),
+            ("uvr", Stage::Shape),
             ("finetype_validate", Stage::Shape),
             ("frictionless_validate", Stage::Shape),
             ("run_protocol", Stage::Shape),
             ("convert_charset", Stage::Shape),
             ("encrypt_column", Stage::Shape),
+            ("standardise_contact", Stage::Shape),
+            ("parse_international_address", Stage::Shape),
+            ("reconcile", Stage::Model),
             ("splink", Stage::Model),
             ("ydf", Stage::Model),
             ("umap_project", Stage::Model),
@@ -985,6 +993,9 @@ mod tests {
             ("parquet_export", Stage::Publish),
             ("ducklake_publish", Stage::Publish),
             ("datapackage_describe", Stage::Publish),
+            ("archive_create", Stage::Publish),
+            ("stata_write", Stage::Publish),
+            ("google_sheets_write", Stage::Publish),
         ];
         for (name, expected_stage) in expected_operators {
             let entry = of(name).unwrap_or_else(|| panic!("{name} missing from operations.json"));
@@ -1033,6 +1044,7 @@ mod tests {
             "VisiData",
             "WHATWG",
             "YDF",
+            "bun",
             "curl",
             "dbt",
             "dlt",
@@ -1040,6 +1052,7 @@ mod tests {
             "subtoken",
             "umap-learn",
             "uv",
+            "uvr",
         ];
         for words in operations() {
             assert!(

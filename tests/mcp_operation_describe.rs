@@ -311,6 +311,7 @@ fn called_with_each_operator_and_operation_it_returns_what_arc_operation_describ
                 "read-columnar",
                 "parse-xml",
                 "tokenise-text",
+                "parse-address",
                 "write-file",
                 "write-delimited",
                 "write-json",
@@ -321,6 +322,11 @@ fn called_with_each_operator_and_operation_it_returns_what_arc_operation_describ
                 "read-google-sheet",
                 "read-xml",
                 "read-html-table",
+                "write-xlsx",
+                "write-xml",
+                "write-html-table",
+                "write-feed",
+                "write-map",
             ]
             .map(String::from),
         )
@@ -357,6 +363,8 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "parquet_export",
         "http_fetch",
         "opendal_fetch",
+        "opendal_list",
+        "opendal_put",
         "archive_extract",
         "datapackage_describe",
         "finetype_validate",
@@ -367,6 +375,8 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "umap_project",
         "text_embed",
         "uv",
+        "bun",
+        "uvr",
         "ducklake_publish",
         "run_protocol",
         "convert_charset",
@@ -374,6 +384,12 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "statistics_read",
         "pdf_read",
         "evtx_read",
+        "standardise_contact",
+        "parse_international_address",
+        "reconcile",
+        "archive_create",
+        "stata_write",
+        "google_sheets_write",
     ];
     let expected: Vec<&str> = [
         "filter-rows",
@@ -432,8 +448,10 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "generate-rows",
         "manage-ddl",
         "read-columnar",
+        "read-elements",
         "parse-xml",
         "tokenise-text",
+        "parse-address",
         "write-file",
         "write-delimited",
         "write-json",
@@ -444,6 +462,11 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "read-google-sheet",
         "read-xml",
         "read-html-table",
+        "write-xlsx",
+        "write-xml",
+        "write-html-table",
+        "write-feed",
+        "write-map",
     ]
     .into_iter()
     .chain(expected_operators)

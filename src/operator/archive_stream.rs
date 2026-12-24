@@ -10,7 +10,10 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use super::{ExtractedMemberDate, fetch_failed, member_selected, safe_relative, write_member};
+use super::{
+    ExtractedMemberDate, fetch_failed, finish_member_sync, member_selected, safe_relative,
+    write_member,
+};
 use crate::error::Result;
 
 /// How an archive is packed, read from its content and not its name.
@@ -215,13 +218,15 @@ pub(super) fn extract(
 
     std::fs::create_dir_all(dest)
         .map_err(|e| fetch_failed(format!("archive_extract: mkdir {}: {}", dest.display(), e)))?;
+    let mut dirs = BTreeSet::from([dest.to_path_buf()]);
     each_member(path, packing, |member, content| {
         if !member_selected(&member.name, members, pattern) {
             return Ok(());
         }
         let rel = safe_relative(&member.name).expect("checked above");
-        write_member(content, &dest.join(rel), &member.name)
+        write_member(content, dest, &rel, &member.name, &mut dirs)
     })?;
+    finish_member_sync(&dirs);
     Ok(dates)
 }
 

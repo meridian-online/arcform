@@ -94,8 +94,10 @@ const LIST_FILES: &str = "list-files";
 const GENERATE_ROWS: &str = "generate-rows";
 const MANAGE_DDL: &str = "manage-ddl";
 const READ_COLUMNAR: &str = "read-columnar";
+const READ_ELEMENTS: &str = "read-elements";
 const PARSE_XML: &str = "parse-xml";
 const TOKENISE_TEXT: &str = "tokenise-text";
+const PARSE_ADDRESS: &str = "parse-address";
 const WRITE_FILE: &str = "write-file";
 const WRITE_DELIMITED: &str = "write-delimited";
 const WRITE_JSON: &str = "write-json";
@@ -106,11 +108,18 @@ const READ_ODS: &str = "read-ods";
 const READ_GOOGLE_SHEET: &str = "read-google-sheet";
 const READ_XML: &str = "read-xml";
 const READ_HTML_TABLE: &str = "read-html-table";
+const WRITE_XLSX: &str = "write-xlsx";
+const WRITE_XML: &str = "write-xml";
+const WRITE_HTML_TABLE: &str = "write-html-table";
+const WRITE_FEED: &str = "write-feed";
+const WRITE_MAP: &str = "write-map";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
-/// `lake_descriptor` and `opendal_fetch`.
-const OPERATORS: [&str; 23] = [
+/// `lake_descriptor`, `reconcile`, `google_sheets_write`, `stata_write`, `statistics_read`, `pdf_read`,
+/// `evtx_read` and the `opendal_*` operators,
+/// and `libpostal` only running `parse_international_address`.
+const OPERATORS: [&str; 33] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -122,18 +131,28 @@ const OPERATORS: [&str; 23] = [
     "umap_project",
     "text_embed",
     "uv",
+    "bun",
+    "uvr",
     "ducklake_publish",
     "http_fetch",
     "html_link_discover",
     "ducklake_write",
     "lake_descriptor",
     "opendal_fetch",
+    "opendal_list",
+    "opendal_put",
     "run_protocol",
     "convert_charset",
     "encrypt_column",
     "statistics_read",
     "pdf_read",
     "evtx_read",
+    "standardise_contact",
+    "parse_international_address",
+    "reconcile",
+    "archive_create",
+    "stata_write",
+    "google_sheets_write",
 ];
 
 /// Internal publishing/discovery operators that remain resolvable by exact name
@@ -142,10 +161,12 @@ const OPERATORS: [&str; 23] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 20] = [
+const EXPLORER_OPERATORS: [&str; 30] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
+    "opendal_list",
+    "opendal_put",
     "archive_extract",
     "datapackage_describe",
     "finetype_validate",
@@ -156,6 +177,8 @@ const EXPLORER_OPERATORS: [&str; 20] = [
     "umap_project",
     "text_embed",
     "uv",
+    "bun",
+    "uvr",
     "ducklake_publish",
     "run_protocol",
     "convert_charset",
@@ -163,6 +186,12 @@ const EXPLORER_OPERATORS: [&str; 20] = [
     "statistics_read",
     "pdf_read",
     "evtx_read",
+    "standardise_contact",
+    "parse_international_address",
+    "reconcile",
+    "archive_create",
+    "stata_write",
+    "google_sheets_write",
 ];
 
 /// Every operator this build holds: [`OPERATORS`].
@@ -447,8 +476,10 @@ fn list_prints_each_operation_with_a_sentence() {
         GENERATE_ROWS,
         MANAGE_DDL,
         READ_COLUMNAR,
+        READ_ELEMENTS,
         PARSE_XML,
         TOKENISE_TEXT,
+        PARSE_ADDRESS,
         WRITE_FILE,
         WRITE_DELIMITED,
         WRITE_JSON,
@@ -459,6 +490,11 @@ fn list_prints_each_operation_with_a_sentence() {
         READ_GOOGLE_SHEET,
         READ_XML,
         READ_HTML_TABLE,
+        WRITE_XLSX,
+        WRITE_XML,
+        WRITE_HTML_TABLE,
+        WRITE_FEED,
+        WRITE_MAP,
     ] {
         let line = line_opening_with(&text, op);
         assert!(
@@ -526,8 +562,10 @@ fn list_prints_each_operation_with_a_sentence() {
         GENERATE_ROWS,
         MANAGE_DDL,
         READ_COLUMNAR,
+        READ_ELEMENTS,
         PARSE_XML,
         TOKENISE_TEXT,
+        PARSE_ADDRESS,
         WRITE_FILE,
         WRITE_DELIMITED,
         WRITE_JSON,
@@ -538,6 +576,11 @@ fn list_prints_each_operation_with_a_sentence() {
         READ_GOOGLE_SHEET,
         READ_XML,
         READ_HTML_TABLE,
+        WRITE_XLSX,
+        WRITE_XML,
+        WRITE_HTML_TABLE,
+        WRITE_FEED,
+        WRITE_MAP,
     ] {
         let entry = entries
             .iter()
@@ -784,8 +827,10 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         GENERATE_ROWS,
         MANAGE_DDL,
         READ_COLUMNAR,
+        READ_ELEMENTS,
         PARSE_XML,
         TOKENISE_TEXT,
+        PARSE_ADDRESS,
         WRITE_FILE,
         WRITE_DELIMITED,
         WRITE_JSON,
@@ -796,6 +841,11 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         READ_GOOGLE_SHEET,
         READ_XML,
         READ_HTML_TABLE,
+        WRITE_XLSX,
+        WRITE_XML,
+        WRITE_HTML_TABLE,
+        WRITE_FEED,
+        WRITE_MAP,
     ]) {
         let out = arc(&["operation", "describe", op]);
         assert_eq!(
@@ -821,9 +871,16 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         } else if matches!(
             op,
             READ_COLUMNAR
+                | READ_ELEMENTS
                 | PARSE_XML
                 | TOKENISE_TEXT
+                | PARSE_ADDRESS
                 | WRITE_COLUMNAR
+                | WRITE_XLSX
+                | WRITE_XML
+                | WRITE_HTML_TABLE
+                | WRITE_FEED
+                | WRITE_MAP
                 | READ_YAML
                 | READ_ODS
                 | READ_GOOGLE_SHEET
@@ -1002,12 +1059,19 @@ fn describe_names_what_each_operators_step_reads_and_writes_by_role() {
 
 #[test]
 fn a_fetcher_reads_nothing_and_a_check_or_a_publish_writes_nothing() {
+    let http = arc_json(&["operation", "describe", "http_fetch"]);
+    assert_eq!(
+        roles(&http, "reads"),
+        [entry("body_file", "file", None)],
+        "`http_fetch` reads the file it sends as a request body, and nothing else:\n{http}"
+    );
+    assert_eq!(roles(&http, "writes"), [entry("out", "file", None)]);
     let fetchers = [
-        "http_fetch",
         "html_link_discover",
         "dlt",
         "lake_descriptor",
         "opendal_fetch",
+        "opendal_list",
     ];
     for op in fetchers {
         let description = arc_json(&["operation", "describe", op]);
@@ -1226,8 +1290,10 @@ fn list_prints_operations_and_explorer_facing_operators_only() {
         GENERATE_ROWS,
         MANAGE_DDL,
         READ_COLUMNAR,
+        READ_ELEMENTS,
         PARSE_XML,
         TOKENISE_TEXT,
+        PARSE_ADDRESS,
         WRITE_FILE,
         WRITE_DELIMITED,
         WRITE_JSON,
@@ -1238,6 +1304,11 @@ fn list_prints_operations_and_explorer_facing_operators_only() {
         READ_GOOGLE_SHEET,
         READ_XML,
         READ_HTML_TABLE,
+        WRITE_XLSX,
+        WRITE_XML,
+        WRITE_HTML_TABLE,
+        WRITE_FEED,
+        WRITE_MAP,
     ]
     .into_iter()
     .chain(EXPLORER_OPERATORS)

@@ -24,6 +24,7 @@
 //! Written by `http_fetch`, read by the `fresh` precondition — hence its own module.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -76,10 +77,10 @@ pub fn read(out: &Path) -> Option<FetchMeta> {
     serde_yaml::from_str(&s).ok()
 }
 
-/// Write the sidecar for `out`.
+/// Write the sidecar for `out`, replacing one already there and following no link.
 pub fn write(out: &Path, meta: &FetchMeta) -> std::io::Result<()> {
     let s = serde_yaml::to_string(meta).map_err(std::io::Error::other)?;
-    std::fs::write(meta_path(out), s)
+    crate::new_file::create_new_file(&meta_path(out))?.write_all(s.as_bytes())
 }
 
 /// Delete the sidecar for `out`, leaving the artifact itself alone. An already-absent

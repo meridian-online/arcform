@@ -187,8 +187,8 @@ fn random_unit() -> f64 {
 }
 
 /// Whether `step` receives its `step.secrets` as child-process environment variables
-/// (`command:` steps and `op: uv@1` steps — not SQL steps, whose `step.secrets` name
-/// top-level `manifest.secrets` entries).
+/// (`command:` steps, and `uv@1`, `bun@1` and `uvr@1` steps — not SQL steps, whose
+/// `step.secrets` name top-level `manifest.secrets` entries).
 fn step_uses_env_secrets(step: &crate::manifest::Step) -> bool {
     if step.secrets.is_empty() {
         return false;
@@ -196,13 +196,14 @@ fn step_uses_env_secrets(step: &crate::manifest::Step) -> bool {
     if step.command.is_some() {
         return true;
     }
-    step.op
-        .as_deref()
-        .is_some_and(|op_ref| operator::resolve(op_ref).is_ok_and(|op| op.name() == "uv"))
+    step.op.as_deref().is_some_and(|op_ref| {
+        operator::resolve(op_ref)
+            .is_ok_and(|op| operator::pinned_script::runs_a_carried_script(op.name()))
+    })
 }
 
 /// Build `base` extended with only the secret environment variables explicitly declared on
-/// a `command:` step, command hook, or `op: uv@1` step.
+/// a `command:` step, command hook, or `uv@1`, `bun@1` or `uvr@1` step.
 fn env_with_step_secrets(
     base: &HashMap<String, String>,
     step_secrets: &[String],
@@ -1690,22 +1691,9 @@ pub(crate) fn run_with_overrides_and_scrubber(
     )
     .map_err(|e| scrubber.scrub_error(e))?;
 
-    // Refuse before step 1 (and before downloading packs or running hooks) if any required
-    // secret for runnable steps, lifecycle hooks, or active connections is missing or empty.
-    if let Err(e) = crate::secrets::check_missing_secrets(
-        &manifest,
-        &staleness.stale,
-        publish,
-        &secret_resolver,
-    ) {
-        let _ = state.finish_run(&run_id, 0, "error", 0);
-        return Err(scrubber.scrub_error(e));
-    }
-
-    // Every pack a step that will run needs, present and checked before the first step:
-    // downloaded where the run may, refused by name where it may not. A step that is
-    // skipped needs none of its packs.
-    let pack_stale: std::collections::HashSet<String> = if overrides.no_publish {
+    // The steps this run will start: a stale step that publishes is left out of a run
+    // that may not publish, so it needs neither its secrets nor its packs.
+    let will_run: std::collections::HashSet<String> = if overrides.no_publish {
         manifest
             .steps
             .iter()
@@ -1715,7 +1703,20 @@ pub(crate) fn run_with_overrides_and_scrubber(
     } else {
         staleness.stale.clone()
     };
-    if let Err(e) = pack_plan.ensure(&pack_stale, assets) {
+
+    // Refuse before step 1 (and before downloading packs or running hooks) if any required
+    // secret for runnable steps, lifecycle hooks, or active connections is missing or empty.
+    if let Err(e) =
+        crate::secrets::check_missing_secrets(&manifest, &will_run, publish, &secret_resolver)
+    {
+        let _ = state.finish_run(&run_id, 0, "error", 0);
+        return Err(scrubber.scrub_error(e));
+    }
+
+    // Every pack a step that will run needs, present and checked before the first step:
+    // downloaded where the run may, refused by name where it may not. A step that is
+    // skipped needs none of its packs.
+    if let Err(e) = pack_plan.ensure(&will_run, assets) {
         let _ = state.finish_run(&run_id, 0, "error", 0);
         return Err(scrubber.scrub_error(e));
     }
@@ -2099,10 +2100,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                 // is accounted for in the pipeline budget). Re-probed per retry attempt
                 // so a retry never reuses an earlier attempt's validator.
                 let step_remote = if step_can_skip(step) {
-                    remote_freshness::step_remote_assets(
-                        asset_graph.steps.get(&step.name),
-                        &all_produced,
-                    )
+                    step_remote_assets(step, &asset_graph, &all_produced)
                 } else {
                     remote_freshness::StepRemoteAssets::None
                 };
@@ -2321,30 +2319,31 @@ pub(crate) fn run_with_overrides_and_scrubber(
                         .and_then(|op| Ok((op, pack_plan.resolved_for_step(&step.name)?)))
                         .and_then(|(op, packs)| {
                             let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
-                            let (step_env_owned, step_secrets) = if op.name() == "uv" {
-                                (
-                                    Some(env_with_step_secrets(
-                                        &env_map,
-                                        &step.secrets,
-                                        &secret_resolver,
-                                    )),
-                                    secret_resolver.resolve_step_secrets(
-                                        step.secrets.iter().map(String::as_str),
-                                    ),
-                                )
-                            } else {
-                                let reqs = op.required_secrets(&with)?;
-                                (
-                                    None,
-                                    secret_resolver.resolve_step_secrets(
-                                        reqs.iter().map(|r| r.env_var.as_str()),
-                                    ),
-                                )
-                            };
+                            let (step_env_owned, step_secrets) =
+                                if operator::pinned_script::runs_a_carried_script(op.name()) {
+                                    (
+                                        Some(env_with_step_secrets(
+                                            &env_map,
+                                            &step.secrets,
+                                            &secret_resolver,
+                                        )),
+                                        secret_resolver.resolve_step_secrets(
+                                            step.secrets.iter().map(String::as_str),
+                                        ),
+                                    )
+                                } else {
+                                    let reqs = op.required_secrets(&with)?;
+                                    (
+                                        None,
+                                        secret_resolver.resolve_step_secrets(
+                                            reqs.iter().map(|r| r.env_var.as_str()),
+                                        ),
+                                    )
+                                };
                             let op_env = step_env_owned.as_ref().unwrap_or(&env_map);
                             // The dotenv variables ride separately, for an operator
                             // that asks for a credential by name; `env` is the run's
-                            // own (plus declared `step.secrets` for `uv@1`), and
+                            // own (plus declared `step.secrets` for a carried script), and
                             // `strip_env` clears every other declared secret from child
                             // processes.
                             let ctx = operator::OpContext {
@@ -2712,13 +2711,11 @@ pub(crate) fn run_with_overrides_and_scrubber(
                             break;
                         }
                     }
-                    Err(Error::StepTimeout {
-                        step: timed_out_step,
-                    }) => {
+                    Err(Error::StepTimeout { .. }) => {
                         // A timed-out step counts as a failed attempt — retryable.
                         let retry = effective_retry.is_some_and(|p| p.retries(None, ""));
                         last_error = Some(Error::StepTimeout {
-                            step: timed_out_step,
+                            step: step.name.clone(),
                         });
                         if !retry {
                             break;
@@ -3981,8 +3978,8 @@ fn compute_staleness(
             }
         } else if let Some(env) = env {
             // AND: hash AND preconditions must both be fresh to skip.
-            // Pass a `command:` / `uv@1` step's own declared secrets into its preconditions
-            // while `strip_env` keeps every other declared secret stripped.
+            // Pass a `command:` or carried-script step's own declared secrets into its
+            // preconditions while `strip_env` keeps every other declared secret stripped.
             let step_env_owned = match secret_resolver {
                 Some(resolver) if step_uses_env_secrets(step) => {
                     Some(env_with_step_secrets(env, &step.secrets, resolver))
@@ -4341,8 +4338,8 @@ fn contains_ident(haystack: &str, needle: &str) -> bool {
 /// (consistent with [`command_config_hash`], a parameter read only inside an external
 /// script a precondition-gated command invokes is not detected unless named on the command
 /// line), and the serialised `with:` block for every `op:` step plus `with.script` for
-/// `op: uv@1` steps. Returns `None` if a source file (`sql:` file, or `op: uv@1`'s
-/// `with.script`) cannot be read, so callers fail closed toward staleness rather than
+/// `uv@1`, `bun@1` and `uvr@1` steps. Returns `None` if a source file (`sql:` file, or such a
+/// step's `with.script`) cannot be read, so callers fail closed toward staleness rather than
 /// treating an unreadable source as referencing no parameters.
 fn step_referenced_params(
     step: &crate::manifest::Step,
@@ -4366,7 +4363,10 @@ fn step_referenced_params(
         if let Ok(yaml) = serde_yaml::to_string(with) {
             texts.push(yaml);
         }
-        if op.split('@').next() == Some("uv")
+        if op
+            .split('@')
+            .next()
+            .is_some_and(operator::pinned_script::runs_a_carried_script)
             && let Some(script) = with.get("script").and_then(serde_yaml::Value::as_str)
         {
             let bytes = std::fs::read(dir.join(script.trim())).ok()?;
@@ -4992,7 +4992,7 @@ fn is_hash_stale(
                 return Ok(HashCheck::Stale); // Previously failed.
             }
 
-            let config_stale = if step.op.is_some() {
+            let config_stale = if let Some(op) = step.op.as_deref() {
                 // Op step — config hash (operator ref + serialized `with:` + extra config hash).
                 // `None` (`AlwaysStale`) forces unconditional staleness.
                 let hash = op_config_hash(step, source_dir);
@@ -5000,7 +5000,10 @@ fn is_hash_stale(
                 if let Some(cache) = op_config_hashes {
                     cache.insert(step.name.clone(), hash);
                 }
+                let with = step.with.as_ref().unwrap_or(&serde_yaml::Value::Null);
                 stale
+                    || operator::resolve(op)
+                        .is_ok_and(|o| o.stale_for_inputs(with, dir, &manifest.inputs))
             } else if step.command.is_some() {
                 // Command step — the command line itself. See `command_config_hash`
                 // for why the first run after this landed re-runs each one once.
@@ -5052,10 +5055,7 @@ fn is_hash_stale(
 
             // Config and local artifacts hold — now check any remote assets this step
             // reads or produces against their recorded validators.
-            let remote = remote_freshness::step_remote_assets(
-                asset_graph.steps.get(&step.name),
-                all_produced,
-            );
+            let remote = step_remote_assets(step, asset_graph, all_produced);
             match remote_freshness::check_step_remote_freshness(
                 &remote,
                 &prior_state.remote_state,
@@ -5097,6 +5097,32 @@ fn always_runs(step: &crate::manifest::Step) -> bool {
     step.op
         .as_deref()
         .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.always_runs_for(with)))
+}
+
+/// The remote assets that decide whether `step` is up to date, without the outputs of
+/// an operator whose addresses say nothing of what they hold
+/// (`Operator::outputs_have_validators`).
+fn step_remote_assets(
+    step: &crate::manifest::Step,
+    asset_graph: &AssetGraph,
+    all_produced: &std::collections::HashSet<String>,
+) -> remote_freshness::StepRemoteAssets {
+    use remote_freshness::StepRemoteAssets;
+
+    let remote =
+        remote_freshness::step_remote_assets(asset_graph.steps.get(&step.name), all_produced);
+    let blind = step
+        .op
+        .as_deref()
+        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| !o.outputs_have_validators()));
+    match remote {
+        StepRemoteAssets::Urls { reads, .. } if blind && reads.is_empty() => StepRemoteAssets::None,
+        StepRemoteAssets::Urls { reads, .. } if blind => StepRemoteAssets::Urls {
+            reads,
+            produces: Vec::new(),
+        },
+        remote => remote,
+    }
 }
 
 /// Whether `step` is a publishing operator (`Operator::publishes`).
@@ -5250,6 +5276,30 @@ fn hash_asset_on_disk(
         _ => resolve_local_asset_path(dir, raw, home, expand_tilde)
             .and_then(|full| std::fs::read(&full).ok())
             .map(|b| state::content_hash(&b)),
+    }
+}
+
+/// [`hash_asset_on_disk`] for the asset `step` knows as `name`, over the files the step
+/// uses: an operator that leaves out the hidden files a pattern of its own matches is not
+/// made stale by one.
+fn hash_asset_for_step(
+    step: &crate::manifest::Step,
+    name: &str,
+    dir: &Path,
+    raw: &str,
+    kind: AssetKind,
+    home: Option<&str>,
+    expand_tilde: bool,
+) -> Option<String> {
+    let skips_hidden = kind == AssetKind::Pattern
+        && step.op.as_deref().is_some_and(|op| {
+            let with = step.with.as_ref().unwrap_or(&serde_yaml::Value::Null);
+            operator::resolve(op).is_ok_and(|op| op.skips_hidden_matches(with, name))
+        });
+    if skips_hidden {
+        hash_pattern_files(dir, raw, home, expand_tilde, true)
+    } else {
+        hash_asset_on_disk(dir, raw, kind, home, expand_tilde)
     }
 }
 
@@ -5427,6 +5477,18 @@ fn hash_pattern_matches_with_home(
     home: Option<&str>,
     expand_tilde: bool,
 ) -> Option<String> {
+    hash_pattern_files(base, pattern, home, expand_tilde, false)
+}
+
+/// [`hash_pattern_matches_with_home`], over the files [`drop_hidden_matches`] keeps when
+/// `skip_hidden` is set.
+fn hash_pattern_files(
+    base: &Path,
+    pattern: &str,
+    home: Option<&str>,
+    expand_tilde: bool,
+    skip_hidden: bool,
+) -> Option<String> {
     // When `expand_tilde` is true (SQL and `command:` steps), a leading `~/` (or `~\`)
     // roots the walk at `home`; bare `~`, `~name`, or an unset/empty home returns `None`
     // so it is treated as unreadable rather than settling over an empty match set. An
@@ -5456,6 +5518,9 @@ fn hash_pattern_matches_with_home(
 
     let mut matches: Vec<PathBuf> = Vec::new();
     expand_pattern(&root, &components, &mut matches)?;
+    if skip_hidden {
+        drop_hidden_matches(&root, &components, &mut matches);
+    }
     matches.sort();
     matches.dedup();
 
@@ -5485,7 +5550,11 @@ fn hash_pattern_matches_with_home(
 ///
 /// `None` propagates the one thing that is not an answer: a directory that had to be
 /// enumerated and could not be read.
-fn expand_pattern(current: &Path, components: &[&str], out: &mut Vec<PathBuf>) -> Option<()> {
+pub(crate) fn expand_pattern(
+    current: &Path,
+    components: &[&str],
+    out: &mut Vec<PathBuf>,
+) -> Option<()> {
     let Some((head, rest)) = components.split_first() else {
         // Every component consumed. A directory is not a match: what is hashed is
         // files, and a directory that a pattern lands on is covered by whichever
@@ -5559,6 +5628,22 @@ fn expand_pattern(current: &Path, components: &[&str], out: &mut Vec<PathBuf>) -
         }
     }
     Some(())
+}
+
+/// Drop from `found`, which [`expand_pattern`] matched under `root`, each file that is
+/// hidden or in a hidden folder (its name starts with `.`), unless a component of the
+/// pattern starts with `.` itself.
+pub(crate) fn drop_hidden_matches(root: &Path, components: &[&str], found: &mut Vec<PathBuf>) {
+    if components.iter().any(|c| c.starts_with('.')) {
+        return;
+    }
+    found.retain(|path| {
+        !path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .iter()
+            .any(|part| part.to_string_lossy().starts_with('.'))
+    });
 }
 
 /// Whether one path component matches one glob component: `*` (any run of characters
@@ -5736,7 +5821,7 @@ fn produced_artifact_hash(
         let kind = step_assets
             .map(|a| declared_kind_of(a, name))
             .unwrap_or(AssetKind::File);
-        let digest = hash_asset_on_disk(dir, raw, kind, home.as_deref(), expand_tilde);
+        let digest = hash_asset_for_step(step, name, dir, raw, kind, home.as_deref(), expand_tilde);
         let Some(digest) = digest else {
             match unreadable {
                 Unreadable::WithholdsTheHash => return None,
@@ -5814,7 +5899,9 @@ fn upstream_input_hash(
                     .iter()
                     .find(|s| &s.name == *producer_name)
                     .is_some_and(step_expands_tilde);
-                let digest = hash_asset_on_disk(
+                let digest = hash_asset_for_step(
+                    step,
+                    read,
                     dir,
                     raw,
                     declared_kind_of(producer, read),
@@ -7163,6 +7250,53 @@ mod tests {
             .iter()
             .filter(|c| matches!(c, MockCall::Sql { .. }))
             .count()
+    }
+
+    /// A spreadsheet's address answers a sign-in page to anyone else, so asking it would
+    /// write an unchanged table again on every run.
+    #[test]
+    fn a_google_sheet_is_not_probed_for_changes_and_a_written_url_is() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nsteps:\n  - name: sheet\n    op: google_sheets_write@1\n    with:\n      \
+             input: totals\n      spreadsheet: abc\n      sheet: S\n      credentials_env: KEY\n  \
+             - name: copy\n    sql: copy.sql\n  \
+             - name: rated\n    op: google_sheets_write@1\n    \
+             depends_on: ['https://files.example.com/rates.csv']\n    with:\n      \
+             input: totals\n      spreadsheet: abc\n      sheet: R\n      credentials_env: KEY\n",
+            &[(
+                "copy.sql",
+                "COPY totals TO 'https://files.example.com/a.csv';",
+            )],
+        );
+        let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let produced = all_produced_assets(&graph);
+        let remote = |i: usize| step_remote_assets(&manifest.steps[i], &graph, &produced);
+        assert!(step_can_skip(&manifest.steps[0]));
+        assert_eq!(remote(0), remote_freshness::StepRemoteAssets::None);
+        assert_eq!(
+            remote(1),
+            remote_freshness::StepRemoteAssets::Urls {
+                reads: Vec::new(),
+                produces: vec!["https://files.example.com/a.csv".to_string()],
+            }
+        );
+        assert_eq!(
+            remote(2),
+            remote_freshness::StepRemoteAssets::Urls {
+                reads: vec!["https://files.example.com/rates.csv".to_string()],
+                produces: Vec::new(),
+            },
+            "a URL the step is told it depends on is still probed"
+        );
+        assert!(
+            produced
+                .iter()
+                .any(|name| name.contains("spreadsheets/d/abc")),
+            "the sheet stays in the graph: {produced:?}"
+        );
     }
 
     // A step reading a table on another database never skips: arc cannot ask that database
