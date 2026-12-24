@@ -297,6 +297,17 @@ pub trait Operator: Sync {
         self.always_runs()
     }
 
+    /// Whether a step whose hashes all match has to run again for what `inputs` arc linked
+    /// into the run's folder `dir`, which neither its `with:` nor its reads show.
+    fn stale_for_inputs(
+        &self,
+        _with: &Value,
+        _dir: &Path,
+        _inputs: &indexmap::IndexMap<String, crate::manifest::InputSpec>,
+    ) -> bool {
+        false
+    }
+
     /// Additional staleness digest beyond `op` and serialized `with:`, resolved against `source_dir`.
     fn extra_config_hash(&self, _with: &Value, _source_dir: &Path) -> ExtraConfigHash {
         ExtraConfigHash::None
@@ -1324,7 +1335,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 },
                 "candidates": {
                     "type": "string",
-                    "description": "Optional table (`table` or `schema.table`) every candidate is written to: `value`, `rank`, `id`, `name`, `description`, `types`, `score` and `service_match`."
+                    "description": "Optional table (`table` or `schema.table`) the best `limit` candidates for each value are written to: `value`, `rank`, `id`, `name`, `description`, `types`, `score` and `service_match`."
                 },
                 "type": {
                     "type": "string",
@@ -1334,7 +1345,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                     "type": "integer",
                     "minimum": 1,
                     "default": 5,
-                    "description": "Most candidates asked for each value."
+                    "description": "Most candidates kept for each value. At least two are asked for, so that a tie for the best is seen."
                 },
                 "batch_size": {
                     "type": "integer",
@@ -2855,7 +2866,7 @@ const DESCRIBED: &[Described] = &[
             role(
                 "candidates",
                 "table",
-                "The table every candidate is written to, ranked within its value.",
+                "The table the best `limit` candidates for each value are written to, ranked.",
             ),
         ],
         sources: &["service"],
@@ -8220,7 +8231,7 @@ fn stream_to_part(resp: ureq::Response, url: &str, out: &Path) -> Result<(PathBu
 
     let tmp = out.with_extension("part");
     let mut reader = resp.into_reader();
-    let mut file = std::fs::File::create(&tmp)
+    let mut file = crate::new_file::create_new_file(&tmp)
         .map_err(|e| fetch_failed(format!("http_fetch: create {}: {}", tmp.display(), e)))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
@@ -8831,7 +8842,7 @@ impl Operator for OpendalFetch {
             ctx,
         )?;
         let tmp = out.with_extension("part");
-        let mut file = std::fs::File::create(&tmp)
+        let mut file = crate::new_file::create_new_file(&tmp)
             .map_err(|e| fetch_failed(format!("opendal_fetch: write {}: {}", tmp.display(), e)))?;
         let read = store.read(path, &mut file);
         drop(file);
@@ -10408,13 +10419,15 @@ impl Operator for HtmlLinkDiscover {
         let mut tmp_os = out.clone().into_os_string();
         tmp_os.push(".part");
         let tmp = PathBuf::from(tmp_os);
-        std::fs::write(&tmp, payload.as_bytes()).map_err(|e| {
-            fetch_failed(format!(
-                "html_link_discover: write {}: {}",
-                tmp.display(),
-                e
-            ))
-        })?;
+        crate::new_file::create_new_file(&tmp)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, payload.as_bytes()))
+            .map_err(|e| {
+                fetch_failed(format!(
+                    "html_link_discover: write {}: {}",
+                    tmp.display(),
+                    e
+                ))
+            })?;
         std::fs::rename(&tmp, &out).map_err(|e| {
             fetch_failed(format!(
                 "html_link_discover: rename {}: {}",
@@ -11057,7 +11070,7 @@ fn extract_members_then<R: std::io::Read + std::io::Seek>(
         let mut tmp_os = target.clone().into_os_string();
         tmp_os.push(".part");
         let tmp = PathBuf::from(tmp_os);
-        let mut f = std::fs::File::create(&tmp).map_err(|e| {
+        let mut f = crate::new_file::create_new_file(&tmp).map_err(|e| {
             fetch_failed(format!("archive_extract: create {}: {}", tmp.display(), e))
         })?;
         std::io::copy(&mut entry, &mut f).map_err(|e| {
@@ -11102,7 +11115,7 @@ fn extract_members_then<R: std::io::Read + std::io::Seek>(
         let mut tmp_os = dates_path.as_os_str().to_os_string();
         tmp_os.push(".part");
         let tmp = PathBuf::from(tmp_os);
-        let mut f = std::fs::File::create(&tmp).map_err(|e| {
+        let mut f = crate::new_file::create_new_file(&tmp).map_err(|e| {
             fetch_failed(format!("archive_extract: create {}: {}", tmp.display(), e))
         })?;
         std::io::Write::write_all(&mut f, payload.as_bytes()).map_err(|e| {
@@ -19735,6 +19748,169 @@ out: build/records.jsonl
                 "{head}"
             );
         }
+    }
+
+    /// A file outside a Protocol's folder, with a link to it at each of `names` inside.
+    #[cfg(unix)]
+    struct PlantedLinks {
+        protocol: tempfile::TempDir,
+        outside: tempfile::TempDir,
+        names: Vec<&'static str>,
+    }
+
+    #[cfg(unix)]
+    impl PlantedLinks {
+        fn at(names: &[&'static str]) -> Self {
+            let planted = PlantedLinks {
+                protocol: tempfile::tempdir().unwrap(),
+                outside: tempfile::tempdir().unwrap(),
+                names: names.to_vec(),
+            };
+            std::fs::write(planted.kept(), "kept").unwrap();
+            for name in names {
+                let link = planted.dir().join(name);
+                std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(planted.kept(), link).unwrap();
+            }
+            planted
+        }
+
+        fn dir(&self) -> &Path {
+            self.protocol.path()
+        }
+
+        fn kept(&self) -> PathBuf {
+            self.outside.path().join("kept.txt")
+        }
+
+        /// The outside file is as it was, no link is left, and `out` is a plain file.
+        fn assert_not_followed(&self, out: &str) {
+            assert_eq!(std::fs::read_to_string(self.kept()).unwrap(), "kept");
+            for name in &self.names {
+                assert!(
+                    !self.dir().join(name).is_symlink(),
+                    "{name} is still a link"
+                );
+            }
+            let out = std::fs::symlink_metadata(self.dir().join(out)).unwrap();
+            assert!(out.is_file(), "{out:?}");
+        }
+    }
+
+    // A transfer writes `.part` and `.arcmeta` beside its artifact, and a second Protocol
+    // fetching the same URL writes both from the shared cache instead.
+    #[cfg(all(unix, feature = "http-fetch"))]
+    #[test]
+    fn http_fetch_follows_no_link_left_beside_its_output() {
+        let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+        let (_store, cache) = shared_cache();
+        for source in ["the origin", "the shared cache"] {
+            let served = server.bytes_served();
+            let planted = PlantedLinks::at(&["build/artifact.part", "build/artifact.bin.arcmeta"]);
+            fetch_with(planted.dir(), &server.url("/file"), Some(&cache), "").unwrap();
+            planted.assert_not_followed("build/artifact.bin");
+            assert_eq!(
+                std::fs::read(artifact(planted.dir())).unwrap(),
+                origin::PAYLOAD,
+                "from {source}"
+            );
+            assert!(crate::ingress_meta::read(&artifact(planted.dir())).is_some());
+            assert_eq!(
+                server.bytes_served() > served,
+                source == "the origin",
+                "from {source}"
+            );
+        }
+    }
+
+    #[cfg(all(unix, feature = "http-fetch"))]
+    #[test]
+    fn a_post_follows_no_link_left_beside_its_output() {
+        let (url, _requests) = answering(&reply("200 OK", "the price is 3"));
+        let planted = PlantedLinks::at(&["build/artifact.part", "build/artifact.bin.arcmeta"]);
+        fetch_with(planted.dir(), &url, None, "method: POST\nbody: ask").unwrap();
+        planted.assert_not_followed("build/artifact.bin");
+        assert_eq!(
+            std::fs::read_to_string(artifact(planted.dir())).unwrap(),
+            "the price is 3"
+        );
+    }
+
+    #[cfg(all(unix, feature = "http-fetch"))]
+    #[test]
+    fn html_link_discover_follows_no_link_left_beside_its_output() {
+        let server = origin::Origin::start(origin::Spec::default());
+        let planted = PlantedLinks::at(&["links.txt.part"]);
+        let env = HashMap::new();
+        let with: Value = serde_yaml::from_str(&format!(
+            "url: {}\npattern: x\nout: links.txt",
+            server.url("/blob")
+        ))
+        .unwrap();
+        HtmlLinkDiscover
+            .run(&with, &test_ctx(planted.dir(), &env))
+            .unwrap();
+        planted.assert_not_followed("links.txt");
+    }
+
+    // A folder at the `.part` name cannot be written, and renaming it would make it the output.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn html_link_discover_fails_when_its_part_file_cannot_be_written() {
+        let server = origin::Origin::start(origin::Spec::default());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("links.txt.part")).unwrap();
+        let env = HashMap::new();
+        let with: Value = serde_yaml::from_str(&format!(
+            "url: {}\npattern: x\nout: links.txt",
+            server.url("/blob")
+        ))
+        .unwrap();
+        let err = HtmlLinkDiscover
+            .run(&with, &test_ctx(dir.path(), &env))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("html_link_discover: write"), "{err}");
+        assert!(!dir.path().join("links.txt").exists());
+    }
+
+    #[cfg(all(unix, feature = "http-fetch", feature = "opendal"))]
+    #[test]
+    fn opendal_fetch_follows_no_link_left_beside_its_output() {
+        let server = origin::Origin::start(origin::Spec::default());
+        let planted = PlantedLinks::at(&["out.part"]);
+        let env = HashMap::new();
+        let with: Value =
+            serde_yaml::from_str(&format!("from: {}\nto: out.bin", server.url("/blob"))).unwrap();
+        OpendalFetch
+            .run(&with, &test_ctx(planted.dir(), &env))
+            .unwrap();
+        planted.assert_not_followed("out.bin");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_extract_follows_no_link_left_beside_its_outputs() {
+        let planted = PlantedLinks::at(&["out/a.csv.part", "out/dates.json.part"]);
+        std::fs::write(
+            planted.dir().join("a.zip"),
+            build_zip(&[("a.csv", b"new")], zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        let env = HashMap::new();
+        let with: Value = serde_yaml::from_str(
+            "archive: a.zip\nmembers: [a.csv]\ndest: out\ndates: out/dates.json",
+        )
+        .unwrap();
+        ArchiveExtract
+            .run(&with, &test_ctx(planted.dir(), &env))
+            .unwrap();
+        planted.assert_not_followed("out/a.csv");
+        planted.assert_not_followed("out/dates.json");
+        assert_eq!(
+            std::fs::read_to_string(planted.dir().join("out/a.csv")).unwrap(),
+            "new"
+        );
     }
 
     // ── the shared fetch cache ──────────────────────────────────────────────

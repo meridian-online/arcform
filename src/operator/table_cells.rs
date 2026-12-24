@@ -134,13 +134,8 @@ pub(crate) fn write_beside(
     let mut part = dest.as_os_str().to_os_string();
     part.push(".part");
     let part = PathBuf::from(part);
-    // A symbolic link left at this name would carry the write out of the Protocol's
-    // folder, so whatever is there goes, and the file is made new, which follows no link.
-    let _ = std::fs::remove_file(&part);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part)
+    // Made new, so a symbolic link left at this name is not followed.
+    crate::new_file::create_new_file(&part)
         .map_err(|e| failed(op, format!("make {}: {e}", part.display())))?;
     let done = write(&part).and_then(|()| {
         std::fs::rename(&part, dest)
