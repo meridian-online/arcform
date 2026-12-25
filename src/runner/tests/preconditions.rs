@@ -353,7 +353,7 @@ steps:
     let err = run(dir.path(), &engine, &state, false).unwrap_err();
     assert!(err.to_string().contains("not_installed"), "{err}");
 
-    let conn = duckdb::Connection::open(&db).unwrap();
+    let conn = crate::scratch_duckdb::open(&db).unwrap();
     let runs: Vec<(Option<String>, Option<i64>, bool)> = conn
         .prepare("SELECT outcome, steps_executed, finished_at IS NOT NULL FROM _arcform_runs")
         .unwrap()

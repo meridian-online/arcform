@@ -285,6 +285,10 @@ fn test_v02_dependency_order_blocks_execution() {
         "a refused step order left a run: {:?}",
         state.runs.borrow()
     );
+    assert!(
+        !*state.init_called.borrow(),
+        "the refused run set up its state"
+    );
 }
 
 // v0.1-style manifest (no assets) runs identically.

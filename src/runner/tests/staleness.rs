@@ -339,6 +339,10 @@ fn test_produces_case_collision_refused_at_load() {
         "a refused manifest left a run: {:?}",
         state.runs.borrow()
     );
+    assert!(
+        !*state.init_called.borrow(),
+        "the refused run set up its state"
+    );
 }
 
 // The exemption path, in the one shape the two collision tests around it leave
