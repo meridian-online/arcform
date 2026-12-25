@@ -24,7 +24,7 @@ use std::time::Duration;
 use serde_yaml::Value;
 
 use crate::engine::StepOutput;
-use crate::error::{Error, Result};
+use crate::error::{Answer, Error, Result};
 
 mod archive_create;
 mod archive_extract;
@@ -33,6 +33,7 @@ pub(crate) mod bound;
 mod column_transform;
 mod convert_charset;
 mod datapackage_describe;
+mod describe_write;
 pub(crate) mod descriptor_check;
 mod dlt;
 mod ducklake_publish;
@@ -394,6 +395,12 @@ pub trait Operator: Sync {
         false
     }
 
+    /// Whether the operator says what its source answered when that was a refusal, as an
+    /// [`Error::SourceAnswered`]. A list's `not_found` needs a step whose operator does.
+    fn reports_answer(&self) -> bool {
+        false
+    }
+
     /// The cargo feature this build leaves out that the operator needs to run, or
     /// `None` when this build can run it. An operator is in the [`catalog`] in every
     /// build, so its step validates and is described either way; only `run` needs
@@ -442,6 +449,7 @@ static OPENDAL_PUT: opendal_put::OpendalPut = opendal_put::OpendalPut;
 static RUN_PROTOCOL: run_protocol::RunProtocol = run_protocol::RunProtocol;
 static CONVERT_CHARSET: convert_charset::ConvertCharset = convert_charset::ConvertCharset;
 static ENCRYPT_COLUMN: encrypt_column::EncryptColumn = encrypt_column::EncryptColumn;
+static DESCRIBE_WRITE: describe_write::DescribeWrite = describe_write::DescribeWrite;
 static STATISTICS_READ: statistics_read::StatisticsRead = statistics_read::StatisticsRead;
 static PDF_READ: pdf_read::PdfRead = pdf_read::PdfRead;
 static EVTX_READ: evtx_read::EvtxRead = evtx_read::EvtxRead;
@@ -491,6 +499,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &RUN_PROTOCOL,
         &CONVERT_CHARSET,
         &ENCRYPT_COLUMN,
+        &DESCRIBE_WRITE,
         &STATISTICS_READ,
         &PDF_READ,
         &EVTX_READ,
@@ -746,6 +755,7 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         | "reconcile" => Some("model"),
         "parquet_export"
         | "datapackage_describe"
+        | "describe_write"
         | "finetype_validate"
         | "frictionless_validate"
         | "ducklake_write"
@@ -1364,6 +1374,16 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 }
             }),
             &["input", "output", "column"],
+        ),
+        "describe_write" => object(
+            json!({
+                "input": { "type": "string", "description": "The table or view `dictionary` and `schema` describe: a bare name, or schema.table. Needed with either." },
+                "dictionary": { "type": "string", "pattern": "\\.(csv|json|md)$", "description": "The data dictionary to write: each column's name, storage type, FineType label and description. The file's ending picks CSV (`.csv`), JSON (`.json`) or a Markdown table (`.md`)." },
+                "schema": { "type": "string", "pattern": "\\.json$", "description": "The JSON Schema to write, from FineType's profile of the table. The step checks it against every row; where a column's values break the rules of the type FineType gave it, those rules are left out and the step warns." },
+                "lineage": { "type": "string", "pattern": "\\.json$", "description": "The Protocol's lineage to write, in JSON: the tables and files each step reads and makes, as `arc protocol read` reports them." },
+                "descriptions": { "type": "object", "additionalProperties": { "type": "string" }, "description": "The dictionary's description of each column named. A column left out takes the comment set on it in the database, else FineType's description of its type." }
+            }),
+            &[],
         ),
         "encrypt_column" => object(
             json!({
@@ -3053,6 +3073,49 @@ const DESCRIBED: &[Described] = &[
         sources: &[],
     },
     Described {
+        name: "describe_write",
+        stage: crate::words::Stage::Publish,
+        explorer_facing: true,
+        summary: "Writes a table's data dictionary and JSON Schema, its columns typed by FineType, and the Protocol's lineage.",
+        wraps: &[Wraps {
+            id: "finetype",
+            name: "FineType",
+            url: "https://github.com/meridian-online/finetype",
+            use_: "Its `finetype profile` command types each column and writes the schema, its taxonomy describes each type, and its DuckDB extension checks the schema against the table.",
+        }],
+        example: r#"- name: describe
+  op: describe_write@1
+  with:
+    input: breweries
+    dictionary: docs/breweries.md
+    schema: schemas/breweries.json
+    lineage: docs/lineage.json
+"#,
+        reads: &[role(
+            "input",
+            "table",
+            "The table or view the dictionary and the schema describe.",
+        )],
+        writes: &[
+            role(
+                "dictionary",
+                "file",
+                "The data dictionary, as CSV, JSON or Markdown by the file's ending.",
+            ),
+            role(
+                "schema",
+                "file",
+                "The JSON Schema every row of the table passes.",
+            ),
+            role(
+                "lineage",
+                "file",
+                "The tables and files each step of the Protocol reads and makes, in JSON.",
+            ),
+        ],
+        sources: &[],
+    },
+    Described {
         name: "statistics_read",
         stage: crate::words::Stage::Connect,
         explorer_facing: true,
@@ -3735,6 +3798,25 @@ pub(crate) fn remote_sources_for(op_ref: &str, with: Option<&Value>) -> Vec<Stri
 /// themselves. Verified against DuckDB 1.5.4 for `\`, LF and `"`.
 pub(crate) fn sql_string_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
+}
+
+/// The failure of a fetch whose source answered `answer` and sent no file.
+fn source_answered(answer: Answer, message: String) -> Error {
+    Error::SourceAnswered {
+        step: String::new(), // runner overwrites with the step name
+        answer,
+        message,
+    }
+}
+
+/// Best-effort wall-clock stamp on a sidecar: when bytes were fetched, for the record,
+/// and when a source was asked, for `modified_after`.
+#[cfg(any(feature = "http-fetch", feature = "opendal"))]
+fn now_unix() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
 }
 
 /// Map any fetch/IO failure to the retryable `StepFailed` so the engine's

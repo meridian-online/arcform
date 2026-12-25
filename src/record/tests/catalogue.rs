@@ -263,6 +263,24 @@ fn every_description_names_each_role_once_in_the_one_shape() {
     }
 }
 
+/// A step is recorded from its tables and arguments alone, so no caller has to
+/// name the column it asked from.
+#[test]
+fn a_column_an_operation_is_asked_from_is_never_required() {
+    let mut columns = 0;
+    for op in operations() {
+        for role in op.reads.iter().filter(|role| role.kind == "column") {
+            columns += 1;
+            assert!(
+                !role.required,
+                "`{}` requires its `{}` role",
+                op.long_name, role.name
+            );
+        }
+    }
+    assert!(columns > 0, "no operation reads a column");
+}
+
 // One lookup answers for both catalogues, so a name held in both would be
 // answered as the operation and the operator would never be described.
 #[test]

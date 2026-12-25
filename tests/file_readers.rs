@@ -938,6 +938,98 @@ fn read_xml_gives_a_row_for_each_record() {
     );
 }
 
+/// An XML file of `rows` records, the last of them alone with a `late` element.
+fn rows_with_a_late_field(rows: usize) -> String {
+    let padding = "x".repeat(100);
+    let mut xml = String::from("<rows>\n");
+    for id in 1..=rows {
+        let late = if id == rows { "<late>here</late>" } else { "" };
+        xml.push_str(&format!(
+            "<row><id>{id}</id><name>{padding}</name>{late}</row>\n"
+        ));
+    }
+    xml.push_str("</rows>\n");
+    xml
+}
+
+#[test]
+#[ignore = "needs DuckDB 2.0.1 and the network to install webbed"]
+fn read_xml_keeps_a_field_that_first_appears_late() {
+    ensure_extensions();
+    let protocol = Protocol::new("");
+    // Over 16 MiB, webbed by default finds the columns from the first 10,240 records.
+    let rows = 130_000;
+    let xml = rows_with_a_late_field(rows);
+    assert!(xml.len() > 16 * 1024 * 1024, "{} bytes", xml.len());
+    std::fs::write(protocol.dir().join("raw/large.xml"), xml).unwrap();
+    // Over several files, webbed by default finds the columns from the first eight.
+    std::fs::create_dir(protocol.dir().join("raw/many")).unwrap();
+    for n in 1..=9 {
+        let xml = if n == 9 {
+            rows_with_a_late_field(1)
+        } else {
+            "<rows><row><id>0</id><name>x</name></row></rows>".to_string()
+        };
+        std::fs::write(protocol.dir().join(format!("raw/many/{n}.xml")), xml).unwrap();
+    }
+    for (step, arguments) in [
+        ("large", json!({"path": "raw/large.xml"})),
+        ("named", json!({"path": "raw/large.xml", "record": "row"})),
+        (
+            "by_path",
+            json!({"path": "raw/large.xml", "record": "/rows/row"}),
+        ),
+        ("many", json!({"path": "raw/many/*.xml", "record": "row"})),
+        (
+            "many_by_xpath",
+            json!({"path": "raw/many/*.xml", "record": "//row[id]"}),
+        ),
+        (
+            "chosen",
+            json!({"path": "raw/large.xml", "record": "row",
+                   "columns": [{"name": "id", "type": "VARCHAR"}]}),
+        ),
+    ] {
+        protocol.record("read-xml", step, arguments);
+    }
+    protocol.run();
+    for (table, count) in [
+        ("large", rows),
+        ("named", rows),
+        ("by_path", rows),
+        ("many", 9),
+        ("many_by_xpath", 9),
+    ] {
+        assert_eq!(
+            protocol.query(&format!(
+                "SELECT string_agg(column_name, ' ' ORDER BY column_index) \
+                 FROM duckdb_columns() WHERE table_name = '{table}'"
+            )),
+            ["id name late"],
+            "{table}"
+        );
+        assert_eq!(
+            protocol.query(&format!("SELECT count(*), count(late) FROM {table}")),
+            [format!("{count},1")],
+            "{table}"
+        );
+    }
+    assert_eq!(protocol.columns("chosen"), ["id VARCHAR"]);
+    assert_eq!(
+        protocol.query("SELECT count(*), count(id) FROM chosen"),
+        [format!("{rows},{rows}")]
+    );
+
+    // An XPath needs the file whole, so one over the limit stops the step.
+    protocol.record(
+        "read-xml",
+        "large_by_xpath",
+        json!({"path": "raw/large.xml", "record": "//row[id]"}),
+    );
+    let said = protocol.failing_run();
+    assert!(said.contains("exceeds maximum size limit"), "{said}");
+}
+
 #[test]
 #[ignore = "needs DuckDB 2.0.1 and the network to install webbed"]
 fn read_html_table_reads_the_table_numbered() {

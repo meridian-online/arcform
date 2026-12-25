@@ -28,30 +28,6 @@ use serde_json::json;
 #[allow(dead_code)]
 use crate::common;
 
-/// Whether the DuckDB extension is available locally (via `FINETYPE_DUCKDB_EXT` or
-/// DuckDB's local extension cache); prints why when it is not.
-fn extension_present() -> bool {
-    let env_val = std::env::var("FINETYPE_DUCKDB_EXT");
-    if let Ok(ref path) = env_val
-        && Path::new(path).exists()
-    {
-        return true;
-    }
-    if let Ok(conn) = duckdb::Connection::open_in_memory()
-        && conn.execute_batch("LOAD finetype;").is_ok()
-    {
-        return true;
-    }
-    assert!(
-        std::env::var_os("ARCFORM_REQUIRE_FINETYPE_EXT").is_none(),
-        "ARCFORM_REQUIRE_FINETYPE_EXT is set, so this run promised a finetype \
-         extension, but FINETYPE_DUCKDB_EXT is {env_val:?} and DuckDB's local \
-         extension cache does not hold finetype"
-    );
-    eprintln!("skipping: no local finetype DuckDB extension found");
-    false
-}
-
 struct Protocol {
     _root: tempfile::TempDir,
     dir: PathBuf,
@@ -313,7 +289,7 @@ fn mcp_table_profile_matches_the_command() {
 
 #[test]
 fn validate_table_passes_its_own_schema() {
-    if !common::finetype_cli_present() || !extension_present() {
+    if !common::finetype_cli_present() || !common::finetype_extension_present() {
         return;
     }
     let protocol = Protocol::new(CONTACTS);
@@ -350,7 +326,7 @@ fn validate_table_passes_its_own_schema() {
 
 #[test]
 fn validate_table_reports_rejects() {
-    if !extension_present() {
+    if !common::finetype_extension_present() {
         return;
     }
     let protocol = Protocol::new(CONTACTS);
@@ -522,7 +498,7 @@ fn refuses_a_sample_size_of_nothing() {
 
 #[test]
 fn validate_table_handles_numeric_and_boolean_json_schema_types() {
-    if !extension_present() {
+    if !common::finetype_extension_present() {
         return;
     }
     let protocol = Protocol::new(
@@ -609,7 +585,7 @@ fn validate_table_handles_numeric_and_boolean_json_schema_types() {
 
 #[test]
 fn validate_table_enforces_checksum_label_via_extension_fallback() {
-    if !extension_present() {
+    if !common::finetype_extension_present() {
         return;
     }
     let protocol = Protocol::new(
@@ -873,7 +849,7 @@ fn validate_table_enforces_checksum_label_via_extension_fallback() {
 #[test]
 #[cfg(feature = "mcp")]
 fn validate_table_handles_large_table_within_mcp_timeout() {
-    if !extension_present() {
+    if !common::finetype_extension_present() {
         return;
     }
     let protocol = Protocol::new(
@@ -922,7 +898,7 @@ fn validate_table_handles_large_table_within_mcp_timeout() {
 
 #[test]
 fn validate_refuses_malformed_schema_file() {
-    if !extension_present() {
+    if !common::finetype_extension_present() {
         return;
     }
     let protocol = Protocol::new(CONTACTS);

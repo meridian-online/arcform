@@ -68,7 +68,9 @@ pub(crate) fn ensure_min_version(bin: &str) -> std::result::Result<semver::Versi
 }
 
 /// Refuse `found` when it is older than [`MIN_VERSION`]; otherwise return it.
-fn check_min_version(found: semver::Version) -> std::result::Result<semver::Version, String> {
+pub(crate) fn check_min_version(
+    found: semver::Version,
+) -> std::result::Result<semver::Version, String> {
     let min = min_version();
     if found < min {
         return Err(format!(

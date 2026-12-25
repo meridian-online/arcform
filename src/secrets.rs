@@ -1903,6 +1903,15 @@ impl SecretScrubber {
                 code,
                 stderr: self.scrub(&stderr),
             },
+            Error::SourceAnswered {
+                step,
+                answer,
+                message,
+            } => Error::SourceAnswered {
+                step,
+                answer,
+                message: self.scrub(&message),
+            },
             Error::ChildRunFailed {
                 step,
                 code,
@@ -3910,6 +3919,23 @@ secrets:
         );
         let debug = format!("{scrubber:?}");
         assert!(!debug.contains("abc12345"), "Debug leaked secret: {debug}");
+    }
+
+    #[test]
+    fn secret_scrubber_scrubs_what_a_source_answered() {
+        let secret = "top-secret-token-999";
+        let scrubber = SecretScrubber::new(vec![secret.to_string()]);
+        let e = scrubber.scrub_error(Error::SourceAnswered {
+            step: "get".to_string(),
+            answer: crate::error::Answer::Missing,
+            message: format!("no {secret} here"),
+        });
+        let Error::SourceAnswered { step, message, .. } = e else {
+            panic!("another error");
+        };
+        assert_eq!(step, "get");
+        assert_eq!(message, scrubber.scrub(&format!("no {secret} here")));
+        assert!(!message.contains(secret), "{message}");
     }
 
     #[test]

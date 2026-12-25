@@ -69,8 +69,8 @@ pub enum RetryOn {
     Class(RetryClass),
 }
 
-/// The kinds of failure `retry.on` names. `timeout` is a step that ran out of time; the
-/// others are DuckDB's error type, the first `<Type> Error:` header on a line of the
+/// The kinds of failure `retry.on` names. `timeout` is a step that ran out of time, and
+/// `http` is also a fetch its source refused; those and the others are otherwise DuckDB's error type, the first `<Type> Error:` header on a line of the
 /// failure's message, at the line's start or after the `<context>: ` prefixes an operator
 /// adds (see `duckdb_error_is`). A SQL step's failure always carries one, and an
 /// operator's carries one when DuckDB raised the error.
@@ -152,6 +152,14 @@ impl RetryPolicy {
                 .duckdb_error_type()
                 .is_some_and(|error_type| duckdb_error_is(message, error_type)),
         })
+    }
+
+    /// Whether a fetch its source refused is worth another attempt: `on:` is empty, or
+    /// holds `http` or the exit code 1 such a failure has.
+    pub(crate) fn retries_answer(&self) -> bool {
+        self.on.is_empty()
+            || self.on.contains(&RetryOn::Class(RetryClass::Http))
+            || self.on.contains(&RetryOn::ExitCode(1))
     }
 }
 

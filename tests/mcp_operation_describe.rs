@@ -393,6 +393,7 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "run_protocol",
         "convert_charset",
         "encrypt_column",
+        "describe_write",
         "statistics_read",
         "pdf_read",
         "evtx_read",
