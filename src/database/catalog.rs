@@ -1007,6 +1007,16 @@ impl Attached {
             })
             .collect();
 
+        // A file in a storage format older than DuckDB 2.0's holds no trigger, and none
+        // is listed for one.
+        let triggers = self.local_rows(
+            clock,
+            &format!(
+                "SELECT trigger_name FROM duckdb_triggers() \
+                 WHERE database_name = {alias} AND schema_name = {s} AND table_name = {t}"
+            ),
+        )?;
+
         // Each key on this table, and each foreign key in the same schema that points at
         // it. The column lists come back as JSON arrays.
         let constraints = self.local_rows(
@@ -1055,8 +1065,7 @@ impl Attached {
                 unique_keys,
                 foreign_keys,
                 referenced_by,
-                // A DuckDB file holds no triggers.
-                triggers: Vec::new(),
+                triggers: sorted_names(&triggers),
                 transactional: true,
             },
             kind,

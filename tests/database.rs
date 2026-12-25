@@ -612,6 +612,27 @@ fn a_duckdb_file_is_listed_described_and_sampled() {
     assert_eq!(shop.sha256("shop.duckdb"), before);
 }
 
+/// A DuckDB file in the storage format that holds triggers has a table's own named.
+#[test]
+fn a_duckdb_files_triggers_are_named() {
+    let shop = Shop {
+        root: tempfile::tempdir().unwrap(),
+    };
+    shop.duckdb(
+        "ATTACH 'shop.duckdb' AS shop (STORAGE_VERSION 'v2.0.0'); USE shop;
+         CREATE TABLE orders(id INT); CREATE TABLE log(id INT); CREATE TABLE quiet(id INT);
+         CREATE TRIGGER zed AFTER INSERT ON orders FOR EACH STATEMENT INSERT INTO log VALUES (1);
+         CREATE TRIGGER abe AFTER DELETE ON orders FOR EACH STATEMENT INSERT INTO log VALUES (2);
+         CREATE TRIGGER other AFTER DELETE ON quiet FOR EACH STATEMENT INSERT INTO log VALUES (3);",
+    );
+    let describe = |table: &str| {
+        shop.arc(&["describe", table, "--connection-json", DUCKDB, "--json"])
+            .json()
+    };
+    assert_eq!(describe("orders")["triggers"], json!(["abe", "zed"]));
+    assert_eq!(describe("log")["triggers"], json!([]));
+}
+
 /// The checks the SQLite tests make of names, errors, `--with` and the text a person
 /// reads, made of a DuckDB file, which needs no extension and so runs everywhere.
 #[test]
