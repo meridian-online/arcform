@@ -1697,6 +1697,8 @@ credential:
         };
         let report = job.publish_live(Arc::clone(&store), &lake, None).unwrap();
         assert!(report.committed);
+        let written: Vec<&str> = report.tables.iter().map(|t| t.table.as_str()).collect();
+        assert_eq!(written, ["demo.codes"]);
         assert!(
             !root.join("manifest.json").exists(),
             "a live publish writes no compatible manifest"
