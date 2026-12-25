@@ -213,24 +213,23 @@ fn dir_prefixes(dir: &Path) -> Vec<String> {
 /// The home directory's path prefixes (raw `$HOME` / `%USERPROFILE%` and, when it differs,
 /// its canonical path), trimmed of trailing separators and non-empty.
 fn home_prefixes() -> Vec<String> {
-    let Some(raw) = super::process_home_dir() else {
+    home_prefixes_for(super::process_home_dir().as_deref())
+}
+
+fn home_prefixes_for(raw: Option<&str>) -> Vec<String> {
+    let Some(raw) = raw else {
         return Vec::new();
     };
-    let mut homes = Vec::new();
-    let trimmed = raw.trim_end_matches(std::path::is_separator).to_string();
-    if !trimmed.is_empty() {
-        homes.push(trimmed);
+    let mut homes = vec![raw.to_string()];
+    if let Ok(canonical) = Path::new(raw).canonicalize() {
+        homes.push(canonical.display().to_string());
     }
-    if let Ok(canonical) = Path::new(&raw).canonicalize() {
-        let canonical = canonical.display().to_string();
-        let trimmed = canonical
-            .trim_end_matches(std::path::is_separator)
-            .to_string();
-        if !trimmed.is_empty() {
-            homes.push(trimmed);
+    for h in &mut homes {
+        while h.ends_with(std::path::is_separator) {
+            h.pop();
         }
     }
-    homes.sort_by_key(|h| std::cmp::Reverse(h.len()));
+    homes.retain(|h| !h.is_empty());
     homes.dedup();
     homes
 }
@@ -498,6 +497,52 @@ mod tests {
     }
 
     #[test]
+    fn home_prefixes_for_handles_none_root_trailing_separators_and_symlinks() {
+        assert!(home_prefixes_for(None).is_empty());
+        assert!(home_prefixes_for(Some("")).is_empty());
+        assert!(home_prefixes_for(Some("/")).is_empty());
+        assert_eq!(
+            home_prefixes_for(Some("/nonexistent/arc-home///")),
+            vec!["/nonexistent/arc-home".to_string()]
+        );
+
+        #[cfg(unix)]
+        {
+            let root = tempfile::tempdir().unwrap();
+            let real = root.path().join("real-home-dir");
+            std::fs::create_dir_all(&real).unwrap();
+            let link = root.path().join("h");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+
+            let raw_with_slash = format!("{}/", link.display());
+            let got = home_prefixes_for(Some(&raw_with_slash));
+            let expected_raw = link.display().to_string();
+            let expected_canonical = real.canonicalize().unwrap().display().to_string();
+            assert!(
+                got.contains(&expected_raw),
+                "missing raw {expected_raw} in {got:?}"
+            );
+            assert!(
+                got.contains(&expected_canonical),
+                "missing canonical {expected_canonical} in {got:?}"
+            );
+            assert!(got.iter().all(|h| !h.ends_with('/')), "{got:?}");
+
+            // A canonical path deduplicates to one entry.
+            assert_eq!(
+                home_prefixes_for(Some(&expected_canonical)),
+                vec![expected_canonical.clone()]
+            );
+
+            // dir_prefixes sorts longest-first so a longer canonical path precedes a shorter
+            // symlink prefix.
+            let dirs = dir_prefixes(&link);
+            assert_eq!(dirs[0], expected_canonical);
+            assert_eq!(dirs[1], expected_raw);
+        }
+    }
+
+    #[test]
     fn public_notify_payload_refuses_home_path_and_keeps_sibling_names() {
         let dir = tempfile::tempdir().unwrap();
         let home = super::super::process_home_dir()
@@ -521,6 +566,8 @@ mod tests {
         // Sibling names that only share the home path as a string prefix are allowed.
         for ok in [
             format!("see {home}es/source.csv"),
+            format!("see {home}_backup/source.csv"),
+            format!("see {home}-archive/source.csv"),
             format!("see {home}.config/x"),
             format!("see {home}..x"),
         ] {
@@ -536,6 +583,8 @@ mod tests {
         let shown = dir.path().display().to_string();
         let canonical = dir.path().canonicalize().unwrap().display().to_string();
 
+        assert!(dir_prefixes(Path::new("/")).is_empty());
+
         let bytes = public_notify_payload(
             sample_payload(&format!("broken rows in {shown}/data/codes.csv")),
             dir.path(),
@@ -550,32 +599,38 @@ mod tests {
             parsed["failed_checks"][0]["risk"],
             "broken rows in ./data/codes.csv"
         );
+
+        let exact_bytes = public_notify_payload(sample_payload(&shown), dir.path(), &[]).unwrap();
+        let exact: serde_json::Value = serde_json::from_slice(&exact_bytes).unwrap();
+        assert_eq!(exact["failed_checks"][0]["risk"], ".");
     }
 
     #[test]
     fn public_notify_payload_refuses_surviving_secret_and_ignores_short_values() {
-        let dir = tempfile::tempdir().unwrap();
-        let secret = "super-secret-token-9876".to_string();
+        use crate::engine::MIN_HEURISTIC_SECRET_LEN as MIN_LEN;
 
-        // A surviving secret in any field (such as protocol name or risk) refuses delivery
-        // without echoing the secret.
+        let dir = tempfile::tempdir().unwrap();
+        let exact_min = "s".repeat(MIN_LEN);
+        let below_min = "z".repeat(MIN_LEN - 1);
+
+        // A surviving secret of length >= MIN_HEURISTIC_SECRET_LEN in any field (such as
+        // protocol name or risk) refuses delivery without echoing the secret.
         let mut with_secret_protocol = sample_payload("an orphaned code");
-        with_secret_protocol["protocol"] = serde_json::json!(format!("proto-{secret}"));
+        with_secret_protocol["protocol"] = serde_json::json!(format!("proto-{exact_min}"));
         let err = public_notify_payload(
             with_secret_protocol,
             dir.path(),
-            std::slice::from_ref(&secret),
+            std::slice::from_ref(&exact_min),
         )
         .unwrap_err();
         assert!(err.contains("credential"), "{err}");
-        assert!(!err.contains(&secret), "{err}");
+        assert!(!err.contains(&exact_min), "{err}");
 
         // Values shorter than MIN_HEURISTIC_SECRET_LEN do not falsely trip the guard.
-        let short = "v1".to_string();
         public_notify_payload(
-            sample_payload("an orphaned code"),
+            sample_payload(&format!("prefix {below_min} suffix")),
             dir.path(),
-            std::slice::from_ref(&short),
+            std::slice::from_ref(&below_min),
         )
         .unwrap();
     }
