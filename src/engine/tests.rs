@@ -127,10 +127,20 @@ fn the_prelude_and_the_step_go_in_one_private_file_with_the_preludes_output_set_
         format!(
             ".output '{}'\nCREATE TEMP SECRET s (TYPE postgres, PASSWORD 'p');\n\
              .print __arc_attaching:x\nATTACH 'x' AS \"x\";\n\
-             .print __arc_prelude_done\n.output\nSELECT 1;\n",
+             .print __arc_attached\n.output\nSELECT 1;\n",
             printed.display()
         )
     );
+    // A failure during `ATTACH` names that connection, while a failure after `__arc_attached`
+    // (such as a later secret or step statement) does not blame the already-attached one.
+    std::fs::write(
+        &printed,
+        "__arc_attaching:up\n__arc_attached\n__arc_attaching:down\n",
+    )
+    .unwrap();
+    assert_eq!(failing_prelude_connection(&answer).as_deref(), Some("down"));
+    std::fs::write(&printed, "__arc_attaching:up\n__arc_attached\n").unwrap();
+    assert_eq!(failing_prelude_connection(&answer), None);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

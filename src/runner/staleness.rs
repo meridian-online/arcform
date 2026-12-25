@@ -542,21 +542,39 @@ pub(crate) fn would_run(
     asset_graph: &AssetGraph,
 ) -> Result<WouldRun> {
     let packs = PackPlan::build(manifest)?;
-    would_run_with(manifest, dir, asset_graph, &packs, &[])
+    would_run_with(manifest, dir, asset_graph, &packs, &[], None)
 }
 
-/// [`would_run`] with the packs already resolved and optional CLI `--param` overrides.
+/// [`would_run`] with the packs already resolved, optional CLI `--param` overrides, and
+/// optional precomputed per-step connection needs. When `step_needs` is `None` and the
+/// manifest declares connections (or a non-DuckDB engine), per-step connection needs are
+/// planned read-only from the database file and SQL steps so SQL config hashes match
+/// `arc run`.
 pub(super) fn would_run_with(
     manifest: &Manifest,
     dir: &Path,
     asset_graph: &AssetGraph,
     packs: &PackPlan,
     cli_params: &[(String, String)],
+    step_needs: Option<&HashMap<String, crate::connection::Needs>>,
 ) -> Result<WouldRun> {
     let all_produced = all_produced_assets(asset_graph);
     let snapshot = state::DuckDbStateBackend::for_protocol(manifest, dir)?.snapshot()?;
     let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
     let available_params = resolve_available_params(&manifest.params, &dotenv_vars, cli_params);
+    let computed_needs = if step_needs.is_none()
+        && manifest.has_sql_steps()
+        && !crate::connection::all_connection_names(manifest).is_empty()
+    {
+        let resolver = crate::secrets::SecretResolver::new(None, dotenv_vars);
+        let db_path = manifest.db_path(dir).unwrap_or_default();
+        let built = AssetGraph::build_with_sql(manifest, dir, None);
+        let session = super::ConnectionSession::new(manifest, dir, &db_path, &resolver, None);
+        Some(session.plan_needs(manifest, dir, &built.sql_steps).steps)
+    } else {
+        None
+    };
+    let effective_needs = step_needs.or(computed_needs.as_ref());
     let no_strip = std::collections::BTreeSet::new();
     let staleness = compute_staleness(&StalenessInputs {
         protocol: ProtocolAssets {
@@ -573,7 +591,7 @@ pub(super) fn would_run_with(
         secret_resolver: None,
         resolved_params: &available_params,
         packs,
-        step_needs: None,
+        step_needs: effective_needs,
     })?;
     Ok(WouldRun {
         stale: staleness.stale,

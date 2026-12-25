@@ -1687,20 +1687,26 @@ const CONN_SECRET_PREFIX: &str = "__arc_conn_";
 pub(crate) fn scan_connection_secret_refs(tokens: &FileTokens) -> Vec<(String, usize)> {
     let mut found = Vec::new();
     for batch in &tokens.batches {
+        let last_line = batch.lines.last().copied().unwrap_or(1);
         let toks = to_tok(batch.text.as_bytes(), &batch.tokens);
         for (k, (tok, line)) in toks.iter().enumerate() {
+            let file_line = batch
+                .lines
+                .get(line.saturating_sub(1))
+                .copied()
+                .unwrap_or(last_line);
             match tok {
                 Tok::Word { text, .. }
                     if text.to_ascii_lowercase().contains(CONN_SECRET_PREFIX) =>
                 {
-                    found.push((text.clone(), *line));
+                    found.push((text.clone(), file_line));
                 }
                 Tok::Str { text, raw }
                     if text.to_ascii_lowercase().contains(CONN_SECRET_PREFIX)
                         || raw.to_ascii_lowercase().contains(CONN_SECRET_PREFIX) =>
                 {
                     if !is_snowflake_query_secret_arg(&toks, k, text, raw) {
-                        found.push((text.clone(), *line));
+                        found.push((text.clone(), file_line));
                     }
                 }
                 _ => {}
@@ -2358,7 +2364,11 @@ impl ExtensionRecheck {
             Err(refusal) => return Err(not_read(source, refusal)),
         };
         if !secret_refusals.is_empty() {
-            return Err(Error::SqlReader(secret_refusals.join("\n")));
+            return Err(Error::ConnectionSecretRefusedBeforeItRan {
+                place: source.place.clone(),
+                step: source.step.clone(),
+                refusals: secret_refusals,
+            });
         }
         if !found.refusals.is_empty() {
             return Err(Error::ExtensionRefusedBeforeItRan {
@@ -2519,5 +2529,54 @@ mod connection_secret_tests {
             "__arc_conn_sf",
             "__arc_conn_\\x73f"
         ));
+    }
+
+    #[test]
+    fn scan_connection_secret_refs_maps_batch_lines_to_file_lines() {
+        use crate::duckdb_tokens::{BatchTokens, Token};
+        let tokens = FileTokens {
+            version: "v2.0.1".into(),
+            batches: vec![
+                BatchTokens {
+                    text: "SELECT 1;".into(),
+                    lines: vec![1],
+                    origin: Origin::default(),
+                    tokens: vec![
+                        Token {
+                            start: 0,
+                            token_type: "KEYWORD".into(),
+                            word: "SELECT".into(),
+                        },
+                        Token {
+                            start: 7,
+                            token_type: "NUMERIC_CONSTANT".into(),
+                            word: "1".into(),
+                        },
+                    ],
+                },
+                BatchTokens {
+                    text: "SELECT __arc_conn_down;".into(),
+                    lines: vec![5],
+                    origin: Origin::default(),
+                    tokens: vec![
+                        Token {
+                            start: 0,
+                            token_type: "KEYWORD".into(),
+                            word: "SELECT".into(),
+                        },
+                        Token {
+                            start: 7,
+                            token_type: "IDENTIFIER".into(),
+                            word: "__arc_conn_down".into(),
+                        },
+                    ],
+                },
+            ],
+            literals: BTreeMap::new(),
+        };
+        assert_eq!(
+            scan_connection_secret_refs(&tokens),
+            vec![("__arc_conn_down".to_string(), 5)]
+        );
     }
 }

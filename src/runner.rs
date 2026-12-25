@@ -567,11 +567,13 @@ struct StepConnectionPrelude {
     secrets: Vec<String>,
 }
 
-/// Per-step connection needs computed before execution, together with hook needs so
-/// preflight checks only the connections due steps and hooks actually use.
+/// Per-step connection needs computed before execution, together with per-hook needs so
+/// preflight validates each step and hook separately (allowing separate steps to bind
+/// distinct process variables such as `MOTHERDUCK_TOKEN`) while secret checking takes the
+/// union of all connections needed by due steps and SQL hooks.
 struct PlannedConnectionNeeds {
     steps: HashMap<String, crate::connection::Needs>,
-    hooks: crate::connection::Needs,
+    hooks: Vec<crate::connection::Needs>,
 }
 
 impl PlannedConnectionNeeds {
@@ -580,13 +582,43 @@ impl PlannedConnectionNeeds {
         &self,
         will_run: &std::collections::HashSet<String>,
     ) -> crate::connection::Needs {
-        let mut out = self.hooks.clone();
+        let mut out = crate::connection::Needs::none();
+        for needs in &self.hooks {
+            out.merge(needs.clone());
+        }
         for name in will_run {
             if let Some(needs) = self.steps.get(name) {
                 out.merge(needs.clone());
             }
         }
         out
+    }
+
+    /// Deduplicated non-empty connection sets needed by each due step (in manifest order)
+    /// and each SQL hook, so preflight checks each process's own prelude without merging
+    /// connections from separate steps into one DuckDB process.
+    fn preflight_sets(
+        &self,
+        manifest: &Manifest,
+        will_run: &std::collections::HashSet<String>,
+    ) -> Vec<crate::connection::Needs> {
+        let mut unique = Vec::new();
+        let mut push = |needs: &crate::connection::Needs| {
+            if !needs.is_empty() && !unique.contains(needs) {
+                unique.push(needs.clone());
+            }
+        };
+        for step in manifest.top_level_steps() {
+            if will_run.contains(&step.name)
+                && let Some(needs) = self.steps.get(&step.name)
+            {
+                push(needs);
+            }
+        }
+        for needs in &self.hooks {
+            push(needs);
+        }
+        unique
     }
 }
 
@@ -658,12 +690,12 @@ impl ConnectionSession {
         if !self.has_connections() {
             return PlannedConnectionNeeds {
                 steps: HashMap::new(),
-                hooks: crate::connection::Needs::none(),
+                hooks: Vec::new(),
             };
         }
         let catalog = crate::connection::connection_catalog(manifest);
         let mut defs = self.definitions.clone();
-        let mut hook_needs = crate::connection::Needs::none();
+        let mut hooks = Vec::new();
 
         if let Some(ref init_hook) = manifest.hooks.on_init
             && let Some(sql_file) = init_hook.sql_file()
@@ -671,7 +703,7 @@ impl ConnectionSession {
         {
             let parsed =
                 crate::introspect::read_sql_with_connections(&sql_text, "duckdb", None, &catalog);
-            hook_needs.merge(crate::connection::needed(
+            hooks.push(crate::connection::needed(
                 &sql_text,
                 Some(&parsed),
                 &self.names,
@@ -714,7 +746,7 @@ impl ConnectionSession {
                 let parsed = crate::introspect::read_sql_with_connections(
                     &sql_text, "duckdb", None, &catalog,
                 );
-                hook_needs.merge(crate::connection::needed(
+                hooks.push(crate::connection::needed(
                     &sql_text,
                     Some(&parsed),
                     &self.names,
@@ -723,40 +755,39 @@ impl ConnectionSession {
             }
         }
 
-        PlannedConnectionNeeds {
-            steps,
-            hooks: hook_needs,
-        }
+        PlannedConnectionNeeds { steps, hooks }
     }
 
-    /// Check credentials and extensions for every connection in `run_needs` before step 1,
-    /// refusing cleanly when a due step or hook needs an unavailable connection.
+    /// Check credentials and extensions for each due step's and SQL hook's connection set
+    /// before step 1, refusing cleanly when a due step or hook needs an unavailable
+    /// connection without falsely rejecting distinct process env vars used in separate steps.
     fn preflight(
         &mut self,
         manifest: &Manifest,
-        run_needs: &crate::connection::Needs,
+        sets: &[crate::connection::Needs],
         engine: &dyn Engine,
         extensions: &mut ExtensionRecheck,
     ) -> Result<()> {
         use crate::connection::{PreludeMode, PreludeOptions, prelude_for};
-        if !self.has_connections() || run_needs.is_empty() {
+        if !self.has_connections() || sets.is_empty() {
             return Ok(());
         }
         let statically_linked = extensions.statically_linked(engine).clone();
-        let prelude = prelude_for(
-            manifest,
-            run_needs,
-            &self.dir,
-            &self.lookup,
-            &PreludeOptions {
-                mode: PreludeMode::Strict,
-                force_read_only: false,
-                include_install: true,
-                statically_linked,
-                installed_extensions: None,
-            },
-        )?;
-        self.check_extensions(manifest, &prelude, engine, extensions)
+        let options = PreludeOptions {
+            mode: PreludeMode::Strict,
+            force_read_only: false,
+            include_install: true,
+            statically_linked,
+            installed_extensions: None,
+        };
+        for needs in sets {
+            if needs.is_empty() {
+                continue;
+            }
+            let prelude = prelude_for(manifest, needs, &self.dir, &self.lookup, &options)?;
+            self.check_extensions(manifest, &prelude, engine, extensions)?;
+        }
+        Ok(())
     }
 
     /// Build the filtered connection prelude for one SQL step, check, measure, or hook.
@@ -2008,11 +2039,13 @@ pub(crate) fn run_with_request(
     };
 
     // Validate credentials and extensions only for connections actually needed by due steps
-    // or SQL hooks, before step 1 and before creating any run log file under `build/.arcform/runs`.
-    let run_needs = planned_connections.for_runnable(&will_run);
+    // or SQL hooks (each step/hook checked on its own prelude), before step 1 and before
+    // creating any run log file under `build/.arcform/runs`.
+    let preflight_sets = planned_connections.preflight_sets(&manifest, &will_run);
     session
-        .preflight(&manifest, &run_needs, engine, &mut extensions)
+        .preflight(&manifest, &preflight_sets, engine, &mut extensions)
         .map_err(refuse)?;
+    let run_needs = planned_connections.for_runnable(&will_run);
 
     // Refuse before step 1 (and before downloading packs or running hooks) if any required
     // secret for runnable steps, lifecycle hooks, or needed connections is missing or empty.
@@ -2684,6 +2717,9 @@ fn inject_failure_env(env: &mut HashMap<String, String>, err: &Error) {
         Error::ExtensionRefusedBeforeItRan {
             step: Some(step), ..
         }
+        | Error::ConnectionSecretRefusedBeforeItRan {
+            step: Some(step), ..
+        }
         | Error::ExtensionPinRefusedBeforeItRan {
             step: Some(step), ..
         }
@@ -2865,7 +2901,7 @@ pub(crate) fn preflight_assets(
         steps.extend(manifest.top_level_steps().iter().map(|s| s.name.clone()));
     } else if !packs.is_empty() {
         let asset_graph = AssetGraph::build(&manifest, dir);
-        let would = would_run_with(&manifest, dir, &asset_graph, &packs, cli_params)?;
+        let would = would_run_with(&manifest, dir, &asset_graph, &packs, cli_params, None)?;
         steps.extend(would.stale);
         steps.extend(would.undecided);
     }
@@ -2894,6 +2930,9 @@ pub(crate) fn check_secrets(
 
     let (runnable_steps, active_connections) = if runnable {
         let built = AssetGraph::build_with_sql(&manifest, dir, None);
+        let db_path = manifest.db_path(dir).unwrap_or_default();
+        let session = ConnectionSession::new(&manifest, dir, &db_path, &resolver, None);
+        let planned = session.plan_needs(&manifest, dir, &built.sql_steps);
         let steps: std::collections::HashSet<String> = if force {
             manifest
                 .top_level_steps()
@@ -2902,14 +2941,18 @@ pub(crate) fn check_secrets(
                 .collect()
         } else {
             let packs = PackPlan::build(&manifest)?;
-            let would = would_run_with(&manifest, dir, &built.graph, &packs, cli_params)?;
+            let would = would_run_with(
+                &manifest,
+                dir,
+                &built.graph,
+                &packs,
+                cli_params,
+                Some(&planned.steps),
+            )?;
             let mut active = would.stale;
             active.extend(would.undecided);
             active
         };
-        let db_path = manifest.db_path(dir).unwrap_or_default();
-        let session = ConnectionSession::new(&manifest, dir, &db_path, &resolver, None);
-        let planned = session.plan_needs(&manifest, dir, &built.sql_steps);
         let needs = planned.for_runnable(&steps);
         (Some(steps), Some(needs))
     } else {

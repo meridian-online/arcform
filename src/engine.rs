@@ -929,7 +929,7 @@ fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 /// statement's lines from its start). Written at mode 0600, since the prelude holds
 /// secrets; `answer` removes it when the process is done.
 const PRELUDE_ATTACHING_PREFIX: &str = "__arc_attaching:";
-const PRELUDE_DONE_MARKER: &str = "__arc_prelude_done";
+const PRELUDE_ATTACHED_MARKER: &str = "__arc_attached";
 
 /// Extract the unquoted alias `<name>` from a prelude `ATTACH ... AS "<name>"...;` line.
 fn prelude_attach_alias(line: &str) -> Option<String> {
@@ -955,17 +955,16 @@ fn prelude_attach_alias(line: &str) -> Option<String> {
     None
 }
 
-/// If `prelude.out` stopped inside an `ATTACH` statement (before [`PRELUDE_DONE_MARKER`]),
-/// return the name of the connection that was being attached.
+/// If `prelude.out` stopped inside an `ATTACH` statement (before its matching
+/// [`PRELUDE_ATTACHED_MARKER`]), return the name of the connection that was being attached.
 fn failing_prelude_connection(answer: &AnswerDir) -> Option<String> {
     let text = std::fs::read_to_string(answer.path().join("prelude.out")).ok()?;
     let mut current = None;
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed == PRELUDE_DONE_MARKER {
-            return None;
-        }
-        if let Some(name) = trimmed.strip_prefix(PRELUDE_ATTACHING_PREFIX)
+        if trimmed == PRELUDE_ATTACHED_MARKER {
+            current = None;
+        } else if let Some(name) = trimmed.strip_prefix(PRELUDE_ATTACHING_PREFIX)
             && !name.is_empty()
         {
             current = Some(name.to_string());
@@ -988,18 +987,20 @@ fn write_prelude_step(
         text.extend_from_slice(format!(".output '{path}'\n").as_bytes());
     }
     for line in prelude.lines() {
-        if redirect.is_some()
-            && let Some(alias) = prelude_attach_alias(line)
-        {
+        let alias = redirect.and_then(|_| prelude_attach_alias(line));
+        if let Some(ref alias) = alias {
             text.extend_from_slice(
                 format!(".print {PRELUDE_ATTACHING_PREFIX}{alias}\n").as_bytes(),
             );
         }
         text.extend_from_slice(line.as_bytes());
         text.push(b'\n');
+        if alias.is_some() {
+            text.extend_from_slice(format!(".print {PRELUDE_ATTACHED_MARKER}\n").as_bytes());
+        }
     }
     if redirect.is_some() {
-        text.extend_from_slice(format!(".print {PRELUDE_DONE_MARKER}\n.output\n").as_bytes());
+        text.extend_from_slice(b".output\n");
     }
     text.extend_from_slice(step_sql);
     let path = answer.path().join("step.sql");

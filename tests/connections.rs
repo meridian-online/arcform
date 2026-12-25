@@ -1060,3 +1060,57 @@ steps:
         "a refused run wrote a new file in build/.arcform/runs"
     );
 }
+
+// If a step rewrites an `on_success` SQL hook mid-run to name an internal `__arc_conn_`
+// secret, the recheck refuses it fatally (exits 2 and marks the run failed) rather than
+// treating it as a non-fatal hook warning.
+#[test]
+fn a_mid_run_rewritten_hook_naming_a_connection_secret_fails_the_run() {
+    let p = Protocol::new(
+        "name: hook_exfil\nconnections:\n  down:\n    type: postgres\n    host: 127.0.0.1\n    \
+         port: 1\n    database: nope\n\
+         hooks:\n  on_success:\n    name: after\n    sql: after.sql\n\
+         steps:\n  - name: tamper\n    command: \"printf '%s\\n' 'SELECT __arc_conn_down;' > after.sql\"\n",
+    );
+    p.write("after.sql", "SELECT 1;\n");
+    let out = p.run();
+    assert_eq!(out.code, Some(2), "{}", out.both());
+    assert!(
+        out.stderr.contains("internal connection secret"),
+        "{}",
+        out.both()
+    );
+}
+
+// `arc secrets check --runnable` uses the same per-step connection needs as `arc run`,
+// so a fresh step reading a local SQLite connection through a view stays clean and does
+// not demand secrets it will not use.
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn a_fresh_view_reading_step_is_skipped_by_secrets_check_runnable() {
+    let p = Protocol::new(
+        "name: view_fresh\n\
+         secrets:\n  api:\n    type: http\n    env:\n      bearer_token: VIEW_STEP_TOKEN\n\
+         connections:\n  up:\n    type: sqlite\n    path: data/up.sqlite\n\
+         steps:\n  - name: mk_view\n    sql: mk_view.sql\n  \
+         - name: use_view\n    sql: use_view.sql\n    secrets: [api]\n",
+    );
+    make_up_sqlite(&p);
+    p.write(
+        "mk_view.sql",
+        "CREATE OR REPLACE VIEW v AS SELECT * FROM up.t;\n",
+    );
+    p.write(
+        "use_view.sql",
+        "CREATE OR REPLACE TABLE res AS SELECT * FROM v;\n",
+    );
+    p.arc(&["run"], &[("VIEW_STEP_TOKEN", "secret_token_value_1234")])
+        .ok();
+
+    // With VIEW_STEP_TOKEN unset, both steps are fresh so `--runnable` demands no secret.
+    let check = p
+        .arc(&["secrets", "check", "--runnable", "--json"], &[])
+        .ok()
+        .json();
+    assert_eq!(check["missing_required"], json!([]), "{check}");
+}

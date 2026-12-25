@@ -1198,6 +1198,7 @@ steps:
         &graph,
         &packs,
         &[("as_of".to_string(), "2026-01-01".to_string())],
+        None,
     )
     .unwrap();
     assert!(same.stale.is_empty(), "stale={:?}", same.stale);
@@ -1210,6 +1211,7 @@ steps:
         &graph,
         &packs,
         &[("as_of".to_string(), "2026-01-02".to_string())],
+        None,
     )
     .unwrap();
     assert_eq!(sorted(&changed_req.stale), vec!["after_req", "reads_req"]);
@@ -1222,6 +1224,7 @@ steps:
         &graph,
         &packs,
         &[("mode".to_string(), "b".to_string())],
+        None,
     )
     .unwrap();
     assert_eq!(sorted(&changed_opt.stale), vec!["reads_opt"]);

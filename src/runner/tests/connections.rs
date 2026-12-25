@@ -753,3 +753,43 @@ fn read_only_override_refuses_unknown_connection_name() {
     );
     assert_eq!(sql_runs(&engine), 0);
 }
+
+// Two MotherDuck connections with distinct tokens used in separate steps pass preflight
+// and each step receives its own `MOTHERDUCK_TOKEN` without conflicting.
+#[test]
+fn separate_steps_can_use_distinct_motherduck_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: md_two\ndotenv: [.env]\nconnections:\n  md_a:\n    type: motherduck\n    \
+         database: db_a\n    credentials:\n      token: MD_TOKEN_A\n  md_b:\n    \
+         type: motherduck\n    database: db_b\n    credentials:\n      token: MD_TOKEN_B\n\
+         steps:\n  - name: step_a\n    sql: a.sql\n    connection: md_a\n  - name: step_b\n    \
+         sql: b.sql\n    connection: md_b\n",
+        &[
+            ("a.sql", "SELECT * FROM customers -- all of them\n"),
+            ("b.sql", "SELECT * FROM customers -- all of them\n"),
+            (
+                ".env",
+                "MD_TOKEN_A=token_alpha_1234\nMD_TOKEN_B=token_beta_5678\n",
+            ),
+        ],
+    );
+    let engine = MockEngine::new();
+    let state = MockStateBackend::new();
+    run(dir.path(), &engine, &state, false).expect("separate MotherDuck steps succeed");
+    let calls = engine.calls.borrow();
+    let tokens: Vec<Option<&str>> = calls
+        .iter()
+        .filter_map(|c| match c {
+            MockCall::Sql { connection_env, .. } => {
+                Some(connection_env.get("MOTHERDUCK_TOKEN").map(String::as_str))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tokens,
+        vec![Some("token_alpha_1234"), Some("token_beta_5678")]
+    );
+}

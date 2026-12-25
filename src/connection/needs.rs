@@ -15,7 +15,7 @@ use super::{
     resolved_step_connection,
 };
 use crate::error::Result;
-use crate::introspect::{ReadBy, StepSql};
+use crate::introspect::{ReadBy, StepSql, next_piece, statement_byte_ranges};
 use crate::manifest::{Manifest, Step};
 
 /// Sentinel recorded in [`Definitions`] when a view's or macro's own SQL runs dynamic SQL
@@ -69,16 +69,16 @@ impl Needs {
     }
 }
 
-/// Each view or macro known in the Protocol's database or created by an earlier step's SQL,
-/// mapped from its lowercased name to the lowercased connection names (and any other
-/// view/macro names, or [`DYNAMIC_SENTINEL`]) its body names.
+/// Each persistent view or macro known in the Protocol's database or created by an earlier
+/// step's SQL, mapped from its lowercased name to the lowercased connection names (and any
+/// other view/macro names, or [`DYNAMIC_SENTINEL`]) its body names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Definitions(pub BTreeMap<String, BTreeSet<String>>);
 
 impl Definitions {
-    /// Load every non-internal view and macro currently stored in the Protocol's DuckDB file
-    /// at `db_path`. Returns an empty map when the database file does not exist yet or cannot
-    /// be opened (for example in unit tests without a real DuckDB file on disk).
+    /// Load every non-internal persistent view and macro currently stored in the Protocol's
+    /// DuckDB file at `db_path`. Returns an empty map when the database file does not exist
+    /// yet or cannot be opened (for example in unit tests without a real DuckDB file on disk).
     pub(crate) fn from_database(db_path: &Path, conn_names: &BTreeSet<String>) -> Self {
         if !db_path.exists() {
             return Self::default();
@@ -126,10 +126,15 @@ impl Definitions {
         defs
     }
 
-    /// Record any views, macros, or functions created (or dropped) by `sql`, updating this
-    /// map in place so later steps that name them attach the connections their bodies reach.
+    /// Record any persistent views, macros, or functions created (or dropped) by `sql`,
+    /// updating this map in place so later steps that name them attach the connections their
+    /// bodies reach. Session-local `TEMP`/`TEMPORARY` objects are ignored because each SQL
+    /// step runs in its own DuckDB process.
     pub(crate) fn record_sql(&mut self, sql: &str, conn_names: &BTreeSet<String>) {
-        let stmts = split_statements(sql);
+        let stmts: Vec<&str> = statement_byte_ranges(sql)
+            .into_iter()
+            .filter_map(|(start, end)| sql.get(start..end))
+            .collect();
         // Collect every name created in this file first so forward references within one
         // file still link together.
         let mut known_defs: BTreeSet<String> = self.0.keys().cloned().collect();
@@ -358,38 +363,53 @@ fn extract_body_refs(
     refs
 }
 
+/// Unquote a quoted identifier piece (`"..."` or `` `...` ``) returned by [`next_piece`],
+/// handling unclosed quotes at EOF without panicking or slicing mid-UTF-8.
+fn unquote_ident(piece: &str, quote: u8) -> String {
+    let inner = piece.get(1..).unwrap_or("");
+    let body = if inner.as_bytes().last() == Some(&quote) {
+        &inner[..inner.len() - 1]
+    } else {
+        inner
+    };
+    let q = quote as char;
+    let doubled = format!("{q}{q}");
+    body.replace(&doubled, &q.to_string())
+}
+
 /// Whether a comment-stripped view or macro body calls `query(` or
 /// `json_execute_serialized_sql(`.
 fn body_calls_dynamic_sql(stripped: &str) -> bool {
     let bytes = stripped.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        // Skip string literals so `'query(1)'` inside a constant string is not treated as a call.
-        if bytes[i] == b'\'' {
-            i = skip_single_quoted(bytes, i);
+        let (end, is_comment) = next_piece(bytes, i);
+        if is_comment {
+            i = end;
             continue;
         }
-        if bytes[i] == b'"' {
-            let start = i + 1;
-            i = skip_double_quoted(bytes, i);
-            let ident = &stripped[start..i.saturating_sub(1)];
-            if is_dynamic_fn(ident) && next_non_ws_is(bytes, i, b'(') {
-                return true;
+        match bytes[i] {
+            quote @ (b'"' | b'`') => {
+                let ident = unquote_ident(&stripped[i..end], quote);
+                if is_dynamic_fn(&ident) && next_non_ws_is(bytes, end, b'(') {
+                    return true;
+                }
             }
-            continue;
+            b if is_word_byte(b) => {
+                // `next_piece` returns a full `E'...'` escape string as one piece; skip
+                // string literals so `'query(1)'` is never treated as a call.
+                let is_escape_str =
+                    end - i >= 2 && bytes[i].eq_ignore_ascii_case(&b'e') && bytes[i + 1] == b'\'';
+                if !is_escape_str {
+                    let ident = &stripped[i..end];
+                    if is_dynamic_fn(ident) && next_non_ws_is(bytes, end, b'(') {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
         }
-        if is_word_byte(bytes[i]) {
-            let start = i;
-            while i < bytes.len() && is_word_byte(bytes[i]) {
-                i += 1;
-            }
-            let ident = &stripped[start..i];
-            if is_dynamic_fn(ident) && next_non_ws_is(bytes, i, b'(') {
-                return true;
-            }
-            continue;
-        }
-        i += 1;
+        i = end;
     }
     false
 }
@@ -434,148 +454,20 @@ fn is_word_byte(b: u8) -> bool {
 }
 
 /// Replace SQL line (`--`) and block (`/* ... */`, nested) comments with spaces while
-/// leaving string literals (`'...'`, `"..."`, `$$...$$`, `$tag$...$tag$`) intact.
+/// keeping string literals (`'...'`, `E'...'`, `"..."`, `` `...` ``, `$tag$...$tag$`) intact,
+/// using the crate's shared SQL lexical scanner [`next_piece`].
 fn strip_sql_comments(sql: &str) -> String {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            let end = skip_single_quoted(bytes, i);
-            out.push_str(&sql[i..end]);
-            i = end;
-        } else if bytes[i] == b'"' {
-            let end = skip_double_quoted(bytes, i);
-            out.push_str(&sql[i..end]);
-            i = end;
-        } else if bytes[i] == b'$'
-            && let Some(end) = try_skip_dollar_quoted(bytes, i)
-        {
-            out.push_str(&sql[i..end]);
-            i = end;
-        } else if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push(' ');
-        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i = skip_block_comment(bytes, i);
+        let (end, is_comment) = next_piece(bytes, i);
+        if is_comment {
             out.push(' ');
         } else {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            out.push_str(&sql[i..end]);
         }
-    }
-    out
-}
-
-fn skip_single_quoted(bytes: &[u8], mut i: usize) -> usize {
-    i += 1; // opening `'`
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            if bytes.get(i + 1) == Some(&b'\'') {
-                i += 2;
-                continue;
-            }
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn skip_double_quoted(bytes: &[u8], mut i: usize) -> usize {
-    i += 1; // opening `"`
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            if bytes.get(i + 1) == Some(&b'"') {
-                i += 2;
-                continue;
-            }
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn try_skip_dollar_quoted(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut j = start + 1;
-    while j < bytes.len() && bytes[j] != b'$' {
-        if !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-            return None;
-        }
-        j += 1;
-    }
-    if j >= bytes.len() || bytes[j] != b'$' {
-        return None;
-    }
-    let tag = &bytes[start..=j];
-    let mut k = j + 1;
-    while k + tag.len() <= bytes.len() {
-        if &bytes[k..k + tag.len()] == tag {
-            return Some(k + tag.len());
-        }
-        k += 1;
-    }
-    Some(bytes.len())
-}
-
-fn skip_block_comment(bytes: &[u8], mut i: usize) -> usize {
-    i += 2;
-    let mut depth = 1usize;
-    while i < bytes.len() && depth > 0 {
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            depth += 1;
-            i += 2;
-        } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-            depth -= 1;
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    i
-}
-
-/// Split `sql` into `;`-separated top-level statements, respecting quotes and comments.
-fn split_statements(sql: &str) -> Vec<&str> {
-    let bytes = sql.as_bytes();
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            i = skip_single_quoted(bytes, i);
-        } else if bytes[i] == b'"' {
-            i = skip_double_quoted(bytes, i);
-        } else if bytes[i] == b'$'
-            && let Some(end) = try_skip_dollar_quoted(bytes, i)
-        {
-            i = end;
-        } else if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i = skip_block_comment(bytes, i);
-        } else if bytes[i] == b';' {
-            let chunk = sql[start..i].trim();
-            if !chunk.is_empty() {
-                out.push(chunk);
-            }
-            i += 1;
-            start = i;
-        } else {
-            i += 1;
-        }
-    }
-    let tail = sql[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
+        i = end;
     }
     out
 }
@@ -585,8 +477,11 @@ enum DefStmt<'a> {
     Drop { name: String },
 }
 
-/// Recognise `CREATE [OR REPLACE] [TEMP|TEMPORARY] (VIEW|MACRO|FUNCTION) [IF NOT EXISTS]
+/// Recognise persistent `CREATE [OR REPLACE] (VIEW|MACRO|FUNCTION) [IF NOT EXISTS]
 /// [schema.]<name> ...` and `DROP (VIEW|MACRO|FUNCTION) [TABLE] [IF EXISTS] [schema.]<name>`.
+///
+/// Session-local `TEMP`/`TEMPORARY` definitions and `temp.<name>` qualifiers are ignored so
+/// temporary objects never overwrite or pollute cross-step [`Definitions`].
 fn parse_definition_stmt(stmt: &str) -> Option<DefStmt<'_>> {
     let mut cur = Lexer::new(stmt);
     let first = cur.next_word()?;
@@ -600,7 +495,7 @@ fn parse_definition_stmt(stmt: &str) -> Option<DefStmt<'_>> {
             word = cur.next_word()?;
         }
         if word.eq_ignore_ascii_case("temp") || word.eq_ignore_ascii_case("temporary") {
-            word = cur.next_word()?;
+            return None;
         }
         if !matches!(
             word.to_ascii_lowercase().as_str(),
@@ -608,7 +503,7 @@ fn parse_definition_stmt(stmt: &str) -> Option<DefStmt<'_>> {
         ) {
             return None;
         }
-        // Optional `TABLE` (e.g. `CREATE MACRO TABLE` or `DROP MACRO TABLE`) or `IF NOT EXISTS`.
+        // Optional `TABLE` (e.g. `CREATE MACRO TABLE`) or `IF NOT EXISTS`.
         let mut next = cur.peek_word()?;
         if next.eq_ignore_ascii_case("table") {
             cur.next_word();
@@ -622,7 +517,10 @@ fn parse_definition_stmt(stmt: &str) -> Option<DefStmt<'_>> {
                 return None;
             }
         }
-        let name = cur.next_object_name()?;
+        let (name, is_temp) = cur.next_object_name()?;
+        if is_temp {
+            return None;
+        }
         let body = cur.rest();
         return Some(DefStmt::Create { name, body });
     }
@@ -649,13 +547,17 @@ fn parse_definition_stmt(stmt: &str) -> Option<DefStmt<'_>> {
                 return None;
             }
         }
-        let name = cur.next_object_name()?;
+        let (name, is_temp) = cur.next_object_name()?;
+        if is_temp {
+            return None;
+        }
         return Some(DefStmt::Drop { name });
     }
     None
 }
 
-/// Tiny comment- and whitespace-skipping lexer for the header of `CREATE`/`DROP` statements.
+/// Tiny comment- and whitespace-skipping lexer for the header of `CREATE`/`DROP` statements,
+/// delegating comment and quoted-identifier scanning to [`next_piece`].
 struct Lexer<'a> {
     src: &'a str,
     pos: usize,
@@ -671,13 +573,11 @@ impl<'a> Lexer<'a> {
         while self.pos < bytes.len() {
             if bytes[self.pos].is_ascii_whitespace() {
                 self.pos += 1;
-            } else if bytes[self.pos] == b'-' && bytes.get(self.pos + 1) == Some(&b'-') {
-                self.pos += 2;
-                while self.pos < bytes.len() && bytes[self.pos] != b'\n' {
-                    self.pos += 1;
-                }
-            } else if bytes[self.pos] == b'/' && bytes.get(self.pos + 1) == Some(&b'*') {
-                self.pos = skip_block_comment(bytes, self.pos);
+                continue;
+            }
+            let (end, is_comment) = next_piece(bytes, self.pos);
+            if is_comment {
+                self.pos = end;
             } else {
                 break;
             }
@@ -699,34 +599,40 @@ impl<'a> Lexer<'a> {
         if start >= bytes.len() {
             return None;
         }
-        if bytes[start] == b'"' {
-            let end = skip_double_quoted(bytes, start);
-            self.pos = end;
-            let inner = &self.src[start + 1..end.saturating_sub(1)];
-            return Some(inner.replace("\"\"", "\""));
+        match bytes[start] {
+            quote @ (b'"' | b'`') => {
+                let (end, _) = next_piece(bytes, start);
+                self.pos = end;
+                Some(unquote_ident(&self.src[start..end], quote))
+            }
+            b if is_word_byte(b) => {
+                while self.pos < bytes.len() && is_word_byte(bytes[self.pos]) {
+                    self.pos += 1;
+                }
+                Some(self.src[start..self.pos].to_string())
+            }
+            _ => None,
         }
-        if !is_word_byte(bytes[start]) {
-            return None;
-        }
-        while self.pos < bytes.len() && is_word_byte(bytes[self.pos]) {
-            self.pos += 1;
-        }
-        Some(self.src[start..self.pos].to_string())
     }
 
-    /// Read `[catalog.][schema.]name` and return the final identifier, lowercased.
-    fn next_object_name(&mut self) -> Option<String> {
-        let mut last = self.next_word()?;
+    /// Read `[catalog.][schema.]name` and return `(final_name_lowercased, is_temp_qualified)`,
+    /// where `is_temp_qualified` is true when any qualifying prefix is `temp`.
+    fn next_object_name(&mut self) -> Option<(String, bool)> {
+        let mut parts = vec![self.next_word()?];
         loop {
             self.skip_trivia();
             if self.src.as_bytes().get(self.pos) == Some(&b'.') {
                 self.pos += 1;
-                last = self.next_word()?;
+                parts.push(self.next_word()?);
             } else {
                 break;
             }
         }
-        Some(last.to_ascii_lowercase())
+        let is_temp = parts[..parts.len() - 1]
+            .iter()
+            .any(|prefix| prefix.eq_ignore_ascii_case("temp"));
+        let last = parts.pop()?.to_ascii_lowercase();
+        Some((last, is_temp))
     }
 
     fn rest(&self) -> &'a str {
@@ -783,6 +689,16 @@ mod tests {
                 &defs
             ),
             Needs::Only(set(&["app_db"]))
+        );
+        // Escape strings (`E'...'`) keep `--` inside the string as string text, not a comment.
+        assert_eq!(
+            needed(
+                r"SELECT E'it\'s -- not a comment', * FROM up.t;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["up"]))
         );
         // Word boundaries prevent matching substrings like `setup` or `download`.
         assert_eq!(
@@ -874,6 +790,47 @@ mod tests {
         assert_eq!(
             needed("SELECT * FROM a;", None, &names, &cyclic),
             Needs::Only(set(&["up"]))
+        );
+    }
+
+    #[test]
+    fn temp_views_and_macros_do_not_overwrite_or_pollute_cross_step_definitions() {
+        let names = set(&["up", "down"]);
+        let mut defs = Definitions::default();
+        defs.record_sql("CREATE VIEW v AS SELECT * FROM up.t;", &names);
+        // Session-local TEMP view of the same name must not clobber persistent `v`.
+        defs.record_sql("CREATE TEMP VIEW v AS SELECT 1;", &names);
+        defs.record_sql("CREATE TEMPORARY VIEW temp.v AS SELECT 1;", &names);
+        defs.record_sql("DROP VIEW temp.v;", &names);
+        assert_eq!(
+            needed("SELECT * FROM v;", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
+
+        // A session-local TEMP view referencing `down` must not attach `down` for later steps.
+        defs.record_sql("CREATE TEMP VIEW helper AS SELECT * FROM down.t;", &names);
+        defs.record_sql("CREATE VIEW temp.helper2 AS SELECT * FROM down.t;", &names);
+        assert_eq!(
+            needed(
+                "SELECT * FROM helper JOIN helper2 USING (id);",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(BTreeSet::new())
+        );
+    }
+
+    #[test]
+    fn unclosed_double_quotes_at_eof_do_not_panic() {
+        let names = set(&["up", "down"]);
+        let mut defs = Definitions::default();
+        defs.record_sql("CREATE VIEW \"", &names);
+        defs.record_sql("CREATE VIEW v AS SELECT \"é", &names);
+        defs.record_sql("CREATE VIEW v2 AS SELECT \"", &names);
+        assert_eq!(
+            needed("SELECT \"é", None, &names, &defs),
+            Needs::Only(BTreeSet::new())
         );
     }
 
