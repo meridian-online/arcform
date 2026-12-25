@@ -6,7 +6,7 @@
 //! identifier and dropping it out of the staleness path, which lets a step whose
 //! declared artifact was truncated or deleted report `[skip: hash_clean]` at exit 0.
 //! The re-run half is pinned in-process by
-//! `runner::tests::test_bare_produces_ordering_token_reruns_rather_than_settling`;
+//! `runner::tests::directory_assets::test_bare_produces_ordering_token_reruns_rather_than_settling`;
 //! the warning half has no observable but stderr, which is why this test spawns the
 //! binary.
 //!

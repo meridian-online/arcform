@@ -244,24 +244,40 @@ fn query_start(sql: &str, code: &[&TokenWithSpan]) -> Option<usize> {
     None
 }
 
-/// The byte offset in `sql` of a tokenizer location. The tokenizer counts lines from 1,
-/// starting one after each `\n`, and columns from 1 in characters, a `\r` among them, so
-/// the offset is found by walking characters, never by adding the column to a byte count.
+/// The byte offset in `sql` of a tokenizer location, for one location alone.
 fn byte_offset(sql: &str, at: Location) -> usize {
-    let mut line = 1u64;
-    let mut col = 1u64;
-    for (offset, c) in sql.char_indices() {
-        if line == at.line && col == at.column {
-            return offset;
-        }
-        if c == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
+    ByteOffsets::new(sql).of(at)
+}
+
+/// Where the tokenizer's locations are in a text, in bytes. The tokenizer counts lines from
+/// 1, starting one after each `\n`, and columns from 1 in characters, a `\r` among them, so
+/// an offset is found by walking its line's characters, never by adding the column to a byte
+/// count.
+pub(crate) struct ByteOffsets<'a> {
+    sql: &'a str,
+    /// The byte each line starts at.
+    lines: Vec<usize>,
+}
+
+impl<'a> ByteOffsets<'a> {
+    pub(crate) fn new(sql: &'a str) -> Self {
+        let after_each_newline = sql.match_indices('\n').map(|(at, _)| at + 1);
+        Self {
+            sql,
+            lines: std::iter::once(0).chain(after_each_newline).collect(),
         }
     }
-    sql.len()
+
+    /// The byte `at` is, or the end of the text for a location past it.
+    pub(crate) fn of(&self, at: Location) -> usize {
+        let index = |from_one: u64| (from_one as usize).saturating_sub(1);
+        let end = self.sql.len();
+        let start = self.lines.get(index(at.line)).map_or(end, |start| *start);
+        self.sql[start..]
+            .char_indices()
+            .nth(index(at.column))
+            .map_or(end, |(within, _)| start + within)
+    }
 }
 
 /// The kind of `statement` in SQL's words, from its variant's name: `CreateView` is
@@ -568,6 +584,29 @@ mod tests {
         );
         assert_eq!(query.target_table, "t");
         assert_eq!(query.remote_sql, "SELECT x FROM ds.src");
+    }
+
+    #[test]
+    fn a_location_is_placed_by_its_line_and_character() {
+        let sql = "é☕ a\r\nñ b";
+        let offsets = ByteOffsets::new(sql);
+        for (line, column, byte) in [
+            (1, 1, 0),
+            (1, 3, 5),
+            (1, 4, 6),
+            (2, 1, 9),
+            (2, 3, 12),
+            // The end of the text, and places past it.
+            (2, 4, sql.len()),
+            (2, 9, sql.len()),
+            (3, 1, sql.len()),
+        ] {
+            assert_eq!(
+                offsets.of(Location::new(line, column)),
+                byte,
+                "{line}:{column}"
+            );
+        }
     }
 
     #[test]

@@ -23,7 +23,7 @@ use std::process::Command;
 use serde_json::{Value, json};
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 const TOOLS: [&str; 5] = ["infer", "profile", "taxonomy", "validate", "generate"];
 

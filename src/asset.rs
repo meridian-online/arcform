@@ -105,6 +105,15 @@ impl StepAssets {
         set.insert(lowered);
     }
 
+    /// `name`, one of this step's assets in lower case, as the step writes it: the name its
+    /// file has on disk. Lower case when two spellings share it, or none is known.
+    pub(crate) fn as_written<'a>(&'a self, name: &'a str) -> &'a str {
+        match self.declared_case.get(name) {
+            Some(raws) if raws.len() == 1 => raws.first().map_or(name, String::as_str),
+            _ => name,
+        }
+    }
+
     fn record_output(&mut self, raw: &str, kind: AssetKind, is_change: bool) {
         let target = if is_change {
             &mut self.changes
@@ -266,7 +275,11 @@ impl AssetGraph {
     ) -> BuiltAssetGraph {
         let mut graph = AssetGraph {
             steps: BTreeMap::new(),
-            step_order: manifest.steps.iter().map(|s| s.name.clone()).collect(),
+            step_order: manifest
+                .top_level_steps()
+                .iter()
+                .map(|s| s.name.clone())
+                .collect(),
             warnings: Vec::new(),
             unreadable: Vec::new(),
             passthrough_refusals: Vec::new(),
@@ -304,7 +317,7 @@ impl AssetGraph {
         let mut unread_calls: Vec<(&str, String)> = Vec::new();
 
         // Phase 1 & 2: Infer from SQL + merge declared fields.
-        for step in &manifest.steps {
+        for step in manifest.top_level_steps() {
             let mut step_assets = StepAssets::default();
 
             // Phase 1: SQL introspection. Already case-preserved — a path embedded
@@ -501,7 +514,7 @@ impl AssetGraph {
         // `produces:`, or a top-level `assets:` entry it produces — has answered.
         for (step_name, function) in unread_calls {
             let declares = manifest
-                .steps
+                .top_level_steps()
                 .iter()
                 .find(|step| step.name == step_name)
                 .is_some_and(|step| !step.depends_on.is_empty() || !step.produces.is_empty())
@@ -529,7 +542,7 @@ impl AssetGraph {
     pub(crate) fn validate_passthrough_refs(&self, manifest: &Manifest) -> Result<()> {
         // Each local table made so far, lowercased, and the first step that made it.
         let mut local_tables: BTreeMap<String, &str> = BTreeMap::new();
-        for step in &manifest.steps {
+        for step in manifest.top_level_steps() {
             let Some(assets) = self.steps.get(&step.name) else {
                 continue;
             };
@@ -594,7 +607,7 @@ impl AssetGraph {
             })
             .collect();
 
-        for step in &manifest.steps {
+        for step in manifest.top_level_steps() {
             let Some(step_assets) = self.steps.get(&step.name) else {
                 continue;
             };
@@ -873,14 +886,6 @@ impl AssetGraph {
         }
         found
     }
-
-    /// Check if this graph has any asset information worth validating.
-    /// Returns false if no steps have any known assets (pure v0.1 manifest).
-    pub fn has_assets(&self) -> bool {
-        self.steps
-            .values()
-            .any(|sa| !sa.produces.is_empty() || !sa.reads.is_empty())
-    }
 }
 
 /// Whether a normalised written path `norm` of `kind` overlaps a declared normalised input path.
@@ -1023,6 +1028,10 @@ mod tests {
             connection: None,
             extensions: vec![],
             secrets: vec![],
+            steps: None,
+            for_each: None,
+            only_if: None,
+            wait: None,
         }
     }
 
@@ -1056,6 +1065,10 @@ mod tests {
             connection: None,
             extensions: vec![],
             secrets: vec![],
+            steps: None,
+            for_each: None,
+            only_if: None,
+            wait: None,
         }
     }
 
@@ -1084,6 +1097,10 @@ mod tests {
             connection: None,
             extensions: vec![],
             secrets: vec![],
+            steps: None,
+            for_each: None,
+            only_if: None,
+            wait: None,
         }
     }
 
@@ -1112,6 +1129,10 @@ mod tests {
             connection: None,
             extensions: vec![],
             secrets: vec![],
+            steps: None,
+            for_each: None,
+            only_if: None,
+            wait: None,
         }
     }
 
@@ -1141,31 +1162,11 @@ mod tests {
             fs::write(full, content).unwrap();
         }
 
-        let manifest = Manifest {
-            name: "test".to_string(),
-            engine: engine.to_string(),
-            engine_version: None,
-            extensions: Default::default(),
-            packs: Default::default(),
-            db: None,
-            secrets: indexmap::IndexMap::new(),
-            params: indexmap::IndexMap::new(),
-            inputs: indexmap::IndexMap::new(),
-            dotenv: Vec::new(),
-            timeout_sec: None,
-            defaults: None,
-            hooks: crate::manifest::Hooks::default(),
-            steps,
-            assets,
-            outputs: Vec::new(),
-            measure_history: Default::default(),
-            check_samples: true,
-            notify: None,
-            targets: Default::default(),
-            report: None,
-            selected_target: None,
-            connections: Default::default(),
-        };
+        let mut manifest = Manifest::new_project("test");
+        manifest.engine = engine.to_string();
+        manifest.engine_version = None;
+        *manifest.top_level_steps_mut() = steps;
+        manifest.assets = assets;
 
         AssetGraph::build(&manifest, dir)
     }
@@ -1859,7 +1860,7 @@ mod tests {
         graph.validate_order(&order).unwrap();
     }
 
-    // Empty graph (no assets at all) has_assets returns false.
+    // A bare command step gives the graph no assets, and its order is valid.
     #[test]
     fn test_no_assets_graph() {
         let dir = tempfile::tempdir().unwrap();
@@ -1870,7 +1871,14 @@ mod tests {
             &[],
         );
 
-        assert!(!graph.has_assets(), "bare command step has no assets");
+        assert!(
+            graph
+                .steps
+                .values()
+                .all(|sa| sa.produces.is_empty() && sa.reads.is_empty()),
+            "bare command step has no assets"
+        );
+        graph.validate_order(&["greet".to_string()]).unwrap();
     }
 
     // upstream_assets walks producers' reads to a fixed point, and stops on a cycle.
@@ -2328,7 +2336,11 @@ steps:
             Some(&AssetKind::Directory)
         );
 
-        let step_order: Vec<String> = manifest.steps.iter().map(|s| s.name.clone()).collect();
+        let step_order: Vec<String> = manifest
+            .top_level_steps()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
         graph
             .validate_order(&step_order)
             .expect("manifest inputs must be accepted as external inputs");

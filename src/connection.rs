@@ -22,14 +22,15 @@ mod passthrough;
 mod prelude;
 
 pub(crate) use passthrough::{
-    extract_passthrough_query, query_writes, render_check_passthrough_expr, render_passthrough_sql,
+    ByteOffsets, extract_passthrough_query, query_writes, render_check_passthrough_expr,
+    render_passthrough_sql,
 };
-pub(crate) use prelude::resolved_step_connection;
 pub use prelude::{
     ConnectionDescriptor, ConnectionPrelude, IMPLICIT_ENGINE_ALIAS, PreludeMode, PreludeOptions,
     PreludeTempFile, RequiredExtension, SkippedConnection, connection_prelude,
 };
 pub(crate) use prelude::{ambient_secret_env_vars, ambient_secret_slot};
+pub(crate) use prelude::{connection_prelude_within, resolved_step_connection};
 
 /// The kind of database a connection reaches, which decides the DuckDB extension that
 /// runs it, the credential slots it takes and the dialect its own SQL is written in.
@@ -238,7 +239,7 @@ pub(crate) fn connection_catalog(manifest: &Manifest) -> ConnectionCatalog {
             (name.to_ascii_lowercase(), target)
         })
         .collect();
-    let implicit = manifest.steps.iter().any(|step| {
+    let implicit = manifest.top_level_steps().iter().any(|step| {
         matches!(
             resolved_step_connection(manifest, step),
             Some((IMPLICIT_ENGINE_ALIAS, _))
@@ -387,7 +388,8 @@ pub(crate) fn validate_connections(manifest: &Manifest) -> Result<()> {
         validate_connection(manifest, name, conn)?;
     }
 
-    for step in &manifest.steps {
+    // A block's own `connection:` is refused with the block's other settings.
+    for step in manifest.leaves() {
         validate_step_connection(manifest, step, &format!("step '{}'", step.name))?;
     }
     let hooks = [
@@ -409,10 +411,22 @@ pub(crate) fn validate_connections(manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
+/// Check one connection that sits in no manifest, under the name it will be attached as,
+/// by the rules [`validate_connections`] holds a manifest's to: what `arc database` is
+/// handed as `--connection-json`.
+pub(crate) fn validate_standalone(name: &str, conn: &Connection) -> Result<()> {
+    // No connection can be named as this manifest is: a connection's name holds no `-`.
+    validate_connection(&Manifest::new_project("arc-database"), name, conn)
+}
+
 fn validate_step_connection(manifest: &Manifest, step: &Step, label: &str) -> Result<()> {
     let Some(name) = step.connection.as_deref() else {
         return Ok(());
     };
+    if step.wait.is_some() {
+        // A wait takes no connection: the wait's own check says so.
+        return Ok(());
+    }
     if step.op.is_some() || step.command.is_some() {
         let kind = if step.op.is_some() { "op" } else { "command" };
         return Err(refuse(format!(
@@ -614,7 +628,10 @@ steps:
         assert_eq!(app.r#type, ConnectionType::Postgres);
         assert_eq!(app.port, Some(5432));
         assert_eq!(app.credentials["password"], "PG_PASSWORD");
-        assert_eq!(manifest.steps[0].connection.as_deref(), Some("app_db"));
+        assert_eq!(
+            manifest.top_level_steps()[0].connection.as_deref(),
+            Some("app_db")
+        );
     }
 
     #[test]

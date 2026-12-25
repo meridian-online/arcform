@@ -21,11 +21,10 @@ use crate::manifest::{
     validate_relative_output_paths,
 };
 use crate::subflow::{
-    MAX_SUBFLOW_DEPTH, ProtocolRef, SUBFLOW_DEPTH_ENV, SUBFLOW_STACK_ENV, StagedInputRecord,
-    canonicalize_inside, check_cycle_and_depth, hand_back_output_zero_copy,
-    is_recorded_staged_entry, is_recorded_staged_symlink, parse_protocol_ref, read_staged_inputs,
-    remove_staged_path, resolve_protocol, step_workspace_key, sync_authored_files_excluding,
-    write_staged_inputs,
+    MAX_SUBFLOW_DEPTH, ProtocolRef, SUBFLOW_DEPTH_ENV, SUBFLOW_STACK_ENV, canonicalize_inside,
+    check_cycle_and_depth, hand_back_output_zero_copy, is_recorded_staged_entry,
+    parse_protocol_ref, read_staged_inputs, remove_staged_path, resolve_protocol,
+    resolve_staged_input, step_workspace_key, sync_authored_files_excluding, write_staged_inputs,
 };
 
 const NAME: &str = "run_protocol";
@@ -378,12 +377,14 @@ impl Operator for RunProtocol {
             ctx,
             &child_scrubber,
             &cfg,
-            &child_manifest.name,
-            resolved.revision.as_deref(),
-            &resolved.source_hash,
-            &step_key,
-            &canon_work_dir,
-            &existing_logs,
+            FinishedChild {
+                protocol_name: &child_manifest.name,
+                revision: resolved.revision.as_deref(),
+                source_hash: &resolved.source_hash,
+                step_key: &step_key,
+                work_dir: &canon_work_dir,
+                existing_logs: &existing_logs,
+            },
             status,
             &stderr_tail,
         )
@@ -441,7 +442,7 @@ fn child_has_external_freshness_inner(
         .collect();
 
     let mut skipped_publish_steps = BTreeSet::new();
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         if step.command.is_some()
             || !step.preconditions.is_empty()
             || step
@@ -520,7 +521,7 @@ fn child_has_external_freshness_inner(
     if !built.graph.unreadable.is_empty()
         || !built.graph.passthrough_refusals.is_empty()
         || manifest
-            .steps
+            .top_level_steps()
             .iter()
             .any(|s| s.sql_file().is_some() && !built.sql_steps.contains_key(&s.name))
     {
@@ -545,7 +546,7 @@ fn child_has_external_freshness_inner(
         })
         .collect();
 
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         if skipped_publish_steps.contains(step.name.as_str()) {
             continue;
         }
@@ -699,7 +700,7 @@ fn validate_child_containment(
         }
     }
 
-    for step in &child.steps {
+    for step in child.top_level_steps() {
         if let Some(sql_path) = step.sql_file()
             && crate::record::leaves_the_folder(sql_path)
         {
@@ -761,7 +762,7 @@ fn validate_child_containment(
             )),
             other => other,
         })?;
-    for step in &child.steps {
+    for step in child.top_level_steps() {
         let Some(step_assets) = child_graph.steps.get(&step.name) else {
             continue;
         };
@@ -818,81 +819,20 @@ fn resolve_secrets(names: &[String], ctx: &OpContext) -> Result<Vec<(String, Str
     Ok(resolved)
 }
 
-fn resolve_recorded_staged_parent_input(
-    ctx: &OpContext,
-    child_slot: &str,
-    parent_rel: &str,
-    norm_rel: &str,
-    staged_map: &mut Option<BTreeMap<String, StagedInputRecord>>,
-    orig_err: Error,
-) -> Result<PathBuf> {
-    if norm_rel.is_empty() || norm_rel == "." {
-        return Err(orig_err);
-    }
-    let Some((parent_slot, slot_norm)) = ctx.parent_inputs.iter().find_map(|(slot, spec)| {
-        let slot_norm = normalize_declared_path(&spec.path);
-        if slot_norm.is_empty() || slot_norm == "." {
-            return None;
-        }
-        if slot_norm == norm_rel
-            || (spec.kind == InputKind::Directory && norm_rel.starts_with(&format!("{slot_norm}/")))
-        {
-            Some((slot, slot_norm))
-        } else {
-            None
-        }
-    }) else {
-        return Err(orig_err);
-    };
-    let slot_path = ctx.dir.join(&slot_norm);
-    let slot_parent = slot_path.parent().unwrap_or(ctx.dir);
-    if !crate::protocol_files::resolves_inside(ctx.dir, slot_parent)? {
-        return Err(orig_err);
-    }
-    let map = staged_map.get_or_insert_with(|| read_staged_inputs(ctx.dir));
-    if !is_recorded_staged_symlink(map, parent_slot, &slot_path) {
-        return Err(orig_err);
-    }
-    let slot_target = std::fs::canonicalize(&slot_path).map_err(|e| {
-        Error::ManifestValidation(format!(
-            "{NAME}: step '{}' input '{child_slot}' at '{parent_rel}' cannot be read: {e}",
-            ctx.step_name
-        ))
-    })?;
-    if norm_rel == slot_norm {
-        return Ok(slot_target);
-    }
-    let rel_tail = &norm_rel[slot_norm.len() + 1..];
-    let resolved = canonicalize_inside(&slot_target, &slot_target.join(rel_tail))?;
-    std::fs::metadata(&resolved).map_err(|e| {
-        Error::ManifestValidation(format!(
-            "{NAME}: step '{}' input '{child_slot}' at '{parent_rel}' cannot be read: {e}",
-            ctx.step_name
-        ))
-    })?;
-    Ok(resolved)
-}
-
 fn resolve_parent_inputs(
     cfg: &RunProtocolConfig,
     child: &Manifest,
     ctx: &OpContext,
 ) -> Result<Vec<(String, PathBuf)>> {
-    let mut staged_map: Option<BTreeMap<String, StagedInputRecord>> = None;
     let mut resolved = Vec::with_capacity(cfg.inputs.len());
     for (slot, parent_rel) in &cfg.inputs {
         let norm_rel = normalize_declared_path(parent_rel);
         let joined = ctx.dir.join(&norm_rel);
         let canon = match canonicalize_inside(ctx.dir, &joined) {
             Ok(canon) => canon,
-            Err(orig_err) => resolve_recorded_staged_parent_input(
-                ctx,
-                slot,
-                parent_rel,
-                &norm_rel,
-                &mut staged_map,
-                orig_err,
-            )?,
+            Err(orig_err) => {
+                resolve_staged_input(ctx.dir, ctx.parent_inputs, &norm_rel)?.ok_or(orig_err)?
+            }
         };
         let meta = std::fs::metadata(&canon).map_err(|e| {
             Error::ManifestValidation(format!(
@@ -1262,49 +1202,46 @@ fn format_child_failure_message(
     }
 }
 
+/// The child Protocol a `run_protocol@1` step ran, and where it ran.
+#[derive(Clone, Copy)]
+struct FinishedChild<'a> {
+    protocol_name: &'a str,
+    revision: Option<&'a str>,
+    source_hash: &'a str,
+    step_key: &'a str,
+    /// The canonical folder the child ran in.
+    work_dir: &'a Path,
+    /// The run logs that folder held before the child started, so its own is told apart.
+    existing_logs: &'a BTreeSet<std::ffi::OsString>,
+}
+
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 fn finalize_child_run(
     ctx: &OpContext,
     cfg: &RunProtocolConfig,
-    child_protocol_name: &str,
-    revision: Option<&str>,
-    source_hash: &str,
-    step_key: &str,
-    canon_work_dir: &Path,
-    existing_logs: &BTreeSet<std::ffi::OsString>,
+    child: FinishedChild<'_>,
     status: ExitStatus,
     stderr_tail: &str,
 ) -> Result<StepOutput> {
-    finalize_child_run_with_scrubber(
-        ctx,
-        ctx.scrubber,
-        cfg,
-        child_protocol_name,
-        revision,
-        source_hash,
-        step_key,
-        canon_work_dir,
-        existing_logs,
-        status,
-        stderr_tail,
-    )
+    finalize_child_run_with_scrubber(ctx, ctx.scrubber, cfg, child, status, stderr_tail)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finalize_child_run_with_scrubber(
     ctx: &OpContext,
     scrubber: &crate::secrets::SecretScrubber,
     cfg: &RunProtocolConfig,
-    child_protocol_name: &str,
-    revision: Option<&str>,
-    source_hash: &str,
-    step_key: &str,
-    canon_work_dir: &Path,
-    existing_logs: &BTreeSet<std::ffi::OsString>,
+    child: FinishedChild<'_>,
     status: ExitStatus,
     stderr_tail: &str,
 ) -> Result<StepOutput> {
+    let FinishedChild {
+        protocol_name: child_protocol_name,
+        revision,
+        source_hash,
+        step_key,
+        work_dir: canon_work_dir,
+        existing_logs,
+    } = child;
     let scrubbed_stderr_tail = scrubber.scrub(stderr_tail);
     let stderr_tail = scrubbed_stderr_tail.as_str();
     let child_runs_dir = contract::runs_dir(canon_work_dir);
@@ -2516,7 +2453,10 @@ steps:
             "protocol: ../sub_child\ninputs:\n  sub: data/parts/2024/\n  year: data/parts/missing.csv\n",
         ))
         .unwrap();
-        assert!(resolve_parent_inputs(&missing_nested_cfg, &sub_child_manifest, &ctx).is_err());
+        let said = resolve_parent_inputs(&missing_nested_cfg, &sub_child_manifest, &ctx)
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("cannot be read"), "{said}");
 
         // Internal symlink inside the staged directory pointing outside slot_target is refused
         // for both file and directory forwarding.
@@ -2852,12 +2792,14 @@ allow_publish: false
         let err = finalize_child_run(
             &ctx,
             &cfg,
-            "child",
-            None,
-            "hash",
-            "run_child-123",
-            &work_dir,
-            &existing_logs,
+            FinishedChild {
+                protocol_name: "child",
+                revision: None,
+                source_hash: "hash",
+                step_key: "run_child-123",
+                work_dir: &work_dir,
+                existing_logs: &existing_logs,
+            },
             exit_status_with(1),
             "boom on preflight",
         )
@@ -2935,12 +2877,14 @@ allow_publish: false
         let err = finalize_child_run(
             &ctx,
             &cfg,
-            "child",
-            None,
-            "hash",
-            "run_child-123",
-            &work_dir,
-            &existing_logs,
+            FinishedChild {
+                protocol_name: "child",
+                revision: None,
+                source_hash: "hash",
+                step_key: "run_child-123",
+                work_dir: &work_dir,
+                existing_logs: &existing_logs,
+            },
             exit_status_with(2),
             "",
         )
@@ -2996,12 +2940,14 @@ allow_publish: false
         let out = finalize_child_run(
             &ctx,
             &cfg,
-            "child",
-            None,
-            "hash",
-            "run_child-123",
-            &work_dir,
-            &existing_after_fail,
+            FinishedChild {
+                protocol_name: "child",
+                revision: None,
+                source_hash: "hash",
+                step_key: "run_child-123",
+                work_dir: &work_dir,
+                existing_logs: &existing_after_fail,
+            },
             exit_status_with(0),
             "",
         )
@@ -3119,12 +3065,14 @@ allow_publish: false
         let err = finalize_child_run(
             &ctx,
             &cfg,
-            "child",
-            None,
-            "hash",
-            "sub-123",
-            &work_dir,
-            &existing_logs,
+            FinishedChild {
+                protocol_name: "child",
+                revision: None,
+                source_hash: "hash",
+                step_key: "sub-123",
+                work_dir: &work_dir,
+                existing_logs: &existing_logs,
+            },
             exit_status_with(2),
             "sql syntax error near FROM",
         )
@@ -3148,12 +3096,14 @@ allow_publish: false
         let corrupt_err = finalize_child_run(
             &ctx,
             &cfg,
-            "child",
-            None,
-            "hash",
-            "sub-123",
-            &work_dir,
-            &existing_after_warn,
+            FinishedChild {
+                protocol_name: "child",
+                revision: None,
+                source_hash: "hash",
+                step_key: "sub-123",
+                work_dir: &work_dir,
+                existing_logs: &existing_after_warn,
+            },
             exit_status_with(2),
             "process aborted cleanly",
         )
@@ -3263,12 +3213,14 @@ allow_publish: false
             &ctx,
             &scrubber,
             &mismatch_cfg,
-            "child",
-            None,
-            "hash",
-            "sub-err",
-            &work_dir,
-            &existing_logs,
+            FinishedChild {
+                protocol_name: "child",
+                revision: None,
+                source_hash: "hash",
+                step_key: "sub-err",
+                work_dir: &work_dir,
+                existing_logs: &existing_logs,
+            },
             exit_status_with(0),
             "",
         )
@@ -3313,12 +3265,14 @@ allow_publish: false
             &ctx,
             &scrubber,
             &warn_cfg,
-            "child",
-            None,
-            "hash",
-            "sub-err",
-            &work_dir,
-            &existing_logs_2,
+            FinishedChild {
+                protocol_name: "child",
+                revision: None,
+                source_hash: "hash",
+                step_key: "sub-err",
+                work_dir: &work_dir,
+                existing_logs: &existing_logs_2,
+            },
             exit_status_with(0),
             "warning: child note top-secret-xyz\n",
         )
@@ -3344,12 +3298,14 @@ allow_publish: false
             &ctx,
             &scrubber,
             &warn_cfg,
-            "child",
-            None,
-            "hash",
-            "sub-err",
-            &work_dir,
-            &existing_logs_3,
+            FinishedChild {
+                protocol_name: "child",
+                revision: None,
+                source_hash: "hash",
+                step_key: "sub-err",
+                work_dir: &work_dir,
+                existing_logs: &existing_logs_3,
+            },
             exit_status_with(0),
             "   \n\t ",
         )

@@ -1,6 +1,6 @@
 {
-  "registry_commit": "ee95adbcaaf2",
-  "probed": "2026-12-17",
+  "registry_commit": "ea433252e23b",
+  "probed": "2026-12-23",
   "platforms": ["linux_amd64", "osx_arm64"],
   "extensions": [
     {
@@ -44,6 +44,14 @@
       "proof": "read an Arrow IPC file, stream and hive-partitioned dataset"
     },
     {
+      "name": "onager",
+      "source": "community",
+      "licence": "MIT OR Apache-2.0",
+      "repository": "CogitatorTech/onager",
+      "duckdb_versions": ["v2.0.1"],
+      "proof": "the cheapest path over a small network of links"
+    },
+    {
       "name": "orc",
       "source": "community",
       "licence": "MIT",
@@ -58,6 +66,14 @@
       "repository": "query-farm/rapidfuzz",
       "duckdb_versions": ["v2.0.0", "v2.0.1"],
       "proof": "a token-sort ratio between two strings"
+    },
+    {
+      "name": "rusty_sheet",
+      "source": "community",
+      "licence": "MIT",
+      "repository": "redraiment/rusty-sheet",
+      "duckdb_versions": ["v2.0.1"],
+      "proof": "read a sheet of an OpenDocument spreadsheet"
     },
     {
       "name": "splink_udfs",
@@ -106,6 +122,14 @@
       "repository": "teaguesterling/duckdb_webbed",
       "duckdb_versions": ["v2.0.0", "v2.0.1"],
       "proof": "parse XML into rows; write rows as XML"
+    },
+    {
+      "name": "yaml",
+      "source": "community",
+      "licence": "MIT",
+      "repository": "teaguesterling/duckdb_yaml",
+      "duckdb_versions": ["v2.0.1"],
+      "proof": "read a YAML file's documents and list items as rows"
     },
     {
       "name": "zipfs",

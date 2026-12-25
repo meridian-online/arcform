@@ -50,10 +50,10 @@ You need Rust (CI uses 1.94), Python 3, and both DuckDB's shared library and its
    export PATH="$DUCKDB_LIB_DIR:$PATH"
    ```
 
-3. Install the two DuckDB extensions the tests expect to find. This needs the network:
+3. Install the three DuckDB extensions the tests expect to find. This needs the network:
 
    ```sh
-   duckdb -c "INSTALL ducklake; INSTALL httpfs;"
+   duckdb -c "INSTALL ducklake; INSTALL httpfs; INSTALL fts;"
    ```
 
 4. Run what CI runs first:
@@ -65,9 +65,18 @@ You need Rust (CI uses 1.94), Python 3, and both DuckDB's shared library and its
    python3 -I scripts/check_wiring.py
    ```
 
-5. If you changed `arc mcp` or a skill, also run `cargo test --workspace --features mcp`.
+   Add a new test file to `tests/cli.rs`, `tests/tools.rs` or `tests/library.rs`, whose opening comments say which. Cargo compiles only the files those three name, and the `[[test]]` targets in `Cargo.toml` that stand alone. Run one file's tests by its target and name, such as `cargo test --test cli checks::`, `cargo test --test tools uv_operator:: -- --include-ignored` or `cargo test --test library yaml_splice::`; add `--features mcp` for a file that opens with `#![cfg(feature = "mcp")]`.
 
-Some tests need `finetype` or its DuckDB extension, `uv`, or DuckDB's `excel` or `sqlite` extension. Most of those are skipped or marked as ignored on a machine without them, and [CI](.github/workflows/ci.yml) runs most of them on your pull request. Two groups run elsewhere, so a passing pull request does not cover them: the `text_embed` tests that need the `subtoken` extension run in [their own workflow](.github/workflows/text-embed-parity.yml), and the tests of the community build of FineType's extension run [at release](.github/workflows/release.yml). A few tests that need a live service run in no workflow, and the reason on each starts `not run by CI:`. If you change something these tests cover, say so in the pull request, and which of them you ran.
+5. If you changed `arc mcp` or a skill, also run `cargo test --workspace --features mcp`.
+6. If you changed how arc reaches a database, object store, file server or web address, also run the tests against real ones. They need Docker, `uv` and, once, `duckdb -c "INSTALL postgres; INSTALL mysql;"`:
+
+   ```sh
+   scripts/test-services.sh up
+   cargo test --features opendal --test live_services -- --include-ignored
+   scripts/test-services.sh down
+   ```
+
+Some tests need `finetype` or its DuckDB extension, `uv`, or DuckDB's `excel` or `sqlite` extension. Most of those are skipped or marked as ignored on a machine without them, and [CI](.github/workflows/ci.yml) runs most of them on your pull request. One group runs elsewhere, so a passing pull request does not cover it: the tests of the community build of FineType's extension run [at release](.github/workflows/release.yml). The tests in `tests/live_services.rs` are marked as ignored, each naming the service it needs, and CI runs them all. A few others run in no workflow, and the reason on each starts `not run by CI:`. If you change something these tests cover, say so in the pull request, and which of them you ran.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes how arc is put together. Read the section for the part you are changing.
 

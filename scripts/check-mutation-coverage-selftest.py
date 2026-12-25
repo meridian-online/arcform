@@ -1597,6 +1597,123 @@ def _() -> None:
     )
 
 
+@case("a file declared by `#[cfg(test)] mod name;` is test code, and so is what it declares")
+def _() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for path, text in {
+            "src/lib.rs": "mod a;\n#[cfg(test)]\nmod fixtures;\nmod plain;\n",
+            "src/a.rs": "mod part;\n\n#[cfg(test)]\n// why it is apart\n#[allow(dead_code)]\nmod tests;\n"
+            '#[cfg(all(test, feature = "mcp"))]\nmod gated_tests;\n'
+            '#[cfg(any(test, feature = "mcp"))]\nmod shared;\n'
+            "#[cfg(not(test))]\nmod real;\n",
+            "src/a/tests.rs": "mod one;\n",
+            "src/plain/mod.rs": "#[cfg(test)]\nmod tests;\n",
+        }.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(text)
+        for path in (
+            "src/fixtures.rs",
+            "src/a/tests.rs",
+            "src/a/tests/one.rs",
+            "src/a/gated_tests.rs",
+            "src/plain/tests.rs",
+            "src/plain/tests/mod.rs",
+        ):
+            check(f"{path} is test code", mc.is_test_file(root, path))
+        for path in (
+            "src/lib.rs",
+            "src/a.rs",
+            "src/a/part.rs",
+            "src/a/shared.rs",
+            "src/a/real.rs",
+            "src/plain/mod.rs",
+            "src/undeclared.rs",
+        ):
+            check(f"{path} is not", not mc.is_test_file(root, path))
+
+
+@case("code moved unchanged to another file is left out, and an edit inside it is not")
+def _() -> None:
+    import subprocess as sp
+
+    def item(name: str) -> str:
+        return (
+            f"fn {name}(n: u8) -> u8 {{\n    let {name}_a = n + 1;\n    let {name}_b = {name}_a + 2;\n"
+            f"    let {name}_d = {name}_b + 4;\n\n"
+            f"    let {name}_c = {name}_d + 3;\n    if {name}_c == 9 {{\n        return 0;\n    }}\n    {name}_c\n}}\n"
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "src").mkdir()
+
+        def g(*args: str) -> None:
+            identity = ["-c", "user.name=selftest", "-c", "user.email=selftest@example.invalid"]
+            sp.run(["git", *identity, *args], cwd=root, capture_output=True, check=True)
+
+        names = ("plain", "edited", "copied", "wrapped", "shuffled")
+        (root / "src/a.rs").write_text(
+            "\n".join(item(n) for n in names) + "\nfn stays() {}\n" * 40
+        )
+        (root / "src/tiny.rs").write_text("fn tiny() -> bool {\n    true\n}\nfn rest() {}\n")
+        (root / "src/lib.rs").write_text("mod a;\n#[cfg(test)]\nmod helpers;\n")
+        (root / "src/helpers.rs").write_text(item("helper"))
+        (root / "src/inline.rs").write_text(
+            "fn real() {}\n\n#[cfg(test)]\n" + item("gated")
+        )
+        # The removed `-- ` line reads as a `--- ` file header in the diff.
+        # The rest is there so git reads a deleted file, not a renamed one.
+        (root / "src/gone.rs").write_text(
+            'const Q: &str = "\n-- a query\n";\n'
+            + item("below")
+            + "".join(f"fn dropped_{n}() {{}}\n" for n in range(60))
+        )
+        g("init", "-q", "-b", "trunk")
+        g("add", "-A")
+        g("commit", "-qm", "base")
+
+        files = {
+            "below": item("below"),
+            "promoted": item("helper"),
+            "ungated": item("gated"),
+            "plain": item("plain").replace("fn plain", "pub(super) fn plain"),
+            "edited": item("edited").replace("== 9", "== 8"),
+            "copied": item("copied"),
+            "again": item("copied"),
+            "wrapped": "mod w {\n" + "".join(
+                f"    {line}\n" if line else "\n" for line in item("wrapped").splitlines()
+            ) + "}\n",
+            "little": "fn tiny() -> bool {\n    true\n}\n",
+        }
+        for name, text in files.items():
+            (root / f"src/{name}.rs").write_text(text)
+        (root / "src/a.rs").write_text("\nfn stays() {}\n" * 40 + item("shuffled"))
+        (root / "src/tiny.rs").write_text("fn rest() {}\n")
+        (root / "src/lib.rs").write_text("mod a;\nmod promoted;\n")
+        (root / "src/inline.rs").write_text("fn real() {}\n")
+        (root / "src/helpers.rs").unlink()
+        (root / "src/gone.rs").unlink()
+        g("add", "-A")
+
+        moved = mc.moved_lines(root, "trunk")
+        whole = set(range(11))
+        check("a function moved with its visibility changed", moved.get("src/plain.rs") == whole, moved)
+        edited = moved.get("src/edited.rs", set())
+        check("the edited line is still mutated", 6 not in edited, edited)
+        check("the lines before the edit are not", {0, 1, 2, 3, 4, 5} <= edited, edited)
+        copies = [moved.get(f"src/{n}.rs", set()) for n in ("copied", "again")]
+        check("one removed function accounts for one copy", sorted(map(len, copies)) == [0, 11], copies)
+        check("a block indented under something new", "src/wrapped.rs" not in moved, moved)
+        check("a run too short to call a move", "src/little.rs" not in moved, moved)
+        check("a function under a line that reads as a file header", moved.get("src/below.rs") == whole, moved)
+        reached = mc.changed_lines(root, "trunk", None)
+        check("a test file renamed into production is read", reached.get("src/promoted.rs") == whole, reached)
+        check("a helper from a test file is new code", "src/promoted.rs" not in moved, moved)
+        check("a helper from a `#[cfg(test)]` item is new code", "src/ungated.rs" not in moved, moved)
+        check("code moved within its own file", "src/a.rs" not in moved, moved)
+
+
 @case("a hashed raw string masks its own contents and nothing after it")
 def _() -> None:
     # `r#"..."#` was not recognised at all: the mask looked at the character
@@ -1793,6 +1910,93 @@ def _() -> None:
     check("failing target parsed", failed_target == ("test", "tests/unrelated_z.rs"), failed_target)
     check("doctest count parsed", doctests == 3, doctests)
     check("bin test count parsed", bin_tests == 2, bin_tests)
+
+
+@case("grouped test targets run the matching files first and every other test after")
+def _() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        tests = Path(d) / "tests"
+        (tests / "common").mkdir(parents=True)
+        (tests / "common" / "mod.rs").write_text("")
+        (tests / "alpha_cli.rs").write_text("")
+        (tests / "suite.rs").write_text("//! mod prose;\nmod common;\nmod alpha_cli;\nmod absent;\n")
+        found = mc.test_files_declared_in(Path(d), "tests/suite.rs")
+        check("a root's test files are read, not its helpers", found == {"alpha_cli": "tests/alpha_cli.rs"}, found)
+        (tests / "elsewhere").mkdir()
+        (tests / "elsewhere" / "real.rs").write_text("")
+        (tests / "suite.rs").write_text(
+            '#[cfg(unix)]\n#[path = "elsewhere/real.rs"]\n#[allow(dead_code)]\nmod named;\nmod alpha_cli;\n'
+        )
+        found = mc.test_files_declared_in(Path(d), "tests/suite.rs")
+        want = {"named": "tests/elsewhere/real.rs", "alpha_cli": "tests/alpha_cli.rs"}
+        check("the file a #[path] names is the one read", found == want, found)
+        found = mc.test_files_declared_in(Path(d), "tests/alpha_cli.rs")
+        check("a file that declares none is a target of one file", found == {}, found)
+
+    pkg = mc.PackageLayout(
+        name="demo",
+        rel_root="",
+        has_lib=False,
+        has_enabled_bin=False,
+        has_test_examples=False,
+        integration_tests=[
+            ("extra", "tests/extra.rs"),
+            ("own_env", "tests/own_env.rs"),
+            ("suite", "tests/suite.rs"),
+        ],
+        test_modules={"extra": ["gamma_run"], "suite": ["alpha_cli", "beta_changed", "unrelated_z"]},
+    )
+    layout = mc.WorkspaceLayout([pkg], {"beta_changed"}, has_doctests=False, has_bin_tests=False)
+    mutant = mc.Mutant(
+        path="src/alpha.rs", start=1, end=1, operator="GUARD_FALSE", before="if a {\n",
+        after="if false {\n", probe=f'if panic!("{mc.PROBE_MESSAGE}") {{\n', function="f",
+    )
+    base = ["cargo", "test", "-p", "demo"]
+    both = [*base, "--test", "extra", "--test", "suite", "--"]
+    seen: list[list[str]] = []
+    failing: list[str] = []  # the one command to fail, and the test it names
+
+    def stub(_root, cmd, _timeout):
+        seen.append(cmd)
+        if failing and cmd == failing[0]:
+            return mc.SuiteRun(101, 0, 1, [failing[1]], False, False, 0.1, failing_target=("test", "tests/suite.rs"))
+        return mc.SuiteRun(0, 1, 0, [], False, False, 0.1)
+
+    real = mc.run_suite
+    mc.run_suite = stub
+    try:
+        killers: dict[tuple[str, str], object] = {}
+        run, stage = mc.run_staged(Path("."), layout, [], ["cargo", "test"], mutant, killers, 60)
+        rest = [*both, "--skip", "beta_changed::", "--skip", "alpha_cli::"]
+        check(
+            "a survivor ran the changed and matching files, then all the rest, then the lone target",
+            stage == "full"
+            and seen == [[*both, "beta_changed::", "alpha_cli::"], rest, [*base, "--test", "own_env"]],
+            seen,
+        )
+        seen.clear()
+        failing[:] = [rest, "unrelated_z::holds_it"]
+        run, stage = mc.run_staged(Path("."), layout, [], ["cargo", "test"], mutant, killers, 60)
+        check("a test in no matching file still kills", run.exit_code == 101 and stage == "test:suite", stage)
+        check(
+            "and is remembered by its target and full name",
+            killers[("src/alpha.rs", "f")] == ("test", "suite", "unrelated_z::holds_it"),
+            killers,
+        )
+        seen.clear()
+        failing.clear()
+        mc.run_staged(Path("."), layout, [], ["cargo", "test"], mutant, killers, 60)
+        check(
+            "the next mutant tries that test alone, then its file ahead of the matching ones",
+            seen[:2]
+            == [
+                [*base, "--test", "suite", "--", "unrelated_z::holds_it", "--exact"],
+                [*both, "unrelated_z::", "beta_changed::", "alpha_cli::"],
+            ],
+            seen,
+        )
+    finally:
+        mc.run_suite = real
 
 
 @case("staged execution stops on first kill, remembers killers, and checks everything before SURVIVED")

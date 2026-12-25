@@ -343,6 +343,21 @@ pub fn connection_prelude(
     env: &HashMap<String, String>,
     options: &PreludeOptions,
 ) -> Result<ConnectionPrelude> {
+    connection_prelude_within(manifest, protocol_dir, env, options, None)
+}
+
+/// [`connection_prelude`], with each Postgres connection told to stop any one statement
+/// after `statement_timeout_ms`, where that is given: the server's own
+/// `statement_timeout`, set through the connection string, so the statement is stopped in
+/// the database and not only abandoned by arc. `arc database` reads under it. DuckDB's
+/// `pg_statement_timeout_millis` setting was tried first and stopped nothing on 2.0.1.
+pub(crate) fn connection_prelude_within(
+    manifest: &Manifest,
+    protocol_dir: &Path,
+    env: &HashMap<String, String>,
+    options: &PreludeOptions,
+    statement_timeout_ms: Option<u64>,
+) -> Result<ConnectionPrelude> {
     let mut out = ConnectionPrelude {
         install_statements: Vec::new(),
         attach_statements: Vec::new(),
@@ -375,10 +390,17 @@ pub fn connection_prelude(
 
     for (name, conn, missing) in declared.chain(implicit) {
         out.descriptors.push(descriptor(name, &conn, options));
-        let implicit = name == IMPLICIT_ENGINE_ALIAS;
         let attached = match missing {
             Some(reason) => Err(reason),
-            None => attach(name, &conn, implicit, protocol_dir, env, options, &out),
+            None => attach(
+                name,
+                &conn,
+                protocol_dir,
+                env,
+                options,
+                &out,
+                statement_timeout_ms,
+            ),
         };
         match attached {
             Ok(attached) => out.absorb(attached),
@@ -454,13 +476,12 @@ fn implicit_engine_connection(
     env: &HashMap<String, String>,
 ) -> Option<(Connection, Option<String>)> {
     let kind =
-        manifest
-            .steps
-            .iter()
-            .find_map(|step| match resolved_step_connection(manifest, step) {
+        manifest.top_level_steps().iter().find_map(|step| {
+            match resolved_step_connection(manifest, step) {
                 Some((IMPLICIT_ENGINE_ALIAS, kind)) => Some(kind),
                 _ => None,
-            })?;
+            }
+        })?;
     let var = |name: &str| env.get(name).cloned();
     let mut conn = Connection {
         r#type: kind,
@@ -575,12 +596,14 @@ fn attached_read_only(conn: &Connection, options: &PreludeOptions) -> bool {
 fn attach(
     name: &str,
     conn: &Connection,
-    implicit: bool,
     protocol_dir: &Path,
     env: &HashMap<String, String>,
     options: &PreludeOptions,
     so_far: &ConnectionPrelude,
+    statement_timeout_ms: Option<u64>,
 ) -> std::result::Result<Attached, String> {
+    // The connection a top-level `engine:` implies, which reads more from the environment.
+    let implicit = name == IMPLICIT_ENGINE_ALIAS;
     let kind = conn.r#type;
     let type_name = kind.canonical_name();
     let mut needs: Vec<ExtensionSpec> = extension_for(kind).into_iter().collect();
@@ -684,6 +707,7 @@ fn attach(
                 {
                     pairs.push(("connect_timeout", timeout.clone()));
                 }
+                pairs.extend(statement_timeout(postgres, statement_timeout_ms));
                 attach_target = conninfo(&pairs);
             } else {
                 secret.push(format!("TYPE {type_name}"));
@@ -700,6 +724,7 @@ fn attach(
                     let pairs: Vec<(&str, String)> = option_keys
                         .iter()
                         .filter_map(|(key, _)| option(key).map(|v| (*key, v.to_string())))
+                        .chain(statement_timeout(postgres, statement_timeout_ms))
                         .collect();
                     attach_target = conninfo(&pairs);
                 } else {
@@ -1021,6 +1046,14 @@ fn local_path(protocol_dir: &Path, path: &str, local: bool) -> String {
     } else {
         path.to_string()
     }
+}
+
+/// The connection string setting that has a Postgres server stop a statement after
+/// `ms` milliseconds: libpq's `options`, carrying `statement_timeout`. Nothing for
+/// another type or when no limit is asked for.
+fn statement_timeout(postgres: bool, ms: Option<u64>) -> Option<(&'static str, String)> {
+    ms.filter(|_| postgres)
+        .map(|ms| ("options", format!("-c statement_timeout={ms}")))
 }
 
 /// A `key=value key=value` connection string, each value quoted libpq's way when it is
@@ -1567,11 +1600,11 @@ steps:
         let yaml = "name: shop\nengine: postgres\nsteps:\n  - name: a\n    sql: a.sql\n  - name: c\n    check: c.sql\n    risk: drift\n";
         let manifest = load(yaml).expect("loads");
         assert_eq!(
-            resolved_step_connection(&manifest, &manifest.steps[0]),
+            resolved_step_connection(&manifest, &manifest.top_level_steps()[0]),
             Some((IMPLICIT_ENGINE_ALIAS, ConnectionType::Postgres))
         );
         assert_eq!(
-            resolved_step_connection(&manifest, &manifest.steps[1]),
+            resolved_step_connection(&manifest, &manifest.top_level_steps()[1]),
             None,
             "a check runs on the local DuckDB database"
         );
@@ -1620,7 +1653,7 @@ steps:
 ";
         let manifest = load(explicit).expect("loads");
         assert_eq!(
-            resolved_step_connection(&manifest, &manifest.steps[0]),
+            resolved_step_connection(&manifest, &manifest.top_level_steps()[0]),
             Some(("prod", ConnectionType::Postgres))
         );
         let p = prelude(explicit, &[], &strict()).expect("builds");
@@ -1640,7 +1673,7 @@ steps:
 ";
         let manifest = load(named).expect("loads");
         assert_eq!(
-            resolved_step_connection(&manifest, &manifest.steps[0]),
+            resolved_step_connection(&manifest, &manifest.top_level_steps()[0]),
             Some(("postgres", ConnectionType::Postgres))
         );
         let p = prelude(named, &[], &strict()).expect("builds");
@@ -1649,7 +1682,7 @@ steps:
         // A DuckDB Protocol resolves no connection for an unnamed step.
         let manifest = load(HEAD).expect("loads");
         assert_eq!(
-            resolved_step_connection(&manifest, &manifest.steps[0]),
+            resolved_step_connection(&manifest, &manifest.top_level_steps()[0]),
             None
         );
         let p = prelude(HEAD, &[], &strict()).expect("builds");

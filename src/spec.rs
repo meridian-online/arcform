@@ -56,7 +56,13 @@
 //! Exported types (the spec schema, exactly as `arc` parses it):
 //!
 //! - [`Manifest`] — the top-level `arcform.yaml`
-//! - [`Step`] — one pipeline step
+//! - [`Step`] — one pipeline step, or a block that holds steps of its own. A Protocol's steps
+//!   are read through `Manifest::top_level_steps` (the entries as written),
+//!   `Manifest::leaves` (each step that runs something, inside blocks and out) or
+//!   `Manifest::in_run_order` (both, a block just before its steps)
+//! - [`ForEach`], [`NotFound`]: the list a block's steps run for, and the answers from a fetch it
+//!   reads as "the item isn't there"
+//! - [`Wait`], [`WaitFor`], [`JsonMatch`]: a step that waits, and what it waits for
 //! - [`Param`] — a declared runtime parameter
 //! - [`InputSpec`], [`InputKind`] — an entry in the top-level `inputs:` block
 //! - [`Defaults`] — manifest-level step defaults
@@ -95,6 +101,22 @@
 //! - [`IMPLICIT_ENGINE_ALIAS`]: the name a top-level non-DuckDB `engine:` is attached
 //!   under when no connection is named after it
 //!
+//! What `arc database` answers with (the `database::types` module; plain values with no
+//! behaviour beyond reading and writing a table's name, so a tool that asks arc about a
+//! database reads the answer into the types arc wrote it from):
+//!
+//! - [`TableRef`]: a table as a reader names it, `schema.name`, read and written with
+//!   DuckDB's quoting
+//! - [`TableEntry`], [`TableKind`]: one table or view of a database, with its column
+//!   names and the row count and size the database keeps for it
+//! - [`TableDescription`], [`ColumnEntry`], [`ColumnStats`], [`ForeignKey`]: one table's
+//!   columns, keys in both directions, triggers and kept statistics
+//! - [`Sample`], [`SampleFile`]: the Parquet files a sample was written to, and the limit
+//!   that stopped it, if one did
+//! - [`Limits`], [`Limit`]: how much one request may read and for how long
+//! - [`DatabaseError`], [`DatabaseErrorCode`]: why a request failed, its message already
+//!   scrubbed of every credential
+//!
 //! Vetted DuckDB extension metadata (read-only, compiled into the crate):
 //!
 //! - [`ExtensionSource`], [`VettedExtensionInfo`], [`vetted_extensions`] — the repository
@@ -126,6 +148,8 @@
 //!   SQL and typed non-table outputs a sink operation declares, with the record
 //!   path's refusals, writing nothing and reading no Protocol: a preview runs
 //!   what will be recorded
+//! - [`recognise_statement`], [`RecognisedOperation`]: the operation arc reads one SQL
+//!   statement as, the answer `arc sql recognise` prints, binding and running nothing
 //!
 //! Local history (the `history` module's docs carry the full
 //! discussion — the middle tier between editor undo and version control, its
@@ -196,6 +220,8 @@
 //!   operator names and validate an operator `with:` block in memory against
 //!   both its JSON Schema and its typed config parser, returning resolved assets
 //!   on success
+//! - [`operator_preview_sql`]: the read-only query giving what an operator step that
+//!   writes a file or to another service would write
 //!
 //! Parsing a Protocol-bound Markdown report (the `report_parse` module's docs
 //! carry the detail; reads the manifest/filesystem only in [`report_path`]):
@@ -241,6 +267,8 @@
 //! Exported error types:
 //!
 //! - [`Error`] — `#[non_exhaustive]`; new variants are not a breaking change
+//! - [`Answer`] — what a fetch's source said when it did not send the file, in
+//!   [`Error::SourceAnswered`]
 //! - [`Result`] — `std::result::Result<T, Error>`
 //!
 //! That is the list. `tests/public_surface.rs` enumerates it and fails if it grows.
@@ -310,7 +338,7 @@
 //! // Load and validate a spec that is on disk.
 //! let dir = std::path::Path::new("examples/almanac");
 //! let manifest = Manifest::load(dir)?;
-//! println!("{} — {} steps", manifest.name, manifest.steps.len());
+//! println!("{} — {} steps", manifest.name, manifest.top_level_steps().len());
 //!
 //! // Edit it through the write path: the change is applied to the original
 //! // bytes, validated by the same loader, and written atomically — or refused
@@ -369,6 +397,7 @@ pub use crate::author::{
     AUTHOR_ENV, AUTHOR_MAX_CHARS, CONFIG_ENV, HistoryAuthor, config_path, configured_author,
     set_configured_author,
 };
+pub use crate::block::{ForEach, JsonMatch, NotFound, Wait, WaitFor};
 pub use crate::chart_check::{
     ChartFinding, CheckedCharts, chart_tables, check_chart, check_charts, check_charts_for_target,
 };
@@ -377,11 +406,15 @@ pub use crate::connection::{
     PreludeMode, PreludeOptions, PreludeTempFile, RequiredExtension, SkippedConnection,
     connection_prelude,
 };
+pub use crate::database::types::{
+    ColumnEntry, ColumnStats, DatabaseError, DatabaseErrorCode, ForeignKey, Limit, Limits, Sample,
+    SampleFile, TableDescription, TableEntry, TableKind, TableRef,
+};
 pub use crate::edit::{
     Landing, PathPart, SpecEdit, ValidatedSpec, apply_edits, apply_yaml_edits, create_spec,
     edit_spec, ensure_manifest_secret,
 };
-pub use crate::error::{Error, Result};
+pub use crate::error::{Answer, Error, Result};
 pub use crate::extension_meta::{
     ExtensionSource, QUERY_FARM_KEY_FINGERPRINTS, QUERY_FARM_PREFIX, VettedExtensionInfo,
     vetted_extensions,
@@ -405,11 +438,12 @@ pub use crate::protocol_reading::{
     AssetReading, CheckWithResult, Declared, OperatorRef, OperatorRole, OperatorRoles,
     OperatorStepAsset, OperatorStepAssets, ProtocolReading, ReadOptions, StatementReading,
     StepKind, StepReading, WithFault, check_operator_with, default_stage_for_operator,
-    operator_catalog_names, operator_roles, read_protocol,
+    operator_catalog_names, operator_preview_sql, operator_roles, read_protocol,
 };
 pub use crate::record::{
-    DeclaredOutput, GENERATED_MARKER, OperationModel, OperationRequest, OutputKind, RecordedStep,
-    amend_step_sql, operation_model, record_step, sql_is_generated,
+    DeclaredOutput, GENERATED_MARKER, OperationModel, OperationRequest, OutputKind,
+    RecognisedOperation, RecordedStep, amend_step_sql, operation_model, recognise_statement,
+    record_step, sql_is_generated,
 };
 pub use crate::report_parse::{
     ChartEmbed, DEFAULT_REPORT_FILENAME, LookupLiteral, ParsedReport, ReportDependencies,

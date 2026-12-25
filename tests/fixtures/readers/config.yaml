@@ -1,0 +1,9 @@
+server: production
+port: 8080
+limits:
+  retries: 3
+---
+server: staging
+port: 9090
+limits:
+  retries: 1
