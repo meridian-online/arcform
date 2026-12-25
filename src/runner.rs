@@ -3178,7 +3178,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
     let (step_loop_result, record_address) = {
         let uploads = crate::lake::take_run_log_uploads();
         let address = uploads.first().map(|upload| upload.url.clone());
-        // What the uploads below publish, to know this run's copies by if one fails.
+        // What the uploads publish, and how this run's copies are known if one fails.
         let published = if uploads.is_empty() {
             Err("nothing was queued".to_string())
         } else {
@@ -3190,29 +3190,21 @@ pub(crate) fn run_with_overrides_and_scrubber(
                 manifest.check_samples,
             )
         };
-        let correct = |published: &std::result::Result<Vec<u8>, String>| {
+        // The record as it now stands comes from memory, not the disk, so a record that
+        // could not be rewritten there is still corrected where it was published.
+        let correct = |record: &contract::Contract| {
             published.as_ref().ok().and_then(|before| {
-                correct_published_run_logs(
-                    dir,
-                    &runs_dir,
-                    &run_id,
-                    &uploads,
-                    before,
-                    &scrubber,
-                    manifest.check_samples,
-                )
+                let now = published_contract(record, dir, &scrubber, manifest.check_samples);
+                let (address, uncorrected) = correct_published_run_logs(&uploads, before, &now);
+                for e in &uncorrected {
+                    terminal::eprintln_error_scrubbed(e, &scrubber);
+                }
+                address
             })
         };
         match (
             step_loop_result,
-            upload_run_logs(
-                dir,
-                &runs_dir,
-                &run_id,
-                uploads.clone(),
-                scrubber.values(),
-                manifest.check_samples,
-            ),
+            upload_run_logs(&published, uploads.clone()),
         ) {
             (result, Ok(())) => (result, address),
             (Ok(()), Err(e)) => {
@@ -3224,12 +3216,12 @@ pub(crate) fn run_with_overrides_and_scrubber(
                 run_contract.run.outcome = "error".to_string();
                 run_contract.run.error = Some(step_error_text(&e, &scrubber));
                 write_record(&run_contract, true);
-                (Err(e), correct(&published))
+                (Err(e), correct(&run_contract))
             }
             (Err(e), Err(upload)) => {
                 let upload = scrubber.scrub_error(upload);
                 terminal::eprintln_error_scrubbed(&upload, &scrubber);
-                (Err(e), correct(&published))
+                (Err(e), correct(&run_contract))
             }
         }
     };
@@ -3509,25 +3501,17 @@ pub(crate) fn ambient_connection_secrets(
     ambient_connection_secrets_with_lookup(manifest, |var| resolve_env_value(dotenv, var))
 }
 
-/// Upload `<runs_dir>/<run_id>.json`, as [`public_record`] gives it, to each key in
+/// Upload `record`, the run log as [`published_run_log`] gives it, to each key in
 /// `uploads`, only where no object is there yet, or where the object already holds
 /// these bytes (two publish steps in one run queue the same key). Every upload is
 /// tried; the first failure is returned, and any other printed.
 #[cfg(feature = "http-fetch")]
 fn upload_run_logs(
-    dir: &Path,
-    runs_dir: &Path,
-    run_id: &str,
+    record: &std::result::Result<Vec<u8>, String>,
     uploads: Vec<crate::lake::RunLogUpload>,
-    secrets: &[String],
-    check_samples: bool,
 ) -> Result<()> {
     use crate::lake::store::{PutCondition, StoreError};
 
-    if uploads.is_empty() {
-        return Ok(());
-    }
-    let record = published_run_log(dir, runs_dir, run_id, secrets, check_samples);
     let mut first = None;
     for upload in uploads {
         let result = record.clone().and_then(|bytes| {
@@ -3579,47 +3563,64 @@ fn published_run_log(
 #[cfg(feature = "http-fetch")]
 const CORRECTION_ATTEMPTS: u32 = 3;
 
-/// After an upload failed: put the run log as it now stands wherever `before`, this run's
-/// earlier copy, landed, so no destination records another outcome than the run's. A
-/// destination holding nothing, or a record that is not this run's, is left alone. Every
-/// destination is tried, the one whose upload failed too, since its copy may have landed
-/// with only the reply lost; one that cannot be corrected is printed. Returns the address
-/// of the first destination holding the record as it now stands.
+/// `record`, the run log in memory, as it is published: the bytes [`published_run_log`] would
+/// give once it is on disk.
 #[cfg(feature = "http-fetch")]
-fn correct_published_run_logs(
+fn published_contract(
+    record: &contract::Contract,
     dir: &Path,
-    runs_dir: &Path,
-    run_id: &str,
-    uploads: &[crate::lake::RunLogUpload],
-    before: &[u8],
     scrubber: &crate::secrets::SecretScrubber,
     check_samples: bool,
-) -> Option<String> {
-    let now = published_run_log(dir, runs_dir, run_id, scrubber.values(), check_samples);
+) -> std::result::Result<Vec<u8>, String> {
+    contract::contract_json_scrubbed(record, scrubber)
+        .map_err(|e| e.to_string())
+        .and_then(|json| public_record(json.as_bytes(), dir, scrubber.values(), check_samples))
+}
+
+/// After an upload failed: put `now`, the run log as it now stands, wherever `before`, this
+/// run's earlier copy, landed, so no destination records another outcome than the run's. A
+/// destination holding nothing, or a record that is not this run's, is left alone. Every
+/// destination is tried, the one whose upload failed too, since its copy may have landed
+/// with only the reply lost. A run that had failed before its uploads has nothing to
+/// correct, so its destinations are only read, once each. Returns the address of the first
+/// destination holding `now`, and an error for each that could not be corrected.
+#[cfg(feature = "http-fetch")]
+fn correct_published_run_logs(
+    uploads: &[crate::lake::RunLogUpload],
+    before: &[u8],
+    now: &std::result::Result<Vec<u8>, String>,
+) -> (Option<String>, Vec<Error>) {
+    if now.as_deref() == Ok(before) {
+        let holds = |upload: &&crate::lake::RunLogUpload| {
+            let there = upload.store.get(&upload.key).ok().flatten();
+            there.is_some_and(|(bytes, _)| bytes == before)
+        };
+        let found = uploads.iter().find(holds);
+        return (found.map(|upload| upload.url.clone()), Vec::new());
+    }
     let mut address = None;
+    let mut uncorrected = Vec::new();
     for upload in uploads {
-        let corrected = now
-            .clone()
-            .and_then(|now| correct_published_run_log(upload, before, &now));
+        let corrected = match now {
+            Ok(now) => correct_published_run_log(upload, before, now),
+            Err(reason) => Err(reason.clone()),
+        };
         match corrected {
             Ok(true) => {
                 address.get_or_insert_with(|| upload.url.clone());
             }
             Ok(false) => {}
-            Err(reason) => terminal::eprintln_error_scrubbed(
-                &Error::RunLogUpload {
-                    key: upload.key.clone(),
-                    snapshot_id: upload.snapshot_id,
-                    reason: format!(
-                        "a copy written before the run failed may still be there, and could \
-                         not be replaced: {reason}"
-                    ),
-                },
-                scrubber,
-            ),
+            Err(reason) => uncorrected.push(Error::RunLogUpload {
+                key: upload.key.clone(),
+                snapshot_id: upload.snapshot_id,
+                reason: format!(
+                    "a copy written before the run failed may still be there, and could not be \
+                     replaced: {reason}"
+                ),
+            }),
         }
     }
-    address
+    (address, uncorrected)
 }
 
 /// Replace `before` with `now` at `upload`'s key, and say whether the key holds `now`. Each

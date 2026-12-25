@@ -1255,18 +1255,23 @@ pub(crate) fn write_contract_scrubbed(
     scrubber: &crate::secrets::SecretScrubber,
 ) -> std::io::Result<()> {
     let path = runs_dir.join(format!("{run_id}.json"));
-    let json = if scrubber.is_empty() {
-        serde_json::to_string_pretty(contract).map_err(std::io::Error::other)?
-    } else {
-        let mut scrubbed = contract.clone();
-        scrubber.scrub_contract(&mut scrubbed);
-        serde_json::to_string_pretty(&scrubbed).map_err(std::io::Error::other)?
-    };
-    debug_assert!(
-        serde_json::from_str::<Contract>(&json).is_ok(),
-        "written run contract must deserialise as Contract"
-    );
-    std::fs::write(path, json)
+    contract_json_scrubbed(contract, scrubber).and_then(|json| {
+        debug_assert!(
+            serde_json::from_str::<Contract>(&json).is_ok(),
+            "written run contract must deserialise as Contract"
+        );
+        std::fs::write(path, json)
+    })
+}
+
+/// The run contract as [`write_contract_scrubbed`] writes it.
+pub(crate) fn contract_json_scrubbed(
+    contract: &Contract,
+    scrubber: &crate::secrets::SecretScrubber,
+) -> std::io::Result<String> {
+    let mut scrubbed = contract.clone();
+    scrubber.scrub_contract(&mut scrubbed);
+    serde_json::to_string_pretty(&scrubbed).map_err(std::io::Error::other)
 }
 
 /// Build the deduplicated asset list from the graph, measuring each asset where possible.

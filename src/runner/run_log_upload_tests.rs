@@ -12,6 +12,19 @@ fn upload(store: &Arc<DirStore>, key: &str) -> RunLogUpload {
     }
 }
 
+/// Publish the run log on disk to `uploads`, as the end of a run does.
+fn upload_run_logs(
+    dir: &Path,
+    runs_dir: &Path,
+    run_id: &str,
+    uploads: Vec<RunLogUpload>,
+    secrets: &[String],
+    check_samples: bool,
+) -> Result<()> {
+    let record = published_run_log(dir, runs_dir, run_id, secrets, check_samples);
+    super::upload_run_logs(&record, uploads)
+}
+
 #[test]
 fn the_run_log_is_uploaded_once_and_a_refusal_names_the_key_and_the_snapshot() {
     let dir = tempfile::tempdir().unwrap();
@@ -665,7 +678,9 @@ struct FaultyStore {
     inner: DirStore,
     lose_first_reply: std::sync::atomic::AtomicBool,
     refuse_replacing: bool,
+    refuse_reading: bool,
     replacements: std::sync::atomic::AtomicUsize,
+    reads: std::sync::atomic::AtomicUsize,
 }
 
 impl FaultyStore {
@@ -674,7 +689,9 @@ impl FaultyStore {
             inner: DirStore::new(root),
             lose_first_reply: false.into(),
             refuse_replacing: false,
+            refuse_reading: false,
             replacements: 0.into(),
+            reads: 0.into(),
         }
     }
 }
@@ -684,6 +701,10 @@ impl ObjectStore for FaultyStore {
         &self,
         key: &str,
     ) -> std::result::Result<Option<(Vec<u8>, crate::lake::store::ETag)>, StoreError> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.refuse_reading {
+            return Err(StoreError::Throttled);
+        }
         self.inner.get(key)
     }
     fn head(
@@ -723,8 +744,51 @@ impl ObjectStore for FaultyStore {
     }
 }
 
+/// A store whose every write fails, after putting a folder where the run's record was.
+struct LocksTheRecord {
+    runs: PathBuf,
+    refuses: Arc<dyn ObjectStore>,
+}
+
+impl ObjectStore for LocksTheRecord {
+    fn get(
+        &self,
+        key: &str,
+    ) -> std::result::Result<Option<(Vec<u8>, crate::lake::store::ETag)>, StoreError> {
+        self.refuses.get(key)
+    }
+    fn head(
+        &self,
+        key: &str,
+    ) -> std::result::Result<Option<crate::lake::store::ObjectHead>, StoreError> {
+        self.refuses.head(key)
+    }
+    fn put(
+        &self,
+        _: &str,
+        _: &[u8],
+        _: PutCondition,
+        _: Option<&str>,
+    ) -> std::result::Result<crate::lake::store::ETag, StoreError> {
+        // A folder in the record's place: no rewrite can succeed, whoever runs the test.
+        let record = self.runs.join(format!("{}.json", only_run_id(&self.runs)));
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        Err(StoreError::Other("refused".to_string()))
+    }
+    fn put_file(
+        &self,
+        _: &str,
+        _: &Path,
+        _: PutCondition,
+        _: Option<&str>,
+    ) -> std::result::Result<crate::lake::store::ETag, StoreError> {
+        unreachable!("a run log is put from memory")
+    }
+}
+
 /// What a run left behind: its result, its id, the outcomes on its stream's `run_complete`
-/// lines, its record on disk and the outcome in its DuckDB state.
+/// lines, its record on disk (null when it cannot be read) and the outcome in its DuckDB state.
 struct Left {
     result: Result<()>,
     run_id: String,
@@ -767,7 +831,10 @@ fn run_publishing(dir: &Path, stores: Vec<Arc<dyn ObjectStore>>) -> Left {
         .filter(|l| l["event"] == "run_complete")
         .map(|l| l["outcome"].as_str().unwrap().to_string())
         .collect();
-    let record = std::fs::read(runs.join(format!("{run_id}.json"))).unwrap();
+    let record = std::fs::read(runs.join(format!("{run_id}.json")))
+        .map_or(serde_json::Value::Null, |b| {
+            serde_json::from_slice(&b).unwrap()
+        });
     let state = duckdb::Connection::open(&db)
         .unwrap()
         .query_row(
@@ -780,7 +847,7 @@ fn run_publishing(dir: &Path, stores: Vec<Arc<dyn ObjectStore>>) -> Left {
         result,
         run_id,
         stream,
-        record: serde_json::from_slice(&record).unwrap(),
+        record,
         state,
     }
 }
@@ -931,7 +998,163 @@ fn a_correction_touches_only_this_runs_copy_and_gives_up_after_three_attempts() 
         .inner
         .put("runs/r1.json", b"old", PutCondition::Any, None)
         .unwrap();
+    let started = Instant::now();
     let e = correct_published_run_log(&to(refusing.clone()), b"old", b"new").unwrap_err();
     assert!(e.contains("throttling"), "{e}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(750),
+        "it waits 250 ms and then 500 ms between attempts"
+    );
     assert_eq!(replacements(&refusing), 3);
+}
+
+/// A run that had failed before its uploads published the outcome it still has: nothing is
+/// replaced or tried again, and the destination holding the record is still named.
+#[test]
+fn an_unchanged_record_is_looked_up_once_and_not_replaced() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let dir = tempfile::tempdir().unwrap();
+    let before = b"record".to_vec();
+    let unreadable = Arc::new(FaultyStore {
+        refuse_reading: true,
+        ..FaultyStore::new(dir.path().join("unreadable"))
+    });
+    let good = Arc::new(FaultyStore::new(dir.path().join("good")));
+    good.put("good/r1.json", &before, PutCondition::IfAbsent, None)
+        .unwrap();
+    let to = |store: &Arc<FaultyStore>, key: &str| RunLogUpload {
+        store: store.clone(),
+        key: key.to_string(),
+        url: format!("https://lake.example/{key}"),
+        snapshot_id: 7,
+    };
+    let (address, uncorrected) = correct_published_run_logs(
+        &[to(&unreadable, "bad/r1.json"), to(&good, "good/r1.json")],
+        &before,
+        &Ok(before.clone()),
+    );
+    assert!(uncorrected.is_empty(), "{uncorrected:?}");
+    assert_eq!(
+        address.as_deref(),
+        Some("https://lake.example/good/r1.json")
+    );
+    assert_eq!(unreadable.reads.load(SeqCst), 1);
+    assert_eq!(good.reads.load(SeqCst), 1);
+    assert_eq!(good.replacements.load(SeqCst), 0);
+}
+
+/// The published copy is corrected from the record in memory, so it does not depend on the
+/// record on disk having been rewritten.
+#[test]
+fn a_copy_is_corrected_when_the_record_on_disk_cannot_be_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let good: Arc<dyn ObjectStore> = Arc::new(DirStore::new(dir.path().join("good")));
+    let locks: Arc<dyn ObjectStore> = Arc::new(LocksTheRecord {
+        runs: contract::runs_dir(dir.path()),
+        refuses: Arc::new(DirStore::new(dir.path().join("refuses"))),
+    });
+    let left = run_publishing(dir.path(), vec![Arc::clone(&good), locks]);
+    assert!(left.record.is_null(), "the record was not rewritten");
+    assert_eq!(left.stream, ["error"]);
+    assert_eq!(left.state, "error");
+    let key = format!("lake0/{}.json", left.run_id);
+    assert_eq!(
+        published_outcome(good.as_ref(), &key).as_deref(),
+        Some("error")
+    );
+}
+
+#[test]
+fn a_correction_names_the_first_corrected_destination_and_each_it_could_not_correct() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = |name: &str, holds: Option<&[u8]>, refuse_reading: bool| {
+        let store = Arc::new(FaultyStore {
+            refuse_reading,
+            ..FaultyStore::new(dir.path().join(name))
+        });
+        if let Some(bytes) = holds {
+            store
+                .inner
+                .put("r1.json", bytes, PutCondition::Any, None)
+                .unwrap();
+        }
+        store
+    };
+    let unreadable = store("unreadable", Some(b"old"), true);
+    let stores = [
+        store("empty", None, false),
+        unreadable.clone(),
+        store("first", Some(b"old"), false),
+        store("second", Some(b"old"), false),
+    ];
+    let uploads: Vec<RunLogUpload> = (0i64..)
+        .zip(&stores)
+        .map(|(n, store)| RunLogUpload {
+            store: store.clone(),
+            key: "r1.json".to_string(),
+            url: format!("https://lake.example/{n}"),
+            snapshot_id: 40 + n,
+        })
+        .collect();
+
+    let (address, uncorrected) = correct_published_run_logs(&uploads, b"old", &Ok(b"new".to_vec()));
+    assert_eq!(address.as_deref(), Some("https://lake.example/2"));
+    assert_eq!(unreadable.reads.load(SeqCst), 3);
+    let [
+        Error::RunLogUpload {
+            key,
+            snapshot_id: 41,
+            reason,
+        },
+    ] = uncorrected.as_slice()
+    else {
+        panic!("{uncorrected:?}");
+    };
+    assert_eq!(key, "r1.json");
+    assert!(reason.contains("throttling"), "{reason}");
+    for store in &stores[2..] {
+        assert_eq!(store.inner.get("r1.json").unwrap().unwrap().0, b"new");
+    }
+
+    // A record that may not be published corrects nothing, and says so for each destination.
+    let (address, uncorrected) =
+        correct_published_run_logs(&uploads, b"new", &Err("holds a secret".to_string()));
+    assert_eq!(address, None);
+    assert_eq!(uncorrected.len(), uploads.len());
+}
+
+/// The corrected copy passes the same refusals and scrubbing as the first.
+#[test]
+fn a_corrected_record_is_scrubbed_and_refused_as_the_first_upload_is() {
+    use crate::secrets::SecretScrubber;
+
+    let dir = tempfile::tempdir().unwrap();
+    let left = run_publishing(dir.path(), vec![unwritable(dir.path())]);
+    let mut record: contract::Contract = serde_json::from_value(left.record).unwrap();
+    record.run.protocol.name = "zq-token-4471-protocol".to_string();
+    record.steps[0].check = Some(contract::CheckSection {
+        name: "c".to_string(),
+        risk: "r".to_string(),
+        severity: "warn".to_string(),
+        success: false,
+        rows_returned: 1,
+        sample: vec![vec![Some("cell".to_string())]],
+        sample_columns: vec!["v".to_string()],
+        error: None,
+    });
+    let secret = SecretScrubber::new(vec!["zq-token-4471".to_string()]);
+    let none = SecretScrubber::new(Vec::new());
+
+    assert!(published_contract(&record, dir.path(), &secret, true).is_err());
+    for check_samples in [true, false] {
+        let bytes = published_contract(&record, dir.path(), &none, check_samples).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["run"]["outcome"], "error");
+        assert!(!v["run"]["error"].as_str().unwrap().contains("lake0"));
+        let sample = v["steps"][0]["check"]["sample"].as_array().unwrap();
+        assert_eq!(sample.len(), usize::from(check_samples));
+    }
 }
