@@ -407,3 +407,55 @@ fn dir_names_the_protocol() {
     let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(answer["roles"]["input"], "build/in.parquet");
 }
+
+/// A list writes its files under one name with `*` where each item's value goes. A step
+/// after the list that reads one of them is told the list's step writes it; a step before
+/// the list reads a file that was there already, which no step writes.
+#[test]
+fn a_file_a_list_writes_names_the_lists_step_as_its_writer() {
+    let project_step = |name: &str, out: &str| {
+        format!(
+            "  - name: {name}\n    op: umap_project@1\n    with:\n      input: build/parts/acme.parquet\n      columns: [x, y]\n      out: maps/{out}.parquet\n"
+        )
+    };
+    let list = "  - name: parts\n    for_each: { values: [acme, apex], key: part }\n    steps:\n      - name: write_part\n        sql: models/write_part.sql\n";
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    std::fs::create_dir_all(project.join("models")).unwrap();
+    std::fs::create_dir_all(project.join("build")).unwrap();
+    std::fs::write(
+        project.join("models/write_part.sql"),
+        "COPY (SELECT range AS id, range * 1.0 AS x, range * 2.0 AS y FROM range(48)) \
+         TO 'build/parts/{{part}}.parquet' (FORMAT parquet);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("arcform.yaml"),
+        format!(
+            "name: step_describe\nengine: duckdb\ndb: build/fixture.duckdb\n\nsteps:\n{}{list}{}",
+            project_step("before", "before"),
+            project_step("after", "after")
+        ),
+    )
+    .unwrap();
+
+    let writer =
+        |step: &str| describe(project, step)["values"]["neighbors"]["bound"]["writer"].clone();
+    assert_eq!(writer("after"), "write_part");
+    assert_eq!(writer("before"), serde_json::Value::Null);
+
+    // The file a list is read from is not one it writes, though it sits beside them.
+    let read_from = list.replace(
+        "{ values: [acme, apex], key: part }",
+        "{ file: build/parts/list.parquet, key: part }",
+    );
+    std::fs::write(
+        project.join("arcform.yaml"),
+        format!(
+            "name: step_describe\nengine: duckdb\ndb: build/fixture.duckdb\n\nsteps:\n{read_from}{}",
+            project_step("after", "after").replace("acme.parquet", "list.parquet")
+        ),
+    )
+    .unwrap();
+    assert_eq!(writer("after"), serde_json::Value::Null);
+}

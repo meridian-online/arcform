@@ -4093,8 +4093,12 @@ fn format_protocol_reading_summary(reading: &crate::protocol_reading::ProtocolRe
             StepKind::Command => "command",
             StepKind::Check => "check",
             StepKind::Measure => "measure",
+            StepKind::Block => "block",
+            StepKind::Wait => "wait",
             StepKind::Hook => "hook",
         };
+        // A step inside a block sits under its block's line.
+        let indent = if step.block.is_some() { "    " } else { "  " };
         let mut details = Vec::new();
         if let Some(op) = &step.operator {
             details.push(format!("{}@{}", op.name, op.version));
@@ -4122,9 +4126,15 @@ fn format_protocol_reading_summary(reading: &crate::protocol_reading::ProtocolRe
             details.push(prod);
         }
         if details.is_empty() {
-            let _ = writeln!(out, "  {} [{}]", step.name, kind);
+            let _ = writeln!(out, "{indent}{} [{}]", step.name, kind);
         } else {
-            let _ = writeln!(out, "  {} [{}]: {}", step.name, kind, details.join("; "));
+            let _ = writeln!(
+                out,
+                "{indent}{} [{}]: {}",
+                step.name,
+                kind,
+                details.join("; ")
+            );
         }
     }
     if !reading.connections.is_empty() {

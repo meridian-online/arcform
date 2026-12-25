@@ -295,17 +295,36 @@ fn only_checks(copy: &Path) -> std::result::Result<(), String> {
         }
     }
     let steps = map.get_mut("steps").and_then(Value::as_sequence_mut);
-    for step in steps
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_mapping_mut)
-    {
+    for step in steps.map(|steps| each_leaf(steps)).into_iter().flatten() {
         if step.contains_key("check") {
             step.insert("severity".into(), "warn".into());
         }
     }
     let text = serde_yaml::to_string(&doc).map_err(|e| cannot(e.to_string()))?;
     std::fs::write(&path, text).map_err(|e| cannot(e.to_string()))
+}
+
+/// Each step of a manifest's `steps:` that runs something, as written: an entry that holds
+/// no steps of its own, and each step a block holds.
+fn each_leaf(steps: &mut [Value]) -> Vec<&mut serde_yaml::Mapping> {
+    let mut out = Vec::new();
+    for entry in steps.iter_mut() {
+        let Some(map) = entry.as_mapping_mut() else {
+            continue;
+        };
+        if map.get("steps").is_some_and(Value::is_sequence) {
+            let inner = map.get_mut("steps").and_then(Value::as_sequence_mut);
+            out.extend(
+                inner
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_mapping_mut),
+            );
+        } else {
+            out.push(map);
+        }
+    }
+    out
 }
 
 /// A copy of a Protocol folder, removed when dropped, on every return path.
@@ -523,10 +542,23 @@ fn rewrite_manifest(
     let Some(steps) = map.get_mut("steps").and_then(Value::as_sequence_mut) else {
         return Err(cannot("it has no list of steps".into()));
     };
-    steps.retain(|step| {
+    // A removed step goes wherever it is written, and a block left with no step goes too.
+    let removed = |step: &Value| {
         let name = step.get("name").and_then(Value::as_str);
-        !name.is_some_and(|name| plan.removed_steps.iter().any(|r| r == name))
-    });
+        name.is_some_and(|name| plan.removed_steps.iter().any(|r| r == name))
+    };
+    let emptied = |entry: &Value| {
+        entry
+            .get("steps")
+            .and_then(Value::as_sequence)
+            .is_some_and(|inner| inner.is_empty())
+    };
+    for entry in steps.iter_mut() {
+        if let Some(inner) = entry.get_mut("steps").and_then(Value::as_sequence_mut) {
+            inner.retain(|step| !removed(step));
+        }
+    }
+    steps.retain(|entry| !removed(entry) && !emptied(entry));
     let mut loads: IndexMap<&str, String> = IndexMap::new();
     for placement in &plan.placements {
         let Some(target) = &placement.table_target else {
@@ -548,10 +580,10 @@ fn rewrite_manifest(
             &placement.dest,
         ));
         std::fs::write(copy.join(&file), &*sql).map_err(|e| cannot(e.to_string()))?;
-        let Some(step) = steps.iter_mut().find_map(|step| {
-            step.as_mapping_mut()
-                .filter(|m| m.get("name").and_then(Value::as_str) == Some(&placement.step_name))
-        }) else {
+        let Some(step) = each_leaf(steps)
+            .into_iter()
+            .find(|step| step.get("name").and_then(Value::as_str) == Some(&placement.step_name))
+        else {
             return Err(cannot(format!("it has no step '{}'", placement.step_name)));
         };
         step.insert("sql".into(), file.into());

@@ -1016,6 +1016,9 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
     });
 
     let assets = build_assets(inp.manifest, inp.dir, inp.graph, conn.as_ref());
+    // The entries a block and its steps get in the run log come with the change that runs
+    // a block.
+    // top level: no run reaches here with a block, so each entry is a step that ran.
     let steps = inp
         .manifest
         .top_level_steps()
@@ -1274,6 +1277,10 @@ pub(crate) fn contract_json_scrubbed(
     serde_json::to_string_pretty(&scrubbed).map_err(std::io::Error::other)
 }
 
+/// What [`build_assets`] calls the files a list's step writes while it measures them.
+/// They are recorded as kind `file`.
+const LIST_FILES: &str = "list files";
+
 /// Build the deduplicated asset list from the graph, measuring each asset where possible.
 ///
 /// Each asset is measured net-new at run end: `file` assets are stat'd + hashed on disk
@@ -1291,7 +1298,7 @@ fn build_assets(
     let mut consumers: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut universe: BTreeSet<String> = BTreeSet::new();
 
-    for step in manifest.top_level_steps() {
+    for step in manifest.in_run_order() {
         let Some(sa) = graph.steps.get(&step.name) else {
             continue;
         };
@@ -1311,8 +1318,8 @@ fn build_assets(
     }
 
     let tilde_steps: BTreeSet<&str> = manifest
-        .top_level_steps()
-        .iter()
+        .leaves()
+        .into_iter()
         .filter(|s| crate::runner::step_expands_tilde(s))
         .map(|s| s.name.as_str())
         .collect();
@@ -1358,6 +1365,15 @@ fn build_assets(
                 .unwrap_or_else(|| default_kind_for_declared_name(name));
             let kind = match asset_kind {
                 AssetKind::File | AssetKind::Directory | AssetKind::Remote => asset_kind.as_str(),
+                // The files a list's step writes, one for each item: files, named by the
+                // pattern over every item, with nothing to measure as one.
+                AssetKind::Pattern
+                    if produced_by
+                        .as_deref()
+                        .is_some_and(|step| manifest.in_a_list(step)) =>
+                {
+                    LIST_FILES
+                }
                 // A pattern is never one relation either, but nothing in this
                 // report distinguishes it from a table with no producer today —
                 // both are unmeasurable through the engine and land as "source".
@@ -1380,6 +1396,7 @@ fn build_assets(
             let (path, bytes, row_count, content_hash) = match kind {
                 // A URL is not read from disk or the engine: no path, bytes or hash.
                 "remote" => (None, None, None, None),
+                LIST_FILES => (Some(name.clone()), None, None, None),
                 "file" => {
                     let (bytes, content_hash) = crate::runner::resolve_local_asset_path(
                         dir,
@@ -1407,6 +1424,7 @@ fn build_assets(
                     (None, bytes, row_count, content_hash)
                 }
             };
+            let kind = if kind == LIST_FILES { "file" } else { kind };
             AssetEntry {
                 id: format!("{kind}:{name}"),
                 kind: kind.to_string(),

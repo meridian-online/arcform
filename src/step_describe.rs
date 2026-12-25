@@ -38,10 +38,10 @@ pub(crate) fn step_describe(
     target: Option<&str>,
 ) -> Result<serde_json::Value> {
     let manifest = Manifest::load_on_target(dir, target)?;
-    let Some(found) = manifest.top_level_steps().iter().find(|s| s.name == step) else {
+    let Some(found) = manifest.leaves().into_iter().find(|s| s.name == step) else {
         let names: Vec<&str> = manifest
-            .top_level_steps()
-            .iter()
+            .leaves()
+            .into_iter()
             .map(|s| s.name.as_str())
             .collect();
         return Err(refused(format!(
@@ -170,8 +170,8 @@ impl Writers {
             Err(Error::StateBackend(_)) => crate::runner::WouldRun {
                 stale: Default::default(),
                 undecided: manifest
-                    .top_level_steps()
-                    .iter()
+                    .in_run_order()
+                    .into_iter()
                     .map(|s| s.name.clone())
                     .collect(),
             },
@@ -180,8 +180,8 @@ impl Writers {
         Ok(Writers {
             graph,
             order: manifest
-                .top_level_steps()
-                .iter()
+                .in_run_order()
+                .into_iter()
                 .map(|s| s.name.clone())
                 .collect(),
             would_run,
@@ -210,15 +210,36 @@ impl Writers {
             return None;
         }
         let lowered = path.to_lowercase();
-        self.order
-            .iter()
-            .filter(|name| *name != reader)
-            .find(|name| {
-                self.graph
-                    .steps
-                    .get(*name)
-                    .is_some_and(|assets| assets.produces.contains(&lowered))
+        let makers = || self.order.iter().filter(|name| *name != reader);
+        let by_name = makers().find(|name| {
+            self.graph
+                .steps
+                .get(*name)
+                .is_some_and(|assets| assets.produces.contains(&lowered))
+        });
+        // A list's step makes its files under one pattern, so a path no step makes by
+        // name is looked for among those.
+        // The asset graph has already decided which of the reader's files are a list's
+        // (not the file the list is read from, nor a path outside the folder), and holds
+        // the list's pattern among the reader's reads for those.
+        let by_pattern = || {
+            let read = &self.graph.steps.get(reader)?.reads;
+            // A path the graph still holds under its own name was not linked to a list.
+            if read.contains(&lowered) {
+                return None;
+            }
+            let before = self.order.iter().take_while(|name| *name != reader);
+            before.into_iter().find(|name| {
+                self.graph.steps.get(*name).is_some_and(|assets| {
+                    assets.produces.iter().any(|made| {
+                        assets.declared_kind.get(made)
+                            == Some(&crate::asset_kind::AssetKind::Pattern)
+                            && read.contains(made)
+                            && crate::block::may_meet(made, &lowered, false)
+                    })
+                })
             })
-            .map(String::as_str)
+        };
+        by_name.or_else(by_pattern).map(String::as_str)
     }
 }

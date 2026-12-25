@@ -258,7 +258,6 @@ pub(crate) fn restore_error(error: Error) -> Error {
 }
 
 /// Whether `text` holds a `{{column}}` or a token standing in for one.
-#[cfg(test)]
 pub(crate) fn holds_item_value(text: &str) -> bool {
     !placeholders(text).is_empty() || !tokens(text).is_empty()
 }
@@ -266,8 +265,6 @@ pub(crate) fn holds_item_value(text: &str) -> bool {
 /// The path `path` as a pattern over every item: each `{{column}}`, and each token standing
 /// in for one, becomes `*`. A folder's path gains `/**`, since a pattern matches files and
 /// never a folder: `build/files/{{ticker}}/` is `build/files/*/**`.
-// The asset graph reads a list's paths through this once it sees inside a block.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn as_pattern(path: &str, kind: AssetKind) -> String {
     let tokened = with_tokens(path);
     let mut out = String::with_capacity(tokened.len());
@@ -284,6 +281,56 @@ pub(crate) fn as_pattern(path: &str, kind: AssetKind) -> String {
         out.push_str("/**");
     }
     out
+}
+
+/// Whether a file could be both one a list writes, by `made` (a path [`as_pattern`] gave),
+/// and one `read` names: a file's path, a folder's (`folder` set) or a pattern. Each is
+/// compared part by part between `/`, lower-cased as the asset graph holds names. A `*`
+/// stands for any run of characters in one part and a `**` for any parts that follow; a
+/// part with `?` or `[` is taken to meet anything, since saying two patterns can't meet
+/// would leave a reader unlinked from the list that writes its file.
+pub(crate) fn may_meet(made: &str, read: &str, folder: bool) -> bool {
+    fn parts(path: &str) -> Vec<Vec<char>> {
+        crate::manifest::normalize_declared_path(path)
+            .to_lowercase()
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(|part| part.chars().collect())
+            .collect()
+    }
+    fn meet(a: &[char], b: &[char]) -> bool {
+        match (a.first(), b.first()) {
+            (None, None) => true,
+            (Some('*'), _) => meet(&a[1..], b) || (!b.is_empty() && meet(a, &b[1..])),
+            (_, Some('*')) => meet(a, &b[1..]) || (!a.is_empty() && meet(&a[1..], b)),
+            (Some(x), Some(y)) => x == y && meet(&a[1..], &b[1..]),
+            _ => false,
+        }
+    }
+    let any = |part: &[char]| *part == ['*', '*'];
+    let loose = |part: &[char]| part.iter().any(|c| matches!(c, '?' | '['));
+    let made = parts(made);
+    let mut read = parts(read);
+    if folder {
+        read.push(vec!['*', '*']);
+    }
+    let mut at = 0;
+    loop {
+        match (made.get(at), read.get(at)) {
+            (None, None) => return true,
+            (Some(part), _) | (_, Some(part)) if any(part) => {
+                // Everything from here on, as long as the other side has a part left.
+                return made.len() > at && read.len() > at;
+            }
+            (Some(a), Some(b)) => {
+                if !(loose(a) || loose(b) || meet(a, b)) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        at += 1;
+    }
 }
 
 // ------------------------------------------------------------------ stand-ins
@@ -940,6 +987,11 @@ pub(crate) fn validate_wait(step: &Step) -> Result<()> {
     Ok(())
 }
 
+/// The table a list keeps one row for each item in: `<block>_items`.
+pub(crate) fn items_table(block: &str) -> String {
+    format!("{block}_items")
+}
+
 /// Refuse a SQL step that writes to a remote address from inside a list or a block with a
 /// retry, as [`validate_block`] refuses an operator that publishes. It is asked once the
 /// Protocol's SQL has been read, since only the SQL says where a step writes.
@@ -998,6 +1050,37 @@ pub(crate) fn refuse_unbuilt(manifest: &Manifest) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_meets_the_files_a_list_makes() {
+        let made = "build/companies/*.csv";
+        // One item's file by name, in any case, and the folder they are written to.
+        assert!(may_meet(made, "build/companies/ACME.csv", false));
+        assert!(may_meet(made, "./build/companies/acme.csv", false));
+        assert!(may_meet(made, "build/companies/", true));
+        assert!(may_meet(made, "build", true));
+        // Another pattern that could match one of them.
+        assert!(may_meet(made, "build/companies/A*.csv", false));
+        assert!(may_meet(made, "build/*/*.csv", false));
+        assert!(may_meet(made, "build/**", false));
+        assert!(may_meet(made, "build/companies/[ab]*.csv", false));
+        // A file of another kind, in another folder or deeper is not one of them.
+        assert!(!may_meet(made, "build/companies/acme.parquet", false));
+        assert!(!may_meet(made, "build/prices/acme.csv", false));
+        assert!(!may_meet(made, "build/companies/2026/acme.csv", false));
+        assert!(!may_meet(made, "build/companies/acme.csv/", true));
+        assert!(!may_meet(made, "build/prices/", true));
+        assert!(!may_meet(made, "build/companies/*.parquet", false));
+
+        // A list that writes a folder for each item makes everything beneath it.
+        let folders = as_pattern("build/files/{{ticker}}/", AssetKind::Directory);
+        assert_eq!(folders, "build/files/*/**");
+        assert!(may_meet(&folders, "build/files/acme/2026/a.csv", false));
+        assert!(may_meet(&folders, "build/files/acme/", true));
+        assert!(may_meet(&folders, "build/files/", true));
+        assert!(!may_meet(&folders, "build/files/acme", false));
+        assert!(!may_meet(&folders, "build/other/a.csv", false));
+    }
 
     fn list_step(yaml: &str) -> Step {
         serde_yaml::from_str(yaml).expect("a step")

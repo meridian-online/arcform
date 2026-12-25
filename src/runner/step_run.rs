@@ -94,7 +94,7 @@ impl StepRun<'_> {
                 && let Some(reason) = self.staleness.propagated.get(&step.name)
                 && upstream_unchanged(
                     step,
-                    self.manifest.top_level_steps(),
+                    &self.manifest.leaves(),
                     self.dir,
                     self.state,
                     self.asset_graph,
@@ -778,7 +778,7 @@ impl StepRun<'_> {
                             self.resolved_params,
                         ),
                         step,
-                        self.manifest.top_level_steps(),
+                        &self.manifest.leaves(),
                         self.dir,
                         &progress.captured_hashes,
                     );
@@ -787,7 +787,7 @@ impl StepRun<'_> {
                     let input_hash = if step_can_skip(step) {
                         upstream_inputs(
                             step,
-                            self.manifest.top_level_steps(),
+                            &self.manifest.leaves(),
                             self.dir,
                             self.state,
                             self.asset_graph,

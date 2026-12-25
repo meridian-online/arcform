@@ -51,6 +51,9 @@ pub struct ProtocolReading {
 pub struct StepReading {
     pub name: String,
     pub kind: StepKind,
+    /// The block that holds this step, for a step inside one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
     /// Resolved operator details for `op:` steps.
     pub operator: Option<OperatorRef>,
     /// Per-statement lineage for `sql:`, `check:`, and `measure:` pipeline steps;
@@ -97,13 +100,18 @@ pub enum StepKind {
     Sql,
     /// An `op:` pipeline step.
     Op,
-    /// A `command:` pipeline step. A block of steps and a `wait:` step are reported as
-    /// this too, until a reading has a kind for each.
+    /// A `command:` pipeline step.
     Command,
     /// A `check:` pipeline step.
     Check,
     /// A `measure:` pipeline step.
     Measure,
+    /// A block: an entry of `steps:` that holds steps of its own, listed just before
+    /// them. Its `reads` are what its list and its condition read, and a list `creates`
+    /// its items table.
+    Block,
+    /// A `wait:` step. Its `reads` are the tables its `query` reads, when it has one.
+    Wait,
     /// A lifecycle hook (`on_init`, `on_success`, `on_failure`, or `on_exit`), listed in
     /// run order with empty `statements`, `reads`, `creates`, `changes`, and
     /// `Declared::Absent`, consistent with `AssetGraph::build` which only graphs `steps`.
@@ -352,22 +360,32 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
     crate::check::refuse_publish_before_error_check(&manifest, &graph)?;
     graph.validate_no_input_writes(&manifest, dir, options.duckdb.as_deref())?;
     graph.validate_no_case_collisions()?;
-    let step_order: Vec<String> = manifest
-        .top_level_steps()
-        .iter()
-        .map(|s| s.name.clone())
-        .collect();
+    let in_order = manifest.in_run_order();
+    let step_order: Vec<String> = in_order.iter().map(|s| s.name.clone()).collect();
     graph.validate_order(&step_order)?;
 
-    let mut steps = Vec::with_capacity(manifest.top_level_steps().len() + 4);
+    // Each entry as written, by its name: a step inside a block is not at the place in
+    // `steps:` that its place in the run would suggest.
+    let mut raw_by_name: BTreeMap<&str, &serde_yaml::Value> = BTreeMap::new();
+    for entry in raw_steps.into_iter().flatten() {
+        let inner = entry.get("steps").and_then(serde_yaml::Value::as_sequence);
+        for raw in std::iter::once(entry).chain(inner.into_iter().flatten()) {
+            if let Some(name) = raw.get("name").and_then(serde_yaml::Value::as_str) {
+                raw_by_name.entry(name).or_insert(raw);
+            }
+        }
+    }
+
+    let mut steps = Vec::with_capacity(in_order.len() + 4);
     if let Some(ref hook) = manifest.hooks.on_init {
         steps.push(hook_reading(hook));
     }
-    for (idx, step) in manifest.top_level_steps().iter().enumerate() {
-        let raw_step = raw_steps.and_then(|seq| seq.get(idx));
+    for step in in_order {
+        let raw_step = raw_by_name.get(step.name.as_str()).copied();
         let step_sql = built.sql_steps.get(&step.name);
         let step_assets = graph.steps.get(&step.name);
         let mut reading = build_step_reading(step, raw_step, step_sql, step_assets);
+        reading.block = manifest.block_of(&step.name).map(|b| b.name.clone());
         reading.connection =
             resolved_step_connection(&manifest, step).map(|(alias, _)| alias.to_string());
         steps.push(reading);
@@ -450,7 +468,7 @@ pub(crate) fn read_protocol_spec(dir: &Path, include_models: bool) -> Result<Pro
                 .map_err(|e| Error::ManifestValidation(e.to_string()))?;
             let (models, model_errors) = if include_models {
                 let mut paths = BTreeSet::new();
-                for step in manifest.top_level_steps() {
+                for step in manifest.leaves() {
                     if let Some(sql) = step.sql_file() {
                         paths.insert(sql.to_string());
                     }
@@ -533,6 +551,7 @@ fn hook_reading(hook: &Step) -> StepReading {
     StepReading {
         name: hook.name.clone(),
         kind: StepKind::Hook,
+        block: None,
         operator: None,
         statements: Vec::new(),
         reads: Vec::new(),
@@ -555,7 +574,11 @@ fn build_step_reading(
     step_sql: Option<&StepSql>,
     step_assets: Option<&StepAssets>,
 ) -> StepReading {
-    let kind = if step.sql.is_some() {
+    let kind = if step.is_block() {
+        StepKind::Block
+    } else if step.wait.is_some() {
+        StepKind::Wait
+    } else if step.sql.is_some() {
         StepKind::Sql
     } else if step.is_check() {
         StepKind::Check
@@ -591,6 +614,7 @@ fn build_step_reading(
     StepReading {
         name: step.name.clone(),
         kind,
+        block: None,
         operator,
         statements,
         reads,
@@ -716,7 +740,7 @@ fn build_asset_readings(manifest: &Manifest, graph: &AssetGraph) -> Vec<AssetRea
     let mut consumed_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut universe: BTreeSet<String> = BTreeSet::new();
 
-    for step in manifest.top_level_steps() {
+    for step in manifest.in_run_order() {
         let Some(sa) = graph.steps.get(&step.name) else {
             continue;
         };
@@ -765,6 +789,11 @@ fn build_asset_readings(manifest: &Manifest, graph: &AssetGraph) -> Vec<AssetRea
 
             let kind = match asset_kind {
                 AssetKind::File | AssetKind::Directory | AssetKind::Remote => asset_kind.as_str(),
+                // The files a list's step writes, one for each item, under the pattern
+                // over every item.
+                AssetKind::Pattern if creators.iter().any(|step| manifest.in_a_list(step)) => {
+                    AssetKind::File.as_str()
+                }
                 AssetKind::Pattern | AssetKind::Table => {
                     if creators.is_empty() && changers.is_empty() {
                         "source"

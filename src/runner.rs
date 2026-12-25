@@ -1102,7 +1102,7 @@ struct CommandLine<'a> {
 /// hook's `command:`, and each precondition's `command:` and tool `version:`.
 fn command_lines(manifest: &Manifest) -> Vec<CommandLine<'_>> {
     let mut lines = Vec::new();
-    for step in manifest.top_level_steps() {
+    for step in manifest.leaves() {
         let place = format!("step '{}'", step.name);
         let step_tools = step.preconditions.iter().filter_map(|p| match p {
             crate::precondition::Precondition::Tool { tool } => Some(tool),
@@ -1547,6 +1547,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
         extensions.add_declared_extensions(&declared_outcomes, declared_pinned, &declared_warnings);
     }
     let stdout_style = terminal::Style::stdout();
+    // top level: a Protocol with no entry has nothing to run.
     if manifest.top_level_steps().is_empty() {
         println!("{}", stdout_style.dimmed("No steps defined."));
         return Ok(());
@@ -1662,8 +1663,8 @@ pub(crate) fn run_with_overrides_and_scrubber(
 
     // Each step comes after the steps that make what it reads.
     let step_order: Vec<String> = manifest
-        .top_level_steps()
-        .iter()
+        .in_run_order()
+        .into_iter()
         .map(|s| s.name.clone())
         .collect();
     asset_graph.validate_order(&step_order)?;
@@ -1673,8 +1674,8 @@ pub(crate) fn run_with_overrides_and_scrubber(
     // stands in for them; it is read here, before anything is initialised, so a CSV
     // that cannot be read leaves no run behind.
     let reads_history = manifest
-        .top_level_steps()
-        .iter()
+        .leaves()
+        .into_iter()
         .any(|s| s.is_check() || s.is_measure());
     let history_csv = match std::env::var_os(check::MEASURE_HISTORY_ENV) {
         Some(csv) if reads_history => Some(check::history_from_csv(Path::new(&csv))?),
@@ -1746,8 +1747,8 @@ pub(crate) fn run_with_overrides_and_scrubber(
     // that may not publish, so it needs neither its secrets nor its packs.
     let will_run: std::collections::HashSet<String> = if overrides.no_publish {
         manifest
-            .top_level_steps()
-            .iter()
+            .leaves()
+            .into_iter()
             .filter(|s| staleness.stale.contains(&s.name) && !step_publishes(s))
             .map(|s| s.name.clone())
             .collect()
@@ -1907,6 +1908,8 @@ pub(crate) fn run_with_overrides_and_scrubber(
                 pipeline_timeout,
                 stdout_style,
             };
+            // top level: each entry is run as one. No run reaches here with a block, whose
+            // steps are run by the change that runs a block.
             let result = manifest
                 .top_level_steps()
                 .iter()
@@ -2056,6 +2059,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
     // fails a run that had succeeded, as before), then uploads the published copy, then
     // sends the webhook, so the webhook always reports the final outcome.
     // on_exit runs if on_init was attempted OR if any steps ran (even without on_init).
+    // top level: a Protocol with no entry ran no step.
     let should_run_exit = init_attempted || !manifest.top_level_steps().is_empty();
     let exit_hook = manifest.hooks.on_exit.as_ref().filter(|_| should_run_exit);
 
@@ -3066,7 +3070,7 @@ fn compute_staleness(
 
     if force {
         // Force mode: everything is stale — nothing is skipped, so no reasons.
-        for step in manifest.top_level_steps() {
+        for step in manifest.in_run_order() {
             stale.insert(step.name.clone());
         }
         return Ok(Staleness {
@@ -3087,7 +3091,21 @@ fn compute_staleness(
     let mut reasons: HashMap<String, SkipReason> = HashMap::new();
     let mut op_config_hashes: std::collections::BTreeMap<String, Option<String>> =
         std::collections::BTreeMap::new();
-    for step in manifest.top_level_steps() {
+    let in_order = manifest.in_run_order();
+    let leaves = manifest.leaves();
+    for step in in_order.iter().copied() {
+        // A block's list and its condition are read when the run reaches the block, so
+        // before then nothing says whether its steps would run: a run starts the block,
+        // and a question asked without running leaves it and its steps undecided. A wait
+        // asks on each run.
+        if step.is_block() || step.wait.is_some() || manifest.block_of(&step.name).is_some() {
+            if env.is_some() || step.wait.is_some() {
+                stale.insert(step.name.clone());
+            } else {
+                undecided.insert(step.name.clone());
+            }
+            continue;
+        }
         // A `command:` step with no `preconditions:` has no skip path at all, so
         // there is nothing for a hash to decide. This is the one branch that reaches
         // a verdict without asking `is_hash_stale`, and the verdict it reaches is
@@ -3165,7 +3183,7 @@ fn compute_staleness(
         }
 
         if hash_check != HashCheck::Stale
-            && let Some(reason) = capture_staleness(step, manifest.top_level_steps(), dir, state)?
+            && let Some(reason) = capture_staleness(step, &leaves, dir, state)?
         {
             hash_check = HashCheck::Stale;
             stale_reasons.insert(step.name.clone(), reason);
@@ -3235,7 +3253,7 @@ fn compute_staleness(
     // an unchanged `INSERT` for it would append its rows twice. Nor is an input that cannot
     // be read now: a file its producer made that is gone makes the producer stale, and
     // Phase 2 reaches this step from there.
-    for step in manifest.top_level_steps() {
+    for step in leaves.iter().copied() {
         if stale.contains(&step.name) {
             continue;
         }
@@ -3245,14 +3263,7 @@ fn compute_staleness(
         let Some(read) = UpstreamInputs::recorded(&prior.input_hash) else {
             continue;
         };
-        let now = upstream_inputs(
-            step,
-            manifest.top_level_steps(),
-            dir,
-            state,
-            asset_graph,
-            all_produced,
-        )?;
+        let now = upstream_inputs(step, &leaves, dir, state, asset_graph, all_produced)?;
         if let Some(now) = now
             && missed_upstream(&read, &prior.last_run_at, &now)
         {
@@ -3263,12 +3274,12 @@ fn compute_staleness(
     // Which earlier steps capture a value each skippable step names. A source that cannot
     // be read has already made its step stale.
     let captures: HashMap<&str, std::collections::BTreeMap<String, &crate::manifest::Step>> =
-        manifest
-            .top_level_steps()
+        leaves
             .iter()
+            .copied()
             .filter(|s| step_can_skip(s))
             .filter_map(|s| {
-                let named = step_captures(s, manifest.top_level_steps(), dir)?;
+                let named = step_captures(s, &leaves, dir)?;
                 (!named.is_empty()).then_some((s.name.as_str(), named))
             })
             .collect();
@@ -3292,7 +3303,7 @@ fn compute_staleness(
     let mut pulled_any = true;
     while pulled_any {
         pulled_any = false;
-        for (step_pos, step) in manifest.top_level_steps().iter().enumerate() {
+        for (step_pos, step) in in_order.iter().copied().enumerate() {
             if !stale.contains(&step.name) || reasons.contains_key(&step.name) {
                 continue;
             }
@@ -3314,30 +3325,23 @@ fn compute_staleness(
                 continue;
             };
             let target_lower = target.to_lowercase();
-            let already_rebuilding = manifest.top_level_steps()[..step_pos]
-                .iter()
-                .any(|earlier| {
-                    stale.contains(&earlier.name)
-                        && !reasons.contains_key(&earlier.name)
-                        && asset_graph
-                            .steps
-                            .get(&earlier.name)
-                            .is_some_and(|sa| sa.creates.contains(&target_lower))
-                });
+            let already_rebuilding = in_order[..step_pos].iter().any(|earlier| {
+                stale.contains(&earlier.name)
+                    && !reasons.contains_key(&earlier.name)
+                    && asset_graph
+                        .steps
+                        .get(&earlier.name)
+                        .is_some_and(|sa| sa.creates.contains(&target_lower))
+            });
             if already_rebuilding {
                 continue;
             }
-            if let Some(creator) =
-                manifest.top_level_steps()[..step_pos]
-                    .iter()
-                    .rev()
-                    .find(|earlier| {
-                        asset_graph
-                            .steps
-                            .get(&earlier.name)
-                            .is_some_and(|sa| sa.creates.contains(&target_lower))
-                    })
-            {
+            if let Some(creator) = in_order[..step_pos].iter().rev().find(|earlier| {
+                asset_graph
+                    .steps
+                    .get(&earlier.name)
+                    .is_some_and(|sa| sa.creates.contains(&target_lower))
+            }) {
                 let creator_name = creator.name.clone();
                 stale.insert(creator_name.clone());
                 stale_reasons
@@ -3363,7 +3367,7 @@ fn compute_staleness(
     // which may name other values, so this repeats until nothing is added.
     loop {
         let mut pulled: Vec<String> = Vec::new();
-        for reader in manifest.top_level_steps() {
+        for reader in leaves.iter().copied() {
             if !stale.contains(&reader.name) {
                 continue;
             }
@@ -3498,7 +3502,7 @@ pub(crate) fn preflight_assets(
     let packs = PackPlan::build(&manifest)?;
     let mut steps: std::collections::HashSet<String> = std::collections::HashSet::new();
     if force {
-        steps.extend(manifest.top_level_steps().iter().map(|s| s.name.clone()));
+        steps.extend(manifest.leaves().into_iter().map(|s| s.name.clone()));
     } else if !packs.is_empty() {
         let asset_graph = AssetGraph::build(&manifest, dir);
         let would = would_run_with(&manifest, dir, &asset_graph, &packs, cli_params)?;
@@ -3532,8 +3536,8 @@ pub(crate) fn check_secrets(
         if force {
             Some(
                 manifest
-                    .top_level_steps()
-                    .iter()
+                    .leaves()
+                    .into_iter()
                     .map(|s| s.name.clone())
                     .collect(),
             )
@@ -3692,11 +3696,12 @@ fn captured_hash(value: &str, scrubber: &crate::secrets::SecretScrubber) -> Stri
 /// `None` when the step's source cannot be read.
 fn step_captures<'a>(
     step: &crate::manifest::Step,
-    steps: &'a [crate::manifest::Step],
+    steps: &[&'a crate::manifest::Step],
     dir: &Path,
 ) -> Option<std::collections::BTreeMap<String, &'a crate::manifest::Step>> {
     let mut captures: std::collections::BTreeMap<String, &crate::manifest::Step> = steps
         .iter()
+        .copied()
         .take_while(|s| s.name != step.name)
         .filter_map(|s| Some((s.output.as_ref()?.to_uppercase(), s)))
         .collect();
@@ -3713,7 +3718,7 @@ fn step_captures<'a>(
 fn with_captures(
     param_hash: String,
     step: &crate::manifest::Step,
-    steps: &[crate::manifest::Step],
+    steps: &[&crate::manifest::Step],
     dir: &Path,
     captured: &HashMap<String, String>,
 ) -> String {
@@ -3763,7 +3768,7 @@ fn recorded_params(
 /// A value the step read that no earlier step captures any more is a change too.
 fn capture_staleness(
     step: &crate::manifest::Step,
-    steps: &[crate::manifest::Step],
+    steps: &[&crate::manifest::Step],
     dir: &Path,
     state: &dyn StateBackend,
 ) -> Result<Option<String>> {
@@ -5366,7 +5371,7 @@ fn missed_upstream(read: &UpstreamInputs, read_at: &str, now: &UpstreamInputs) -
 /// is never evidence of sameness, so nothing unreadable can certify a skip.
 fn upstream_inputs(
     step: &crate::manifest::Step,
-    steps: &[crate::manifest::Step],
+    steps: &[&crate::manifest::Step],
     dir: &Path,
     state: &dyn StateBackend,
     asset_graph: &AssetGraph,
@@ -5403,7 +5408,7 @@ fn upstream_inputs(
                     Some(raws) if raws.len() > 1 => return Ok(None),
                     _ => read,
                 };
-                let producer_step = steps.iter().find(|s| &s.name == *producer_name);
+                let producer_step = steps.iter().copied().find(|s| &s.name == *producer_name);
                 let producer_expands_tilde = producer_step.is_some_and(step_expands_tilde);
                 let digest = hash_asset_for_step(
                     step,
@@ -5535,7 +5540,7 @@ fn upstream_inputs(
 ///   [`capture_staleness`]).
 fn upstream_unchanged(
     step: &crate::manifest::Step,
-    steps: &[crate::manifest::Step],
+    steps: &[&crate::manifest::Step],
     dir: &Path,
     state: &dyn StateBackend,
     asset_graph: &AssetGraph,

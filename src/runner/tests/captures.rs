@@ -364,14 +364,14 @@ fn an_unreadable_row_is_not_read_as_an_unchanged_value() {
     let state = MockStateBackend::new();
     run_printing(dir.path(), &state, "one");
     let manifest = Manifest::load(dir.path()).unwrap();
-    let steps = manifest.top_level_steps();
-    let label = steps.iter().find(|s| s.name == "label").unwrap();
+    let steps = manifest.leaves();
+    let label = steps.iter().copied().find(|s| s.name == "label").unwrap();
     let staleness = |unreadable: &str| {
         let state = UnreadableRow {
             state: &state,
             unreadable,
         };
-        capture_staleness(label, steps, dir.path(), &state)
+        capture_staleness(label, &steps, dir.path(), &state)
     };
     assert_eq!(staleness("other").unwrap(), None);
     assert!(staleness("label").is_err());

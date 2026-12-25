@@ -102,8 +102,8 @@ pub(crate) fn unchanged_folders(dir: &Path, manifest: &Manifest) -> Vec<PathBuf>
         return Vec::new();
     }
     manifest
-        .top_level_steps()
-        .iter()
+        .leaves()
+        .into_iter()
         .filter_map(|step| {
             let model = std::fs::read_to_string(dir.join(step.sql.as_ref()?)).ok()?;
             let raw = crate::record::recorded_output_folder(&step.name, &model)?;

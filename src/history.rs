@@ -1424,6 +1424,9 @@ fn name_steps(spec_path: &Path, before: Option<&str>, after: &str) -> StepNote<'
 /// a name, since a step cannot then be told from its namesake. A spec with no
 /// `steps` has none, and a step compares as the value it parses to, so a comment
 /// or the order of its keys is no change.
+///
+/// A step inside a block is named `block/step`, and the block itself compares without
+/// its steps, so a change to one step inside names that step and not the block.
 fn steps_of(text: &str) -> Option<Vec<(String, serde_yaml::Value)>> {
     let spec = match serde_yaml::from_str::<serde_yaml::Value>(text) {
         Ok(serde_yaml::Value::Mapping(spec)) => spec,
@@ -1435,12 +1438,28 @@ fn steps_of(text: &str) -> Option<Vec<(String, serde_yaml::Value)>> {
         Some(_) => return None,
     };
     let mut named: Vec<(String, serde_yaml::Value)> = Vec::new();
-    for step in steps {
-        let name = step.get("name")?.as_str()?.to_string();
+    let mut add = |name: String, step: serde_yaml::Value| {
         if named.iter().any(|(earlier, _)| *earlier == name) {
             return None;
         }
-        named.push((name, step.clone()));
+        named.push((name, step));
+        Some(())
+    };
+    for step in steps {
+        let name = step.get("name")?.as_str()?.to_string();
+        let Some(serde_yaml::Value::Sequence(inner)) = step.get("steps") else {
+            add(name, step.clone())?;
+            continue;
+        };
+        let mut block = step.clone();
+        if let Some(block) = block.as_mapping_mut() {
+            block.remove("steps");
+        }
+        for step in inner {
+            let inner_name = step.get("name")?.as_str()?;
+            add(format!("{name}/{inner_name}"), step.clone())?;
+        }
+        add(name, block)?;
     }
     Some(named)
 }

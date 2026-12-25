@@ -239,7 +239,7 @@ pub(crate) fn connection_catalog(manifest: &Manifest) -> ConnectionCatalog {
             (name.to_ascii_lowercase(), target)
         })
         .collect();
-    let implicit = manifest.top_level_steps().iter().any(|step| {
+    let implicit = manifest.leaves().into_iter().any(|step| {
         matches!(
             resolved_step_connection(manifest, step),
             Some((IMPLICIT_ENGINE_ALIAS, _))

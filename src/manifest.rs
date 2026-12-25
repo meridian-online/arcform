@@ -1462,6 +1462,28 @@ impl Manifest {
             .collect()
     }
 
+    /// [`leaves`](Self::leaves) for a reader that hands a step's settings to its operator
+    /// before a list's items are known: a step inside a list comes with each `{{column}}`
+    /// stood in for (see [`crate::block::stand_in`]), since the operator would refuse the
+    /// braces. Every other step is as written.
+    pub(crate) fn leaves_to_read(&self) -> Vec<std::borrow::Cow<'_, Step>> {
+        use std::borrow::Cow;
+        let mut out = Vec::new();
+        for entry in &self.steps {
+            let Some(inner) = &entry.steps else {
+                out.push(Cow::Borrowed(entry));
+                continue;
+            };
+            for step in inner {
+                out.push(match crate::block::stand_in(step) {
+                    Ok(stood) if entry.for_each.is_some() => Cow::Owned(stood),
+                    _ => Cow::Borrowed(step),
+                });
+            }
+        }
+        out
+    }
+
     /// Each entry in run order, a block just before the steps it holds.
     pub fn in_run_order(&self) -> Vec<&Step> {
         fn walk<'a>(steps: &'a [Step], out: &mut Vec<&'a Step>) {
@@ -1487,6 +1509,12 @@ impl Manifest {
     pub fn block_of(&self, step: &str) -> Option<&Step> {
         self.blocks()
             .find(|block| block.steps.iter().flatten().any(|inner| inner.name == step))
+    }
+
+    /// Whether the step named `step` is inside a block with a list (`for_each`).
+    pub(crate) fn in_a_list(&self, step: &str) -> bool {
+        self.block_of(step)
+            .is_some_and(|block| block.for_each.is_some())
     }
 
     /// Where this Protocol's working database is: `db:` relative to the manifest

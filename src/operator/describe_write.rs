@@ -231,8 +231,8 @@ fn protocol_digest(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).ok()?;
     let manifest = Manifest::from_yaml_str(&text).ok()?;
     let sql: BTreeSet<&str> = manifest
-        .top_level_steps()
-        .iter()
+        .leaves()
+        .into_iter()
         .filter_map(|s| s.sql_file())
         .collect();
     let mut digest = Sha256::new();

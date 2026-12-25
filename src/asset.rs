@@ -237,6 +237,53 @@ impl UnreadableStep {
     }
 }
 
+/// Read a query written in the Protocol itself, a block's `only_if` or a wait's `query`,
+/// and record the tables it reads as `step_assets`' reads. It runs on the Protocol's own
+/// database, as a check does. `setting` names it where a statement can't be read.
+#[allow(clippy::too_many_arguments)]
+fn read_inline_query(
+    manifest: &Manifest,
+    step: &Step,
+    setting: &str,
+    query: &str,
+    duckdb: Option<&Path>,
+    connections: &ConnectionCatalog,
+    graph: &mut AssetGraph,
+    step_assets: &mut StepAssets,
+) {
+    let reading = if engine_is_runnable(&manifest.engine) {
+        introspect::read_sql_with_connections(query, "duckdb", duckdb, connections)
+    } else {
+        introspect::read_sql_for_engine_with(query, &manifest.engine, duckdb)
+    };
+    if let Some(reason) = &reading.unreadable {
+        graph.unreadable.push(UnreadableStep {
+            step: step.name.clone(),
+            file: setting.to_string(),
+            reason: reason.clone(),
+        });
+    }
+    for unread in &reading.unread {
+        graph
+            .warnings
+            .push(introspect::unread_warning(&step.name, setting, unread));
+    }
+    let assets = reading.merged();
+    for asset in &assets.inputs {
+        if crate::check::is_reserved_table(asset) {
+            continue;
+        }
+        let kind = assets.kinds.get(asset).copied().unwrap_or(AssetKind::Table);
+        StepAssets::record(
+            &mut step_assets.reads,
+            &mut step_assets.declared_case,
+            &mut step_assets.declared_kind,
+            asset,
+            kind,
+        );
+    }
+}
+
 /// The tables a query on connection `alias` names there, without the alias: the remote
 /// tables it reads, or the tables it reads in a local connection's database file.
 fn tables_on(alias: &str, assets: &introspect::SqlAssets) -> BTreeSet<String> {
@@ -276,7 +323,7 @@ impl AssetGraph {
         let mut graph = AssetGraph {
             steps: BTreeMap::new(),
             step_order: manifest
-                .top_level_steps()
+                .in_run_order()
                 .iter()
                 .map(|s| s.name.clone())
                 .collect(),
@@ -316,9 +363,88 @@ impl AssetGraph {
         // step declares is known.
         let mut unread_calls: Vec<(&str, String)> = Vec::new();
 
-        // Phase 1 & 2: Infer from SQL + merge declared fields.
-        for step in manifest.top_level_steps() {
+        // The files a list's steps write, each as the pattern over every item, lowercased.
+        let mut list_made: BTreeMap<String, (usize, Option<String>)> = BTreeMap::new();
+
+        // Phase 1 & 2: Infer from SQL + merge declared fields. A block has a node of its
+        // own, just before its steps', holding what its list and its condition read and
+        // the items table a list makes; each step inside has a node holding what it reads
+        // and makes, so each thing has one maker.
+        for (at, written) in manifest.in_run_order().into_iter().enumerate() {
             let mut step_assets = StepAssets::default();
+
+            if written.is_block() {
+                if let Some(list) = &written.for_each {
+                    if let Some(table) = &list.table {
+                        StepAssets::record(
+                            &mut step_assets.reads,
+                            &mut step_assets.declared_case,
+                            &mut step_assets.declared_kind,
+                            table,
+                            AssetKind::Table,
+                        );
+                    }
+                    if let Some(file) = &list.file {
+                        StepAssets::record(
+                            &mut step_assets.reads,
+                            &mut step_assets.declared_case,
+                            &mut step_assets.declared_kind,
+                            file,
+                            resolve_read_kind(file, AssetKind::File),
+                        );
+                    }
+                    step_assets.record_created(
+                        &crate::block::items_table(&written.name),
+                        AssetKind::Table,
+                    );
+                }
+                if let Some(query) = &written.only_if {
+                    read_inline_query(
+                        manifest,
+                        written,
+                        "only_if",
+                        query,
+                        duckdb,
+                        &connections,
+                        &mut graph,
+                        &mut step_assets,
+                    );
+                }
+                graph.steps.insert(written.name.clone(), step_assets);
+                continue;
+            }
+            if let Some(query) = written.wait.as_ref().and_then(|w| w.r#for.query.as_deref()) {
+                read_inline_query(
+                    manifest,
+                    written,
+                    "wait",
+                    query,
+                    duckdb,
+                    &connections,
+                    &mut graph,
+                    &mut step_assets,
+                );
+            }
+
+            // A list's step is read before its items are known: each `{{column}}` in its
+            // settings is stood in for, and a name that holds one is the pattern over
+            // every item, so a file the step writes links to whatever reads it.
+            let in_list = manifest.in_a_list(&written.name);
+            let stood = in_list
+                .then(|| crate::block::stand_in(written).ok())
+                .flatten();
+            let step = stood.as_ref().unwrap_or(written);
+            let over_items = |raw: &str, kind: AssetKind| -> (String, AssetKind) {
+                if in_list && crate::block::holds_item_value(raw) {
+                    let pattern = crate::block::as_pattern(raw, kind);
+                    match kind {
+                        AssetKind::File | AssetKind::Directory => (pattern, AssetKind::Pattern),
+                        other => (pattern, other),
+                    }
+                } else {
+                    (raw.to_string(), kind)
+                }
+            };
 
             // Phase 1: SQL introspection. Already case-preserved — a path embedded
             // in SQL text (e.g. `read_csv('build/ncen/2026q2/REGISTRANT.tsv')`) is
@@ -362,7 +488,8 @@ impl AssetGraph {
                                 .get(asset)
                                 .copied()
                                 .unwrap_or(AssetKind::Table);
-                            step_assets.record_created(asset, kind);
+                            let (asset, kind) = over_items(asset, kind);
+                            step_assets.record_created(&asset, kind);
                         }
                         for asset in &sql_assets.changes {
                             let kind = sql_assets
@@ -370,7 +497,8 @@ impl AssetGraph {
                                 .get(asset)
                                 .copied()
                                 .unwrap_or(AssetKind::Table);
-                            step_assets.record_changed(asset, kind);
+                            let (asset, kind) = over_items(asset, kind);
+                            step_assets.record_changed(&asset, kind);
                         }
                         for asset in &sql_assets.inputs {
                             // The tables a run's checks and measures read of arc's own
@@ -385,12 +513,13 @@ impl AssetGraph {
                                 .get(asset)
                                 .copied()
                                 .unwrap_or(AssetKind::Table);
-                            let kind = resolve_read_kind(asset, base_kind);
+                            let (asset, kind) =
+                                over_items(asset, resolve_read_kind(asset, base_kind));
                             StepAssets::record(
                                 &mut step_assets.reads,
                                 &mut step_assets.declared_case,
                                 &mut step_assets.declared_kind,
-                                asset,
+                                &asset,
                                 kind,
                             );
                         }
@@ -406,7 +535,7 @@ impl AssetGraph {
                             sql_assets
                                 .unread_table_functions
                                 .into_iter()
-                                .map(|function| (step.name.as_str(), function)),
+                                .map(|function| (written.name.as_str(), function)),
                         );
                         sql_steps.insert(step.name.clone(), step_sql);
                     }
@@ -433,7 +562,8 @@ impl AssetGraph {
                                 .get(asset)
                                 .copied()
                                 .unwrap_or_else(|| default_kind_for_declared_name(asset));
-                            step_assets.record_created(asset, kind);
+                            let (asset, kind) = over_items(asset, kind);
+                            step_assets.record_created(&asset, kind);
                         }
                         for asset in &op_assets.reads {
                             let base_kind = op_assets
@@ -441,12 +571,13 @@ impl AssetGraph {
                                 .get(asset)
                                 .copied()
                                 .unwrap_or_else(|| default_kind_for_declared_name(asset));
-                            let kind = resolve_read_kind(asset, base_kind);
+                            let (asset, kind) =
+                                over_items(asset, resolve_read_kind(asset, base_kind));
                             StepAssets::record(
                                 &mut step_assets.reads,
                                 &mut step_assets.declared_case,
                                 &mut step_assets.declared_kind,
-                                asset,
+                                &asset,
                                 kind,
                             );
                         }
@@ -467,19 +598,39 @@ impl AssetGraph {
             // for what a separator-free `produces:` token costs and why that cost
             // is the one taken.
             for asset in &step.produces {
-                step_assets.record_created(asset, default_kind_for_declared_name(asset));
+                let (asset, kind) = over_items(asset, default_kind_for_declared_name(asset));
+                step_assets.record_created(&asset, kind);
             }
             for asset in &step.depends_on {
+                let (asset, kind) = over_items(
+                    asset,
+                    resolve_read_kind(asset, default_kind_for_declared_name(asset)),
+                );
                 StepAssets::record(
                     &mut step_assets.reads,
                     &mut step_assets.declared_case,
                     &mut step_assets.declared_kind,
-                    asset,
-                    resolve_read_kind(asset, default_kind_for_declared_name(asset)),
+                    &asset,
+                    kind,
                 );
             }
 
-            graph.steps.insert(step.name.clone(), step_assets);
+            if in_list {
+                for name in &step_assets.produces {
+                    if step_assets.declared_kind.get(name) == Some(&AssetKind::Pattern) {
+                        // The file this list is read from, as `may_meet` compares names.
+                        let read_from = manifest
+                            .block_of(&written.name)
+                            .and_then(|block| block.for_each.as_ref())
+                            .and_then(|list| list.file.as_deref())
+                            .map(|file| {
+                                crate::manifest::normalize_declared_path(file).to_lowercase()
+                            });
+                        list_made.entry(name.clone()).or_insert((at, read_from));
+                    }
+                }
+            }
+            graph.steps.insert(written.name.clone(), step_assets);
         }
 
         // Phase 3: Apply overrides from the top-level assets: section.
@@ -506,6 +657,81 @@ impl AssetGraph {
             }
         }
 
+        // A step that reads a file a list has made, by its own name, its folder's or another
+        // pattern, reads the list's pattern: the name the list's step makes it under, so
+        // each lookup by name finds the maker. Without this the file would be taken for
+        // one from outside the Protocol. Only a step after the one that writes the files
+        // is relinked, and never to the file the list itself is read from. It comes
+        // after the `assets:` section's reads, which are relinked as a step's own are.
+        if !list_made.is_empty() {
+            let made_by_name: BTreeSet<String> = graph
+                .steps
+                .values()
+                .flat_map(|assets| assets.produces.iter().cloned())
+                .collect();
+            let place: BTreeMap<&str, usize> = manifest
+                .in_run_order()
+                .into_iter()
+                .enumerate()
+                .map(|(at, step)| (step.name.as_str(), at))
+                .collect();
+            // The file a list is read from is not one that list writes, whoever reads it.
+            // Any other file is linked: an extra link costs a rerun, and a missed one
+            // hides what the reader depends on.
+            for (reader, assets) in graph.steps.iter_mut() {
+                let Some(at) = place.get(reader.as_str()).copied() else {
+                    continue;
+                };
+                let found: Vec<(String, Vec<String>)> = assets
+                    .reads
+                    .iter()
+                    .filter(|read| !made_by_name.contains(*read))
+                    // A path that leaves the folder is never one of a list's files, and
+                    // keeps its name so the checks on such paths still see it.
+                    .filter(|read| {
+                        let written = assets.declared_case.get(*read);
+                        !crate::record::leaves_the_folder(read)
+                            && !written.is_some_and(|raws| {
+                                raws.iter().any(|raw| crate::record::leaves_the_folder(raw))
+                            })
+                    })
+                    .filter_map(|read| {
+                        let folder = match assets.declared_kind.get(read) {
+                            Some(AssetKind::File | AssetKind::Pattern) => false,
+                            Some(AssetKind::Directory) => true,
+                            _ => return None,
+                        };
+                        let as_compared =
+                            crate::manifest::normalize_declared_path(read).to_lowercase();
+                        let patterns: Vec<String> = list_made
+                            .iter()
+                            .filter(|(made, (writer, read_from))| {
+                                *writer < at
+                                    && read_from.as_deref() != Some(as_compared.as_str())
+                                    && crate::block::may_meet(made, read, folder)
+                            })
+                            .map(|(made, _)| made.clone())
+                            .collect();
+                        (!patterns.is_empty()).then(|| (read.clone(), patterns))
+                    })
+                    .collect();
+                for (read, patterns) in found {
+                    assets.reads.remove(&read);
+                    assets.declared_case.remove(&read);
+                    assets.declared_kind.remove(&read);
+                    for pattern in patterns {
+                        StepAssets::record(
+                            &mut assets.reads,
+                            &mut assets.declared_case,
+                            &mut assets.declared_kind,
+                            &pattern,
+                            AssetKind::Pattern,
+                        );
+                    }
+                }
+            }
+        }
+
         // A table function called with a string or a quoted identifier records no input
         // (see `SqlAssets::unread_table_functions`), so arc cannot tell what the step
         // reads or writes. It asks for a declaration rather than inferring one: which
@@ -514,8 +740,8 @@ impl AssetGraph {
         // `produces:`, or a top-level `assets:` entry it produces — has answered.
         for (step_name, function) in unread_calls {
             let declares = manifest
-                .top_level_steps()
-                .iter()
+                .leaves()
+                .into_iter()
                 .find(|step| step.name == step_name)
                 .is_some_and(|step| !step.depends_on.is_empty() || !step.produces.is_empty())
                 || manifest
@@ -542,7 +768,7 @@ impl AssetGraph {
     pub(crate) fn validate_passthrough_refs(&self, manifest: &Manifest) -> Result<()> {
         // Each local table made so far, lowercased, and the first step that made it.
         let mut local_tables: BTreeMap<String, &str> = BTreeMap::new();
-        for step in manifest.top_level_steps() {
+        for step in manifest.leaves() {
             let Some(assets) = self.steps.get(&step.name) else {
                 continue;
             };
@@ -607,7 +833,7 @@ impl AssetGraph {
             })
             .collect();
 
-        for step in manifest.top_level_steps() {
+        for step in manifest.leaves() {
             let Some(step_assets) = self.steps.get(&step.name) else {
                 continue;
             };

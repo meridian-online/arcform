@@ -1008,14 +1008,31 @@ where
             }
         };
 
-    // 1. Pipeline steps in manifest order (filtered by `runnable_steps` when provided).
-    for step in manifest.top_level_steps() {
+    // 1. Pipeline steps in run order, the steps inside blocks among them (filtered by
+    // `runnable_steps` when provided). A list's step is read with its stand-ins, so its
+    // operator can say which secrets its settings need.
+    for step in manifest.leaves_to_read() {
         if let Some(active) = runnable_steps
             && !active.contains(&step.name)
         {
             continue;
         }
-        if step.sql_file().is_some() {
+        if let Some(wait) = &step.wait {
+            // A wait takes no `secrets:`: the variables its headers name are its secrets.
+            for req in crate::operator::wait_headers_env_requirements(&wait.r#for.headers_env) {
+                record(
+                    req.env_var,
+                    req.required,
+                    req.sensitive,
+                    SecretConsumer {
+                        step_name: step.name.clone(),
+                        kind: "step".to_string(),
+                        slot: req.slot,
+                        group_hint: Some("single".to_string()),
+                    },
+                );
+            }
+        } else if step.sql_file().is_some() {
             for secret_name in &step.secrets {
                 referenced_service_secrets.insert(secret_name.clone());
                 let Some(service) = manifest.secrets.get(secret_name) else {
@@ -1230,8 +1247,8 @@ pub(crate) fn manifest_secret_extensions(manifest: &Manifest) -> Vec<RequiredSec
         manifest.hooks.on_exit.as_ref(),
     ];
     let sql_steps = manifest
-        .top_level_steps()
-        .iter()
+        .leaves()
+        .into_iter()
         .chain(hooks.into_iter().flatten())
         .filter(|step| step.sql_file().is_some());
     for step in sql_steps {

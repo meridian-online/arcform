@@ -299,6 +299,7 @@ fn spliced(
     sql_cited: &str,
     secrets: &[String],
 ) -> Result<ValidatedSpec> {
+    // top level: a recorded step is added as the last entry of `steps:`.
     let steps_before = Manifest::from_yaml_str(original)?.top_level_steps().len();
     let steps_path = vec![PathPart::Key("steps".to_string())];
     let item = |indent: &str| {
@@ -379,11 +380,7 @@ pub fn amend_step_sql(dir: &Path, step_name: &str, sql: &str, provenance: &str) 
     one_line(provenance)?;
 
     let manifest = Manifest::load(dir)?;
-    let Some(step) = manifest
-        .top_level_steps()
-        .iter()
-        .find(|s| s.name == step_name)
-    else {
+    let Some(step) = manifest.leaves().into_iter().find(|s| s.name == step_name) else {
         return Err(Error::EditTarget {
             path: "steps".to_string(),
             detail: format!("no step named '{step_name}'"),
@@ -556,8 +553,10 @@ fn reads_back(
     sql_cited: &str,
     secrets: &[String],
 ) -> Result<()> {
-    let last = manifest.top_level_steps().last();
-    let faithful = manifest.top_level_steps().len() == steps_before + 1
+    // top level: the recorded step is the last entry of `steps:`.
+    let entries = manifest.top_level_steps();
+    let last = entries.last();
+    let faithful = entries.len() == steps_before + 1
         && last
             .is_some_and(|last| last.name == step.name && last.sql.as_deref() == Some(sql_cited));
     if !faithful {
@@ -2895,14 +2894,10 @@ pub(crate) fn recorded_output_folder(step_name: &str, model: &str) -> Option<Str
 /// record line that is not a JSON object naming its operation.
 pub(crate) fn read_step(dir: &Path, step_name: &str) -> Result<serde_json::Value> {
     let manifest = Manifest::load(dir)?;
-    let Some(step) = manifest
-        .top_level_steps()
-        .iter()
-        .find(|s| s.name == step_name)
-    else {
+    let Some(step) = manifest.leaves().into_iter().find(|s| s.name == step_name) else {
         let names: Vec<&str> = manifest
-            .top_level_steps()
-            .iter()
+            .leaves()
+            .into_iter()
             .map(|s| s.name.as_str())
             .collect();
         return Err(refused(format!(
@@ -3054,14 +3049,10 @@ fn read_step_sql_for_update(
 /// can be typed against that operation before [`update_operation`] runs.
 pub(crate) fn recorded_operation_for_update(dir: &Path, step_name: &str) -> Result<String> {
     let manifest = Manifest::load(dir)?;
-    let Some(step) = manifest
-        .top_level_steps()
-        .iter()
-        .find(|s| s.name == step_name)
-    else {
+    let Some(step) = manifest.leaves().into_iter().find(|s| s.name == step_name) else {
         let names: Vec<&str> = manifest
-            .top_level_steps()
-            .iter()
+            .leaves()
+            .into_iter()
             .map(|s| s.name.as_str())
             .collect();
         let suffix = if names.is_empty() {
@@ -3114,6 +3105,19 @@ pub(crate) fn update_operation(
     update_operation_with_catalogue(dir, request, history, CATALOGUE)
 }
 
+/// Refuse to change the step named `step_name` where it sits inside a block: the commands
+/// that change a recorded step address it by its place in `steps:`, which a step inside a
+/// block does not have.
+fn refuse_inside_a_block(manifest: &Manifest, step_name: &str) -> Result<()> {
+    match manifest.block_of(step_name) {
+        Some(block) => Err(refused(format!(
+            "step `{step_name}` is inside the block `{}`, and this changes only a step outside a block",
+            block.name
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn update_operation_with_catalogue(
     dir: &Path,
     request: &OperationUpdateRequest,
@@ -3143,18 +3147,16 @@ fn update_operation_with_catalogue(
         source: e,
     })?;
     let manifest_before = Manifest::from_yaml_str(&original)?;
-    let steps_before = manifest_before.top_level_steps().len();
-    let Some((step_index, existing)) = manifest_before
-        .top_level_steps()
+    refuse_inside_a_block(&manifest_before, step_name)?;
+    // top level: this changes the entry where it is written, by its place in `steps:`.
+    let entries = manifest_before.top_level_steps();
+    let steps_before = entries.len();
+    let Some((step_index, existing)) = entries
         .iter()
         .enumerate()
         .find(|(_, s)| s.name == step_name)
     else {
-        let names: Vec<&str> = manifest_before
-            .top_level_steps()
-            .iter()
-            .map(|s| s.name.as_str())
-            .collect();
+        let names: Vec<&str> = entries.iter().map(|s| s.name.as_str()).collect();
         let suffix = if names.is_empty() {
             "the protocol has no steps".to_string()
         } else {
@@ -3300,17 +3302,16 @@ fn update_operation_with_catalogue(
     if !manifest_edits.is_empty() {
         let preview = apply_edits(&original, &manifest_edits)?;
         let reloaded = preview.manifest();
-        let faithful = reloaded.top_level_steps().len() == steps_before
-            && reloaded
-                .top_level_steps()
-                .get(step_index)
-                .is_some_and(|updated| {
-                    updated.name == step_name
-                        && updated.sql.as_deref() == Some(sql_rel)
-                        && updated.extensions == synced_extensions
-                        && updated.secrets == synced_secrets
-                        && updated.description.as_deref() == expected_description
-                });
+        // top level: this changes the entry where it is written, by its place in `steps:`.
+        let entries = reloaded.top_level_steps();
+        let faithful = entries.len() == steps_before
+            && entries.get(step_index).is_some_and(|updated| {
+                updated.name == step_name
+                    && updated.sql.as_deref() == Some(sql_rel)
+                    && updated.extensions == synced_extensions
+                    && updated.secrets == synced_secrets
+                    && updated.description.as_deref() == expected_description
+            });
         if !faithful {
             return Err(Error::EditTarget {
                 path: format!("steps[name={step_name}]"),
@@ -3557,6 +3558,7 @@ pub(crate) fn record_operator(
         path: manifest_path.clone(),
         source: e,
     })?;
+    // top level: a recorded step is added as the last entry of `steps:`.
     let steps_before = Manifest::from_yaml_str(&original)?.top_level_steps().len();
 
     // `with` as a block mapping, every line pushed in under the step's keys. An
@@ -3603,8 +3605,10 @@ pub(crate) fn record_operator(
     // The reloaded document is the arbiter, as it is for [`record_step`].
     let manifest = validated.manifest();
     let wanted = serde_yaml::to_value(with).ok();
-    let faithful = manifest.top_level_steps().len() == steps_before + 1
-        && manifest.top_level_steps().last().is_some_and(|last| {
+    // top level: the recorded step is the last entry of `steps:`.
+    let entries = manifest.top_level_steps();
+    let faithful = entries.len() == steps_before + 1
+        && entries.last().is_some_and(|last| {
             last.name == name
                 && last.op.as_deref() == Some(operator)
                 && last.with == wanted
@@ -3669,17 +3673,12 @@ pub(crate) fn update_operator(
         source: e,
     })?;
     let manifest_before = Manifest::from_yaml_str(&original)?;
-    let steps_before = manifest_before.top_level_steps().len();
-    let Some(existing) = manifest_before
-        .top_level_steps()
-        .iter()
-        .find(|s| s.name == step_name)
-    else {
-        let names: Vec<&str> = manifest_before
-            .top_level_steps()
-            .iter()
-            .map(|s| s.name.as_str())
-            .collect();
+    refuse_inside_a_block(&manifest_before, step_name)?;
+    // top level: this changes the entry where it is written, by its place in `steps:`.
+    let entries = manifest_before.top_level_steps();
+    let steps_before = entries.len();
+    let Some(existing) = entries.iter().find(|s| s.name == step_name) else {
+        let names: Vec<&str> = entries.iter().map(|s| s.name.as_str()).collect();
         let suffix = if names.is_empty() {
             "the protocol has no steps".to_string()
         } else {
@@ -3721,9 +3720,10 @@ pub(crate) fn update_operator(
         DescriptionUpdate::Clear => None,
     };
     let reloaded = preview.manifest();
-    let faithful = reloaded.top_level_steps().len() == steps_before
-        && reloaded
-            .top_level_steps()
+    // top level: this changes the entry where it is written, by its place in `steps:`.
+    let entries = reloaded.top_level_steps();
+    let faithful = entries.len() == steps_before
+        && entries
             .iter()
             .find(|s| s.name == step_name)
             .is_some_and(|updated| {
@@ -4039,16 +4039,11 @@ fn rewrite_sql_with_catalogue(
     };
 
     let manifest = Manifest::load(dir)?;
-    let Some(step) = manifest
-        .top_level_steps()
-        .iter()
-        .find(|s| s.name == step_name)
-    else {
-        let names: Vec<&str> = manifest
-            .top_level_steps()
-            .iter()
-            .map(|s| s.name.as_str())
-            .collect();
+    refuse_inside_a_block(&manifest, step_name)?;
+    // top level: this changes the entry where it is written, by its place in `steps:`.
+    let entries = manifest.top_level_steps();
+    let Some(step) = entries.iter().find(|s| s.name == step_name) else {
+        let names: Vec<&str> = entries.iter().map(|s| s.name.as_str()).collect();
         return Err(refused(format!(
             "no step named `{step_name}`; the protocol's steps are {}",
             names.join(", ")
@@ -4551,8 +4546,8 @@ fn made_by_a_step_before(dir: &Path, on: &str, before: Option<&str>) -> Result<(
         eprintln!("warning: {}", unreadable.warning());
     }
     let ahead: Vec<&str> = manifest
-        .top_level_steps()
-        .iter()
+        .in_run_order()
+        .into_iter()
         .map(|s| s.name.as_str())
         .take_while(|name| Some(*name) != before)
         .collect();

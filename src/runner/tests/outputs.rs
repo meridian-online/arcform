@@ -360,7 +360,7 @@ steps:
     let state = crate::state::mock::MockStateBackend::new();
     let inputs = upstream_inputs(
         &manifest.top_level_steps()[1],
-        manifest.top_level_steps(),
+        &manifest.leaves(),
         dir.path(),
         &state,
         &graph,

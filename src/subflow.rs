@@ -1082,7 +1082,7 @@ fn hash_authored_tree_inner(
     }
 
     hasher.update(b"\0subflows\0\n");
-    for step in manifest.top_level_steps() {
+    for step in manifest.leaves() {
         if !is_run_protocol_step(step) {
             continue;
         }
@@ -1098,6 +1098,15 @@ fn hash_authored_tree_inner(
                 step.name
             )));
         };
+        // A list's step may name a child for each item, which is not known until the
+        // list is read: the name as written stands for it.
+        if crate::block::holds_item_value(raw_proto) {
+            hasher.update(step.name.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(raw_proto.as_bytes());
+            hasher.update(b"\n");
+            continue;
+        }
         let proto_ref = parse_protocol_ref(raw_proto)?;
         if let ProtocolRef::Local(rel_proto) = proto_ref {
             if depth >= MAX_SUBFLOW_DEPTH {
