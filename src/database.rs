@@ -68,6 +68,17 @@ const CONNECT_TIMEOUT: u64 = 10;
 /// before the connection is attached again with a shorter one.
 const TIMEOUT_SLACK_MS: u64 = 1_000;
 
+/// The DuckDB settings a type's extension is given once it is loaded, so that values
+/// reach a sample as the server holds them. MySQL's would otherwise read a `TINYINT(1)`
+/// or `BIT(1)` column as true or false, which loses every value but 0 and 1 and gives
+/// a key the server matches to the wrong rows.
+fn read_as_held(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Mysql => "SET mysql_tinyint1_as_boolean = false; SET mysql_bit1_as_boolean = false;",
+        _ => "",
+    }
+}
+
 /// The environment variable a type's client takes its port from when the connection
 /// names none.
 fn ambient_port(kind: Kind) -> &'static str {
@@ -186,7 +197,7 @@ fn greeted(stream: &std::net::TcpStream, deadline: Instant) -> Result<(), String
 /// this returns runs in what is left of it. Installing an extension is not held to it,
 /// nor is opening a DuckDB file at a web or object-store address, nor connecting to a
 /// PostgreSQL `host` that lists several hosts, each of which gets its own
-/// `connect_timeout`.
+/// `connect_timeout`, nor connecting to a MySQL host named only by `MYSQL_HOST`.
 pub(crate) fn open(
     name: &str,
     connection: &Connection,
@@ -409,7 +420,10 @@ impl Attached {
         ) {
             Ok(secrets) => {
                 *self.secrets.borrow_mut() = secrets;
-                Ok(())
+                let settings = read_as_held(self.kind);
+                self.conn
+                    .execute_batch(settings)
+                    .map_err(|e| self.failure(&e.to_string()))
             }
             Err(reason) => Err(DatabaseError::new(
                 classify(&reason),
@@ -735,6 +749,16 @@ mod tests {
             ),
         ] {
             assert_eq!(classify(message), code, "{message}");
+        }
+    }
+
+    #[test]
+    fn only_mysql_is_told_to_keep_small_numbers_as_numbers() {
+        let settings = read_as_held(Kind::Mysql);
+        assert!(settings.contains("mysql_tinyint1_as_boolean = false"));
+        assert!(settings.contains("mysql_bit1_as_boolean = false"));
+        for kind in [Kind::Postgres, Kind::Sqlite, Kind::Duckdb] {
+            assert_eq!(read_as_held(kind), "");
         }
     }
 

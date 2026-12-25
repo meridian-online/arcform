@@ -806,6 +806,42 @@ fn mysql_is_listed_described_and_sampled() {
         "a+b+c"
     );
 
+    // A key held as TINYINT(1) is a number, not true or false: each value finds its own
+    // parent, and one past 1 is kept.
+    let (kinds, things) = (unique("kinds"), unique("things"));
+    server.execute(&[
+        &format!("CREATE TABLE {kinds}(id TINYINT(1) PRIMARY KEY, label VARCHAR(10))"),
+        &format!("INSERT INTO {kinds} VALUES (0, 'zero'), (1, 'one'), (2, 'two'), (5, 'five')"),
+        &format!(
+            "CREATE TABLE {things}(id INT PRIMARY KEY, kind TINYINT(1),
+             FOREIGN KEY (kind) REFERENCES {kinds}(id))"
+        ),
+        &format!("INSERT INTO {things} VALUES (1, 1), (2, 2), (3, 5), (4, 5)"),
+    ]);
+    let sample = server.arc(&["sample", &things, "--into", dir]);
+    let file_of = |table: &str| {
+        one(&sample["files"], "table", &named(table))["path"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        server.duckdb(&format!(
+            "SELECT string_agg(kind::VARCHAR, '+' ORDER BY id) FROM read_parquet('{}')",
+            file_of(&things)
+        )),
+        "1+2+5+5",
+        "{sample:#}"
+    );
+    assert_eq!(
+        server.duckdb(&format!(
+            "SELECT string_agg(label, '+' ORDER BY id) FROM read_parquet('{}')",
+            file_of(&kinds)
+        )),
+        "one+two+five",
+        "{sample:#}"
+    );
+
     // A unique key and a foreign key that share a name are each described, and once.
     let shared = unique("shared");
     server.execute(&[&format!(
@@ -848,6 +884,8 @@ fn mysql_is_listed_described_and_sampled() {
     server.execute(&[
         &format!("DROP VIEW {slow}"),
         &format!("DROP TABLE {shared}"),
+        &format!("DROP TABLE {things}"),
+        &format!("DROP TABLE {kinds}"),
         &format!("DROP TABLE {readings}"),
         &format!("DROP TABLE {devices}"),
         &format!("DROP TABLE {odd}"),
