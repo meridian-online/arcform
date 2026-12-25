@@ -355,13 +355,13 @@ impl AssetGraph {
         let mut unread_calls: Vec<(&str, String)> = Vec::new();
 
         // The files a list's steps write, each as the pattern over every item, lowercased.
-        let mut list_made: BTreeSet<String> = BTreeSet::new();
+        let mut list_made: BTreeMap<String, usize> = BTreeMap::new();
 
         // Phase 1 & 2: Infer from SQL + merge declared fields. A block has a node of its
         // own, just before its steps', holding what its list and its condition read and
         // the items table a list makes; each step inside has a node holding what it reads
         // and makes, so each thing has one maker.
-        for written in manifest.in_run_order() {
+        for (at, written) in manifest.in_run_order().into_iter().enumerate() {
             let mut step_assets = StepAssets::default();
 
             if written.is_block() {
@@ -607,63 +607,13 @@ impl AssetGraph {
             }
 
             if in_list {
-                list_made.extend(
-                    step_assets
-                        .produces
-                        .iter()
-                        .filter(|name| {
-                            step_assets.declared_kind.get(*name) == Some(&AssetKind::Pattern)
-                        })
-                        .cloned(),
-                );
-            }
-            graph.steps.insert(written.name.clone(), step_assets);
-        }
-
-        // A step that reads a file a list makes, by its own name, its folder's or another
-        // pattern, reads the list's pattern: the name the list's step makes it under, so
-        // each lookup by name finds the maker. Without this the file would be taken for
-        // one from outside the Protocol.
-        if !list_made.is_empty() {
-            let made_by_name: BTreeSet<String> = graph
-                .steps
-                .values()
-                .flat_map(|assets| assets.produces.iter().cloned())
-                .collect();
-            for assets in graph.steps.values_mut() {
-                let found: Vec<(String, Vec<String>)> = assets
-                    .reads
-                    .iter()
-                    .filter(|read| !made_by_name.contains(*read))
-                    .filter_map(|read| {
-                        let folder = match assets.declared_kind.get(read) {
-                            Some(AssetKind::File | AssetKind::Pattern) => false,
-                            Some(AssetKind::Directory) => true,
-                            _ => return None,
-                        };
-                        let patterns: Vec<String> = list_made
-                            .iter()
-                            .filter(|made| crate::block::may_meet(made, read, folder))
-                            .cloned()
-                            .collect();
-                        (!patterns.is_empty()).then(|| (read.clone(), patterns))
-                    })
-                    .collect();
-                for (read, patterns) in found {
-                    assets.reads.remove(&read);
-                    assets.declared_case.remove(&read);
-                    assets.declared_kind.remove(&read);
-                    for pattern in patterns {
-                        StepAssets::record(
-                            &mut assets.reads,
-                            &mut assets.declared_case,
-                            &mut assets.declared_kind,
-                            &pattern,
-                            AssetKind::Pattern,
-                        );
+                for name in &step_assets.produces {
+                    if step_assets.declared_kind.get(name) == Some(&AssetKind::Pattern) {
+                        list_made.entry(name.clone()).or_insert(at);
                     }
                 }
             }
+            graph.steps.insert(written.name.clone(), step_assets);
         }
 
         // Phase 3: Apply overrides from the top-level assets: section.
@@ -687,6 +637,66 @@ impl AssetGraph {
                     "asset '{}' references step '{}' which does not exist",
                     asset_name, override_entry.produced_by
                 ));
+            }
+        }
+
+        // A step that reads a file a list has made, by its own name, its folder's or another
+        // pattern, reads the list's pattern: the name the list's step makes it under, so
+        // each lookup by name finds the maker. Without this the file would be taken for
+        // one from outside the Protocol. Only a step after the one that writes the files
+        // is relinked: the list's own file, or a file an earlier step reads from the same
+        // folder, was there before the list ran and is not one of its files. It comes
+        // after the `assets:` section's reads, which are relinked as a step's own are.
+        if !list_made.is_empty() {
+            let made_by_name: BTreeSet<String> = graph
+                .steps
+                .values()
+                .flat_map(|assets| assets.produces.iter().cloned())
+                .collect();
+            let place: BTreeMap<&str, usize> = manifest
+                .in_run_order()
+                .into_iter()
+                .enumerate()
+                .map(|(at, step)| (step.name.as_str(), at))
+                .collect();
+            for (reader, assets) in graph.steps.iter_mut() {
+                let Some(at) = place.get(reader.as_str()).copied() else {
+                    continue;
+                };
+                let found: Vec<(String, Vec<String>)> = assets
+                    .reads
+                    .iter()
+                    .filter(|read| !made_by_name.contains(*read))
+                    .filter_map(|read| {
+                        let folder = match assets.declared_kind.get(read) {
+                            Some(AssetKind::File | AssetKind::Pattern) => false,
+                            Some(AssetKind::Directory) => true,
+                            _ => return None,
+                        };
+                        let patterns: Vec<String> = list_made
+                            .iter()
+                            .filter(|(made, writer)| {
+                                **writer < at && crate::block::may_meet(made, read, folder)
+                            })
+                            .map(|(made, _)| made.clone())
+                            .collect();
+                        (!patterns.is_empty()).then(|| (read.clone(), patterns))
+                    })
+                    .collect();
+                for (read, patterns) in found {
+                    assets.reads.remove(&read);
+                    assets.declared_case.remove(&read);
+                    assets.declared_kind.remove(&read);
+                    for pattern in patterns {
+                        StepAssets::record(
+                            &mut assets.reads,
+                            &mut assets.declared_case,
+                            &mut assets.declared_kind,
+                            &pattern,
+                            AssetKind::Pattern,
+                        );
+                    }
+                }
             }
         }
 

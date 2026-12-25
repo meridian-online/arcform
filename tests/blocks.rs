@@ -358,6 +358,12 @@ fn a_secret_inside_a_block_is_asked_for() {
         "  - name: b\n    for_each: { values: [a, b], key: k }\n    steps:\n      - name: f\n        op: http_fetch@1\n        with:\n          url: \"https://example.com/{{k}}.csv\"\n          out: \"build/{{k}}.csv\"\n          headers_env: { Authorization: SITE_TOKEN }\n",
     );
     assert_eq!(asked(&list), [("SITE_TOKEN".to_string(), "f".to_string())]);
+
+    // A wait takes no `secrets:`; the variables its headers name are asked for.
+    let wait = "  - name: w\n    wait:\n      for:\n        url: https://example.com/ready\n        headers_env:\n          Authorization: { env: WAIT_TOKEN, prefix: \"Bearer \" }\n      at_most_sec: 60\n";
+    let wanted = [("WAIT_TOKEN".to_string(), "w".to_string())];
+    assert_eq!(asked(&outside(wait)), wanted);
+    assert_eq!(asked(&inside(wait)), wanted);
 }
 
 /// A block that makes a table, publishes it and then tests it; with `check_block`, the
@@ -402,6 +408,19 @@ fn a_publish_before_a_check_in_one_block_is_refused() {
     // table.
     let (_, stderr) = run_with(&publish_then_check(Some("SELECT false")), &files);
     assert!(!stderr.contains("publishes before"), "{stderr}");
+
+    // A condition around a check doesn't turn the rule off: a block that makes nothing
+    // and tests a table made and published outside it is late as any check is.
+    let outer = protocol(&format!(
+        "  - name: make\n    sql: make.sql\n  - name: export\n    sql: export.sql\n{}  - name: later\n    only_if: \"SELECT true\"\n    steps:\n      - name: c\n        check: c.sql\n        risk: a wrong table\n",
+        lake_write(2)
+    ));
+    let (code, stderr) = run_with(&outer, &files);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("step 'p' publishes before the error check 'c'"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -444,6 +463,22 @@ fn a_child_path_inside_a_block_stays_inside_the_folder() {
         );
         assert!(!stderr.contains(NOT_BUILT), "{stderr}");
     }
+
+    // What a block's condition reads is held to the folder as a step's SQL is.
+    let asks = protocol(
+        "  - name: gate\n    only_if: \"SELECT count(*) > 0 FROM read_csv('../outside.csv')\"\n    steps:\n      - name: s\n        command: \"true\"\n",
+    );
+    let (code, stderr) = run_with(
+        &parent,
+        &[("child/arcform.yaml", &asks), ("outside.csv", "n\n1\n")],
+    );
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains(
+            "step 'gate' accesses path '../outside.csv', which leaves the child protocol's folder"
+        ),
+        "{stderr}"
+    );
 }
 
 /// The README of the Protocol `manifest`, after `arc protocol readme --write`, and what
@@ -633,4 +668,39 @@ fn reading_a_protocol_lists_inner_steps_with_their_block() {
         arcform::spec::Declared::Names(vec!["build/in.csv".to_string()])
     );
     assert_eq!(inner.creates, ["t"]);
+}
+
+#[test]
+fn a_file_that_was_there_before_a_list_isnt_one_of_its_files() {
+    // The list is read from a file beside the files it writes, and an earlier step reads
+    // another: neither is made by the list, so each keeps its name and the order holds.
+    let manifest = protocol(
+        "  - name: seed\n    sql: seed.sql\n  - name: b\n    for_each: { file: build/companies/list.csv, key: ticker }\n    steps:\n      - name: write\n        sql: write.sql\n  - name: after\n    sql: after.sql\n",
+    );
+    let files = [
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE seed AS SELECT * FROM read_csv('build/companies/seed.csv')",
+        ),
+        (
+            "write.sql",
+            "COPY (SELECT 1 AS n) TO 'build/companies/{{ticker}}.csv' (FORMAT csv);",
+        ),
+        (
+            "after.sql",
+            "CREATE OR REPLACE TABLE one AS SELECT * FROM read_csv('build/companies/ACME.csv')",
+        ),
+    ];
+    let read = reading(&manifest, &files).expect("the Protocol reads");
+    let reads = |step: &str| -> Vec<String> {
+        read.steps
+            .iter()
+            .find(|s| s.name == step)
+            .unwrap_or_else(|| panic!("no step {step}"))
+            .reads
+            .clone()
+    };
+    assert_eq!(reads("seed"), ["build/companies/seed.csv"]);
+    assert_eq!(reads("b"), ["build/companies/list.csv"]);
+    assert_eq!(reads("after"), ["build/companies/*.csv"]);
 }

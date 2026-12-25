@@ -210,15 +210,26 @@ impl Writers {
             return None;
         }
         let lowered = path.to_lowercase();
-        self.order
-            .iter()
-            .filter(|name| *name != reader)
-            .find(|name| {
-                self.graph
-                    .steps
-                    .get(*name)
-                    .is_some_and(|assets| assets.produces.contains(&lowered))
+        let makers = || self.order.iter().filter(|name| *name != reader);
+        let by_name = makers().find(|name| {
+            self.graph
+                .steps
+                .get(*name)
+                .is_some_and(|assets| assets.produces.contains(&lowered))
+        });
+        // A list's step makes its files under one pattern, so a path no step makes by
+        // name is looked for among those.
+        let by_pattern = || {
+            makers().find(|name| {
+                self.graph.steps.get(*name).is_some_and(|assets| {
+                    assets.produces.iter().any(|made| {
+                        assets.declared_kind.get(made)
+                            == Some(&crate::asset_kind::AssetKind::Pattern)
+                            && crate::block::may_meet(made, &lowered, false)
+                    })
+                })
             })
-            .map(String::as_str)
+        };
+        by_name.or_else(by_pattern).map(String::as_str)
     }
 }

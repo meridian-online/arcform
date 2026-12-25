@@ -805,9 +805,9 @@ pub(crate) fn creates_remote_url(assets: &crate::asset::StepAssets) -> bool {
 /// `azblob://`, etc.). Local file and directory SQL sinks stay unguarded.
 ///
 /// The steps inside a block are read in run order with the rest. A check inside a block
-/// with a condition tests only what that block makes, so it says nothing of a publish
-/// outside that block: two blocks with opposite conditions may make one table, and the
-/// check in one is not late for the publish in the other.
+/// with a condition isn't late for a publish outside that block of what the block itself
+/// makes: two blocks with opposite conditions may make one table, and the check in one
+/// says nothing of the other's. It is still late for a table made outside its block.
 pub(crate) fn refuse_publish_before_error_check(
     manifest: &Manifest,
     graph: &AssetGraph,
@@ -835,14 +835,29 @@ pub(crate) fn refuse_publish_before_error_check(
         for check in steps[at + 1..]
             .iter()
             .filter(|s| s.is_check() && s.severity_or_default() == crate::manifest::Severity::Error)
-            .filter(|s| {
-                conditional_block(s).is_none_or(|block| conditional_block(publish) == Some(block))
-            })
         {
             let Some(reads) = graph.steps.get(&check.name).map(|a| &a.reads) else {
                 continue;
             };
-            if let Some(asset) = reads.iter().find(|a| guarded.contains(*a)) {
+            // A check inside another block with a condition isn't late for what that
+            // block itself makes: two blocks with opposite conditions may make one
+            // table, and the check in one says nothing of the other's. It is still late
+            // for a table made outside its block.
+            let own_block =
+                conditional_block(check).filter(|block| conditional_block(publish) != Some(*block));
+            let made_in_own_block = |asset: &String| {
+                own_block.is_some_and(|block| {
+                    steps
+                        .iter()
+                        .filter(|s| conditional_block(s) == Some(block))
+                        .filter_map(|s| graph.steps.get(&s.name))
+                        .any(|made| made.produces.contains(asset))
+                })
+            };
+            if let Some(asset) = reads
+                .iter()
+                .find(|a| guarded.contains(*a) && !made_in_own_block(a))
+            {
                 return Err(Error::ManifestValidation(format!(
                     "step '{}' publishes before the error check '{}' that reads {asset}, so a \
                      failing check would come too late: move the check before it, or make it \

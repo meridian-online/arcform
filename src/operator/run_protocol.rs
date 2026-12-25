@@ -766,7 +766,8 @@ fn validate_child_containment(
             )),
             other => other,
         })?;
-    for step in child.leaves() {
+    // A block is walked too: its node holds what its list and its condition read.
+    for step in child.in_run_order() {
         let Some(step_assets) = child_graph.steps.get(&step.name) else {
             continue;
         };

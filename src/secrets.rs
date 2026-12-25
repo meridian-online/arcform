@@ -1017,7 +1017,22 @@ where
         {
             continue;
         }
-        if step.sql_file().is_some() {
+        if let Some(wait) = &step.wait {
+            // A wait takes no `secrets:`: the variables its headers name are its secrets.
+            for req in crate::operator::wait_headers_env_requirements(&wait.r#for.headers_env) {
+                record(
+                    req.env_var,
+                    req.required,
+                    req.sensitive,
+                    SecretConsumer {
+                        step_name: step.name.clone(),
+                        kind: "step".to_string(),
+                        slot: req.slot,
+                        group_hint: Some("single".to_string()),
+                    },
+                );
+            }
+        } else if step.sql_file().is_some() {
             for secret_name in &step.secrets {
                 referenced_service_secrets.insert(secret_name.clone());
                 let Some(service) = manifest.secrets.get(secret_name) else {
