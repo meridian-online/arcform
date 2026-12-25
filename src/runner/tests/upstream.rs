@@ -363,3 +363,93 @@ fn a_reader_spelling_its_input_differently_still_skips_on_the_same_bytes() {
     run(dir.path(), &engine, &state, false).unwrap();
     assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
 }
+
+/// A backend whose record of `load` cannot be read once `fetch` has been recorded.
+struct LosesLoadAfterFetch {
+    inner: MockStateBackend,
+    fetched: std::cell::Cell<bool>,
+}
+
+impl StateBackend for LosesLoadAfterFetch {
+    fn init(&self) -> Result<()> {
+        self.inner.init()
+    }
+
+    fn get_step_state(&self, step_name: &str) -> Result<Option<crate::state::StepState>> {
+        if self.fetched.get() && step_name == "load" {
+            return Err(Error::StateBackend("the state cannot be read".to_string()));
+        }
+        self.inner.get_step_state(step_name)
+    }
+
+    fn record_step(
+        &self,
+        step_name: &str,
+        ran_with: RanWith<'_>,
+        status: StepStatus,
+    ) -> Result<()> {
+        if step_name == "fetch" {
+            self.fetched.set(true);
+        }
+        self.inner.record_step(step_name, ran_with, status)
+    }
+
+    fn start_run(&self) -> Result<String> {
+        self.inner.start_run()
+    }
+
+    fn finish_run(
+        &self,
+        run_id: &str,
+        steps_executed: usize,
+        outcome: &str,
+        total_retries: usize,
+    ) -> Result<()> {
+        self.inner
+            .finish_run(run_id, steps_executed, outcome, total_retries)
+    }
+}
+
+/// When arc cannot read what a step last read, the run ends there: the step does not run
+/// as though its inputs had changed. The state row is closed as `error`; the run log and
+/// the status stream say `partial`, as for any run that fails after a step succeeded.
+#[test]
+fn a_run_that_cannot_read_what_a_step_last_read_ends_in_error() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        ALWAYS_FETCHES,
+        &[
+            ("build/a.txt", "one\n"),
+            ("build/b.txt", "loaded\n"),
+            ("build/c.txt", "shaped\n"),
+            ("models/load.sql", "SELECT 1;\n"),
+            ("models/shape.sql", "SELECT 2;\n"),
+        ],
+    );
+    let inner = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &inner, false).unwrap();
+
+    let state = LosesLoadAfterFetch {
+        inner,
+        fetched: std::cell::Cell::new(false),
+    };
+    let engine = MockEngine::new();
+    let err = run(dir.path(), &engine, &state, false).unwrap_err();
+    assert!(matches!(err, Error::StateBackend(_)), "{err:?}");
+    assert!(state.fetched.get(), "the run got as far as `fetch`");
+    assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
+
+    let runs = state.inner.runs.borrow();
+    assert_eq!(runs[1].1, Some((1, "error".to_string())));
+    let log = dir.path().join("build/.arcform/runs");
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(log.join("run-2.json")).unwrap()).unwrap();
+    assert_eq!(record["run"]["outcome"], "partial");
+    let error = record["run"]["error"].as_str().unwrap();
+    assert!(error.contains("the state cannot be read"), "{error}");
+    let stream = fs::read_to_string(log.join("run-2.jsonl")).unwrap();
+    let last: serde_json::Value = serde_json::from_str(stream.lines().last().unwrap()).unwrap();
+    assert_eq!(last["event"], "run_complete");
+    assert_eq!(last["outcome"], "partial");
+}
