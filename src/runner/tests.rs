@@ -10,6 +10,7 @@ use crate::state;
 use crate::state::mock::MockStateBackend;
 use std::fs;
 
+mod captures;
 mod child_runs;
 mod connections;
 mod directory_assets;

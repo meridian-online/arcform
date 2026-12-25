@@ -22,7 +22,7 @@ use crate::notify;
 use crate::operator;
 use crate::precondition;
 use crate::remote_freshness;
-use crate::state::{SkipReason, StateBackend, StepStatus};
+use crate::state::{RanWith, SkipReason, StateBackend, StepStatus};
 use crate::terminal::{self, VerbTone};
 
 mod run_log;
@@ -32,10 +32,10 @@ use run_log::step_error_text;
 #[cfg(feature = "http-fetch")]
 use run_log::upload_run_logs;
 use staleness::{
-    ProtocolAssets, StalenessInputs, Unreadable, all_produced_assets, always_runs,
+    ProtocolAssets, StalenessInputs, Unreadable, all_produced_assets, always_runs, captured_hash,
     command_config_hash, compute_staleness, connection_descriptors, missing_declared_produces,
     op_config_hash, produced_artifact_hash, sql_config_hash, step_can_skip, step_param_fingerprint,
-    step_remote_assets, upstream_input_hash, upstream_unchanged, would_run_with,
+    step_remote_assets, upstream_input_hash, upstream_unchanged, with_captures, would_run_with,
 };
 pub(crate) use staleness::{
     WouldRun, component_matches, drop_hidden_matches, expand_pattern, would_run,
@@ -1873,6 +1873,8 @@ pub(crate) fn run_with_request(
     // --- Step execution loop ---
     // Run the step loop, capturing the result for hook dispatch.
     let mut synced_forwarded_len: usize = 0;
+    // The hash of the value each step has captured in this run, by step name.
+    let mut captured_hashes: HashMap<String, String> = HashMap::new();
     let step_loop_result: std::result::Result<(), Error> = (|| {
         if let Some(e) = init_error {
             return Err(e);
@@ -2531,8 +2533,18 @@ pub(crate) fn run_with_request(
                             _ => String::new(),
                         };
                         let (pack_usages, pack_hash) = pack_plan.usage_for_step(&step.name);
-                        let param_hash =
-                            step_param_fingerprint(step, dir, &manifest.params, &resolved_params);
+                        if step.output.is_some() {
+                            let value = output.stdout.as_deref().unwrap_or_default();
+                            captured_hashes
+                                .insert(step.name.clone(), captured_hash(value, &scrubber));
+                        }
+                        let param_hash = with_captures(
+                            step_param_fingerprint(step, dir, &manifest.params, &resolved_params),
+                            step,
+                            manifest.top_level_steps(),
+                            dir,
+                            &captured_hashes,
+                        );
                         // What it read from upstream, for a later run's upstream re-run to
                         // compare against. A step with no skip path never needs it.
                         let input_hash = if step_can_skip(step) {
@@ -2563,12 +2575,14 @@ pub(crate) fn run_with_request(
                         };
                         let _ = state.record_step(
                             &step.name,
-                            recorded_sql_hash,
-                            &artifact_hash,
-                            &pack_hash,
-                            &param_hash,
-                            &remote_state,
-                            &input_hash,
+                            RanWith {
+                                sql_hash: recorded_sql_hash,
+                                artifact_hash: &artifact_hash,
+                                pack_hash: &pack_hash,
+                                param_hash: &param_hash,
+                                remote_state: &remote_state,
+                                input_hash: &input_hash,
+                            },
                             StepStatus::Success,
                         );
                         // What the step's declared tools were at the moment it ran — the
@@ -2799,12 +2813,10 @@ pub(crate) fn run_with_request(
                         );
                         let _ = state.record_step(
                             &step.name,
-                            &sql_hash,
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
+                            RanWith {
+                                sql_hash: &sql_hash,
+                                ..RanWith::default()
+                            },
                             StepStatus::Failed,
                         );
                         let _ = state.finish_run(&run_id, executed, "error", total_retries);
@@ -2847,12 +2859,10 @@ pub(crate) fn run_with_request(
                 executed += 1;
                 let _ = state.record_step(
                     &step.name,
-                    &sql_hash,
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
+                    RanWith {
+                        sql_hash: &sql_hash,
+                        ..RanWith::default()
+                    },
                     StepStatus::Failed,
                 );
                 let _ = state.finish_run(&run_id, executed, "failed", total_retries);

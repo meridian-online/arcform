@@ -308,12 +308,14 @@ fn pull_pack_inner(
 
             for archive in rev.source.archives() {
                 let (actual_archive_sha, bytes) = stream_url_to_file(
-                    &def.id,
-                    &archive.url,
-                    &archive_path,
-                    archive.download_bytes,
-                    downloaded_so_far,
-                    total_bytes,
+                    FileDownload {
+                        pack_id: &def.id,
+                        url: &archive.url,
+                        dest: &archive_path,
+                        expected_bytes: archive.download_bytes,
+                        base_downloaded: downloaded_so_far,
+                        total_bytes,
+                    },
                     &mut throttle,
                     on_event,
                 )?;
@@ -381,12 +383,14 @@ fn pull_pack_inner(
                     })?;
                 }
                 let (actual_sha, bytes) = stream_url_to_file(
-                    &def.id,
-                    &spec.url,
-                    &dest,
-                    spec.download_bytes,
-                    downloaded_so_far,
-                    total_bytes,
+                    FileDownload {
+                        pack_id: &def.id,
+                        url: &spec.url,
+                        dest: &dest,
+                        expected_bytes: spec.download_bytes,
+                        base_downloaded: downloaded_so_far,
+                        total_bytes,
+                    },
                     &mut throttle,
                     on_event,
                 )?;
@@ -860,18 +864,40 @@ fn copy_stream_hashing<R: Read>(
     Ok((format!("{:x}", hasher.finalize()), total))
 }
 
-#[cfg(feature = "http-fetch")]
-#[allow(clippy::too_many_arguments)]
-fn stream_url_to_file(
-    pack_id: &str,
-    url: &str,
-    dest: &Path,
+/// One file of a pack to download, and where it falls in the pack's progress.
+#[derive(Clone, Copy)]
+#[cfg_attr(
+    not(feature = "http-fetch"),
+    expect(
+        dead_code,
+        reason = "a build without `http-fetch` refuses the download"
+    )
+)]
+struct FileDownload<'a> {
+    pack_id: &'a str,
+    url: &'a str,
+    dest: &'a Path,
+    /// The size the pack declares; a longer response is refused. 0 sets no limit.
     expected_bytes: u64,
+    /// What the pack's earlier files came to, out of `total_bytes` for all of them.
     base_downloaded: u64,
     total_bytes: u64,
+}
+
+#[cfg(feature = "http-fetch")]
+fn stream_url_to_file(
+    download: FileDownload<'_>,
     throttle: &mut ProgressThrottle,
     on_event: &mut dyn FnMut(DownloadEvent),
 ) -> Result<(String, u64)> {
+    let FileDownload {
+        pack_id,
+        url,
+        dest,
+        expected_bytes,
+        base_downloaded,
+        total_bytes,
+    } = download;
     const MAX_ATTEMPTS: usize = 3;
     const BACKOFF_MS: [u64; 2] = [100, 300];
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -990,19 +1016,13 @@ fn stream_url_to_file(
 }
 
 #[cfg(not(feature = "http-fetch"))]
-#[allow(clippy::too_many_arguments)]
 fn stream_url_to_file(
-    pack_id: &str,
-    _url: &str,
-    _dest: &Path,
-    _expected_bytes: u64,
-    _base_downloaded: u64,
-    _total_bytes: u64,
+    download: FileDownload<'_>,
     _throttle: &mut ProgressThrottle,
     _on_event: &mut dyn FnMut(DownloadEvent),
 ) -> Result<(String, u64)> {
     Err(Error::LocalAssetDownload {
-        pack_id: pack_id.to_string(),
+        pack_id: download.pack_id.to_string(),
         detail: "HTTP downloads require building arcform with the `http-fetch` feature".to_string(),
     })
 }
@@ -2136,7 +2156,10 @@ mod tests {
             &mut |e| evs.push(e),
         )
         .unwrap_err();
-        assert!(matches!(err, Error::LocalAssetDownload { .. }), "{err:?}");
+        assert!(
+            matches!(err, Error::LocalAssetDownload { ref pack_id, .. } if pack_id == "bad-files-pack"),
+            "{err:?}"
+        );
         assert!(matches!(
             evs.last(),
             Some(DownloadEvent::PackError { code, .. }) if code == "download_failed"
@@ -2413,7 +2436,7 @@ mod tests {
         .unwrap_err();
 
         assert!(
-            matches!(err, Error::LocalAssetDownload { ref detail, .. } if detail.contains("exceeded expected size")),
+            matches!(err, Error::LocalAssetDownload { ref pack_id, ref detail } if pack_id == "capped-pack" && detail.contains("exceeded expected size")),
             "expected oversized download error, got: {err:?}"
         );
         assert_eq!(

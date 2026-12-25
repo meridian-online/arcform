@@ -279,10 +279,12 @@ pub(crate) fn hold(
         };
         field_probes(
             &conn,
-            name,
-            declared_type,
-            full_type,
-            readable,
+            DeclaredField {
+                name,
+                declared_type,
+                full_type,
+                readable,
+            },
             constraints,
             &mut probes,
             &mut unique,
@@ -355,19 +357,32 @@ fn columns(conn: &duckdb::Connection, relation: &str) -> duckdb::Result<BTreeMap
     rows.collect()
 }
 
+/// A field the descriptor declares, with its Parquet column's type.
+#[derive(Clone, Copy)]
+struct DeclaredField<'a> {
+    name: &'a str,
+    declared_type: &'a str,
+    /// The column's physical type as DuckDB states it.
+    full_type: &'a str,
+    /// Whether `declared_type` can be read from `full_type`.
+    readable: bool,
+}
+
 /// Turn one field's constraints into probes, and report any it cannot evaluate.
-#[allow(clippy::too_many_arguments)]
 fn field_probes(
     conn: &duckdb::Connection,
-    name: &str,
-    declared_type: &str,
-    full_type: &str,
-    readable: bool,
+    field: DeclaredField<'_>,
     constraints: &serde_json::Map<String, Value>,
     probes: &mut Vec<Probe>,
     unique: &mut Vec<String>,
     found: &mut Vec<String>,
 ) {
+    let DeclaredField {
+        name,
+        declared_type,
+        full_type,
+        readable,
+    } = field;
     let col = quote_ident(name);
     let text = format!("CAST({col} AS VARCHAR)");
     let mut probe = |rule: &str, what: String, predicate: String, of_all_rows: bool| {

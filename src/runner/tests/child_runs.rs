@@ -1196,12 +1196,11 @@ steps:
         state
             .record_step(
                 &step.name,
-                &config,
-                &artifact,
-                "",
-                "",
-                "",
-                "",
+                RanWith {
+                    sql_hash: &config,
+                    artifact_hash: &artifact,
+                    ..RanWith::default()
+                },
                 StepStatus::Success,
             )
             .unwrap();
@@ -1651,12 +1650,11 @@ steps:
         state
             .record_step(
                 &step.name,
-                &op_config_hash(step, &parent).unwrap(),
-                &artifact,
-                "",
-                "",
-                "",
-                "",
+                RanWith {
+                    sql_hash: &op_config_hash(step, &parent).unwrap(),
+                    artifact_hash: &artifact,
+                    ..RanWith::default()
+                },
                 StepStatus::Success,
             )
             .unwrap();

@@ -595,12 +595,11 @@ fn settle(dir: &Path, state: &MockStateBackend) {
         state
             .record_step(
                 &step.name,
-                &op_config_hash(step, dir).unwrap_or_default(),
-                &artifact,
-                "",
-                "",
-                "",
-                "",
+                RanWith {
+                    sql_hash: &op_config_hash(step, dir).unwrap_or_default(),
+                    artifact_hash: &artifact,
+                    ..RanWith::default()
+                },
                 StepStatus::Success,
             )
             .unwrap();
@@ -653,12 +652,11 @@ fn without_an_environment_a_precondition_leaves_a_step_undecided_unless_it_is_st
         state
             .record_step(
                 &step.name,
-                &config,
-                &artifact,
-                "",
-                "",
-                "",
-                "",
+                RanWith {
+                    sql_hash: &config,
+                    artifact_hash: &artifact,
+                    ..RanWith::default()
+                },
                 StepStatus::Success,
             )
             .unwrap();
