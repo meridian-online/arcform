@@ -165,11 +165,11 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 # tower, reqwest, rustls) that the ureq http_fetch path needs none of. Feature-
 # gated OFF by default so the flagship single binary stays lean; build with
 # `--features opendal` to include it.
-opendal = { version = "0.58", features = ["services-http", "services-s3", "services-gcs", "services-azblob", "services-ftp", "services-webhdfs", "blocking"], optional = true }
+opendal = { version = "0.59", features = ["services-http", "services-s3", "services-gcs", "services-azblob", "services-ftp", "services-webhdfs", "blocking"], optional = true }
 # Custom HTTP transport so opendal_fetch can carry request headers (User-Agent) —
 # OpenDAL's Http builder has no header setter; you inject a reqwest client via a
 # ReqwestTransport. reqwest 0.13 is version-matched to OpenDAL's transport.
-opendal-http-transport-reqwest = { version = "0.58", optional = true }
+opendal-http-transport-reqwest = { version = "0.59", optional = true }
 reqwest = { version = "0.13", default-features = false, optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal"], optional = true }
 # SFTP for the opendal_* operators (src/sftp.rs). OpenDAL's own SFTP service starts the
@@ -184,7 +184,7 @@ russh-sftp = { version = "4", optional = true }
 # FTP over this same crate, but its writer sends to the server's root folder first, which
 # few users may write to, and makes no file for one with no bytes; and its reader takes a
 # transfer that broke off for a whole file.
-suppaftp = { version = "8", default-features = false, optional = true }
+suppaftp = { version = "10.0.2", default-features = false, optional = true }
 # `parse_international_address@1`: libpostal's C source and its bindings, linked
 # statically (MIT, bindings Apache-2.0 OR MIT). Pinned exact because the model the
 # `libpostal` asset pack downloads is read by this version of the library.
