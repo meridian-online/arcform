@@ -4327,38 +4327,50 @@ pub(crate) fn check_secrets(
     )
 }
 
+/// The text of a SQL file outside its comments, as DuckDB's command line reads the file.
+///
+/// Each batch of SQL is read alone, so a quote left open on a line DuckDB does not read as
+/// SQL hides nothing in the SQL after it. A dot command, such as `.shell`, can use a
+/// parameter too, so the lines starting with `.` or `#` outside every batch are kept as
+/// they are.
+fn sql_file_outside_comments(file: &[u8]) -> String {
+    let batches = crate::engine::cli_batches_mapped(file);
+    let in_a_batch: std::collections::HashSet<usize> = batches
+        .iter()
+        .flat_map(|batch| batch.lines.iter().copied())
+        .collect();
+    let commands = (1..)
+        .zip(file.split(|&b| b == b'\n'))
+        .filter(|(number, line)| {
+            matches!(line.first(), Some(b'.' | b'#')) && !in_a_batch.contains(number)
+        })
+        .map(|(_, line)| String::from_utf8_lossy(line).into_owned());
+    batches
+        .iter()
+        .map(|batch| strip_sql_comments(&String::from_utf8_lossy(&batch.text)))
+        .chain(commands)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Strip `--` line comments and `/* ... */` block comments from SQL while keeping quoted
 /// names and strings intact, dollar-quoted (`$$...$$`, `$tag$...$tag$`) and escape
 /// (`E'...'`) strings included, so a comment naming `ARC_PARAM_*` does not make a step
 /// depend on that parameter and a comment marker inside a string hides nothing after it.
 fn strip_sql_comments(sql: &str) -> String {
     let bytes = sql.as_bytes();
-    // DuckDB reads a no-break space, or another unicode space, as a space, so it ends a
-    // name and is no part of the string after it.
-    let unicode_space = |i: usize| crate::engine::unicode_space_len(&bytes[i..]);
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     // Whether the quote at `i` follows the `E` of an escape string.
     let mut escapes = false;
     while i < bytes.len() {
         let backslash_escapes = std::mem::take(&mut escapes);
-        if let Some(len) = unicode_space(i) {
-            out.extend_from_slice(&bytes[i..i + len]);
-            i += len;
-            continue;
-        }
         match bytes[i] {
             // A name or a keyword, read whole: a `$` inside one opens no string.
             b if crate::engine::is_tag_byte(b, true) => {
-                let start = i;
-                while i < bytes.len()
-                    && (bytes[i] == b'$' || crate::engine::is_tag_byte(bytes[i], false))
-                    && unicode_space(i).is_none()
-                {
-                    i += 1;
-                }
-                let word = &bytes[start..i];
+                let word = &bytes[i..crate::introspect::skip_word(bytes, i)];
                 out.extend_from_slice(word);
+                i += word.len();
                 escapes = word.eq_ignore_ascii_case(b"e") && bytes.get(i) == Some(&b'\'');
             }
             b'$' => {
@@ -4366,7 +4378,7 @@ fn strip_sql_comments(sql: &str) -> String {
                 out.extend_from_slice(&bytes[i..end]);
                 i = end;
             }
-            b'\'' | b'"' => {
+            b'\'' | b'"' | b'`' => {
                 let quote = bytes[i];
                 out.push(quote);
                 i += 1;
@@ -4390,7 +4402,7 @@ fn strip_sql_comments(sql: &str) -> String {
             }
             b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
                 i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
                     i += 1;
                 }
                 out.push(b' ');
@@ -4461,7 +4473,7 @@ fn step_referenced_params(
     let mut texts: Vec<String> = Vec::new();
     if let Some(sql) = step.sql_file() {
         let bytes = std::fs::read(dir.join(sql)).ok()?;
-        texts.push(strip_sql_comments(&String::from_utf8_lossy(&bytes)));
+        texts.push(sql_file_outside_comments(&bytes));
     } else if let Some(cmd) = &step.command {
         texts.push(cmd.clone());
     } else if let Some(op) = &step.op

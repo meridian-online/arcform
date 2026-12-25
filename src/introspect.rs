@@ -1633,6 +1633,7 @@ pub fn statement_byte_ranges(sql: &str) -> Vec<(usize, usize)> {
 
     while i < n {
         match bytes[i] {
+            b if crate::engine::is_tag_byte(b, true) => i = skip_word(bytes, i),
             b'\'' => i = skip_string(bytes, i, b'\''),
             b'"' => i = skip_string(bytes, i, b'"'),
             b'-' if i + 1 < n && bytes[i + 1] == b'-' => i = skip_line_comment(bytes, i),
@@ -1658,6 +1659,24 @@ pub fn statement_byte_ranges(sql: &str) -> Vec<(usize, usize)> {
         ranges.push(r);
     }
     ranges
+}
+
+/// Advance past the name or keyword that starts at `open`: every byte a name takes, so a
+/// `$` inside one opens no string. DuckDB reads a no-break space, or another unicode space,
+/// as a space, so one ends a name, and one at `open` is passed over alone.
+pub(crate) fn skip_word(bytes: &[u8], open: usize) -> usize {
+    let unicode_space = |i: usize| crate::engine::unicode_space_len(&bytes[i..]);
+    if let Some(len) = unicode_space(open) {
+        return open + len;
+    }
+    bytes[open..]
+        .iter()
+        .enumerate()
+        .position(|(k, &b)| {
+            !(b == b'$' || crate::engine::is_tag_byte(b, false))
+                || unicode_space(open + k).is_some()
+        })
+        .map_or(bytes.len(), |k| open + k)
 }
 
 /// Advance past a quoted string/identifier opened by `quote` at `open`. Handles the

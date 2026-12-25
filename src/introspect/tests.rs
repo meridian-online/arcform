@@ -2073,6 +2073,22 @@ fn byte_ranges_ignore_semicolons_in_line_comments() {
     assert_eq!(&sql[ranges[0].0..ranges[0].1], sql.trim_end_matches('\n'));
 }
 
+// Byte ranges: a `$` inside a name opens no string, and a tag may be any letter.
+#[test]
+fn byte_ranges_read_a_dollar_inside_a_name_as_part_of_it() {
+    for (sql, count) in [
+        ("SELECT 1 AS a$é$; SELECT 2;", 2),
+        ("SELECT 1 AS a$$; SELECT 2;", 2),
+        ("SELECT $é$;$é$; SELECT 2;", 2),
+        ("SELECT\u{a0}$$;$$; SELECT 2;", 2),
+        ("SELECT 1$$;$$;", 1),
+        ("SELECT 1 AS a", 1),
+        ("SELECT $a", 1),
+    ] {
+        assert_eq!(statement_byte_ranges(sql).len(), count, "{sql}");
+    }
+}
+
 // Byte ranges: a `;` inside a dollar-quoted body does not split.
 #[test]
 fn byte_ranges_ignore_semicolons_in_dollar_quotes() {

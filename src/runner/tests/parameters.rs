@@ -526,6 +526,8 @@ fn test_param_strip_sql_comments_reads_strings_as_duckdb_does() {
         "SELECT $_t$--$_t$ AS l, getenv('ARC_PARAM_YEAR')",
         "SELECT $é$--$é$ AS l, getenv('ARC_PARAM_YEAR')",
         "SELECT 1$$--$$, getenv('ARC_PARAM_YEAR')",
+        "SELECT 1 AS `--`, getenv('ARC_PARAM_YEAR')",
+        "SELECT 1 AS `a``--`, getenv('ARC_PARAM_YEAR')",
         "SELECT E'\\' --' AS l, getenv('ARC_PARAM_YEAR')",
         "SELECT e'\\' /*' AS l, getenv('ARC_PARAM_YEAR')",
     ] {
@@ -563,6 +565,8 @@ fn test_param_strip_sql_comments_reads_strings_as_duckdb_does() {
         "SELECT e, '\\' -- ' ARC_PARAM_YEAR",
         "SELECT 1 AS type'\\' -- ' ARC_PARAM_YEAR",
         "SELECT $$a$$ -- ARC_PARAM_YEAR",
+        "SELECT 1 AS `a` -- ARC_PARAM_YEAR",
+        "SELECT 1 -- ARC_PARAM_YEAR\r",
     ] {
         let stripped = strip_sql_comments(sql);
         assert!(!stripped.contains("ARC_PARAM_YEAR"), "{sql}: {stripped}");
@@ -574,9 +578,38 @@ fn test_param_strip_sql_comments_reads_strings_as_duckdb_does() {
         "SELECT E'\\",
         "SELECT 1 AS a",
         "SELECT 1 AS e",
+        "SELECT $a",
     ] {
         assert_eq!(strip_sql_comments(sql), sql);
     }
+}
+
+#[test]
+fn test_param_sql_file_is_read_as_the_command_line_cuts_it() {
+    let reads = |file: &str| {
+        contains_ident(
+            &sql_file_outside_comments(file.as_bytes()),
+            "ARC_PARAM_YEAR",
+        )
+    };
+    // A quote on a line DuckDB does not read as SQL is closed by nothing after it.
+    assert!(reads(
+        ".print $$\nSELECT '$$--' AS l, getenv('ARC_PARAM_YEAR');\n"
+    ));
+    assert!(reads(
+        "# don't\nSELECT '--' AS l, getenv('ARC_PARAM_YEAR');\n"
+    ));
+    // DuckDB ends a line comment at a carriage return.
+    assert!(reads("SELECT 1, -- note\rgetenv('ARC_PARAM_YEAR');\n"));
+    // A dot command reads the parameter it names, before the SQL and after it.
+    assert!(reads(".shell echo $ARC_PARAM_YEAR\nSELECT 1;\n"));
+    assert!(reads("SELECT 1;\n.shell echo $ARC_PARAM_YEAR"));
+    // The same line inside a comment is no command, nor is a comment on its own.
+    assert!(!reads(
+        "SELECT 1 /*\n.shell echo $ARC_PARAM_YEAR\n*/ AS a;\n"
+    ));
+    assert!(!reads("-- ARC_PARAM_YEAR\nSELECT 1;\n"));
+    assert!(!reads("SELECT 1;\n-- ARC_PARAM_YEAR\n"));
 }
 
 #[test]
