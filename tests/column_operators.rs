@@ -799,7 +799,8 @@ steps:
     let (c_bad, out_bad, err_bad) = run_arc(root, &["run", "--force"], &[], &[], None);
     assert_ne!(c_bad, Some(0));
     assert!(
-        format!("{out_bad}\n{err_bad}").contains("expected BLOB"),
+        format!("{out_bad}\n{err_bad}")
+            .contains("convert_charset: column 'raw_text' has type 'VARCHAR', expected BLOB"),
         "{out_bad}\n{err_bad}"
     );
 
@@ -828,7 +829,9 @@ steps:
     );
     assert_ne!(c_int, Some(0));
     assert!(
-        format!("{out_int}\n{err_int}").contains("expected VARCHAR or BLOB"),
+        format!("{out_int}\n{err_int}").contains(
+            "encrypt_column: column 'count_val' has type 'INTEGER', expected VARCHAR or BLOB"
+        ),
         "{out_int}\n{err_int}"
     );
 }

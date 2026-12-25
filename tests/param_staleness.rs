@@ -144,3 +144,37 @@ fn changing_param_reruns_reading_step_and_downstream_while_skipping_unrelated_up
     assert_eq!(step_outcome(&r5, "rank"), "ran");
     assert_eq!(ranked_names(dir.path()), vec!["c", "b"]);
 }
+
+/// A value one command captures with `output:` is not a manifest parameter and is no file
+/// or table, yet the table built from it follows it, as do the tables built from that one.
+#[test]
+fn changing_a_captured_value_reruns_the_step_that_reads_it() {
+    let dir = project();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        MANIFEST
+            .replace("params:\n  threshold:\n    default: \"10\"\n", "")
+            .replace(
+                "steps:\n",
+                "steps:\n  - name: read_threshold\n    command: \"cat threshold.txt\"\n    output: threshold\n",
+            ),
+    )
+    .unwrap();
+
+    let threshold = dir.path().join("threshold.txt");
+    std::fs::write(&threshold, "10").unwrap();
+    arc_run_with(dir.path(), &[]);
+    assert_eq!(ranked_names(dir.path()), vec!["c", "b"]);
+
+    let same = arc_run_with(dir.path(), &[]);
+    for step in ["load", "trending", "rank"] {
+        assert_eq!(step_outcome(&same, step), "skip: hash_clean");
+    }
+
+    std::fs::write(&threshold, "50").unwrap();
+    let changed = arc_run_with(dir.path(), &[]);
+    assert_eq!(step_outcome(&changed, "load"), "skip: hash_clean");
+    assert_eq!(step_outcome(&changed, "trending"), "ran");
+    assert_eq!(step_outcome(&changed, "rank"), "ran");
+    assert_eq!(ranked_names(dir.path()), vec!["c"]);
+}

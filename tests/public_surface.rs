@@ -277,7 +277,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 209] = [
+const MODULE_FILES: [&str; 210] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -582,6 +582,7 @@ const MODULE_FILES: [&str; 209] = [
     "runner.rs",
     "runner/run_log_upload_tests.rs",
     "runner/tests.rs",
+    "runner/tests/captures.rs",
     "runner/tests/child_runs.rs",
     "runner/tests/connections.rs",
     "runner/tests/directory_assets.rs",

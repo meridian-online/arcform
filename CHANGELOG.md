@@ -115,6 +115,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Fixed
 
+- **A step runs again when a value it reads from an earlier command changes.** A command with `output: tag` hands what it prints to later steps as `ARC_PARAM_TAG`, but a SQL step, operator or precondition-gated command that named it was skipped with the old value unless it also read a file or table the command made. arc now keeps a hash of each captured value and compares it. When such a step may have to run and the command would have been skipped, the command runs too, because the value is not kept between runs and the step would have found it unset. On state from an earlier arc, each such step runs once after the command next captures a value.
 - **`http_fetch@1` downloads again when the step's `url` or `headers` change.** It sent the old file's tag and date to the new address, so a server that answered "not changed" left the old file in place.
 - **`http_fetch@1` fails on a redirect that names no address.** It saved the redirect's own page over the file and reported success.
 - **`modified_after` counts from when a fetch last asked its source.** Once the period had passed and the source answered that nothing had changed, the file's date stayed old, so each later run asked again.
