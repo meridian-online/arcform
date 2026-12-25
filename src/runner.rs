@@ -4327,109 +4327,38 @@ pub(crate) fn check_secrets(
     )
 }
 
-/// The text of a SQL file outside its comments, as DuckDB's command line reads the file.
+/// The text of a SQL file outside its comments, as DuckDB's command line reads the file, so a
+/// comment naming `ARC_PARAM_*` does not make a step depend on that parameter.
 ///
 /// Each batch of SQL is read alone, so a quote left open on a line DuckDB does not read as
 /// SQL hides nothing in the SQL after it. A dot command, such as `.shell`, can use a
-/// parameter too, so the lines starting with `.` or `#` outside every batch are kept as
-/// they are.
+/// parameter too, so each is kept as it is.
 fn sql_file_outside_comments(file: &[u8]) -> String {
-    let batches = crate::engine::cli_batches_mapped(file);
-    let in_a_batch: std::collections::HashSet<usize> = batches
-        .iter()
-        .flat_map(|batch| batch.lines.iter().copied())
-        .collect();
-    let commands = (1..)
-        .zip(file.split(|&b| b == b'\n'))
-        .filter(|(number, line)| {
-            matches!(line.first(), Some(b'.' | b'#')) && !in_a_batch.contains(number)
-        })
-        .map(|(_, line)| String::from_utf8_lossy(line).into_owned());
-    batches
-        .iter()
-        .map(|batch| strip_sql_comments(&String::from_utf8_lossy(&batch.text)))
-        .chain(commands)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Strip `--` line comments and `/* ... */` block comments from SQL while keeping quoted
-/// names and strings intact, dollar-quoted (`$$...$$`, `$tag$...$tag$`) and escape
-/// (`E'...'`) strings included, so a comment naming `ARC_PARAM_*` does not make a step
-/// depend on that parameter and a comment marker inside a string hides nothing after it.
-fn strip_sql_comments(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    // Whether the quote at `i` follows the `E` of an escape string.
-    let mut escapes = false;
-    while i < bytes.len() {
-        let backslash_escapes = std::mem::take(&mut escapes);
-        match bytes[i] {
-            // A name or a keyword, read whole: a `$` inside one opens no string.
-            b if crate::engine::is_tag_byte(b, true) => {
-                let word = &bytes[i..crate::introspect::skip_word(bytes, i)];
-                out.extend_from_slice(word);
-                i += word.len();
-                escapes = word.eq_ignore_ascii_case(b"e") && bytes.get(i) == Some(&b'\'');
-            }
-            b'$' => {
-                let end = crate::introspect::skip_dollar_quote(bytes, i).unwrap_or(i + 1);
-                out.extend_from_slice(&bytes[i..end]);
-                i = end;
-            }
-            b'\'' | b'"' | b'`' => {
-                let quote = bytes[i];
-                out.push(quote);
-                i += 1;
-                while i < bytes.len() {
-                    out.push(bytes[i]);
-                    if backslash_escapes && bytes[i] == b'\\' {
-                        out.extend(bytes.get(i + 1));
-                        i += 2;
-                    } else if bytes[i] == quote {
-                        i += 1;
-                        if i < bytes.len() && bytes[i] == quote {
-                            out.push(bytes[i]);
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
-                i += 2;
-                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
-                    i += 1;
-                }
-                out.push(b' ');
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                let mut depth = 1usize;
-                i += 2;
-                while i < bytes.len() && depth > 0 {
-                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                out.push(b' ');
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
+    let (batches, commands) = crate::engine::cli_batches_and_commands(file);
+    let mut out = Vec::with_capacity(file.len());
+    for batch in &batches {
+        out.extend(strip_sql_comments(&batch.text));
+        out.push(b'\n');
+    }
+    for command in &commands {
+        out.extend_from_slice(command);
+        out.push(b'\n');
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// One batch of SQL with each comment replaced by a space, and strings and names kept whole,
+/// so a comment marker inside a string hides nothing after it.
+fn strip_sql_comments(batch: &[u8]) -> Vec<u8> {
+    let sql = crate::engine::strip_unicode_spaces(batch);
+    let mut out = Vec::with_capacity(sql.len());
+    let mut i = 0;
+    while i < sql.len() {
+        let (end, comment) = crate::introspect::next_piece(&sql, i);
+        out.extend_from_slice(if comment { b" " } else { &sql[i..end] });
+        i = end;
+    }
+    out
 }
 
 /// Whether `haystack` contains `needle` bounded on both sides by non-identifier ASCII

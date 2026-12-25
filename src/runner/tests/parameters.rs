@@ -490,6 +490,11 @@ steps:
     );
 }
 
+/// [`strip_sql_comments`] on text.
+fn strip(sql: &str) -> String {
+    String::from_utf8(strip_sql_comments(sql.as_bytes())).unwrap()
+}
+
 #[test]
 fn test_param_strip_sql_comments_keeps_literals_and_removes_comments() {
     let sql = "\
@@ -498,7 +503,7 @@ SELECT 'a''--ARC_PARAM_IN_SINGLE/*still*/',
        \"col\"\"--ARC_PARAM_IN_DOUBLE\",
        getenv('ARC_PARAM_REAL') /* ARC_PARAM_BLOCK /* nested */ ARC_PARAM_AFTER_NEST */
 FROM t -- trailing comment without newline";
-    let stripped = strip_sql_comments(sql);
+    let stripped = strip(sql);
     assert!(stripped.contains("ARC_PARAM_IN_SINGLE"));
     assert!(stripped.contains("ARC_PARAM_IN_DOUBLE"));
     assert!(stripped.contains("ARC_PARAM_REAL"));
@@ -508,9 +513,9 @@ FROM t -- trailing comment without newline";
     assert!(!stripped.contains("trailing comment"));
 
     // Unclosed block comment and quote at EOF do not panic.
-    let unclosed = strip_sql_comments("SELECT 1 /* ARC_PARAM_UNCLOSED");
+    let unclosed = strip("SELECT 1 /* ARC_PARAM_UNCLOSED");
     assert!(!unclosed.contains("ARC_PARAM_UNCLOSED"));
-    let unclosed_str = strip_sql_comments("SELECT 'ARC_PARAM_UNCLOSED_STR");
+    let unclosed_str = strip("SELECT 'ARC_PARAM_UNCLOSED_STR");
     assert!(unclosed_str.contains("ARC_PARAM_UNCLOSED_STR"));
 }
 
@@ -530,8 +535,11 @@ fn test_param_strip_sql_comments_reads_strings_as_duckdb_does() {
         "SELECT 1 AS `a``--`, getenv('ARC_PARAM_YEAR')",
         "SELECT E'\\' --' AS l, getenv('ARC_PARAM_YEAR')",
         "SELECT e'\\' /*' AS l, getenv('ARC_PARAM_YEAR')",
+        "SELECT E'it''s \\' --' AS l, getenv('ARC_PARAM_YEAR')",
+        "SELECT E'a'' --' AS l, getenv('ARC_PARAM_YEAR')",
+        "SELECT 2 - 1, 4 / 2, getenv('ARC_PARAM_YEAR')",
     ] {
-        assert_eq!(strip_sql_comments(sql), sql);
+        assert_eq!(strip(sql), sql);
     }
 
     // DuckDB reads a no-break space as a space, so the string after it is still a string.
@@ -540,16 +548,8 @@ fn test_param_strip_sql_comments_reads_strings_as_duckdb_does() {
         "SELECT 1 AS a,\u{a0}E'\\' --' AS l, getenv('ARC_PARAM_YEAR')",
         "SELECT 1 AS a\u{a0}, b\u{a0}$$--$$ AS l, getenv('ARC_PARAM_YEAR')",
     ] {
-        assert_eq!(strip_sql_comments(sql), sql);
+        assert_eq!(strip(sql), sql.replace('\u{a0}', " "));
     }
-    // An apostrophe in a comment before it opens no string.
-    for sql in [
-        "/* Don't edit */\nSELECT\u{a0}$$--$$ AS l, getenv('ARC_PARAM_YEAR');",
-        "SELECT 1 /* don't */;\nSELECT\u{a0}$$--$$ AS l, getenv('ARC_PARAM_YEAR');",
-    ] {
-        assert!(strip_sql_comments(sql).contains("ARC_PARAM_YEAR"), "{sql}");
-    }
-
     // A `$` inside a name or a numbered parameter opens no string, and a backslash
     // escapes nothing in a plain string, so each of these comments is a comment.
     for sql in [
@@ -568,7 +568,7 @@ fn test_param_strip_sql_comments_reads_strings_as_duckdb_does() {
         "SELECT 1 AS `a` -- ARC_PARAM_YEAR",
         "SELECT 1 -- ARC_PARAM_YEAR\r",
     ] {
-        let stripped = strip_sql_comments(sql);
+        let stripped = strip(sql);
         assert!(!stripped.contains("ARC_PARAM_YEAR"), "{sql}: {stripped}");
     }
 
@@ -580,7 +580,7 @@ fn test_param_strip_sql_comments_reads_strings_as_duckdb_does() {
         "SELECT 1 AS e",
         "SELECT $a",
     ] {
-        assert_eq!(strip_sql_comments(sql), sql);
+        assert_eq!(strip(sql), sql);
     }
 }
 
@@ -599,6 +599,15 @@ fn test_param_sql_file_is_read_as_the_command_line_cuts_it() {
     assert!(reads(
         "# don't\nSELECT '--' AS l, getenv('ARC_PARAM_YEAR');\n"
     ));
+    // Nor is one in a comment before it, whether alone or after an earlier statement.
+    for file in [
+        "/* Don't edit */\nSELECT\u{a0}$$--$$ AS l, getenv('ARC_PARAM_YEAR');",
+        "SELECT 1 /* don't */;\nSELECT\u{a0}$$--$$ AS l, getenv('ARC_PARAM_YEAR');",
+        // In the same batch, DuckDB takes it for a quote and leaves the U+200B in the name.
+        "SELECT /* don't */ 1 AS a\u{200b}$$, $$--$$ AS l, getenv('ARC_PARAM_YEAR');",
+    ] {
+        assert!(reads(file), "{file}");
+    }
     // DuckDB ends a line comment at a carriage return.
     assert!(reads("SELECT 1, -- note\rgetenv('ARC_PARAM_YEAR');\n"));
     // A dot command reads the parameter it names, before the SQL and after it.
@@ -609,6 +618,9 @@ fn test_param_sql_file_is_read_as_the_command_line_cuts_it() {
         "SELECT 1 /*\n.shell echo $ARC_PARAM_YEAR\n*/ AS a;\n"
     ));
     assert!(!reads("-- ARC_PARAM_YEAR\nSELECT 1;\n"));
+    assert!(!reads("# ARC_PARAM_YEAR\nSELECT 1;\n"));
+    assert!(!reads("/*\n.shell echo $ARC_PARAM_YEAR\n*/\nSELECT 1;\n"));
+    assert!(!reads("/*\n# ARC_PARAM_YEAR\n*/\nSELECT 1;\n"));
     assert!(!reads("SELECT 1;\n-- ARC_PARAM_YEAR\n"));
 }
 

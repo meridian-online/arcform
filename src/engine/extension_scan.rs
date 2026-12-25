@@ -536,11 +536,17 @@ pub(crate) struct CliBatch {
 /// spaces and comments are dropped (`shell.cpp:3200-3205`, `3253-3258`).
 ///
 /// A dot command can itself run SQL or a program, such as `.read` and `.shell`; what it runs
-/// is not read here.
+/// is not read here. [`cli_batches_and_commands`] gives the dot commands too.
 ///
 /// Each batch also says where each of its bytes came from in the file. The `\n` the CLI puts
 /// between two lines of a batch is given the byte after the line before it.
 pub(crate) fn cli_batches_mapped(bytes: &[u8]) -> Vec<CliBatch> {
+    cli_batches_and_commands(bytes).0
+}
+
+/// What [`cli_batches_mapped`] cuts from a file, and the lines the CLI runs as dot commands.
+pub(crate) fn cli_batches_and_commands(bytes: &[u8]) -> (Vec<CliBatch>, Vec<Vec<u8>>) {
+    let mut commands = Vec::new();
     let mut batches = Vec::new();
     let mut sql = Vec::new();
     let mut lines = Vec::new();
@@ -558,6 +564,9 @@ pub(crate) fn cli_batches_mapped(bytes: &[u8]) -> Vec<CliBatch> {
             continue;
         }
         if sql.is_empty() && matches!(line.first(), Some(b'.' | b'#')) {
+            if line.first() == Some(&b'.') {
+                commands.push(line);
+            }
             continue;
         }
         let prior = sql.len();
@@ -588,13 +597,13 @@ pub(crate) fn cli_batches_mapped(bytes: &[u8]) -> Vec<CliBatch> {
         lines,
         origin,
     });
-    batches
+    (batches, commands)
 }
 
 /// The length of the unicode space DuckDB's parser replaces with a space at the start of
 /// `q`, if one is there: U+00A0, U+2000 to U+200B, U+202F, U+205F, U+2060, U+3000, and
 /// U+FEFF, the byte-order mark some editors write at the start of a file.
-pub(crate) fn unicode_space_len(q: &[u8]) -> Option<usize> {
+fn unicode_space_len(q: &[u8]) -> Option<usize> {
     match q {
         [0xC2, 0xA0, ..] => Some(2),
         [0xE2, 0x80, 0x80..=0x8B | 0xAF, ..]

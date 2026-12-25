@@ -110,7 +110,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Fixed
 
-- **A SQL step reruns when a parameter it reads after `$$--$$` changes.** arc looks for `ARC_PARAM_` names outside a step's comments, and took a `--` or `/*` inside a dollar-quoted string, or after a `\'` in an `E'...'` string, for the start of one. A parameter named after it was missed, so changing its value skipped the step and left the old result. The first run with this version runs such a step once more.
+- **A SQL step reruns when a parameter it reads after `$$--$$` changes.** arc looks for `ARC_PARAM_` names outside a step's comments, and took a `--` or `/*` inside a dollar-quoted string, a backtick-quoted name, or after a `\'` in an `E'...'` string, for the start of one. A parameter named after it was missed, so changing its value skipped the step and left the old result. The first run with this version runs such a step once more.
 - **`http_fetch@1` downloads again when the step's `url` or `headers` change.** It sent the old file's tag and date to the new address, so a server that answered "not changed" left the old file in place.
 - **`http_fetch@1` fails on a redirect that names no address.** It saved the redirect's own page over the file and reported success.
 - **`modified_after` counts from when a fetch last asked its source.** Once the period had passed and the source answered that nothing had changed, the file's date stayed old, so each later run asked again.
