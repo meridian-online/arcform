@@ -190,7 +190,17 @@ impl Precondition {
                 // Any failure to stat or get mtime → stale (not an error).
                 let fresh = (|| -> Option<bool> {
                     let metadata = std::fs::metadata(&file_path).ok()?;
-                    let modified = metadata.modified().ok()?;
+                    // A fetch whose source said nothing had changed leaves the file's date
+                    // alone, so the period runs from when it asked when that is later.
+                    let asked = crate::ingress_meta::read(&file_path)
+                        .and_then(|meta| meta.asked_unix)
+                        .and_then(|at| {
+                            SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(at))
+                        });
+                    let modified = metadata
+                        .modified()
+                        .ok()?
+                        .max(asked.unwrap_or(SystemTime::UNIX_EPOCH));
                     let elapsed = SystemTime::now().duration_since(modified).ok()?;
                     Some(elapsed < period_duration)
                 })();
@@ -222,7 +232,7 @@ impl Precondition {
 
                 // The remote HEAD probe is the ureq path; it rides with the
                 // `http_fetch` operator behind the `http-fetch` feature (see
-                // src/operator.rs for the reachability note). Without that feature
+                // src/operator/http_fetch.rs for the reachability note). Without that feature
                 // there is no HTTP client to probe with, so fall back to "stale" —
                 // identical to how an unreachable probe is treated below, and safe:
                 // the fetch, if it then runs, 304s rather than re-downloading. This

@@ -377,12 +377,14 @@ impl Operator for RunProtocol {
             ctx,
             &child_scrubber,
             &cfg,
-            &child_manifest.name,
-            resolved.revision.as_deref(),
-            &resolved.source_hash,
-            &step_key,
-            &canon_work_dir,
-            &existing_logs,
+            FinishedChild {
+                protocol_name: &child_manifest.name,
+                revision: resolved.revision.as_deref(),
+                source_hash: &resolved.source_hash,
+                step_key: &step_key,
+                work_dir: &canon_work_dir,
+                existing_logs: &existing_logs,
+            },
             status,
             &stderr_tail,
         )
@@ -1207,49 +1209,46 @@ fn format_child_failure_message(
     }
 }
 
+/// The child Protocol a `run_protocol@1` step ran, and where it ran.
+#[derive(Clone, Copy)]
+struct FinishedChild<'a> {
+    protocol_name: &'a str,
+    revision: Option<&'a str>,
+    source_hash: &'a str,
+    step_key: &'a str,
+    /// The canonical folder the child ran in.
+    work_dir: &'a Path,
+    /// The run logs that folder held before the child started, so its own is told apart.
+    existing_logs: &'a BTreeSet<std::ffi::OsString>,
+}
+
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 fn finalize_child_run(
     ctx: &OpContext,
     cfg: &RunProtocolConfig,
-    child_protocol_name: &str,
-    revision: Option<&str>,
-    source_hash: &str,
-    step_key: &str,
-    canon_work_dir: &Path,
-    existing_logs: &BTreeSet<std::ffi::OsString>,
+    child: FinishedChild<'_>,
     status: ExitStatus,
     stderr_tail: &str,
 ) -> Result<StepOutput> {
-    finalize_child_run_with_scrubber(
-        ctx,
-        ctx.scrubber,
-        cfg,
-        child_protocol_name,
-        revision,
-        source_hash,
-        step_key,
-        canon_work_dir,
-        existing_logs,
-        status,
-        stderr_tail,
-    )
+    finalize_child_run_with_scrubber(ctx, ctx.scrubber, cfg, child, status, stderr_tail)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finalize_child_run_with_scrubber(
     ctx: &OpContext,
     scrubber: &crate::secrets::SecretScrubber,
     cfg: &RunProtocolConfig,
-    child_protocol_name: &str,
-    revision: Option<&str>,
-    source_hash: &str,
-    step_key: &str,
-    canon_work_dir: &Path,
-    existing_logs: &BTreeSet<std::ffi::OsString>,
+    child: FinishedChild<'_>,
     status: ExitStatus,
     stderr_tail: &str,
 ) -> Result<StepOutput> {
+    let FinishedChild {
+        protocol_name: child_protocol_name,
+        revision,
+        source_hash,
+        step_key,
+        work_dir: canon_work_dir,
+        existing_logs,
+    } = child;
     let scrubbed_stderr_tail = scrubber.scrub(stderr_tail);
     let stderr_tail = scrubbed_stderr_tail.as_str();
     let child_runs_dir = contract::runs_dir(canon_work_dir);
@@ -2800,12 +2799,14 @@ allow_publish: false
         let err = finalize_child_run(
             &ctx,
             &cfg,
-            "child",
-            None,
-            "hash",
-            "run_child-123",
-            &work_dir,
-            &existing_logs,
+            FinishedChild {
+                protocol_name: "child",
+                revision: None,
+                source_hash: "hash",
+                step_key: "run_child-123",
+                work_dir: &work_dir,
+                existing_logs: &existing_logs,
+            },
             exit_status_with(1),
             "boom on preflight",
         )
@@ -2883,12 +2884,14 @@ allow_publish: false
         let err = finalize_child_run(
             &ctx,
             &cfg,
-            "child",
-            None,
-            "hash",
-            "run_child-123",
-            &work_dir,
-            &existing_logs,
+            FinishedChild {
+                protocol_name: "child",
+                revision: None,
+                source_hash: "hash",
+                step_key: "run_child-123",
+                work_dir: &work_dir,
+                existing_logs: &existing_logs,
+            },
             exit_status_with(2),
             "",
         )
@@ -2944,12 +2947,14 @@ allow_publish: false
         let out = finalize_child_run(
             &ctx,
             &cfg,
-            "child",
-            None,
-            "hash",
-            "run_child-123",
-            &work_dir,
-            &existing_after_fail,
+            FinishedChild {
+                protocol_name: "child",
+                revision: None,
+                source_hash: "hash",
+                step_key: "run_child-123",
+                work_dir: &work_dir,
+                existing_logs: &existing_after_fail,
+            },
             exit_status_with(0),
             "",
         )
@@ -3067,12 +3072,14 @@ allow_publish: false
         let err = finalize_child_run(
             &ctx,
             &cfg,
-            "child",
-            None,
-            "hash",
-            "sub-123",
-            &work_dir,
-            &existing_logs,
+            FinishedChild {
+                protocol_name: "child",
+                revision: None,
+                source_hash: "hash",
+                step_key: "sub-123",
+                work_dir: &work_dir,
+                existing_logs: &existing_logs,
+            },
             exit_status_with(2),
             "sql syntax error near FROM",
         )
@@ -3096,12 +3103,14 @@ allow_publish: false
         let corrupt_err = finalize_child_run(
             &ctx,
             &cfg,
-            "child",
-            None,
-            "hash",
-            "sub-123",
-            &work_dir,
-            &existing_after_warn,
+            FinishedChild {
+                protocol_name: "child",
+                revision: None,
+                source_hash: "hash",
+                step_key: "sub-123",
+                work_dir: &work_dir,
+                existing_logs: &existing_after_warn,
+            },
             exit_status_with(2),
             "process aborted cleanly",
         )
@@ -3211,12 +3220,14 @@ allow_publish: false
             &ctx,
             &scrubber,
             &mismatch_cfg,
-            "child",
-            None,
-            "hash",
-            "sub-err",
-            &work_dir,
-            &existing_logs,
+            FinishedChild {
+                protocol_name: "child",
+                revision: None,
+                source_hash: "hash",
+                step_key: "sub-err",
+                work_dir: &work_dir,
+                existing_logs: &existing_logs,
+            },
             exit_status_with(0),
             "",
         )
@@ -3261,12 +3272,14 @@ allow_publish: false
             &ctx,
             &scrubber,
             &warn_cfg,
-            "child",
-            None,
-            "hash",
-            "sub-err",
-            &work_dir,
-            &existing_logs_2,
+            FinishedChild {
+                protocol_name: "child",
+                revision: None,
+                source_hash: "hash",
+                step_key: "sub-err",
+                work_dir: &work_dir,
+                existing_logs: &existing_logs_2,
+            },
             exit_status_with(0),
             "warning: child note top-secret-xyz\n",
         )
@@ -3292,12 +3305,14 @@ allow_publish: false
             &ctx,
             &scrubber,
             &warn_cfg,
-            "child",
-            None,
-            "hash",
-            "sub-err",
-            &work_dir,
-            &existing_logs_3,
+            FinishedChild {
+                protocol_name: "child",
+                revision: None,
+                source_hash: "hash",
+                step_key: "sub-err",
+                work_dir: &work_dir,
+                existing_logs: &existing_logs_3,
+            },
             exit_status_with(0),
             "   \n\t ",
         )

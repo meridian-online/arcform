@@ -269,10 +269,12 @@ impl Operator for ParseInternationalAddress {
         }
         let mut timed_out = false;
         let written = column_transform::derive_columns(
-            NAME,
-            ctx.db_path,
-            &cfg.input,
-            &cfg.output,
+            column_transform::TableRewrite {
+                op: NAME,
+                db_path: ctx.db_path,
+                input: &cfg.input,
+                output: &cfg.output,
+            },
             &[&cfg.column],
             &cfg.added(),
             |given| {

@@ -1380,6 +1380,12 @@ fn build_assets(
                     }
                 }
             };
+            // The name on disk, from the step that writes the asset, or one that reads it.
+            let written = produced_by
+                .iter()
+                .chain(&consumed_by)
+                .find_map(|step_name| graph.steps.get(step_name))
+                .map_or(name.as_str(), |sa| sa.as_written(name));
             // Measure the asset net-new. Files and directories are measured on disk;
             // relational assets (table/source) are measured through the engine.
             let (path, bytes, row_count, content_hash) = match kind {
@@ -1389,7 +1395,7 @@ fn build_assets(
                 "file" => {
                     let (bytes, content_hash) = crate::runner::resolve_local_asset_path(
                         dir,
-                        name,
+                        written,
                         home.as_deref(),
                         expand_tilde,
                     )
@@ -1399,7 +1405,7 @@ fn build_assets(
                 "directory" => {
                     let (bytes, content_hash) = crate::runner::resolve_local_asset_path(
                         dir,
-                        name,
+                        written,
                         home.as_deref(),
                         expand_tilde,
                     )
@@ -1660,7 +1666,12 @@ fn build_step(
     let ingress_meta = graph.steps.get(&step.name).and_then(|sa| {
         sa.produces
             .iter()
-            .find_map(|produced| crate::ingress_meta::read(&dir.join(produced)))
+            .find_map(|produced| crate::ingress_meta::read(&dir.join(sa.as_written(produced))))
+            // When the source was asked is for arc's own preconditions, not the record.
+            .map(|meta| FetchMeta {
+                asked_unix: None,
+                ..meta
+            })
     });
 
     StepEntry {
@@ -2059,6 +2070,36 @@ steps:
         // for a file because it happens to have no extension or because nothing
         // stats the filesystem to check.
         assert_eq!(by_name["build/out"].kind, "directory");
+    }
+
+    /// The graph names an asset in lower case, and the file on disk has the name the step
+    /// gives it. Only a disk that tells the two apart can show the difference.
+    #[test]
+    fn a_fetched_file_is_found_under_its_name_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: test\nsteps:\n  - name: get\n    op: http_fetch\n    with:\n      \
+             url: https://example.org/a\n      out: build/Prices.CSV\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let out = dir.path().join("build/Prices.CSV");
+        std::fs::create_dir(dir.path().join("build")).unwrap();
+        std::fs::write(&out, "a,b").unwrap();
+        let meta = FetchMeta {
+            url: "https://example.org/a".to_string(),
+            sha256: crate::state::content_hash(b"a,b"),
+            ..Default::default()
+        };
+        crate::ingress_meta::write(&out, &meta).unwrap();
+
+        let step = &manifest.top_level_steps()[0];
+        let entry = build_step(step, dir.path(), &graph, &manifest, &HashMap::new());
+        assert_eq!(entry.ingress_meta.map(|m| m.url), Some(meta.url));
+        let assets = build_assets(&manifest, dir.path(), &graph, None);
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].bytes, Some(3));
+        assert_eq!(assets[0].content_hash, Some(meta.sha256));
     }
 
     /// `steps[i].packs` is additive under `b5/1`: written only for a step that ran with a
@@ -3361,6 +3402,7 @@ steps:
                         sha256: "c".repeat(64),
                         content_sha256: None,
                         fetched_unix: Some(1_700_000_000),
+                        asked_unix: None,
                     }),
                     report: None,
                     narrative: Narrative {

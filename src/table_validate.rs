@@ -1,7 +1,7 @@
 //! Fast, type-aware table validation against JSON Schema in DuckDB.
 //!
 //! Used by both `arc table validate` / MCP `table_validate` (`src/inspect.rs`)
-//! and the `finetype_validate@1` operator (`src/operator.rs`).
+//! and the `finetype_validate@1` operator (`src/operator/finetype_validate.rs`).
 //!
 //! Why this exists instead of calling FineType's `finetype_validate()` SQL
 //! macro directly:

@@ -932,7 +932,7 @@ fn record_derive_writes_the_model_and_arc_run_adds_the_computed_column() {
     );
     assert_eq!(
         protocol.read("models/02_doubled_orders.sql"),
-        "-- generated: derive-column on orders\n-- operation: {\"arguments\":{\"column\":\"doubled\",\"expression\":\"amount * 2\"},\"on\":\"orders\",\"operation\":\"derive-column\"}\nBEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"doubled_orders\" AS\nSELECT *, amount * 2 AS __arc_derived\nFROM orders;\nALTER TABLE \"doubled_orders\" RENAME COLUMN __arc_derived TO doubled;\nCOMMIT;\n"
+        "-- generated: derive-column on orders\n-- operation: {\"arguments\":{\"column\":\"doubled\",\"expression\":\"amount * 2\"},\"on\":\"orders\",\"operation\":\"derive-column\"}\nBEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"doubled_orders\" AS\nSELECT *, amount * 2 AS __arc_derived\nFROM orders;\nSELECT CASE WHEN count(*) > 0 THEN error('derive-column: the table made has a second column called ' || min(own.column_name) || ', a name this step uses for itself; rename that column of the table read, or the value it is named from, first') END\nFROM duckdb_columns() AS own\nJOIN duckdb_columns() AS added\n  ON added.table_oid = own.table_oid\n  AND added.database_oid = own.database_oid\n  AND added.column_index > own.column_index\n  AND regexp_replace(lower(added.column_name), '_[0-9]+$', '') = lower(own.column_name)\nWHERE own.database_name = current_database()\n  AND own.schema_name = current_schema()\n  AND lower(own.table_name) = lower('doubled_orders')\n  AND lower(own.column_name) IN ('__arc_derived');\nALTER TABLE \"doubled_orders\" RENAME COLUMN __arc_derived TO doubled;\nCOMMIT;\n"
     );
     ok(&protocol.arc(&["run"]), "arc run");
     assert_eq!(
@@ -4720,4 +4720,344 @@ mod mcp {
             );
         }
     }
+}
+
+/// Record `operation` as the step `out` on `on`, with `other` read when given and
+/// each of `args` as `--arg`.
+fn record_out(protocol: &Protocol, operation: &str, on: &str, other: Option<&str>, args: &[&str]) {
+    let read = other.map(|table| format!("other={table}"));
+    let mut line = vec![
+        "operation",
+        "record",
+        operation,
+        "--on",
+        on,
+        "--name",
+        "out",
+    ];
+    if let Some(read) = &read {
+        line.extend(["--read", read.as_str()]);
+    }
+    for arg in args {
+        line.extend(["--arg", *arg]);
+    }
+    ok(
+        &protocol.arc(&line),
+        &format!("record {operation} {args:?}"),
+    );
+}
+
+/// Everything a run that must fail printed, once it is known the step's table `out`
+/// was not left behind.
+fn failed_run(protocol: &Protocol, case: &str) -> String {
+    let run = protocol.arc(&["run"]);
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(!run.status.success(), "{case} must fail the run:\n{said}");
+    let db = duckdb::Connection::open(protocol.dir.join("shop.duckdb")).unwrap();
+    let left: i64 = db
+        .query_row(
+            "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'out'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0, "{case} left a table behind");
+    said
+}
+
+/// One value of the finished run's database.
+fn answer<T: duckdb::types::FromSql>(protocol: &Protocol, sql: &str) -> T {
+    duckdb::Connection::open(protocol.dir.join("shop.duckdb"))
+        .unwrap()
+        .query_row(sql, [], |r| r.get(0))
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+}
+
+#[test]
+fn a_column_named_as_a_step_names_its_own_fails_the_run_and_can_be_renamed() {
+    // The operation, its arguments and the name it adds a column under.
+    let cases: &[(&str, &[&str], &str)] = &[
+        ("number-rows", &["column=n"], "__arc_numbered"),
+        ("number-rows", &["column=n"], "__ARC_Numbered"),
+        (
+            "derive-column",
+            &["column=n", "expression=1"],
+            "__arc_derived",
+        ),
+        (
+            "window-column",
+            &["column=n", "expression=sum(id)"],
+            "__arc_derived",
+        ),
+        (
+            "expand-rows",
+            &["column=tags", "separator=,", "into=tag"],
+            "__arc_expanded",
+        ),
+        (
+            "sample-rows",
+            &["percent=50", "split_column=part"],
+            "__arc_split",
+        ),
+        (
+            "cluster-values",
+            &["column=tags", "into=grouped"],
+            "__arc_clustered",
+        ),
+        (
+            "encode-column",
+            &["column=tags", "method=label", "into=code"],
+            "__arc_encoded",
+        ),
+        (
+            "encode-column",
+            &["column=tags", "method=one_hot", "categories=a,b"],
+            "__arc_enc_2",
+        ),
+        (
+            "encode-column",
+            &["column=tags", "method=one_hot", "include_null=true"],
+            "__arc_null",
+        ),
+        (
+            "encode-column",
+            &["column=tags", "method=one_hot", "include_null=true"],
+            "__arc_null_flag",
+        ),
+        (
+            "encode-column",
+            &["column=tags", "method=one_hot"],
+            "__arc_key",
+        ),
+        ("unpivot-table", &["columns=tags"], "__arc_unpivot_name"),
+        (
+            "map-schema",
+            &[
+                "mapping=[{\"to\":\"label\",\"from\":\"tags\"}]",
+                "keep_unmapped=true",
+            ],
+            "__arc_map_0",
+        ),
+        (
+            "split-column",
+            &["column=tags", "delimiter=,", "into=x,y"],
+            "__arc_split_1",
+        ),
+    ];
+    for (operation, args, internal) in cases {
+        let protocol = protocol_with_tables(&[(
+            "src",
+            &format!(
+                "CREATE OR REPLACE TABLE src AS SELECT * FROM (VALUES (1, 'a,b', 'kept'), (2, 'b', 'too')) t(id, tags, {internal});\n"
+            ),
+        )]);
+        record_out(&protocol, operation, "src", None, args);
+        assert_step_lineage(&protocol, "out", &["src"]);
+        let said = failed_run(&protocol, &format!("{operation} on {internal}"));
+        assert!(
+            said.contains(&format!("column called {internal},")),
+            "{operation} on {internal} does not name the column:\n{said}"
+        );
+    }
+
+    // `rename-column` is how the clash is put right, so it takes such a column, even
+    // beside the name DuckDB would suffix it to.
+    let protocol = protocol_with_tables(&[(
+        "src",
+        "CREATE OR REPLACE TABLE src AS SELECT 'kept' AS __arc_numbered, 2 AS __arc_numbered_1;\n",
+    )]);
+    record_out(
+        &protocol,
+        "rename-column",
+        "src",
+        None,
+        &["column=__arc_numbered", "to=note"],
+    );
+    ok(&protocol.arc(&["run"]), "arc run rename");
+    assert_eq!(answer::<String>(&protocol, "SELECT note FROM out"), "kept");
+
+    // A new name that holds a line break is checked as any other is.
+    let broken = protocol_with_tables(&[(
+        "src",
+        "CREATE OR REPLACE TABLE src AS SELECT 'kept' AS __arc_numbered;\n",
+    )]);
+    record_out(&broken, "number-rows", "src", None, &["column=row\nnumber"]);
+    let said = failed_run(&broken, "a new name holding a line break");
+    assert!(said.contains("column called __arc_numbered,"), "{said}");
+
+    // The suffixed name alone is no clash; before the plain one it still is.
+    let numbered = |columns: &str| {
+        let protocol = protocol_with_tables(&[(
+            "src",
+            &format!("CREATE OR REPLACE TABLE src AS SELECT {columns};\n"),
+        )]);
+        record_out(&protocol, "number-rows", "src", None, &["column=n"]);
+        protocol
+    };
+    let suffixed = numbered("7 AS __arc_numbered_1");
+    ok(&suffixed.arc(&["run"]), "arc run beside a suffixed name");
+    assert_eq!(answer::<i64>(&suffixed, "SELECT n FROM out"), 1);
+    failed_run(
+        &numbered("7 AS __arc_numbered_1, 8 AS __arc_numbered"),
+        "both names, the suffixed one first",
+    );
+}
+
+#[test]
+fn merge_history_refuses_a_null_effective_date_for_a_row_it_would_write() {
+    let dim = (
+        "dim",
+        "CREATE OR REPLACE TABLE dim AS SELECT * FROM (VALUES (1, 'Leeds', DATE '2025-01-01', NULL::DATE), (2, 'York', DATE '2025-01-01', NULL)) t(id, city, valid_from, valid_to);\n",
+    );
+    let args = [
+        "mode=history",
+        "keys=id",
+        "columns=city",
+        "effective_at=(SELECT max(day) FROM days WHERE days.id = __arc_source.id)",
+    ];
+    let inc = (
+        "inc",
+        "CREATE OR REPLACE TABLE inc AS SELECT * FROM (VALUES (1, 'Bath'), (2, 'York'), (NULL, 'Ely')) t(id, city);\n",
+    );
+    let days = |id: i32| {
+        format!("CREATE OR REPLACE TABLE days AS SELECT {id} AS id, DATE '2026-03-01' AS day;\n")
+    };
+
+    // The changed row, 1, has no date.
+    let undated = protocol_with_tables(&[dim, inc, ("days", &days(2))]);
+    record_out(&undated, "merge-tables", "dim", Some("inc"), &args);
+    let said = failed_run(&undated, "a NULL effective date");
+    assert!(said.contains("effective_at is NULL"), "{said}");
+
+    // The unchanged row, 2, and the row with no key have none, and neither is written.
+    let dated = protocol_with_tables(&[dim, inc, ("days", &days(1))]);
+    record_out(&dated, "merge-tables", "dim", Some("inc"), &args);
+    ok(&dated.arc(&["run"]), "arc run dated history");
+    assert_eq!(
+        answer::<String>(
+            &dated,
+            "SELECT string_agg(concat_ws(' ', id, city, valid_from, valid_to), '; ' ORDER BY id, valid_from) FROM out"
+        ),
+        "1 Leeds 2025-01-01 2026-03-01; 1 Bath 2026-03-01; 2 York 2025-01-01"
+    );
+}
+
+#[test]
+fn merge_sync_flag_ignores_the_flag_of_a_row_with_no_key() {
+    let protocol = protocol_with_tables(&[
+        (
+            "t",
+            "CREATE OR REPLACE TABLE t AS SELECT 1 AS id, 'a' AS v;\n",
+        ),
+        (
+            "s",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM (VALUES (1, 'U', 'b'), (NULL, NULL, 'x'), (NULL, 'Z', 'y')) p(id, flag, v);\n",
+        ),
+    ]);
+    record_out(
+        &protocol,
+        "merge-tables",
+        "t",
+        Some("s"),
+        &["mode=sync_flag", "keys=id", "flag_column=flag"],
+    );
+    ok(&protocol.arc(&["run"]), "arc run sync_flag");
+    assert_eq!(
+        answer::<String>(&protocol, "SELECT string_agg(id || v, ';') FROM out"),
+        "1b"
+    );
+
+    // A keyed row with no flag is still refused.
+    let unflagged = protocol_with_tables(&[
+        (
+            "t",
+            "CREATE OR REPLACE TABLE t AS SELECT 1 AS id, 'a' AS v;\n",
+        ),
+        (
+            "s",
+            "CREATE OR REPLACE TABLE s AS SELECT 1 AS id, NULL::VARCHAR AS flag, 'b' AS v;\n",
+        ),
+    ]);
+    record_out(
+        &unflagged,
+        "merge-tables",
+        "t",
+        Some("s"),
+        &["mode=sync_flag", "keys=id", "flag_column=flag"],
+    );
+    let said = failed_run(&unflagged, "a keyed row with no flag");
+    assert!(said.contains("unknown sync flag value"), "{said}");
+}
+
+#[test]
+fn an_empty_half_open_interval_overlaps_nothing_on_either_side() {
+    let protocol = protocol_with_tables(&[
+        (
+            "a",
+            "CREATE OR REPLACE TABLE a AS SELECT * FROM (VALUES (1, 5, 5), (2, 4, 6)) t(id, s, e);\n",
+        ),
+        (
+            "b",
+            "CREATE OR REPLACE TABLE b AS SELECT * FROM (VALUES (10, 1, 10), (20, 5, 5)) t(id, rs, re);\n",
+        ),
+    ]);
+    record_out(
+        &protocol,
+        "join-range",
+        "a",
+        Some("b"),
+        &[
+            "mode=overlap",
+            "on=s",
+            "end_column=e",
+            "range_start=rs",
+            "range_end=re",
+            "bounds=half_open",
+            "kind=left",
+        ],
+    );
+    ok(&protocol.arc(&["run"]), "arc run overlap");
+    assert_eq!(
+        answer::<String>(
+            &protocol,
+            "SELECT string_agg(id || ':' || coalesce(b_id::VARCHAR, 'none'), ' ' ORDER BY id, b_id) FROM out"
+        ),
+        "1:none 2:10"
+    );
+}
+
+#[test]
+fn join_positional_runs_orders_that_end_in_a_comment() {
+    let protocol = protocol_with_tables(&[
+        (
+            "a",
+            "CREATE OR REPLACE TABLE a AS SELECT * FROM (VALUES (2), (1)) t(id);\n",
+        ),
+        (
+            "b",
+            "CREATE OR REPLACE TABLE b AS SELECT * FROM (VALUES ('x'), ('y')) t(v);\n",
+        ),
+    ]);
+    record_out(
+        &protocol,
+        "join-positional",
+        "a",
+        Some("b"),
+        &[
+            "order_by=id -- oldest first",
+            "other_order_by=v DESC -- newest first",
+        ],
+    );
+    ok(&protocol.arc(&["run"]), "arc run positional");
+    assert_eq!(
+        answer::<String>(
+            &protocol,
+            "SELECT string_agg(id || b_v, ' ' ORDER BY id) FROM out"
+        ),
+        "1y 2x"
+    );
 }

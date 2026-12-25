@@ -730,8 +730,13 @@ fn sends_a_body(step: &Step) -> bool {
             .is_some_and(|method| method.as_str().is_none_or(|m| m != "GET"))
 }
 
-/// The operators whose answer a list can read as "the item isn't there".
-const FETCHERS: [&str; 3] = ["http_fetch", "opendal_fetch", "dlt"];
+/// Whether a list can read the answer `step` gets as "the item isn't there".
+fn reports_answer(step: &Step) -> bool {
+    step.op
+        .as_deref()
+        .and_then(|op| crate::operator::resolve(op).ok())
+        .is_some_and(|op| op.reports_answer())
+}
 
 /// The key of item `value` of a list of typed values: the value itself when it is plain,
 /// its `key` field when it is a set of fields. `None` for a value that is neither, and an
@@ -857,11 +862,7 @@ pub(crate) fn validate_block(block: &Step) -> Result<()> {
         {
             return refuse("pause_sec is a number of seconds, 0 or more".to_string());
         }
-        if !list.not_found.is_empty()
-            && !steps
-                .iter()
-                .any(|step| op_name(step).is_some_and(|name| FETCHERS.contains(&name)))
-        {
+        if !list.not_found.is_empty() && !steps.iter().any(reports_answer) {
             return refuse(
                 "not_found needs a step that fetches: http_fetch, opendal_fetch or dlt".to_string(),
             );

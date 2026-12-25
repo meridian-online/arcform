@@ -105,6 +105,15 @@ impl StepAssets {
         set.insert(lowered);
     }
 
+    /// `name`, one of this step's assets in lower case, as the step writes it: the name its
+    /// file has on disk. Lower case when two spellings share it, or none is known.
+    pub(crate) fn as_written<'a>(&'a self, name: &'a str) -> &'a str {
+        match self.declared_case.get(name) {
+            Some(raws) if raws.len() == 1 => raws.first().map_or(name, String::as_str),
+            _ => name,
+        }
+    }
+
     fn record_output(&mut self, raw: &str, kind: AssetKind, is_change: bool) {
         let target = if is_change {
             &mut self.changes

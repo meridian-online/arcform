@@ -548,7 +548,7 @@ fn db_error(e: duckdb::Error) -> Error {
 }
 
 /// A SQL identifier, quoted: wrapped in `"` with each `"` inside doubled.
-fn quote(identifier: &str) -> String {
+pub(crate) fn quote(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
@@ -825,7 +825,11 @@ fn find_table(
 
 /// The table `table` names in the Protocol's database `conn` is open on, as its
 /// quoted `schema.table`, or the refusal.
-fn locate_table(conn: &Connection, table: &str, path: &Path) -> Result<(String, String)> {
+pub(crate) fn locate_table(
+    conn: &Connection,
+    table: &str,
+    path: &Path,
+) -> Result<(String, String)> {
     find_table(conn, table, path).map_err(|e| match e {
         DescribeError::Ours(e) => e,
         DescribeError::Duck(e) => db_error(e),
@@ -1271,12 +1275,16 @@ impl ProfileFormat {
 
 /// A folder made for one profile, outside the Protocol, that is removed when it
 /// goes out of scope.
-struct ScratchDir(PathBuf);
+pub(crate) struct ScratchDir(PathBuf);
 
 impl ScratchDir {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
     /// A new, empty folder in the temporary directory: one that already exists is
     /// never reused.
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1436,34 +1444,13 @@ pub(crate) fn validate_table(
     }
     // Canonicalise once the containment check above has verified the file lives inside `dir`.
     let schema_path = schema_path.canonicalize()?;
-    let ext = crate::operator::resolve_finetype_ext(None, None).map_err(|(_, m)| refusal(m))?;
 
     // The read-only open finds the table and refuses a database that is missing or
     // held by another process; it is closed before the database is attached again.
     let (conn, path) = open_read_only(dir, target)?;
     let (found_schema, found_name) = locate_table(&conn, table, &path)?;
     drop(conn);
-
-    let conn = crate::operator::open_finetype_connection(&ext).map_err(refusal)?;
-    // As `open_read_only` does: a view over a remote file must not fetch an extension.
-    conn.execute_batch("SET autoinstall_known_extensions = false")
-        .map_err(db_error)?;
-    conn.execute_batch(&format!(
-        "ATTACH '{}' AS arc_protocol (READ_ONLY); \
-         CREATE TEMP VIEW _arc_table AS SELECT * FROM arc_protocol.{}.{};",
-        path.display().to_string().replace('\'', "''"),
-        quote(&found_schema),
-        quote(&found_name)
-    ))
-    .map_err(|e| {
-        if is_lock_error(&e.to_string()) {
-            lock_refusal(&path)
-        } else {
-            db_error(e)
-        }
-    })?;
-    let report = crate::table_validate::ft_validate_report(&conn, "_arc_table", &schema_path)
-        .map_err(refusal)?;
+    let report = table_report(&path, &found_schema, &found_name, &schema_path)?;
 
     let valid = report.iter().all(|c| c.rejects == 0);
     let columns: Vec<Value> = report
@@ -1483,6 +1470,38 @@ pub(crate) fn validate_table(
         "valid": valid,
         "columns": columns,
     }))
+}
+
+/// Check every row of the table `schema`.`name`, in the database file at `path`, against
+/// the JSON Schema file at `schema_path`: the check `arc table validate` prints, and the
+/// one `describe_write` holds the schema it writes to. The caller has closed its own
+/// connection to the database, which is attached here read-only.
+pub(crate) fn table_report(
+    path: &Path,
+    schema: &str,
+    name: &str,
+    schema_path: &Path,
+) -> Result<Vec<crate::table_validate::FtColumnReport>> {
+    let ext = crate::operator::resolve_finetype_ext(None, None).map_err(|(_, m)| refusal(m))?;
+    let conn = crate::operator::open_finetype_connection(&ext).map_err(refusal)?;
+    // As `open_read_only` does: a view over a remote file must not fetch an extension.
+    conn.execute_batch("SET autoinstall_known_extensions = false")
+        .map_err(db_error)?;
+    conn.execute_batch(&format!(
+        "ATTACH '{}' AS arc_protocol (READ_ONLY); \
+         CREATE TEMP VIEW _arc_table AS SELECT * FROM arc_protocol.{}.{};",
+        path.display().to_string().replace('\'', "''"),
+        quote(schema),
+        quote(name)
+    ))
+    .map_err(|e| {
+        if is_lock_error(&e.to_string()) {
+            lock_refusal(path)
+        } else {
+            db_error(e)
+        }
+    })?;
+    crate::table_validate::ft_validate_report(&conn, "_arc_table", schema_path).map_err(refusal)
 }
 
 #[cfg(test)]

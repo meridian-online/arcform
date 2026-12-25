@@ -117,18 +117,21 @@ retry:
 - **`on:`** narrows which failures get another attempt. Empty (the default): every retryable failure. Otherwise a failure must match one entry, or the step fails at its first attempt:
   - an exit code, such as `75`, for a command step or an operator's process;
   - `timeout`, a step that ran out of time;
+  - `http`, also a fetch whose source refused: an HTTP status of 400 or more for `http_fetch` and `dlt`, and a store with no such object for `opendal_fetch`, whose client gives arc no status for any other refusal;
   - `io`, `http`, `network`, `connection`, `transaction`, `out_of_memory` or `interrupt`: DuckDB's error type: the first `<Type> Error:` header on a line of the failure's message, at the line's start (`IO Error: ...`) or after the `<context>: ` prefixes an operator adds (`ducklake_write: attach the catalogue: IO Error: ...`). A header after a quote, or after another header, is part of that error's text and does not count. A SQL step's failure always carries a header; an operator's carries one when DuckDB raised the error.
 - **`jitter:`** is a fraction between 0 and 1, default 0. It spreads out Protocols that failed on one source together, so they do not retry it together.
 - **`max_backoff_sec:`** caps each wait after jitter. Unset: no cap.
+- **`Retry-After`:** when a server refuses an `http_fetch` with this header, arc waits as long as it asks before the next attempt, if that is longer than the backoff. The wait stops at `max_backoff_sec`, or at 60 seconds when that is unset.
+- **A wait that would outlast the run's own `timeout_sec` is not started.** The step fails with the failure it has.
 
 The run log's `attempts` for a step is the attempts it made, which `on:` can end before `max_attempts`.
 
 ## Time limits
 
-`timeout_sec` on a step sets how long it may run, and at the top level how long the whole run may take. A step with both gets whichever is less.
+`timeout_sec` on a step sets how long it may run, and at the top level how long the whole run may take. A step with both gets whichever is less. A negative number, one that is not finite, or one too long to count is refused when the Protocol is read.
 
-- **Stopped at the limit, and failed as timed out:** `sql:`, `check:` and `measure:` steps, `command:` steps, and the operators `splink`, `ydf`, `statsforecast`, `surprise`, `uv`, `bun`, `uvr`, `dlt`, `umap_project`, `text_embed`, `frictionless_validate`, `reconcile`, `parse_international_address` and `run_protocol`. `parse_international_address` finishes loading its model before it stops, so it can overrun by that long. `datapackage_describe` holds each FineType command it runs to the limit, but not the checks it makes on the data afterwards.
-- **Not stopped:** most other operators, such as `http_fetch` and `ducklake_write`. They run to their end. A run past its own limit then stops before the next step.
+- **Stopped at the limit, and failed as timed out:** `sql:`, `check:` and `measure:` steps, `command:` steps, and the operators `http_fetch`, `splink`, `ydf`, `statsforecast`, `surprise`, `uv`, `bun`, `uvr`, `dlt`, `umap_project`, `text_embed`, `frictionless_validate`, `reconcile`, `parse_international_address` and `run_protocol`. `parse_international_address` finishes loading its model before it stops, so it can overrun by that long. `datapackage_describe` holds each FineType command it runs to the limit, but not the checks it makes on the data afterwards.
+- **Not stopped:** most other operators, such as `opendal_fetch` and `ducklake_write`. They run to their end. A run past its own limit then stops before the next step.
 
 A SQL step is stopped by ending its DuckDB process, so the statement it was running leaves its table as it was. Statements the step's file had already finished stay finished, as when a later statement fails: put `BEGIN;` and `COMMIT;` around them to keep all or none.
 
