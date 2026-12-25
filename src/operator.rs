@@ -46,6 +46,7 @@ mod google_sheets_write;
 mod headers_env;
 mod html_link_discover;
 mod http_fetch;
+mod image_embed;
 mod lake_descriptor;
 mod opendal_fetch;
 mod opendal_list;
@@ -72,7 +73,6 @@ mod store;
 mod surprise;
 mod table_cells;
 mod table_load;
-mod text_embed;
 mod umap_project;
 mod uv;
 mod ydf;
@@ -95,7 +95,6 @@ pub(crate) use run_protocol::test_run_hook;
 use splink::Splink;
 use statsforecast::{STATSFORECAST_MODELS, Statsforecast};
 use surprise::{SURPRISE_ALGORITHMS, Surprise};
-use text_embed::TextEmbed;
 use umap_project::{UMAP_METRICS, UmapProject};
 use uv::Uv;
 use ydf::{YDF_LEARNERS, YDF_TASKS, Ydf};
@@ -436,7 +435,6 @@ static STATSFORECAST: Statsforecast = Statsforecast;
 static SURPRISE: Surprise = Surprise;
 static DLT: Dlt = Dlt;
 static UMAP_PROJECT: UmapProject = UmapProject;
-static TEXT_EMBED: TextEmbed = TextEmbed;
 static UV: Uv = Uv;
 static BUN: pinned_script::Bun = pinned_script::Bun;
 static UVR: pinned_script::Uvr = pinned_script::Uvr;
@@ -462,6 +460,7 @@ static ARCHIVE_CREATE: archive_create::ArchiveCreate = archive_create::ArchiveCr
 static STATA_WRITE: stata_write::StataWrite = stata_write::StataWrite;
 static GOOGLE_SHEETS_WRITE: google_sheets_write::GoogleSheetsWrite =
     google_sheets_write::GoogleSheetsWrite;
+static IMAGE_EMBED: image_embed::ImageEmbed = image_embed::ImageEmbed;
 
 /// The built-in operator catalog: every operator, in every build.
 ///
@@ -484,7 +483,6 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &SURPRISE,
         &DLT,
         &UMAP_PROJECT,
-        &TEXT_EMBED,
         &UV,
         &BUN,
         &UVR,
@@ -509,6 +507,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &ARCHIVE_CREATE,
         &STATA_WRITE,
         &GOOGLE_SHEETS_WRITE,
+        &IMAGE_EMBED,
     ];
     // A test-only operator that requires the packs its `with:` names, so the run's pack
     // handling can be tested end to end with small packs a test makes. Present only in a debug build, and only when the tests ask for it.
@@ -751,8 +750,8 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         | "encrypt_column"
         | "standardise_contact"
         | "parse_international_address" => Some("shape"),
-        "splink" | "ydf" | "statsforecast" | "surprise" | "umap_project" | "text_embed"
-        | "reconcile" => Some("model"),
+        "splink" | "ydf" | "statsforecast" | "surprise" | "umap_project" | "reconcile"
+        | "image_embed" => Some("model"),
         "parquet_export"
         | "datapackage_describe"
         | "describe_write"
@@ -1106,7 +1105,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         "umap_project" => object(
             json!({
                 "input": { "type": "string", "description": "Parquet holding the columns to project." },
-                "columns": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The numeric columns to reduce, in order. A numeric scalar contributes one feature; a list/array of numerics — a vector column — contributes one per element. There is no text column and no model: to map text, write a vector column from it first (text_embed, or a SQL step calling the DuckDB embedding extension)." },
+                "columns": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The numeric columns to reduce, in order. A numeric scalar contributes one feature; a list/array of numerics — a vector column — contributes one per element. There is no text column and no model: to map text, write a vector column from it first (the `embed-text` operation, or `image_embed` for images)." },
                 "out": { "type": "string", "description": "Parquet to write — every input column plus projection_x and projection_y as DOUBLE, and projection_fit_id (VARCHAR, same value on every row) fingerprinting the exact numbers and knobs this fit consumed." },
                 "fit": { "type": "string", "description": "Where the fitted projection is kept between runs, and the field that makes the map hold still when rows are appended. Declared as an asset this step both READS and PRODUCES: the first run writes it, every later run reads it back, and rows the fit already holds come back with the same coordinates while appended rows are placed into that layout instead of starting a new one. Omit it and every run refits the whole input, so appending one row moves every point. Two consequences worth knowing before you set it: deleting the file marks the step stale and refits, which is how you ask for a new layout on purpose; and moving neighbors, min_dist or metric while a fit exists is REFUSED naming the mismatch, because those knobs are part of what the fit is." },
                 "neighbors": { "type": "integer", "minimum": 2, "default": 15, "x-at-most": { "rows_of": "input", "minus": 1, "bounds_default": true }, "x-ends": ["local", "global"], "description": "UMAP n_neighbors: low reads local structure, high reads global. At most one below the input's row count: arc run counts the rows of the Parquet `input` names when the step runs, and refuses a value above that bound before the script starts, naming the value and the row count. An unset value takes 15 or that bound, whichever is smaller. x-at-most states the bound for a program: rows_of names the with: key whose Parquet is counted, minus what is taken off its row count, and bounds_default that the bound applies to the default as well. The bound is arcform's, not umap-learn's, so umap-learn's documentation for n_neighbors does not describe it." },
@@ -1114,18 +1113,6 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "metric": { "type": "string", "enum": UMAP_METRICS, "default": "euclidean", "description": "How the distance between two rows is measured. The default is the reading an arbitrary feature matrix wants; cosine is the reading an L2-normalised vector column wants. Nothing here scales your columns — under euclidean a wider-spread column dominates the layout, which is a decision for the SQL step that selects them." }
             }),
             &["input", "columns", "out"],
-        ),
-        "text_embed" => object(
-            json!({
-                "input": { "type": "string", "description": "Parquet holding the corpus." },
-                "text_column": { "type": "string", "description": "Column to embed." },
-                "extension": { "type": "string", "description": "The loadable embedding-extension artifact. A declared input: the Protocol puts it there, the operator never downloads or installs one." },
-                "out": { "type": "string", "description": "Parquet to write — every input column plus the vector column as FLOAT[]." },
-                "vector_column": { "type": "string", "default": "embedding", "description": "Column the vectors are written into. Name another to embed a second column of the same corpus in a later step." },
-                "model": { "type": "string", "description": "Optional. A model directory (tokenizer.json + model.safetensors + config.json) to CHECK the extension against — never read for weights, which live inside the extension. Set with model_release." },
-                "model_release": { "type": "string", "description": "Optional. `<model-id>@<revision>` naming the release the `model` directory was taken from. Both go into the content address the extension publishes, so the check cannot be made from the directory alone. Set with model." }
-            }),
-            &["input", "text_column", "extension", "out"],
         ),
         "uv" => object(
             json!({
@@ -1384,6 +1371,34 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "descriptions": { "type": "object", "additionalProperties": { "type": "string" }, "description": "The dictionary's description of each column named. A column left out takes the comment set on it in the database, else FineType's description of its type." }
             }),
             &[],
+        ),
+        "image_embed" => object(
+            json!({
+                "input": {
+                    "type": "string",
+                    "description": "Source table or view in the pipeline database (`table` or `schema.table`)."
+                },
+                "output": {
+                    "type": "string",
+                    "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`; must name a different table from `input`)."
+                },
+                "column": {
+                    "type": "string",
+                    "description": "Column of `input` holding the path of each image: a PNG, JPEG, GIF, WebP, BMP or TIFF file, relative to the Protocol's folder or absolute. A NULL path has a NULL vector."
+                },
+                "as": {
+                    "type": "string",
+                    "default": "embedding",
+                    "description": "Name of the new vector column, a `FLOAT[]` of 512 numbers scaled to length one."
+                },
+                "on_error": {
+                    "type": "string",
+                    "enum": ["fail", "skip"],
+                    "default": "fail",
+                    "description": "What to do with an image that is missing or cannot be read: `fail` stops the step naming the first; `skip` leaves its vector NULL and says how many were skipped."
+                }
+            }),
+            &["input", "output", "column"],
         ),
         "encrypt_column" => object(
             json!({
@@ -2669,58 +2684,6 @@ const DESCRIBED: &[Described] = &[
         sources: &[],
     },
     Described {
-        name: "text_embed",
-        stage: crate::words::Stage::Model,
-        explorer_facing: true,
-        summary: "Writes a vector for the text in one column of a Parquet file, with a DuckDB embedding extension.",
-        wraps: &[
-            Wraps {
-                id: "subtoken",
-                name: "subtoken",
-                url: "https://github.com/meridian-online/subtoken",
-                use_: "The DuckDB embedding extension whose `subtoken_embed()` returns each vector; it carries the model's weights.",
-            },
-            Wraps {
-                id: "duckdb",
-                name: "DuckDB",
-                url: "https://duckdb.org",
-                use_: "Loads the extension and runs the one statement that embeds the column.",
-            },
-        ],
-        example: r#"- name: embed
-  op: text_embed@1
-  with:
-    input: build/corpus.parquet
-    text_column: description
-    extension: vendor/subtoken.duckdb_extension
-    out: build/corpus_embedded.parquet
-"#,
-        reads: &[
-            role("input", "file", "The Parquet file holding the corpus."),
-            column_of(
-                "text_column",
-                "input",
-                "The column of `input` whose text is embedded.",
-            ),
-            role(
-                "extension",
-                "file",
-                "The loadable embedding extension, which holds the model's weights.",
-            ),
-            role(
-                "model",
-                "directory",
-                "A model directory the extension is checked against, never read for weights.",
-            ),
-        ],
-        writes: &[role(
-            "out",
-            "file",
-            "The Parquet file written, every input column plus the vector column.",
-        )],
-        sources: &[],
-    },
-    Described {
         name: "uv",
         stage: crate::words::Stage::Shape,
         explorer_facing: true,
@@ -3520,6 +3483,58 @@ const DESCRIBED: &[Described] = &[
             "spreadsheet",
             "remote",
             "The spreadsheet holding the sheet that is replaced, as its id or its address in the browser.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "image_embed",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Writes a vector for each image file a table column names, for similarity, clustering or a map, with a model that runs on this machine.",
+        wraps: &[
+            Wraps {
+                id: "clip",
+                name: "CLIP ViT-B/32",
+                url: "https://huggingface.co/Qdrant/clip-ViT-B-32-vision",
+                use_: "The image encoder that gives each vector, downloaded once as the asset pack `clip-vit-b32` and pinned under `packs:`.",
+            },
+            Wraps {
+                id: "tract",
+                name: "tract",
+                url: "https://github.com/sonos/tract",
+                use_: "Runs the encoder inside arc, with no Python and no other library to install.",
+            },
+            Wraps {
+                id: "image",
+                name: "image",
+                url: "https://github.com/image-rs/image",
+                use_: "Decodes and resizes each image file.",
+            },
+        ],
+        example: r#"- name: photo_vectors
+  op: image_embed@1
+  with:
+    input: photos
+    output: photo_vectors
+    column: path
+    as: embedding
+"#,
+        reads: &[
+            role(
+                "input",
+                "table",
+                "The table or view in the pipeline's database holding the images' paths.",
+            ),
+            column_of(
+                "column",
+                "input",
+                "The column of `input` naming each image file.",
+            ),
+        ],
+        writes: &[role(
+            "output",
+            "table",
+            "The table written in the pipeline's database: every input column and the vector column.",
         )],
         sources: &[],
     },

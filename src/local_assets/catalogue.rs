@@ -220,7 +220,7 @@ impl PackCatalogue {
     /// URLs, byte counts and SHA-256 digests are verified.
     pub(crate) fn builtin() -> Self {
         Self {
-            packs: vec![libpostal()],
+            packs: vec![libpostal(), clip_vit_b32()],
         }
     }
 
@@ -362,6 +362,35 @@ fn libpostal() -> PackDef {
                 .to_string(),
             licence: "MIT".to_string(),
             attribution_url: "https://github.com/openvenues/libpostal".to_string(),
+        }],
+    }
+}
+
+/// The image encoder of CLIP ViT-B/32 as one ONNX file, from the commit that published it.
+/// Pinned, because vectors from two models cannot be compared.
+fn clip_vit_b32() -> PackDef {
+    PackDef {
+        id: "clip-vit-b32".to_string(),
+        name: "CLIP ViT-B/32 image encoder".to_string(),
+        description: "The model that turns an image into a vector of 512 numbers"
+            .to_string(),
+        operators: vec!["image_embed".to_string()],
+        policy: PackPolicy::Pinned,
+        revisions: vec![PackRevision {
+            rev: "2024-10".to_string(),
+            released_at: "2024-10-16".to_string(),
+            source: PackSource::Files(vec![PackFileSpec {
+                rel_path: "model.onnx".to_string(),
+                url: "https://huggingface.co/Qdrant/clip-ViT-B-32-vision/resolve/e0c24ed0fa57fa3e4f97f30de74c51d944036ace/model.onnx"
+                    .to_string(),
+                sha256: "c68d3d9a200ddd2a8c8a5510b576d4c94d1ae383bf8b36dd8c084f94e1fb4d63"
+                    .to_string(),
+                download_bytes: 351_686_194,
+            }]),
+            pack_sha256: "bd47c04fd099228725cc6de90e40f0a1a9e574cd1917f98eb6181eb19fa1ae02"
+                .to_string(),
+            licence: "MIT".to_string(),
+            attribution_url: "https://huggingface.co/Qdrant/clip-ViT-B-32-vision".to_string(),
         }],
     }
 }
@@ -927,6 +956,7 @@ mod tests {
     #[test]
     fn builtin_catalogue_entries_satisfy_invariants() {
         let catalogue = PackCatalogue::builtin();
+        assert!(!catalogue.all().is_empty());
         if let Err(err) = validate_catalogue_invariants(catalogue.all()) {
             panic!("built-in pack catalogue violated an invariant: {err}");
         }
