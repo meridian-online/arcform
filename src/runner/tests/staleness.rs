@@ -850,15 +850,15 @@ fn test_v03_failed_step_reruns() {
 /// failed in a way no retry can help.
 #[test]
 fn a_failed_steps_row_holds_the_hash_of_what_it_ran() {
-    let blocked = "COPY (SELECT 1) TO 'blocked/nested/out.csv';\n";
+    let blocked = "COPY orders TO 'out/orders.parquet' (FORMAT parquet);\n";
     for (sql, retryable) in [("SELECT 1;\n", true), (blocked, false)] {
         let dir = tempfile::tempdir().unwrap();
         let yaml = "name: test\nsteps:\n  - name: s1\n    sql: models/s1.sql\n";
-        // `blocked` is a file, so the folder the COPY needs cannot be made.
+        // `out` is a file, so the folder the COPY needs cannot be made.
         setup_project(
             dir.path(),
             yaml,
-            &[("models/s1.sql", sql), ("blocked", "a file\n")],
+            &[("models/s1.sql", sql), ("out", "a file\n")],
         );
         let engine = MockEngine::new();
         if retryable {
