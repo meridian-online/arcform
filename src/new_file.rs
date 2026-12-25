@@ -2,7 +2,16 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Where a file that will replace `dest` is written first: the whole name and `.part`.
+/// Replacing the extension instead would give a `dest` that ends in `.part` back as its own
+/// unfinished file, for a failed step to delete.
+pub(crate) fn part_beside(dest: &Path) -> PathBuf {
+    let mut part = dest.as_os_str().to_os_string();
+    part.push(".part");
+    PathBuf::from(part)
+}
 
 /// Make an empty file at `path` and open it for writing, first removing a file or a
 /// symbolic link already there.

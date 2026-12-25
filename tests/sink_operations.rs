@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use arcform::spec::{OperationModel, OperationRequest, OutputKind, operation_model};
 use serde_json::{Value, json};
 
-mod common;
+use crate::common;
 use common::{arc_run, arc_run_raw, step_outcome, strip_ansi};
 
 /// Text that needs quoting, a missing value, and a date, a timestamp and a boolean.

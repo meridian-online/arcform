@@ -9,8 +9,7 @@
 //! its DuckDB step, which stages both. A real PostgreSQL and MySQL are listed, described
 //! and sampled in `tests/live_services.rs`.
 
-#[allow(dead_code)]
-mod common;
+use crate::common;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

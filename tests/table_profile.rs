@@ -26,7 +26,7 @@ use serde_json::Value;
 use serde_json::json;
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 struct Protocol {
     _root: tempfile::TempDir,

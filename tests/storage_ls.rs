@@ -11,7 +11,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 use common::strip_ansi;
 
 fn run_arc_storage_raw(

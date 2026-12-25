@@ -3,12 +3,9 @@
 //! be checked, and skips while its remote validator (`ETag` / `Last-Modified` over HTTP,
 //! or S3 `ETag` through OpenDAL) holds unchanged.
 
-#[allow(dead_code)]
-mod common;
+use crate::common;
 #[cfg(feature = "opendal")]
-#[path = "common/site.rs"]
-#[allow(dead_code)]
-mod site;
+use crate::common::site;
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -482,7 +479,7 @@ fn an_object_that_cannot_be_put_in_place_fails_the_step() {
     let stderr = common::strip_ansi(&String::from_utf8_lossy(&run.stderr));
     assert!(!run.status.success(), "{stderr}");
     assert!(dir.path().join("a.csv/kept").exists());
-    assert!(!dir.path().join("a.part").exists(), "{stderr}");
+    assert!(!dir.path().join("a.csv.part").exists(), "{stderr}");
 }
 
 // The `fresh` precondition asks again with the address and headers this record holds.

@@ -12,7 +12,7 @@
 //! PostgreSQL and MySQL are reached in `tests/live_services.rs`.
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 use serde_json::{Value, json};
 use std::net::TcpListener;

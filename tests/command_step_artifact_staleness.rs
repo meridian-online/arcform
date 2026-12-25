@@ -21,7 +21,7 @@
 use std::path::Path;
 use std::process::Command;
 
-mod common;
+use crate::common;
 use common::{arc_run, arc_run_raw, step_outcome};
 
 const MANIFEST: &str = r#"name: glob_read

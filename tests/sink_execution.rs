@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-mod common;
+use crate::common;
 use common::{arc_run, arc_run_raw, step_outcome, strip_ansi};
 
 const SEED_ORDERS: &str = "CREATE OR REPLACE TABLE orders AS\n\

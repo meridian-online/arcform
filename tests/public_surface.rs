@@ -2201,7 +2201,9 @@ fn cargo_toml_gates_the_binary_entry_point() {
          `arc`; renaming either breaks every consumer's import or every user's command"
     );
     assert!(
-        manifest.contains("required-features = [\"cli\"]"),
+        manifest.contains(
+            "[[bin]]\nname = \"arc\"\npath = \"src/main.rs\"\nrequired-features = [\"cli\"]\n"
+        ),
         "the `arc` binary must require `cli`, so `--no-default-features` builds the \
          library alone instead of failing on a missing `cli_main`"
     );

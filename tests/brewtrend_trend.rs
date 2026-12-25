@@ -9,7 +9,7 @@
 use std::path::Path;
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 use common::arc_run;
 
 /// One analytics file in Homebrew's shape: `formulae` maps each name to a list of

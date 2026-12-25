@@ -126,6 +126,7 @@ impl HttpFetchConfig {
         if cfg.method == HttpMethod::Get && (cfg.body.is_some() || cfg.body_file.is_some()) {
             return refused("a GET request carries no body; set `method: POST` to send one");
         }
+        table_cells::check_fetch_dest("http_fetch", "out", &cfg.out)?;
         if let Some(file) = &cfg.body_file {
             table_cells::check_relative_path("http_fetch", "body_file", file)?;
         }
@@ -455,7 +456,7 @@ fn stream_to_part(
     out: &Path,
     deadline: Deadline,
 ) -> Result<(PathBuf, String)> {
-    let tmp = out.with_extension("part");
+    let tmp = crate::new_file::part_beside(out);
     match stream_to(resp, url, &tmp) {
         Ok(digest) => Ok((tmp, digest)),
         Err(e) => {
@@ -713,9 +714,9 @@ impl Operator for HttpFetch {
         let asks_the_same =
             |held: &FetchMeta| held.url == cfg.url && held.request_headers == cfg.headers;
         let prior = ingress_meta::read(&out).filter(|held| out.exists() && asks_the_same(held));
-        let on_disk_hash = pin
-            .as_ref()
-            .and_then(|_| crate::fetch_cache::hash_file(&out).ok());
+        let on_disk_hash = (pin.is_some() || prior.is_some())
+            .then(|| crate::fetch_cache::hash_file(&out).ok())
+            .flatten();
 
         // ── Pinned ───────────────────────────────────────────────────────────────
         // A pinned digest names the bytes, and bytes that are already named have
@@ -749,20 +750,15 @@ impl Operator for HttpFetch {
         // request below carries a validator, so an unchanged remote answers `304` and
         // the payload is not transferred a second time.
         //
-        // When a pin is set and the bytes on disk no longer hash to the sidecar's
-        // `sha256`, the sidecar's validators do not describe the file on disk. Dropping
-        // `prior` avoids sending validators for bytes we no longer hold, so the origin
-        // can re-send the pinned bytes (or fail the pin check if it serves other bytes)
+        // When the bytes on disk no longer hash to the sidecar's `sha256`, the sidecar's
+        // validators do not describe the file on disk. Dropping `prior` avoids sending
+        // validators for bytes we no longer hold, so the origin sends its file again
         // instead of answering `304` forever.
-        let prior = if pin.is_some() {
-            prior.filter(|p| {
-                on_disk_hash
-                    .as_deref()
-                    .is_some_and(|h| h.eq_ignore_ascii_case(p.sha256.trim()))
-            })
-        } else {
-            prior
-        };
+        let prior = prior.filter(|p| {
+            on_disk_hash
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(p.sha256.trim()))
+        });
         let shared = match (&prior, cache) {
             (None, Some(c)) => c.lookup(&cfg.url).filter(asks_the_same),
             _ => None,

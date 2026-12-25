@@ -4,7 +4,7 @@
 //! `arc test` subflow support against the real `arc` binary and DuckDB 2.0 CLI.
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
