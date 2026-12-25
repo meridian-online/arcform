@@ -11,7 +11,8 @@
 //! Each request runs under a time limit ([`Limits::seconds`], ten seconds unless the
 //! caller asks for another). A server is told the limit itself, so that a statement
 //! which runs over is stopped there: PostgreSQL as its `statement_timeout`, MySQL as a
-//! `MAX_EXECUTION_TIME` hint on every query. DuckDB is interrupted at the limit too,
+//! `MAX_EXECUTION_TIME` hint on every query arc writes (the MySQL extension's own
+//! catalogue reads carry none). DuckDB is interrupted at the limit too,
 //! which is all that stops a read of a SQLite or DuckDB file. A message from the database is scrubbed of every
 //! credential the connection was given before it leaves this module.
 
