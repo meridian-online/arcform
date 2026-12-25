@@ -1481,6 +1481,13 @@ fn tokenise_text_sql(recording: &Recording) -> String {
                 )
             };
 
+            let working: &[&str] = if mode == "ngrams" {
+                &["__arc_raw_tokens", "__arc_tokens"]
+            } else {
+                &["__arc_tokens"]
+            };
+            let guard = refuse_working_columns(TOKENISE_TEXT, &[(recording.on, working)]);
+
             let unnest_select = if keep_empty {
                 format!(
                     "SELECT * EXCLUDE (__arc_tokens),\n\
@@ -1500,7 +1507,7 @@ fn tokenise_text_sql(recording: &Recording) -> String {
 
             format!(
                 "{prelude}BEGIN TRANSACTION;\n\
-                 CREATE OR REPLACE TABLE {table} AS\n\
+                 {guard}CREATE OR REPLACE TABLE {table} AS\n\
                  {ctes}\n\
                  {unnest_select};\n\
                  ALTER TABLE {table} RENAME COLUMN __arc_pos TO {pos_col};\n\
@@ -1621,6 +1628,7 @@ fn parse_address_sql(recording: &Recording) -> String {
     } else {
         format!("__arc_address, {source}")
     };
+    let guard = refuse_working_columns(PARSE_ADDRESS, &[(recording.on, &["__arc_address"])]);
     let mut parts = Vec::with_capacity(US_ADDRESS_FIELDS.len());
     let mut renames = String::new();
     for field in US_ADDRESS_FIELDS {
@@ -1632,7 +1640,7 @@ fn parse_address_sql(recording: &Recording) -> String {
     }
     format!(
         "{prelude}BEGIN TRANSACTION;\n\
-         CREATE OR REPLACE TABLE {table} AS\n\
+         {guard}CREATE OR REPLACE TABLE {table} AS\n\
          WITH __arc_parsed AS (\n\
              SELECT *, addrust_parse(coalesce(CAST({source} AS VARCHAR), '')) AS __arc_address\n\
              FROM {from}\n\
