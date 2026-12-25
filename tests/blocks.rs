@@ -461,6 +461,19 @@ fn sql_that_publishes_from_a_list_is_refused_by_the_blocks_name() {
         ),
         "{stderr}"
     );
+    // Reading the Protocol without running it refuses it in the same words.
+    let refused = reading(
+        &list,
+        &[(
+            "out.sql",
+            "COPY (SELECT 1 AS n) TO 's3://bucket/{{k}}.parquet' (FORMAT parquet);",
+        )],
+    )
+    .expect_err("a publish inside a list");
+    assert!(
+        refused.contains("block 'b': 's' publishes, so it can't be inside a list"),
+        "{refused}"
+    );
 }
 
 #[test]
@@ -775,4 +788,25 @@ fn a_file_that_was_there_before_a_list_isnt_one_of_its_files() {
     .expect("the Protocol reads");
     let b = read.steps.iter().find(|s| s.name == "b").unwrap();
     assert_eq!(b.reads, ["build/lists/*.csv"]);
+
+    // When two lists write the same files, a step between them reads the first one's.
+    let twice = protocol(
+        "  - name: a\n    for_each: { values: [emea, apac], key: region }\n    steps:\n      - name: write_list\n        sql: write_list.sql\n  - name: between\n    sql: between.sql\n  - name: c\n    for_each: { values: [emea, apac], key: region }\n    steps:\n      - name: write_again\n        sql: write_list.sql\n",
+    );
+    let read = reading(
+        &twice,
+        &[
+            (
+                "write_list.sql",
+                "COPY (SELECT 'ACME' AS ticker) TO 'build/lists/{{region}}.csv' (FORMAT csv);",
+            ),
+            (
+                "between.sql",
+                "CREATE OR REPLACE TABLE one AS SELECT * FROM read_csv('build/lists/emea.csv')",
+            ),
+        ],
+    )
+    .expect("the Protocol reads");
+    let between = read.steps.iter().find(|s| s.name == "between").unwrap();
+    assert_eq!(between.reads, ["build/lists/*.csv"]);
 }

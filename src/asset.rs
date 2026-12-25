@@ -768,7 +768,8 @@ impl AssetGraph {
     pub(crate) fn validate_passthrough_refs(&self, manifest: &Manifest) -> Result<()> {
         // Each local table made so far, lowercased, and the first step that made it.
         let mut local_tables: BTreeMap<String, &str> = BTreeMap::new();
-        for step in manifest.leaves() {
+        // A block is walked too: a list makes its items table on the block's node.
+        for step in manifest.in_run_order() {
             let Some(assets) = self.steps.get(&step.name) else {
                 continue;
             };

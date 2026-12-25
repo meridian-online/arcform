@@ -645,9 +645,16 @@ pub(super) fn inspect_protocol(
                 reach.describe(alias)
             ));
         }
-        // A step DuckDB runs reads and writes what its SQL names; a URL or a table on a
-        // remote connection there is the network.
-        if step.sql.is_some() || step.is_check() || step.is_measure() {
+        // A wait for an address asks the network, and nothing can stand in for it.
+        if let Some(url) = step.wait.as_ref().and_then(|w| w.r#for.url.as_deref()) {
+            return Err(format!(
+                "{who} waits for {url}, which a test cannot reach; a fixture cannot stand in \
+                 for a wait"
+            ));
+        }
+        // A step DuckDB runs reads and writes what its SQL names, and so does a wait's
+        // query; a URL or a table on a remote connection there is the network.
+        if step.sql.is_some() || step.is_check() || step.is_measure() || step.wait.is_some() {
             let kind = |name: &String| a.declared_kind.get(name).copied();
             refuse_remote(
                 &reach,
@@ -671,6 +678,27 @@ pub(super) fn inspect_protocol(
         if op.is_some_and(|op| op.name() == "run_protocol") {
             inspect_live_child_step(step, dir, active_path, depth)?;
         }
+    }
+
+    // A block's node holds what its list and its condition read, which the engine asks
+    // for as it does a step's SQL. A block whose steps are all left out of the copy is
+    // left out with them.
+    for block in manifest.blocks() {
+        let kept = block.steps.iter().flatten().any(|inner| {
+            root.as_ref()
+                .is_none_or(|r| !r.removed_steps.contains(&inner.name))
+        });
+        let Some(a) = graph.steps.get(&block.name).filter(|_| kept) else {
+            continue;
+        };
+        let kind = |name: &String| a.declared_kind.get(name).copied();
+        refuse_remote(
+            &reach,
+            &format!("block '{}'", block.name),
+            "a fixture cannot stand in for a block's list or condition",
+            a.reads.iter().map(|r| (declared_case(a, r), kind(r))),
+            a.produces.iter().map(|p| (declared_case(a, p), kind(p))),
+        )?;
     }
 
     // Hooks are not in the graph, so a `sql:` hook's file is read here the same way.
@@ -1208,6 +1236,35 @@ mod tests {
         assert!(err.contains("step 'fetch'"), "{err}");
         assert!(err.contains("fetches data"), "{err}");
         assert!(err.contains("http_fetch"), "{err}");
+    }
+
+    #[test]
+    fn a_wait_for_an_address_refuses_the_test() {
+        let err = plan(
+            "  - name: w\n    wait:\n      for: { url: \"https://example.com/ready\" }\n      at_most_sec: 60\n",
+            &[],
+            &test_with(&[], &[]),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("step 'w' waits for https://example.com/ready, which a test cannot reach"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_condition_reading_a_url_refuses_the_test() {
+        let err = plan(
+            "  - name: gate\n    only_if: \"SELECT count(*) > 0 FROM read_csv('https://x.org/a.csv')\"\n    steps:\n      - name: s\n        command: \"true\"\n",
+            &[],
+            &test_with(&[], &[]),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("block 'gate' reads https://x.org/a.csv"),
+            "{err}"
+        );
+        assert!(err.contains("a test cannot reach"), "{err}");
     }
 
     #[test]

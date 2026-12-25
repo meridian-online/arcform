@@ -1475,10 +1475,12 @@ impl Manifest {
                 continue;
             };
             for step in inner {
-                out.push(match crate::block::stand_in(step) {
-                    Ok(stood) if entry.for_each.is_some() => Cow::Owned(stood),
-                    _ => Cow::Borrowed(step),
-                });
+                let stood = entry
+                    .for_each
+                    .is_some()
+                    .then(|| crate::block::stand_in(step).ok())
+                    .flatten();
+                out.push(stood.map_or(Cow::Borrowed(step), Cow::Owned));
             }
         }
         out
