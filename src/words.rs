@@ -661,7 +661,17 @@ mod tests {
                 | "fit-regression"
                 | "classify-neighbours"
                 | "resample-series"
-                | "tokenise-text" => Stage::Model,
+                | "tokenise-text"
+                | "make-geometry"
+                | "measure-geometry"
+                | "buffer-geometry"
+                | "transform-geometry"
+                | "overlay-geometry"
+                | "test-geometry-relation"
+                | "geocode-address"
+                | "grid-cell"
+                | "route-network"
+                | "join-spatial" => Stage::Model,
                 _ => Stage::Shape,
             };
             assert_eq!(stage(op.long_name), Some(expected), "{}", op.long_name);
@@ -997,6 +1007,7 @@ mod tests {
             ("parquet_export", Stage::Publish),
             ("ducklake_publish", Stage::Publish),
             ("datapackage_describe", Stage::Publish),
+            ("describe_write", Stage::Publish),
             ("archive_create", Stage::Publish),
             ("stata_write", Stage::Publish),
             ("google_sheets_write", Stage::Publish),

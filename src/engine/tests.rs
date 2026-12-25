@@ -4,6 +4,22 @@ use super::*;
 use crate::duckdb_tokens::{BatchTokens, Token};
 
 #[test]
+fn what_a_source_answered_is_scrubbed() {
+    let e = Error::SourceAnswered {
+        step: "get".to_string(),
+        answer: crate::error::Answer::Missing,
+        message: "no key-0123456789 here".to_string(),
+    };
+    let Error::SourceAnswered { step, message, .. } =
+        scrub_error(e, &["key-0123456789".to_string()])
+    else {
+        panic!("another error");
+    };
+    assert_eq!(step, "get");
+    assert_eq!(message, format!("no {SCRUBBED} here"));
+}
+
+#[test]
 fn scrubbing_replaces_the_longest_secret_first_and_leaves_short_values() {
     let secrets = vec![
         "sup3rs3cret".to_string(),

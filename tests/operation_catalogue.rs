@@ -113,13 +113,23 @@ const WRITE_XML: &str = "write-xml";
 const WRITE_HTML_TABLE: &str = "write-html-table";
 const WRITE_FEED: &str = "write-feed";
 const WRITE_MAP: &str = "write-map";
+const MAKE_GEOMETRY: &str = "make-geometry";
+const MEASURE_GEOMETRY: &str = "measure-geometry";
+const BUFFER_GEOMETRY: &str = "buffer-geometry";
+const TRANSFORM_GEOMETRY: &str = "transform-geometry";
+const OVERLAY_GEOMETRY: &str = "overlay-geometry";
+const TEST_GEOMETRY_RELATION: &str = "test-geometry-relation";
+const GEOCODE_ADDRESS: &str = "geocode-address";
+const GRID_CELL: &str = "grid-cell";
+const ROUTE_NETWORK: &str = "route-network";
+const JOIN_SPATIAL: &str = "join-spatial";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
 /// `lake_descriptor`, `reconcile`, `google_sheets_write`, `stata_write`, `statistics_read`, `pdf_read`,
 /// `evtx_read` and the `opendal_*` operators,
 /// and `libpostal` only running `parse_international_address`.
-const OPERATORS: [&str; 35] = [
+const OPERATORS: [&str; 36] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -146,6 +156,7 @@ const OPERATORS: [&str; 35] = [
     "run_protocol",
     "convert_charset",
     "encrypt_column",
+    "describe_write",
     "statistics_read",
     "pdf_read",
     "evtx_read",
@@ -163,7 +174,7 @@ const OPERATORS: [&str; 35] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 32] = [
+const EXPLORER_OPERATORS: [&str; 33] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
@@ -187,6 +198,7 @@ const EXPLORER_OPERATORS: [&str; 32] = [
     "run_protocol",
     "convert_charset",
     "encrypt_column",
+    "describe_write",
     "statistics_read",
     "pdf_read",
     "evtx_read",
@@ -499,6 +511,16 @@ fn list_prints_each_operation_with_a_sentence() {
         WRITE_HTML_TABLE,
         WRITE_FEED,
         WRITE_MAP,
+        MAKE_GEOMETRY,
+        MEASURE_GEOMETRY,
+        BUFFER_GEOMETRY,
+        TRANSFORM_GEOMETRY,
+        OVERLAY_GEOMETRY,
+        TEST_GEOMETRY_RELATION,
+        GEOCODE_ADDRESS,
+        GRID_CELL,
+        ROUTE_NETWORK,
+        JOIN_SPATIAL,
     ] {
         let line = line_opening_with(&text, op);
         assert!(
@@ -585,6 +607,16 @@ fn list_prints_each_operation_with_a_sentence() {
         WRITE_HTML_TABLE,
         WRITE_FEED,
         WRITE_MAP,
+        MAKE_GEOMETRY,
+        MEASURE_GEOMETRY,
+        BUFFER_GEOMETRY,
+        TRANSFORM_GEOMETRY,
+        OVERLAY_GEOMETRY,
+        TEST_GEOMETRY_RELATION,
+        GEOCODE_ADDRESS,
+        GRID_CELL,
+        ROUTE_NETWORK,
+        JOIN_SPATIAL,
     ] {
         let entry = entries
             .iter()
@@ -850,6 +882,16 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         WRITE_HTML_TABLE,
         WRITE_FEED,
         WRITE_MAP,
+        MAKE_GEOMETRY,
+        MEASURE_GEOMETRY,
+        BUFFER_GEOMETRY,
+        TRANSFORM_GEOMETRY,
+        OVERLAY_GEOMETRY,
+        TEST_GEOMETRY_RELATION,
+        GEOCODE_ADDRESS,
+        GRID_CELL,
+        ROUTE_NETWORK,
+        JOIN_SPATIAL,
     ]) {
         let out = arc(&["operation", "describe", op]);
         assert_eq!(
@@ -890,6 +932,16 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
                 | READ_GOOGLE_SHEET
                 | READ_XML
                 | READ_HTML_TABLE
+                | MAKE_GEOMETRY
+                | MEASURE_GEOMETRY
+                | BUFFER_GEOMETRY
+                | TRANSFORM_GEOMETRY
+                | OVERLAY_GEOMETRY
+                | TEST_GEOMETRY_RELATION
+                | GEOCODE_ADDRESS
+                | GRID_CELL
+                | ROUTE_NETWORK
+                | JOIN_SPATIAL
         ) {
             &DESCRIPTION_KEYS_WITH_EXTENSIONS
         } else {
@@ -1313,6 +1365,16 @@ fn list_prints_operations_and_explorer_facing_operators_only() {
         WRITE_HTML_TABLE,
         WRITE_FEED,
         WRITE_MAP,
+        MAKE_GEOMETRY,
+        MEASURE_GEOMETRY,
+        BUFFER_GEOMETRY,
+        TRANSFORM_GEOMETRY,
+        OVERLAY_GEOMETRY,
+        TEST_GEOMETRY_RELATION,
+        GEOCODE_ADDRESS,
+        GRID_CELL,
+        ROUTE_NETWORK,
+        JOIN_SPATIAL,
     ]
     .into_iter()
     .chain(EXPLORER_OPERATORS)

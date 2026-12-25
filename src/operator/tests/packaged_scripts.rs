@@ -741,6 +741,55 @@ fn dlt_resolves_by_semver() {
     assert!(resolve("dlt@2").is_err());
 }
 
+#[test]
+fn dlt_reads_the_status_its_script_prints_last() {
+    let failed = |code, stderr: &str| {
+        dlt_answer(Error::StepFailed {
+            step: String::new(),
+            code,
+            stderr: stderr.to_string(),
+        })
+    };
+    match failed(
+        1,
+        "error: fetch failed: HTTPError: 404\narc-source-status: 404\n",
+    ) {
+        Error::SourceAnswered {
+            answer, message, ..
+        } => {
+            assert_eq!(
+                answer,
+                Answer::Status {
+                    code: 404,
+                    retry_after: None
+                }
+            );
+            assert_eq!(message, "error: fetch failed: HTTPError: 404");
+        }
+        other => panic!("expected the answer, got {other:?}"),
+    }
+    for (code, stderr) in [
+        (1, "error: fetch failed: ConnectionError: refused\n"),
+        (1, "arc-source-status: 404\nerror: something after it\n"),
+        (2, "arc-source-status: 404\n"),
+    ] {
+        assert!(
+            matches!(failed(code, stderr), Error::StepFailed { .. }),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn the_operators_that_report_an_answer_are_the_three_fetches() {
+    let reporting: Vec<&str> = catalog()
+        .iter()
+        .filter(|op| op.reports_answer())
+        .map(|op| op.name())
+        .collect();
+    assert_eq!(reporting, ["dlt", "http_fetch", "opendal_fetch"]);
+}
+
 /// The script is run from a file named for what it does, never `dlt.py`: the
 /// script's own directory is first on `sys.path`, so a `dlt.py` there would be
 /// what `import dlt` finds.
@@ -752,6 +801,9 @@ fn dlt_materialises_its_script_under_a_name_that_does_not_shadow_dlt() {
     assert_eq!(script.file_name().unwrap(), "rest_fetch.py");
     assert_eq!(std::fs::read_to_string(script).unwrap(), DLT_PY);
     assert!(!script.with_file_name("dlt.py").exists());
+    // The test that blocks the script's folder names it with this constant.
+    assert!(script.parent().unwrap().ends_with(DLT_CACHE_DIR));
+    assert_eq!(DLT_CACHE_DIR, format!("arcform-op-dlt-{}", Dlt.version()));
 }
 
 // ── frictionless_validate ────────────────────────────────────────────────

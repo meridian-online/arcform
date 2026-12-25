@@ -260,7 +260,7 @@ fn every_column_argument_says_whether_it_names_a_column_of_a_read_or_a_new_one()
         }
     }
     assert_eq!(
-        seen, 140,
+        seen, 173,
         "the column arguments the catalogue holds changed"
     );
     let new_ones = |op: &str| -> Vec<String> {
@@ -316,6 +316,27 @@ fn every_column_argument_says_whether_it_names_a_column_of_a_read_or_a_new_one()
         ["into", "position_column", "token_column"]
     );
     assert!(new_ones(extension_ops::PARSE_ADDRESS).is_empty());
+    assert_eq!(new_ones(spatial_ops::MAKE_GEOMETRY), ["into"]);
+    assert_eq!(new_ones(spatial_ops::MEASURE_GEOMETRY), ["into"]);
+    assert_eq!(new_ones(spatial_ops::BUFFER_GEOMETRY), ["into"]);
+    assert_eq!(new_ones(spatial_ops::TRANSFORM_GEOMETRY), ["into"]);
+    assert!(new_ones(spatial_ops::OVERLAY_GEOMETRY).is_empty());
+    assert_eq!(new_ones(spatial_ops::TEST_GEOMETRY_RELATION), ["into"]);
+    assert_eq!(
+        new_ones(spatial_ops::GEOCODE_ADDRESS),
+        [
+            "distance_column",
+            "into",
+            "match_count_column",
+            "matched_on_column"
+        ]
+    );
+    assert_eq!(
+        new_ones(spatial_ops::GRID_CELL),
+        ["boundary_column", "into"]
+    );
+    assert!(new_ones(spatial_ops::ROUTE_NETWORK).is_empty());
+    assert!(new_ones(spatial_ops::JOIN_SPATIAL).is_empty());
     assert!(new_ones(HIDE_COLUMN).is_empty());
     assert!(new_ones(FILL_ROWS).is_empty());
     assert!(new_ones(PATCH_ROWS).is_empty());
