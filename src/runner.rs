@@ -3254,7 +3254,13 @@ fn compute_staleness(
             all_produced,
         )?;
         if let Some(now) = now
-            && missed_upstream(&read, &prior.last_run_at, &now, state)?
+            && missed_upstream(
+                &read,
+                &prior.last_run_at,
+                &now,
+                manifest.top_level_steps(),
+                state,
+            )?
         {
             stale.insert(step.name.clone());
         }
@@ -5319,12 +5325,14 @@ const NEVER_RAN: &str = "never";
 /// Whether upstream holds something `now` that a step did not read when it last ran, at
 /// `read_at`, and recorded `read`. An input in both is compared by what it holds. Editing
 /// the manifest can add an input, take one away or change how it is compared, and that alone
-/// is not data that differs: one in only `read` or only `now` counts when the step behind it
-/// has run since.
+/// is not data that differs. One in only `now` counts when the step behind it has run since.
+/// So does one in only `read` whose step has left `steps`, as it last ran before it left; one
+/// still in `steps` is no longer an input of this step, and goes on running.
 fn missed_upstream(
     read: &UpstreamInputs,
     read_at: &str,
     now: &UpstreamInputs,
+    steps: &[crate::manifest::Step],
     state: &dyn StateBackend,
 ) -> Result<bool> {
     let changed = now
@@ -5343,6 +5351,7 @@ fn missed_upstream(
     for (input, held) in &read.before {
         if !now.before.contains_key(input)
             && let Some(name) = input.strip_prefix(RAN)
+            && !steps.iter().any(|s| s.name == name)
             && let Some(row) = state.get_step_state(name)?
             && row.last_run_at != *held
         {

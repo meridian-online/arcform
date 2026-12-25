@@ -198,7 +198,8 @@ fn hash_tree(dir: &Path, counts: impl Fn(&Path) -> bool) -> Option<String> {
 
 /// The time now in UTC, as SQL for a `TIMESTAMP` column. `current_timestamp` put in one is
 /// the local time, which goes back when daylight saving ends, and [`StepState::last_run_at`]
-/// says which of two steps ran later.
+/// says which of two steps ran later. A row arc 0.3.0 wrote keeps its local time until its
+/// step runs again.
 const UTC_NOW: &str = "make_timestamp(epoch_us(current_timestamp))";
 
 /// What a step ran with, for [`StateBackend::record_step`]: each field as the one of the

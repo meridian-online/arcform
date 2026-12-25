@@ -961,7 +961,7 @@ fn an_input_is_missed_when_it_changed_or_the_step_behind_it_ran_since() {
             ..Default::default()
         };
         assert_eq!(
-            missed_upstream(&read, &at(5), &now, &state).unwrap(),
+            missed_upstream(&read, &at(5), &now, &[], &state).unwrap(),
             missed,
             "{input} holding {holds}, ran at {ran}"
         );
@@ -970,7 +970,7 @@ fn an_input_is_missed_when_it_changed_or_the_step_behind_it_ran_since() {
     state
         .record_step("load", Default::default(), StepStatus::Success)
         .unwrap();
-    assert!(missed_upstream(&read, &at(5), &UpstreamInputs::default(), &state).unwrap());
+    assert!(missed_upstream(&read, &at(5), &UpstreamInputs::default(), &[], &state).unwrap());
 }
 
 /// A file two steps write is compared by when they ran, and by its bytes once only one does.
@@ -1072,4 +1072,31 @@ fn a_row_keeps_what_each_input_held_in_the_marked_format() {
     assert_eq!(row, r#"v2:{"all":"hash","before":{"in":"held"}}"#);
     let read = UpstreamInputs::recorded(&row).unwrap();
     assert_eq!((read.before, read.all.as_str()), (one("held"), "hash"));
+}
+
+/// A step that stops reading what another makes is no longer held to when that one runs,
+/// however often it does.
+#[test]
+fn a_step_that_no_longer_depends_on_a_command_does_not_run_for_it() {
+    let manifest = |depends: &str| {
+        format!(
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [customers]\n\
+             \x20 - name: append\n    sql: models/append.sql\n{depends}"
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        &manifest("    depends_on: [customers]\n"),
+        &[("models/append.sql", "INSERT INTO t VALUES ('b');")],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+    fs::write(dir.path().join("arcform.yaml"), manifest("")).unwrap();
+    for _ in 0..3 {
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
+    }
 }
