@@ -2141,6 +2141,14 @@ fn byte_ranges_follow_the_engine_the_sql_is_for() {
     let cr = "SELECT 1 -- a\r; SELECT 2";
     assert_eq!(texts("duckdb", cr), ["SELECT 1 -- a\r;", "SELECT 2"]);
     assert_eq!(texts("mysql", cr), [cr]);
+    // A byte-order mark is in no statement.
+    let marked = "\u{feff}SELECT 1;\nSELECT 'é'";
+    for engine in ["postgres", "mysql"] {
+        assert_eq!(texts(engine, marked), ["SELECT 1;", "SELECT 'é'"]);
+    }
+    // sqlparser-rs misplaces the tokens inside a version hint, so its file is cut by bytes.
+    let hint = "/*!40101 SET NAMES utf8 */; SELECT 1";
+    assert_eq!(texts("mysql", hint), ["SELECT 1"]);
     // Only DuckDB reads U+200B as a space, so another engine's name keeps it.
     let name = "SELECT * FROM orders\u{200b}";
     assert_eq!(texts("postgres", name), [name]);
@@ -2957,6 +2965,14 @@ fn a_query_on_a_connection_is_placed_after_a_comment_holding_an_opener() {
         let step =
             read_sql_on_connection(sql, engine, "shop", &ConnectionAssetTarget::Remote, None);
         assert_eq!(step.byte_ranges, [Some((23, sql.len()))], "{engine}");
+    }
+    let sql = "\u{feff}SELECT count(*) FROM orders";
+    for engine in ["mysql", "postgres"] {
+        let step =
+            read_sql_on_connection(sql, engine, "shop", &ConnectionAssetTarget::Remote, None);
+        assert_eq!(step.byte_ranges, [Some((3, sql.len()))], "{engine}");
+        assert_eq!(step.is_query, [true], "{engine}");
+        assert!(step.unread.is_empty(), "{engine}");
     }
 }
 

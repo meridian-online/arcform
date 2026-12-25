@@ -36,10 +36,10 @@ use sqlparser::dialect::{
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
+use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 
 use crate::asset_kind::AssetKind;
-use crate::connection::{ConnectionAssetTarget, ConnectionCatalog};
+use crate::connection::{ByteOffsets, ConnectionAssetTarget, ConnectionCatalog};
 use crate::duckdb_lineage::{self, ArgValue, Relation, TableCall};
 
 /// Assets discovered from parsing a SQL file.
@@ -1012,7 +1012,7 @@ fn cut_byte_ranges(
 /// The ranges [`statement_byte_ranges`] gives, for SQL in `dialect`. Only DuckDB's SQL is cut
 /// by its bytes: engines differ in what opens and ends a comment, a string and a name, so
 /// another engine's is cut at the tokens sqlparser-rs, which counts its statements, finds. SQL
-/// it finds no tokens in, such as a string left open, is cut by its bytes too.
+/// whose tokens cannot be placed, such as a string left open, is cut by its bytes too.
 fn cut_statements(sql: &str, dialect: &dyn Dialect) -> Vec<(usize, usize)> {
     if dialect.is::<DuckDbDialect>() {
         return statement_byte_ranges(sql);
@@ -1022,25 +1022,21 @@ fn cut_statements(sql: &str, dialect: &dyn Dialect) -> Vec<(usize, usize)> {
 
 /// The byte range of each statement of `sql` by sqlparser-rs's tokens in `dialect`: from its
 /// first token that is no space or comment to its `;`, or to the end of the code or comment
-/// `sql` ends with. `None` when sqlparser-rs cannot tokenise `sql`.
+/// `sql` ends with. A byte-order mark at the start is in no statement.
+///
+/// `None` when sqlparser-rs cannot tokenise `sql`, and when `sql` may hold a MySQL version
+/// hint (`/*!40101 … */`): sqlparser-rs reads the SQL inside one, and gives its tokens places
+/// they are not at.
 fn token_byte_ranges(sql: &str, dialect: &dyn Dialect) -> Option<Vec<(usize, usize)>> {
-    let tokens = Tokenizer::new(dialect, sql).tokenize_with_location().ok()?;
-    let lines: Vec<&str> = sql.split_inclusive('\n').collect();
-    let line_starts: Vec<usize> = std::iter::once(0)
-        .chain(lines.iter().scan(0, |at, line| {
-            *at += line.len();
-            Some(*at)
-        }))
-        .collect();
-    // A location is a line and a character in it, each counted from 1.
-    let byte_at = |at: Location| -> Option<usize> {
-        let line = usize::try_from(at.line).ok()?.checked_sub(1)?;
-        let column = usize::try_from(at.column).ok()?.checked_sub(1)?;
-        let within = lines.get(line).map_or(0, |text| {
-            text.chars().take(column).map(char::len_utf8).sum()
-        });
-        Some(line_starts.get(line)? + within)
-    };
+    if dialect.supports_multiline_comment_hints() && sql.contains("/*!") {
+        return None;
+    }
+    let text = sql.strip_prefix('\u{feff}').unwrap_or(sql);
+    let mark = sql.len() - text.len();
+    let tokens = Tokenizer::new(dialect, text)
+        .tokenize_with_location()
+        .ok()?;
+    let offsets = ByteOffsets::new(text);
     let mut ranges = Vec::new();
     let mut start = None;
     for token in &tokens {
@@ -1048,10 +1044,10 @@ fn token_byte_ranges(sql: &str, dialect: &dyn Dialect) -> Option<Vec<(usize, usi
             Token::Whitespace(_) => {}
             Token::SemiColon => {
                 if let Some(start) = start.take() {
-                    ranges.push((start, byte_at(token.span.end)?));
+                    ranges.push((start, mark + offsets.of(token.span.end)));
                 }
             }
-            _ if start.is_none() => start = Some(byte_at(token.span.start)?),
+            _ if start.is_none() => start = Some(mark + offsets.of(token.span.start)),
             _ => {}
         }
     }
