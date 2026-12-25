@@ -568,9 +568,15 @@ fn test_param_strip_sql_comments_reads_strings_as_duckdb_does() {
         assert!(!stripped.contains("ARC_PARAM_YEAR"), "{sql}: {stripped}");
     }
 
-    // A string left open runs to the end.
-    let open = "SELECT $$ -- ARC_PARAM_YEAR";
-    assert_eq!(strip_sql_comments(open), open);
+    // A string left open runs to the end, and a file may end in a name.
+    for sql in [
+        "SELECT $$ -- ARC_PARAM_YEAR",
+        "SELECT E'\\",
+        "SELECT 1 AS a",
+        "SELECT 1 AS e",
+    ] {
+        assert_eq!(strip_sql_comments(sql), sql);
+    }
 }
 
 #[test]
