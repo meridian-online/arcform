@@ -23,7 +23,7 @@ use crate::operator;
 use crate::precondition;
 use crate::precondition::Precondition;
 use crate::remote_freshness;
-use crate::state::{self, SkipReason, StateBackend, StepStatus};
+use crate::state::{self, RanWith, SkipReason, StateBackend, StepStatus};
 use crate::terminal::{self, VerbTone};
 
 /// Load dotenv files and return their key-value pairs.
@@ -2593,12 +2593,14 @@ pub(crate) fn run_with_overrides_and_scrubber(
                         };
                         let _ = state.record_step(
                             &step.name,
-                            recorded_sql_hash,
-                            &artifact_hash,
-                            &pack_hash,
-                            &param_hash,
-                            &remote_state,
-                            &input_hash,
+                            RanWith {
+                                sql_hash: recorded_sql_hash,
+                                artifact_hash: &artifact_hash,
+                                pack_hash: &pack_hash,
+                                param_hash: &param_hash,
+                                remote_state: &remote_state,
+                                input_hash: &input_hash,
+                            },
                             StepStatus::Success,
                         );
                         // What the step's declared tools were at the moment it ran — the
@@ -2829,12 +2831,10 @@ pub(crate) fn run_with_overrides_and_scrubber(
                         );
                         let _ = state.record_step(
                             &step.name,
-                            &sql_hash,
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
+                            RanWith {
+                                sql_hash: &sql_hash,
+                                ..RanWith::default()
+                            },
                             StepStatus::Failed,
                         );
                         let _ = state.finish_run(&run_id, executed, "error", total_retries);
@@ -2877,12 +2877,10 @@ pub(crate) fn run_with_overrides_and_scrubber(
                 executed += 1;
                 let _ = state.record_step(
                     &step.name,
-                    &sql_hash,
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
+                    RanWith {
+                        sql_hash: &sql_hash,
+                        ..RanWith::default()
+                    },
                     StepStatus::Failed,
                 );
                 let _ = state.finish_run(&run_id, executed, "failed", total_retries);

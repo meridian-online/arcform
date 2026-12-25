@@ -24,7 +24,9 @@ use crate::operator::column_transform::{
     NewColumn, validate_column_name, validate_distinct_tables, validate_table_ref,
 };
 #[cfg(feature = "http-fetch")]
-use crate::operator::column_transform::{append, derive_columns, distinct_values, text};
+use crate::operator::column_transform::{
+    TableRewrite, append, derive_columns, distinct_values, text,
+};
 use crate::operator::{OpAssets, OpContext, Operator};
 
 const NAME: &str = "reconcile";
@@ -520,10 +522,12 @@ impl Operator for Reconcile {
             })
             .collect();
         derive_columns(
-            NAME,
-            ctx.db_path,
-            &cfg.input,
-            &cfg.output,
+            TableRewrite {
+                op: NAME,
+                db_path: ctx.db_path,
+                input: &cfg.input,
+                output: &cfg.output,
+            },
             &[&cfg.column],
             &added,
             |given| match given[0].as_deref().map(str::trim) {

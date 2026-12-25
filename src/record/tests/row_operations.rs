@@ -231,19 +231,19 @@ fn number_rows_admits_valid_requests_and_refuses_invalid_ones() {
         ),
         (
             serde_json::json!({ "column": "rn", "partition_by": "1" }),
-            "holds a constant",
+            "the partition key `partition_by` of `number-rows` holds a constant",
         ),
         (
             serde_json::json!({ "column": "rn", "order_by": "2 desc" }),
-            "holds a constant",
+            "the order `order_by` of `number-rows` holds a constant",
         ),
         (
             serde_json::json!({ "column": "rn", "order_by": "amount LIMIT 1" }),
-            "do not read as one `row_number` window",
+            "the window clauses of `number-rows` do not read as one `row_number` window",
         ),
         (
             serde_json::json!({ "column": "rn", "partition_by": "region AS r" }),
-            "do not read as one `row_number` window",
+            "the window clauses of `number-rows` do not read as one `row_number` window",
         ),
     ] {
         let err = op
@@ -312,15 +312,15 @@ fn fill_rows_writes_down_up_and_blank_down_sql_and_validates_inputs() {
         ),
         (
             serde_json::json!({ "columns": ["region"], "order_by": "1" }),
-            "holds a constant",
+            "the order `order_by` of `fill-rows` holds a constant",
         ),
         (
             serde_json::json!({ "columns": ["region"], "partition_by": "'x'" }),
-            "holds a constant",
+            "the partition key `partition_by` of `fill-rows` holds a constant",
         ),
         (
             serde_json::json!({ "columns": ["region"], "order_by": "id LIMIT 1" }),
-            "do not read as one `last_value` window",
+            "the window clauses of `fill-rows` do not read as one `last_value` window",
         ),
     ] {
         let err = op
