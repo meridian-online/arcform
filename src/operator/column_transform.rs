@@ -52,6 +52,16 @@ pub(crate) enum TargetValue {
     Blob(Option<Vec<u8>>),
 }
 
+/// The table an operator reads and the one it writes, in the database at `db_path`.
+/// `op` names the operator in an error.
+#[derive(Clone, Copy)]
+pub(crate) struct TableRewrite<'a> {
+    pub(crate) op: &'a str,
+    pub(crate) db_path: &'a Path,
+    pub(crate) input: &'a str,
+    pub(crate) output: &'a str,
+}
+
 /// Validate a table reference (`table` or `schema.table`) at manifest load.
 pub(crate) fn validate_table_ref(op: &str, field: &str, raw: &str) -> Result<()> {
     if raw.is_empty() || raw.trim() != raw {
@@ -139,18 +149,14 @@ fn choose_rowid_column(columns: &[(String, String)]) -> String {
     }
 }
 
-/// Rewrite one column of `input` into `output` inside a single DuckDB transaction.
+/// Rewrite one column of the input table into the output inside a single DuckDB transaction.
 ///
 /// `allow_source` receives `(matched_column_name, duckdb_column_type)` and returns the
 /// [`SourceColumnType`] to read or a plain error message explaining why the column type
 /// is unsupported. `transform` receives `(one_based_row_index, cell)` and returns the
 /// converted [`TargetValue`] matching `target_type`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn rewrite_column<A, F>(
-    op: &str,
-    db_path: &Path,
-    input: &str,
-    output: &str,
+    tables: TableRewrite<'_>,
     column: &str,
     as_col: Option<&str>,
     allow_source: A,
@@ -162,10 +168,7 @@ where
     F: FnMut(usize, SourceValue) -> std::result::Result<TargetValue, String>,
 {
     rewrite_column_with_chunk_size(
-        op,
-        db_path,
-        input,
-        output,
+        tables,
         column,
         as_col,
         allow_source,
@@ -175,12 +178,8 @@ where
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn rewrite_column_with_chunk_size<A, F>(
-    op: &str,
-    db_path: &Path,
-    input: &str,
-    output: &str,
+    tables: TableRewrite<'_>,
     column: &str,
     as_col: Option<&str>,
     allow_source: A,
@@ -192,6 +191,12 @@ where
     A: FnOnce(&str, &str) -> std::result::Result<SourceColumnType, String>,
     F: FnMut(usize, SourceValue) -> std::result::Result<TargetValue, String>,
 {
+    let TableRewrite {
+        op,
+        db_path,
+        input,
+        output,
+    } = tables;
     debug_assert!(chunk_size > 0);
     let step_err = |msg: String| Error::StepFailed {
         step: String::new(),
@@ -509,18 +514,14 @@ pub(crate) fn distinct_values(
     })
 }
 
-/// Write `input` to `output` with `added` columns after its own, in one transaction.
+/// Write the input table to the output with `added` columns after its own, in one transaction.
 ///
 /// `derive` receives the text of each of `sources` for a row, in order, and returns one
 /// value for each of `added`. `also` writes whatever else the step makes in the same
 /// transaction, so a step that writes two tables lands both or neither. Every column of
-/// `input`, and its row order, are kept.
-#[allow(clippy::too_many_arguments)]
+/// the input, and its row order, are kept.
 pub(crate) fn derive_columns<D, W>(
-    op: &str,
-    db_path: &Path,
-    input: &str,
-    output: &str,
+    tables: TableRewrite<'_>,
     sources: &[&str],
     added: &[NewColumn],
     derive: D,
@@ -530,17 +531,11 @@ where
     D: FnMut(&[Option<String>]) -> std::result::Result<Vec<duckdb::types::Value>, String>,
     W: FnOnce(&duckdb::Connection) -> std::result::Result<(), String>,
 {
-    derive_columns_in_chunks(
-        op, db_path, input, output, sources, added, CHUNK_SIZE, derive, also,
-    )
+    derive_columns_in_chunks(tables, sources, added, CHUNK_SIZE, derive, also)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn derive_columns_in_chunks<D, W>(
-    op: &str,
-    db_path: &Path,
-    input: &str,
-    output: &str,
+    tables: TableRewrite<'_>,
     sources: &[&str],
     added: &[NewColumn],
     chunk_size: i64,
@@ -551,6 +546,12 @@ where
     D: FnMut(&[Option<String>]) -> std::result::Result<Vec<duckdb::types::Value>, String>,
     W: FnOnce(&duckdb::Connection) -> std::result::Result<(), String>,
 {
+    let TableRewrite {
+        op,
+        db_path,
+        input,
+        output,
+    } = tables;
     let step_err = |msg: String| Error::StepFailed {
         step: String::new(),
         code: 1,
@@ -706,8 +707,20 @@ mod tests {
         }];
         let upper =
             |given: &[Option<String>]| Ok(vec![text(given[0].as_ref().map(|v| v.to_uppercase()))]);
-        derive_columns_in_chunks("t", &db, "src", "out", &["T"], &added, 2, upper, |_| Ok(()))
-            .unwrap();
+        derive_columns_in_chunks(
+            TableRewrite {
+                op: "t",
+                db_path: &db,
+                input: "src",
+                output: "out",
+            },
+            &["T"],
+            &added,
+            2,
+            upper,
+            |_| Ok(()),
+        )
+        .unwrap();
         let rows = |sql: &str| -> String {
             let conn = crate::scratch_duckdb::open(&db).unwrap();
             conn.query_row(sql, [], |r| r.get(0)).unwrap()
@@ -721,10 +734,12 @@ mod tests {
 
         // A failure in the second table leaves the first as it was, too.
         let failed = derive_columns_in_chunks(
-            "t",
-            &db,
-            "src",
-            "out",
+            TableRewrite {
+                op: "t",
+                db_path: &db,
+                input: "src",
+                output: "out",
+            },
             &["t"],
             &[NewColumn {
                 name: "other".into(),
@@ -746,10 +761,12 @@ mod tests {
 
         // A name the input holds, in any case, is refused rather than doubled.
         let clash = derive_columns(
-            "t",
-            &db,
-            "src",
-            "out",
+            TableRewrite {
+                op: "t",
+                db_path: &db,
+                input: "src",
+                output: "out",
+            },
             &["t"],
             &[NewColumn {
                 name: "ID".into(),
@@ -806,10 +823,12 @@ mod tests {
 
         // Odd count across 3 chunks: [1,2], [3,4], [5].
         let seen = rewrite_column_with_chunk_size(
-            "test_op",
-            &db,
-            "src",
-            "out_odd",
+            TableRewrite {
+                op: "test_op",
+                db_path: &db,
+                input: "src",
+                output: "out_odd",
+            },
             "label",
             None,
             |_, _| Ok(SourceColumnType::Varchar),
@@ -834,10 +853,12 @@ mod tests {
                 .unwrap();
         }
         let seen4 = rewrite_column_with_chunk_size(
-            "test_op",
-            &db,
-            "src4",
-            "out_even",
+            TableRewrite {
+                op: "test_op",
+                db_path: &db,
+                input: "src4",
+                output: "out_even",
+            },
             "label",
             Some("upper_label"),
             |_, _| Ok(SourceColumnType::Varchar),

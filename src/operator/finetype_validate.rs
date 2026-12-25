@@ -261,7 +261,7 @@ impl DriftSample {
 }
 
 /// Truncate a value for display on a character boundary, marking that it was cut.
-fn elide(s: &str, width: usize) -> String {
+pub(super) fn elide(s: &str, width: usize) -> String {
     if s.chars().count() <= width {
         return s.to_string();
     }

@@ -235,5 +235,30 @@ pub fn finetype_cli_present_at(floor: semver::Version) -> bool {
     false
 }
 
+/// Whether finetype's DuckDB extension is available locally (via `FINETYPE_DUCKDB_EXT` or
+/// DuckDB's local extension cache); prints why when it is not.
+#[allow(dead_code)]
+pub fn finetype_extension_present() -> bool {
+    let env_val = std::env::var("FINETYPE_DUCKDB_EXT");
+    if let Ok(ref path) = env_val
+        && Path::new(path).exists()
+    {
+        return true;
+    }
+    if let Ok(conn) = duckdb::Connection::open_in_memory()
+        && conn.execute_batch("LOAD finetype;").is_ok()
+    {
+        return true;
+    }
+    assert!(
+        std::env::var_os("ARCFORM_REQUIRE_FINETYPE_EXT").is_none(),
+        "ARCFORM_REQUIRE_FINETYPE_EXT is set, so this run promised a finetype \
+         extension, but FINETYPE_DUCKDB_EXT is {env_val:?} and DuckDB's local \
+         extension cache does not hold finetype"
+    );
+    eprintln!("skipping: no local finetype DuckDB extension found");
+    false
+}
+
 #[allow(dead_code)]
 pub mod blocks;

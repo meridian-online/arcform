@@ -1397,17 +1397,31 @@ fn number_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) ->
             format!("{kind}()")
         };
         probe_window(
-            NUMBER_ROWS,
-            &call,
-            kind,
+            WindowProbe {
+                operation: NUMBER_ROWS,
+                call: &call,
+                frame: None,
+                expected_fn: kind,
+                expected_start: "UNBOUNDED_PRECEDING",
+                expected_end: "CURRENT_ROW_RANGE",
+            },
             partition_by,
             order_by,
-            None,
-            "UNBOUNDED_PRECEDING",
-            "CURRENT_ROW_RANGE",
         )?;
     }
     Ok(())
+}
+
+/// The window expression [`probe_window`] checks, and what DuckDB's parser should read
+/// it as.
+struct WindowProbe<'a> {
+    /// The operation recorded, named in a refusal.
+    operation: &'a str,
+    call: &'a str,
+    frame: Option<&'a str>,
+    expected_fn: &'a str,
+    expected_start: &'a str,
+    expected_end: &'a str,
 }
 
 /// Probe a window expression `SELECT {call} OVER ({spec}) AS __arc_probe` in
@@ -1419,17 +1433,19 @@ fn number_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) ->
 /// - `partitions` is empty when `partition_by` is absent and `orders` is empty
 ///   when `order_by` is absent (preventing one clause from smuggling the other);
 /// - neither `partitions` nor `orders` holds a literal constant ([`is_constant`]).
-#[allow(clippy::too_many_arguments)]
 fn probe_window(
-    operation: &str,
-    call: &str,
-    expected_fn: &str,
+    window: WindowProbe<'_>,
     partition_by: Option<&str>,
     order_by: Option<&str>,
-    frame: Option<&str>,
-    expected_start: &str,
-    expected_end: &str,
 ) -> Result<()> {
+    let WindowProbe {
+        operation,
+        call,
+        frame,
+        expected_fn,
+        expected_start,
+        expected_end,
+    } = window;
     if let Some(o) = order_by {
         ends_no_statement("SELECT 1 ORDER BY ", "order", "order_by", o)?;
         if o.to_ascii_lowercase().contains(SENTINEL) {
@@ -1646,14 +1662,16 @@ fn fill_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> R
             ),
         };
         probe_window(
-            FILL_ROWS,
-            call,
-            expected_fn,
+            WindowProbe {
+                operation: FILL_ROWS,
+                call,
+                frame,
+                expected_fn,
+                expected_start: start,
+                expected_end: end,
+            },
             partition_by,
             order_by,
-            frame,
-            start,
-            end,
         )?;
     }
     Ok(())

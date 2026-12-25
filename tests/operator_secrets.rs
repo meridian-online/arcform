@@ -992,7 +992,8 @@ steps:
         );
         let az_combined = format!("{stdout}\n{stderr}");
         assert!(
-            az_combined.contains("credential.env.connection_string"),
+            az_combined.contains("opendal_fetch: invalid azure connection string")
+                && az_combined.contains("credential.env.connection_string"),
             "expected static message naming credential.env.connection_string:\n{az_combined}"
         );
         assert!(
