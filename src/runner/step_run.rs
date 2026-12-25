@@ -1,6 +1,7 @@
 //! Running one step of a Protocol: whether it is due, its attempts, and what the run records
 //! of it.
 
+use super::staleness::Staleness;
 use super::*;
 
 /// What a run holds for each step.
