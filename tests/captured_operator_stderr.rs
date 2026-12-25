@@ -1,7 +1,7 @@
 //! End-to-end: what a capturing operator's child writes to stderr reaches the person
 //! running `arc run` when the step succeeds, not only when it fails.
 //!
-//! `text_embed` runs its script through `uv` with its output captured, so its stderr is
+//! `umap_project` runs its script through `uv` with its output captured, so its stderr is
 //! held until the child exits. A fake `uv` first on PATH stands in for the script: it
 //! writes the operator's output file, a diagnostic line to stderr, and exits 0. The
 //! test reads the real `arc` binary's stderr for that line.
@@ -14,9 +14,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-const MANIFEST: &str = "name: embed_demo\nengine: duckdb\nsteps:\n  - name: embed\n    op: text_embed@1\n    with:\n      input: build/corpus.parquet\n      text_column: description\n      extension: vendor/subtoken.duckdb_extension\n      out: build/embedded.parquet\n";
+const MANIFEST: &str = "name: map_demo\nengine: duckdb\nsteps:\n  - name: map\n    op: umap_project@1\n    with:\n      input: build/vectors.parquet\n      columns: [embedding]\n      out: build/map.parquet\n";
 
-const DIAGNOSTIC: &str = "text_embed: 2 of 5 rows embedded as zero vectors";
+const DIAGNOSTIC: &str = "umap_project: 2 of 5 rows hold the same point";
 
 /// A `uv` that writes the last argument following `--out` and says `DIAGNOSTIC` on stderr.
 fn fake_uv(bin: &Path, exit: i32) {
@@ -33,9 +33,7 @@ fn project() -> tempfile::TempDir {
     let p = project.path();
     std::fs::write(p.join("arcform.yaml"), MANIFEST).unwrap();
     std::fs::create_dir_all(p.join("build")).unwrap();
-    std::fs::write(p.join("build/corpus.parquet"), b"stand-in corpus").unwrap();
-    std::fs::create_dir_all(p.join("vendor")).unwrap();
-    std::fs::write(p.join("vendor/subtoken.duckdb_extension"), b"stand-in").unwrap();
+    std::fs::write(p.join("build/vectors.parquet"), b"stand-in vectors").unwrap();
     std::fs::create_dir_all(p.join("bin")).unwrap();
     project
 }

@@ -5363,6 +5363,87 @@
   {
    "aliases": [
     {
+     "word": "Semantic embeddings"
+    },
+    {
+     "source": "subtoken",
+     "word": "subtoken_embed"
+    },
+    {
+     "word": "Text embeddings"
+    },
+    {
+     "word": "Text to vector"
+    }
+   ],
+   "long_name": "embed-text",
+   "sentence": "Turn a text column into vectors that place each text by its meaning, on this machine and with no model to download.",
+   "title": "Turn text into vectors"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Fit text classifier"
+    },
+    {
+     "word": "Nearest centroid"
+    },
+    {
+     "word": "Text classification training"
+    },
+    {
+     "word": "Train text model"
+    }
+   ],
+   "long_name": "train-text-classifier",
+   "sentence": "Learn what each label sounds like from labelled example texts, as a model table that classifies new text.",
+   "title": "Train a text classifier"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Categorise text"
+    },
+    {
+     "word": "Label text"
+    },
+    {
+     "word": "Text classification"
+    },
+    {
+     "word": "Topic tagging"
+    },
+    {
+     "word": "Zero-shot classification"
+    }
+   ],
+   "long_name": "classify-text",
+   "sentence": "Label each text with the closest class of a trained model, or the closest of the category names you type.",
+   "title": "Classify text"
+  },
+  {
+   "aliases": [
+    {
+     "word": "BM25"
+    },
+    {
+     "word": "Full-text search"
+    },
+    {
+     "word": "Keyword search"
+    },
+    {
+     "source": "DuckDB",
+     "word": "match_bm25"
+    }
+   ],
+   "long_name": "search-text",
+   "sentence": "Keep the rows whose text matches a query, ranked best match first.",
+   "title": "Search text"
+  },
+  {
+   "aliases": [
+    {
      "source": "VisiData",
      "word": "commit-sheet"
     },
@@ -7022,23 +7103,22 @@
   {
    "aliases": [
     {
-     "word": "Semantic embeddings"
+     "word": "CLIP"
     },
     {
-     "source": "subtoken",
-     "word": "subtoken_embed"
+     "word": "Image embeddings"
     },
     {
-     "word": "Text embeddings"
+     "word": "Image similarity"
     },
     {
-     "word": "Text to vector"
+     "word": "Image to vector"
     }
    ],
    "kind": "operator",
-   "long_name": "text_embed",
-   "sentence": "Compute vector embeddings for a text column of a Parquet file with a DuckDB embedding extension.",
-   "title": "Embed text as vectors"
+   "long_name": "image_embed",
+   "sentence": "Turn the image files a column names into vectors that place each by what it shows, with a model downloaded once.",
+   "title": "Turn images into vectors"
   },
   {
    "aliases": [

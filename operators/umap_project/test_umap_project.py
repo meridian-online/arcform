@@ -76,7 +76,7 @@ class NumericShapeTest(unittest.TestCase):
         self.assertEqual(up.numeric_shape("DECIMAL(4,1)"), "scalar")
 
     def test_a_list_or_array_of_numbers_is_a_vector(self) -> None:
-        # FLOAT[16] is what text_embed writes; FLOAT[] is what comes back after the
+        # FLOAT[16] is a fixed-width vector; FLOAT[] is what comes back after the
         # Parquet round trip. Both have to be projectable or a chained Protocol
         # would refuse its own previous step's output.
         for duckdb_type in ("FLOAT[]", "FLOAT[16]", "DOUBLE[]", "DOUBLE[128]", "INTEGER[]"):
