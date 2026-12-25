@@ -14,7 +14,6 @@ use super::parquet_export::{ParquetExportConfig, parquet_export_sql};
 use super::splink::{SplinkConfig, splink_invocation};
 use super::statsforecast::{StatsforecastConfig, statsforecast_invocation};
 use super::surprise::{SurpriseConfig, surprise_invocation};
-use super::text_embed::{MODEL_PARTS, TextEmbedConfig, text_embed_invocation};
 use super::umap_project::{UmapProjectConfig, umap_project_invocation};
 use super::uv::{UvConfig, uv_invocation};
 use super::ydf::{YdfConfig, ydf_invocation};
@@ -458,7 +457,6 @@ fn configuration_fields_of(op: &str) -> BTreeMap<String, BTreeSet<String>> {
         "surprise" => configuration_fields::<SurpriseConfig>(),
         "dlt" => configuration_fields::<DltConfig>(),
         "umap_project" => configuration_fields::<UmapProjectConfig>(),
-        "text_embed" => configuration_fields::<TextEmbedConfig>(),
         "uv" => configuration_fields::<UvConfig>(),
         "bun" => configuration_fields::<pinned_script::BunConfig>(),
         "uvr" => configuration_fields::<pinned_script::UvrConfig>(),
@@ -479,6 +477,7 @@ fn configuration_fields_of(op: &str) -> BTreeMap<String, BTreeSet<String>> {
             configuration_fields::<parse_international_address::ParseInternationalAddressConfig>()
         }
         "reconcile" => configuration_fields::<reconcile::ReconcileConfig>(),
+        "image_embed" => configuration_fields::<image_embed::ImageEmbedConfig>(),
         "archive_create" => configuration_fields::<archive_create::ArchiveCreateConfig>(),
         "stata_write" => configuration_fields::<stata_write::StataWriteConfig>(),
         "google_sheets_write" => {
@@ -957,9 +956,8 @@ fn every_operators_schema_names_the_keys_its_configuration_reads() {
 /// A key is in the schema's `required` exactly when every manifest the
 /// configuration admits holds it. Read by building every subset of an object's
 /// keys at their probe values and asking manifest load which it admits: removing
-/// one key from a full manifest is not the same question, since `text_embed`
-/// refuses `model` without `model_release`, and neither is the required keys
-/// alone, since `archive_extract` wants `members` or `pattern`.
+/// one key from a full manifest is not the same question, and neither is the
+/// required keys alone, since `archive_extract` wants `members` or `pattern`.
 #[test]
 fn every_operators_schema_requires_the_keys_every_admitted_manifest_holds() {
     let mut faults = Vec::new();
@@ -1510,7 +1508,7 @@ fn every_operators_schema_types_agree_with_what_its_configuration_admits() {
 }
 
 /// The operators that run a frozen Python script.
-const SCRIPT_OPERATORS: [&str; 8] = [
+const SCRIPT_OPERATORS: [&str; 7] = [
     "frictionless_validate",
     "splink",
     "ydf",
@@ -1518,7 +1516,6 @@ const SCRIPT_OPERATORS: [&str; 8] = [
     "surprise",
     "dlt",
     "umap_project",
-    "text_embed",
 ];
 
 /// Options a frozen script declares that no `with:` key reaches, each with the
@@ -1562,21 +1559,6 @@ fn script_invocation(op: &str, with: &Value, dir: &Path) -> Result<Vec<String>> 
             let cfg = UmapProjectConfig::parse(with)?;
             cfg.validate()?;
             umap_project_invocation(&cfg, dir)
-        }
-        "text_embed" => {
-            let cfg = TextEmbedConfig::parse(with)?;
-            cfg.validate()?;
-            // The extension and the model are declared inputs the invocation
-            // refuses to go without, so put them where the manifest says.
-            std::fs::write(dir.join(&cfg.extension), b"").unwrap();
-            if let Some(model) = &cfg.model {
-                let model = dir.join(model);
-                std::fs::create_dir_all(&model).unwrap();
-                for part in MODEL_PARTS {
-                    std::fs::write(model.join(part), b"").unwrap();
-                }
-            }
-            text_embed_invocation(&cfg, dir)
         }
         other => panic!("`{other}` is not a frozen-script operator"),
     }
@@ -3077,7 +3059,6 @@ fn configured(op: &str, with: &Json) -> std::result::Result<String, String> {
         "surprise" => read_as::<SurpriseConfig>(with),
         "dlt" => read_as::<DltConfig>(with),
         "umap_project" => read_as::<UmapProjectConfig>(with),
-        "text_embed" => read_as::<TextEmbedConfig>(with),
         "uv" => read_as::<UvConfig>(with),
         "bun" => read_as::<pinned_script::BunConfig>(with),
         "uvr" => read_as::<pinned_script::UvrConfig>(with),
@@ -3096,6 +3077,7 @@ fn configured(op: &str, with: &Json) -> std::result::Result<String, String> {
             read_as::<parse_international_address::ParseInternationalAddressConfig>(with)
         }
         "reconcile" => read_as::<reconcile::ReconcileConfig>(with),
+        "image_embed" => read_as::<image_embed::ImageEmbedConfig>(with),
         "archive_create" => read_as::<archive_create::ArchiveCreateConfig>(with),
         "stata_write" => read_as::<stata_write::StataWriteConfig>(with),
         "google_sheets_write" => read_as::<google_sheets_write::GoogleSheetsWriteConfig>(with),
@@ -3352,6 +3334,7 @@ fn plan_of(op: &str, with: &Json, dir: &Path) -> std::result::Result<Json, Strin
             parse_international_address::plan(&with).map_err(refused)?
         }
         "reconcile" => reconcile::plan(&with).map_err(refused)?,
+        "image_embed" => image_embed::plan(&with).map_err(refused)?,
         "archive_create" => archive_create::plan(&with).map_err(refused)?,
         "stata_write" => stata_write::plan(&with).map_err(refused)?,
         "google_sheets_write" => google_sheets_write::plan(&with).map_err(refused)?,

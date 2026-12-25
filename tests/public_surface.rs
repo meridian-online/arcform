@@ -277,7 +277,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 211] = [
+const MODULE_FILES: [&str; 212] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -437,6 +437,9 @@ const MODULE_FILES: [&str; 211] = [
     "operator/html_link_discover.rs",
     // `http_fetch`, over ureq. Private to the crate: it exports nothing.
     "operator/http_fetch.rs",
+    // `image_embed`, image vectors from a CLIP model over `tract`. Private to the crate:
+    // it exports nothing.
+    "operator/image_embed.rs",
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
     // Private to the crate: it exports nothing.
     "operator/lake_descriptor.rs",
@@ -505,10 +508,8 @@ const MODULE_FILES: [&str; 211] = [
     "operator/tests/processes.rs",
     "operator/tests/step_secrets.rs",
     "operator/tests/transport.rs",
-    "operator/tests/umap_and_text_embed.rs",
+    "operator/tests/umap_project.rs",
     "operator/tests/uv_scripts.rs",
-    // `text_embed`, over an embedded Python script. Private to the crate: it exports nothing.
-    "operator/text_embed.rs",
     // `umap_project`, over an embedded Python script. Private to the crate: it exports
     // nothing.
     "operator/umap_project.rs",
@@ -564,6 +565,7 @@ const MODULE_FILES: [&str; 211] = [
     "record/tests/sinks.rs",
     "record/tests/step_details.rs",
     "record/tests/table_operations.rs",
+    "record/text_ops.rs",
     "registry/cache.rs",
     "registry/index.rs",
     "registry/mod.rs",
@@ -2130,13 +2132,13 @@ fn cargo_toml_gates_the_binary_entry_point() {
     assert!(
         manifest.contains(
             "\ncli = [\"dep:clap\", \"http-fetch\", \"file-readers\", \"file-writers\", \
-             \"dep:brush-core\", \"dep:brush-builtins\", \"dep:tokio\"]"
+             \"image-embed\", \"dep:brush-core\", \"dep:brush-builtins\", \"dep:tokio\"]"
         ),
         "the `cli` feature must be declared and own `clap`; it also pulls in \
-         `http-fetch`, `file-readers` and `file-writers` so the CLI-driven engine always \
-         ships the ingress, file-reading and file-writing operators, and the shell `arc \
+         `http-fetch`, `file-readers`, `file-writers` and `image-embed` so the CLI-driven engine always \
+         ships the ingress, file-reading, file-writing and image operators, and the shell `arc \
          shell` runs a command line on. With the feature off, neither the argv parser, nor \
-         ureq, nor the file parsers, nor the shell and its runtime is in a library \
+         ureq, nor the file parsers, nor the image model, nor the shell and its runtime is in a library \
          consumer's dependency graph"
     );
     let readers = ["polars-readstat-rs", "polars-core", "pdf-extract", "evtx"];
@@ -2186,6 +2188,21 @@ fn cargo_toml_gates_the_binary_entry_point() {
         ),
         "`ureq` must be optional, or turning `http-fetch` off still builds it"
     );
+    // `image_embed`'s model runtime and image decoders, which a library consumer that
+    // only reads specs has no use for.
+    assert!(
+        manifest.contains("\nimage-embed = [\"dep:tract-onnx\", \"dep:image\"]"),
+        "`image-embed` must own `tract-onnx` and `image`, so turning it off drops both"
+    );
+    for dependency in ["tract-onnx", "image"] {
+        assert!(
+            manifest
+                .lines()
+                .any(|line| line.starts_with(&format!("{dependency} = {{"))
+                    && line.contains("optional = true")),
+            "`{dependency}` must be optional, or turning `image-embed` off still builds it"
+        );
+    }
     // `url` parses `ducklake_write`'s `public_base` when a manifest loads, which every
     // build does: it is pure Rust and carries no TLS, so it is not gated.
     assert!(

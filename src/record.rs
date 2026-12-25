@@ -83,6 +83,7 @@ mod row_ops;
 mod sink_ops;
 mod spatial_ops;
 mod table_ops;
+mod text_ops;
 
 // What the operation modules share of `arguments` and `join_ops`, which reaches them
 // through their `use super::*`.
@@ -1167,6 +1168,10 @@ const CATALOGUE: &[Operation] = &[
     extension_ops::PARSE_XML_OP,
     extension_ops::TOKENISE_TEXT_OP,
     extension_ops::PARSE_ADDRESS_OP,
+    text_ops::EMBED_TEXT_OP,
+    text_ops::TRAIN_TEXT_CLASSIFIER_OP,
+    text_ops::CLASSIFY_TEXT_OP,
+    text_ops::SEARCH_TEXT_OP,
     sink_ops::WRITE_FILE_OP,
     sink_ops::WRITE_DELIMITED_OP,
     sink_ops::WRITE_JSON_OP,

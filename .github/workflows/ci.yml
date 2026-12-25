@@ -15,7 +15,7 @@ env:
   # crate without the `bundled-duckdb` feature provides the C library and its headers.
   # The `bundled` job below builds DuckDB into the binary instead, as release binaries
   # are built. One version throughout: this pin, the exact `duckdb` crate version in
-  # Cargo.toml (1.20001.0 is v2.0.1), the pin in text-embed-parity.yml, install.sh's
+  # Cargo.toml (1.20001.0 is v2.0.1), install.sh's
   # recommendation and the versions in src/vetted_extensions.json move together,
   # because arc loads extensions into the linked library in-process and an extension
   # loads only into the version it was built for. scripts/check_duckdb_version.py,
@@ -265,9 +265,8 @@ jobs:
       # Stage finetype's DuckDB extension at FINETYPE_EXT_VERSION. Without it the
       # `finetype_validate` tests, the ones that drive a real refusal and read the
       # message it hands the operator, return early and report as `ok`, which is
-      # indistinguishable from having run. This is one ~14 MB release asset, not a
-      # second repo's build, so it belongs on the routine gate rather than in a
-      # scheduled workflow the way `subtoken` does.
+      # indistinguishable from having run. This is one ~14 MB release asset, so
+      # it belongs on the routine gate.
       #
       # The checksum makes a moved or missing asset a red step here, the LOAD makes
       # one built for another DuckDB a red step rather than a test failure, and
@@ -419,19 +418,12 @@ jobs:
           cargo test --workspace --test tools connections:: -- --include-ignored
           cargo test --workspace --test tools database:: -- --include-ignored
 
-      # `uv` — and unlike the subtoken extension, it is cheap enough to belong on
-      # the routine gate. `tests/uv_operator.rs` proves three of its four properties
-      # with no `uv` at all (the two load-time refusals and the digest pin refuse
-      # before anything is spawned, and the asset-graph edge runs against a stub);
-      # the fourth is the operator's whole reason to exist — that a Protocol's Python
-      # step gets the packages it declares whether or not the machine has them — and
-      # that one cannot be stubbed. It resolves a single pure-Python wheel, so it
-      # costs seconds rather than the extension build `text-embed-parity.yml` exists
-      # to keep off this job.
-      #
-      # `--include-ignored` on that one file's tests, not on the whole suite: the
-      # subtoken tests stay ignored here, and their count still lands in the
-      # summary below.
+      # `tests/uv_operator.rs` proves three of the `uv` operator's four properties with
+      # no `uv` at all (the two load-time refusals and the digest pin refuse before
+      # anything is spawned, and the asset-graph edge runs against a stub); the fourth is
+      # the operator's whole reason to exist — that a Protocol's Python step gets the
+      # packages it declares whether or not the machine has them — and that one cannot be
+      # stubbed. It resolves a single pure-Python wheel, so it costs seconds.
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 
@@ -551,30 +543,11 @@ jobs:
         run: |
           cargo test --workspace --test tools umap_project:: -- --include-ignored
 
-      # tests/text_embed.rs and tests/text_embed_parity.rs carry #[ignore]d tests that
-      # need a built subtoken extension, which this runner does not stage — and,
-      # for the projection half, the several hundred megabytes `uv` resolves for
-      # umap-learn. The `uv` installed above is not enough to turn them on, and is not
-      # what keeps them off. See the module doc at the top of each file. The `test` step above already
-      # reports them as `ignored` rather than `ok`, in its own `cargo test` summary;
-      # this step re-runs just those two files' tests (nothing to recompile) so that count lands in the job summary too, where a PR reader sees it without
-      # opening a log.
-      - name: Summarise the parity suite's routine coverage
+      # The routine tests run a model of a few hundred bytes; this one downloads the
+      # 350 MB model `image_embed` ships with and embeds real pictures offline with it.
+      - name: image_embed with its own model
         run: |
-          set -euo pipefail
-          cargo test --workspace --test tools -- text_embed:: text_embed_parity:: \
-            2>&1 | tee "$RUNNER_TEMP/parity-routine.log"
-          {
-            echo "### text_embed / text_embed_parity — routine gate"
-            echo
-            echo "Needs a staged \`subtoken\` extension — this runner installs"
-            echo "\`uv\` but stages no extension, so:"
-            echo
-            grep '^test result:' "$RUNNER_TEMP/parity-routine.log" | sed 's/^/- /'
-            echo
-            echo "Ignored here is not a pass — those tests run for real on a schedule"
-            echo "and on demand, in \`text-embed-parity.yml\`."
-          } >> "$GITHUB_STEP_SUMMARY"
+          cargo test --workspace --test tools image_embed:: -- --include-ignored
 
       # `mcp` is off by default, so the run above compiles none of the MCP module —
       # including the tests that pin the finetype min-version gate. A gate whose test

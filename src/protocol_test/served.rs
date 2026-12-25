@@ -155,7 +155,7 @@ fn runs_a_script(step: &Step, dir: &Path, depth: usize) -> bool {
 
 /// The statements of a SQL step, lowercased, that make what the graph does not follow, such
 /// as a macro, a type or a schema: nothing says which later steps use it. An index is
-/// followed to its table.
+/// followed to its table, and arc's own scratch table is gone when its step ends.
 fn makes_the_unseen(step: &Step, sql: Option<&StepSql>, dir: &Path) -> String {
     let text = step.sql.as_ref().map(|file| dir.join(file));
     let text = text.and_then(|file| std::fs::read_to_string(file).ok());
@@ -168,7 +168,12 @@ fn makes_the_unseen(step: &Step, sql: Option<&StepSql>, dir: &Path) -> String {
         let (start, end) = range.unwrap_or_default();
         let statement = text.get(start..end).unwrap_or_default().to_lowercase();
         let followed = [&assets.outputs, &assets.destroys, &assets.tracks_creates];
-        let unseen = statement.starts_with("create") && followed.iter().all(|a| a.is_empty());
+        let scratch = statement.split_once(" table ").is_some_and(|(_, name)| {
+            name.trim_start_matches('"')
+                .starts_with(crate::introspect::SCRATCH_PREFIX)
+        });
+        let unseen =
+            statement.starts_with("create") && !scratch && followed.iter().all(|a| a.is_empty());
         unseen.then_some(statement)
     });
     made.collect::<Vec<_>>().join("\n")
@@ -804,6 +809,29 @@ mod tests {
         ] {
             assert!(!excused(error), "{error}");
         }
+    }
+
+    // A macro may be used by any later step. The scratch table a recorded search makes is
+    // gone when its step ends, so it gives no later step a reason to run that step.
+    #[test]
+    fn arcs_scratch_table_is_not_something_a_later_step_may_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let step: Step = serde_yaml::from_str("name: hits\nsql: hits.sql").unwrap();
+        let unseen = |text: &str| {
+            std::fs::write(dir.path().join("hits.sql"), text).unwrap();
+            makes_the_unseen(&step, Some(&crate::introspect::read_sql(text)), dir.path())
+        };
+        assert_eq!(
+            unseen(
+                "CREATE OR REPLACE TEMP TABLE __arc_search_hits AS SELECT * FROM notes;\n\
+                 CREATE OR REPLACE TEMP TABLE \"__arc_search_a b\" AS SELECT * FROM notes;"
+            ),
+            ""
+        );
+        assert_eq!(
+            unseen("CREATE MACRO twice(x) AS x * 2;"),
+            "create macro twice(x) as x * 2;"
+        );
     }
 
     #[test]

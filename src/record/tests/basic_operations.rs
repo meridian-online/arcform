@@ -260,7 +260,7 @@ fn every_column_argument_says_whether_it_names_a_column_of_a_read_or_a_new_one()
         }
     }
     assert_eq!(
-        seen, 173,
+        seen, 183,
         "the column arguments the catalogue holds changed"
     );
     let new_ones = |op: &str| -> Vec<String> {
@@ -316,6 +316,10 @@ fn every_column_argument_says_whether_it_names_a_column_of_a_read_or_a_new_one()
         ["into", "position_column", "token_column"]
     );
     assert!(new_ones(extension_ops::PARSE_ADDRESS).is_empty());
+    assert_eq!(new_ones(text_ops::EMBED_TEXT), ["into", "model_column"]);
+    assert!(new_ones(text_ops::TRAIN_TEXT_CLASSIFIER).is_empty());
+    assert_eq!(new_ones(text_ops::CLASSIFY_TEXT), ["into", "score_column"]);
+    assert_eq!(new_ones(text_ops::SEARCH_TEXT), ["score_column"]);
     assert_eq!(new_ones(spatial_ops::MAKE_GEOMETRY), ["into"]);
     assert_eq!(new_ones(spatial_ops::MEASURE_GEOMETRY), ["into"]);
     assert_eq!(new_ones(spatial_ops::BUFFER_GEOMETRY), ["into"]);

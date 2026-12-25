@@ -1733,10 +1733,6 @@ mod tests {
             "4de256249cf9c8d6ce0a83c290b6188bd4133314d74c607f4be6829bee640229",
         ),
         (
-            "text_embed/arcform.yaml",
-            "532abd7b271d0caf70e0c44fc207de334250b50ec9433f9f8011dd5650f2a01a",
-        ),
-        (
             "umap_project/arcform.yaml",
             "5f8369133d53c6de4f52d102e6901ab35f7cbc1bffeb1c66978f203a6ab19ff1",
         ),
