@@ -317,6 +317,60 @@ fn backoff_jitter_and_cap() {
     }
 }
 
+// A source's `Retry-After` lengthens a wait and never shortens it, up to the cap.
+#[test]
+fn a_retry_waits_as_long_as_the_source_asks_up_to_the_cap() {
+    let policy = |max: Option<f64>| RetryPolicy {
+        max_attempts: 5,
+        backoff_sec: 2.0,
+        max_backoff_sec: max,
+        jitter: 0.0,
+        on: Vec::new(),
+    };
+    let secs = |max, asked: Option<u64>| {
+        wait_before(&policy(max), 2, asked.map(Duration::from_secs)).as_secs_f64()
+    };
+    assert_eq!(secs(None, None), 4.0, "the backoff alone");
+    assert_eq!(secs(None, Some(1)), 4.0, "the backoff is longer");
+    assert_eq!(secs(None, Some(30)), 30.0);
+    assert_eq!(secs(None, Some(3600)), 60.0, "60 seconds unless set");
+    assert_eq!(secs(Some(90.0), Some(3600)), 90.0);
+    assert_eq!(secs(Some(3.0), Some(3600)), 3.0);
+}
+
+#[test]
+fn a_wait_that_ends_at_the_runs_limit_outlasts_it() {
+    let secs = Duration::from_secs;
+    assert!(!outlasts(secs(3), secs(6), secs(10)));
+    assert!(outlasts(secs(4), secs(6), secs(10)), "no time is left");
+    assert!(outlasts(secs(5), secs(6), secs(10)));
+}
+
+// arc's record beside a fetched file changes when the source is asked, so a pattern
+// that matches it does not hash it.
+#[test]
+fn a_patterns_hash_leaves_fetch_sidecars_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let hash = || hash_pattern_matches_with_home(dir.path(), "raw/*", None, false).unwrap();
+    let out = dir.path().join("raw/a.csv");
+    fs::create_dir(dir.path().join("raw")).unwrap();
+    fs::write(&out, "id\n1\n").unwrap();
+    let bare = hash();
+    let mut meta = crate::ingress_meta::FetchMeta::default();
+    crate::ingress_meta::write(&out, &meta).unwrap();
+    assert_eq!(hash(), bare);
+    fs::write(&out, "id\n2\n").unwrap();
+    assert_ne!(hash(), bare);
+
+    // A step that reads the records themselves is stale when one changes.
+    let records =
+        || hash_pattern_matches_with_home(dir.path(), "raw/*.arcmeta", None, false).unwrap();
+    let before = records();
+    meta.asked_unix = Some(1);
+    crate::ingress_meta::write(&out, &meta).unwrap();
+    assert_ne!(records(), before);
+}
+
 // Retry with fail_on_call — fail first, succeed second.
 #[test]
 fn test_res_retry_succeeds_on_second_attempt() {
