@@ -159,8 +159,9 @@ mod embed {
 
     pub(super) fn run(cfg: &ImageEmbedConfig, ctx: &OpContext) -> Result<StepOutput> {
         // Loading the model counts towards the step's time, but cannot be interrupted.
-        let started = Instant::now();
-        let out_of_time = || ctx.timeout.is_some_and(|limit| started.elapsed() >= limit);
+        let deadline = ctx.timeout.map(|limit| Instant::now() + limit);
+        let out_of_time =
+            || deadline.is_some_and(|at| at.saturating_duration_since(Instant::now()).is_zero());
         let timeout = || Error::StepTimeout {
             step: ctx.step_name.to_string(),
         };
