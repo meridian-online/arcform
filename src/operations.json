@@ -7088,9 +7088,6 @@
   {
    "aliases": [
     {
-     "word": "Data dictionary"
-    },
-    {
      "word": "Data Package descriptor"
     },
     {
@@ -7106,6 +7103,27 @@
    "long_name": "datapackage_describe",
    "sentence": "Generate a Frictionless Data Package descriptor for a Parquet file using FineType profiling and curated overrides.",
    "title": "Describe a Data Package"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Data dictionary"
+    },
+    {
+     "word": "Data lineage"
+    },
+    {
+     "word": "Schema file"
+    },
+    {
+     "source": "FineType",
+     "word": "finetype profile"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "describe_write",
+   "sentence": "Write what each column of a table holds, a JSON Schema its rows pass, and which tables and files each step reads and makes.",
+   "title": "Write a data dictionary, schema or lineage"
   },
   {
    "aliases": [
