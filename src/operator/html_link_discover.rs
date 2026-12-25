@@ -65,6 +65,7 @@ impl HtmlLinkDiscoverConfig {
             Error::ManifestValidation(format!("html_link_discover: invalid `with:` config: {}", e))
         })?;
         validate_headers_and_env("html_link_discover", &cfg.headers, &cfg.headers_env)?;
+        super::table_cells::check_fetch_dest("html_link_discover", "out", &cfg.out)?;
         Ok(cfg)
     }
 

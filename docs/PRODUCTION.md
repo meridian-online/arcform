@@ -128,7 +128,7 @@ The run log's `attempts` for a step is the attempts it made, which `on:` can end
 
 ## Time limits
 
-`timeout_sec` on a step sets how long it may run, and at the top level how long the whole run may take. A step with both gets whichever is less.
+`timeout_sec` on a step sets how long it may run, and at the top level how long the whole run may take. A step with both gets whichever is less. A negative number, one that is not finite, or one too long to count is refused when the Protocol is read.
 
 - **Stopped at the limit, and failed as timed out:** `sql:`, `check:` and `measure:` steps, `command:` steps, and the operators `http_fetch`, `splink`, `ydf`, `statsforecast`, `surprise`, `uv`, `bun`, `uvr`, `dlt`, `umap_project`, `text_embed`, `frictionless_validate`, `reconcile`, `parse_international_address` and `run_protocol`. `parse_international_address` finishes loading its model before it stops, so it can overrun by that long. `datapackage_describe` holds each FineType command it runs to the limit, but not the checks it makes on the data afterwards.
 - **Not stopped:** most other operators, such as `opendal_fetch` and `ducklake_write`. They run to their end. A run past its own limit then stops before the next step.

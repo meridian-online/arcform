@@ -192,7 +192,7 @@ impl FetchCache {
         let object = self
             .object_path(&meta.sha256)
             .ok_or_else(|| not_a_digest(&meta.sha256))?;
-        let tmp = out.with_extension("part");
+        let tmp = crate::new_file::part_beside(out);
         let copied = copy_hashing(&object, &tmp).inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
         })?;
@@ -462,7 +462,7 @@ mod tests {
         cache.materialise(&found, &out).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), bytes);
         assert!(
-            !out.with_extension("part").exists(),
+            !crate::new_file::part_beside(&out).exists(),
             "the temp file is renamed, not left behind"
         );
     }
@@ -538,7 +538,7 @@ mod tests {
             "a half-copied artifact was renamed into place"
         );
         assert!(
-            !out.with_extension("part").exists(),
+            !crate::new_file::part_beside(&out).exists(),
             "the partial copy was left in the Protocol directory"
         );
     }
