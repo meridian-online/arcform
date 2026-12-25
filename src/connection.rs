@@ -25,12 +25,12 @@ pub(crate) use passthrough::{
     ByteOffsets, extract_passthrough_query, query_writes, render_check_passthrough_expr,
     render_passthrough_sql,
 };
-pub(crate) use prelude::resolved_step_connection;
 pub use prelude::{
     ConnectionDescriptor, ConnectionPrelude, IMPLICIT_ENGINE_ALIAS, PreludeMode, PreludeOptions,
     PreludeTempFile, RequiredExtension, SkippedConnection, connection_prelude,
 };
 pub(crate) use prelude::{ambient_secret_env_vars, ambient_secret_slot};
+pub(crate) use prelude::{connection_prelude_within, resolved_step_connection};
 
 /// The kind of database a connection reaches, which decides the DuckDB extension that
 /// runs it, the credential slots it takes and the dialect its own SQL is written in.
@@ -409,6 +409,14 @@ pub(crate) fn validate_connections(manifest: &Manifest) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Check one connection that sits in no manifest, under the name it will be attached as,
+/// by the rules [`validate_connections`] holds a manifest's to: what `arc database` is
+/// handed as `--connection-json`.
+pub(crate) fn validate_standalone(name: &str, conn: &Connection) -> Result<()> {
+    // No connection can be named as this manifest is: a connection's name holds no `-`.
+    validate_connection(&Manifest::new_project("arc-database"), name, conn)
 }
 
 fn validate_step_connection(manifest: &Manifest, step: &Step, label: &str) -> Result<()> {

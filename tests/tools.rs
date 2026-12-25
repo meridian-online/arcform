@@ -11,6 +11,7 @@ mod common;
 mod arc_test;
 mod chart_render;
 mod connections;
+mod database;
 mod extension_operations;
 mod file_readers;
 mod finetype_validate;

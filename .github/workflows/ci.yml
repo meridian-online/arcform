@@ -337,11 +337,16 @@ jobs:
       # load DuckDB's `sqlite` extension and never install it, as `arc sql query` and
       # `arc table describe` never do, and the SQLite tests in tests/connections.rs make
       # their files with it; they are #[ignore]d and run in the DuckDB step below.
-      - name: Stage the sqlite DuckDB extension
+      # tests/database.rs opens a SQLite file through `arc database`, and one of its
+      # tests connects to a listener that hangs up, to see a password scrubbed from the
+      # PostgreSQL client's error: DuckDB tries that attach only with the `postgres`
+      # extension installed.
+      - name: Stage the sqlite and postgres DuckDB extensions
         run: |
           set -euo pipefail
-          "$HOME/duckdb/duckdb" -c "INSTALL sqlite;"
+          "$HOME/duckdb/duckdb" -c "INSTALL sqlite; INSTALL postgres;"
           test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/sqlite_scanner.duckdb_extension"
+          test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/postgres_scanner.duckdb_extension"
 
       # `--all-targets` so the test modules are linted too, not just the binary.
       - name: clippy
@@ -412,6 +417,7 @@ jobs:
           cargo test --workspace --test tools spatial_operations:: -- --include-ignored
           cargo test --workspace --lib inspect::tests -- --include-ignored
           cargo test --workspace --test tools connections:: -- --include-ignored
+          cargo test --workspace --test tools database:: -- --include-ignored
 
       # `uv` — and unlike the subtoken extension, it is cheap enough to belong on
       # the routine gate. `tests/uv_operator.rs` proves three of its four properties
