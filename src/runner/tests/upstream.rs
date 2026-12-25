@@ -927,13 +927,6 @@ fn an_input_is_missed_when_it_changed_or_the_step_behind_it_ran_since() {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
     };
-    // `load` last ran at 3, as the reader's row says, so its going counts for nothing.
-    let state = MockStateBackend::new();
-    for _ in 0..3 {
-        state
-            .record_step("load", Default::default(), StepStatus::Success)
-            .unwrap();
-    }
     let at = |n: usize| format!("{n:06}");
     let read = UpstreamInputs {
         before: map(&[("ran\u{1f}load", at(3).as_str()), ("read\u{1f}a.txt", "aa")]),
@@ -961,16 +954,13 @@ fn an_input_is_missed_when_it_changed_or_the_step_behind_it_ran_since() {
             ..Default::default()
         };
         assert_eq!(
-            missed_upstream(&read, &at(5), &now, &[], &state).unwrap(),
+            missed_upstream(&read, &at(5), &now),
             missed,
             "{input} holding {holds}, ran at {ran}"
         );
     }
-    // Once `load` has run again, its going hides what it wrote.
-    state
-        .record_step("load", Default::default(), StepStatus::Success)
-        .unwrap();
-    assert!(missed_upstream(&read, &at(5), &UpstreamInputs::default(), &[], &state).unwrap());
+    // An input that is gone says nothing.
+    assert!(!missed_upstream(&read, &at(5), &UpstreamInputs::default()));
 }
 
 /// A file two steps write is compared by when they ran, and by its bytes once only one does.
@@ -1018,46 +1008,6 @@ fn a_reader_of_a_file_runs_after_its_second_writer_failed_and_was_removed() {
     assert!(sql_run(&after).is_empty(), "{:?}", sql_run(&after));
 }
 
-/// A step that wrote to a table in an interrupted run, and was then removed, still wrote
-/// something the table's reader has not read.
-#[test]
-fn a_reader_runs_after_a_step_that_ran_in_an_interrupted_run_is_removed() {
-    let load = "  - name: load\n    sql: models/load.sql\n";
-    let extra = "  - name: extra\n    sql: models/extra.sql\n    depends_on: [data/in.txt]\n";
-    let rest = "  - name: other\n    command: \"echo other\"\n\
-        \x20 - name: report\n    sql: models/report.sql\n";
-    let manifest = |steps: &str| format!("name: t\nengine: duckdb\nsteps:\n{steps}{rest}");
-    let read = "CREATE TABLE u AS SELECT * FROM t;";
-    let append = "INSERT INTO t VALUES ('b');";
-    let dir = tempfile::tempdir().unwrap();
-    setup_project(
-        dir.path(),
-        &manifest(&format!("{load}{extra}")),
-        &[
-            ("data/in.txt", "one\n"),
-            ("models/load.sql", "CREATE TABLE t AS SELECT 1;"),
-            ("models/extra.sql", append),
-            ("models/report.sql", read),
-        ],
-    );
-    let state = MockStateBackend::new();
-    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
-
-    fs::write(dir.path().join("data/in.txt"), "two\n").unwrap();
-    let interrupted = MockEngine::new();
-    interrupted.set_fail_on_call(1, 1, "other failed");
-    assert!(run(dir.path(), &interrupted, &state, false).is_err());
-    assert_eq!(sql_run(&interrupted), [append]);
-
-    fs::write(dir.path().join("arcform.yaml"), manifest(load)).unwrap();
-    let resumed = MockEngine::new();
-    run(dir.path(), &resumed, &state, false).unwrap();
-    assert_eq!(sql_run(&resumed), [read]);
-    let after = MockEngine::new();
-    run(dir.path(), &after, &state, false).unwrap();
-    assert!(sql_run(&after).is_empty(), "{:?}", sql_run(&after));
-}
-
 /// The row keeps what each input held and the hash over them all, in the marked format, and
 /// not when each step ran: that is read afresh from the steps' own rows.
 #[test]
@@ -1099,4 +1049,11 @@ fn a_step_that_no_longer_depends_on_a_command_does_not_run_for_it() {
         run(dir.path(), &engine, &state, false).unwrap();
         assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
     }
+
+    // Nor for the command going, though it ran many times since `append` last read it.
+    let gone = "name: t\nengine: duckdb\nsteps:\n  - name: append\n    sql: models/append.sql\n";
+    fs::write(dir.path().join("arcform.yaml"), gone).unwrap();
+    let engine = MockEngine::new();
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
 }
