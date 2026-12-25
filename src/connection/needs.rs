@@ -777,6 +777,30 @@ fn is_dynamic_fn(name: &str) -> bool {
     )
 }
 
+/// Whether `tokens[idx]` (a DDL object keyword such as `table`, `schema`, `macro`, `index`)
+/// is immediately preceded by `CREATE`, `DROP`, or `ALTER` plus zero or more DDL modifiers
+/// (`OR`, `REPLACE`, `TEMP`, `TEMPORARY`, `UNIQUE`, …), never crossing `;` or `AS`.
+fn preceded_by_ddl_verb(tokens: &[SqlTok], idx: usize) -> bool {
+    let mut j = idx;
+    while j > 0 {
+        j -= 1;
+        let SqlTok::Ident {
+            ref text,
+            quoted: false,
+        } = tokens[j]
+        else {
+            return false;
+        };
+        match text.as_str() {
+            "create" | "drop" | "alter" => return true,
+            "or" | "replace" | "temp" | "temporary" | "persistent" | "scoped" | "local"
+            | "global" | "unique" | "external" | "materialized" => continue,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Position and optional string prefix of the connection argument for a DuckDB extension
 /// function that takes a connection alias (or internal secret name) as a string argument.
 fn connection_arg_spec(name: &str) -> Option<(usize, &'static str)> {
@@ -945,14 +969,13 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                 }
                 "table" | "schema" | "view" | "sequence" | "type" | "macro" | "function"
                 | "index" => {
-                    let is_ddl = i > 0
-                        && tokens[..i]
-                            .iter()
-                            .rev()
-                            .take(4)
-                            .any(|t| t.is_kw("create") || t.is_kw("drop") || t.is_kw("alter"));
-                    if is_ddl {
+                    if preceded_by_ddl_verb(tokens, i) {
                         let mut j = i + 1;
+                        if matches!(text.as_str(), "macro" | "function")
+                            && tokens.get(j).is_some_and(|t| t.is_kw("table"))
+                        {
+                            j += 1;
+                        }
                         if tokens.get(j).is_some_and(|t| t.is_kw("if")) {
                             j += 1;
                             if tokens.get(j).is_some_and(|t| t.is_kw("not")) {
@@ -981,11 +1004,16 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                             i = next;
                             continue;
                         }
+                        i += 1;
+                        continue;
                     } else if text == "table" {
                         expect_relation = true;
+                        i += 1;
+                        continue;
                     }
-                    i += 1;
-                    continue;
+                    // Unreserved DDL keywords (`index`, `type`, `view`, `schema`, …) outside
+                    // DDL fall through to the identifier-chain and call scanner below so
+                    // connections, views, and macros with those names still resolve.
                 }
                 "using" => {
                     // `JOIN ... USING (col)` has `(` next; `DELETE FROM a USING b` has a table.
@@ -1861,14 +1889,15 @@ mod tests {
             Needs::Only(set(&["lake"]))
         );
 
-        // Connection-qualified non-table DDL and `CREATE INDEX ... ON <conn>.<table>`.
+        // Connection-qualified non-table DDL and `CREATE [UNIQUE] INDEX ... ON <conn>.<table>`.
         for sql in [
             "CREATE SCHEMA IF NOT EXISTS up.analytics;",
             "DROP SCHEMA up.analytics;",
             "CREATE SEQUENCE up.seq;",
             "CREATE TYPE up.e AS ENUM ('a');",
             "DROP MACRO up.m;",
-            "CREATE INDEX idx ON up.t (id);",
+            "DROP MACRO TABLE IF EXISTS up.m;",
+            "CREATE UNIQUE INDEX idx ON up.t (id);",
             "DROP INDEX up.idx;",
         ] {
             assert_eq!(
@@ -1880,6 +1909,44 @@ mod tests {
         assert_eq!(
             needed("CREATE SCHEMA local_s;", None, &names, &defs),
             Needs::none()
+        );
+
+        // Query-position `TABLE` at start, after `AS`, or after `;` is NOT DDL, so `TABLE v_tbl`
+        // resolves view `v_tbl` cleanly.
+        for sql in [
+            "TABLE v_tbl;",
+            "CREATE TABLE out AS TABLE v_tbl;",
+            "CREATE VIEW v2 AS TABLE v_tbl;",
+            "DROP TABLE x; TABLE v_tbl;",
+        ] {
+            assert_eq!(
+                needed(sql, None, &names, &defs),
+                Needs::Only(set(&["up"])),
+                "{sql}"
+            );
+        }
+
+        // Unreserved DDL keywords (`index`, `type`, `view`, `schema`, …) used as connection,
+        // view, or macro names outside DDL resolve normally.
+        let kw_names = set(&["index", "up"]);
+        let mut kw_defs = Definitions::default();
+        kw_defs.record_sql(
+            "CREATE VIEW \"index\" AS SELECT * FROM up.t;\n\
+             CREATE VIEW v_idx AS SELECT * FROM index.docs;\n\
+             CREATE MACRO type(x) AS (SELECT count(*) FROM up.t);\n",
+            &kw_names,
+        );
+        assert_eq!(
+            needed("SELECT * FROM v_idx;", None, &kw_names, &kw_defs),
+            Needs::Only(set(&["index"]))
+        );
+        assert_eq!(
+            needed("SELECT type(1);", None, &kw_names, &kw_defs),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed("SELECT * FROM index;", None, &kw_names, &kw_defs),
+            Needs::Only(set(&["up"]))
         );
 
         // Comma-join after `ON` and parenthesised joins preserve relation scanning;
