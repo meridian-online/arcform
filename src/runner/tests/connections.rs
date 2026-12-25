@@ -673,18 +673,38 @@ fn a_step_on_a_local_database_file_reruns_when_the_file_changes() {
     assert_eq!(sql_runs(&engine), 2, "the file changed, so the step ran");
 }
 
-// A declared connection whose credential is unset refuses the run before its first
-// step, whether a step uses it or not: nothing runs and no run is started.
+// A declared connection whose credential is unset is skipped when no due step uses it,
+// and refuses the run before step one when a due step does: nothing runs and no run log
+// is written.
 #[test]
 fn a_declared_connection_missing_its_credential_refuses_the_run_before_step_one() {
     let dir = tempfile::tempdir().unwrap();
+    let manifest = "name: t\ndotenv: [.env]\nconnections:\n  app_db:\n    type: postgres\n    \
+             host: db.internal\n    credentials:\n      user: ARC_TEST_APP_DB_USER\n      \
+             password: ARC_TEST_APP_DB_UNSET_PASSWORD\nsteps:\n  - name: s\n    sql: s.sql\n";
     setup_project(
         dir.path(),
-        "name: t\ndotenv: [.env]\nconnections:\n  app_db:\n    type: postgres\n    \
-             host: db.internal\n    credentials:\n      user: ARC_TEST_APP_DB_USER\n      \
-             password: ARC_TEST_APP_DB_UNSET_PASSWORD\nsteps:\n  - name: s\n    sql: s.sql\n",
+        manifest,
         &[
             ("s.sql", "CREATE TABLE a AS SELECT 1 AS n;"),
+            (".env", "ARC_TEST_APP_DB_USER=analyst\n"),
+        ],
+    );
+    let engine = MockEngine::new();
+    let state = MockStateBackend::new();
+    run(dir.path(), &engine, &state, false).expect("unused connection with unset credential skips");
+
+    // Once a due step uses `app_db`, the run is refused before step one with no new run log.
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_using = "name: t\ndotenv: [.env]\nconnections:\n  app_db:\n    type: postgres\n    \
+             host: db.internal\n    credentials:\n      user: ARC_TEST_APP_DB_USER\n      \
+             password: ARC_TEST_APP_DB_UNSET_PASSWORD\nsteps:\n  - name: s\n    sql: s.sql\n    \
+             connection: app_db\n";
+    setup_project(
+        dir.path(),
+        manifest_using,
+        &[
+            ("s.sql", RECENT_ORDERS),
             (".env", "ARC_TEST_APP_DB_USER=analyst\n"),
         ],
     );
@@ -705,4 +725,31 @@ fn a_declared_connection_missing_its_credential_refuses_the_run_before_step_one(
         "a step ran"
     );
     assert!(!contract::runs_dir(dir.path()).join("latest.json").exists());
+}
+
+// `--read-only` refuses an unknown connection name before anything runs.
+#[test]
+fn read_only_override_refuses_unknown_connection_name() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_app_db(dir.path());
+    let engine = MockEngine::new();
+    let state = MockStateBackend::new();
+    let err = run_with_request(
+        dir.path(),
+        &engine,
+        &state,
+        RunRequest {
+            overrides: RunOverrides {
+                read_only_connections: vec!["typo_db".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, Error::ManifestValidation(msg) if msg.contains("typo_db")),
+        "{err:?}"
+    );
+    assert_eq!(sql_runs(&engine), 0);
 }

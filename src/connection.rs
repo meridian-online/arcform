@@ -18,9 +18,11 @@ use crate::contract::is_secret_key;
 use crate::error::{Error, Result};
 use crate::manifest::{Manifest, Step, check_protocol_name};
 
+mod needs;
 mod passthrough;
 mod prelude;
 
+pub(crate) use needs::{Definitions, Needs, all_connection_names, needed, prelude_for, step_needs};
 pub(crate) use passthrough::{
     ByteOffsets, extract_passthrough_query, query_writes, render_check_passthrough_expr,
     render_passthrough_sql,

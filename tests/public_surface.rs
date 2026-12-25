@@ -277,7 +277,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 214] = [
+const MODULE_FILES: [&str; 215] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -299,6 +299,9 @@ const MODULE_FILES: [&str; 214] = [
     // The `connections:` schema and its validation: named databases a Protocol reads
     // from, holding the names of credential variables and never their values.
     "connection.rs",
+    // Which connections a SQL step, check, measure, or hook actually uses, and the
+    // filtered prelude that attaches only those. Private to the crate.
+    "connection/needs.rs",
     // Reads a passthrough step's query in its connection's dialect and writes the DuckDB
     // SQL that runs it there. Private to the crate.
     "connection/passthrough.rs",

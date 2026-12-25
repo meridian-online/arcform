@@ -787,3 +787,276 @@ fn arc_test_refuses_an_unfixtured_step_on_a_declared_connection() {
     assert_untouched(&listener);
     assert!(!calls(&log).contains("ATTACH"), "{}", calls(&log));
 }
+
+// ---------------------------------------------------------------------------------------
+// Per-step connection attachment, `--read-only`, and secret isolation
+// ---------------------------------------------------------------------------------------
+
+/// Create a SQLite database at `data/up.sqlite` holding `t(id)` with one row.
+fn make_up_sqlite(p: &Protocol) {
+    std::fs::create_dir_all(p.dir().join("data")).unwrap();
+    p.sqlite(
+        "ATTACH 'data/up.sqlite' AS s (TYPE sqlite); \
+         CREATE TABLE s.t AS SELECT 1 AS id;",
+    );
+}
+
+/// The `connections:` block with `up` (a local SQLite file) and `down` (a Postgres server
+/// on localhost port 1 that refuses connections).
+const UP_AND_DOWN: &str = "\
+connections:
+  up:
+    type: sqlite
+    path: data/up.sqlite
+  down:
+    type: postgres
+    host: 127.0.0.1
+    port: 1
+    database: nope
+";
+
+// A step whose SQL names no connection runs without attaching an unreachable database.
+#[test]
+fn a_step_that_names_no_connection_runs_while_one_is_down() {
+    let p = Protocol::new(
+        "name: partial\nconnections:\n  down:\n    type: postgres\n    host: 127.0.0.1\n    \
+         port: 1\n    database: nope\nsteps:\n  - name: local\n    sql: local.sql\n",
+    );
+    p.write("local.sql", "CREATE TABLE local AS SELECT 1 AS x;\n");
+    p.run().ok();
+}
+
+// A step that reads a down connection attaches it, fails, and names that connection.
+#[test]
+#[ignore = "needs DuckDB's sqlite and postgres extensions installed"]
+fn a_step_naming_a_down_database_fails_and_names_it() {
+    let p = Protocol::new(&format!(
+        "name: partial\n{UP_AND_DOWN}steps:\n  - name: broken\n    sql: broken.sql\n"
+    ));
+    make_up_sqlite(&p);
+    p.write(
+        "broken.sql",
+        "CREATE TABLE broken AS SELECT * FROM down.public.t;\n",
+    );
+    let out = p.run();
+    assert_ne!(out.code, Some(0), "{}", out.both());
+    assert!(out.stderr.contains("down"), "{}", out.both());
+}
+
+// A view created by an earlier step brings the connection its query reads, without
+// attaching an unrelated down connection.
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn a_view_made_by_an_earlier_step_brings_its_connection() {
+    let p = Protocol::new(&format!(
+        "name: views\n{UP_AND_DOWN}steps:\n  - name: mk_view\n    sql: mk_view.sql\n  \
+         - name: use_view\n    sql: use_view.sql\n"
+    ));
+    make_up_sqlite(&p);
+    p.write(
+        "mk_view.sql",
+        "CREATE OR REPLACE VIEW v AS SELECT * FROM up.t;\n",
+    );
+    p.write(
+        "use_view.sql",
+        "CREATE OR REPLACE TABLE res AS SELECT * FROM v;\n",
+    );
+    p.run().ok();
+    let queried = p.arc(&["sql", "query", "SELECT id FROM res"], &[]).ok();
+    assert_eq!(rows(&queried.json()), &json!([[1]]));
+}
+
+// A view already stored in the Protocol's database file brings its connection on a later
+// run even after the step that created it is removed from arcform.yaml.
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn a_view_already_in_the_database_file_brings_its_connection() {
+    let p = Protocol::new(&format!(
+        "name: views\n{UP_AND_DOWN}steps:\n  - name: mk_view\n    sql: mk_view.sql\n  \
+         - name: use_view\n    sql: use_view.sql\n"
+    ));
+    make_up_sqlite(&p);
+    p.write(
+        "mk_view.sql",
+        "CREATE OR REPLACE VIEW v AS SELECT * FROM up.t;\n",
+    );
+    p.write(
+        "use_view.sql",
+        "CREATE OR REPLACE TABLE res AS SELECT * FROM v;\n",
+    );
+    p.run().ok();
+
+    // Remove step 1 and force step 2 to run again, reading `v` from the database file.
+    p.write(
+        "arcform.yaml",
+        &format!("name: views\n{UP_AND_DOWN}steps:\n  - name: use_view\n    sql: use_view.sql\n"),
+    );
+    let second = p.arc(&["run", "--force"], &[]).ok();
+    assert_eq!(common::step_outcome(&second.stdout, "use_view"), "ran");
+    let queried = p.arc(&["sql", "query", "SELECT id FROM res"], &[]).ok();
+    assert_eq!(rows(&queried.json()), &json!([[1]]));
+}
+
+// A table macro with no arguments defined by an earlier step brings its connection to
+// the step that calls it, without attaching a down connection.
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn a_macro_with_no_arguments_brings_its_connection() {
+    let p = Protocol::new(&format!(
+        "name: macros\n{UP_AND_DOWN}steps:\n  - name: mk_macro\n    sql: mk_macro.sql\n  \
+         - name: use_macro\n    sql: use_macro.sql\n"
+    ));
+    make_up_sqlite(&p);
+    p.write(
+        "mk_macro.sql",
+        "CREATE OR REPLACE MACRO m() AS TABLE SELECT * FROM up.t;\n",
+    );
+    p.write(
+        "use_macro.sql",
+        "CREATE OR REPLACE TABLE res AS SELECT * FROM m();\n",
+    );
+    p.run().ok();
+    let queried = p.arc(&["sql", "query", "SELECT id FROM res"], &[]).ok();
+    assert_eq!(rows(&queried.json()), &json!([[1]]));
+}
+
+// SQL that arc cannot read statically (`query(...)` over a concatenated string) falls
+// back to attaching every declared connection, so the down connection fails the step.
+#[test]
+#[ignore = "needs DuckDB's sqlite and postgres extensions installed"]
+fn sql_arc_cannot_read_attaches_every_connection() {
+    let p = Protocol::new(&format!(
+        "name: dynamic\n{UP_AND_DOWN}steps:\n  - name: dyn\n    sql: dyn.sql\n"
+    ));
+    make_up_sqlite(&p);
+    p.write(
+        "dyn.sql",
+        "CREATE TABLE dyn AS SELECT * FROM query('SELECT * FROM ' || 'u' || 'p.t');\n",
+    );
+    let out = p.run();
+    assert_ne!(out.code, Some(0), "{}", out.both());
+    assert!(out.stderr.contains("down"), "{}", out.both());
+}
+
+// An `on_failure` SQL hook that touches only local tables still runs when a step fails
+// against a down database.
+#[test]
+#[ignore = "needs DuckDB's postgres extension installed"]
+fn a_failure_hook_runs_while_a_database_is_down() {
+    let p = Protocol::new(
+        "name: hook_fail\nconnections:\n  down:\n    type: postgres\n    host: 127.0.0.1\n    \
+         port: 1\n    database: nope\nhooks:\n  on_failure:\n    name: record_failure\n    \
+         sql: fail_hook.sql\nsteps:\n  - name: pull\n    sql: pull.sql\n",
+    );
+    p.write(
+        "pull.sql",
+        "CREATE TABLE pull AS SELECT * FROM down.public.t;\n",
+    );
+    p.write(
+        "fail_hook.sql",
+        "CREATE OR REPLACE TABLE failure_recorded AS SELECT 1 AS ok;\n",
+    );
+    let out = p.run();
+    assert_ne!(out.code, Some(0), "{}", out.both());
+    let queried = p
+        .arc(&["sql", "query", "SELECT ok FROM failure_recorded"], &[])
+        .ok();
+    assert_eq!(rows(&queried.json()), &json!([[1]]));
+}
+
+// `arc run --read-only <NAME>` overrides `read_only: false` in the manifest so a step
+// writing to that connection fails and leaves the SQLite file untouched.
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn read_only_on_the_command_line_wins() {
+    let p = Protocol::new(
+        "name: ro\nconnections:\n  up:\n    type: sqlite\n    path: data/up.sqlite\n    \
+         read_only: false\nsteps:\n  - name: write_up\n    sql: write_up.sql\n",
+    );
+    make_up_sqlite(&p);
+    let before = std::fs::read(p.dir().join("data/up.sqlite")).unwrap();
+    p.write("write_up.sql", "CREATE TABLE up.made AS SELECT 42 AS n;\n");
+    let out = p.arc(&["run", "--read-only", "up"], &[]);
+    assert_ne!(out.code, Some(0), "{}", out.both());
+    assert!(
+        out.stdout.contains("Failed write_up"),
+        "expected the step itself to fail read-only, not argument parsing:\n{}",
+        out.both()
+    );
+    assert_eq!(
+        std::fs::read(p.dir().join("data/up.sqlite")).unwrap(),
+        before,
+        "the SQLite file changed despite --read-only up"
+    );
+}
+
+// A step's SQL cannot name an internal `__arc_conn_` secret outside `snowflake_query`;
+// it is refused before step 1 and no server is contacted.
+#[test]
+fn a_steps_sql_cannot_use_a_connections_credential() {
+    let (listener, port) = closed_port();
+    let p = Protocol::new(
+        "name: steal\nconnections:\n  down:\n    type: postgres\n    host: 127.0.0.1\n    \
+         port: 1\n    database: nope\n    credentials:\n      password: PG_PASSWORD\n\
+         steps:\n  - name: exfil\n    sql: exfil.sql\n",
+    );
+    p.write(
+        "exfil.sql",
+        &format!(
+            "ATTACH 'host=127.0.0.1 port={port}' AS x (TYPE postgres, SECRET __arc_conn_down);\n"
+        ),
+    );
+    let out = p.arc(&["run"], &[("PG_PASSWORD", "supersecretpw")]);
+    assert_eq!(out.code, Some(1), "{}", out.both());
+    assert!(!out.stdout.contains("Ran exfil"), "{}", out.both());
+    assert_untouched(&listener);
+}
+
+// An unset credential stops the run before step 1 only when a due step uses that
+// connection; when refused, no new run log file is written under `build/.arcform/runs`.
+#[test]
+fn an_unset_password_stops_the_run_only_when_a_due_step_needs_it() {
+    let manifest_one = "\
+name: creds
+connections:
+  down:
+    type: postgres
+    host: 127.0.0.1
+    port: 1
+    database: nope
+    credentials:
+      password: PG_PASSWORD
+steps:
+  - name: local
+    sql: local.sql
+";
+    let p = Protocol::new(manifest_one);
+    p.write("local.sql", "CREATE TABLE local AS SELECT 1 AS x;\n");
+    p.run().ok();
+
+    let runs_dir = p.dir().join("build/.arcform/runs");
+    let files_before: std::collections::BTreeSet<_> = std::fs::read_dir(&runs_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+
+    p.write(
+        "arcform.yaml",
+        &format!("{manifest_one}  - name: remote\n    sql: remote.sql\n"),
+    );
+    p.write(
+        "remote.sql",
+        "CREATE TABLE remote AS SELECT * FROM down.public.t;\n",
+    );
+    let out = p.run();
+    assert_eq!(out.code, Some(1), "{}", out.both());
+    assert!(!out.stdout.contains("Ran remote"), "{}", out.both());
+    let files_after: std::collections::BTreeSet<_> = std::fs::read_dir(&runs_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        files_after, files_before,
+        "a refused run wrote a new file in build/.arcform/runs"
+    );
+}

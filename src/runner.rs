@@ -35,8 +35,9 @@ use run_log::{correct_published_run_logs, published_contract, published_run_log,
 use staleness::{
     ProtocolAssets, StalenessInputs, Unreadable, all_produced_assets, always_runs, captured_hash,
     command_config_hash, compute_staleness, connection_descriptors, missing_declared_produces,
-    op_config_hash, produced_artifact_hash, sql_config_hash, step_can_skip, step_param_fingerprint,
-    step_remote_assets, upstream_inputs, upstream_unchanged, with_captures, would_run_with,
+    op_config_hash, produced_artifact_hash, sql_config_hash_with_needs, step_can_skip,
+    step_param_fingerprint, step_remote_assets, upstream_inputs, upstream_unchanged, with_captures,
+    would_run_with,
 };
 pub(crate) use staleness::{
     WouldRun, component_matches, drop_hidden_matches, expand_pattern, would_run,
@@ -258,13 +259,12 @@ fn env_with_step_secrets(
     env
 }
 
-/// What a run gives each step and hook it executes: the Protocol, the engine, the session its
-/// connections share, and how secrets are resolved, stripped and scrubbed.
+/// What a run gives each step and hook it executes: the Protocol, the engine, and how
+/// secrets are resolved, stripped and scrubbed.
 #[derive(Clone, Copy)]
 struct StepContext<'a> {
     manifest: &'a Manifest,
     engine: &'a dyn Engine,
-    session: &'a ConnectionSession,
     resolver: &'a crate::secrets::SecretResolver,
     strip_env: &'a std::collections::BTreeSet<String>,
     scrubber: &'a crate::secrets::SecretScrubber,
@@ -274,8 +274,8 @@ struct StepContext<'a> {
 /// step, check, measure, or SQL hook.
 struct StepSqlSession<'a> {
     prelude_sql: Option<String>,
-    env_vars: &'a std::collections::BTreeMap<String, String>,
-    temp_files: &'a [crate::connection::PreludeTempFile],
+    env_vars: std::collections::BTreeMap<String, String>,
+    temp_files: Vec<crate::connection::PreludeTempFile>,
     secrets_to_scrub: Vec<String>,
     strip_env_vars: &'a std::collections::BTreeSet<String>,
     scrubber: &'a crate::secrets::SecretScrubber,
@@ -285,23 +285,26 @@ struct StepSqlSession<'a> {
 impl<'a> StepSqlSession<'a> {
     fn for_step(
         step: &'a crate::manifest::Step,
+        sql_path: &Path,
+        is_hook: bool,
         context: &StepContext<'a>,
+        session: &mut ConnectionSession,
         extensions: &mut ExtensionRecheck,
     ) -> Result<Self> {
         let &StepContext {
             manifest,
             engine,
-            session,
             resolver,
             strip_env: strip_env_vars,
             scrubber,
         } = context;
+        let conn = session.for_step_sql(manifest, step, sql_path, is_hook, engine, extensions)?;
         if step.secrets.is_empty() {
             return Ok(Self {
-                prelude_sql: session.prelude_sql.clone(),
-                env_vars: &session.env_vars,
-                temp_files: &session.temp_files,
-                secrets_to_scrub: session.secrets.clone(),
+                prelude_sql: conn.prelude_sql,
+                env_vars: conn.env_vars,
+                temp_files: conn.temp_files,
+                secrets_to_scrub: conn.secrets,
                 strip_env_vars,
                 scrubber,
                 preload_extensions: &step.extensions,
@@ -327,13 +330,13 @@ impl<'a> StepSqlSession<'a> {
         }
 
         let mut parts: Vec<String> = Vec::new();
-        if let Some(ref conn_sql) = session.prelude_sql {
-            parts.push(conn_sql.clone());
+        if let Some(conn_sql) = conn.prelude_sql {
+            parts.push(conn_sql);
         }
         parts.extend(secret_prelude.install_statements);
         parts.extend(secret_prelude.secret_statements);
 
-        let mut secrets_to_scrub = session.secrets.clone();
+        let mut secrets_to_scrub = conn.secrets;
         for val in secret_prelude.secret_values {
             if !secrets_to_scrub.contains(&val) {
                 secrets_to_scrub.push(val);
@@ -342,8 +345,8 @@ impl<'a> StepSqlSession<'a> {
 
         Ok(Self {
             prelude_sql: (!parts.is_empty()).then(|| parts.join("\n")),
-            env_vars: &session.env_vars,
-            temp_files: &session.temp_files,
+            env_vars: conn.env_vars,
+            temp_files: conn.temp_files,
             secrets_to_scrub,
             strip_env_vars,
             scrubber,
@@ -354,8 +357,8 @@ impl<'a> StepSqlSession<'a> {
     fn extra(&self) -> SqlExecutionExtra<'_> {
         SqlExecutionExtra {
             prelude_sql: self.prelude_sql.as_deref(),
-            env_vars: self.env_vars,
-            temp_files: self.temp_files,
+            env_vars: &self.env_vars,
+            temp_files: &self.temp_files,
             secrets_to_scrub: &self.secrets_to_scrub,
             preload_extensions: self.preload_extensions,
             strip_env_vars: self.strip_env_vars,
@@ -382,6 +385,7 @@ fn execute_hook(
     slot: &str,
     hook: &crate::manifest::Step,
     run: &HookRun,
+    session: &mut ConnectionSession,
     extensions: &mut ExtensionRecheck,
 ) -> Result<()> {
     let &HookRun {
@@ -399,7 +403,8 @@ fn execute_hook(
     } = context;
     if let Some(source) = ProtocolSql::hook(slot, hook, dir) {
         let prepared = check_and_prepare(extensions, engine, &source)?;
-        let step_session = StepSqlSession::for_step(hook, &context, extensions)?;
+        let step_session =
+            StepSqlSession::for_step(hook, &source.path, true, &context, session, extensions)?;
         execute_prepared_sql(
             &SqlRun {
                 engine,
@@ -412,6 +417,9 @@ fn execute_hook(
             &prepared,
             extensions,
         )?;
+        if let Ok(sql_text) = std::fs::read_to_string(&source.path) {
+            session.record_sql(&sql_text);
+        }
     } else if let Some(ref command) = hook.command {
         let hook_env = env_with_step_secrets(env, &hook.secrets, resolver);
         engine.execute_command(
@@ -549,47 +557,197 @@ fn check_and_prepare(
     Ok(prepared)
 }
 
-/// What every DuckDB process a run starts on the Protocol's database needs to reach its
-/// connections: the session prelude, the variables and files it reads, and the secret
-/// values scrubbed from anything DuckDB prints. Empty for a Protocol with no connection,
-/// whose processes then run exactly as they did before connections.
+/// One SQL step's or hook's filtered connection prelude, env vars, temp files, and secrets
+/// to scrub. Empty when the step uses no connections.
 #[derive(Default)]
-struct ConnectionSession {
+struct StepConnectionPrelude {
     prelude_sql: Option<String>,
     env_vars: std::collections::BTreeMap<String, String>,
     temp_files: Vec<crate::connection::PreludeTempFile>,
     secrets: Vec<String>,
 }
 
+/// Per-step connection needs computed before execution, together with hook needs so
+/// preflight checks only the connections due steps and hooks actually use.
+struct PlannedConnectionNeeds {
+    steps: HashMap<String, crate::connection::Needs>,
+    hooks: crate::connection::Needs,
+}
+
+impl PlannedConnectionNeeds {
+    /// Union of every connection needed by a step in `will_run` or by any SQL hook.
+    fn for_runnable(
+        &self,
+        will_run: &std::collections::HashSet<String>,
+    ) -> crate::connection::Needs {
+        let mut out = self.hooks.clone();
+        for name in will_run {
+            if let Some(needs) = self.steps.get(name) {
+                out.merge(needs.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Per-step connection planner and prelude builder for a run.
+///
+/// Tracks every connection name declared by the Protocol, the view/macro definitions stored
+/// in the Protocol's database (and added by earlier steps' SQL), and which connections have
+/// already passed extension vetting/pin checks. Each SQL step, check, measure, and hook
+/// attaches only the connections it actually uses.
+#[derive(Default)]
+struct ConnectionSession {
+    names: std::collections::BTreeSet<String>,
+    lookup: HashMap<String, String>,
+    dir: PathBuf,
+    engine_version: Option<semver::Version>,
+    definitions: crate::connection::Definitions,
+    checked: std::collections::BTreeSet<String>,
+}
+
 impl ConnectionSession {
-    /// Build the session for `manifest`'s connections, and the connection its `engine:`
-    /// implies, refusing the run before anything is initialised when one cannot be
-    /// attached: a declared credential unset, an extension arc does not admit or one not
-    /// equal to its pin. Nothing is built, and DuckDB is not asked, for a DuckDB Protocol
-    /// with no `connections:`.
-    fn build(
+    /// Initialise the session for `manifest` before `state.init()` opens `db_path`
+    /// read-write, loading existing view/macro definitions from `db_path` if present.
+    fn new(
         manifest: &Manifest,
         dir: &Path,
+        db_path: &Path,
         resolver: &crate::secrets::SecretResolver,
-        engine: &dyn Engine,
         engine_version: Option<&semver::Version>,
-        extensions: &mut ExtensionRecheck,
-    ) -> Result<Self> {
-        use crate::connection::{PreludeMode, PreludeOptions, connection_prelude};
-        // Only SQL (a step, check, measure or hook) reaches a connection, so a Protocol
-        // running none needs no session, and is not refused for a credential it never uses.
-        if !manifest.has_sql_steps()
-            || (manifest.connections.is_empty()
-                && crate::introspect::engine_is_duckdb(&manifest.engine))
+    ) -> Self {
+        let names = if manifest.has_sql_steps() {
+            crate::connection::all_connection_names(manifest)
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        if names.is_empty() {
+            return Self::default();
+        }
+        let definitions = crate::connection::Definitions::from_database(db_path, &names);
+        ConnectionSession {
+            names,
+            lookup: resolver.connection_env_map(),
+            dir: dir.to_path_buf(),
+            engine_version: engine_version.cloned(),
+            definitions,
+            checked: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn has_connections(&self) -> bool {
+        !self.names.is_empty()
+    }
+
+    /// Record views and macros created or dropped by `sql` so subsequent steps that name
+    /// them attach the connections their bodies reach.
+    fn record_sql(&mut self, sql: &str) {
+        if self.has_connections() {
+            self.definitions.record_sql(sql, &self.names);
+        }
+    }
+
+    /// Compute each SQL step's and hook's [`crate::connection::Needs`] in execution order,
+    /// propagating view/macro definitions on a working copy of `self.definitions`.
+    fn plan_needs(
+        &self,
+        manifest: &Manifest,
+        dir: &Path,
+        step_sqls: &std::collections::BTreeMap<String, crate::introspect::StepSql>,
+    ) -> PlannedConnectionNeeds {
+        if !self.has_connections() {
+            return PlannedConnectionNeeds {
+                steps: HashMap::new(),
+                hooks: crate::connection::Needs::none(),
+            };
+        }
+        let catalog = crate::connection::connection_catalog(manifest);
+        let mut defs = self.definitions.clone();
+        let mut hook_needs = crate::connection::Needs::none();
+
+        if let Some(ref init_hook) = manifest.hooks.on_init
+            && let Some(sql_file) = init_hook.sql_file()
+            && let Ok(sql_text) = std::fs::read_to_string(dir.join(sql_file))
         {
-            return Ok(Self::default());
+            let parsed =
+                crate::introspect::read_sql_with_connections(&sql_text, "duckdb", None, &catalog);
+            hook_needs.merge(crate::connection::needed(
+                &sql_text,
+                Some(&parsed),
+                &self.names,
+                &defs,
+            ));
+            defs.record_sql(&sql_text, &self.names);
+        }
+
+        let mut steps = HashMap::new();
+        for step in manifest.top_level_steps() {
+            let Some(sql_file) = step.sql_file() else {
+                continue;
+            };
+            let Ok(sql_text) = std::fs::read_to_string(dir.join(sql_file)) else {
+                continue;
+            };
+            let needs = crate::connection::step_needs(
+                manifest,
+                step,
+                &sql_text,
+                step_sqls.get(&step.name),
+                &self.names,
+                &defs,
+            );
+            steps.insert(step.name.clone(), needs);
+            defs.record_sql(&sql_text, &self.names);
+        }
+
+        for hook in [
+            manifest.hooks.on_success.as_ref(),
+            manifest.hooks.on_failure.as_ref(),
+            manifest.hooks.on_exit.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(sql_file) = hook.sql_file()
+                && let Ok(sql_text) = std::fs::read_to_string(dir.join(sql_file))
+            {
+                let parsed = crate::introspect::read_sql_with_connections(
+                    &sql_text, "duckdb", None, &catalog,
+                );
+                hook_needs.merge(crate::connection::needed(
+                    &sql_text,
+                    Some(&parsed),
+                    &self.names,
+                    &defs,
+                ));
+            }
+        }
+
+        PlannedConnectionNeeds {
+            steps,
+            hooks: hook_needs,
+        }
+    }
+
+    /// Check credentials and extensions for every connection in `run_needs` before step 1,
+    /// refusing cleanly when a due step or hook needs an unavailable connection.
+    fn preflight(
+        &mut self,
+        manifest: &Manifest,
+        run_needs: &crate::connection::Needs,
+        engine: &dyn Engine,
+        extensions: &mut ExtensionRecheck,
+    ) -> Result<()> {
+        use crate::connection::{PreludeMode, PreludeOptions, prelude_for};
+        if !self.has_connections() || run_needs.is_empty() {
+            return Ok(());
         }
         let statically_linked = extensions.statically_linked(engine).clone();
-        let lookup = resolver.connection_env_map();
-        let prelude = connection_prelude(
+        let prelude = prelude_for(
             manifest,
-            dir,
-            &lookup,
+            run_needs,
+            &self.dir,
+            &self.lookup,
             &PreludeOptions {
                 mode: PreludeMode::Strict,
                 force_read_only: false,
@@ -598,28 +756,104 @@ impl ConnectionSession {
                 installed_extensions: None,
             },
         )?;
-        let (pinned, warnings) = crate::engine::check_connection_extensions(
-            &prelude.required_extensions,
-            engine_version,
-            &manifest.extensions,
-            engine,
-        )?;
-        for warning in &warnings {
-            terminal::eprintln_warning(warning);
+        self.check_extensions(manifest, &prelude, engine, extensions)
+    }
+
+    /// Build the filtered connection prelude for one SQL step, check, measure, or hook.
+    fn for_step_sql(
+        &mut self,
+        manifest: &Manifest,
+        step: &crate::manifest::Step,
+        sql_path: &Path,
+        is_hook: bool,
+        engine: &dyn Engine,
+        extensions: &mut ExtensionRecheck,
+    ) -> Result<StepConnectionPrelude> {
+        use crate::connection::{PreludeMode, PreludeOptions, prelude_for};
+        if !self.has_connections() {
+            return Ok(StepConnectionPrelude::default());
         }
-        extensions.add_connection_extensions(pinned, &warnings);
+        let Ok(sql_text) = std::fs::read_to_string(sql_path) else {
+            return Ok(StepConnectionPrelude::default());
+        };
+        let catalog = crate::connection::connection_catalog(manifest);
+        let needs = if is_hook {
+            let parsed =
+                crate::introspect::read_sql_with_connections(&sql_text, "duckdb", None, &catalog);
+            crate::connection::needed(&sql_text, Some(&parsed), &self.names, &self.definitions)
+        } else {
+            let parsed =
+                crate::asset::read_step_sql(manifest, step, &sql_text, None, &catalog).ok();
+            crate::connection::step_needs(
+                manifest,
+                step,
+                &sql_text,
+                parsed.as_ref(),
+                &self.names,
+                &self.definitions,
+            )
+        };
+        if needs.is_empty() {
+            return Ok(StepConnectionPrelude::default());
+        }
+        let statically_linked = extensions.statically_linked(engine).clone();
+        let prelude = prelude_for(
+            manifest,
+            &needs,
+            &self.dir,
+            &self.lookup,
+            &PreludeOptions {
+                mode: PreludeMode::Strict,
+                force_read_only: false,
+                include_install: true,
+                statically_linked,
+                installed_extensions: None,
+            },
+        )?;
+        self.check_extensions(manifest, &prelude, engine, extensions)?;
         let statements: Vec<&str> = prelude
             .install_statements
             .iter()
             .chain(&prelude.attach_statements)
             .map(String::as_str)
             .collect();
-        Ok(ConnectionSession {
+        Ok(StepConnectionPrelude {
             prelude_sql: (!statements.is_empty()).then(|| statements.join("\n")),
-            secrets: connection_scrub_list(manifest, &lookup, &prelude),
+            secrets: connection_scrub_list(manifest, &self.lookup, &prelude),
             env_vars: prelude.env_vars,
             temp_files: prelude.temp_files,
         })
+    }
+
+    fn check_extensions(
+        &mut self,
+        manifest: &Manifest,
+        prelude: &crate::connection::ConnectionPrelude,
+        engine: &dyn Engine,
+        extensions: &mut ExtensionRecheck,
+    ) -> Result<()> {
+        let unchecked: Vec<_> = prelude
+            .required_extensions
+            .iter()
+            .filter(|req| !self.checked.contains(&req.connection.to_ascii_lowercase()))
+            .cloned()
+            .collect();
+        if !unchecked.is_empty() {
+            let (pinned, warnings) = crate::engine::check_connection_extensions(
+                &unchecked,
+                self.engine_version.as_ref(),
+                &manifest.extensions,
+                engine,
+            )?;
+            for warning in &warnings {
+                terminal::eprintln_warning(warning);
+            }
+            extensions.add_connection_extensions(pinned, &warnings);
+        }
+        for desc in &prelude.descriptors {
+            self.checked.insert(desc.name.to_ascii_lowercase());
+        }
+        Ok(())
     }
 }
 
@@ -1338,7 +1572,7 @@ pub fn run_with_publish(
     )
 }
 
-/// Overrides for a pipeline run (`arc run --input`, plus internal child-run flags).
+/// Overrides for a pipeline run (`arc run --input`, `--read-only`, plus internal child-run flags).
 #[derive(Debug, Clone, Default)]
 pub struct RunOverrides {
     pub inputs: Vec<(String, PathBuf)>,
@@ -1347,6 +1581,8 @@ pub struct RunOverrides {
     pub source_dir: Option<PathBuf>,
     pub db_override: Option<PathBuf>,
     pub forwarded_secret_names: Vec<String>,
+    /// Connection names forced read-only for this run (`arc run --read-only <NAME>`).
+    pub read_only_connections: Vec<String>,
     /// The registry address and version being run, for the run log's
     /// `run.protocol.reference`.
     pub reference: Option<String>,
@@ -1399,6 +1635,14 @@ pub(crate) fn run_with_request(
     } = request;
     let mut manifest = Manifest::load(dir)?;
     manifest.select_target(dir, target)?;
+    for name in &overrides.read_only_connections {
+        let Some(conn) = manifest.connections.get_mut(name) else {
+            return Err(Error::ManifestValidation(format!(
+                "--read-only '{name}': connection '{name}' is not declared under connections:"
+            )));
+        };
+        conn.read_only = Some(true);
+    }
     let publish = !overrides.no_publish && (publish || manifest.publish_required());
 
     // Once the manifest has loaded and its target is chosen, and before the checks below,
@@ -1545,6 +1789,9 @@ pub(crate) fn run_with_request(
             info.version.as_ref(),
         );
         extensions.add_declared_extensions(&declared_outcomes, declared_pinned, &declared_warnings);
+        // Refuse any SQL file naming an internal `__arc_conn_` connection secret outside
+        // `snowflake_query(...)` before any step runs or state is initialised.
+        extensions.refuse_connection_secret_refs(&sql, engine)?;
     }
     let stdout_style = terminal::Style::stdout();
     if manifest.top_level_steps().is_empty() {
@@ -1557,7 +1804,9 @@ pub(crate) fn run_with_request(
     // refuse a file whose tokens could not be read: the run does not read it with arc's own
     // parser instead. A DuckDB 2 that gives no tree at all refuses here too, from the graph's
     // own questions.
-    let asset_graph = AssetGraph::build(&manifest, dir);
+    let built_graph = AssetGraph::build_with_sql(&manifest, dir, None);
+    let asset_graph = built_graph.graph;
+    let step_sqls = built_graph.sql_steps;
     if !asset_graph.unreadable.is_empty() {
         let refusals: Vec<String> = asset_graph.unreadable.iter().map(|u| u.refusal()).collect();
         return Err(Error::SqlReader(refusals.join("\n")));
@@ -1598,20 +1847,9 @@ pub(crate) fn run_with_request(
     if let Some(slot) = scrubber_out.as_mut() {
         **slot = Some(scrubber.clone());
     }
-    // Each connection's non-secret settings, for the steps' config hashes.
+    // Each connection's non-secret settings, for the steps' config hashes and run log.
     let descriptors = connection_descriptors(&manifest, dir);
-    // The connections' session prelude, checked before anything is initialised, so a run
-    // that could not reach one leaves no run behind.
     asset_graph.validate_passthrough_refs(&manifest)?;
-    let session = ConnectionSession::build(
-        &manifest,
-        dir,
-        &secret_resolver,
-        engine,
-        engine_version.as_ref(),
-        &mut extensions,
-    )
-    .map_err(|e| scrubber.scrub_error(e))?;
 
     // Plumbed here for the `run_protocol` operator, which passes `--source-dir` so
     // nested child runs resolve relative paths against their original source directory
@@ -1686,6 +1924,17 @@ pub(crate) fn run_with_request(
     // leaves no run behind.
     crate::block::refuse_unbuilt(&manifest)?;
 
+    // Load any existing views/macros from the Protocol's database BEFORE `state.init()`
+    // opens it read-write, then plan which connections each step and hook needs.
+    let mut session = ConnectionSession::new(
+        &manifest,
+        dir,
+        &db_path,
+        &secret_resolver,
+        engine_version.as_ref(),
+    );
+    let planned_connections = session.plan_needs(&manifest, dir, &step_sqls);
+
     // Initialise the state backend (creates tables if needed).
     state.init()?;
 
@@ -1741,6 +1990,7 @@ pub(crate) fn run_with_request(
         secret_resolver: Some(&secret_resolver),
         resolved_params: &resolved_params,
         packs: &pack_plan,
+        step_needs: Some(&planned_connections.steps),
     })
     .map_err(refuse)?;
 
@@ -1757,10 +2007,23 @@ pub(crate) fn run_with_request(
         staleness.stale.clone()
     };
 
-    // Refuse before step 1 (and before downloading packs or running hooks) if any required
-    // secret for runnable steps, lifecycle hooks, or active connections is missing or empty.
-    crate::secrets::check_missing_secrets(&manifest, &will_run, publish, &secret_resolver)
+    // Validate credentials and extensions only for connections actually needed by due steps
+    // or SQL hooks, before step 1 and before creating any run log file under `build/.arcform/runs`.
+    let run_needs = planned_connections.for_runnable(&will_run);
+    session
+        .preflight(&manifest, &run_needs, engine, &mut extensions)
         .map_err(refuse)?;
+
+    // Refuse before step 1 (and before downloading packs or running hooks) if any required
+    // secret for runnable steps, lifecycle hooks, or needed connections is missing or empty.
+    crate::secrets::check_missing_secrets(
+        &manifest,
+        &will_run,
+        Some(&run_needs),
+        publish,
+        &secret_resolver,
+    )
+    .map_err(refuse)?;
 
     // Every pack a step that will run needs, present and checked before the first step:
     // downloaded where the run may, refused by name where it may not. A step that is
@@ -1818,7 +2081,6 @@ pub(crate) fn run_with_request(
             context: StepContext {
                 manifest: &manifest,
                 engine,
-                session: &session,
                 resolver: &secret_resolver,
                 strip_env: &all_declared_secret_vars,
                 scrubber: &scrubber,
@@ -1827,7 +2089,13 @@ pub(crate) fn run_with_request(
             dir,
             env: &env_map,
         };
-        if let Err(e) = execute_hook("on_init", init_hook, &hook_run, &mut extensions) {
+        if let Err(e) = execute_hook(
+            "on_init",
+            init_hook,
+            &hook_run,
+            &mut session,
+            &mut extensions,
+        ) {
             let e = scrubber.scrub_error(e);
             print_hook_result(
                 stdout_style,
@@ -1889,7 +2157,8 @@ pub(crate) fn run_with_request(
                 all_produced: &all_produced,
                 staleness: &staleness,
                 descriptors: &descriptors,
-                session: &session,
+                step_needs: &planned_connections.steps,
+                session: &mut session,
                 pack_plan: &pack_plan,
                 fetch_cache: fetch_cache.as_ref(),
                 resolved_params: &resolved_params,
@@ -1970,7 +2239,6 @@ pub(crate) fn run_with_request(
                     context: StepContext {
                         manifest: &manifest,
                         engine,
-                        session: &session,
                         resolver: &secret_resolver,
                         strip_env: &all_declared_secret_vars,
                         scrubber: &scrubber,
@@ -1979,8 +2247,13 @@ pub(crate) fn run_with_request(
                     dir,
                     env: &env_map,
                 };
-                if let Err(e) = execute_hook("on_success", success_hook, &hook_run, &mut extensions)
-                {
+                if let Err(e) = execute_hook(
+                    "on_success",
+                    success_hook,
+                    &hook_run,
+                    &mut session,
+                    &mut extensions,
+                ) {
                     let e = scrubber.scrub_error(e);
                     print_hook_result(
                         stdout_style,
@@ -2020,7 +2293,6 @@ pub(crate) fn run_with_request(
                     context: StepContext {
                         manifest: &manifest,
                         engine,
-                        session: &session,
                         resolver: &secret_resolver,
                         strip_env: &all_declared_secret_vars,
                         scrubber: &scrubber,
@@ -2029,9 +2301,13 @@ pub(crate) fn run_with_request(
                     dir,
                     env: &failure_env,
                 };
-                if let Err(hook_err) =
-                    execute_hook("on_failure", failure_hook, &hook_run, &mut extensions)
-                {
+                if let Err(hook_err) = execute_hook(
+                    "on_failure",
+                    failure_hook,
+                    &hook_run,
+                    &mut session,
+                    &mut extensions,
+                ) {
                     let hook_err = scrubber.scrub_error(hook_err);
                     print_hook_result(
                         stdout_style,
@@ -2185,7 +2461,6 @@ pub(crate) fn run_with_request(
             context: StepContext {
                 manifest: &manifest,
                 engine,
-                session: &session,
                 resolver: &secret_resolver,
                 strip_env: &all_declared_secret_vars,
                 scrubber: &scrubber,
@@ -2194,7 +2469,13 @@ pub(crate) fn run_with_request(
             dir,
             env: &exit_env,
         };
-        if let Err(exit_err) = execute_hook("on_exit", exit_hook, &hook_run, &mut extensions) {
+        if let Err(exit_err) = execute_hook(
+            "on_exit",
+            exit_hook,
+            &hook_run,
+            &mut session,
+            &mut extensions,
+        ) {
             let exit_err = scrubber.scrub_error(exit_err);
             print_hook_result(
                 stdout_style,
@@ -2611,30 +2892,34 @@ pub(crate) fn check_secrets(
     let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
     let resolver = crate::secrets::SecretResolver::new(None, dotenv_vars);
 
-    let runnable_steps = if runnable {
-        if force {
-            Some(
-                manifest
-                    .top_level_steps()
-                    .iter()
-                    .map(|s| s.name.clone())
-                    .collect(),
-            )
+    let (runnable_steps, active_connections) = if runnable {
+        let built = AssetGraph::build_with_sql(&manifest, dir, None);
+        let steps: std::collections::HashSet<String> = if force {
+            manifest
+                .top_level_steps()
+                .iter()
+                .map(|s| s.name.clone())
+                .collect()
         } else {
             let packs = PackPlan::build(&manifest)?;
-            let asset_graph = AssetGraph::build(&manifest, dir);
-            let would = would_run_with(&manifest, dir, &asset_graph, &packs, cli_params)?;
+            let would = would_run_with(&manifest, dir, &built.graph, &packs, cli_params)?;
             let mut active = would.stale;
             active.extend(would.undecided);
-            Some(active)
-        }
+            active
+        };
+        let db_path = manifest.db_path(dir).unwrap_or_default();
+        let session = ConnectionSession::new(&manifest, dir, &db_path, &resolver, None);
+        let planned = session.plan_needs(&manifest, dir, &built.sql_steps);
+        let needs = planned.for_runnable(&steps);
+        (Some(steps), Some(needs))
     } else {
-        None
+        (None, None)
     };
 
     crate::secrets::build_secrets_check_report(
         &manifest,
         runnable_steps.as_ref(),
+        active_connections.as_ref(),
         runnable,
         publish,
         &resolver,

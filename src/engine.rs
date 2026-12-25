@@ -928,6 +928,52 @@ fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 /// step, and the step's statements keep their own line numbers (DuckDB counts a
 /// statement's lines from its start). Written at mode 0600, since the prelude holds
 /// secrets; `answer` removes it when the process is done.
+const PRELUDE_ATTACHING_PREFIX: &str = "__arc_attaching:";
+const PRELUDE_DONE_MARKER: &str = "__arc_prelude_done";
+
+/// Extract the unquoted alias `<name>` from a prelude `ATTACH ... AS "<name>"...;` line.
+fn prelude_attach_alias(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with("ATTACH ") {
+        return None;
+    }
+    let after_as = trimmed.split_once(" AS \"")?.1;
+    let mut name = String::new();
+    let mut chars = after_as.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            if chars.peek() == Some(&'"') {
+                chars.next();
+                name.push('"');
+            } else {
+                return (!name.is_empty()).then_some(name);
+            }
+        } else {
+            name.push(c);
+        }
+    }
+    None
+}
+
+/// If `prelude.out` stopped inside an `ATTACH` statement (before [`PRELUDE_DONE_MARKER`]),
+/// return the name of the connection that was being attached.
+fn failing_prelude_connection(answer: &AnswerDir) -> Option<String> {
+    let text = std::fs::read_to_string(answer.path().join("prelude.out")).ok()?;
+    let mut current = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == PRELUDE_DONE_MARKER {
+            return None;
+        }
+        if let Some(name) = trimmed.strip_prefix(PRELUDE_ATTACHING_PREFIX)
+            && !name.is_empty()
+        {
+            current = Some(name.to_string());
+        }
+    }
+    current
+}
+
 fn write_prelude_step(
     answer: &AnswerDir,
     prelude: &str,
@@ -941,12 +987,19 @@ fn write_prelude_step(
     if let Some(path) = redirect {
         text.extend_from_slice(format!(".output '{path}'\n").as_bytes());
     }
-    text.extend_from_slice(prelude.as_bytes());
-    if !prelude.ends_with('\n') {
+    for line in prelude.lines() {
+        if redirect.is_some()
+            && let Some(alias) = prelude_attach_alias(line)
+        {
+            text.extend_from_slice(
+                format!(".print {PRELUDE_ATTACHING_PREFIX}{alias}\n").as_bytes(),
+            );
+        }
+        text.extend_from_slice(line.as_bytes());
         text.push(b'\n');
     }
     if redirect.is_some() {
-        text.extend_from_slice(b".output\n");
+        text.extend_from_slice(format!(".print {PRELUDE_DONE_MARKER}\n.output\n").as_bytes());
     }
     text.extend_from_slice(step_sql);
     let path = answer.path().join("step.sql");
@@ -1690,6 +1743,12 @@ impl Engine for DuckDbEngine {
             if let Some(out) = scrubbed_stdout {
                 out.wait(STDERR_GRACE);
             }
+            let stderr = match answer.as_ref().and_then(failing_prelude_connection) {
+                Some(conn) if !stderr.contains(&conn) => {
+                    format!("connection '{conn}': {stderr}")
+                }
+                _ => stderr,
+            };
             let code = status.code().unwrap_or(1);
             return Err(Error::StepFailed {
                 step: String::new(),

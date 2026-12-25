@@ -125,7 +125,9 @@ fn the_prelude_and_the_step_go_in_one_private_file_with_the_preludes_output_set_
     assert_eq!(
         text,
         format!(
-            ".output '{}'\nCREATE TEMP SECRET s (TYPE postgres, PASSWORD 'p');\nATTACH 'x' AS \"x\";\n.output\nSELECT 1;\n",
+            ".output '{}'\nCREATE TEMP SECRET s (TYPE postgres, PASSWORD 'p');\n\
+             .print __arc_attaching:x\nATTACH 'x' AS \"x\";\n\
+             .print __arc_prelude_done\n.output\nSELECT 1;\n",
             printed.display()
         )
     );

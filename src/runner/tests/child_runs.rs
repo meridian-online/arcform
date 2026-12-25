@@ -1223,6 +1223,7 @@ steps:
         secret_resolver: None,
         resolved_params: &env,
         packs: &PackPlan::default(),
+        step_needs: None,
     })
     .unwrap();
 
@@ -1265,6 +1266,7 @@ steps:
             },
             &[],
             producer,
+            None,
             true,
             None
         )
@@ -1287,6 +1289,7 @@ steps:
             },
             &[],
             producer,
+            None,
             true,
             None
         )

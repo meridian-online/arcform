@@ -281,6 +281,11 @@ pub enum Commands {
         #[arg(long = "forwarded-secret", hide = true, value_name = "NAME")]
         forwarded_secrets: Vec<String>,
 
+        /// Attach the named connection read-only for this run, overriding its `read_only:`
+        /// setting in arcform.yaml (repeatable).
+        #[arg(long = "read-only", value_name = "NAME")]
+        read_only: Vec<String>,
+
         /// Record that this is the published Protocol at NAMESPACE/NAME@COMMIT, the commit in
         /// full: the run log keeps it as `run.protocol.reference`. arc fetches nothing and
         /// takes the caller's word for it; `arc registry run` records its own.
@@ -2822,6 +2827,7 @@ fn dispatch_inner(
             secrets_stdin,
             secrets_file,
             forwarded_secrets,
+            read_only,
             protocol_ref,
         } => {
             if preflight_assets {
@@ -2859,6 +2865,7 @@ fn dispatch_inner(
                     source_dir,
                     db_override: db,
                     forwarded_secret_names: forwarded_secrets,
+                    read_only_connections: read_only,
                     reference: protocol_ref,
                 };
                 run_pipeline_with_scrubber(

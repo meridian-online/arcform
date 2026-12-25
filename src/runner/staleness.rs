@@ -94,6 +94,9 @@ pub(super) struct StalenessInputs<'a> {
     pub(super) secret_resolver: Option<&'a crate::secrets::SecretResolver>,
     pub(super) resolved_params: &'a HashMap<String, String>,
     pub(super) packs: &'a PackPlan,
+    /// Per-step needed connections (from SQL words, views, macros, or `All` when unread),
+    /// folded into SQL config hashes and remote-connection staleness when present.
+    pub(super) step_needs: Option<&'a HashMap<String, crate::connection::Needs>>,
 }
 
 /// Determine which steps are stale and need to execute.
@@ -149,6 +152,7 @@ pub(super) fn compute_staleness(inputs: &StalenessInputs) -> Result<Staleness> {
         secret_resolver,
         resolved_params,
         packs,
+        step_needs,
     } = inputs;
     let ProtocolAssets {
         manifest,
@@ -224,6 +228,7 @@ pub(super) fn compute_staleness(inputs: &StalenessInputs) -> Result<Staleness> {
             &protocol,
             &descriptors,
             step,
+            step_needs.and_then(|map| map.get(&step.name)),
             env.is_some(),
             Some(&mut op_config_hashes),
         )?;
@@ -568,6 +573,7 @@ pub(super) fn would_run_with(
         secret_resolver: None,
         resolved_params: &available_params,
         packs,
+        step_needs: None,
     })?;
     Ok(WouldRun {
         stale: staleness.stale,
@@ -1019,18 +1025,26 @@ pub(super) fn connection_descriptors(
     .unwrap_or_default()
 }
 
-/// The connections `step` reaches: the one its query runs on, and each whose tables or
-/// database file its SQL names, in `descriptors` order.
+/// The connections `step` reaches: the one its query runs on, each whose tables or
+/// database file its SQL names, and any connection named by `needs` (for example through a
+/// view, macro, `USE`, or dynamic SQL), in `descriptors` order.
 pub(super) fn step_connections<'a>(
     manifest: &Manifest,
     step: &crate::manifest::Step,
     assets: Option<&StepAssets>,
     descriptors: &'a [crate::connection::ConnectionDescriptor],
+    needs: Option<&crate::connection::Needs>,
 ) -> Vec<&'a crate::connection::ConnectionDescriptor> {
     use crate::connection::ConnectionAssetTarget;
+    if matches!(needs, Some(crate::connection::Needs::All)) {
+        return descriptors.iter().collect();
+    }
     let mut names = std::collections::BTreeSet::new();
     if let Some((alias, _)) = crate::connection::resolved_step_connection(manifest, step) {
         names.insert(alias.to_ascii_lowercase());
+    }
+    if let Some(crate::connection::Needs::Only(extra)) = needs {
+        names.extend(extra.iter().cloned());
     }
     if let Some(assets) = assets {
         for (alias, target) in crate::connection::connection_catalog(manifest) {
@@ -1060,6 +1074,7 @@ pub(super) fn step_connections<'a>(
 /// differs, on purpose, from the run record's `sql.sql_hash`: the record's is the file's
 /// bytes alone, which says what SQL ran; this one also says where it ran, which is what
 /// decides whether the step must run again.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn sql_config_hash(
     manifest: &Manifest,
     step: &crate::manifest::Step,
@@ -1067,7 +1082,18 @@ pub(super) fn sql_config_hash(
     assets: Option<&StepAssets>,
     descriptors: &[crate::connection::ConnectionDescriptor],
 ) -> String {
-    let used = step_connections(manifest, step, assets, descriptors);
+    sql_config_hash_with_needs(manifest, step, content, assets, descriptors, None)
+}
+
+pub(super) fn sql_config_hash_with_needs(
+    manifest: &Manifest,
+    step: &crate::manifest::Step,
+    content: &[u8],
+    assets: Option<&StepAssets>,
+    descriptors: &[crate::connection::ConnectionDescriptor],
+    needs: Option<&crate::connection::Needs>,
+) -> String {
+    let used = step_connections(manifest, step, assets, descriptors, needs);
     if used.is_empty() && step.secrets.is_empty() {
         return state::content_hash(content);
     }
@@ -1157,6 +1183,7 @@ pub(super) fn is_hash_stale(
     protocol: &ProtocolAssets,
     descriptors: &[crate::connection::ConnectionDescriptor],
     step: &crate::manifest::Step,
+    needs: Option<&crate::connection::Needs>,
     allow_network: bool,
     op_config_hashes: Option<&mut std::collections::BTreeMap<String, Option<String>>>,
 ) -> Result<HashCheck> {
@@ -1213,12 +1240,13 @@ pub(super) fn is_hash_stale(
                         path: sql_path.clone(),
                         source: e,
                     })?;
-                    sql_config_hash(
+                    sql_config_hash_with_needs(
                         manifest,
                         step,
                         &content,
                         asset_graph.steps.get(&step.name),
                         descriptors,
+                        needs,
                     ) != prior_state.sql_hash
                 } else {
                     true // File missing — will error during execution.
@@ -1227,7 +1255,16 @@ pub(super) fn is_hash_stale(
                 false // Neither sql:, op: nor command: — validation rejects this.
             };
 
-            if config_stale || reaches_remote_connection(asset_graph.steps.get(&step.name)) {
+            let needs_remote = needs.is_some_and(|n| {
+                let catalog = crate::connection::connection_catalog(manifest);
+                catalog.iter().any(|(alias, target)| {
+                    *target == crate::connection::ConnectionAssetTarget::Remote && n.includes(alias)
+                })
+            });
+            if config_stale
+                || reaches_remote_connection(asset_graph.steps.get(&step.name))
+                || needs_remote
+            {
                 return Ok(HashCheck::Stale);
             }
 

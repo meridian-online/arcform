@@ -1678,6 +1678,105 @@ pub(crate) fn check_extension_installs_with_secrets(
     })
 }
 
+/// Prefix of the temporary DuckDB secrets `connection_prelude` creates for attached
+/// connections. Step SQL may only name one as the second argument of `snowflake_query(...)`.
+const CONN_SECRET_PREFIX: &str = "__arc_conn_";
+
+/// Every token in `tokens` that names an internal `__arc_conn_` connection secret outside
+/// `snowflake_query(<expr>, '__arc_conn_<name>')`, each with its 1-based line number.
+pub(crate) fn scan_connection_secret_refs(tokens: &FileTokens) -> Vec<(String, usize)> {
+    let mut found = Vec::new();
+    for batch in &tokens.batches {
+        let toks = to_tok(batch.text.as_bytes(), &batch.tokens);
+        for (k, (tok, line)) in toks.iter().enumerate() {
+            match tok {
+                Tok::Word { text, .. }
+                    if text.to_ascii_lowercase().contains(CONN_SECRET_PREFIX) =>
+                {
+                    found.push((text.clone(), *line));
+                }
+                Tok::Str { text, raw }
+                    if text.to_ascii_lowercase().contains(CONN_SECRET_PREFIX)
+                        || raw.to_ascii_lowercase().contains(CONN_SECRET_PREFIX) =>
+                {
+                    if !is_snowflake_query_secret_arg(&toks, k, text, raw) {
+                        found.push((text.clone(), *line));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// Whether `toks[k]` is a plain `'__arc_conn_<name>'` string literal appearing as the exact
+/// second argument of `snowflake_query(<expr>, '__arc_conn_<name>')`.
+fn is_snowflake_query_secret_arg(toks: &[(Tok, usize)], k: usize, text: &str, raw: &str) -> bool {
+    if text != raw {
+        return false;
+    }
+    let Some(suffix) = text
+        .get(..CONN_SECRET_PREFIX.len())
+        .filter(|head| head.eq_ignore_ascii_case(CONN_SECRET_PREFIX))
+        .map(|_| &text[CONN_SECRET_PREFIX.len()..])
+    else {
+        return false;
+    };
+    if suffix.is_empty()
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+    if !matches!(toks.get(k + 1), Some((Tok::Other(')'), _))) {
+        return false;
+    }
+    if k < 4 || !matches!(toks.get(k - 1), Some((Tok::Other(','), _))) {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut open = None;
+    for j in (0..k - 1).rev() {
+        match toks[j].0 {
+            Tok::Other(')') => depth += 1,
+            Tok::Other('(') => {
+                if depth == 0 {
+                    open = Some(j);
+                    break;
+                }
+                depth -= 1;
+            }
+            Tok::Other(',') if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    let Some(open) = open else {
+        return false;
+    };
+    // Require a non-empty first argument and `snowflake_query` immediately before `(`.
+    open + 1 < k - 1
+        && open >= 1
+        && matches!(
+            &toks[open - 1].0,
+            Tok::Word { text, .. } if text.eq_ignore_ascii_case("snowflake_query")
+        )
+}
+
+fn connection_secret_refusals(source: &ProtocolSql, tokens: &FileTokens) -> Vec<String> {
+    scan_connection_secret_refs(tokens)
+        .into_iter()
+        .map(|(_, line)| {
+            format!(
+                "{} ({}, line {line}) names an internal connection secret (`__arc_conn_*`); \
+                 a step's SQL cannot use a connection's credential directly",
+                source.place, source.file
+            )
+        })
+        .collect()
+}
+
 /// The refusal of the SQL file `source` runs when DuckDB gave no tokens for it, or tokens arc
 /// cannot read.
 fn not_read(source: &ProtocolSql, refusal: Refusal) -> Error {
@@ -2221,16 +2320,46 @@ impl ExtensionRecheck {
         Ok((warnings, prepared))
     }
 
+    /// Refuse any SQL file in `sql` that names an internal `__arc_conn_` connection secret
+    /// outside `snowflake_query(...)`, reusing the already-cached tokens from preflight.
+    pub(crate) fn refuse_connection_secret_refs(
+        &mut self,
+        sql: &[ProtocolSql],
+        engine: &dyn Engine,
+    ) -> Result<()> {
+        let mut refusals = Vec::new();
+        for source in sql {
+            let Ok(bytes) = std::fs::read(&source.path) else {
+                continue;
+            };
+            let file_tokens = self
+                .tokens
+                .get(&bytes, |file| engine.tokenize(file))
+                .map_err(|refusal| not_read(source, refusal))?;
+            refusals.extend(connection_secret_refusals(source, file_tokens));
+        }
+        if !refusals.is_empty() {
+            return Err(Error::SqlReader(refusals.join("\n")));
+        }
+        Ok(())
+    }
+
     fn check_bytes(
         &mut self,
         engine: &dyn Engine,
         source: &ProtocolSql,
         bytes: &[u8],
     ) -> Result<Vec<String>> {
-        let found = match self.tokens.get(bytes, |file| engine.tokenize(file)) {
-            Ok(file_tokens) => check_file(source, file_tokens),
+        let (found, secret_refusals) = match self.tokens.get(bytes, |file| engine.tokenize(file)) {
+            Ok(file_tokens) => (
+                check_file(source, file_tokens),
+                connection_secret_refusals(source, file_tokens),
+            ),
             Err(refusal) => return Err(not_read(source, refusal)),
         };
+        if !secret_refusals.is_empty() {
+            return Err(Error::SqlReader(secret_refusals.join("\n")));
+        }
         if !found.refusals.is_empty() {
             return Err(Error::ExtensionRefusedBeforeItRan {
                 place: source.place.clone(),
@@ -2268,5 +2397,127 @@ impl ExtensionRecheck {
         add_new(&mut self.recorded, found.recorded);
         self.pinned.extend(pinned);
         Ok(warnings)
+    }
+}
+
+#[cfg(test)]
+mod connection_secret_tests {
+    use super::*;
+
+    fn w(text: &str) -> (Tok, usize) {
+        (
+            Tok::Word {
+                text: text.to_string(),
+                quoted: false,
+            },
+            1,
+        )
+    }
+
+    fn s(text: &str) -> (Tok, usize) {
+        (
+            Tok::Str {
+                text: text.to_string(),
+                raw: text.to_string(),
+            },
+            1,
+        )
+    }
+
+    fn o(c: char) -> (Tok, usize) {
+        (Tok::Other(c), 1)
+    }
+
+    #[test]
+    fn snowflake_query_second_arg_is_allowed_and_other_positions_refused() {
+        let allowed = [
+            w("SELECT"),
+            o('*'),
+            w("FROM"),
+            w("snowflake_query"),
+            o('('),
+            s("SELECT 1"),
+            o(','),
+            s("__arc_conn_sf"),
+            o(')'),
+        ];
+        assert!(is_snowflake_query_secret_arg(
+            &allowed,
+            7,
+            "__arc_conn_sf",
+            "__arc_conn_sf"
+        ));
+
+        // First argument is refused even inside `snowflake_query`.
+        let first_arg = [
+            w("snowflake_query"),
+            o('('),
+            s("__arc_conn_sf"),
+            o(','),
+            s("SELECT 1"),
+            o(')'),
+        ];
+        assert!(!is_snowflake_query_secret_arg(
+            &first_arg,
+            2,
+            "__arc_conn_sf",
+            "__arc_conn_sf"
+        ));
+
+        // Other functions (`postgres_query`, `ATTACH`) are refused.
+        let pg = [
+            w("postgres_query"),
+            o('('),
+            s("SELECT 1"),
+            o(','),
+            s("__arc_conn_pg"),
+            o(')'),
+        ];
+        assert!(!is_snowflake_query_secret_arg(
+            &pg,
+            4,
+            "__arc_conn_pg",
+            "__arc_conn_pg"
+        ));
+
+        // A third argument is refused.
+        let three_args = [
+            w("snowflake_query"),
+            o('('),
+            s("SELECT 1"),
+            o(','),
+            s("other"),
+            o(','),
+            s("__arc_conn_sf"),
+            o(')'),
+        ];
+        assert!(!is_snowflake_query_secret_arg(
+            &three_args,
+            6,
+            "__arc_conn_sf",
+            "__arc_conn_sf"
+        ));
+
+        // Escaped strings (`text != raw`) or strings holding extra SQL are refused.
+        let extra = [
+            w("snowflake_query"),
+            o('('),
+            s("SELECT 1"),
+            o(','),
+            s("__arc_conn_sf; DROP TABLE x"),
+            o(')'),
+        ];
+        assert!(!is_snowflake_query_secret_arg(
+            &extra,
+            4,
+            "__arc_conn_sf; DROP TABLE x",
+            "__arc_conn_sf; DROP TABLE x"
+        ));
+        assert!(!is_snowflake_query_secret_arg(
+            &allowed,
+            7,
+            "__arc_conn_sf",
+            "__arc_conn_\\x73f"
+        ));
     }
 }
