@@ -572,9 +572,12 @@ fn a_step_the_batches_cannot_place_is_still_read_and_has_no_ranges() {
 
 #[test]
 fn lexical_ranges_are_dropped_when_the_cut_counts_statements_differently() {
-    assert_eq!(lexical_ranges("SELECT 1; SELECT 2;", 3, true), [None; 3]);
     assert_eq!(
-        lexical_ranges("SELECT 1; SELECT 2;", 2, true),
+        lexical_ranges("SELECT 1; SELECT 2;", 3, true, CommentRules::DUCKDB),
+        [None; 3]
+    );
+    assert_eq!(
+        lexical_ranges("SELECT 1; SELECT 2;", 2, true, CommentRules::DUCKDB),
         [Some((0, 9)), Some((10, 19))]
     );
 }
@@ -2094,6 +2097,36 @@ fn byte_ranges_read_strings_names_and_comments_as_duckdb_does() {
     }
 }
 
+// Byte ranges: comments end where the engine that runs the SQL ends them.
+#[test]
+fn byte_ranges_end_comments_as_the_engine_does() {
+    let nested = "SELECT 1 /* a /* b */ ; */";
+    let cr = "SELECT 1 -- a\r; SELECT 2";
+    for (engine, in_nested, in_cr) in [
+        ("duckdb", 1, 2),
+        ("postgres", 1, 2),
+        ("mysql", 2, 1),
+        ("bigquery", 2, 1),
+        ("snowflake", 2, 1),
+        ("sqlite", 2, 1),
+    ] {
+        let rules = CommentRules::of(dialect_for_engine(engine).as_ref());
+        assert_eq!(cut_statements(nested, rules).len(), in_nested, "{engine}");
+        assert_eq!(cut_statements(cr, rules).len(), in_cr, "{engine}");
+    }
+}
+
+// Byte ranges: a `;` with no code before it is no statement.
+#[test]
+fn byte_ranges_skip_empty_statements() {
+    let sql = ";SELECT 1;; /* a */ ; -- b\n; SELECT 2 ;";
+    let texts: Vec<&str> = statement_byte_ranges(sql)
+        .into_iter()
+        .map(|(start, end)| &sql[start..end])
+        .collect();
+    assert_eq!(texts, ["SELECT 1;", "SELECT 2 ;"]);
+}
+
 // Byte ranges: a `;` inside a dollar-quoted body does not split.
 #[test]
 fn byte_ranges_ignore_semicolons_in_dollar_quotes() {
@@ -2879,6 +2912,17 @@ fn a_query_on_a_connection_reads_that_connections_tables() {
         local.through_connections["data/crm.sqlite"],
         set(&["local_crm.customers"])
     );
+}
+
+// A query on a connection is placed in its file by that engine's own comment rules.
+#[test]
+fn a_query_on_a_connection_is_placed_after_a_comment_holding_an_opener() {
+    let sql = ";/* from data/*.csv */ SELECT count(*) FROM orders";
+    for engine in ["mysql", "bigquery", "snowflake"] {
+        let step =
+            read_sql_on_connection(sql, engine, "shop", &ConnectionAssetTarget::Remote, None);
+        assert_eq!(step.byte_ranges, [Some((23, sql.len()))], "{engine}");
+    }
 }
 
 // A passthrough function's connection is named by its position: the first argument,
