@@ -158,8 +158,20 @@ mod embed {
     const LONGEST: u32 = 8;
 
     pub(super) fn run(cfg: &ImageEmbedConfig, ctx: &OpContext) -> Result<StepOutput> {
+        // Loading the model counts towards the step's time, but cannot be interrupted.
         let started = Instant::now();
+        let out_of_time = || ctx.timeout.is_some_and(|limit| started.elapsed() >= limit);
+        let timeout = || Error::StepTimeout {
+            step: ctx.step_name.to_string(),
+        };
+        if out_of_time() {
+            return Err(timeout());
+        }
         let model = Model::load(&ctx.pack(CLIP_PACK)?.data_dir.join(CLIP_MODEL_FILE))?;
+        // An empty table has no row to check the time at.
+        if out_of_time() {
+            return Err(timeout());
+        }
         let mut timed_out = false;
         let mut skipped: Vec<String> = Vec::new();
         let written = rewrite_column(
@@ -182,7 +194,7 @@ mod embed {
             },
             TargetColumnType::FloatList,
             |row, cell| {
-                if ctx.timeout.is_some_and(|limit| started.elapsed() >= limit) {
+                if out_of_time() {
                     timed_out = true;
                     return Err("timed out".to_string());
                 }
@@ -207,9 +219,7 @@ mod embed {
             },
         );
         if timed_out {
-            return Err(Error::StepTimeout {
-                step: ctx.step_name.to_string(),
-            });
+            return Err(timeout());
         }
         let rows = written?;
         let stderr = match skipped.first() {
@@ -326,6 +336,50 @@ mod embed {
             let dir = Path::new("/protocol");
             assert_eq!(locate(dir, "img/a.png"), Path::new("/protocol/img/a.png"));
             assert_eq!(locate(dir, "/photos/a.png"), Path::new("/photos/a.png"));
+        }
+
+        /// The step is given no model, so reaching for it fails in another way.
+        #[test]
+        fn a_step_with_no_time_left_stops_before_it_loads_the_model() {
+            use crate::operator::{Operator, image_embed::ImageEmbed};
+            let dir = tempfile::tempdir().unwrap();
+            let env = std::collections::HashMap::new();
+            let forwarded = std::sync::Mutex::new(Vec::new());
+            let mut ctx = OpContext {
+                dir: dir.path(),
+                db_path: dir.path(),
+                env: &env,
+                dotenv: crate::operator::no_dotenv(),
+                timeout: Some(std::time::Duration::ZERO),
+                cache: None,
+                packs: std::collections::HashMap::new(),
+                step_name: "photo_vectors",
+                source_dir: dir.path(),
+                force: false,
+                publish: false,
+                no_publish: false,
+                offline: false,
+                assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+                forwarded_secrets: &forwarded,
+                secrets: crate::operator::ResolvedStepSecrets::empty(),
+                strip_env: crate::operator::no_strip_env(),
+                scrubber: crate::operator::no_scrubber(),
+                parent_inputs: crate::operator::no_parent_inputs(),
+            };
+            let with = serde_yaml::from_str("{ input: a, output: b, column: c }").unwrap();
+            let stopped = ImageEmbed.run(&with, &ctx).err();
+            assert!(
+                matches!(&stopped, Some(Error::StepTimeout { step }) if step == "photo_vectors"),
+                "{stopped:?}"
+            );
+
+            // With no limit the step goes on to ask for the model this context lacks.
+            ctx.timeout = None;
+            let stopped = ImageEmbed.run(&with, &ctx).err();
+            assert!(
+                stopped.is_some() && !matches!(&stopped, Some(Error::StepTimeout { .. })),
+                "{stopped:?}"
+            );
         }
 
         /// A photo is stored as its sensor read it, with a note of which way up it was

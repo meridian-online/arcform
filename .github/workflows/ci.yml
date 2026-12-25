@@ -265,9 +265,8 @@ jobs:
       # Stage finetype's DuckDB extension at FINETYPE_EXT_VERSION. Without it the
       # `finetype_validate` tests, the ones that drive a real refusal and read the
       # message it hands the operator, return early and report as `ok`, which is
-      # indistinguishable from having run. This is one ~14 MB release asset, not a
-      # second repo's build, so it belongs on the routine gate rather than in a
-      # scheduled workflow the way `subtoken` does.
+      # indistinguishable from having run. This is one ~14 MB release asset, so
+      # it belongs on the routine gate.
       #
       # The checksum makes a moved or missing asset a red step here, the LOAD makes
       # one built for another DuckDB a red step rather than a test failure, and
