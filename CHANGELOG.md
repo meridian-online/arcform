@@ -114,7 +114,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Fixed
 
-- **A run refused before its first step no longer stays in the run state without an outcome.** A `tool:` precondition that finds no tool, or any other failure to work out which steps to run, now finishes the run as `error`. Steps in the wrong order, and two `produces:` or `depends_on:` names that differ only by case, are refused before arc stores a run or creates the Protocol's database.
+- **A run refused before its first step no longer stays in the run state without an outcome.** A `tool:` precondition that finds no tool, or any other failure to work out which steps to run, now finishes the run as `error`. Steps in the wrong order, and file names whose case the Protocol does not settle (two `produces:` spellings, or two `depends_on:` spellings of a file no step produces), are refused before arc stores a run or sets up its run state.
 - **`http_fetch@1` downloads again when the step's `url` or `headers` change.** It sent the old file's tag and date to the new address, so a server that answered "not changed" left the old file in place.
 - **`http_fetch@1` fails on a redirect that names no address.** It saved the redirect's own page over the file and reported success.
 - **`modified_after` counts from when a fetch last asked its source.** Once the period had passed and the source answered that nothing had changed, the file's date stayed old, so each later run asked again.
