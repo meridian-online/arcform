@@ -50,6 +50,7 @@ fn a_protocol_with_no_connection_gets_no_prelude_anywhere() {
         assert!(vars.is_empty() && files.is_empty());
         assert!(env.keys().all(|k| k.starts_with("ARC_")), "{env:?}");
     }
+    assert_eq!(*engine.statically_linked_asks.borrow(), 0);
 }
 
 /// A Protocol with a Postgres connection `app_db`, its credentials in `.env`, and a step
@@ -791,5 +792,149 @@ fn separate_steps_can_use_distinct_motherduck_tokens() {
     assert_eq!(
         tokens,
         vec![Some("token_alpha_1234"), Some("token_beta_5678")]
+    );
+}
+
+// A check or measure step with `connection:` attaches that connection in its prelude even
+// when the SQL file itself does not spell the connection's name.
+#[test]
+fn check_and_measure_steps_with_connection_attach_only_that_connection() {
+    for kind in [
+        "check: named.sql\n    risk: a customer has no name",
+        "measure: named.sql",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            &format!(
+                "name: t\ndb: main.duckdb\nconnections:\n  crm:\n    type: sqlite\n    \
+                 path: crm.sqlite\n  unused:\n    type: sqlite\n    path: unused.sqlite\n\
+                 steps:\n  - name: named\n    {kind}\n    connection: crm\n"
+            ),
+            &[
+                ("named.sql", "SELECT * FROM customers\n"),
+                ("crm.sqlite", ""),
+                ("unused.sqlite", ""),
+            ],
+        );
+        let engine = MockEngine::new();
+        // The mock hands back no answer, so the check/measure fails after recording its call.
+        run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+        let calls = engine.calls.borrow();
+        let Some(MockCall::Sql {
+            prelude: Some(prelude),
+            ..
+        }) = calls.iter().find(|c| matches!(c, MockCall::Sql { .. }))
+        else {
+            panic!("expected a SQL call with a prelude for {kind}: {calls:?}");
+        };
+        assert!(prelude.contains("AS \"crm\""), "{kind}: {prelude}");
+        assert!(!prelude.contains("AS \"unused\""), "{kind}: {prelude}");
+    }
+}
+
+// SQL hooks attach only the connections they name, attach none when naming none, and fall
+// back to all connections when dynamic SQL prevents full analysis.
+#[test]
+fn sql_hooks_attach_only_needed_connections_and_fall_back_on_dynamic_sql() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nconnections:\n  side:\n    type: sqlite\n    path: side.sqlite\n  \
+         unused:\n    type: sqlite\n    path: unused.sqlite\n\
+         hooks:\n  on_init:\n    name: hook_side\n    sql: hook_side.sql\n  \
+         on_success:\n    name: hook_dyn\n    sql: hook_dyn.sql\n  \
+         on_exit:\n    name: hook_local\n    sql: hook_local.sql\n\
+         steps:\n  - name: s\n    sql: s.sql\n",
+        &[
+            (
+                "hook_side.sql",
+                "CREATE OR REPLACE TABLE side.x AS SELECT 1;",
+            ),
+            ("hook_dyn.sql", "FROM main.query(getvariable('q'));"),
+            ("hook_local.sql", "SELECT 1;"),
+            ("s.sql", "SELECT 1;"),
+            ("side.sqlite", ""),
+            ("unused.sqlite", ""),
+        ],
+    );
+    let engine = MockEngine::new();
+    run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
+    let calls = engine.calls.borrow();
+    let preludes: Vec<Option<&str>> = calls
+        .iter()
+        .filter_map(|c| match c {
+            MockCall::Sql { prelude, .. } => Some(prelude.as_deref()),
+            _ => None,
+        })
+        .collect();
+    // Order: on_init (side only), step s (none), on_success (dynamic -> both), on_exit (none).
+    assert_eq!(preludes.len(), 4, "{preludes:?}");
+    let before = preludes[0].expect("on_init attaches side");
+    assert!(before.contains("AS \"side\""), "{before}");
+    assert!(!before.contains("AS \"unused\""), "{before}");
+    assert_eq!(preludes[1], None);
+    let after = preludes[2].expect("on_success dynamic SQL attaches all connections");
+    assert!(after.contains("AS \"side\""), "{after}");
+    assert!(after.contains("AS \"unused\""), "{after}");
+    assert_eq!(preludes[3], None);
+}
+
+// If a step or SQL hook is rewritten mid-run to name a connection whose credential is
+// unset, its strict prelude failure stops the run rather than continuing with no prelude.
+#[test]
+fn mid_run_rewrite_to_unset_connection_fails_step_and_hook() {
+    // 1) Step 1 rewrites step 2's SQL to name `side`.
+    let dir = tempfile::tempdir().unwrap();
+    let target_step = dir.path().join("s2.sql");
+    setup_project(
+        dir.path(),
+        "name: t\nconnections:\n  side:\n    type: postgres\n    host: db.internal\n    \
+         credentials:\n      password: ARC_TEST_UNSET_STEP_PW\n\
+         steps:\n  - name: s1\n    command: echo rewrite\n  \
+         - name: s2\n    sql: s2.sql\n",
+        &[("s2.sql", "SELECT 1;")],
+    );
+    let engine = MockEngine::new();
+    let path_for_step = target_step.clone();
+    *engine.on_command.borrow_mut() = Some(Box::new(move |_| {
+        std::fs::write(
+            &path_for_step,
+            "CREATE OR REPLACE TABLE side.x AS SELECT 1;",
+        )
+        .unwrap();
+    }));
+    let err = run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+    assert!(
+        err.to_string().contains("ARC_TEST_UNSET_STEP_PW"),
+        "expected missing credential error for step, got: {err}"
+    );
+
+    // 2) Step 1 rewrites `on_success` hook SQL to name `side`. `on_success` is non-fatal,
+    // so the run finishes, but the hook must fail before executing its SQL.
+    let dir2 = tempfile::tempdir().unwrap();
+    let target_hook = dir2.path().join("after.sql");
+    setup_project(
+        dir2.path(),
+        "name: t\nconnections:\n  side:\n    type: postgres\n    host: db.internal\n    \
+         credentials:\n      password: ARC_TEST_UNSET_HOOK_PW\n\
+         hooks:\n  on_success:\n    name: after\n    sql: after.sql\n\
+         steps:\n  - name: s1\n    command: echo rewrite\n",
+        &[("after.sql", "SELECT 1;")],
+    );
+    let engine2 = MockEngine::new();
+    let path_for_hook = target_hook.clone();
+    *engine2.on_command.borrow_mut() = Some(Box::new(move |_| {
+        std::fs::write(
+            &path_for_hook,
+            "CREATE OR REPLACE TABLE side.x AS SELECT 1;",
+        )
+        .unwrap();
+    }));
+    run(dir2.path(), &engine2, &MockStateBackend::new(), false).unwrap();
+    assert_eq!(
+        sql_runs(&engine2),
+        0,
+        "hook with unset credential must fail before running SQL"
     );
 }

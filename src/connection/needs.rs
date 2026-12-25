@@ -255,7 +255,7 @@ pub(crate) fn step_needs(
                 // `read_sql_on_connection` omits `unread_table_functions`, so scan the
                 // DuckDB-executed query text directly for `query(...)` /
                 // `json_execute_serialized_sql(...)` calls too.
-                if body_calls_dynamic_sql(&strip_sql_comments(sql)) {
+                if body_calls_dynamic_sql(sql) {
                     return Needs::All;
                 }
                 needed(sql, assets, names, defs)
@@ -347,11 +347,11 @@ fn extract_body_refs(
     known_defs: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     let mut refs = BTreeSet::new();
-    let stripped = strip_sql_comments(body);
-    if body_calls_dynamic_sql(&stripped) {
+    if body_calls_dynamic_sql(body) {
         refs.insert(DYNAMIC_SENTINEL.to_string());
         return refs;
     }
+    let stripped = strip_sql_comments(body);
     for word in words_of(&stripped) {
         if word == self_name {
             continue;
@@ -385,10 +385,10 @@ fn unquote_ident(piece: &str, quote: u8) -> String {
     body.replace(&doubled, &q.to_string())
 }
 
-/// Whether a comment-stripped view or macro body calls `query(` or
-/// `json_execute_serialized_sql(`.
-fn body_calls_dynamic_sql(stripped: &str) -> bool {
-    let bytes = stripped.as_bytes();
+/// Whether SQL text calls `query(` or `json_execute_serialized_sql(`, ignoring SQL
+/// comments and string literals.
+fn body_calls_dynamic_sql(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let (end, is_comment) = next_piece(bytes, i);
@@ -398,7 +398,7 @@ fn body_calls_dynamic_sql(stripped: &str) -> bool {
         }
         match bytes[i] {
             quote @ (b'"' | b'`') => {
-                let ident = unquote_ident(&stripped[i..end], quote);
+                let ident = unquote_ident(&sql[i..end], quote);
                 if is_dynamic_fn(&ident) && next_non_ws_is(bytes, end, b'(') {
                     return true;
                 }
@@ -409,7 +409,7 @@ fn body_calls_dynamic_sql(stripped: &str) -> bool {
                 let is_escape_str =
                     end - i >= 2 && bytes[i].eq_ignore_ascii_case(&b'e') && bytes[i + 1] == b'\'';
                 if !is_escape_str {
-                    let ident = &stripped[i..end];
+                    let ident = &sql[i..end];
                     if is_dynamic_fn(ident) && next_non_ws_is(bytes, end, b'(') {
                         return true;
                     }
@@ -916,24 +916,87 @@ mod tests {
     fn duckdb_executed_connection_step_with_dynamic_query_needs_all_connections() {
         let manifest = Manifest::from_yaml_str(
             "name: shop\nconnections:\n  up:\n    type: sqlite\n    path: data/up.sqlite\n  \
-             other:\n    type: sqlite\n    path: data/other.sqlite\n\
-             steps:\n  - name: dyn\n    sql: dyn.sql\n    connection: up\n",
+             other:\n    type: sqlite\n    path: data/other.sqlite\n  \
+             pg:\n    type: postgres\n    host: pg.internal\n\
+             steps:\n  - name: dyn\n    sql: dyn.sql\n    connection: up\n  \
+             - name: plain\n    sql: plain.sql\n    connection: up\n  \
+             - name: remote\n    sql: remote.sql\n    connection: pg\n",
         )
         .unwrap();
-        let step = &manifest.top_level_steps()[0];
-        let sql = "SELECT * FROM query('SELECT * FROM ' || 'oth' || 'er.t')";
         let catalog = crate::connection::connection_catalog(&manifest);
-        let parsed = crate::asset::read_step_sql(&manifest, step, sql, None, &catalog).unwrap();
         let names = all_connection_names(&manifest);
+        let defs = Definitions::default();
+
+        // DuckDB-executed connection step calling `query(...)` falls back to `Needs::All`.
+        let dyn_step = &manifest.top_level_steps()[0];
+        let dyn_sql = "SELECT * FROM query('SELECT * FROM ' || 'oth' || 'er.t')";
+        let dyn_parsed =
+            crate::asset::read_step_sql(&manifest, dyn_step, dyn_sql, None, &catalog).unwrap();
         assert_eq!(
             step_needs(
                 &manifest,
-                step,
-                sql,
-                Some(&parsed),
+                dyn_step,
+                dyn_sql,
+                Some(&dyn_parsed),
                 &names,
-                &Definitions::default(),
+                &defs
             ),
+            Needs::All
+        );
+
+        // Plain DuckDB-executed connection step attaches only its own connection, even
+        // when a SQL comment mentions `query(...)`.
+        let plain_step = &manifest.top_level_steps()[1];
+        let plain_sql = "-- query('other.t')\nSELECT * FROM customers";
+        let plain_parsed =
+            crate::asset::read_step_sql(&manifest, plain_step, plain_sql, None, &catalog).unwrap();
+        assert_eq!(
+            step_needs(
+                &manifest,
+                plain_step,
+                plain_sql,
+                Some(&plain_parsed),
+                &names,
+                &defs,
+            ),
+            Needs::Only(set(&["up"]))
+        );
+
+        // Remote server passthrough attaches only its own connection even if its SQL mentions
+        // `query(...)` or another connection's name.
+        let remote_step = &manifest.top_level_steps()[2];
+        let remote_sql = "SELECT * FROM query('up.t')";
+        let remote_parsed =
+            crate::asset::read_step_sql(&manifest, remote_step, remote_sql, None, &catalog)
+                .unwrap();
+        assert_eq!(
+            step_needs(
+                &manifest,
+                remote_step,
+                remote_sql,
+                Some(&remote_parsed),
+                &names,
+                &defs,
+            ),
+            Needs::Only(set(&["pg"]))
+        );
+    }
+
+    #[test]
+    fn quoted_view_names_and_dynamic_views_resolve_correctly() {
+        let names = set(&["up", "down"]);
+        let mut defs = Definitions::default();
+        defs.record_sql(
+            "CREATE VIEW \"MyView\" AS -- query('down.t')\nSELECT * FROM up.t;\n\
+             CREATE VIEW v_dyn AS SELECT * FROM \"query\"('SELECT 1');\n",
+            &names,
+        );
+        assert_eq!(
+            needed("SELECT * FROM myview;", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed("SELECT * FROM v_dyn;", None, &names, &defs),
             Needs::All
         );
     }

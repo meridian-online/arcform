@@ -408,7 +408,6 @@ impl StepRun<'_> {
                         StepSqlSession::for_step(
                             step,
                             &source.path,
-                            false,
                             &context,
                             self.session,
                             self.extensions,
@@ -473,7 +472,6 @@ impl StepRun<'_> {
                         StepSqlSession::for_step(
                             step,
                             &source.path,
-                            false,
                             &context,
                             self.session,
                             self.extensions,
@@ -517,7 +515,6 @@ impl StepRun<'_> {
                     let step_session = StepSqlSession::for_step(
                         step,
                         &source.path,
-                        false,
                         &context,
                         self.session,
                         self.extensions,

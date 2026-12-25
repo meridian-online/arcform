@@ -286,9 +286,30 @@ impl<'a> StepSqlSession<'a> {
     fn for_step(
         step: &'a crate::manifest::Step,
         sql_path: &Path,
-        is_hook: bool,
         context: &StepContext<'a>,
         session: &mut ConnectionSession,
+        extensions: &mut ExtensionRecheck,
+    ) -> Result<Self> {
+        let conn =
+            session.for_step_sql(context.manifest, step, sql_path, context.engine, extensions)?;
+        Self::with_connection(step, conn, context, extensions)
+    }
+
+    fn for_hook(
+        hook: &'a crate::manifest::Step,
+        sql_path: &Path,
+        context: &StepContext<'a>,
+        session: &mut ConnectionSession,
+        extensions: &mut ExtensionRecheck,
+    ) -> Result<Self> {
+        let conn = session.for_hook_sql(context.manifest, sql_path, context.engine, extensions)?;
+        Self::with_connection(hook, conn, context, extensions)
+    }
+
+    fn with_connection(
+        step: &'a crate::manifest::Step,
+        conn: StepConnectionPrelude,
+        context: &StepContext<'a>,
         extensions: &mut ExtensionRecheck,
     ) -> Result<Self> {
         let &StepContext {
@@ -298,7 +319,6 @@ impl<'a> StepSqlSession<'a> {
             strip_env: strip_env_vars,
             scrubber,
         } = context;
-        let conn = session.for_step_sql(manifest, step, sql_path, is_hook, engine, extensions)?;
         if step.secrets.is_empty() {
             return Ok(Self {
                 prelude_sql: conn.prelude_sql,
@@ -404,7 +424,7 @@ fn execute_hook(
     if let Some(source) = ProtocolSql::hook(slot, hook, dir) {
         let prepared = check_and_prepare(extensions, engine, &source)?;
         let step_session =
-            StepSqlSession::for_step(hook, &source.path, true, &context, session, extensions)?;
+            StepSqlSession::for_hook(hook, &source.path, &context, session, extensions)?;
         execute_prepared_sql(
             &SqlRun {
                 engine,
@@ -790,15 +810,68 @@ impl ConnectionSession {
         Ok(())
     }
 
-    /// Build the filtered connection prelude for one SQL step, check, measure, or hook.
+    /// Build the filtered connection prelude for one SQL step, check, or measure.
     fn for_step_sql(
         &mut self,
         manifest: &Manifest,
         step: &crate::manifest::Step,
         sql_path: &Path,
-        is_hook: bool,
         engine: &dyn Engine,
         extensions: &mut ExtensionRecheck,
+    ) -> Result<StepConnectionPrelude> {
+        self.for_sql(
+            manifest,
+            sql_path,
+            engine,
+            extensions,
+            |sql_text, catalog, names, defs| {
+                let parsed =
+                    crate::asset::read_step_sql(manifest, step, sql_text, None, catalog).ok();
+                crate::connection::step_needs(
+                    manifest,
+                    step,
+                    sql_text,
+                    parsed.as_ref(),
+                    names,
+                    defs,
+                )
+            },
+        )
+    }
+
+    /// Build the filtered connection prelude for one SQL lifecycle hook.
+    fn for_hook_sql(
+        &mut self,
+        manifest: &Manifest,
+        sql_path: &Path,
+        engine: &dyn Engine,
+        extensions: &mut ExtensionRecheck,
+    ) -> Result<StepConnectionPrelude> {
+        self.for_sql(
+            manifest,
+            sql_path,
+            engine,
+            extensions,
+            |sql_text, catalog, names, defs| {
+                let parsed =
+                    crate::introspect::read_sql_with_connections(sql_text, "duckdb", None, catalog);
+                crate::connection::needed(sql_text, Some(&parsed), names, defs)
+            },
+        )
+    }
+
+    fn for_sql(
+        &mut self,
+        manifest: &Manifest,
+        sql_path: &Path,
+        engine: &dyn Engine,
+        extensions: &mut ExtensionRecheck,
+        compute_needs: impl FnOnce(
+            &str,
+            &crate::connection::ConnectionCatalog,
+            &std::collections::BTreeSet<String>,
+            &crate::connection::Definitions,
+        ) -> crate::connection::Needs,
     ) -> Result<StepConnectionPrelude> {
         use crate::connection::{PreludeMode, PreludeOptions, prelude_for};
         if !self.has_connections() {
@@ -808,22 +881,7 @@ impl ConnectionSession {
             return Ok(StepConnectionPrelude::default());
         };
         let catalog = crate::connection::connection_catalog(manifest);
-        let needs = if is_hook {
-            let parsed =
-                crate::introspect::read_sql_with_connections(&sql_text, "duckdb", None, &catalog);
-            crate::connection::needed(&sql_text, Some(&parsed), &self.names, &self.definitions)
-        } else {
-            let parsed =
-                crate::asset::read_step_sql(manifest, step, &sql_text, None, &catalog).ok();
-            crate::connection::step_needs(
-                manifest,
-                step,
-                &sql_text,
-                parsed.as_ref(),
-                &self.names,
-                &self.definitions,
-            )
-        };
+        let needs = compute_needs(&sql_text, &catalog, &self.names, &self.definitions);
         if needs.is_empty() {
             return Ok(StepConnectionPrelude::default());
         }
