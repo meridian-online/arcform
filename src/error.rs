@@ -1,5 +1,28 @@
 use std::path::PathBuf;
 
+/// What a fetch's source said when it did not send the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Answer {
+    /// An HTTP status, and how long a `Retry-After` header asked to be left alone.
+    Status {
+        code: u16,
+        retry_after: Option<std::time::Duration>,
+    },
+    /// A store's answer that it holds no such object.
+    Missing,
+}
+
+impl Answer {
+    /// How long the source asked to be left alone, when it said.
+    pub(crate) fn retry_after(&self) -> Option<std::time::Duration> {
+        match self {
+            Answer::Status { retry_after, .. } => *retry_after,
+            Answer::Missing => None,
+        }
+    }
+}
+
 /// Every failure `arc` reports, from spec loading through to the registry client.
 ///
 /// Published as part of the spec contract, so it is `#[non_exhaustive]`: a caller
@@ -350,6 +373,15 @@ pub enum Error {
         stderr: String,
     },
 
+    // A fetch step whose source answered with a refusal. It reads, exits and sets
+    // `ARC_EXIT_CODE` as a `StepFailed` with code 1 does; `answer` is what sets it apart.
+    #[error("step '{step}' failed (exit code 1):\n{message}")]
+    SourceAnswered {
+        step: String,
+        answer: Answer,
+        message: String,
+    },
+
     #[error("step '{step}' failed: {message}")]
     ChildRunFailed {
         step: String,
@@ -653,6 +685,7 @@ impl Error {
     pub(crate) fn exit_code(&self) -> i32 {
         match self {
             Error::StepFailed { .. }
+            | Error::SourceAnswered { .. }
             | Error::ChildRunFailed { .. }
             | Error::CheckFailed { .. }
             | Error::ChecksWarned { .. }
@@ -981,6 +1014,10 @@ impl Error {
                     );
                 }
                 diag
+            }
+            Error::SourceAnswered { step, message, .. } => {
+                Diagnostic::new(format!("step '{step}' failed (exit code 1)"))
+                    .with_cause(message.trim())
             }
             Error::ChildRunFailed {
                 step,
@@ -1555,6 +1592,11 @@ mod exit_code_tests {
                 code: 1,
                 stderr: "boom".into(),
             },
+            Error::SourceAnswered {
+                step: "s".into(),
+                answer: Answer::Missing,
+                message: "no such object".into(),
+            },
             Error::ChildRunFailed {
                 step: "sub".into(),
                 code: 2,
@@ -1683,6 +1725,26 @@ mod diagnostic_tests {
              \x20\x20cause: Binder Error: bad col\n\
              \x20\x20\x20\x20\x20\x20\x20\x20\x20LINE 2: SELECT nope;\n"
         );
+    }
+
+    #[test]
+    fn a_sources_refusal_reads_as_any_failed_step_does() {
+        let said = "http_fetch: GET http://x/a.csv: http://x/a.csv: status code 404";
+        let answered = Error::SourceAnswered {
+            step: "fetch".into(),
+            answer: Answer::Status {
+                code: 404,
+                retry_after: None,
+            },
+            message: said.into(),
+        };
+        let failed = Error::StepFailed {
+            step: "fetch".into(),
+            code: 1,
+            stderr: said.into(),
+        };
+        assert_eq!(answered.to_string(), failed.to_string());
+        assert_eq!(render(&answered), render(&failed));
     }
 
     #[test]

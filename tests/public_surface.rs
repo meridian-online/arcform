@@ -49,7 +49,8 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 165] = [
+const EXPORTED: [(&str, &str); 166] = [
+    ("Answer", "error.rs"),
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -261,7 +262,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 204] = [
+const MODULE_FILES: [&str; 205] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -376,6 +377,9 @@ const MODULE_FILES: [&str; 204] = [
     // `datapackage_describe`, over the `finetype` command. Private to the crate: it exports
     // nothing.
     "operator/datapackage_describe.rs",
+    // `describe_write`, a table's dictionary and schema and the Protocol's lineage.
+    // Private to the crate: it exports nothing.
+    "operator/describe_write.rs",
     // Holds a describe step's descriptor to the Parquet it describes, as SQL. Private to
     // the crate: it exports nothing.
     "operator/descriptor_check.rs",
@@ -625,7 +629,7 @@ const MODULE_FILES: [&str; 204] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 114] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 115] = [
     (
         "block.rs",
         "ForEach",
@@ -1352,6 +1356,11 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 114] = [
         "secrets.rs",
         "SecretPrelude",
         &["Debug", "Clone", "Default", "PartialEq", "Eq"],
+    ),
+    (
+        "error.rs",
+        "Answer",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
     ),
     ("error.rs", "Error", &["Debug", "thiserror::Error"]),
     (
@@ -2247,8 +2256,8 @@ fn exported_modules_declare_only_contracted_items() {
 
     assert_eq!(
         pub_items(&src("error.rs")),
-        frozen(&["Error", "Result"]),
-        "`error.rs` contributes exactly the error type and its alias"
+        frozen(&["Answer", "Error", "Result"]),
+        "`error.rs` contributes exactly the error type, the answer it carries and its alias"
     );
 
     assert_eq!(
