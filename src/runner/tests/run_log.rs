@@ -470,7 +470,11 @@ fn early_sql_file_failures_keep_state_stream_checks_and_contract_aligned() {
     let engine = MockEngine::new();
     let state = MockStateBackend::new();
     let err = run(check_dir.path(), &engine, &state, false).unwrap_err();
-    assert!(matches!(err, Error::SqlFileNotFound { .. }), "{err:?}");
+    assert!(
+        matches!(&err, Error::SqlFileNotFound { step, path }
+            if step == "missing_check" && path.ends_with("checks/missing.sql")),
+        "{err:?}"
+    );
 
     assert_eq!(
         state.runs.borrow()[0]
@@ -593,7 +597,11 @@ steps:
     let engine3 = MockEngine::new();
     let state3 = MockStateBackend::new();
     let err3 = run(timeout_dir.path(), &engine3, &state3, false).unwrap_err();
-    assert!(matches!(err3, Error::PipelineTimeout { .. }), "{err3:?}");
+    assert!(
+        matches!(&err3, Error::PipelineTimeout { step, elapsed_sec }
+            if step == "timeout_check" && *elapsed_sec > 0.0),
+        "{err3:?}"
+    );
     assert_eq!(
         state3.runs.borrow()[0]
             .1
