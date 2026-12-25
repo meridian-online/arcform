@@ -36,7 +36,7 @@ use staleness::{
     ProtocolAssets, StalenessInputs, Unreadable, all_produced_assets, always_runs, captured_hash,
     command_config_hash, compute_staleness, connection_descriptors, missing_declared_produces,
     op_config_hash, produced_artifact_hash, sql_config_hash, step_can_skip, step_param_fingerprint,
-    step_remote_assets, upstream_input_hash, upstream_unchanged, with_captures, would_run_with,
+    step_remote_assets, upstream_inputs, upstream_unchanged, with_captures, would_run_with,
 };
 pub(crate) use staleness::{
     WouldRun, component_matches, drop_hidden_matches, expand_pattern, would_run,

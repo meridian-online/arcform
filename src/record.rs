@@ -3377,7 +3377,7 @@ fn recorded_manage_ddl_args(sql: &str) -> Option<serde_json::Map<String, serde_j
 }
 
 /// Target table linked to a recorded `manage-ddl` `drop_index` step, so
-/// `AssetGraph` and `upstream_input_hash` track rebuilds of that table's
+/// `AssetGraph` and `upstream_inputs` track rebuilds of that table's
 /// earlier creators without triggering on in-place table mutators.
 pub(crate) fn manage_ddl_drop_index_target(sql: &str) -> Option<String> {
     let args = recorded_manage_ddl_args(sql)?;

@@ -765,7 +765,7 @@ impl StepRun<'_> {
                     // What it read from upstream, for a later run's upstream re-run to
                     // compare against. A step with no skip path never needs it.
                     let input_hash = if step_can_skip(step) {
-                        upstream_input_hash(
+                        upstream_inputs(
                             step,
                             self.manifest.top_level_steps(),
                             self.dir,
@@ -773,6 +773,7 @@ impl StepRun<'_> {
                             self.asset_graph,
                             self.all_produced,
                         )?
+                        .map(|inputs| inputs.to_row())
                         .unwrap_or_default()
                     } else {
                         String::new()
