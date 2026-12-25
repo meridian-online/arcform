@@ -1922,6 +1922,14 @@ def _() -> None:
         (tests / "suite.rs").write_text("//! mod prose;\nmod common;\nmod alpha_cli;\nmod absent;\n")
         found = mc.test_files_declared_in(Path(d), "tests/suite.rs")
         check("a root's test files are read, not its helpers", found == {"alpha_cli": "tests/alpha_cli.rs"}, found)
+        (tests / "elsewhere").mkdir()
+        (tests / "elsewhere" / "real.rs").write_text("")
+        (tests / "suite.rs").write_text(
+            '#[cfg(unix)]\n#[path = "elsewhere/real.rs"]\n#[allow(dead_code)]\nmod named;\nmod alpha_cli;\n'
+        )
+        found = mc.test_files_declared_in(Path(d), "tests/suite.rs")
+        want = {"named": "tests/elsewhere/real.rs", "alpha_cli": "tests/alpha_cli.rs"}
+        check("the file a #[path] names is the one read", found == want, found)
         found = mc.test_files_declared_in(Path(d), "tests/alpha_cli.rs")
         check("a file that declares none is a target of one file", found == {}, found)
 

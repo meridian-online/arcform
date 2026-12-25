@@ -467,9 +467,12 @@ def test_targets(manifest, files):
     return roots
 
 
-def test_places(roots, children):
-    """{rel: [(target, module path, gates)]} for every file under tests/ a target
-    compiles, following each file's `mod name;` from the target's root.
+CRATE_ROOTS = {"src/lib.rs": "lib", "src/main.rs": "bin"}
+
+
+def module_places(roots, children):
+    """{rel: [(target, module path, gates)]} for every file the library, the binary
+    or a test target compiles, following each file's `mod name;` from its root.
     `children` is {rel: child_mods}."""
     places = {}
 
@@ -480,24 +483,13 @@ def test_places(roots, children):
                 if child in children:
                     visit(child, target, mods + names, cfgs + own)
 
+    for rel, target in CRATE_ROOTS.items():
+        if rel in children:
+            visit(rel, target, [], ())
     for rel, (name, features) in roots.items():
         if rel in children:
             visit(rel, f"test:{name}", [], tuple(("feature", f) for f in features))
     return places
-
-
-def target_of(rel):
-    """(target, module path) for a Rust file under src/, None for any other."""
-    parts = PurePosixPath(rel).parts
-    if parts[0] == "src":
-        if parts[1:] in (("lib.rs",), ("main.rs",)):
-            return ("lib" if parts[1] == "lib.rs" else "bin", [])
-        mods = list(parts[1:])
-        last = mods.pop()
-        if last != "mod.rs":
-            mods.append(last[:-3])
-        return ("lib", mods)
-    return None
 
 
 # ----------------------------------------------------- workflow cargo tests
@@ -547,18 +539,15 @@ BEFORE_COMMAND = re.compile(r"[A-Za-z_]\w*=.*|!|if|then|else|do|time|exec|env|co
 def cargo_test_commands(text):
     """The arguments of every `cargo test` the `run:` scripts of a workflow run,
     each command of a line apart and its redirects left out. One that only builds or
-    lists tests, and the text of a heredoc, run none. A line that names one
-    and cannot be read is a Fault: passed over, it would go unchecked."""
+    lists tests runs none. A line that names one and cannot be read is a Fault:
+    passed over, it would go unchecked. So is a script that holds a `<<` as well, since
+    telling a heredoc's text from commands takes a shell."""
     cmds = []
     for script in run_scripts(text):
-        heredoc = None  # the word that ends the one being read
+        if "cargo test" in script and "<<" in script:
+            raise Fault("cannot read a `run:` that has both `cargo test` and `<<`: "
+                        "give each a step of its own")
         for line in re.sub(r"\\\n\s*", " ", script).splitlines():
-            if heredoc is not None:
-                if line.strip() == heredoc:
-                    heredoc = None
-                continue
-            if m := re.search(r"(?<!<)<<-?\s*(['\"]?)(\w+)\1", line):
-                heredoc = m[2]
             if "cargo test" not in line:
                 continue
             lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
@@ -657,6 +646,10 @@ def parse_cargo_test(args):
             features += feature_names(a.split("=", 1)[1])
         elif a.startswith("-F") and not a.startswith("--"):
             features += feature_names(a[2:])
+        elif a in ("--doc", "--examples", "--benches") or a.startswith(("--example=", "--bench=")):
+            explicit = True  # none of the targets this check reads
+        elif a in ("--example", "--bench"):
+            explicit = True; i += 1
         elif a == "--all-features":
             all_features = True
         elif a == "--no-default-features":
@@ -845,17 +838,13 @@ def main():
     # The gates each file inherits: those on the `mod name;` that declares it,
     # or of an ancestor of it.
     roots = test_targets(manifest, [s[0] for s in scanned])
-    places = test_places(roots, {s[0]: s[3] for s in scanned})
+    places = module_places(roots, {s[0]: s[3] for s in scanned})
     declared = []
     for rel, _, _, child_mods, _ in scanned:
         for mods, cfgs, named in child_mods:
             if cfgs:
                 file = child_files(rel, mods, named, roots)[0]
                 declared.append((file, file.removesuffix(".rs") + "/", cfgs))
-
-    def places_of(rel):
-        place = target_of(rel)
-        return [(*place, file_cfgs(rel))] if place else places.get(rel, [])
 
     def file_cfgs(rel):
         out = ()
@@ -873,12 +862,15 @@ def main():
     compiled = []  # (target, module path, gate, test) for every test
     test_files = {}  # {target: the files under tests/ in it that hold a test}
     for rel, tests, *_ in scanned:
-        for target, _, _ in places.get(rel, []) if tests else []:
+        for target, _, _ in places.get(rel, []) if tests and rel.startswith("tests/") else []:
             test_files.setdefault(target, set()).add(rel)
     for rel, tests, _, _, process_calls in scanned:
         if rel.startswith("tests/") and rel not in places:
             problems.append(f"{rel}: no test target compiles it, so nothing in it runs: declare it with "
                             "`mod <name>;` in one of the test targets' files, as tests/cli.rs says")
+        if rel.startswith("src/") and tests and rel not in places:
+            problems.append(f"{rel}: neither the library nor the binary compiles it, so its tests never run: "
+                            "declare it with `mod <name>;` in the module above it")
         if rel.startswith("tests/") and tests and rel in places and not any(
                 builds(cmd, target) and cfg_value(("all", list(cfgs + t["cfgs"])), True, cmd["on"]) is not False
                 for target, _, cfgs in places[rel] for t in tests for cmd in commands):
@@ -889,9 +881,11 @@ def main():
                 problems.append(f"{rel}:{ln}: {name} changes what every test in the same executable sees: "
                                 "give the file a `[[test]]` of its own in Cargo.toml, or set it on the "
                                 "command the test starts")
-        for target, base, cfgs in places_of(rel):
+        for target, base, cfgs in places.get(rel, []):
             compiled += [(target, base + t["mods"], ("all", list(cfgs + t["cfgs"])), t) for t in tests]
     for cmd in commands:
+        if cmd["targets"] == set():
+            continue  # documentation, example or benchmark tests, which are not read here
         for filt in cmd["filters"]:
             if not any(names_a_test(filt, cmd, target, mods, t)
                        and cfg_value(gate, True, cmd["on"]) is not False
@@ -901,7 +895,7 @@ def main():
 
     ran = justified = 0
     for rel, tests, _, _, _ in scanned:
-        found = places_of(rel)
+        found = places.get(rel, [])
         for t in tests:
             if not t["ignored"]:
                 continue
@@ -911,7 +905,7 @@ def main():
                 justified += 1
                 continue
             if not found:
-                if not rel.startswith("tests/"):  # one under tests/ is reported above
+                if not rel.startswith(("src/", "tests/")):  # one under those is reported above
                     problems.append(f"{label} is #[ignore]d in a file no test target compiles")
                 continue
             chosen = [(c, ("all", list(cfgs + t["cfgs"]))) for target, mods, cfgs in found for c in commands

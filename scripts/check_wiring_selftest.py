@@ -19,7 +19,7 @@ name = "x"
 include = ["/src/**", "/build.rs", "/skills/**", "/operators/a/a.py", "/Cargo.toml"]
 """
 
-LIB = "mod engine;\nmod protocol_test;\n"
+LIB = "mod engine;\nmod operator;\nmod protocol_test;\n"
 
 ENGINE = '''
 pub fn f() {}
@@ -270,14 +270,23 @@ code, out = grouped("--test tools common::", **{"DOTgithub__workflows__more.yml"
 expect("a step's name covers nothing", code, out, 1, "uv_operator::a_uv_step_runs")
 for name, script in (
         ("a command that only lists tests covers none", "cargo test --test tools -- --list --ignored"),
-        ("a command that only builds tests covers none", "cargo test --no-run --test tools -- --ignored"),
-        ("a heredoc's text covers none",
-         "cat <<'EOF' >> log\n          cargo test --test tools -- --ignored\n          EOF")):
+        ("a command that only builds tests covers none", "cargo test --no-run --test tools -- --ignored")):
     code, out = grouped("--test tools common::", **{"DOTgithub__workflows__more.yml": MORE + "|\n          " + script + "\n"})
     expect(name, code, out, 1, "uv_operator::a_uv_step_runs")
-code, out = run(**{"DOTgithub__workflows__more.yml": MORE + "|\n          cat <<EOF\n          text\n          EOF\n"
-                   "          cargo test --lib enginee\n"})
-expect("a command after a heredoc is read", code, out, 1, "the filter enginee")
+for name, line in (("a heredoc", "cat <<EOF\n          text\n          EOF"),
+                   ("a quoted <<", "echo 'VALUE<<EOF' >> \"$GITHUB_ENV\"")):
+    for then, want, text in (("cargo test --lib enginee", 2, "a step of its own"), ("true", 0, "")):
+        code, out = run(**{"DOTgithub__workflows__more.yml": MORE + f"|\n          {line}\n          {then}\n"})
+        expect(f"{name} in a step that runs `{then}` is {'refused' if want else 'fine'}", code, out, want, text)
+for flag in ("--doc", "--examples", "--example=e", "--bench b"):
+    code, out = grouped("--test tools common::", **{"DOTgithub__workflows__more.yml":
+                        MORE + f"cargo test {flag} -- --ignored\n"})
+    expect(f"{flag} covers no integration test", code, out, 1, "uv_operator::a_uv_step_runs")
+code, out = run(**{"DOTgithub__workflows__more.yml": MORE + "cargo test --doc some_item\n"})
+expect("a filter on documentation tests is not judged", code, out, 0)
+code, out = run(**{"src__lib.rs": LIB.replace("mod engine;\n", "")})
+expect("a source file no module declares is refused, with its filter", code, out, 1,
+       "src/engine.rs: neither the library nor the binary compiles it", "the filter engine::extension_tests")
 AT_PATH = {"tests__tools.rs": GROUPED["tests__tools.rs"] + '#[path = "elsewhere/real.rs"]\nmod named;\n',
            "tests__elsewhere__real.rs": PLAIN}
 code, out = grouped(**AT_PATH)

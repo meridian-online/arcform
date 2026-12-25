@@ -181,6 +181,7 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import signal
@@ -2730,24 +2731,29 @@ class WorkspaceLayout:
         return max(matches, key=lambda pkg: len(pkg.rel_root))
 
 
-MOD_DECLARATION = re.compile(r"^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+([A-Za-z_]\w*)[ \t]*;", re.M)
+# `mod name;`, and the file a `#[path = "..."]` among its attributes names.
+MOD_DECLARATION = re.compile(
+    r'^[ \t]*(?:#\[(?:path\s*=\s*"(?P<path>[^"]+)"|[^\n]*?)\]\s*)*'
+    r"(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+(?P<name>[A-Za-z_]\w*)[ \t]*;",
+    re.M,
+)
 
 
 def test_files_declared_in(root: Path, rel_src: str) -> dict[str, str]:
-    """`{module: repo-relative path}` for each test file beside the target root
-    `rel_src` that it declares with `mod name;`. A helper folder (`name/mod.rs`)
-    holds no tests of its own, so it is not one."""
+    """`{module: repo-relative path}` for each test file the target root `rel_src`
+    declares with `mod name;`: `name.rs` beside it, or the file its `#[path]` names.
+    A helper folder (`name/mod.rs`) holds no tests of its own, so it is not one."""
     source = root / rel_src
     try:
         text = source.read_text(encoding="utf-8")
     except OSError as err:
         raise Harness(f"cannot read the test target {rel_src}: {err}") from err
     beside = PurePosixPath(rel_src).parent
-    return {
-        name: (beside / f"{name}.rs").as_posix()
-        for name in MOD_DECLARATION.findall(text)
-        if (source.parent / f"{name}.rs").is_file()
+    files = {
+        m["name"]: posixpath.normpath((beside / (m["path"] or f"{m['name']}.rs")).as_posix())
+        for m in MOD_DECLARATION.finditer(text)
     }
+    return {name: path for name, path in files.items() if (root / path).is_file()}
 
 
 def _enabled_features_for(pkg_features: dict[str, list[str]], feature_args: list[str]) -> set[str]:
