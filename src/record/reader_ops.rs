@@ -617,11 +617,15 @@ fn read_xml_parameters() -> serde_json::Value {
             "record": {
                 "type": "string",
                 "description": "Name of the element that repeats, each of which becomes a row \
-                    (for example `book`). Omitted, each child of the root element is a row.",
+                    (for example `book`), or a path of names to it. Omitted, each child of the \
+                    root element is a row. An XPath, a name with a prefix (`gml:member`) or a \
+                    name with a dot (`a.b` or `//a.b`) works on files up to 16 MiB; give a \
+                    dotted name's path from the root (`/root/a.b`) to read a larger one.",
             },
             "columns": columns_parameter(
                 "The columns to read, each a child element or attribute of the record, with its \
-                 type. Omitted, every one found is read, as text unless its type is plain.",
+                 type. Omitted, every file is read through once to find them all, and each is \
+                 read as text unless its type is plain.",
             ),
             "all_varchar": {
                 "type": "boolean",
@@ -645,10 +649,50 @@ fn read_xml_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Re
     check_columns(READ_XML, arguments)
 }
 
+/// How `webbed` finds the columns: from every record of every file. By default it reads
+/// the first records of a file over 16 MiB and the first eight files of a glob, and drops
+/// a field that first appears later without an error.
+///
+/// `sax` streams the file, and refuses a record given as an XPath. `dom` takes one, holds
+/// the file in memory, and fails on a file over the limit.
+fn xml_inference_options(record: Option<&str>) -> &'static str {
+    if record.is_none_or(is_element_path) {
+        ", inference_mode = 'sax', sample_files = -1"
+    } else {
+        ", inference_mode = 'dom', sample_files = -1"
+    }
+}
+
+/// Whether `record` is an element's name or a path of names (`book`, `//book`,
+/// `/catalogue/book`), which `webbed` can stream. Anything else counts as an XPath, as
+/// `webbed` counts a name with a prefix, and `a.b` or `//a.b`, though not `/root/a.b`.
+fn is_element_path(record: &str) -> bool {
+    let (from_top, names) = match record.strip_prefix("//") {
+        Some(names) => (false, names),
+        None => match record
+            .strip_prefix("./")
+            .or_else(|| record.strip_prefix('/'))
+        {
+            Some(names) => (true, names),
+            None => (false, record),
+        },
+    };
+    let dots = from_top || names.contains('/');
+    names.split('/').all(|name| {
+        name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || (dots && c == '.'))
+    })
+}
+
 fn read_xml_sql(recording: &Recording) -> String {
     let arguments = recording.arguments;
     let mut options = text_option(arguments, "record", "record_element");
     options.push_str(&columns_option(arguments));
+    if !arguments.contains_key("columns") {
+        options.push_str(xml_inference_options(arg_str(arguments, "record")));
+    }
     for flag in ["all_varchar", "filename"] {
         if arg_bool(arguments, flag, false) {
             options.push_str(&format!(", {flag} = true"));
@@ -747,6 +791,38 @@ fn read_html_table_sql(recording: &Recording) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_record_named_by_a_path_of_names_is_streamed() {
+        for record in [
+            "book",
+            "//book",
+            "/catalogue/book",
+            "./book",
+            "a/b-c_d",
+            "/a.b",
+            "a/b.c",
+            "//a/b.c",
+            "\u{e9}l\u{e9}ment",
+        ] {
+            assert!(is_element_path(record), "{record}");
+        }
+        for record in [
+            "",
+            "/",
+            "a//b",
+            "a/",
+            "//book[@id]",
+            "a:book",
+            "*",
+            "a/text()",
+            "/catalogue/a:book",
+            "a.b",
+            "//a.b",
+        ] {
+            assert!(!is_element_path(record), "{record}");
+        }
+    }
 
     #[test]
     fn a_range_of_cells_may_leave_out_a_row_or_a_column() {

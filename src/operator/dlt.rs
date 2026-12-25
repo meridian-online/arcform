@@ -22,11 +22,11 @@ use serde::Deserialize;
 use serde_yaml::Value;
 
 use crate::engine::StepOutput;
-use crate::error::{Error, Result};
+use crate::error::{Answer, Error, Result};
 
 use super::packaged_script::{materialize_frozen_script_as, uv_run_args};
 use super::process::{OutputMode, run_process};
-use super::{OpAssets, OpContext, Operator};
+use super::{OpAssets, OpContext, Operator, source_answered};
 
 /// The dlt fetch script, pinned into the binary. `@1` == these exact bytes.
 pub(super) const DLT_PY: &str = include_str!("../../operators/dlt/rest_fetch.py");
@@ -38,7 +38,7 @@ pub(super) const DLT_SCRIPT_FILE: &str = "rest_fetch.py";
 /// The script cache directory `materialize_frozen_script_as` builds for this
 /// operator. Test-only, for the same reason [`UMAP_PROJECT_CACHE_DIR`] is.
 #[cfg(test)]
-pub(super) const DLT_CACHE_DIR: &str = "arcform-op-dlt-1.0.0";
+pub(super) const DLT_CACHE_DIR: &str = "arcform-op-dlt-1.1.0";
 
 pub(super) struct Dlt;
 
@@ -447,8 +447,12 @@ impl Operator for Dlt {
         true
     }
 
+    fn reports_answer(&self) -> bool {
+        true
+    }
+
     fn version(&self) -> semver::Version {
-        semver::Version::new(1, 0, 0)
+        semver::Version::new(1, 1, 0)
     }
 
     fn assets(&self, with: &Value) -> Result<OpAssets> {
@@ -494,7 +498,33 @@ impl Operator for Dlt {
         if let Some(parent) = out.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        run_process("uv", &args, ctx, OutputMode::Capture, "dlt")
+        run_process("uv", &args, ctx, OutputMode::Capture, "dlt").map_err(dlt_answer)
+    }
+}
+
+/// `e`, or what the API answered when the last line `rest_fetch.py` printed says so
+/// (`arc-source-status: 404`). That line is for arc, so the message leaves it out.
+pub(super) fn dlt_answer(e: Error) -> Error {
+    let Error::StepFailed {
+        code: 1, stderr, ..
+    } = &e
+    else {
+        return e;
+    };
+    let said = stderr.trim_end();
+    let (before, last) = said.rsplit_once('\n').unwrap_or(("", said));
+    match last
+        .strip_prefix("arc-source-status: ")
+        .and_then(|code| code.trim().parse().ok())
+    {
+        Some(code) => source_answered(
+            Answer::Status {
+                code,
+                retry_after: None,
+            },
+            before.to_string(),
+        ),
+        None => e,
     }
 }
 
@@ -509,7 +539,7 @@ pub(super) fn dlt_invocation(
     auth_file: Option<&Path>,
 ) -> Result<Vec<String>> {
     let source = cfg.source_json()?;
-    let script = materialize_frozen_script_as("dlt", "1.0.0", DLT_SCRIPT_FILE, DLT_PY)?;
+    let script = materialize_frozen_script_as("dlt", "1.1.0", DLT_SCRIPT_FILE, DLT_PY)?;
     let mut extra = vec![
         "--source-json".to_string(),
         source,

@@ -2298,7 +2298,8 @@ fn merge_tables_parameters() -> serde_json::Value {
             "effective_at": {
                 "type": "string",
                 "description": "SQL expression for the effective date or timestamp closing changed rows and opening new versions in `history` mode; \
-                    required for `history` and refused otherwise.",
+                    required for `history` and refused otherwise. A NULL for a new or changed row fails the run before \
+                    anything is written; an unchanged row, or one with a NULL key, is not checked.",
                 "x-kind": "expression",
             },
             "valid_from_column": {
