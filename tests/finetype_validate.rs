@@ -11,7 +11,7 @@
 //!    do (`INSTALL finetype FROM community`, `FINETYPE_DUCKDB_EXT`, `extension:`).
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

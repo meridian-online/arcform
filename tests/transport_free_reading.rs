@@ -5,7 +5,7 @@
 //! `default-features = false`. Each fetch and lake operator is in its catalogue all
 //! the same: the manifest loads, each step resolves to its operator and version, and
 //! each declares the assets its `with:` names. CI runs this file with the default
-//! features off: `cargo test --no-default-features --test transport_free_reading`.
+//! features off: `cargo test --no-default-features --test library transport_free_reading::`.
 
 use arcform::spec::{Manifest, ReadOptions, StepKind, read_protocol};
 

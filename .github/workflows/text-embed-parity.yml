@@ -159,8 +159,8 @@ jobs:
         working-directory: arcform
         run: |
           set -euo pipefail
-          cargo test --workspace --test text_embed --test text_embed_parity \
-            -- --include-ignored 2>&1 | tee "$RUNNER_TEMP/parity-staged.log"
+          cargo test --workspace --test tools \
+            -- --include-ignored text_embed:: text_embed_parity:: 2>&1 | tee "$RUNNER_TEMP/parity-staged.log"
 
       - name: Summarise what ran
         if: always()

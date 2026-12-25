@@ -4,7 +4,7 @@
 //! `tool:` staleness skipping, and leave standalone `arc shell -c` unrestricted.
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::Command;

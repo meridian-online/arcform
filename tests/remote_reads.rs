@@ -3,12 +3,9 @@
 //! be checked, and skips while its remote validator (`ETag` / `Last-Modified` over HTTP,
 //! or S3 `ETag` through OpenDAL) holds unchanged.
 
-#[allow(dead_code)]
-mod common;
+use crate::common;
 #[cfg(feature = "opendal")]
-#[path = "common/site.rs"]
-#[allow(dead_code)]
-mod site;
+use crate::common::site;
 
 use std::path::Path;
 use std::process::{Command, Output};
