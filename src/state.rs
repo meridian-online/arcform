@@ -138,7 +138,8 @@ pub fn content_hash(content: &[u8]) -> String {
 /// not skipped because it is a directory, and not satisfied by the directory node
 /// merely existing while what is inside it changes underneath.
 ///
-/// Walks every regular file in the tree (recursively, symlinks not followed),
+/// Walks every regular file in the tree (recursively, symlinks not followed), save the
+/// record arc keeps beside a fetched file ([`crate::ingress_meta::is_sidecar`]), and
 /// hashes each one's bytes, then hashes the sorted `(relative_path, file_hash)`
 /// pairs together. Sorted so the combined digest is independent of readdir order;
 /// keyed on relative path so a file moving to a different name inside the tree
@@ -150,6 +151,16 @@ pub fn content_hash(content: &[u8]) -> String {
 /// unreadable file already produces, so an absent or damaged tree forces a re-run
 /// exactly as a deleted file does.
 pub fn hash_directory_contents(dir: &Path) -> Option<String> {
+    hash_tree(dir, |path| !crate::ingress_meta::is_sidecar(path))
+}
+
+/// [`hash_directory_contents`] with every regular file counted, for deciding whether a
+/// folder still holds only what arc wrote there and may be deleted.
+pub(crate) fn hash_every_file(dir: &Path) -> Option<String> {
+    hash_tree(dir, |_| true)
+}
+
+fn hash_tree(dir: &Path, counts: impl Fn(&Path) -> bool) -> Option<String> {
     let mut entries: Vec<(String, String)> = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
@@ -160,7 +171,7 @@ pub fn hash_directory_contents(dir: &Path) -> Option<String> {
             let file_type = entry.file_type().ok()?;
             if file_type.is_dir() {
                 stack.push(path);
-            } else if file_type.is_file() {
+            } else if file_type.is_file() && counts(&path) {
                 let rel = path
                     .strip_prefix(dir)
                     .unwrap_or(&path)

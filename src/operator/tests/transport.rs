@@ -1958,3 +1958,64 @@ fn archive_extract_follows_no_link_left_beside_its_outputs() {
         );
     }
 }
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn retry_after_is_read_as_seconds_or_as_a_date() {
+    let now = std::time::UNIX_EPOCH + Duration::from_secs(1_445_412_460); // 07:27:40
+    let read = |v: &str| parse_retry_after(v, now).map(|d| d.as_secs());
+    assert_eq!(read(" 120 "), Some(120));
+    assert_eq!(read("Wed, 21 Oct 2015 07:28:00 GMT"), Some(20));
+    assert_eq!(read("Wed, 21 Oct 2015 07:00:00 GMT"), Some(0), "gone by");
+    for odd in [
+        "",
+        "-1",
+        "soon",
+        "Wed, 21 Okt 2015 07:28:00 GMT",
+        "Wed, 21 Oct 2015",
+    ] {
+        assert_eq!(read(odd), None, "{odd}");
+    }
+}
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn a_refused_request_carries_its_status_and_the_wait_it_asks_for() {
+    let resp: ureq::Response = "HTTP/1.1 429 Slow\r\nRetry-After: 5\r\n\r\nslow"
+        .parse()
+        .unwrap();
+    let e = request_failed(&ureq::Error::Status(429, resp), "said".to_string());
+    let Error::SourceAnswered {
+        answer, message, ..
+    } = e
+    else {
+        panic!("{e:?}");
+    };
+    assert_eq!(message, "said");
+    assert_eq!(answer.retry_after(), Some(Duration::from_secs(5)));
+    assert!(matches!(answer, Answer::Status { code: 429, .. }));
+}
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn a_request_connects_within_the_time_left_and_thirty_seconds_at_most() {
+    let secs = Duration::from_secs;
+    assert_eq!(connect_limit(None), secs(30));
+    assert_eq!(connect_limit(Some(secs(3600))), secs(30));
+    assert_eq!(connect_limit(Some(secs(2))), secs(2));
+}
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn only_a_broken_request_at_the_time_limit_is_a_timeout() {
+    let timed_out = |limit: Option<Duration>, e: Error| {
+        let e = Deadline::after(limit).explain(e);
+        matches!(e, Error::StepTimeout { .. })
+    };
+    let broken = || fetch_failed("connection reset".to_string());
+    assert!(timed_out(Some(Duration::ZERO), broken()));
+    assert!(!timed_out(Some(Duration::from_secs(3600)), broken()));
+    assert!(!timed_out(None, broken()));
+    let refused = source_answered(Answer::Missing, "gone".to_string());
+    assert!(!timed_out(Some(Duration::ZERO), refused));
+}
