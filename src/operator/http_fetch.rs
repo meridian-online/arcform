@@ -35,11 +35,15 @@
 use std::collections::BTreeMap;
 #[cfg(feature = "http-fetch")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "http-fetch")]
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_yaml::Value;
 
 use crate::engine::StepOutput;
+#[cfg(feature = "http-fetch")]
+use crate::error::Answer;
 use crate::error::{Error, Result};
 
 #[cfg(any(feature = "http-fetch", test))]
@@ -50,6 +54,8 @@ use super::headers_env::{HeaderSecret, headers_env_requirements, validate_header
 #[cfg(not(feature = "http-fetch"))]
 use super::transport_missing;
 use super::{OpAssets, OpContext, Operator, table_cells};
+#[cfg(feature = "http-fetch")]
+use super::{now_unix, source_answered};
 
 pub(super) struct HttpFetch;
 
@@ -266,14 +272,103 @@ fn unchanged() -> StepOutput {
     }
 }
 
-/// Best-effort wall-clock stamp on a sidecar — audit only, and the one field a
-/// cached run cannot reproduce from an uncached one.
+/// The failure of a `GET`, `POST` or other request that ureq would not call a success:
+/// `said` is the message, and `e` whether the source answered or nothing came back.
 #[cfg(feature = "http-fetch")]
-fn now_unix() -> Option<u64> {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_secs())
+pub(super) fn request_failed(e: &ureq::Error, said: String) -> Error {
+    match e {
+        ureq::Error::Status(code, resp) => source_answered(
+            Answer::Status {
+                code: *code,
+                retry_after: retry_after(resp),
+            },
+            said,
+        ),
+        ureq::Error::Transport(_) => fetch_failed(said),
+    }
+}
+
+/// How long `resp` asks for before the next request, in its `Retry-After` header.
+#[cfg(feature = "http-fetch")]
+fn retry_after(resp: &ureq::Response) -> Option<Duration> {
+    resp.header("Retry-After")
+        .and_then(|asked| parse_retry_after(asked, std::time::SystemTime::now()))
+}
+
+/// What a `Retry-After` header asks for: a number of seconds, or a date to wait until,
+/// as in `Wed, 21 Oct 2026 07:28:00 GMT`. `None` for anything else.
+#[cfg(feature = "http-fetch")]
+pub(super) fn parse_retry_after(value: &str, now: std::time::SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    let [_, day, month, year, time, "GMT"] = parts[..] else {
+        return None;
+    };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = MONTHS.iter().position(|m| *m == month)? + 1;
+    let until = humantime::parse_rfc3339(&format!("{year}-{month:02}-{day:0>2}T{time}Z")).ok()?;
+    Some(until.duration_since(now).unwrap_or_default())
+}
+
+/// How long a request may take to connect with `left` until its deadline: 30 seconds, or
+/// what is left when that is less.
+#[cfg(feature = "http-fetch")]
+pub(super) fn connect_limit(left: Option<Duration>) -> Duration {
+    const MOST: Duration = Duration::from_secs(30);
+    left.map_or(MOST, |left| left.min(MOST))
+}
+
+/// When a fetch has to be finished by, from its step's `timeout_sec`. Every request of the
+/// fetch and the reading of the body share the one limit.
+#[cfg(feature = "http-fetch")]
+#[derive(Clone, Copy)]
+pub(super) struct Deadline(Option<std::time::Instant>);
+
+#[cfg(feature = "http-fetch")]
+impl Deadline {
+    pub(super) fn after(limit: Option<Duration>) -> Self {
+        Deadline(limit.and_then(|limit| std::time::Instant::now().checked_add(limit)))
+    }
+
+    /// A `verb` request to `url`, stopped at the deadline whether it is connecting, waiting
+    /// or reading, and following no redirect. Each request has its own agent, since ureq
+    /// takes the limit on connecting from the agent and not from the request.
+    fn request(self, verb: &str, url: &str) -> ureq::Request {
+        let left = self
+            .0
+            .map(|at| at.saturating_duration_since(std::time::Instant::now()));
+        let req = ureq::builder()
+            .redirects(0)
+            .timeout_connect(connect_limit(left))
+            .build()
+            .request(verb, url);
+        match left {
+            Some(left) => req.timeout(left),
+            None => req,
+        }
+    }
+
+    /// `e`, or a timeout when the deadline has come: a request stopped by it fails as a
+    /// broken connection does. A socket's timer may end a moment early.
+    pub(super) fn explain(self, e: Error) -> Error {
+        let early = Duration::from_millis(50);
+        let now = std::time::Instant::now() + early;
+        if self
+            .0
+            .is_some_and(|at| at.checked_duration_since(now).is_none())
+            && matches!(e, Error::StepFailed { .. })
+        {
+            return Error::StepTimeout {
+                step: String::new(), // runner overwrites with the step name
+            };
+        }
+        e
+    }
 }
 
 /// A record pairing **this step's** addressing (its `url` and request headers) with
@@ -296,6 +391,7 @@ fn adopt(
         sha256: entry.sha256.clone(),
         content_sha256: entry.content_sha256.clone(),
         fetched_unix: now_unix(),
+        asked_unix: None,
     }
 }
 
@@ -350,15 +446,33 @@ fn serve_from_cache(
 }
 
 /// Stream a response to a `.part` file beside `out`, hashing as it goes. The caller
-/// renames it, so a killed run never leaves a truncated artifact that looks complete.
+/// renames it, so a killed run never leaves a truncated artifact that looks complete. A
+/// transfer that breaks off or runs out of time takes its `.part` with it.
 #[cfg(feature = "http-fetch")]
-fn stream_to_part(resp: ureq::Response, url: &str, out: &Path) -> Result<(PathBuf, String)> {
+fn stream_to_part(
+    resp: ureq::Response,
+    url: &str,
+    out: &Path,
+    deadline: Deadline,
+) -> Result<(PathBuf, String)> {
+    let tmp = out.with_extension("part");
+    match stream_to(resp, url, &tmp) {
+        Ok(digest) => Ok((tmp, digest)),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(deadline.explain(e))
+        }
+    }
+}
+
+/// Write a response's body to a new file at `tmp`, and return the body's SHA-256.
+#[cfg(feature = "http-fetch")]
+fn stream_to(resp: ureq::Response, url: &str, tmp: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
 
-    let tmp = out.with_extension("part");
     let mut reader = resp.into_reader();
-    let mut file = crate::new_file::create_new_file(&tmp)
+    let mut file = crate::new_file::create_new_file(tmp)
         .map_err(|e| fetch_failed(format!("http_fetch: create {}: {}", tmp.display(), e)))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
@@ -374,7 +488,7 @@ fn stream_to_part(resp: ureq::Response, url: &str, out: &Path) -> Result<(PathBu
         hasher.update(&buf[..n]);
     }
     let _ = file.sync_all();
-    Ok((tmp, format!("{:x}", hasher.finalize())))
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// How much of a refusal's body an error quotes: a SOAP fault or a JSON API's message
@@ -396,32 +510,39 @@ fn send_request(
     pin: Option<&str>,
     ctx: &OpContext,
     out: &Path,
+    deadline: Deadline,
 ) -> Result<StepOutput> {
     use std::io::Read;
 
     let verb = cfg.method.as_str();
     let body = cfg.body_bytes(ctx)?;
-    let mut req = ureq::builder().redirects(0).build().request(verb, &cfg.url);
+    let mut req = deadline.request(verb, &cfg.url);
     for (k, v) in request_headers(&cfg.headers, secret_headers, true) {
         req = req.set(&k, &v);
     }
     let resp = match req.send_bytes(&body) {
         Ok(resp) => resp,
         Err(ureq::Error::Status(code, resp)) => {
+            let retry_after = retry_after(&resp);
             let mut said = Vec::new();
             let _ = resp
                 .into_reader()
                 .take(ERROR_BODY_BYTES)
                 .read_to_end(&mut said);
             let said = String::from_utf8_lossy(&said);
-            return Err(fetch_failed(format!(
-                "http_fetch: {verb} {}: status code {code}: {}",
-                cfg.url,
-                said.trim()
-            )));
+            return Err(source_answered(
+                Answer::Status { code, retry_after },
+                format!(
+                    "http_fetch: {verb} {}: status code {code}: {}",
+                    cfg.url,
+                    said.trim()
+                ),
+            ));
         }
         Err(e) => {
-            return Err(fetch_failed(format!("http_fetch: {verb} {}: {e}", cfg.url)));
+            return Err(
+                deadline.explain(fetch_failed(format!("http_fetch: {verb} {}: {e}", cfg.url)))
+            );
         }
     };
     if (300..400).contains(&resp.status()) {
@@ -437,7 +558,7 @@ fn send_request(
             )),
         });
     }
-    let (tmp, digest) = stream_to_part(resp, &cfg.url, out)?;
+    let (tmp, digest) = stream_to_part(resp, &cfg.url, out, deadline)?;
     if let Some(want) = pin
         && !digest.eq_ignore_ascii_case(want)
     {
@@ -462,10 +583,11 @@ fn pin_mismatch(url: &str, got: &str, want: &str) -> Error {
     }
 }
 
-/// The remote is unchanged. Either the Protocol already holds the bytes (so `shared` is
-/// `None` and its artifact and sidecar stay as they are; the shared cache is seeded only
-/// from a transfer the run made, never from files already in a Protocol directory), or
-/// the cache holds them and the Protocol does not, in which case they are copied in.
+/// The remote, asked at `asked`, is unchanged. Either the Protocol already holds the bytes
+/// (so `shared` is `None`, its artifact stays as it is, and its sidecar changes only to say
+/// when the remote was asked; the shared cache is seeded only from a transfer the run made,
+/// never from files already in a Protocol directory), or the cache holds them and the
+/// Protocol does not, in which case they are copied in.
 ///
 /// When `pin` is set, the kept or cached bytes must match the pin; otherwise the fetch
 /// fails naming both digests without writing `out`. For an unpinned fetch, a `304` with
@@ -480,6 +602,7 @@ pub(super) fn keep_or_materialise(
     prior: Option<&crate::ingress_meta::FetchMeta>,
     shared: Option<&crate::ingress_meta::FetchMeta>,
     cache: Option<&crate::fetch_cache::FetchCache>,
+    asked: Option<u64>,
 ) -> Result<StepOutput> {
     if let Some(want) = pin {
         if let Some(held) = prior.or(shared) {
@@ -498,8 +621,19 @@ pub(super) fn keep_or_materialise(
         }
     }
     match (cache, shared) {
-        (Some(c), Some(entry)) => serve_from_cache(c, cfg, &adopt(cfg, entry), out),
-        _ => Ok(unchanged()),
+        (Some(c), Some(entry)) => {
+            let mut meta = adopt(cfg, entry);
+            meta.asked_unix = asked;
+            serve_from_cache(c, cfg, &meta, out)
+        }
+        _ => {
+            if let Some(held) = prior {
+                let mut meta = held.clone();
+                meta.asked_unix = asked;
+                let _ = crate::ingress_meta::write(out, &meta);
+            }
+            Ok(unchanged())
+        }
     }
 }
 
@@ -509,6 +643,10 @@ impl Operator for HttpFetch {
     }
 
     fn ingress(&self) -> bool {
+        true
+    }
+
+    fn reports_answer(&self) -> bool {
         true
     }
 
@@ -550,6 +688,8 @@ impl Operator for HttpFetch {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         use crate::ingress_meta::{self, FetchMeta};
 
+        // The step's time counts from here: hashing what is held already is part of it.
+        let deadline = Deadline::after(ctx.timeout);
         let cfg = HttpFetchConfig::parse(with)?;
         let pin = cfg.pinned_digest()?;
         let secret_headers = resolve_headers_env(&cfg.headers_env, ctx)?;
@@ -559,7 +699,7 @@ impl Operator for HttpFetch {
         }
 
         if cfg.method != HttpMethod::Get {
-            return send_request(&cfg, &secret_headers, pin.as_deref(), ctx, &out);
+            return send_request(&cfg, &secret_headers, pin.as_deref(), ctx, &out, deadline);
         }
 
         // The shared cache, unless this fetch carries a credential — see
@@ -567,7 +707,12 @@ impl Operator for HttpFetch {
         // takes exactly the path this operator took before the cache existed.
         let cache = ctx.cache.filter(|_| !cfg.is_credentialed());
 
-        let prior = ingress_meta::read(&out).filter(|_| out.exists());
+        // A record of another address or other headers says nothing about what this request
+        // would get, so its validators are not sent. The record holds no `headers_env`, so a
+        // change to those is not seen here.
+        let asks_the_same =
+            |held: &FetchMeta| held.url == cfg.url && held.request_headers == cfg.headers;
+        let prior = ingress_meta::read(&out).filter(|held| out.exists() && asks_the_same(held));
         let on_disk_hash = pin
             .as_ref()
             .and_then(|_| crate::fetch_cache::hash_file(&out).ok());
@@ -585,7 +730,7 @@ impl Operator for HttpFetch {
                 // The URL first, then the digest on its own: an object filed by
                 // another URL is still the artifact this manifest asked for, because
                 // the manifest asked for it by hash.
-                let entry = c.lookup(&cfg.url);
+                let entry = c.lookup(&cfg.url).filter(asks_the_same);
                 let hit = entry
                     .as_ref()
                     .is_some_and(|e| e.sha256.eq_ignore_ascii_case(want))
@@ -619,7 +764,7 @@ impl Operator for HttpFetch {
             prior
         };
         let shared = match (&prior, cache) {
-            (None, Some(c)) => c.lookup(&cfg.url),
+            (None, Some(c)) => c.lookup(&cfg.url).filter(asks_the_same),
             _ => None,
         };
         let known = prior.as_ref().or(shared.as_ref());
@@ -629,16 +774,16 @@ impl Operator for HttpFetch {
         // are the last hop's — for a resolve URL that redirects to a signed, expiring
         // storage URL, that is the storage object's validator, which the origin does
         // not accept in a later `If-None-Match`.
-        let agent = ureq::builder().redirects(0).build();
         let mut url = cfg.url.clone();
         let mut hop = 0u32;
         let mut identity = RemoteIdentity::default();
+        let asked = now_unix();
 
         let resp = loop {
             // Drop every secret-backed header (and `Authorization`/`Cookie`) on redirect
             // hops so a Protocol's credential never reaches whichever host the origin
             // points at.
-            let mut req = agent.get(&url);
+            let mut req = deadline.request("GET", &url);
             for (k, v) in request_headers(&cfg.headers, &secret_headers, hop == 0) {
                 req = req.set(&k, &v);
             }
@@ -661,7 +806,7 @@ impl Operator for HttpFetch {
             let resp = match req.call() {
                 Ok(resp) => resp,
                 // 304 Not Modified — the remote is byte-unchanged. The Protocol's own
-                // copy (and its sidecar) stay as they are, so its content identity —
+                // copy stays as it is, so its content identity —
                 // hence downstream staleness — is stable; a Protocol with no copy of
                 // its own takes the confirmed bytes from the shared cache.
                 Err(ureq::Error::Status(304, _)) => {
@@ -672,9 +817,13 @@ impl Operator for HttpFetch {
                         prior.as_ref(),
                         shared.as_ref(),
                         cache,
+                        asked,
                     );
                 }
-                Err(e) => return Err(fetch_failed(format!("http_fetch: GET {}: {}", cfg.url, e))),
+                Err(e) => {
+                    let said = format!("http_fetch: GET {}: {}", cfg.url, e);
+                    return Err(deadline.explain(request_failed(&e, said)));
+                }
             };
             if resp.status() == 304 {
                 return keep_or_materialise(
@@ -684,6 +833,7 @@ impl Operator for HttpFetch {
                     prior.as_ref(),
                     shared.as_ref(),
                     cache,
+                    asked,
                 );
             }
 
@@ -714,10 +864,12 @@ impl Operator for HttpFetch {
                         prior.as_ref(),
                         shared.as_ref(),
                         cache,
+                        asked,
                     )?;
                     if prior.is_some() && p.content_sha256.as_deref() != Some(declared) {
                         let mut refreshed = p.clone();
                         refreshed.content_sha256 = Some(declared.to_string());
+                        refreshed.asked_unix = asked;
                         let _ = ingress_meta::write(&out, &refreshed);
                     }
                     return Ok(step_out);
@@ -745,6 +897,16 @@ impl Operator for HttpFetch {
             }
         };
 
+        // ureq calls every status below 400 a success, and a redirect that names no address
+        // has not sent the file.
+        if !(200..300).contains(&resp.status()) {
+            return Err(fetch_failed(format!(
+                "http_fetch: GET {}: unexpected status {} (missing Location on redirect)",
+                cfg.url,
+                resp.status()
+            )));
+        }
+
         // An origin whose 3xx carries no `ETag`, `Last-Modified` or `X-Linked-ETag` —
         // the shape of an http→https upgrade or a release redirect — leaves nothing to
         // record, and a sidecar with no validator forfeits the next `304`. Take the
@@ -754,7 +916,7 @@ impl Operator for HttpFetch {
             identity = RemoteIdentity::read(&resp);
         }
 
-        let (tmp, digest) = stream_to_part(resp, &cfg.url, &out)?;
+        let (tmp, digest) = stream_to_part(resp, &cfg.url, &out, deadline)?;
 
         // A pin the transfer does not satisfy is refused before the bytes land: the
         // manifest said which artifact it wanted and this is not it. Non-retryable —
@@ -781,6 +943,7 @@ impl Operator for HttpFetch {
             sha256: digest,
             content_sha256: identity.content_sha256,
             fetched_unix: now_unix(),
+            asked_unix: asked,
         };
         let _ = ingress_meta::write(&out, &meta);
         // And file the bytes so the next Protocol to name this URL revalidates rather
