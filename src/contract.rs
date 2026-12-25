@@ -11,7 +11,7 @@
 //! What is emitted, per run, under `<dir>/build/.arcform/runs/`:
 //!   - `<run_id>.json`  — the full contract (written once, at run end).
 //!   - `<run_id>.jsonl` — one line per step as it finishes, then a terminal
-//!     `run_complete` line. Append-only; a tailing reader takes the last complete
+//!     `run_complete` line, one a run, written after any run-log upload. Append-only; a tailing reader takes the last complete
 //!     line per step.
 //!
 //! The `contract_version` tag (`"b5/1"`) versions the JSON shape. A field the run

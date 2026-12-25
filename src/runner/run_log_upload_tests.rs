@@ -1,6 +1,6 @@
 use super::*;
 use crate::lake::RunLogUpload;
-use crate::lake::store::{DirStore, ObjectStore, PutCondition};
+use crate::lake::store::{DirStore, ObjectStore, PutCondition, StoreError};
 use std::sync::Arc;
 
 fn upload(store: &Arc<DirStore>, key: &str) -> RunLogUpload {
@@ -655,4 +655,283 @@ fn public_record_scrubs_child_flagged_checks_and_forwarded_secrets() {
     .to_string();
     let home_err = public_record(home_log.as_bytes(), dir.path(), &[], false).unwrap_err();
     assert!(home_err.contains("home directory"), "{home_err}");
+}
+
+// ---- One outcome in every record of a run whose upload fails ----
+
+/// A directory store that can lose the reply to its first write, or refuse every
+/// conditional replacement.
+struct FaultyStore {
+    inner: DirStore,
+    lose_first_reply: std::sync::atomic::AtomicBool,
+    refuse_replacing: bool,
+    replacements: std::sync::atomic::AtomicUsize,
+}
+
+impl FaultyStore {
+    fn new(root: PathBuf) -> Self {
+        FaultyStore {
+            inner: DirStore::new(root),
+            lose_first_reply: false.into(),
+            refuse_replacing: false,
+            replacements: 0.into(),
+        }
+    }
+}
+
+impl ObjectStore for FaultyStore {
+    fn get(
+        &self,
+        key: &str,
+    ) -> std::result::Result<Option<(Vec<u8>, crate::lake::store::ETag)>, StoreError> {
+        self.inner.get(key)
+    }
+    fn head(
+        &self,
+        key: &str,
+    ) -> std::result::Result<Option<crate::lake::store::ObjectHead>, StoreError> {
+        self.inner.head(key)
+    }
+    fn put(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        cond: PutCondition,
+        cache_control: Option<&str>,
+    ) -> std::result::Result<crate::lake::store::ETag, StoreError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if matches!(cond, PutCondition::IfMatch(_)) {
+            self.replacements.fetch_add(1, SeqCst);
+            if self.refuse_replacing {
+                return Err(StoreError::Throttled);
+            }
+        }
+        let written = self.inner.put(key, bytes, cond, cache_control)?;
+        if self.lose_first_reply.swap(false, SeqCst) {
+            return Err(StoreError::Other("connection reset".to_string()));
+        }
+        Ok(written)
+    }
+    fn put_file(
+        &self,
+        key: &str,
+        path: &Path,
+        cond: PutCondition,
+        cache_control: Option<&str>,
+    ) -> std::result::Result<crate::lake::store::ETag, StoreError> {
+        self.inner.put_file(key, path, cond, cache_control)
+    }
+}
+
+/// What a run left behind: its result, its id, the outcomes on its stream's `run_complete`
+/// lines, its record on disk and the outcome in its DuckDB state.
+struct Left {
+    result: Result<()>,
+    run_id: String,
+    stream: Vec<String>,
+    record: serde_json::Value,
+    state: String,
+}
+
+/// Run a Protocol of one step per entry of `stores`, each queueing the run log for
+/// `lake<n>/<run_id>.json` in its store as a live publish does.
+fn run_publishing(dir: &Path, stores: Vec<Arc<dyn ObjectStore>>) -> Left {
+    let mut yaml =
+        "name: p\ndb: p.duckdb\nsteps:\n  - name: build\n    command: echo build\n".to_string();
+    for n in 0..stores.len() {
+        yaml.push_str(&format!(
+            "  - name: publish{n}\n    command: echo publish {n}\n"
+        ));
+    }
+    std::fs::write(dir.join("arcform.yaml"), yaml).unwrap();
+    let runs = contract::runs_dir(dir);
+    let engine = crate::engine::mock::MockEngine::new();
+    let during = runs.clone();
+    *engine.on_command.borrow_mut() = Some(Box::new(move |command| {
+        let Some(n) = command.strip_prefix("echo publish ") else {
+            return;
+        };
+        let n: usize = n.parse().unwrap();
+        let key = format!("lake{n}/{}.json", only_run_id(&during));
+        let url = format!("https://lake.example/{key}");
+        crate::lake::queue_run_log_upload(Arc::clone(&stores[n]), key, url, 7);
+    }));
+    let db = dir.join("p.duckdb");
+    let result = run(dir, &engine, &state::DuckDbStateBackend::new(&db), false);
+
+    let run_id = only_run_id(&runs);
+    let stream = std::fs::read_to_string(runs.join(format!("{run_id}.jsonl")))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|l| l["event"] == "run_complete")
+        .map(|l| l["outcome"].as_str().unwrap().to_string())
+        .collect();
+    let record = std::fs::read(runs.join(format!("{run_id}.json"))).unwrap();
+    let state = duckdb::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT outcome FROM _arcform_runs WHERE run_id = ?1",
+            [&run_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    Left {
+        result,
+        run_id,
+        stream,
+        record: serde_json::from_slice(&record).unwrap(),
+        state,
+    }
+}
+
+/// The id of the one run with a status stream under `runs`.
+fn only_run_id(runs: &Path) -> String {
+    let ids: Vec<String> = std::fs::read_dir(runs)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    ids[0].clone()
+}
+
+fn published_outcome(store: &dyn ObjectStore, key: &str) -> Option<String> {
+    let (bytes, _) = store.get(key).unwrap()?;
+    let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    Some(record["run"]["outcome"].as_str().unwrap().to_string())
+}
+
+/// A store whose every write fails: its root is a file.
+fn unwritable(dir: &Path) -> Arc<dyn ObjectStore> {
+    let root = dir.join("not-a-folder");
+    std::fs::write(&root, b"").unwrap();
+    Arc::new(DirStore::new(root))
+}
+
+fn assert_failed_everywhere(left: &Left) {
+    assert!(
+        matches!(left.result, Err(Error::RunLogUpload { .. })),
+        "{:?}",
+        left.result
+    );
+    assert_eq!(left.stream, ["error"], "one run_complete line");
+    assert_eq!(left.record["run"]["outcome"], "error");
+    assert_eq!(left.state, "error");
+}
+
+#[test]
+fn a_failed_upload_leaves_one_outcome_in_every_record_whichever_destination_fails() {
+    for failing in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let good: Arc<dyn ObjectStore> = Arc::new(DirStore::new(dir.path().join("good")));
+        let mut stores = vec![Arc::clone(&good)];
+        stores.insert(failing, unwritable(dir.path()));
+        let left = run_publishing(dir.path(), stores);
+        assert_failed_everywhere(&left);
+        let key = format!("lake{}/{}.json", 1 - failing, left.run_id);
+        assert_eq!(
+            published_outcome(good.as_ref(), &key).as_deref(),
+            Some("error"),
+            "destination {failing} failing"
+        );
+    }
+}
+
+#[test]
+fn uploads_that_all_land_leave_one_success_and_replace_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FaultyStore::new(dir.path().join("store")));
+    let left = run_publishing(dir.path(), vec![store.clone(), store.clone()]);
+    left.result.as_ref().unwrap();
+    assert_eq!(left.stream, ["success"]);
+    assert_eq!(left.record["run"]["outcome"], "success");
+    assert_eq!(left.state, "success");
+    for n in 0..2 {
+        let key = format!("lake{n}/{}.json", left.run_id);
+        assert_eq!(
+            published_outcome(store.as_ref(), &key).as_deref(),
+            Some("success")
+        );
+    }
+    assert_eq!(
+        store.replacements.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+/// The write landed and its reply was lost, so the run fails with its record, saying
+/// `success`, already published.
+#[test]
+fn an_upload_that_landed_without_its_reply_is_corrected_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FaultyStore {
+        lose_first_reply: true.into(),
+        ..FaultyStore::new(dir.path().join("store"))
+    });
+    let left = run_publishing(dir.path(), vec![store.clone()]);
+    assert_failed_everywhere(&left);
+    let key = format!("lake0/{}.json", left.run_id);
+    assert_eq!(
+        published_outcome(store.as_ref(), &key).as_deref(),
+        Some("error")
+    );
+}
+
+#[test]
+fn a_correction_touches_only_this_runs_copy_and_gives_up_after_three_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let to = |store: Arc<FaultyStore>| RunLogUpload {
+        store,
+        key: "runs/r1.json".to_string(),
+        url: "https://lake.example/runs/r1.json".to_string(),
+        snapshot_id: 7,
+    };
+    let store = Arc::new(FaultyStore::new(dir.path().join("store")));
+    let upload = to(store.clone());
+
+    // Nothing there: nothing is written.
+    assert_eq!(
+        correct_published_run_log(&upload, b"old", b"new"),
+        Ok(false)
+    );
+    assert!(store.get("runs/r1.json").unwrap().is_none());
+
+    // Another run's record stays.
+    let put = |bytes: &[u8]| {
+        store
+            .inner
+            .put("runs/r1.json", bytes, PutCondition::Any, None)
+            .unwrap()
+    };
+    put(b"other");
+    assert_eq!(
+        correct_published_run_log(&upload, b"old", b"new"),
+        Ok(false)
+    );
+    assert_eq!(store.get("runs/r1.json").unwrap().unwrap().0, b"other");
+
+    // This run's copy is replaced once, and found in place after that.
+    put(b"old");
+    for _ in 0..2 {
+        assert_eq!(correct_published_run_log(&upload, b"old", b"new"), Ok(true));
+        assert_eq!(store.get("runs/r1.json").unwrap().unwrap().0, b"new");
+    }
+    let replacements =
+        |store: &FaultyStore| store.replacements.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(replacements(&store), 1);
+
+    // A store that keeps refusing is reported, not retried for ever.
+    let refusing = Arc::new(FaultyStore {
+        refuse_replacing: true,
+        ..FaultyStore::new(dir.path().join("refusing"))
+    });
+    refusing
+        .inner
+        .put("runs/r1.json", b"old", PutCondition::Any, None)
+        .unwrap();
+    let e = correct_published_run_log(&to(refusing.clone()), b"old", b"new").unwrap_err();
+    assert!(e.contains("throttling"), "{e}");
+    assert_eq!(replacements(&refusing), 3);
 }
