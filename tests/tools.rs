@@ -25,6 +25,7 @@ mod spatial_operations;
 mod splink;
 mod statsforecast_surprise;
 mod table_profile;
+mod text_extract;
 mod umap_project;
 mod uv_operator;
 mod vetted_extensions;

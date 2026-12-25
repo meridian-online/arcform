@@ -23,6 +23,7 @@ include = [
     "/build.rs",
     "/skills/**",
     "/operators/dlt/rest_fetch.py",
+    "/operators/find_topics/find_topics.py",
     "/operators/frictionless_validate/frictionless_validate.py",
     "/operators/statsforecast/statsforecast_series.py",
     "/operators/surprise/surprise_ratings.py",
@@ -119,6 +120,11 @@ aes-siv = { version = "0.8", default-features = false, features = ["alloc"] }
 # carries (Apache-2.0). Both pure Rust.
 human_name = "2"
 phonenumber = "0.3"
+# `analyse_text@1`: VADER sentiment scores (MIT, bundled VADER lexicon MIT; default `cli`
+# feature off so it does not pull `clap`) and trigram language detection (`whatlang`, MIT).
+# Both are pure Rust and need no network or downloaded model.
+vader-sentimental = { version = "0.1.3", default-features = false }
+whatlang = "0.18.0"
 humantime = "2"
 # The ureq-backed HTTP ingress path: the `http_fetch` + `html_link_discover`
 # operators and the `fresh` precondition's remote HEAD probe (blocking, http/https,

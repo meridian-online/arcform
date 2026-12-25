@@ -3,6 +3,7 @@
 use super::archive_extract::ArchiveExtractConfig;
 use super::datapackage_describe::DatapackageDescribeConfig;
 use super::dlt::{DltConfig, dlt_invocation};
+use super::find_topics::{FindTopicsConfig, find_topics_invocation};
 use super::finetype_validate::{
     FinetypeExtension, FinetypeValidateConfig, resolve_finetype_ext_from,
 };
@@ -97,6 +98,20 @@ fn check_with_names_each_way_a_block_falls_short() {
         json!({"input": "i", "columns": [], "out": "o", "neighbors": 1, "min_dist": 1}),
     );
     assert_eq!(bounded.len(), 3, "{bounded:?}");
+
+    let excl_min = faults(
+        "find_topics",
+        json!({"input": "i", "column": "c", "topics": 2, "out": "t", "weights": "w", "max_df": 0}),
+    );
+    assert_eq!(excl_min.len(), 1, "{excl_min:?}");
+    assert!(excl_min[0].contains("must be above 0"), "{excl_min:?}");
+
+    let max_bound = faults(
+        "find_topics",
+        json!({"input": "i", "column": "c", "topics": 2, "out": "t", "weights": "w", "max_df": 1.5}),
+    );
+    assert_eq!(max_bound.len(), 1, "{max_bound:?}");
+    assert!(max_bound[0].contains("above the most, 1"), "{max_bound:?}");
 
     let pattern = faults(
         "uv",
@@ -478,6 +493,8 @@ fn configuration_fields_of(op: &str) -> BTreeMap<String, BTreeSet<String>> {
         }
         "reconcile" => configuration_fields::<reconcile::ReconcileConfig>(),
         "image_embed" => configuration_fields::<image_embed::ImageEmbedConfig>(),
+        "analyse_text" => configuration_fields::<analyse_text::AnalyseTextConfig>(),
+        "find_topics" => configuration_fields::<FindTopicsConfig>(),
         "archive_create" => configuration_fields::<archive_create::ArchiveCreateConfig>(),
         "stata_write" => configuration_fields::<stata_write::StataWriteConfig>(),
         "google_sheets_write" => {
@@ -1508,7 +1525,7 @@ fn every_operators_schema_types_agree_with_what_its_configuration_admits() {
 }
 
 /// The operators that run a frozen Python script.
-const SCRIPT_OPERATORS: [&str; 7] = [
+const SCRIPT_OPERATORS: [&str; 8] = [
     "frictionless_validate",
     "splink",
     "ydf",
@@ -1516,6 +1533,7 @@ const SCRIPT_OPERATORS: [&str; 7] = [
     "surprise",
     "dlt",
     "umap_project",
+    "find_topics",
 ];
 
 /// Options a frozen script declares that no `with:` key reaches, each with the
@@ -1559,6 +1577,11 @@ fn script_invocation(op: &str, with: &Value, dir: &Path) -> Result<Vec<String>> 
             let cfg = UmapProjectConfig::parse(with)?;
             cfg.validate()?;
             umap_project_invocation(&cfg, dir)
+        }
+        "find_topics" => {
+            let cfg = FindTopicsConfig::parse(with)?;
+            cfg.validate()?;
+            find_topics_invocation(&cfg, dir)
         }
         other => panic!("`{other}` is not a frozen-script operator"),
     }
@@ -3078,6 +3101,8 @@ fn configured(op: &str, with: &Json) -> std::result::Result<String, String> {
         }
         "reconcile" => read_as::<reconcile::ReconcileConfig>(with),
         "image_embed" => read_as::<image_embed::ImageEmbedConfig>(with),
+        "analyse_text" => read_as::<analyse_text::AnalyseTextConfig>(with),
+        "find_topics" => read_as::<FindTopicsConfig>(with),
         "archive_create" => read_as::<archive_create::ArchiveCreateConfig>(with),
         "stata_write" => read_as::<stata_write::StataWriteConfig>(with),
         "google_sheets_write" => read_as::<google_sheets_write::GoogleSheetsWriteConfig>(with),
@@ -3335,6 +3360,7 @@ fn plan_of(op: &str, with: &Json, dir: &Path) -> std::result::Result<Json, Strin
         }
         "reconcile" => reconcile::plan(&with).map_err(refused)?,
         "image_embed" => image_embed::plan(&with).map_err(refused)?,
+        "analyse_text" => analyse_text::plan(&with).map_err(refused)?,
         "archive_create" => archive_create::plan(&with).map_err(refused)?,
         "stata_write" => stata_write::plan(&with).map_err(refused)?,
         "google_sheets_write" => google_sheets_write::plan(&with).map_err(refused)?,

@@ -7277,6 +7277,55 @@
    "long_name": "google_sheets_write",
    "sentence": "Replace what a sheet of a Google Sheets spreadsheet holds with a table.",
    "title": "Write to Google Sheets"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Detect language"
+    },
+    {
+     "word": "Language detection"
+    },
+    {
+     "word": "Sentiment analysis"
+    },
+    {
+     "word": "Score sentiment"
+    },
+    {
+     "word": "VADER sentiment"
+    },
+    {
+     "word": "whatlang"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "analyse_text",
+   "sentence": "Add VADER sentiment scores and detected language columns for each row of a text column.",
+   "title": "Score sentiment and detect language"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Latent Dirichlet allocation"
+    },
+    {
+     "word": "LatentDirichletAllocation"
+    },
+    {
+     "word": "LDA"
+    },
+    {
+     "word": "Topic modelling"
+    },
+    {
+     "word": "Topic modeling"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "find_topics",
+   "sentence": "Discover topics across a Parquet file's text column with latent Dirichlet allocation, writing the topics and each document's topic weights.",
+   "title": "Find topics in text"
   }
  ],
  "version": 1
