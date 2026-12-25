@@ -6223,12 +6223,10 @@ fn upstream_input_hash(
         }
     }
     // One whose value this step names is compared by that value instead (see
-    // [`capture_staleness`]), once its row holds a hash to compare.
+    // [`capture_staleness`]).
     let named = step_captures(step, steps, dir).unwrap_or_default();
     for name in upstream {
-        if named.values().any(|by| &by.name == name)
-            && recorded_params(name, state)?.contains_key(CAPTURED_KEY)
-        {
+        if named.values().any(|by| &by.name == name) {
             continue;
         }
         if steps.iter().any(|s| &s.name == name && s.output.is_some()) {

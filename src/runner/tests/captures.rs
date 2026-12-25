@@ -295,6 +295,103 @@ fn a_step_whose_value_is_no_longer_captured_runs_once() {
     }
 }
 
+/// A command that is stale only because of a step before it runs for the step that names its
+/// value, even when what the command reads proves the same.
+#[test]
+fn a_command_stale_from_upstream_still_runs_for_the_step_that_names_its_value() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/a.txt]\n\
+         \x20 - name: get_tag\n    command: \"echo tag\"\n    output: tag\n    depends_on: [build/a.txt]\n\
+         \x20   preconditions:\n      - modified_after: { path: fresh.txt, period: 24h }\n\
+         \x20 - name: label\n    sql: label.sql\n",
+        &[
+            ("fresh.txt", "ok"),
+            ("build/a.txt", "a\n"),
+            ("label.sql", LABEL),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run_printing(dir.path(), &state, "one");
+    executed(dir.path());
+    fs::write(dir.path().join("label.sql"), format!("{LABEL}\n-- edited")).unwrap();
+    run_printing(dir.path(), &state, "one");
+    assert_eq!(executed(dir.path()), ["fetch", "get_tag", "label"]);
+}
+
+/// A state in which the row of the step called `unreadable` cannot be read.
+struct UnreadableRow<'a> {
+    state: &'a MockStateBackend,
+    unreadable: &'a str,
+}
+
+impl StateBackend for UnreadableRow<'_> {
+    fn init(&self) -> Result<()> {
+        self.state.init()
+    }
+
+    fn get_step_state(&self, step_name: &str) -> Result<Option<state::StepState>> {
+        if step_name == self.unreadable {
+            return Err(std::io::Error::other("the row cannot be read").into());
+        }
+        self.state.get_step_state(step_name)
+    }
+
+    fn record_step(
+        &self,
+        step_name: &str,
+        sql_hash: &str,
+        artifact_hash: &str,
+        pack_hash: &str,
+        param_hash: &str,
+        remote_state: &str,
+        input_hash: &str,
+        status: StepStatus,
+    ) -> Result<()> {
+        self.state.record_step(
+            step_name,
+            sql_hash,
+            artifact_hash,
+            pack_hash,
+            param_hash,
+            remote_state,
+            input_hash,
+            status,
+        )
+    }
+
+    fn start_run(&self) -> Result<String> {
+        self.state.start_run()
+    }
+
+    fn finish_run(&self, id: &str, executed: usize, outcome: &str, retries: usize) -> Result<()> {
+        self.state.finish_run(id, executed, outcome, retries)
+    }
+}
+
+/// A row that cannot be read is an error, not a value that has not changed.
+#[test]
+fn an_unreadable_row_is_not_read_as_an_unchanged_value() {
+    let dir = project(UNGATED);
+    let state = MockStateBackend::new();
+    run_printing(dir.path(), &state, "one");
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let steps = manifest.top_level_steps();
+    let label = steps.iter().find(|s| s.name == "label").unwrap();
+    let staleness = |unreadable: &str| {
+        let state = UnreadableRow {
+            state: &state,
+            unreadable,
+        };
+        capture_staleness(label, steps, dir.path(), &state)
+    };
+    assert_eq!(staleness("other").unwrap(), None);
+    assert!(staleness("label").is_err());
+    assert!(staleness("get_tag").is_err());
+}
+
 /// State written before captured values were recorded says nothing either way: a skipped
 /// command leaves the step skipped, and the next capture runs it once.
 #[test]
