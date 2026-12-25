@@ -1263,8 +1263,9 @@ fn skipped_step_does_not_overwrite_on_init_view_replacement() {
         .json();
     assert_eq!(rows(&answer), &json!([[1]]));
 
-    // Add an `on_init` hook that replaces `v` to read `other.t`, and edit `use_view.sql` so
-    // `mk_view` is skipped while `use_view` runs.
+    // Add an `on_init` hook that replaces `v` to read `other.t`, WITHOUT editing `use_view.sql`.
+    // `mk_view` must stay skipped while `use_view` reruns because its effective connection
+    // changed from `up` to `other`, and persists `other`'s hash and SQLite file artifact hash.
     p.write(
         "arcform.yaml",
         "name: init_override\nconnections:\n  up:\n    type: sqlite\n    path: data/up.sqlite\n  \
@@ -1277,15 +1278,15 @@ fn skipped_step_does_not_overwrite_on_init_view_replacement() {
         "swap_v.sql",
         "CREATE OR REPLACE VIEW v AS SELECT * FROM other.t;\n",
     );
-    p.write(
-        "use_view.sql",
-        "-- changed so use_view reruns while mk_view stays skipped\n\
-         CREATE OR REPLACE TABLE res AS SELECT * FROM v;\n",
-    );
     let out = p.run().ok();
     assert!(
         out.stdout.contains("Skipped mk_view"),
         "expected mk_view to stay skipped:\n{}",
+        out.both()
+    );
+    assert!(
+        out.stdout.contains("Ran use_view"),
+        "expected use_view to rerun when on_init redirected v to other:\n{}",
         out.both()
     );
     let answer2 = p
@@ -1293,4 +1294,25 @@ fn skipped_step_does_not_overwrite_on_init_view_replacement() {
         .ok()
         .json();
     assert_eq!(rows(&answer2), &json!([[99]]));
+
+    // An unchanged rerun skips both steps, and mutating `other.sqlite` reruns `use_view`
+    // without `--force`.
+    let out3 = p.run().ok();
+    assert!(
+        out3.stdout.contains("Skipped mk_view") && out3.stdout.contains("Skipped use_view"),
+        "expected both steps to skip on unchanged rerun:\n{}",
+        out3.both()
+    );
+    p.sqlite("ATTACH 'data/other.sqlite' AS s (TYPE sqlite); INSERT INTO s.t VALUES (100);");
+    let out4 = p.run().ok();
+    assert!(
+        out4.stdout.contains("Skipped mk_view") && out4.stdout.contains("Ran use_view"),
+        "expected use_view to rerun when other.sqlite changed:\n{}",
+        out4.both()
+    );
+    let answer4 = p
+        .arc(&["sql", "query", "SELECT count(*) AS n FROM res"], &[])
+        .ok()
+        .json();
+    assert_eq!(rows(&answer4), &json!([[2]]));
 }

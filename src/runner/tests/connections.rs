@@ -1004,4 +1004,94 @@ fn record_local_connection_reads_adds_sqlite_file_to_asset_graph_and_staleness()
         step_assets.declared_kind.get("data/up.sqlite"),
         Some(&crate::asset_kind::AssetKind::File)
     );
+
+    // A step that already produces the local database file must not gain a spurious read edge.
+    let mut graph_writer = AssetGraph::build(&manifest, dir.path());
+    graph_writer
+        .steps
+        .get_mut("use_view")
+        .unwrap()
+        .produces
+        .insert("data/up.sqlite".to_string());
+    graph_writer.record_local_connection_reads(&manifest, &step_needs);
+    assert!(
+        !graph_writer.steps["use_view"]
+            .reads
+            .contains("data/up.sqlite")
+    );
+
+    // `would_run` (with `step_needs: None`) plans per-step connection needs and hashes
+    // local SQLite files behind stored views when deciding freshness.
+    let db_dir = tempfile::tempdir().unwrap();
+    setup_project(
+        db_dir.path(),
+        "name: t\ndb: local.duckdb\nconnections:\n  up:\n    type: sqlite\n    \
+         path: data/up.sqlite\n\
+         steps:\n  - name: use_view\n    sql: use_view.sql\n",
+        &[
+            ("use_view.sql", "SELECT * FROM v;"),
+            ("data/up.sqlite", "v1"),
+        ],
+    );
+    let up_duck = db_dir.path().join("up.duckdb");
+    let conn = crate::scratch_duckdb::open(&db_dir.path().join("local.duckdb")).unwrap();
+    conn.execute_batch(&format!(
+        "ATTACH '{}' AS up; CREATE TABLE up.t AS SELECT 1 AS n;\n\
+         CREATE VIEW v AS SELECT * FROM up.t;",
+        up_duck.display()
+    ))
+    .unwrap();
+    drop(conn);
+
+    let m = Manifest::load(db_dir.path()).unwrap();
+    let backend = crate::state::DuckDbStateBackend::for_protocol(&m, db_dir.path()).unwrap();
+    backend.init().unwrap();
+    let built = AssetGraph::build_with_sql(&m, db_dir.path(), None);
+    let descriptors = connection_descriptors(&m, db_dir.path());
+    let mut needs = crate::connection::Needs::none();
+    needs.insert("up");
+    let mut step_needs_map = HashMap::new();
+    step_needs_map.insert("use_view".to_string(), needs.clone());
+    let enriched = built.graph.with_local_connection_reads(&m, &step_needs_map);
+    let sql_hash = sql_config_hash_with_needs(
+        &m,
+        &m.top_level_steps()[0],
+        b"SELECT * FROM v;",
+        enriched.steps.get("use_view"),
+        &descriptors,
+        Some(&needs),
+    );
+    let all_produced = all_produced_assets(&enriched);
+    let artifact_hash = produced_artifact_hash(
+        &m.top_level_steps()[0],
+        db_dir.path(),
+        &enriched,
+        &all_produced,
+        Unreadable::WithholdsTheHash,
+    )
+    .unwrap();
+    backend
+        .record_step(
+            "use_view",
+            crate::state::RanWith {
+                sql_hash: &sql_hash,
+                artifact_hash: &artifact_hash,
+                pack_hash: "",
+                param_hash: "",
+                remote_state: "",
+                input_hash: "",
+            },
+            crate::state::StepStatus::Success,
+        )
+        .unwrap();
+    drop(backend);
+
+    // Unchanged: `would_run` sees `use_view` as fresh.
+    let w1 = would_run(&m, db_dir.path(), &built.graph).unwrap();
+    assert!(!w1.stale.contains("use_view"), "{:?}", w1.stale);
+
+    // Mutate `data/up.sqlite`: `would_run` sees `use_view` as stale.
+    std::fs::write(db_dir.path().join("data/up.sqlite"), "v2").unwrap();
+    let w2 = would_run(&m, db_dir.path(), &built.graph).unwrap();
+    assert!(w2.stale.contains("use_view"), "{:?}", w2.stale);
 }

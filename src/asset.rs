@@ -253,9 +253,29 @@ fn tables_on(alias: &str, assets: &introspect::SqlAssets) -> BTreeSet<String> {
 }
 
 impl AssetGraph {
+    /// Return a clone of this graph with local file-backed connections discovered through
+    /// connection planning added to each consumer step's `reads`.
+    pub(crate) fn with_local_connection_reads(
+        &self,
+        manifest: &Manifest,
+        step_needs: &HashMap<String, crate::connection::Needs>,
+    ) -> Self {
+        let mut graph = AssetGraph {
+            steps: self.steps.clone(),
+            step_order: self.step_order.clone(),
+            warnings: self.warnings.clone(),
+            unreadable: self.unreadable.clone(),
+            passthrough_refusals: self.passthrough_refusals.clone(),
+        };
+        graph.record_local_connection_reads(manifest, step_needs);
+        graph
+    }
+
     /// Add local file-backed connections discovered through connection planning (for example
     /// via a stored view or macro) to each step's `reads` so artifact hashing, upstream
     /// input tracking, and downstream staleness treat them identically to direct table reads.
+    /// Steps that already produce the database file are skipped so write-only steps do not
+    /// gain spurious read edges.
     pub(crate) fn record_local_connection_reads(
         &mut self,
         manifest: &Manifest,
@@ -277,7 +297,7 @@ impl AssetGraph {
                 continue;
             };
             for &(alias, path) in &local_files {
-                if needs.includes(alias) {
+                if needs.includes(alias) && !step_assets.produces.contains(&path.to_lowercase()) {
                     StepAssets::record(
                         &mut step_assets.reads,
                         &mut step_assets.declared_case,

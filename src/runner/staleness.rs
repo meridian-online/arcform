@@ -561,7 +561,8 @@ pub(super) fn would_run_with(
     let snapshot = state::DuckDbStateBackend::for_protocol(manifest, dir)?.snapshot()?;
     let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
     let available_params = resolve_available_params(&manifest.params, &dotenv_vars, cli_params);
-    let computed_needs = if step_needs.is_none()
+    let no_strip = std::collections::BTreeSet::new();
+    if step_needs.is_none()
         && manifest.has_sql_steps()
         && !crate::connection::all_connection_names(manifest).is_empty()
     {
@@ -569,25 +570,48 @@ pub(super) fn would_run_with(
         let db_path = manifest.db_path(dir).unwrap_or_default();
         let built = AssetGraph::build_with_sql(manifest, dir, None);
         let session = super::ConnectionSession::new(manifest, dir, &db_path, &resolver, None);
-        Some(session.plan_needs(manifest, dir, &built.sql_steps)?.steps)
-    } else {
-        None
-    };
-    let effective_needs = step_needs.or(computed_needs.as_ref());
-    let enriched_graph = effective_needs.map(|needs| {
-        let mut graph = AssetGraph {
-            steps: asset_graph.steps.clone(),
-            step_order: asset_graph.step_order.clone(),
-            warnings: Vec::new(),
-            unreadable: Vec::new(),
-            passthrough_refusals: Vec::new(),
+        let mut planned = session.plan_needs(manifest, dir, &built.sql_steps)?;
+        let max_passes = manifest.top_level_steps().len() + 2;
+        let mut pass = 0;
+        let staleness = loop {
+            let enriched = asset_graph.with_local_connection_reads(manifest, &planned.steps);
+            let all_produced = all_produced_assets(&enriched);
+            let st = compute_staleness(&StalenessInputs {
+                protocol: ProtocolAssets {
+                    manifest,
+                    dir,
+                    source_dir: dir,
+                    state: &snapshot,
+                    asset_graph: &enriched,
+                    all_produced: &all_produced,
+                },
+                force: false,
+                env: None,
+                strip_env: &no_strip,
+                secret_resolver: None,
+                resolved_params: &available_params,
+                packs,
+                step_needs: Some(&planned.steps),
+            })?;
+            let mut active = st.stale.clone();
+            active.extend(st.undecided.iter().cloned());
+            let reconciled =
+                session.plan_needs_for_runnable(manifest, dir, &built.sql_steps, &active)?;
+            pass += 1;
+            if reconciled.steps == planned.steps || pass >= max_passes {
+                break st;
+            }
+            planned = reconciled;
         };
-        graph.record_local_connection_reads(manifest, needs);
-        graph
-    });
+        return Ok(WouldRun {
+            stale: staleness.stale,
+            undecided: staleness.undecided,
+        });
+    }
+    let enriched_graph =
+        step_needs.map(|needs| asset_graph.with_local_connection_reads(manifest, needs));
     let effective_graph = enriched_graph.as_ref().unwrap_or(asset_graph);
     let all_produced = all_produced_assets(effective_graph);
-    let no_strip = std::collections::BTreeSet::new();
     let staleness = compute_staleness(&StalenessInputs {
         protocol: ProtocolAssets {
             manifest,
@@ -603,7 +627,7 @@ pub(super) fn would_run_with(
         secret_resolver: None,
         resolved_params: &available_params,
         packs,
-        step_needs: effective_needs,
+        step_needs,
     })?;
     Ok(WouldRun {
         stale: staleness.stale,

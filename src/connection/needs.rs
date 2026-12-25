@@ -781,9 +781,32 @@ fn is_dynamic_fn(name: &str) -> bool {
 /// function that takes a connection alias (or internal secret name) as a string argument.
 fn connection_arg_spec(name: &str) -> Option<(usize, &'static str)> {
     match name {
-        "postgres_query" | "mysql_query" | "bigquery_query" | "redshift_query" | "athena_query"
-        | "sqlite_query" | "postgres_execute" | "mysql_execute" | "bigquery_execute"
-        | "redshift_execute" | "athena_execute" | "sqlite_execute" => Some((0, "")),
+        "postgres_query"
+        | "mysql_query"
+        | "bigquery_query"
+        | "redshift_query"
+        | "athena_query"
+        | "sqlite_query"
+        | "postgres_execute"
+        | "mysql_execute"
+        | "bigquery_execute"
+        | "redshift_execute"
+        | "athena_execute"
+        | "sqlite_execute"
+        | "ducklake_snapshots"
+        | "ducklake_table_info"
+        | "ducklake_table_changes"
+        | "ducklake_table_insertions"
+        | "ducklake_table_deletions"
+        | "ducklake_list_files"
+        | "ducklake_options"
+        | "ducklake_merge_adjacent_files"
+        | "ducklake_expire_snapshots"
+        | "ducklake_cleanup_old_files"
+        | "ducklake_flush_inlined_data"
+        | "ducklake_set_option"
+        | "ducklake_current_snapshot"
+        | "ducklake_last_committed_snapshot" => Some((0, "")),
         "snowflake_query" => Some((1, "__arc_conn_")),
         _ => None,
     }
@@ -811,8 +834,10 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
         if let SqlTok::Punct(b) = tokens[i] {
             match b {
                 b'(' => {
+                    // Keep `expect_relation` across `(` so parenthesised joins such as
+                    // `FROM (up.t JOIN b USING (id))` scan `up.t`; subquery openers
+                    // (`SELECT`, `WITH`, `VALUES`) clear `expect_relation` immediately.
                     paren_depth += 1;
-                    expect_relation = false;
                 }
                 b')' => {
                     if from_paren_depth.last() == Some(&paren_depth) {
@@ -913,16 +938,13 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                     continue;
                 }
                 "join" | "lateral" | "into" | "update" | "copy" | "truncate" | "describe"
-                | "desc" | "summarize" | "pivot" | "unpivot" => {
+                | "desc" | "summarize" | "pivot" | "unpivot" | "pivot_wider" | "pivot_longer" => {
                     expect_relation = true;
                     i += 1;
                     continue;
                 }
-                "table" => {
-                    // `TABLE <rel>` reads a table/view, whereas `CREATE [OR REPLACE] [TEMP]
-                    // TABLE <target>` or `DROP TABLE <target>` targets a DDL object without
-                    // reading any prior view of that name (though `CREATE TABLE conn.t`
-                    // still attaches `conn`).
+                "table" | "schema" | "view" | "sequence" | "type" | "macro" | "function"
+                | "index" => {
                     let is_ddl = i > 0
                         && tokens[..i]
                             .iter()
@@ -940,14 +962,26 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                                 j += 1;
                             }
                         }
-                        if let Some((parts, next)) = read_ident_chain(tokens, j) {
+                        if let Some((parts, mut next)) = read_ident_chain(tokens, j) {
                             if parts.len() >= 2 && conn_names.contains(parts[0]) {
                                 entry.connections.insert(parts[0].to_string());
+                            }
+                            // `CREATE [UNIQUE] INDEX idx ON <conn>.<table> (...)`: also inspect
+                            // the target table after `ON` without recording it as a view read.
+                            if text == "index"
+                                && tokens.get(next).is_some_and(|t| t.is_kw("on"))
+                                && let Some((tbl_parts, tbl_next)) =
+                                    read_ident_chain(tokens, next + 1)
+                            {
+                                if tbl_parts.len() >= 2 && conn_names.contains(tbl_parts[0]) {
+                                    entry.connections.insert(tbl_parts[0].to_string());
+                                }
+                                next = tbl_next;
                             }
                             i = next;
                             continue;
                         }
-                    } else {
+                    } else if text == "table" {
                         expect_relation = true;
                     }
                     i += 1;
@@ -961,9 +995,17 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                     i += 1;
                     continue;
                 }
+                "on" => {
+                    // `JOIN ... ON <expr>` ends relation expectation without leaving the
+                    // enclosing `FROM` list, so `FROM a JOIN b ON a.id = b.id, up.t` still
+                    // scans `up.t` after the comma.
+                    expect_relation = false;
+                    i += 1;
+                    continue;
+                }
                 "where" | "group" | "order" | "having" | "limit" | "offset" | "union"
                 | "intersect" | "except" | "qualify" | "window" | "set" | "values" | "select"
-                | "on" | "returning" => {
+                | "with" | "returning" => {
                     expect_relation = false;
                     if from_paren_depth.last() == Some(&paren_depth) {
                         from_paren_depth.pop();
@@ -973,17 +1015,29 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                     continue;
                 }
                 "as" => {
-                    // Skip table/column alias immediately following `AS` (unless followed by
-                    // `SELECT`/`(`/`TABLE` in `CREATE VIEW ... AS SELECT ...`).
+                    // Skip a genuine table/column alias after `AS`, but never skip a call
+                    // (`AS m1()`), a qualified name (`AS up.fn()`), or a DuckDB query opener
+                    // (`SELECT`, `WITH`, `FROM`, `TABLE`, `VALUES`, `PIVOT`, `SUMMARIZE`, …).
                     expect_relation = false;
-                    if tokens.get(i + 1).is_some_and(|t| {
-                        matches!(t, SqlTok::Ident { .. })
-                            && !t.is_kw("select")
-                            && !t.is_kw("with")
-                            && !t.is_kw("from")
-                            && !t.is_kw("table")
-                            && !t.is_kw("values")
-                    }) {
+                    let next_is_call_or_qualified =
+                        matches!(tokens.get(i + 2), Some(SqlTok::Punct(b'(' | b'.')));
+                    if !next_is_call_or_qualified
+                        && tokens.get(i + 1).is_some_and(|t| {
+                            matches!(t, SqlTok::Ident { .. })
+                                && !t.is_kw("select")
+                                && !t.is_kw("with")
+                                && !t.is_kw("from")
+                                && !t.is_kw("table")
+                                && !t.is_kw("values")
+                                && !t.is_kw("pivot")
+                                && !t.is_kw("unpivot")
+                                && !t.is_kw("pivot_wider")
+                                && !t.is_kw("pivot_longer")
+                                && !t.is_kw("describe")
+                                && !t.is_kw("desc")
+                                && !t.is_kw("summarize")
+                        })
+                    {
                         i += 2;
                         continue;
                     }
@@ -1309,11 +1363,12 @@ mod tests {
             );
         }
 
-        // Incidental column name, table alias, comment, or ordinary string matching a
-        // connection name (`id`, `warehouse`, `app_db`) does NOT attach that connection.
+        // Incidental column name, table alias, function argument after comma, comment, or
+        // ordinary string matching a connection name does NOT attach that connection.
         for sql in [
             "INSERT INTO audit(id) VALUES (1);",
             "SELECT id.x, 'app_db' FROM local_tbl AS id WHERE id.x > 0;",
+            "SELECT * FROM range(1, id.x);",
             "-- SELECT * FROM warehouse.sales\n/* app_db.orders */\nSELECT 1;",
         ] {
             assert_eq!(needed(sql, None, &names, &defs), Needs::none(), "{sql}");
@@ -1769,6 +1824,84 @@ mod tests {
         assert_eq!(
             needed("SELECT 1;", Some(&step_sql), &names, &defs),
             Needs::Only(set(&["up", "other", "third"]))
+        );
+    }
+
+    #[test]
+    fn scalar_macros_pivot_views_nontable_ddl_parenthesised_joins_and_ducklake_calls() {
+        let names = set(&["up", "lake"]);
+        let mut defs = Definitions::default();
+        defs.record_sql(
+            "CREATE MACRO m1(x) AS (SELECT count(*) FROM up.t);\n\
+             CREATE MACRO m2(x) AS m1(x);\n\
+             CREATE MACRO m_fn() AS up.remote_fn();\n\
+             CREATE MACRO m_tbl() AS TABLE SELECT * FROM up.t;\n\
+             CREATE VIEW v_pivot AS PIVOT up.t ON col USING sum(val);\n\
+             CREATE VIEW v_sum AS SUMMARIZE up.t;\n\
+             CREATE VIEW v_tbl AS TABLE up.t;\n\
+             CREATE VIEW v_lake AS SELECT * FROM ducklake_snapshots('lake');\n",
+            &names,
+        );
+        for sql in [
+            "SELECT m2(1);",
+            "SELECT m_fn();",
+            "SELECT * FROM m_tbl();",
+            "SELECT * FROM v_pivot;",
+            "SELECT * FROM v_sum;",
+            "SELECT * FROM v_tbl;",
+        ] {
+            assert_eq!(
+                needed(sql, None, &names, &defs),
+                Needs::Only(set(&["up"])),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            needed("SELECT * FROM v_lake;", None, &names, &defs),
+            Needs::Only(set(&["lake"]))
+        );
+
+        // Connection-qualified non-table DDL and `CREATE INDEX ... ON <conn>.<table>`.
+        for sql in [
+            "CREATE SCHEMA IF NOT EXISTS up.analytics;",
+            "DROP SCHEMA up.analytics;",
+            "CREATE SEQUENCE up.seq;",
+            "CREATE TYPE up.e AS ENUM ('a');",
+            "DROP MACRO up.m;",
+            "CREATE INDEX idx ON up.t (id);",
+            "DROP INDEX up.idx;",
+        ] {
+            assert_eq!(
+                needed(sql, None, &names, &defs),
+                Needs::Only(set(&["up"])),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            needed("CREATE SCHEMA local_s;", None, &names, &defs),
+            Needs::none()
+        );
+
+        // Comma-join after `ON` and parenthesised joins preserve relation scanning;
+        // `WITH` subqueries clear relation expectation.
+        for sql in [
+            "SELECT * FROM a JOIN b ON a.id = b.id, up.t;",
+            "SELECT * FROM (up.t JOIN b USING (id));",
+        ] {
+            assert_eq!(
+                needed(sql, None, &names, &defs),
+                Needs::Only(set(&["up"])),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            needed(
+                "SELECT * FROM (WITH c AS (SELECT 1) SELECT * FROM c);",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::none()
         );
     }
 }

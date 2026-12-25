@@ -1950,23 +1950,27 @@ pub(crate) fn run_with_request(
     // parser instead. A DuckDB 2 that gives no tree at all refuses here too, from the graph's
     // own questions.
     let built_graph = AssetGraph::build_with_sql(&manifest, dir, None);
-    let mut asset_graph = built_graph.graph;
+    let base_asset_graph = built_graph.graph;
     let step_sqls = built_graph.sql_steps;
-    if !asset_graph.unreadable.is_empty() {
-        let refusals: Vec<String> = asset_graph.unreadable.iter().map(|u| u.refusal()).collect();
+    if !base_asset_graph.unreadable.is_empty() {
+        let refusals: Vec<String> = base_asset_graph
+            .unreadable
+            .iter()
+            .map(|u| u.refusal())
+            .collect();
         return Err(Error::SqlReader(refusals.join("\n")));
     }
     // A step on a connection whose SQL is not one query arc can send there is refused by
     // name: the graph holds it as touching nothing, and running it would write remotely.
-    if !asset_graph.passthrough_refusals.is_empty() {
+    if !base_asset_graph.passthrough_refusals.is_empty() {
         return Err(Error::SqlReader(
-            asset_graph.passthrough_refusals.join("\n"),
+            base_asset_graph.passthrough_refusals.join("\n"),
         ));
     }
-    crate::check::refuse_check_shapes(&manifest, dir, &asset_graph)?;
-    crate::check::refuse_publish_before_error_check(&manifest, &asset_graph)?;
-    crate::block::refuse_publishing_sql(&manifest, &asset_graph)?;
-    asset_graph.validate_no_input_writes(&manifest, dir, None)?;
+    crate::check::refuse_check_shapes(&manifest, dir, &base_asset_graph)?;
+    crate::check::refuse_publish_before_error_check(&manifest, &base_asset_graph)?;
+    crate::block::refuse_publishing_sql(&manifest, &base_asset_graph)?;
+    base_asset_graph.validate_no_input_writes(&manifest, dir, None)?;
 
     // Resolve parameters: dotenv files → manifest defaults → CLI overrides.
     let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
@@ -1994,7 +1998,7 @@ pub(crate) fn run_with_request(
     }
     // Each connection's non-secret settings, for the steps' config hashes and run log.
     let descriptors = connection_descriptors(&manifest, dir);
-    asset_graph.validate_passthrough_refs(&manifest)?;
+    base_asset_graph.validate_passthrough_refs(&manifest)?;
 
     // Plumbed here for the `run_protocol` operator, which passes `--source-dir` so
     // nested child runs resolve relative paths against their original source directory
@@ -2034,14 +2038,14 @@ pub(crate) fn run_with_request(
     let mut pack_plan = PackPlan::build(&manifest)?;
 
     // Print any warnings from asset discovery (e.g. unparseable SQL).
-    for warning in &asset_graph.warnings {
+    for warning in &base_asset_graph.warnings {
         terminal::eprintln_warning(warning);
     }
 
     // A case collision (two produces:/depends_on: declarations differing only by
     // case) is a manifest defect independent of anything on disk — refused before
     // anything runs, not tolerated with a warning.
-    asset_graph.validate_no_case_collisions()?;
+    base_asset_graph.validate_no_case_collisions()?;
 
     // Each step comes after the steps that make what it reads.
     let step_order: Vec<String> = manifest
@@ -2049,7 +2053,7 @@ pub(crate) fn run_with_request(
         .iter()
         .map(|s| s.name.clone())
         .collect();
-    asset_graph.validate_order(&step_order)?;
+    base_asset_graph.validate_order(&step_order)?;
 
     // Earlier successful runs' measures are what a check reads as `measure_history`, and
     // are wanted only when a check or measure step could read them. Under `arc test` a CSV
@@ -2070,8 +2074,7 @@ pub(crate) fn run_with_request(
     crate::block::refuse_unbuilt(&manifest)?;
 
     // Load any existing views/macros from the Protocol's database BEFORE `state.init()`
-    // opens it read-write, then plan which connections each step and hook needs and record
-    // local file-backed connections discovered via views/macros on the asset graph.
+    // opens it read-write, then plan which connections each step and hook needs.
     let mut session = ConnectionSession::new(
         &manifest,
         dir,
@@ -2079,8 +2082,7 @@ pub(crate) fn run_with_request(
         &secret_resolver,
         engine_version.as_ref(),
     );
-    let planned_connections = session.plan_needs(&manifest, dir, &step_sqls)?;
-    asset_graph.record_local_connection_reads(&manifest, &planned_connections.steps);
+    let mut planned_connections = session.plan_needs(&manifest, dir, &step_sqls)?;
 
     // Initialise the state backend (creates tables if needed).
     state.init()?;
@@ -2116,56 +2118,66 @@ pub(crate) fn run_with_request(
     #[cfg(feature = "http-fetch")]
     drop(crate::lake::take_run_log_uploads());
 
-    // Who produces what — computed once, consulted both by staleness detection and by
-    // the artifact hash each successful step records for the *next* run to compare.
-    let all_produced = all_produced_assets(&asset_graph);
-
-    // Determine which steps are stale, and — for the fresh ones — the typed reason
-    // they can be skipped (recorded per step in the contract).
-    let staleness = compute_staleness(&StalenessInputs {
-        protocol: ProtocolAssets {
-            manifest: &manifest,
-            dir,
-            source_dir: &effective_source_dir,
-            state,
-            asset_graph: &asset_graph,
-            all_produced: &all_produced,
-        },
-        force,
-        env: Some(&env_map),
-        strip_env: &all_declared_secret_vars,
-        secret_resolver: Some(&secret_resolver),
-        resolved_params: &resolved_params,
-        packs: &pack_plan,
-        step_needs: Some(&planned_connections.steps),
-    })
-    .map_err(refuse)?;
-
-    // The steps this run will start: a stale step that publishes is left out of a run
-    // that may not publish, so it needs neither its secrets nor its packs.
-    let will_run: std::collections::HashSet<String> = if overrides.no_publish {
-        manifest
-            .top_level_steps()
-            .iter()
-            .filter(|s| staleness.stale.contains(&s.name) && !step_publishes(s))
-            .map(|s| s.name.clone())
-            .collect()
-    } else {
-        staleness.stale.clone()
-    };
+    // Reconcile connection planning, local-connection asset reads, and staleness so a
+    // skipped fresh step never overwrites `on_init`'s view/macro replacements in staleness,
+    // preflight, or the hashes persisted by `StepRun`.
+    let mut asset_graph;
+    let mut all_produced;
+    let mut staleness;
+    let mut will_run;
+    let max_passes = manifest.top_level_steps().len() + 2;
+    let mut pass = 0;
+    loop {
+        asset_graph =
+            base_asset_graph.with_local_connection_reads(&manifest, &planned_connections.steps);
+        all_produced = all_produced_assets(&asset_graph);
+        staleness = compute_staleness(&StalenessInputs {
+            protocol: ProtocolAssets {
+                manifest: &manifest,
+                dir,
+                source_dir: &effective_source_dir,
+                state,
+                asset_graph: &asset_graph,
+                all_produced: &all_produced,
+            },
+            force,
+            env: Some(&env_map),
+            strip_env: &all_declared_secret_vars,
+            secret_resolver: Some(&secret_resolver),
+            resolved_params: &resolved_params,
+            packs: &pack_plan,
+            step_needs: Some(&planned_connections.steps),
+        })
+        .map_err(refuse)?;
+        will_run = if overrides.no_publish {
+            manifest
+                .top_level_steps()
+                .iter()
+                .filter(|s| staleness.stale.contains(&s.name) && !step_publishes(s))
+                .map(|s| s.name.clone())
+                .collect()
+        } else {
+            staleness.stale.clone()
+        };
+        let reconciled = session
+            .plan_needs_for_runnable(&manifest, dir, &step_sqls, &will_run)
+            .map_err(refuse)?;
+        pass += 1;
+        if reconciled.steps == planned_connections.steps || pass >= max_passes {
+            planned_connections = reconciled;
+            break;
+        }
+        planned_connections = reconciled;
+    }
 
     // Validate credentials and extensions only for connections actually needed by due steps
     // or SQL hooks (each step/hook checked on its own prelude), before step 1 and before
-    // creating any run log file under `build/.arcform/runs`. Re-plan with `will_run` so
-    // skipped steps do not overwrite `on_init`'s definition changes.
-    let runnable_connections = session
-        .plan_needs_for_runnable(&manifest, dir, &step_sqls, &will_run)
-        .map_err(refuse)?;
-    let preflight_sets = runnable_connections.preflight_sets(&manifest, &will_run);
+    // creating any run log file under `build/.arcform/runs`.
+    let preflight_sets = planned_connections.preflight_sets(&manifest, &will_run);
     session
         .preflight(&manifest, &preflight_sets, engine, &mut extensions)
         .map_err(refuse)?;
-    let run_needs = runnable_connections.for_runnable(&will_run);
+    let run_needs = planned_connections.for_runnable(&will_run);
 
     // Refuse before step 1 (and before downloading packs or running hooks) if any required
     // secret for runnable steps, lifecycle hooks, or needed connections is missing or empty.
@@ -3049,13 +3061,10 @@ pub(crate) fn check_secrets(
     let resolver = crate::secrets::SecretResolver::new(None, dotenv_vars);
 
     let (runnable_steps, active_connections) = if runnable {
-        let mut built = AssetGraph::build_with_sql(&manifest, dir, None);
+        let built = AssetGraph::build_with_sql(&manifest, dir, None);
         let db_path = manifest.db_path(dir).unwrap_or_default();
         let session = ConnectionSession::new(&manifest, dir, &db_path, &resolver, None);
-        let planned = session.plan_needs(&manifest, dir, &built.sql_steps)?;
-        built
-            .graph
-            .record_local_connection_reads(&manifest, &planned.steps);
+        let mut planned = session.plan_needs(&manifest, dir, &built.sql_steps)?;
         let steps: std::collections::HashSet<String> = if force {
             manifest
                 .top_level_steps()
@@ -3064,21 +3073,33 @@ pub(crate) fn check_secrets(
                 .collect()
         } else {
             let packs = PackPlan::build(&manifest)?;
-            let would = would_run_with(
-                &manifest,
-                dir,
-                &built.graph,
-                &packs,
-                cli_params,
-                Some(&planned.steps),
-            )?;
-            let mut active = would.stale;
-            active.extend(would.undecided);
-            active
+            let max_passes = manifest.top_level_steps().len() + 2;
+            let mut pass = 0;
+            loop {
+                let enriched = built
+                    .graph
+                    .with_local_connection_reads(&manifest, &planned.steps);
+                let would = would_run_with(
+                    &manifest,
+                    dir,
+                    &enriched,
+                    &packs,
+                    cli_params,
+                    Some(&planned.steps),
+                )?;
+                let mut active = would.stale;
+                active.extend(would.undecided);
+                let reconciled =
+                    session.plan_needs_for_runnable(&manifest, dir, &built.sql_steps, &active)?;
+                pass += 1;
+                if reconciled.steps == planned.steps || pass >= max_passes {
+                    planned = reconciled;
+                    break active;
+                }
+                planned = reconciled;
+            }
         };
-        let runnable_planned =
-            session.plan_needs_for_runnable(&manifest, dir, &built.sql_steps, &steps)?;
-        let needs = runnable_planned.for_runnable(&steps);
+        let needs = planned.for_runnable(&steps);
         (Some(steps), Some(needs))
     } else {
         (None, None)
