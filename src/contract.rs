@@ -1648,6 +1648,11 @@ fn build_step(
         sa.produces
             .iter()
             .find_map(|produced| crate::ingress_meta::read(&dir.join(produced)))
+            // When the source was asked is for arc's own preconditions, not the record.
+            .map(|meta| FetchMeta {
+                asked_unix: None,
+                ..meta
+            })
     });
 
     StepEntry {
@@ -3348,6 +3353,7 @@ steps:
                         sha256: "c".repeat(64),
                         content_sha256: None,
                         fetched_unix: Some(1_700_000_000),
+                        asked_unix: None,
                     }),
                     report: None,
                     narrative: Narrative {

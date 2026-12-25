@@ -10,14 +10,18 @@ without it. `test_rest_fetch_e2e.py` runs the fetch itself under `uv`.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import importlib.util
+import io
 import json
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "rest_fetch.py"
@@ -317,6 +321,38 @@ class MainRefusesBeforeAnyRequestTest(unittest.TestCase):
         self.assertEqual(r2.returncode, 2, r2.stderr)
         self.assertIn("with.auth", r2.stderr)
         self.assertNotIn("leaked-cookie-888", r2.stderr)
+
+    def failing_with(self, exc) -> tuple[int, list[str]]:
+        """main() with a fetch that raises `exc`: its exit code and stderr lines."""
+        argv = ["rest_fetch.py", "--source-json", json.dumps(GLEIF), "--out", str(self.out)]
+        stderr = io.StringIO()
+        with mock.patch.object(op, "fetch", side_effect=exc), mock.patch.object(sys, "argv", argv), \
+                contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as stopped:
+            op.main()
+        return stopped.exception.code, stderr.getvalue().splitlines()
+
+    def test_the_status_that_stopped_the_fetch_is_the_last_line(self) -> None:
+        # dlt raises the HTTP error inside one of its own.
+        refused = OSError("404 Client Error")
+        refused.response = types.SimpleNamespace(status_code=404)
+        wrapped = RuntimeError("extraction failed")
+        wrapped.__cause__ = refused
+        code, lines = self.failing_with(wrapped)
+        self.assertEqual(code, 1)
+        self.assertEqual(lines, ["error: fetch failed: OSError: 404 Client Error",
+                                 "arc-source-status: 404"])
+
+    def test_a_failure_the_api_did_not_answer_prints_no_status(self) -> None:
+        unanswered = ConnectionError("refused")
+        unanswered.response = None
+        page = ValueError("data_selector matches nothing")
+        page.response = types.SimpleNamespace(status_code=200)
+        token = OSError("404 Client Error")
+        token.response = types.SimpleNamespace(status_code=404, from_token_endpoint=True)
+        for exc in (unanswered, page, token):
+            code, lines = self.failing_with(exc)
+            self.assertEqual(code, 1)
+            self.assertEqual(len(lines), 1, lines)
 
     def test_load_auth_file_validates_all_four_variants(self) -> None:
         cases = [

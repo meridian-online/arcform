@@ -1007,6 +1007,7 @@ mod tests {
             ("parquet_export", Stage::Publish),
             ("ducklake_publish", Stage::Publish),
             ("datapackage_describe", Stage::Publish),
+            ("describe_write", Stage::Publish),
             ("archive_create", Stage::Publish),
             ("stata_write", Stage::Publish),
             ("google_sheets_write", Stage::Publish),

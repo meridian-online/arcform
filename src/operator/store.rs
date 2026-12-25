@@ -5,6 +5,8 @@
 //! [`crate::sftp`], and files sent to or fetched from FTP, which go through suppaftp (see
 //! [`write_ftp`] and [`read_ftp`]).
 
+#[cfg(feature = "opendal")]
+use crate::error::Answer;
 use crate::error::{Error, Result};
 #[cfg(feature = "opendal")]
 use crate::sftp::{FileNames, Undone, part_name, rename_over};
@@ -181,17 +183,40 @@ impl Store {
         failed(self.op, format!("{doing} {}/{path}: {e}", self.at))
     }
 
-    /// Copy the file at `path` into `to`.
+    /// The store's tag for the object at `path`, which changes when the object does. `None`
+    /// from a file server, which has none, and when the store does not say: the read that
+    /// follows then says what is wrong.
+    pub(super) fn etag(&self, path: &str) -> Option<String> {
+        match &self.client {
+            Client::Dal(dal) if !self.folders => self
+                .rt
+                .block_on(dal.stat(path))
+                .ok()
+                .and_then(|about| about.etag().map(str::to_string)),
+            _ => None,
+        }
+    }
+
+    /// Copy the file at `path` into `to`. A store that says it holds no such object is
+    /// reported as [`Answer::Missing`]; FTP and SFTP servers only fail, since what one says
+    /// of a missing file it may also say of one it will not show.
     pub(super) fn read(&self, path: &str, to: &mut std::fs::File) -> Result<()> {
         if let Some(login) = &self.ftp {
             return read_ftp(login, path, to).map_err(|e| self.failed("read", path, e));
         }
         match &self.client {
             Client::Dal(dal) => {
-                let bytes = self
-                    .rt
-                    .block_on(dal.read(path))
-                    .map_err(|e| self.failed("read", path, e))?;
+                let bytes = self.rt.block_on(dal.read(path)).map_err(|e| {
+                    match (e.kind(), self.failed("read", path, e)) {
+                        (
+                            opendal::ErrorKind::NotFound,
+                            Error::StepFailed {
+                                stderr: message, ..
+                            },
+                        ) => super::source_answered(Answer::Missing, message),
+                        (_, failed) => failed,
+                    }
+                })?;
                 for block in bytes {
                     std::io::Write::write_all(to, &block)
                         .map_err(|e| self.failed("read", path, e))?;

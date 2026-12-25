@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::Manifest;
-use crate::state::hash_directory_contents;
+use crate::state::hash_every_file;
 use crate::terminal::eprintln_warning;
 
 /// What the last successful run of a step left in a folder.
@@ -69,7 +69,7 @@ fn key(dir: &Path, folder: &Path) -> String {
 }
 
 /// Whether the tree at `folder` holds a symbolic link, which
-/// [`hash_directory_contents`] passes over and no step here writes.
+/// [`hash_every_file`] passes over and no step here writes.
 fn holds_link(folder: &Path) -> io::Result<bool> {
     let mut stack = vec![folder.to_path_buf()];
     while let Some(current) = stack.pop() {
@@ -122,7 +122,7 @@ pub(crate) fn unchanged_folders(dir: &Path, manifest: &Manifest) -> Vec<PathBuf>
                     .is_ok_and(|w| folder.canonicalize().is_ok_and(|f| f == w))
                 && folder.symlink_metadata().is_ok_and(|m| m.is_dir())
                 && holds_link(&folder).is_ok_and(|links| !links)
-                && hash_directory_contents(&folder).as_ref() == Some(&recorded.contents);
+                && hash_every_file(&folder).as_ref() == Some(&recorded.contents);
             unchanged.then(|| PathBuf::from(name))
         })
         .collect()
@@ -204,7 +204,7 @@ pub(crate) fn make_ready(dir: &Path, step: &str, folder: &Path) -> io::Result<Re
             "already holds files that arc has no record of step '{step}' writing"
         ));
     };
-    if holds_link(folder)? || hash_directory_contents(folder).as_ref() != Some(&recorded.contents) {
+    if holds_link(folder)? || hash_every_file(folder).as_ref() != Some(&recorded.contents) {
         return refuse(format!("has changed since step '{step}' wrote it"));
     }
     std::fs::rename(folder, &aside)?;
@@ -231,7 +231,7 @@ impl ReadyFolder {
     fn keep_new(self) {
         let mut store = read_store(&self.dir);
         let key = key(&self.dir, &self.folder);
-        match hash_directory_contents(&self.folder) {
+        match hash_every_file(&self.folder) {
             Some(contents) => {
                 let step = self.step.clone();
                 store.insert(key, Fingerprint { step, contents });
@@ -385,6 +385,15 @@ mod tests {
         assert!(place.refusal("export").contains("has changed since"));
         assert_eq!(place.read("mine.txt"), "keep");
         assert_eq!(place.read("a=1/data.csv"), "one");
+    }
+
+    // A step's hash passes over a file of this name; deleting the folder would not.
+    #[test]
+    fn a_file_added_beside_what_arc_wrote_is_kept_whatever_its_name() {
+        let place = Place::written();
+        place.write("a=1/data.csv.arcmeta", "mine");
+        assert!(place.refusal("export").contains("has changed since"));
+        assert_eq!(place.read("a=1/data.csv.arcmeta"), "mine");
     }
 
     #[test]
