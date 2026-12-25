@@ -538,6 +538,7 @@ fn test_param_strip_sql_comments_reads_strings_as_duckdb_does() {
         "SELECT E'it''s \\' --' AS l, getenv('ARC_PARAM_YEAR')",
         "SELECT E'a'' --' AS l, getenv('ARC_PARAM_YEAR')",
         "SELECT 2 - 1, 4 / 2, getenv('ARC_PARAM_YEAR')",
+        "SELECT t.*, getenv('ARC_PARAM_YEAR') FROM t",
     ] {
         assert_eq!(strip(sql), sql);
     }

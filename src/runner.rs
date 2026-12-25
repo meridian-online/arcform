@@ -4335,7 +4335,7 @@ pub(crate) fn check_secrets(
 /// parameter too, so each is kept as it is.
 fn sql_file_outside_comments(file: &[u8]) -> String {
     let (batches, commands) = crate::engine::cli_batches_and_commands(file);
-    let mut out = Vec::with_capacity(file.len());
+    let mut out = Vec::new();
     for batch in &batches {
         out.extend(strip_sql_comments(&batch.text));
         out.push(b'\n');
@@ -4351,7 +4351,7 @@ fn sql_file_outside_comments(file: &[u8]) -> String {
 /// so a comment marker inside a string hides nothing after it.
 fn strip_sql_comments(batch: &[u8]) -> Vec<u8> {
     let sql = crate::engine::strip_unicode_spaces(batch);
-    let mut out = Vec::with_capacity(sql.len());
+    let mut out = Vec::new();
     let mut i = 0;
     while i < sql.len() {
         let (end, comment) = crate::introspect::next_piece(&sql, i);

@@ -270,15 +270,13 @@ impl<'a> ByteOffsets<'a> {
 
     /// The byte `at` is, or the end of the text for a location past it.
     pub(crate) fn of(&self, at: Location) -> usize {
-        let index = |from_one: u64| usize::try_from(from_one).ok()?.checked_sub(1);
-        index(at.line)
-            .zip(index(at.column))
-            .and_then(|(line, column)| {
-                let start = *self.lines.get(line)?;
-                let (within, _) = self.sql[start..].char_indices().nth(column)?;
-                Some(start + within)
-            })
-            .unwrap_or(self.sql.len())
+        let index = |from_one: u64| (from_one as usize).saturating_sub(1);
+        let end = self.sql.len();
+        let start = self.lines.get(index(at.line)).map_or(end, |start| *start);
+        self.sql[start..]
+            .char_indices()
+            .nth(index(at.column))
+            .map_or(end, |(within, _)| start + within)
     }
 }
 
@@ -586,6 +584,29 @@ mod tests {
         );
         assert_eq!(query.target_table, "t");
         assert_eq!(query.remote_sql, "SELECT x FROM ds.src");
+    }
+
+    #[test]
+    fn a_location_is_placed_by_its_line_and_character() {
+        let sql = "é☕ a\r\nñ b";
+        let offsets = ByteOffsets::new(sql);
+        for (line, column, byte) in [
+            (1, 1, 0),
+            (1, 3, 5),
+            (1, 4, 6),
+            (2, 1, 9),
+            (2, 3, 12),
+            // The end of the text, and places past it.
+            (2, 4, sql.len()),
+            (2, 9, sql.len()),
+            (3, 1, sql.len()),
+        ] {
+            assert_eq!(
+                offsets.of(Location::new(line, column)),
+                byte,
+                "{line}:{column}"
+            );
+        }
     }
 
     #[test]
