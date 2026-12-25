@@ -425,7 +425,8 @@ impl StateBackend for LosesLoadAfterFetch {
 }
 
 /// When arc cannot read what a step last read, the run ends there: the step does not run
-/// as though its inputs had changed, and every record of the run says `error`.
+/// as though its inputs had changed. The state row is closed as `error`; the run log and
+/// the status stream say `partial`, as for any run that fails after a step succeeded.
 #[test]
 fn a_run_that_cannot_read_what_a_step_last_read_ends_in_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -458,9 +459,11 @@ fn a_run_that_cannot_read_what_a_step_last_read_ends_in_error() {
     let log = dir.path().join("build/.arcform/runs");
     let record: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(log.join("run-2.json")).unwrap()).unwrap();
-    assert_eq!(record["run"]["outcome"], "error");
+    assert_eq!(record["run"]["outcome"], "partial");
+    let error = record["run"]["error"].as_str().unwrap();
+    assert!(error.contains("the state cannot be read"), "{error}");
     let stream = fs::read_to_string(log.join("run-2.jsonl")).unwrap();
     let last: serde_json::Value = serde_json::from_str(stream.lines().last().unwrap()).unwrap();
     assert_eq!(last["event"], "run_complete");
-    assert_eq!(last["outcome"], "error");
+    assert_eq!(last["outcome"], "partial");
 }
