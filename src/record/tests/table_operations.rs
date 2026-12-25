@@ -32,8 +32,8 @@ fn join_positional_writes_sql_and_validates_inputs() {
         "other_order_by": "seq desc",
         "prefix": "rhs_"
     }));
-    assert!(ordered.contains("(SELECT * FROM a ORDER BY id asc) AS __arc_left"));
-    assert!(ordered.contains("(SELECT * FROM b ORDER BY seq desc) AS __arc_right"));
+    assert!(ordered.contains("(SELECT * FROM a ORDER BY id asc\n) AS __arc_left"));
+    assert!(ordered.contains("(SELECT * FROM b ORDER BY seq desc\n) AS __arc_right"));
     assert!(ordered.contains("AS 'rhs_\\0'"));
 
     for (bad, expected) in [

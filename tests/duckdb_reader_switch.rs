@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 use common::strip_ansi;
 
 const RECORD_ENV: &str = "ARC_DUCKDB_RECORD_BIN";

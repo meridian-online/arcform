@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use arcform::spec::{Manifest, required_secrets};
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 use common::strip_ansi;
 
 fn run_arc(

@@ -51,7 +51,8 @@ fn the_sample_writes_using_sample_stratified_and_split_sql() {
     );
     assert_eq!(
         sql_of(serde_json::json!({ "count": 2, "stratify_by": "product", "seed": 7 })),
-        "CREATE OR REPLACE TABLE \"sampled\" AS\nSELECT __arc_src.*\nFROM orders AS __arc_src\nQUALIFY row_number() OVER (PARTITION BY product\nORDER BY hash(__arc_src, 7)) <= 2;\n"
+        refuse_working_columns(SAMPLE_ROWS, &[("orders", &["__arc_src"])])
+            + "CREATE OR REPLACE TABLE \"sampled\" AS\nSELECT __arc_src.*\nFROM orders AS __arc_src\nQUALIFY row_number() OVER (PARTITION BY product\nORDER BY hash(__arc_src, 7)) <= 2;\n"
     );
     let split_sql = sql_of(serde_json::json!({
         "split_column": "split",

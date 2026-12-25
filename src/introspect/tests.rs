@@ -572,9 +572,12 @@ fn a_step_the_batches_cannot_place_is_still_read_and_has_no_ranges() {
 
 #[test]
 fn lexical_ranges_are_dropped_when_the_cut_counts_statements_differently() {
-    assert_eq!(lexical_ranges("SELECT 1; SELECT 2;", 3, true), [None; 3]);
     assert_eq!(
-        lexical_ranges("SELECT 1; SELECT 2;", 2, true),
+        lexical_ranges("SELECT 1; SELECT 2;", 3, true, &DuckDbDialect {}),
+        [None; 3]
+    );
+    assert_eq!(
+        lexical_ranges("SELECT 1; SELECT 2;", 2, true, &DuckDbDialect {}),
         [Some((0, 9)), Some((10, 19))]
     );
 }
@@ -1561,6 +1564,7 @@ fn test_row_generators_and_catalog_functions_read_no_table() {
     for call in [
         "range(3)",
         "generate_series(1, 5)",
+        "duckdb_columns()",
         "duckdb_functions()",
         "duckdb_tables()",
         "duckdb_secrets()",
@@ -2071,6 +2075,100 @@ fn byte_ranges_ignore_semicolons_in_line_comments() {
     let ranges = statement_byte_ranges(sql);
     assert_eq!(ranges.len(), 1);
     assert_eq!(&sql[ranges[0].0..ranges[0].1], sql.trim_end_matches('\n'));
+}
+
+// Byte ranges: only a `;` outside strings, names and comments splits, whatever bytes they hold.
+#[test]
+fn byte_ranges_read_strings_names_and_comments_as_duckdb_does() {
+    for (sql, count) in [
+        ("SELECT 1 AS a$é$; SELECT 2;", 2),
+        ("SELECT 1 AS a$$; SELECT 2;", 2),
+        ("SELECT $é$;$é$; SELECT 2;", 2),
+        ("SELECT\u{a0}$$;$$; SELECT 2;", 2),
+        ("SELECT 1$$;$$;", 1),
+        ("SELECT 1 AS a", 1),
+        ("SELECT $a", 1),
+        ("SELECT 1 AS `$é$`; SELECT 2;", 2),
+        ("SELECT 1 AS `it's`; SELECT 2;", 2),
+        ("SELECT E'\\' --'; SELECT 2;", 2),
+        ("-- note\rSELECT 1;", 1),
+        ("SELECT 1 /* /* */ ; */; SELECT 2;", 2),
+    ] {
+        assert_eq!(statement_byte_ranges(sql).len(), count, "{sql}");
+    }
+}
+
+// Byte ranges: another engine's SQL is cut by that engine's strings, names and comments.
+#[test]
+fn byte_ranges_follow_the_engine_the_sql_is_for() {
+    let texts = |engine: &str, sql: &'static str| -> Vec<&'static str> {
+        cut_statements(sql, dialect_for_engine(engine).as_ref())
+            .into_iter()
+            .map(|(start, end)| &sql[start..end])
+            .collect()
+    };
+    for engine in ["mysql", "bigquery", "snowflake", "sqlite"] {
+        // A comment does not nest, and a `/` before its `*/` opens none.
+        let union = "/* dir/*/ SELECT 1 UNION ALL /* other */ SELECT 2;";
+        assert_eq!(texts(engine, union), [&union[10..]], "{engine}");
+    }
+    for engine in ["duckdb", "postgres"] {
+        let nested = "SELECT 1 /* a /* b */ ; */; SELECT 2";
+        assert_eq!(
+            texts(engine, nested),
+            ["SELECT 1 /* a /* b */ ; */;", "SELECT 2"],
+            "{engine}"
+        );
+    }
+    for engine in ["mysql", "bigquery", "snowflake"] {
+        assert_eq!(
+            texts(engine, "# today's; orders\nSELECT 1; # done; é"),
+            ["SELECT 1;"],
+            "{engine}"
+        );
+    }
+    assert_eq!(
+        texts(
+            "postgres",
+            "SELECT a #>> '{b}' FROM t; SELECT 'é;' ;\n\n SELECT é -- c \n"
+        ),
+        [
+            "SELECT a #>> '{b}' FROM t;",
+            "SELECT 'é;' ;",
+            "SELECT é -- c"
+        ]
+    );
+    // DuckDB ends a line comment at a carriage return, which sqlparser-rs does not know.
+    let cr = "SELECT 1 -- a\r; SELECT 2";
+    assert_eq!(texts("duckdb", cr), ["SELECT 1 -- a\r;", "SELECT 2"]);
+    assert_eq!(texts("mysql", cr), [cr]);
+    // A byte-order mark is in no statement.
+    let marked = "\u{feff}SELECT 1;\nSELECT 'é'";
+    for engine in ["postgres", "mysql"] {
+        assert_eq!(texts(engine, marked), ["SELECT 1;", "SELECT 'é'"]);
+    }
+    // sqlparser-rs misplaces the tokens inside a version hint, so its file is cut by bytes.
+    let hint = "/*!40101 SET NAMES utf8 */; SELECT 1";
+    assert_eq!(texts("mysql", hint), ["SELECT 1"]);
+    // Only DuckDB reads U+200B as a space, so another engine's name keeps it.
+    let name = "SELECT * FROM orders\u{200b}";
+    assert_eq!(texts("postgres", name), [name]);
+    // SQL with no tokens, for a string left open, is still cut.
+    assert_eq!(
+        texts("postgres", "SELECT 1; SELECT 'a"),
+        ["SELECT 1;", "SELECT 'a"]
+    );
+}
+
+// Byte ranges: a `;` with no code before it is no statement.
+#[test]
+fn byte_ranges_skip_empty_statements() {
+    let sql = ";SELECT 1;; /* a */ ; -- b\n; SELECT 2 ;";
+    let texts: Vec<&str> = statement_byte_ranges(sql)
+        .into_iter()
+        .map(|(start, end)| &sql[start..end])
+        .collect();
+    assert_eq!(texts, ["SELECT 1;", "SELECT 2 ;"]);
 }
 
 // Byte ranges: a `;` inside a dollar-quoted body does not split.
@@ -2858,6 +2956,25 @@ fn a_query_on_a_connection_reads_that_connections_tables() {
         local.through_connections["data/crm.sqlite"],
         set(&["local_crm.customers"])
     );
+}
+
+// A query on a connection is placed in its file by that engine's own comments.
+#[test]
+fn a_query_on_a_connection_is_placed_after_a_comment_holding_an_opener() {
+    let sql = ";/* from data/*.csv */ SELECT count(*) FROM orders";
+    for engine in ["mysql", "bigquery", "snowflake"] {
+        let step =
+            read_sql_on_connection(sql, engine, "shop", &ConnectionAssetTarget::Remote, None);
+        assert_eq!(step.byte_ranges, [Some((23, sql.len()))], "{engine}");
+    }
+    let sql = "\u{feff}SELECT count(*) FROM orders";
+    for engine in ["mysql", "postgres"] {
+        let step =
+            read_sql_on_connection(sql, engine, "shop", &ConnectionAssetTarget::Remote, None);
+        assert_eq!(step.byte_ranges, [Some((3, sql.len()))], "{engine}");
+        assert_eq!(step.is_query, [true], "{engine}");
+        assert!(step.unread.is_empty(), "{engine}");
+    }
 }
 
 // A passthrough function's connection is named by its position: the first argument,

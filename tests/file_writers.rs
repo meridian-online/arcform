@@ -9,7 +9,7 @@ use std::path::Path;
 use arcform::spec::{check_operator_with, operator_preview_sql};
 use serde_json::{Value, json};
 
-mod common;
+use crate::common;
 use common::{arc_run, arc_run_raw, step_outcome, strip_ansi};
 
 const TABLE: &str = "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES \

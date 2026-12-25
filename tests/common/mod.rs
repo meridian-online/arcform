@@ -1,7 +1,11 @@
 //! Helpers shared by the integration tests that drive the real `arc` binary.
 //!
-//! A subdirectory under `tests/`, so cargo compiles it into each test binary rather
-//! than building it as a test target of its own.
+//! A subdirectory under `tests/`. The roots `cli.rs`, `tools.rs` and `live_services.rs`
+//! declare it, and the files `cli.rs` and `tools.rs` name reach it with
+//! `use crate::common;`.
+
+#[allow(dead_code)]
+pub mod site;
 
 use std::path::Path;
 use std::process::Command;

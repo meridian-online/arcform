@@ -336,6 +336,7 @@ impl DltConfig {
         if let Some(ref auth) = cfg.auth {
             auth.validate()?;
         }
+        super::table_cells::check_fetch_dest("dlt", "out", &cfg.out)?;
         Self::refuse_literal_credential_headers(&Value::Mapping(cfg.source.clone()), "source")?;
         Ok(cfg)
     }

@@ -657,7 +657,7 @@ pub(super) fn derive_column_parameters() -> serde_json::Value {
                     so a name that needs quotes is given without them. \
                     A name the table already has fails the run. \
                     The step adds the column as `__arc_derived` first and then renames it, \
-                    so a table that already holds a column of that name is not one this operation can add to.",
+                    so a table that already holds a column of that name fails the run.",
                 "x-kind": "column",
                 "x-new": true,
             },
@@ -684,8 +684,9 @@ pub(super) fn derive_column_parameters() -> serde_json::Value {
 /// refusing, and `ALTER TABLE .. RENAME COLUMN` makes DuckDB refuse it when the
 /// step runs. arc does not open the database when it records, so it cannot
 /// refuse the clash then. `__arc_derived` is a name the step reserves: a table
-/// that already holds a column called that is not one this operation can add to,
-/// since the select would suffix the new column and the `ALTER` rename the old.
+/// that already holds a column called that fails the run
+/// ([`refuse_internal_name_clash`](super::refuse_internal_name_clash)), since the
+/// select would suffix the new column and the `ALTER` rename the old.
 ///
 /// The two are one transaction, as [`rename_column_sql`]'s are, so a clash leaves
 /// no table made under the step's name with the column under its temporary name.
@@ -1260,6 +1261,7 @@ fn promote_headers_sql(recording: &Recording) -> String {
         .get("mode")
         .and_then(serde_json::Value::as_str)
         .unwrap_or(HEADER_MODES[0]);
+    let mut guard = String::new();
     let builder = match mode {
         "demote" => format!(
             "SELECT 'SELECT ' || string_agg(\
@@ -1318,6 +1320,7 @@ fn promote_headers_sql(recording: &Recording) -> String {
                 .get("row")
                 .and_then(serde_json::Value::as_i64)
                 .unwrap_or(1);
+            guard = refuse_working_columns(PROMOTE_HEADERS, &[(recording.on, &["__arc_rn"])]);
             format!(
                 "WITH RECURSIVE __arc_numbered AS (\
                     SELECT row_number() OVER () AS __arc_rn, * FROM {from}\
@@ -1346,7 +1349,7 @@ fn promote_headers_sql(recording: &Recording) -> String {
         }
     };
     format!(
-        "SET VARIABLE __arc_headers_sql = ({builder});\n\
+        "{guard}SET VARIABLE __arc_headers_sql = ({builder});\n\
          CREATE OR REPLACE TABLE {table} AS\n\
          SELECT * FROM query(getvariable('__arc_headers_sql'));\n"
     )
@@ -1859,8 +1862,20 @@ fn encode_column_sql(recording: &Recording) -> String {
                         sql_escape(raw_col)
                     )
                 };
+                // The source column is gone by then when it is not kept.
+                let working: Vec<&str> = [
+                    "__arc_row_id",
+                    "__arc_key",
+                    "__arc_present",
+                    "__arc_null_flag",
+                ]
+                .into_iter()
+                .filter(|name| include_null || *name != "__arc_null_flag")
+                .filter(|name| keep_source || !name.eq_ignore_ascii_case(raw_col))
+                .collect();
+                let working = refuse_working_columns(ENCODE_COLUMN, &[(recording.on, &working)]);
                 let guards = format!(
-                    "SELECT CASE WHEN EXISTS (\n\
+                    "{working}SELECT CASE WHEN EXISTS (\n\
                        SELECT 1\n\
                        FROM (SELECT DISTINCT '{pref_lit}' || CAST({col} AS VARCHAR) AS __arc_n FROM {from} WHERE {col} IS NOT NULL) AS __arc_d\n\
                        JOIN duckdb_columns() AS c\n\
@@ -1886,10 +1901,10 @@ fn encode_column_sql(recording: &Recording) -> String {
                          {guards}\
                          CREATE OR REPLACE TABLE {table} AS\n\
                          WITH __arc_src AS (\n\
-                           SELECT {base}, row_number() OVER () AS __arc_row_id, {key_expr} AS __arc_key, 1 AS __arc_present, CASE WHEN {col} IS NULL THEN 1 ELSE 0 END AS __arc_null\n\
+                           SELECT {base}, row_number() OVER () AS __arc_row_id, {key_expr} AS __arc_key, 1 AS __arc_present, CASE WHEN {col} IS NULL THEN 1 ELSE 0 END AS __arc_null_flag\n\
                            FROM {from}\n\
                          )\n\
-                         SELECT * EXCLUDE (__arc_row_id, __arc_null), __arc_null\n\
+                         SELECT * EXCLUDE (__arc_row_id, __arc_null_flag), __arc_null_flag AS __arc_null\n\
                          FROM (PIVOT __arc_src ON __arc_key USING coalesce(max(__arc_present), 0))\n\
                          ORDER BY __arc_row_id;\n\
                          ALTER TABLE {table} RENAME COLUMN __arc_null TO {out_null};\n\

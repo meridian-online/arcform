@@ -11,7 +11,7 @@
 use std::path::Path;
 use std::process::Command;
 
-mod common;
+use crate::common;
 use common::{step_outcome, strip_ansi};
 
 fn sha256_of(bytes: &[u8]) -> String {

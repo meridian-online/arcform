@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 166] = [
+const EXPORTED: [(&str, &str); 179] = [
     ("Answer", "error.rs"),
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
@@ -98,6 +98,21 @@ const EXPORTED: [(&str, &str); 166] = [
     ("SkippedConnection", "connection/prelude.rs"),
     ("ConnectionDescriptor", "connection/prelude.rs"),
     ("IMPLICIT_ENGINE_ALIAS", "connection/prelude.rs"),
+    // What `arc database` answers with: a database's tables, one table's columns and
+    // keys, and the files a sample was written to.
+    ("TableRef", "database/types.rs"),
+    ("TableEntry", "database/types.rs"),
+    ("TableKind", "database/types.rs"),
+    ("TableDescription", "database/types.rs"),
+    ("ColumnEntry", "database/types.rs"),
+    ("ColumnStats", "database/types.rs"),
+    ("ForeignKey", "database/types.rs"),
+    ("Sample", "database/types.rs"),
+    ("SampleFile", "database/types.rs"),
+    ("Limit", "database/types.rs"),
+    ("Limits", "database/types.rs"),
+    ("DatabaseError", "database/types.rs"),
+    ("DatabaseErrorCode", "database/types.rs"),
     ("Precondition", "precondition.rs"),
     ("ModifiedAfterConfig", "precondition.rs"),
     ("FreshConfig", "precondition.rs"),
@@ -262,7 +277,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 206] = [
+const MODULE_FILES: [&str; 210] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -290,6 +305,17 @@ const MODULE_FILES: [&str; 206] = [
     // The pure session prelude that attaches those connections in a DuckDB process.
     "connection/prelude.rs",
     "contract.rs",
+    // `arc database`: opens a database other than the Protocol's own, read-only, behind
+    // one interface. Private to the crate.
+    "database.rs",
+    // What each kind of database says of its tables, keys and kept statistics. Private
+    // to the crate.
+    "database/catalog.rs",
+    // A sample of one table to Parquet, with the parent rows its keys name. Private to
+    // the crate.
+    "database/sample.rs",
+    // The answers `arc database` gives, as plain values.
+    "database/types.rs",
     // Reads a DuckDB SQL step from DuckDB 2.0's own parse of it. Private to the crate.
     "duckdb_lineage.rs",
     // A SQL file's tokens, asked of the DuckDB command line that runs it. Private to the
@@ -630,7 +656,7 @@ const MODULE_FILES: [&str; 206] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 115] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 128] = [
     (
         "block.rs",
         "ForEach",
@@ -961,6 +987,151 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 115] = [
         "connection/prelude.rs",
         "ConnectionPrelude",
         &["Clone", "PartialEq", "Eq"],
+    ),
+    // What `arc database` answers with. Each is a value that crosses a process boundary
+    // as JSON, so each is serde both ways; the ones holding a share or a count as a
+    // float are not `Eq`.
+    (
+        "database/types.rs",
+        "TableRef",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Hash",
+            "PartialOrd",
+            "Ord",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "TableEntry",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "TableKind",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "TableDescription",
+        &["Debug", "Clone", "PartialEq", "Serialize", "Deserialize"],
+    ),
+    (
+        "database/types.rs",
+        "ColumnEntry",
+        &["Debug", "Clone", "PartialEq", "Serialize", "Deserialize"],
+    ),
+    (
+        "database/types.rs",
+        "ColumnStats",
+        &["Debug", "Clone", "PartialEq", "Serialize", "Deserialize"],
+    ),
+    (
+        "database/types.rs",
+        "ForeignKey",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "Sample",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "SampleFile",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "Limit",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "Limits",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "DatabaseError",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "DatabaseErrorCode",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
     ),
     // The edit values are plain data — comparable and cloneable so a caller can
     // build, inspect and log a proposed edit. Deliberately NOT serde types: an
@@ -2030,7 +2201,9 @@ fn cargo_toml_gates_the_binary_entry_point() {
          `arc`; renaming either breaks every consumer's import or every user's command"
     );
     assert!(
-        manifest.contains("required-features = [\"cli\"]"),
+        manifest.contains(
+            "[[bin]]\nname = \"arc\"\npath = \"src/main.rs\"\nrequired-features = [\"cli\"]\n"
+        ),
         "the `arc` binary must require `cli`, so `--no-default-features` builds the \
          library alone instead of failing on a missing `cli_main`"
     );
@@ -2238,6 +2411,31 @@ fn exported_modules_declare_only_contracted_items() {
             "IMPLICIT_ENGINE_ALIAS",
         ]),
         "a `pub` item in `connection/prelude.rs` is public API once its types are \
+         re-exported; use `pub(crate)` unless you mean to promise it"
+    );
+
+    assert_eq!(
+        pub_items(&src("database/types.rs")),
+        frozen(&[
+            // Re-exported types.
+            "TableRef",
+            "TableEntry",
+            "TableKind",
+            "TableDescription",
+            "ColumnEntry",
+            "ColumnStats",
+            "ForeignKey",
+            "Sample",
+            "SampleFile",
+            "Limit",
+            "Limits",
+            "DatabaseError",
+            "DatabaseErrorCode",
+            // A table's name from its two parts, and an error's code as it is written.
+            "new",
+            "as_str",
+        ]),
+        "a `pub` item in `database/types.rs` is public API once its types are \
          re-exported; use `pub(crate)` unless you mean to promise it"
     );
 
@@ -2559,6 +2757,7 @@ fn the_schema_types_derive_exactly_what_is_recorded() {
         "block.rs",
         "connection.rs",
         "connection/prelude.rs",
+        "database/types.rs",
         "precondition.rs",
         "edit.rs",
         "record.rs",

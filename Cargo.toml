@@ -35,6 +35,10 @@ include = [
     "/CHANGELOG.md",
     "/LICENSE",
 ]
+# Each test target links the whole crate, so the files of tests/ are modules of the few
+# targets under `[[test]]` below, not a target each. `tests/cli.rs` says where a new
+# file goes, and `scripts/check_wiring.py` fails on one no target compiles.
+autotests = false
 
 # The library target. arcform is a binary first, but the spec it runs is now also
 # consumed by sibling Rust tools that must not reimplement the schema — they link
@@ -52,6 +56,36 @@ path = "src/lib.rs"
 name = "arc"
 path = "src/main.rs"
 required-features = ["cli"]
+
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "tools"
+path = "tests/tools.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "library"
+path = "tests/library.rs"
+
+# Against the services scripts/test-services.sh starts; CI's `services` job runs it.
+[[test]]
+name = "live_services"
+path = "tests/live_services.rs"
+required-features = ["cli"]
+
+# These two set an environment variable for the whole process, so each has its own.
+[[test]]
+name = "history_author"
+path = "tests/history_author.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "protocol_db_path_env"
+path = "tests/protocol_db_path_env.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"], optional = true }
