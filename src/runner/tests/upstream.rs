@@ -963,43 +963,35 @@ fn an_input_is_missed_when_it_changed_or_the_step_behind_it_ran_since() {
     assert!(!missed_upstream(&read, &at(5), &UpstreamInputs::default()));
 }
 
-/// A file two steps write is compared by when they ran, and by its bytes once only one does.
-/// Removing the second, at which a run failed, does not hide that the first wrote it again.
+/// A step added above a reader, to make a file the reader now reads, ran in an interrupted
+/// run: the reader has not read that file, though neither its own SQL nor its outputs changed.
 #[test]
-fn a_reader_of_a_file_runs_after_its_second_writer_failed_and_was_removed() {
-    let make = "  - name: make\n    sql: models/make.sql\n    depends_on: [data/in.txt]\n    \
-        produces: [build/a.txt]\n";
-    let tidy = "  - name: tidy\n    sql: models/tidy.sql\n    depends_on: [build/a.txt]\n    \
-        produces: [build/a.txt]\n";
-    let load = "  - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n";
-    let manifest = |steps: &str| format!("name: t\nengine: duckdb\nsteps:\n{steps}");
+fn a_reader_runs_after_an_interrupted_run_made_a_file_it_now_reads() {
+    let make = "  - name: make\n    sql: models/make.sql\n    produces: [build/a.txt]\n";
+    let rest = "  - name: other\n    command: \"echo other\"\n\
+        \x20 - name: load\n    sql: models/load.sql\n";
+    let head = "name: t\nengine: duckdb\nsteps:\n";
     let dir = tempfile::tempdir().unwrap();
     setup_project(
         dir.path(),
-        &manifest(&format!("{make}{tidy}{load}")),
+        &format!("{head}{rest}"),
         &[
-            ("data/in.txt", "one\n"),
+            // The mock engine writes nothing, so the file `make` makes is here already.
             ("build/a.txt", "one\n"),
             ("models/make.sql", "SELECT 1;\n"),
-            ("models/tidy.sql", "SELECT 3;\n"),
             ("models/load.sql", "SELECT 2;\n"),
         ],
     );
     let state = MockStateBackend::new();
     run(dir.path(), &MockEngine::new(), &state, false).unwrap();
 
-    // The mock engine writes nothing, so the file is written here for `make`.
-    fs::write(dir.path().join("data/in.txt"), "two\n").unwrap();
-    fs::write(dir.path().join("build/a.txt"), "two\n").unwrap();
+    let edited = format!("{head}{make}{rest}    depends_on: [build/a.txt]\n");
+    fs::write(dir.path().join("arcform.yaml"), edited).unwrap();
     let interrupted = MockEngine::new();
-    interrupted.set_fail_on_call(1, 1, "tidy failed");
+    interrupted.set_fail_on_call(1, 1, "other failed");
     assert!(run(dir.path(), &interrupted, &state, false).is_err());
+    assert_eq!(sql_run(&interrupted), ["SELECT 1;"]);
 
-    fs::write(
-        dir.path().join("arcform.yaml"),
-        manifest(&format!("{make}{load}")),
-    )
-    .unwrap();
     let resumed = MockEngine::new();
     run(dir.path(), &resumed, &state, false).unwrap();
     assert_eq!(sql_run(&resumed), ["SELECT 2;"]);
