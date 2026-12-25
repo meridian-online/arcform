@@ -932,7 +932,7 @@ fn record_derive_writes_the_model_and_arc_run_adds_the_computed_column() {
     );
     assert_eq!(
         protocol.read("models/02_doubled_orders.sql"),
-        "-- generated: derive-column on orders\n-- operation: {\"arguments\":{\"column\":\"doubled\",\"expression\":\"amount * 2\"},\"on\":\"orders\",\"operation\":\"derive-column\"}\nBEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"doubled_orders\" AS\nSELECT *, amount * 2 AS __arc_derived\nFROM orders;\nSELECT CASE WHEN count(*) > 0 THEN error('derive-column: the table read already has a column called ' || min(own.column_name) || ', a name this step uses for itself; rename that column first') END\nFROM duckdb_columns() AS own\nJOIN duckdb_columns() AS added\n  ON added.table_oid = own.table_oid\n  AND added.database_oid = own.database_oid\n  AND added.column_index > own.column_index\n  AND regexp_replace(lower(added.column_name), '_[0-9]+$', '') = lower(own.column_name)\nWHERE own.database_name = current_database()\n  AND own.schema_name = current_schema()\n  AND lower(own.table_name) = lower('doubled_orders')\n  AND lower(own.column_name) IN ('__arc_derived');\nALTER TABLE \"doubled_orders\" RENAME COLUMN __arc_derived TO doubled;\nCOMMIT;\n"
+        "-- generated: derive-column on orders\n-- operation: {\"arguments\":{\"column\":\"doubled\",\"expression\":\"amount * 2\"},\"on\":\"orders\",\"operation\":\"derive-column\"}\nBEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"doubled_orders\" AS\nSELECT *, amount * 2 AS __arc_derived\nFROM orders;\nSELECT CASE WHEN count(*) > 0 THEN error('derive-column: the table made has a second column called ' || min(own.column_name) || ', a name this step uses for itself; rename that column of the table read, or the value it is named from, first') END\nFROM duckdb_columns() AS own\nJOIN duckdb_columns() AS added\n  ON added.table_oid = own.table_oid\n  AND added.database_oid = own.database_oid\n  AND added.column_index > own.column_index\n  AND regexp_replace(lower(added.column_name), '_[0-9]+$', '') = lower(own.column_name)\nWHERE own.database_name = current_database()\n  AND own.schema_name = current_schema()\n  AND lower(own.table_name) = lower('doubled_orders')\n  AND lower(own.column_name) IN ('__arc_derived');\nALTER TABLE \"doubled_orders\" RENAME COLUMN __arc_derived TO doubled;\nCOMMIT;\n"
     );
     ok(&protocol.arc(&["run"]), "arc run");
     assert_eq!(
@@ -4859,7 +4859,7 @@ fn a_column_named_as_a_step_names_its_own_fails_the_run_and_can_be_renamed() {
         assert_step_lineage(&protocol, "out", &["src"]);
         let said = failed_run(&protocol, &format!("{operation} on {internal}"));
         assert!(
-            said.contains(&format!("already has a column called {internal},")),
+            said.contains(&format!("column called {internal},")),
             "{operation} on {internal} does not name the column:\n{said}"
         );
     }
@@ -4879,6 +4879,15 @@ fn a_column_named_as_a_step_names_its_own_fails_the_run_and_can_be_renamed() {
     );
     ok(&protocol.arc(&["run"]), "arc run rename");
     assert_eq!(answer::<String>(&protocol, "SELECT note FROM out"), "kept");
+
+    // A new name that holds a line break is checked as any other is.
+    let broken = protocol_with_tables(&[(
+        "src",
+        "CREATE OR REPLACE TABLE src AS SELECT 'kept' AS __arc_numbered;\n",
+    )]);
+    record_out(&broken, "number-rows", "src", None, &["column=row\nnumber"]);
+    let said = failed_run(&broken, "a new name holding a line break");
+    assert!(said.contains("column called __arc_numbered,"), "{said}");
 
     // The suffixed name alone is no clash; before the plain one it still is.
     let numbered = |columns: &str| {

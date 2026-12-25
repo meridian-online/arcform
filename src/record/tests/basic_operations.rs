@@ -1383,6 +1383,20 @@ fn only_the_renames_of_arcs_own_column_names_are_checked_for_a_clash() {
         "{check}"
     );
 
+    // A name in quotes may hold a line break, a `;` or a quote, alone or before another.
+    let renames = "ALTER TABLE \"o'ut\" RENAME COLUMN __arc_a TO \"a;\n\"\"b\";\nALTER TABLE \"o'ut\" RENAME COLUMN __arc_b TO \"c\nd\";\nCOMMIT;\n";
+    let written = checked(DERIVE_COLUMN, &format!("{made}{renames}"));
+    let check = written
+        .strip_prefix(made)
+        .and_then(|rest| rest.strip_suffix(renames))
+        .expect("the check goes before both renames");
+    assert!(check.ends_with("IN ('__arc_a', '__arc_b');\n"), "{check}");
+
+    // Text that only looks like a rename ends the reading.
+    let unclosed =
+        "BEGIN TRANSACTION;\nALTER TABLE \"o'ut\" RENAME COLUMN __arc_a TO \"a\" b\";\nCOMMIT;\n";
+    assert_eq!(checked(DERIVE_COLUMN, unclosed), unclosed);
+
     // `rename-column` renames a column of the table's, whatever it is called.
     assert_eq!(checked(RENAME_COLUMN, &sql), sql);
 }
