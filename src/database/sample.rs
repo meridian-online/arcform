@@ -4,7 +4,7 @@
 //! | Database | How the rows are chosen |
 //! |---|---|
 //! | PostgreSQL | `TABLESAMPLE SYSTEM`, at a percentage worked out from the table's estimated rows, and of the rows on those pages a random draw; the first rows for a view, a foreign table or a table never analysed |
-//! | MySQL | rows at even intervals along a whole-number primary key; the first rows without one |
+//! | MySQL | rows at even intervals along a whole-number primary key; the first rows without one, or where more than 10,000 rows are asked for |
 //! | SQLite, DuckDB file | DuckDB's reservoir sample |
 //!
 //! A thousand random rows of each of two tables rarely hold a matching pair, so a join
@@ -192,8 +192,8 @@ impl Attached {
 
     /// MySQL has no sampling clause. Where the table's primary key is one whole-number
     /// column, the sample is the row at or after each of `rows` points spread evenly
-    /// between the key's two ends, each found through the key's index. Otherwise it is
-    /// the first rows the server returns.
+    /// between the key's two ends, each found through the key's index. Otherwise, and
+    /// where more than 10,000 rows are asked for, it is the first rows the server returns.
     fn take_mysql(
         &self,
         clock: &Clock,

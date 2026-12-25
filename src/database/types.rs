@@ -25,7 +25,8 @@ pub struct TableRef {
 }
 
 impl TableRef {
-    /// `schema.name`, each part quoted where it needs to be.
+    /// A table's name from its schema and its own name, each as it is, unquoted. Written
+    /// out, it is `schema.name`, each part quoted where it needs to be.
     pub fn new(schema: Option<&str>, name: &str) -> Self {
         Self {
             schema: schema.map(str::to_string),
