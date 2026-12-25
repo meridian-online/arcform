@@ -42,14 +42,13 @@ pub struct StepState {
     /// step whose remote asset yielded no certifiable validator, or a row written before
     /// this column existed.
     pub remote_state: String,
-    /// SHA-256 hex digest over every FILE, DIRECTORY or PATTERN asset this step reads
-    /// that another step in the manifest produces, as those files stood when the step
-    /// last succeeded: what it read from upstream. A run in which an upstream step re-runs
-    /// compares this with the same files after that step has run, and a step whose
-    /// upstream files hash the same is left fresh (see [`crate::runner`]'s
-    /// `upstream_input_hash`). Empty for a step that cannot skip, for a failure, and for
-    /// a row written before this column existed, which never matches. A marker of the
-    /// format comes first, then three digests; arc 0.3.0 wrote the last alone.
+    /// What this step read from other steps in the manifest when it last succeeded: a file
+    /// by its hash, a table by when the step that made it last ran. Each run compares it
+    /// with what is there now, and a step that read the same is left fresh (see
+    /// [`crate::runner`]'s `upstream_input_hash`). Empty for a step that cannot skip, for a
+    /// failure, and for a row written before this column existed. A marker of the format
+    /// comes first, then each input's value and one SHA-256 hex digest over them all; arc
+    /// 0.3.0 wrote that digest alone.
     pub input_hash: String,
     /// SHA-256 hex digest of the step's SQL/config at its most recent
     /// `StepStatus::Success`, preserved across subsequent failed attempts so a

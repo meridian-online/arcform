@@ -621,7 +621,7 @@ fn a_fingerprint_arc_0_3_0_wrote_still_matches_unchanged_inputs() {
     for name in ["load", "shape"] {
         let mut states = state.states.borrow_mut();
         let row = states.get_mut(name).unwrap();
-        row.input_hash = input_hash_parts(&row.input_hash).unwrap().2.to_string();
+        row.input_hash = UpstreamInputs::recorded(&row.input_hash).unwrap().all;
     }
     let engine = MockEngine::new();
     run(dir.path(), &engine, &state, false).unwrap();
@@ -815,4 +815,45 @@ fn removing_an_upstream_step_does_not_run_an_unchanged_step() {
     let engine = MockEngine::new();
     run(dir.path(), &engine, &state, false).unwrap();
     assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
+}
+
+/// Removing the step an interrupted run failed at does not hide that the run rebuilt a
+/// table: the table's reader still runs, for the inputs it had then and has now.
+#[test]
+fn a_reader_runs_after_the_step_an_interrupted_run_failed_at_is_removed() {
+    let load = "  - name: load\n    sql: models/load.sql\n    depends_on: [data/in.txt]\n";
+    let enrich = "  - name: enrich\n    sql: models/enrich.sql\n";
+    let report = "  - name: report\n    sql: models/report.sql\n";
+    let manifest = |steps: &str| format!("name: t\nengine: duckdb\nsteps:\n{steps}");
+    let read = "CREATE TABLE u AS SELECT * FROM t;";
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        &manifest(&format!("{load}{enrich}{report}")),
+        &[
+            ("data/in.txt", "one\n"),
+            ("models/load.sql", "CREATE TABLE t AS SELECT 1;"),
+            ("models/enrich.sql", "INSERT INTO t VALUES ('b');"),
+            ("models/report.sql", read),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+
+    fs::write(dir.path().join("data/in.txt"), "two\n").unwrap();
+    let interrupted = MockEngine::new();
+    interrupted.set_fail_on_call(1, 1, "enrich failed");
+    assert!(run(dir.path(), &interrupted, &state, false).is_err());
+
+    fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest(&format!("{load}{report}")),
+    )
+    .unwrap();
+    let resumed = MockEngine::new();
+    run(dir.path(), &resumed, &state, false).unwrap();
+    assert_eq!(sql_run(&resumed), [read]);
+    let after = MockEngine::new();
+    run(dir.path(), &after, &state, false).unwrap();
+    assert!(sql_run(&after).is_empty(), "{:?}", sql_run(&after));
 }
