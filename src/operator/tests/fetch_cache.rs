@@ -309,12 +309,13 @@ fn a_poisoned_sidecar_cannot_make_a_second_protocol_delete_a_file() {
     )
     .unwrap();
 
-    // Its next run revalidates, gets a `304`, and keeps its bytes without seeding the
-    // shared store.
+    // Its next run finds that the sidecar does not describe the file, so it downloads the
+    // artifact again and files it under the digest of the bytes that came.
     fetch_with(first.path(), &url, Some(&cache), "").unwrap();
-    assert!(
-        !cache.holds(&url),
-        "a locator was filed under a key that is not a digest"
+    assert_eq!(
+        cache.lookup(&url).map(|filed| filed.sha256),
+        Some(payload_digest()),
+        "a locator was filed under a key that is not the artifact's digest"
     );
 
     // A second Protocol names the same URL. Its lookup is what used to evict.
@@ -355,7 +356,7 @@ fn a_transfer_that_misses_the_pin_is_refused() {
     );
     assert!(!artifact(dir.path()).exists(), "nothing lands");
     assert!(
-        !dir.path().join("build/artifact.part").exists(),
+        !dir.path().join("build/artifact.bin.part").exists(),
         "and no partial file is left to be read"
     );
 }
@@ -933,7 +934,7 @@ fn a_pinned_fetch_fails_on_304_when_cached_bytes_miss_the_pin_matching_empty_sto
             "{label}: no sidecar may be written"
         );
         assert!(
-            !dir.join("build/artifact.part").exists(),
+            !dir.join("build/artifact.bin.part").exists(),
             "{label}: no partial file may remain"
         );
     }
@@ -1176,4 +1177,26 @@ fn a_pinned_fetch_with_matching_bytes_on_disk_does_not_ask_the_origin() {
         0,
         "a pinned artifact already on disk must not ask the origin"
     );
+}
+
+// The record describes the bytes that were fetched. Once the file has been edited, its tag
+// is not sent, so the source's file comes back instead of a `304` that keeps the edit.
+#[cfg(feature = "http-fetch")]
+#[test]
+fn an_unpinned_fetch_replaces_a_file_edited_since_it_was_fetched() {
+    let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+    let url = server.url("/file");
+    let (_store, cache) = shared_cache();
+    for cache in [None, Some(&cache)] {
+        let dir = tempfile::tempdir().unwrap();
+        fetch_with(dir.path(), &url, cache, "").unwrap();
+        std::fs::write(artifact(dir.path()), "edited by hand").unwrap();
+        fetch_with(dir.path(), &url, cache, "").unwrap();
+        assert_eq!(
+            std::fs::read(artifact(dir.path())).unwrap(),
+            origin::PAYLOAD,
+            "with the shared cache: {}",
+            cache.is_some()
+        );
+    }
 }
