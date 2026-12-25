@@ -616,6 +616,48 @@ fn postgres_is_listed_described_and_sampled() {
     assert_eq!(parents["rows"], 1, "{sample:#}");
     assert_eq!(parents["parents_of"], format!("{schema}.notes"));
 
+    // A partition asked for by name has the key it takes from its partitioned table,
+    // once, and that table has it once too, however many partitions there are.
+    server.execute(&[
+        &format!(
+            "CREATE TABLE {schema}.visits(id int, yr int,
+             note_id int REFERENCES {schema}.notes(id), PRIMARY KEY (id, yr))
+             PARTITION BY RANGE (yr)"
+        ),
+        &format!(
+            "CREATE TABLE {schema}.visits_2026 PARTITION OF {schema}.visits
+             FOR VALUES FROM (2026) TO (2027)"
+        ),
+        &format!(
+            "CREATE TABLE {schema}.visits_2027 PARTITION OF {schema}.visits
+             FOR VALUES FROM (2027) TO (2028)"
+        ),
+        &format!("INSERT INTO {schema}.visits VALUES (1, 2026, 1), (2, 2026, 2), (3, 2027, 1)"),
+    ]);
+    for (table, rows) in [("visits_2026", 2), ("visits", 3)] {
+        let table = format!("{schema}.{table}");
+        let described = server.arc(&["describe", &table]);
+        assert_eq!(
+            described["foreign_keys"],
+            json!([{
+                "from": table, "columns": ["note_id"],
+                "to": format!("{schema}.notes"), "references": ["id"],
+            }]),
+            "{described:#}"
+        );
+        let sample = server.arc(&["sample", &table, "--into", dir]);
+        assert_eq!(sample["files"][0]["rows"], rows, "{sample:#}");
+        let parents = one(&sample["files"], "table", &format!("{schema}.notes"));
+        assert_eq!(parents["columns"], json!(["note_id"]), "{sample:#}");
+    }
+    // The table pointed at sees the key from the partitioned table alone.
+    let notes = server.arc(&["describe", &format!("{schema}.notes")]);
+    assert_eq!(
+        notes["referenced_by"].as_array().unwrap().len(),
+        1,
+        "{notes:#}"
+    );
+
     // A password that would end a SQL string, a statement and a quoted setting signs in.
     let (ok, as_reader) = server.arc_as(&reader, password, &["describe", &orders]);
     assert!(ok, "{as_reader:#}");

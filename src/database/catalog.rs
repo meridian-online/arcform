@@ -450,7 +450,8 @@ impl Attached {
         unique_keys.dedup();
 
         // Each foreign key that starts or ends at this table. A partition's copy of its
-        // parent's key is left out. Each column is named apart: DuckDB selects a
+        // parent's key is left out, unless the partition is the table asked about, and so
+        // are the rows PostgreSQL keeps for each partition a key points at. Each column is named apart: DuckDB selects a
         // passthrough query's columns by name, and two of one name are ambiguous.
         let links = self.remote_rows(
             clock,
@@ -469,7 +470,9 @@ impl Attached {
                  ON fa.attrelid = con.conrelid AND fa.attnum = k.child \
                  JOIN pg_catalog.pg_attribute ta \
                  ON ta.attrelid = con.confrelid AND ta.attnum = k.parent \
-                 WHERE con.contype = 'f' AND con.conparentid = 0 \
+                 WHERE con.contype = 'f' AND (con.conparentid = 0 OR (con.conrelid = {oid} \
+                 AND con.conrelid <> (SELECT p.conrelid FROM pg_catalog.pg_constraint p \
+                 WHERE p.oid = con.conparentid))) \
                  AND (con.conrelid = {oid} OR con.confrelid = {oid})"
             ),
         )?;
