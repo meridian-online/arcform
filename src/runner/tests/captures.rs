@@ -420,3 +420,58 @@ fn a_secret_in_a_captured_value_is_not_hashed_into_the_state() {
         captured_hash("two", &scrubber)
     );
 }
+
+/// A run that rebuilt a table and failed before the step that reads it leaves that step to
+/// run next time, though the table is then up to date. The command whose value the step
+/// names runs with it, though its precondition holds.
+#[test]
+fn a_reader_an_interrupted_run_never_reached_runs_with_the_value_it_names() {
+    let label = "CREATE OR REPLACE TABLE labels AS \
+        SELECT x, getenv('ARC_PARAM_OTHER') AS tag FROM base;";
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: base\n    sql: base.sql\n\
+         \x20 - name: stop\n    command: \"echo stop\"\n\
+         \x20 - name: get_other\n    command: \"echo other\"\n    output: other\n\
+         \x20   preconditions:\n      - modified_after: { path: fresh.txt, period: 24h }\n\
+         \x20 - name: label\n    sql: label.sql\n",
+        &[
+            ("fresh.txt", "ok"),
+            ("base.sql", "CREATE OR REPLACE TABLE base AS SELECT 1 AS x;"),
+            ("label.sql", label),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run_printing(dir.path(), &state, "one");
+    executed(dir.path());
+    run_printing(dir.path(), &state, "one");
+    assert_eq!(executed(dir.path()), ["stop"]);
+
+    fs::write(
+        dir.path().join("base.sql"),
+        "CREATE OR REPLACE TABLE base AS SELECT 2 AS x;",
+    )
+    .unwrap();
+    let interrupted = MockEngine::new();
+    interrupted.set_fail_on_call(1, 1, "stop failed");
+    assert!(run(dir.path(), &interrupted, &state, false).is_err());
+    executed(dir.path());
+
+    let engine = MockEngine::new();
+    engine.set_simulated_stdout("one");
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert_eq!(executed(dir.path()), ["stop", "get_other", "label"]);
+    assert!(
+        engine.calls.borrow().iter().any(|c| matches!(
+            c,
+            MockCall::Sql { sql_content, env, .. }
+                if sql_content == label && env.get("ARC_PARAM_OTHER").is_some_and(|v| v == "one")
+        )),
+        "label ran without the value it names"
+    );
+
+    run_printing(dir.path(), &state, "one");
+    assert_eq!(executed(dir.path()), ["stop"]);
+}

@@ -363,3 +363,716 @@ fn a_reader_spelling_its_input_differently_still_skips_on_the_same_bytes() {
     run(dir.path(), &engine, &state, false).unwrap();
     assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
 }
+
+/// A backend whose record of `load` cannot be read once `fetch` has been recorded.
+struct LosesLoadAfterFetch {
+    inner: MockStateBackend,
+    fetched: std::cell::Cell<bool>,
+}
+
+impl StateBackend for LosesLoadAfterFetch {
+    fn init(&self) -> Result<()> {
+        self.inner.init()
+    }
+
+    fn get_step_state(&self, step_name: &str) -> Result<Option<crate::state::StepState>> {
+        if self.fetched.get() && step_name == "load" {
+            return Err(Error::StateBackend("the state cannot be read".to_string()));
+        }
+        self.inner.get_step_state(step_name)
+    }
+
+    fn record_step(
+        &self,
+        step_name: &str,
+        ran_with: RanWith<'_>,
+        status: StepStatus,
+    ) -> Result<()> {
+        if step_name == "fetch" {
+            self.fetched.set(true);
+        }
+        self.inner.record_step(step_name, ran_with, status)
+    }
+
+    fn start_run(&self) -> Result<String> {
+        self.inner.start_run()
+    }
+
+    fn finish_run(
+        &self,
+        run_id: &str,
+        steps_executed: usize,
+        outcome: &str,
+        total_retries: usize,
+    ) -> Result<()> {
+        self.inner
+            .finish_run(run_id, steps_executed, outcome, total_retries)
+    }
+}
+
+/// When arc cannot read what a step last read, the run ends there: the step does not run
+/// as though its inputs had changed. The state row is closed as `error`; the run log and
+/// the status stream say `partial`, as for any run that fails after a step succeeded.
+#[test]
+fn a_run_that_cannot_read_what_a_step_last_read_ends_in_error() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        ALWAYS_FETCHES,
+        &[
+            ("build/a.txt", "one\n"),
+            ("build/b.txt", "loaded\n"),
+            ("build/c.txt", "shaped\n"),
+            ("models/load.sql", "SELECT 1;\n"),
+            ("models/shape.sql", "SELECT 2;\n"),
+        ],
+    );
+    let inner = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &inner, false).unwrap();
+
+    let state = LosesLoadAfterFetch {
+        inner,
+        fetched: std::cell::Cell::new(false),
+    };
+    let engine = MockEngine::new();
+    let err = run(dir.path(), &engine, &state, false).unwrap_err();
+    assert!(matches!(err, Error::StateBackend(_)), "{err:?}");
+    assert!(state.fetched.get(), "the run got as far as `fetch`");
+    assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
+
+    let runs = state.inner.runs.borrow();
+    assert_eq!(runs[1].1, Some((1, "error".to_string())));
+    let log = dir.path().join("build/.arcform/runs");
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(log.join("run-2.json")).unwrap()).unwrap();
+    assert_eq!(record["run"]["outcome"], "partial");
+    let error = record["run"]["error"].as_str().unwrap();
+    assert!(error.contains("the state cannot be read"), "{error}");
+    let stream = fs::read_to_string(log.join("run-2.jsonl")).unwrap();
+    let last: serde_json::Value = serde_json::from_str(stream.lines().last().unwrap()).unwrap();
+    assert_eq!(last["event"], "run_complete");
+    assert_eq!(last["outcome"], "partial");
+}
+
+// ---- An upstream asset rebuilt in a run that stopped before its reader ----
+
+/// A run that rebuilt a table and failed at an unrelated step before the table's reader
+/// leaves the reader to run next time, though its producer is then fresh and nothing
+/// upstream of the reader runs. The reader's row is the one its last success wrote:
+/// nothing in the failed run touched it.
+#[test]
+fn a_reader_an_interrupted_run_never_reached_runs_when_its_producer_is_fresh() {
+    let load = "CREATE TABLE a AS SELECT 1 AS n;";
+    let copy = "CREATE TABLE t AS SELECT * FROM a;";
+    let append = "INSERT INTO t VALUES ('b');";
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: load\n    sql: models/load.sql\n    depends_on: [data/in.txt]\n\
+         \x20 - name: other\n    command: \"echo other\"\n\
+         \x20 - name: copy\n    sql: models/copy.sql\n\
+         \x20 - name: append\n    sql: models/append.sql\n",
+        &[
+            ("data/in.txt", "one\n"),
+            ("models/load.sql", load),
+            ("models/copy.sql", copy),
+            ("models/append.sql", append),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+    let settled = MockEngine::new();
+    run(dir.path(), &settled, &state, false).unwrap();
+    assert!(sql_run(&settled).is_empty(), "{:?}", sql_run(&settled));
+
+    // The file `load` reads changes, `load` rebuilds its table, then `other` fails.
+    fs::write(dir.path().join("data/in.txt"), "two\n").unwrap();
+    let interrupted = MockEngine::new();
+    interrupted.set_fail_on_call(1, 1, "other failed");
+    assert!(run(dir.path(), &interrupted, &state, false).is_err());
+    assert_eq!(sql_run(&interrupted), [load]);
+
+    // `load` is fresh. `copy` never read the rebuilt table, so it runs, and `append`,
+    // which changes the table `copy` makes, runs after it.
+    let resumed = MockEngine::new();
+    run(dir.path(), &resumed, &state, false).unwrap();
+    assert_eq!(sql_run(&resumed), [copy, append]);
+
+    let after = MockEngine::new();
+    run(dir.path(), &after, &state, false).unwrap();
+    assert!(sql_run(&after).is_empty(), "{:?}", sql_run(&after));
+}
+
+/// The same for a file: the reader runs when the interrupted run left different bytes,
+/// and stays skipped when it left the ones the reader last read.
+#[test]
+fn a_file_rewritten_in_an_interrupted_run_runs_its_reader_only_for_new_bytes() {
+    for (bytes, expected) in [("two\n", vec!["SELECT 2;"]), ("one\n", vec![])] {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: make\n    sql: models/make.sql\n    produces: [build/a.txt]\n\
+             \x20 - name: other\n    command: \"echo other\"\n\
+             \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n",
+            &[
+                ("build/a.txt", "one\n"),
+                ("models/make.sql", "SELECT 1;\n"),
+                ("models/load.sql", "SELECT 2;\n"),
+            ],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+
+        // The mock engine writes nothing, so the file is written here for `make`.
+        fs::write(dir.path().join("models/make.sql"), "SELECT 3;\n").unwrap();
+        fs::write(dir.path().join("build/a.txt"), bytes).unwrap();
+        let interrupted = MockEngine::new();
+        interrupted.set_fail_on_call(1, 1, "other failed");
+        assert!(run(dir.path(), &interrupted, &state, false).is_err());
+        assert_eq!(sql_run(&interrupted), ["SELECT 3;"]);
+
+        let resumed = MockEngine::new();
+        run(dir.path(), &resumed, &state, false).unwrap();
+        assert_eq!(sql_run(&resumed), expected, "after {bytes:?}");
+    }
+}
+
+/// A step that writes a table after another step has read it runs after that reader in
+/// every run, so its own execution never counts against the reader: with nothing
+/// changed, neither runs again.
+#[test]
+fn a_later_writer_of_a_table_does_not_make_an_earlier_reader_run_again() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: load\n    sql: models/load.sql\n\
+         \x20 - name: read\n    sql: models/read.sql\n\
+         \x20 - name: append\n    sql: models/append.sql\n",
+        &[
+            ("models/load.sql", "CREATE TABLE t AS SELECT 1;"),
+            ("models/read.sql", "CREATE TABLE u AS SELECT * FROM t;"),
+            ("models/append.sql", "INSERT INTO t VALUES ('b');"),
+        ],
+    );
+    let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
+    let graph = AssetGraph::build(&manifest, dir.path());
+    assert!(graph.steps["read"].reads.contains("t"));
+    assert!(graph.steps["append"].produces.contains("t"));
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+    for _ in 0..2 {
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
+    }
+}
+
+/// A row an earlier arc wrote holds a fingerprint made of other entries, so it differs
+/// with nothing changed. The step stays skipped: running an unchanged `INSERT` again
+/// would append its rows twice.
+#[test]
+fn a_fingerprint_in_an_earlier_format_does_not_run_an_unchanged_step() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: load\n    sql: models/load.sql\n\
+         \x20 - name: append\n    sql: models/append.sql\n",
+        &[
+            ("models/load.sql", "CREATE TABLE t AS SELECT 1;"),
+            ("models/append.sql", "INSERT INTO t VALUES ('b');"),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+    // arc 0.3.0 did not count the creator of a table a step only changes: no entries.
+    state
+        .states
+        .borrow_mut()
+        .get_mut("append")
+        .unwrap()
+        .input_hash = crate::state::content_hash(b"");
+    let engine = MockEngine::new();
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
+}
+
+/// A step whose fingerprint has the same entries in both formats is still skipped after
+/// an upstream re-run that wrote the same bytes.
+#[test]
+fn a_fingerprint_arc_0_3_0_wrote_still_matches_unchanged_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        ALWAYS_FETCHES,
+        &[
+            ("build/a.txt", "one\n"),
+            ("build/b.txt", "loaded\n"),
+            ("build/c.txt", "shaped\n"),
+            ("models/load.sql", "SELECT 1;\n"),
+            ("models/shape.sql", "SELECT 2;\n"),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+    for name in ["load", "shape"] {
+        let mut states = state.states.borrow_mut();
+        let row = states.get_mut(name).unwrap();
+        row.input_hash = UpstreamInputs::recorded(&row.input_hash).unwrap().all;
+    }
+    let engine = MockEngine::new();
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
+}
+
+/// A `command:` step may declare the table it loads by its bare name, which arc takes for
+/// a file and finds none. Its reader is held to that step's last execution, so it too runs
+/// after an interrupted run that ran the step and stopped before the reader.
+#[test]
+fn a_reader_of_a_name_with_no_file_runs_after_an_interrupted_run() {
+    let read = "CREATE TABLE summary AS SELECT count(*) FROM customers;";
+    // The SQL step in front keeps `fetch` from being the only kind of step there is: it
+    // is `fetch` being a command that lets the name stand for its last run.
+    let manifest = |line: &str| {
+        format!(
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: load\n    sql: models/load.sql\n\
+             \x20 - name: fetch\n    command: \"{line}\"\n    produces: [customers]\n\
+             \x20   preconditions:\n      - command: \"true\"\n\
+             \x20 - name: other\n    command: \"echo other\"\n\
+             \x20 - name: read\n    sql: models/read.sql\n"
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        &manifest("echo fetch"),
+        &[
+            ("models/load.sql", "CREATE TABLE a AS SELECT 1 AS n;"),
+            ("models/read.sql", read),
+        ],
+    );
+    let state = MockStateBackend::new();
+    // Forced, since a command step that never ran is left to its precondition.
+    run(dir.path(), &MockEngine::new(), &state, true).unwrap();
+    let settled = MockEngine::new();
+    run(dir.path(), &settled, &state, false).unwrap();
+    assert!(sql_run(&settled).is_empty(), "{:?}", sql_run(&settled));
+
+    // `fetch` runs again, for its new command line, then `other` fails.
+    fs::write(dir.path().join("arcform.yaml"), manifest("echo again")).unwrap();
+    let interrupted = MockEngine::new();
+    interrupted.set_fail_on_call(1, 1, "other failed");
+    assert!(run(dir.path(), &interrupted, &state, false).is_err());
+    assert!(sql_run(&interrupted).is_empty());
+
+    let resumed = MockEngine::new();
+    run(dir.path(), &resumed, &state, false).unwrap();
+    assert_eq!(sql_run(&resumed), [read]);
+    let after = MockEngine::new();
+    run(dir.path(), &after, &state, false).unwrap();
+    assert!(sql_run(&after).is_empty(), "{:?}", sql_run(&after));
+}
+
+/// What a later step wrote to a table kept from run to run is new to an earlier reader in
+/// the next run, as for a step that takes the highest value loaded so far. When a step
+/// upstream makes the writer run, the reader still runs, once for each such write.
+#[test]
+fn an_earlier_reader_of_a_kept_table_runs_after_a_later_step_wrote_to_it() {
+    let read = "CREATE TABLE u AS SELECT * FROM t;";
+    let append = "INSERT INTO t VALUES ('b');";
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: create\n    sql: models/create.sql\n\
+         \x20 - name: read\n    sql: models/read.sql\n\
+         \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/a.txt]\n\
+         \x20 - name: append\n    sql: models/append.sql\n    depends_on: [build/a.txt]\n",
+        &[
+            ("build/a.txt", "one\n"),
+            ("models/create.sql", "CREATE TABLE t (id INT);"),
+            ("models/read.sql", read),
+            ("models/append.sql", append),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+
+    // `append` wrote after `read` read, and has new bytes to load: both run.
+    fs::write(dir.path().join("build/a.txt"), "two\n").unwrap();
+    let loaded = MockEngine::new();
+    run(dir.path(), &loaded, &state, false).unwrap();
+    assert_eq!(sql_run(&loaded), [read, append]);
+
+    // Nothing new to load, but `read` has not seen what `append` wrote last time.
+    let caught_up = MockEngine::new();
+    run(dir.path(), &caught_up, &state, false).unwrap();
+    assert_eq!(sql_run(&caught_up), [read]);
+
+    let settled = MockEngine::new();
+    run(dir.path(), &settled, &state, false).unwrap();
+    assert!(sql_run(&settled).is_empty(), "{:?}", sql_run(&settled));
+}
+
+/// A state read that fails while arc decides what is stale fails the run. Taking it for
+/// a step with nothing recorded would skip a step whose input was rebuilt.
+#[test]
+fn a_failed_state_read_while_deciding_what_is_stale_fails_the_run() {
+    let fetch = "  - name: fetch\n    command: \"echo fetch\"\n    produces: [customers]\n\
+        \x20   preconditions:\n      - command: \"true\"\n\
+        \x20 - name: read\n    sql: models/read.sql\n";
+    let load = "  - name: load\n    sql: models/load.sql\n    produces: [build/a.txt]\n";
+    let extra = "  - name: extra\n    sql: models/extra.sql\n";
+    let report = "  - name: report\n    sql: models/report.sql\n    depends_on: [build/a.txt]\n";
+    let manifest = |steps: &str| format!("name: t\nengine: duckdb\nsteps:\n{steps}");
+    for (first, then) in [
+        // A name with no file, compared by its command's last run.
+        (manifest(fetch), manifest(fetch)),
+        // A file, and a table one of whose two writers has been removed.
+        (
+            manifest(&format!("{load}{extra}{report}")),
+            manifest(&format!("{load}{report}")),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            &first,
+            &[
+                ("build/a.txt", "one\n"),
+                (
+                    "models/read.sql",
+                    "CREATE TABLE summary AS SELECT count(*) FROM customers;",
+                ),
+                ("models/load.sql", "CREATE TABLE t AS SELECT 1;"),
+                ("models/extra.sql", "INSERT INTO t VALUES ('b');"),
+                ("models/report.sql", "CREATE TABLE u AS SELECT * FROM t;"),
+            ],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, true).unwrap();
+        fs::write(dir.path().join("arcform.yaml"), &then).unwrap();
+
+        // Nothing is stale, so every read is one that decides whether something is.
+        let mut failed = 0;
+        loop {
+            state.reads_before_failure.set(Some(failed));
+            let result = run(dir.path(), &MockEngine::new(), &state, false);
+            if state.reads_before_failure.take().is_some() {
+                result.unwrap();
+                break;
+            }
+            assert!(result.is_err(), "read {failed} failed and the run did not");
+            failed += 1;
+        }
+        assert!(failed > 0);
+    }
+}
+
+/// A state read that fails is never taken for a changed input: a step whose upstream ran
+/// again does not run because what it last read could not be looked up.
+#[test]
+fn a_failed_state_read_does_not_run_an_unchanged_step() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: load\n    sql: models/load.sql\n\
+         \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/a.txt]\n\
+         \x20 - name: copy\n    sql: models/copy.sql\n    depends_on: [build/a.txt]\n",
+        &[
+            ("build/a.txt", "one\n"),
+            ("models/load.sql", "CREATE TABLE a AS SELECT 1 AS n;"),
+            ("models/copy.sql", "CREATE TABLE t AS SELECT * FROM a;"),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+
+    let mut failed = 0;
+    loop {
+        state.reads_before_failure.set(Some(failed));
+        let engine = MockEngine::new();
+        let result = run(dir.path(), &engine, &state, false);
+        assert!(
+            sql_run(&engine).is_empty(),
+            "read {failed} failed and ran {:?}",
+            sql_run(&engine)
+        );
+        if state.reads_before_failure.take().is_some() {
+            result.unwrap();
+            break;
+        }
+        failed += 1;
+    }
+    assert!(failed > 0);
+}
+
+/// Taking a step out of the manifest is not new data: a step that changed the
+/// table it made does not run again for it, which would append its rows twice.
+#[test]
+fn removing_an_upstream_step_does_not_run_an_unchanged_step() {
+    let load = "  - name: load\n    sql: models/load.sql\n";
+    let append = "  - name: append\n    sql: models/append.sql\n";
+    let manifest = |steps: &str| format!("name: t\nengine: duckdb\nsteps:\n{steps}");
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        &manifest(&format!("{load}{append}")),
+        &[
+            ("models/load.sql", "CREATE TABLE t AS SELECT 1;"),
+            ("models/append.sql", "INSERT INTO t VALUES ('b');"),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+
+    // The table is loaded, so the step that loaded it goes.
+    fs::write(dir.path().join("arcform.yaml"), manifest(append)).unwrap();
+    let engine = MockEngine::new();
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
+}
+
+/// Removing the step an interrupted run failed at does not hide that the run rebuilt a
+/// table: the table's reader still runs, for the inputs it had then and has now.
+#[test]
+fn a_reader_runs_after_the_step_an_interrupted_run_failed_at_is_removed() {
+    let load = "  - name: load\n    sql: models/load.sql\n    depends_on: [data/in.txt]\n";
+    let enrich = "  - name: enrich\n    sql: models/enrich.sql\n";
+    let report = "  - name: report\n    sql: models/report.sql\n";
+    let manifest = |steps: &str| format!("name: t\nengine: duckdb\nsteps:\n{steps}");
+    let read = "CREATE TABLE u AS SELECT * FROM t;";
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        &manifest(&format!("{load}{enrich}{report}")),
+        &[
+            ("data/in.txt", "one\n"),
+            ("models/load.sql", "CREATE TABLE t AS SELECT 1;"),
+            ("models/enrich.sql", "INSERT INTO t VALUES ('b');"),
+            ("models/report.sql", read),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+
+    fs::write(dir.path().join("data/in.txt"), "two\n").unwrap();
+    let interrupted = MockEngine::new();
+    interrupted.set_fail_on_call(1, 1, "enrich failed");
+    assert!(run(dir.path(), &interrupted, &state, false).is_err());
+
+    fs::write(
+        dir.path().join("arcform.yaml"),
+        manifest(&format!("{load}{report}")),
+    )
+    .unwrap();
+    let resumed = MockEngine::new();
+    run(dir.path(), &resumed, &state, false).unwrap();
+    assert_eq!(sql_run(&resumed), [read]);
+    let after = MockEngine::new();
+    run(dir.path(), &after, &state, false).unwrap();
+    assert!(sql_run(&after).is_empty(), "{:?}", sql_run(&after));
+}
+
+/// A step added above a reader, or renamed, that ran in an interrupted run wrote something
+/// the reader has not read, though the reader's row does not name it.
+#[test]
+fn a_reader_runs_after_an_interrupted_run_ran_a_step_added_or_renamed_above_it() {
+    let load = "  - name: load\n    sql: models/load.sql\n";
+    let rest = "  - name: other\n    command: \"echo other\"\n\
+        \x20 - name: report\n    sql: models/report.sql\n";
+    let manifest = |steps: &str| format!("name: t\nengine: duckdb\nsteps:\n{steps}{rest}");
+    let read = "CREATE TABLE u AS SELECT * FROM t;";
+    let added = format!("{load}  - name: extra\n    sql: models/extra.sql\n");
+    let renamed = load.replace("name: load", "name: fill");
+    for edited in [added, renamed] {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            &manifest(load),
+            &[
+                ("models/load.sql", "CREATE TABLE t AS SELECT 1;"),
+                ("models/extra.sql", "INSERT INTO t VALUES ('b');"),
+                ("models/report.sql", read),
+            ],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+
+        fs::write(dir.path().join("arcform.yaml"), manifest(&edited)).unwrap();
+        let interrupted = MockEngine::new();
+        interrupted.set_fail_on_call(1, 1, "other failed");
+        assert!(run(dir.path(), &interrupted, &state, false).is_err());
+        assert_eq!(sql_run(&interrupted).len(), 1, "{edited}");
+
+        let resumed = MockEngine::new();
+        run(dir.path(), &resumed, &state, false).unwrap();
+        assert_eq!(sql_run(&resumed), [read], "{edited}");
+        let after = MockEngine::new();
+        run(dir.path(), &after, &state, false).unwrap();
+        assert!(sql_run(&after).is_empty(), "{:?}", sql_run(&after));
+    }
+}
+
+/// What counts as something a reader that last ran at "5" has not read.
+#[test]
+fn an_input_is_missed_when_it_changed_or_the_step_behind_it_ran_since() {
+    let map = |held: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+        held.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    let at = |n: usize| format!("{n:06}");
+    let read = UpstreamInputs {
+        before: map(&[("ran\u{1f}load", at(3).as_str()), ("read\u{1f}a.txt", "aa")]),
+        ..Default::default()
+    };
+    for (input, holds, ran, missed) in [
+        ("ran\u{1f}load", at(3), at(3), false),
+        ("ran\u{1f}load", at(6), at(6), true),
+        ("read\u{1f}a.txt", "aa".to_string(), at(6), false),
+        ("read\u{1f}a.txt", "bb".to_string(), at(6), true),
+        ("ran\u{1f}new", at(4), at(4), false),
+        ("ran\u{1f}new", at(6), at(6), true),
+        (
+            "ran\u{1f}new",
+            "never".to_string(),
+            "never".to_string(),
+            false,
+        ),
+        ("read\u{1f}b.txt", "bb".to_string(), at(4), false),
+        ("read\u{1f}b.txt", "bb".to_string(), at(6), true),
+    ] {
+        let now = UpstreamInputs {
+            before: map(&[(input, holds.as_str())]),
+            runs: map(&[(input, ran.as_str())]),
+            ..Default::default()
+        };
+        assert_eq!(
+            missed_upstream(&read, &at(5), &now),
+            missed,
+            "{input} holding {holds}, ran at {ran}"
+        );
+    }
+    // An input that is gone says nothing.
+    assert!(!missed_upstream(&read, &at(5), &UpstreamInputs::default()));
+}
+
+/// A step added above a reader, to make a file the reader now reads, ran in an interrupted
+/// run: the reader has not read that file, though neither its own SQL nor its outputs changed.
+#[test]
+fn a_reader_runs_after_an_interrupted_run_made_a_file_it_now_reads() {
+    let make = "  - name: make\n    sql: models/make.sql\n    produces: [build/a.txt]\n";
+    let rest = "  - name: other\n    command: \"echo other\"\n\
+        \x20 - name: load\n    sql: models/load.sql\n";
+    let head = "name: t\nengine: duckdb\nsteps:\n";
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        &format!("{head}{rest}"),
+        &[
+            // The mock engine writes nothing, so the file `make` makes is here already.
+            ("build/a.txt", "one\n"),
+            ("models/make.sql", "SELECT 1;\n"),
+            ("models/load.sql", "SELECT 2;\n"),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+
+    let edited = format!("{head}{make}{rest}    depends_on: [build/a.txt]\n");
+    fs::write(dir.path().join("arcform.yaml"), edited).unwrap();
+    let interrupted = MockEngine::new();
+    interrupted.set_fail_on_call(1, 1, "other failed");
+    assert!(run(dir.path(), &interrupted, &state, false).is_err());
+    assert_eq!(sql_run(&interrupted), ["SELECT 1;"]);
+
+    let resumed = MockEngine::new();
+    run(dir.path(), &resumed, &state, false).unwrap();
+    assert_eq!(sql_run(&resumed), ["SELECT 2;"]);
+    let after = MockEngine::new();
+    run(dir.path(), &after, &state, false).unwrap();
+    assert!(sql_run(&after).is_empty(), "{:?}", sql_run(&after));
+}
+
+/// The row keeps what each input held and the hash over them all, in the marked format, and
+/// not when each step ran: that is read afresh from the steps' own rows.
+#[test]
+fn a_row_keeps_what_each_input_held_in_the_marked_format() {
+    let one = |v: &str| std::collections::BTreeMap::from([("in".to_string(), v.to_string())]);
+    let row = UpstreamInputs {
+        before: one("held"),
+        all: "hash".to_string(),
+        runs: one("time"),
+    }
+    .to_row();
+    assert_eq!(row, r#"v2:{"all":"hash","before":{"in":"held"}}"#);
+    let read = UpstreamInputs::recorded(&row).unwrap();
+    assert_eq!((read.before, read.all.as_str()), (one("held"), "hash"));
+}
+
+/// A step that stops reading what another makes is no longer held to when that one runs,
+/// however often it does.
+#[test]
+fn a_step_that_no_longer_depends_on_a_command_does_not_run_for_it() {
+    let manifest = |depends: &str| {
+        format!(
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [customers]\n\
+             \x20 - name: append\n    sql: models/append.sql\n{depends}"
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        &manifest("    depends_on: [customers]\n"),
+        &[("models/append.sql", "INSERT INTO t VALUES ('b');")],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+    fs::write(dir.path().join("arcform.yaml"), manifest("")).unwrap();
+    for _ in 0..3 {
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
+    }
+
+    // Nor for the command going, though it ran many times since `append` last read it.
+    let gone = "name: t\nengine: duckdb\nsteps:\n  - name: append\n    sql: models/append.sql\n";
+    fs::write(dir.path().join("arcform.yaml"), gone).unwrap();
+    let engine = MockEngine::new();
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
+}
+
+/// Starting to read a file is not new data when the step that makes it has not run since: a
+/// step that appends does not run again for the edit.
+#[test]
+fn starting_to_read_an_older_file_does_not_run_an_unchanged_step() {
+    let before = "name: t\nengine: duckdb\nsteps:\n\
+        \x20 - name: make\n    sql: models/make.sql\n    produces: [build/a.txt]\n\
+        \x20 - name: append\n    sql: models/append.sql\n";
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        before,
+        &[
+            ("build/a.txt", "one\n"),
+            ("models/make.sql", "SELECT 1;\n"),
+            ("models/append.sql", "INSERT INTO t VALUES ('b');"),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+
+    let after = format!("{before}    depends_on: [build/a.txt]\n");
+    fs::write(dir.path().join("arcform.yaml"), after).unwrap();
+    let engine = MockEngine::new();
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
+}

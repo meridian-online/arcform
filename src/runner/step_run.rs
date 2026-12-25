@@ -1,0 +1,1146 @@
+//! Running one step of a Protocol: whether it is due, its attempts, and what the run records
+//! of it.
+
+use super::*;
+
+/// What a run holds for each step.
+pub(super) struct StepRun<'a> {
+    pub(super) manifest: &'a Manifest,
+    pub(super) dir: &'a Path,
+    /// Where the Protocol's own files are, when `dir` is a copy of its folder.
+    pub(super) effective_source_dir: &'a Path,
+    pub(super) db_path: &'a Path,
+    /// The run's database as DuckDB names it in a query.
+    pub(super) local_catalog: &'a str,
+    pub(super) engine: &'a dyn Engine,
+    pub(super) state: &'a dyn StateBackend,
+    pub(super) asset_graph: &'a AssetGraph,
+    pub(super) all_produced: &'a std::collections::HashSet<String>,
+    pub(super) staleness: &'a Staleness,
+    pub(super) descriptors: &'a [crate::connection::ConnectionDescriptor],
+    pub(super) session: &'a ConnectionSession,
+    pub(super) pack_plan: &'a PackPlan,
+    pub(super) fetch_cache: Option<&'a crate::fetch_cache::FetchCache>,
+    pub(super) resolved_params: &'a HashMap<String, String>,
+    pub(super) dotenv_vars: &'a HashMap<String, String>,
+    pub(super) secret_resolver: &'a crate::secrets::SecretResolver,
+    pub(super) all_declared_secret_vars: &'a std::collections::BTreeSet<String>,
+    /// The secret values child runs have handed back so far.
+    pub(super) forwarded_secrets: &'a std::sync::Mutex<Vec<String>>,
+    /// How many of `forwarded_secrets` the scrubber already holds.
+    pub(super) synced_forwarded_len: &'a mut usize,
+    pub(super) scrubber: &'a mut crate::secrets::SecretScrubber,
+    pub(super) extensions: &'a mut ExtensionRecheck,
+    pub(super) stream: &'a mut contract::RunStream,
+    pub(super) overrides: &'a RunOverrides,
+    pub(super) assets: AssetRunOptions,
+    pub(super) force: bool,
+    pub(super) publish: bool,
+    pub(super) pipeline_start: Instant,
+    pub(super) pipeline_timeout: Option<Duration>,
+    pub(super) stdout_style: terminal::Style,
+}
+
+/// What steps add to a run.
+pub(super) struct Progress {
+    /// The environment of each step to come, with the outputs earlier steps captured.
+    pub(super) env_map: HashMap<String, String>,
+    /// The hash of the value each step has captured in this run, by step name.
+    pub(super) captured_hashes: HashMap<String, String>,
+    /// Each step's outcome so far, for the run log.
+    pub(super) step_outcomes: HashMap<String, contract::StepOutcome>,
+    /// Every measure this run has taken so far, in run order: what a check reads as
+    /// `measures`.
+    pub(super) run_measures: IndexMap<String, Option<f64>>,
+    /// Earlier runs' measures: what a check reads as `measure_history`.
+    pub(super) run_history: Vec<check::HistoryRow>,
+    pub(super) run_written: Vec<WrittenOutput>,
+    pub(super) executed: usize,
+    pub(super) succeeded: usize,
+    pub(super) skipped: usize,
+    pub(super) total_retries: usize,
+}
+
+/// The status the run's state row takes when a step ends the run with `err`.
+pub(super) fn run_status(err: &Error) -> &'static str {
+    match err {
+        Error::PipelineTimeout { .. } => "timeout",
+        // Failures `retry:` may try again, once the attempts are used up.
+        Error::StepFailed { .. }
+        | Error::SourceAnswered { .. }
+        | Error::ChildRunFailed { .. }
+        | Error::StepTimeout { .. } => "failed",
+        _ => "error",
+    }
+}
+
+impl StepRun<'_> {
+    /// Runs `step`, or skips it when it is fresh, and records its state row, stream line,
+    /// printed line and outcome. Never calls `state.finish_run`: the caller does, once,
+    /// because a step that fails does not always end the run.
+    pub(super) fn run(
+        &mut self,
+        step: &crate::manifest::Step,
+        progress: &mut Progress,
+    ) -> Result<()> {
+        let (is_stale, skip_reason) = if self.overrides.no_publish && step_publishes(step) {
+            (false, Some(SkipReason::ChildPublishDisabled))
+        } else {
+            let mut is_stale = self.staleness.stale.contains(&step.name);
+            let mut skip_reason = self.staleness.skip_reasons.get(&step.name).copied();
+            // Stale only because a step upstream of it is: if the steps that ran left
+            // everything this one reads as it last read it, it is fresh after all.
+            if is_stale
+                && let Some(reason) = self.staleness.propagated.get(&step.name)
+                && upstream_unchanged(
+                    step,
+                    &self.manifest.leaves(),
+                    self.dir,
+                    self.state,
+                    self.asset_graph,
+                    self.all_produced,
+                )?
+            {
+                is_stale = false;
+                skip_reason = Some(*reason);
+            }
+            (is_stale, skip_reason)
+        };
+
+        if !is_stale {
+            // Fresh: report the typed reason (hash_clean / precondition_*) and record
+            // it so history selectors can read it back.
+            let detail = skip_reason.map(|r| self.stdout_style.dimmed(format!("({})", r.as_str())));
+            println!(
+                "{}",
+                terminal::format_verb_line(
+                    self.stdout_style,
+                    VerbTone::Skipped,
+                    "Skipped",
+                    &step.name,
+                    detail.as_deref(),
+                    None,
+                )
+            );
+            progress.skipped += 1;
+            self.stream.step(&step.name, "skipped");
+            // A fresh step's tables are measured as a step that ran has them, so the
+            // run's measures have no hole where nothing changed.
+            let measure = measure_section(
+                IndexMap::new(),
+                step,
+                self.db_path,
+                self.asset_graph,
+                &mut progress.run_measures,
+            );
+            progress.step_outcomes.insert(
+                step.name.clone(),
+                contract::StepOutcome {
+                    state: "skipped".to_string(),
+                    attempts: 0,
+                    skip_reason,
+                    error: None,
+                    start_sec: None,
+                    duration_sec: None,
+                    report: None,
+                    check: None,
+                    measure,
+                    packs: Vec::new(),
+                    child_run: None,
+                },
+            );
+            return Ok(());
+        }
+
+        // Check pipeline timeout before executing.
+        if let Some(pt) = self.pipeline_timeout {
+            let elapsed = self.pipeline_start.elapsed();
+            if elapsed >= pt {
+                let detail = self.stdout_style.dimmed("(pipeline timeout)");
+                println!(
+                    "{}",
+                    terminal::format_verb_line(
+                        self.stdout_style,
+                        VerbTone::Fail,
+                        "Failed",
+                        &step.name,
+                        Some(&detail),
+                        None,
+                    )
+                );
+                let err = Error::PipelineTimeout {
+                    step: step.name.clone(),
+                    elapsed_sec: elapsed.as_secs_f64(),
+                };
+                self.stream.step(&step.name, "failed");
+                let check = step.is_check().then(|| {
+                    let mut c = check::not_run(step, &err);
+                    self.scrubber.scrub_check_section(&mut c);
+                    c
+                });
+                progress.step_outcomes.insert(
+                    step.name.clone(),
+                    contract::StepOutcome {
+                        state: "failed".to_string(),
+                        attempts: 0,
+                        skip_reason: None,
+                        error: Some(step_error_text(&err, self.scrubber)),
+                        start_sec: None,
+                        duration_sec: None,
+                        report: None,
+                        check,
+                        measure: None,
+                        packs: Vec::new(),
+                        child_run: None,
+                    },
+                );
+                return Err(err);
+            }
+        }
+
+        // Compute the SQL hash for this step (for state recording).
+        let sql_hash = if let Some(sql) = step.sql_file() {
+            let sql_path = self.dir.join(sql);
+            let sql_err = if !sql_path.exists() {
+                Err(Error::SqlFileNotFound {
+                    step: step.name.clone(),
+                    path: sql_path.clone(),
+                })
+            } else {
+                std::fs::read(&sql_path).map_err(|e| Error::FileRead {
+                    path: sql_path.clone(),
+                    source: e,
+                })
+            };
+            let content = match sql_err {
+                Ok(content) => content,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        terminal::format_verb_line(
+                            self.stdout_style,
+                            VerbTone::Fail,
+                            "Failed",
+                            &step.name,
+                            None,
+                            None,
+                        )
+                    );
+                    self.stream.step(&step.name, "failed");
+                    let check = step.is_check().then(|| {
+                        let mut c = check::not_run(step, &err);
+                        self.scrubber.scrub_check_section(&mut c);
+                        c
+                    });
+                    progress.step_outcomes.insert(
+                        step.name.clone(),
+                        contract::StepOutcome {
+                            state: "failed".to_string(),
+                            attempts: 0,
+                            skip_reason: None,
+                            error: Some(step_error_text(&err, self.scrubber)),
+                            start_sec: None,
+                            duration_sec: None,
+                            report: None,
+                            check,
+                            measure: None,
+                            packs: Vec::new(),
+                            child_run: None,
+                        },
+                    );
+                    return Err(err);
+                }
+            };
+            sql_config_hash(
+                self.manifest,
+                step,
+                &content,
+                self.asset_graph.steps.get(&step.name),
+                self.descriptors,
+            )
+        } else if step.op.is_some() {
+            self.staleness
+                .op_config_hashes
+                .get(&step.name)
+                .cloned()
+                .unwrap_or_else(|| op_config_hash(step, self.effective_source_dir))
+                .unwrap_or_default()
+        } else if step.command.is_some() {
+            command_config_hash(step)
+        } else {
+            String::new()
+        };
+
+        // Whether this exact SQL step has previously succeeded in `_arcform_state`
+        // (preserved across any intervening failed attempt via `last_success_sql_hash`),
+        // used to safely drop a previously created `manage-ddl` `rename_table`
+        // destination on re-run without touching untracked tables or table comments.
+        let rerun_owned_rename = !sql_hash.is_empty()
+            && self
+                .state
+                .get_step_state(&step.name)
+                .ok()
+                .flatten()
+                .is_some_and(|prev| prev.last_success_sql_hash == sql_hash);
+
+        let capture_stdout = step.output.is_some();
+
+        // Resolve effective retry policy: step-level overrides defaults wholesale.
+        // Hooks do not inherit manifest defaults — only pipeline steps do.
+        let effective_retry = step.retry.as_ref().or_else(|| {
+            self.manifest
+                .defaults
+                .as_ref()
+                .and_then(|d| d.retry.as_ref())
+        });
+
+        let max_attempts = effective_retry.map_or(1, |r| r.max_attempts);
+
+        let mut last_error = None;
+        // What a check step found on its last attempt, for the record.
+        let mut check_section: Option<contract::CheckSection> = None;
+        // What a measure step measured, for the record and for the checks after it.
+        let mut measured: IndexMap<String, Option<f64>> = IndexMap::new();
+
+        // Wall-clock timer for this step — spans every attempt and its backoff sleep,
+        // captured into the contract as `duration_sec` (per-step timing, replacing the
+        // discarded pipeline-wide retry count).
+        let step_start = Instant::now();
+        let start_sec = step_start.duration_since(self.pipeline_start).as_secs_f64();
+
+        // The attempts made, which `retry.on` can end before `max_attempts`.
+        let mut attempts_made = 0;
+        for attempt in 1..=max_attempts {
+            attempts_made = attempt;
+            if attempt > 1 {
+                // Print retry separator.
+                if let Some(policy) = effective_retry {
+                    let asked = match &last_error {
+                        Some(Error::SourceAnswered { answer, .. }) => answer.retry_after(),
+                        _ => None,
+                    };
+                    let delay = wait_before(policy, attempt, asked);
+                    // A wait that outlasts the run's own time limit would only leave
+                    // the attempt no time, so the failure in hand stands.
+                    if self
+                        .pipeline_timeout
+                        .is_some_and(|limit| outlasts(self.pipeline_start.elapsed(), delay, limit))
+                    {
+                        attempts_made = attempt - 1;
+                        break;
+                    }
+                    let err_style = terminal::Style::stderr();
+                    let detail = err_style.dimmed(format!(
+                        "(attempt {attempt}/{max_attempts}, backoff {:.1}s)",
+                        delay.as_secs_f64()
+                    ));
+                    eprintln!(
+                        "{}",
+                        terminal::format_verb_line(
+                            err_style,
+                            VerbTone::Warn,
+                            "Retrying",
+                            &step.name,
+                            Some(&detail),
+                            None,
+                        )
+                    );
+                    std::thread::sleep(delay);
+                }
+                progress.total_retries += 1;
+            }
+
+            // Capture external remote read validators BEFORE execution (and before
+            // clamping `step_timeout` to the remaining pipeline time, so probe time
+            // is accounted for in the pipeline budget). Re-probed per retry attempt
+            // so a retry never reuses an earlier attempt's validator.
+            let step_remote = if step_can_skip(step) {
+                step_remote_assets(step, self.asset_graph, self.all_produced)
+            } else {
+                remote_freshness::StepRemoteAssets::None
+            };
+            let pre_read_validators = match &step_remote {
+                remote_freshness::StepRemoteAssets::Urls { reads, .. } if !reads.is_empty() => {
+                    remote_freshness::probe_urls(reads)
+                }
+                _ => Some(std::collections::BTreeMap::new()),
+            };
+
+            // Compute step timeout per attempt, clamped to remaining pipeline time.
+            // Recomputed each iteration so backoff sleep, prior attempts and remote
+            // read probes are accounted for.
+            let step_timeout = {
+                let step_t = step.timeout_sec.map(Duration::from_secs_f64);
+                if let Some(pt) = self.pipeline_timeout {
+                    let remaining = pt.saturating_sub(self.pipeline_start.elapsed());
+                    match step_t {
+                        Some(st) => Some(st.min(remaining)),
+                        None => Some(remaining),
+                    }
+                } else {
+                    step_t
+                }
+            };
+
+            let result = if step.is_check()
+                && let Some(source) = ProtocolSql::step(step, self.dir)
+            {
+                // The wrapper counts and samples the check's rows.
+                StepSqlSession::for_step(
+                    self.manifest,
+                    step,
+                    self.session,
+                    self.secret_resolver,
+                    self.engine,
+                    self.extensions,
+                    self.all_declared_secret_vars,
+                    self.scrubber,
+                )
+                .and_then(|step_session| {
+                    run_step_query(
+                        step,
+                        &source,
+                        self.dir,
+                        self.engine,
+                        self.manifest,
+                        self.local_catalog,
+                        self.extensions,
+                        self.db_path,
+                        &progress.env_map,
+                        step_timeout,
+                        &progress.run_measures,
+                        &progress.run_history,
+                        step_session.extra(),
+                        |query, ctx| check::run_check(step, query, ctx),
+                    )
+                })
+                .and_then(|mut section| {
+                    self.scrubber.scrub_check_section(&mut section);
+                    let passed = section.success;
+                    let severity = step.severity_or_default();
+                    if !passed && severity == crate::manifest::Severity::Error {
+                        return Err(Error::CheckFailed {
+                            step: step.name.clone(),
+                            check: Box::new(section),
+                        });
+                    }
+                    if !passed {
+                        terminal::eprintln_warning_scrubbed(
+                            format!(
+                                "check '{}' found {} rows: {}",
+                                step.name, section.rows_returned, section.risk
+                            ),
+                            self.scrubber,
+                        );
+                    }
+                    check_section = Some(section);
+                    Ok(StepOutput {
+                        stderr: String::new(),
+                        stdout: None,
+                        report: None,
+                        child_run: None,
+                    })
+                })
+            } else if step.is_measure()
+                && let Some(source) = ProtocolSql::step(step, self.dir)
+            {
+                // The wrapper hands back the one row the measure must return.
+                StepSqlSession::for_step(
+                    self.manifest,
+                    step,
+                    self.session,
+                    self.secret_resolver,
+                    self.engine,
+                    self.extensions,
+                    self.all_declared_secret_vars,
+                    self.scrubber,
+                )
+                .and_then(|step_session| {
+                    run_step_query(
+                        step,
+                        &source,
+                        self.dir,
+                        self.engine,
+                        self.manifest,
+                        self.local_catalog,
+                        self.extensions,
+                        self.db_path,
+                        &progress.env_map,
+                        step_timeout,
+                        &progress.run_measures,
+                        &progress.run_history,
+                        step_session.extra(),
+                        |query, ctx| check::run_measure(step, query, ctx),
+                    )
+                })
+                .map(|values| {
+                    measured = values;
+                    StepOutput {
+                        stderr: String::new(),
+                        stdout: None,
+                        report: None,
+                        child_run: None,
+                    }
+                })
+            } else if let Some(source) = ProtocolSql::step(step, self.dir) {
+                // Before each attempt: a step earlier in the run, or an earlier attempt of
+                // this one, can have written over the file since a check read it.
+                check_and_prepare(self.extensions, self.engine, &source).and_then(|prepared| {
+                    let step_session = StepSqlSession::for_step(
+                        self.manifest,
+                        step,
+                        self.session,
+                        self.secret_resolver,
+                        self.engine,
+                        self.extensions,
+                        self.all_declared_secret_vars,
+                        self.scrubber,
+                    )?;
+                    // A step on a connection runs its one query there, through the
+                    // connection's extension, and lands the result in a local table.
+                    if let Some((alias, kind)) =
+                        crate::connection::resolved_step_connection(self.manifest, step)
+                    {
+                        let sql_text =
+                            std::fs::read_to_string(prepared.path()).map_err(|e| {
+                                Error::FileRead {
+                                    path: source.path.clone(),
+                                    source: e,
+                                }
+                            })?;
+                        let query = crate::connection::extract_passthrough_query(
+                            &sql_text, &step.name, kind,
+                        )?;
+                        let wrapped = crate::connection::render_passthrough_sql(
+                            alias,
+                            kind,
+                            &query,
+                            Some(self.local_catalog),
+                        )?;
+                        let prepared = PreparedSql::copy(&source.path, wrapped.as_bytes())?;
+                        return execute_prepared_sql(
+                            self.engine,
+                            self.db_path,
+                            &source,
+                            &prepared,
+                            &progress.env_map,
+                            step_timeout,
+                            self.extensions,
+                            step_session.extra(),
+                        );
+                    }
+                    let prepared = if rerun_owned_rename {
+                        let sql_text =
+                            std::fs::read_to_string(prepared.path()).map_err(|e| {
+                                Error::StepExecution {
+                                    step: source.path.display().to_string(),
+                                    source: e,
+                                }
+                            })?;
+                        if let Some(dest) =
+                            crate::record::manage_ddl_rename_destination_from_sql(
+                                &step.name, &sql_text,
+                            )
+                        {
+                            let wrapped = format!(
+                                "BEGIN TRANSACTION;\nDROP TABLE IF EXISTS {dest};\n{sql_text}COMMIT;\n"
+                            );
+                            PreparedSql::copy(&source.path, wrapped.as_bytes())?
+                        } else {
+                            prepared
+                        }
+                    } else {
+                        prepared
+                    };
+                    ensure_sql_output_parents(step, self.dir, self.asset_graph)?;
+                    let ready_folder = ready_output_folder(step, self.dir, prepared.path())?;
+                    let result = execute_prepared_sql(
+                        self.engine,
+                        self.db_path,
+                        &source,
+                        &prepared,
+                        &progress.env_map,
+                        step_timeout,
+                        self.extensions,
+                        step_session.extra(),
+                    );
+                    if let Some(folder) = ready_folder {
+                        folder.finish(result.is_ok());
+                    }
+                    result
+                })
+            } else if let Some(ref op_ref) = step.op {
+                operator::resolve(op_ref)
+                    .and_then(|op| Ok((op, self.pack_plan.resolved_for_step(&step.name)?)))
+                    .and_then(|(op, packs)| {
+                        let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
+                        let (step_env_owned, step_secrets) =
+                            if operator::pinned_script::runs_a_carried_script(op.name()) {
+                                (
+                                    Some(env_with_step_secrets(
+                                        &progress.env_map,
+                                        &step.secrets,
+                                        self.secret_resolver,
+                                    )),
+                                    self.secret_resolver.resolve_step_secrets(
+                                        step.secrets.iter().map(String::as_str),
+                                    ),
+                                )
+                            } else {
+                                let reqs = op.required_secrets(&with)?;
+                                (
+                                    None,
+                                    self.secret_resolver.resolve_step_secrets(
+                                        reqs.iter().map(|r| r.env_var.as_str()),
+                                    ),
+                                )
+                            };
+                        let op_env = step_env_owned.as_ref().unwrap_or(&progress.env_map);
+                        // The dotenv variables ride separately, for an operator
+                        // that asks for a credential by name; `env` is the run's
+                        // own (plus declared `step.secrets` for a carried script), and
+                        // `strip_env` clears every other declared secret from child
+                        // processes.
+                        let ctx = operator::OpContext {
+                            dir: self.dir,
+                            db_path: self.db_path,
+                            env: op_env,
+                            dotenv: self.dotenv_vars,
+                            timeout: step_timeout,
+                            cache: self.fetch_cache,
+                            packs,
+                            step_name: &step.name,
+                            source_dir: self.effective_source_dir,
+                            force: self.force,
+                            publish: self.publish,
+                            no_publish: self.overrides.no_publish,
+                            offline: self.assets.offline
+                                || crate::local_assets::run_plan::offline_from_env(),
+                            assets: self.assets,
+                            forwarded_secrets: self.forwarded_secrets,
+                            secrets: &step_secrets,
+                            strip_env: self.all_declared_secret_vars,
+                            scrubber: self.scrubber,
+                            parent_inputs: &self.manifest.inputs,
+                        };
+                        op.run(&with, &ctx)
+                    })
+            } else if let Some(ref command) = step.command {
+                let step_env =
+                    env_with_step_secrets(&progress.env_map, &step.secrets, self.secret_resolver);
+                let step_readonly_vars =
+                    crate::precondition::ToolConfig::env_vars_for(&step.preconditions);
+                self.engine.execute_command(
+                    command,
+                    &step_env,
+                    self.all_declared_secret_vars,
+                    &step_readonly_vars,
+                    capture_stdout,
+                    Some(&*self.scrubber),
+                    step_timeout,
+                )
+            } else {
+                unreachable!("validation ensures sql, command, or op is present")
+            };
+
+            {
+                let forwarded = self
+                    .forwarded_secrets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if forwarded.len() > *self.synced_forwarded_len {
+                    *self.scrubber = self
+                        .scrubber
+                        .merged_with(&forwarded[*self.synced_forwarded_len..]);
+                    *self.synced_forwarded_len = forwarded.len();
+                    self.stream.set_scrubber(self.scrubber.clone());
+                }
+            }
+
+            match result {
+                Ok(mut output) => {
+                    if let Some(ref mut cr) = output.child_run {
+                        for check in &mut cr.flagged_checks {
+                            self.scrubber.scrub_check_section(check);
+                        }
+                    }
+                    progress.succeeded += 1;
+                    progress.executed += 1;
+                    // An operator that captures its child's output (to parse its
+                    // stdout, or to keep its stderr for a failure's error) holds
+                    // back what the child wrote to stderr until it exits. Pass it
+                    // on now: a streaming operator or a `command:` step shows the
+                    // same lines live, and a diagnostic written on success, such
+                    // as a count of rows that embedded as zero vectors, is meant
+                    // to be read.
+                    write_held_stderr(&self.scrubber.scrub(&output.stderr));
+                    // Hashed AFTER execution, so it reflects what the step just
+                    // wrote — the baseline the *next* run's staleness check
+                    // compares against. Recorded for EVERY step kind, `command:`
+                    // included: a command step used to record an empty string
+                    // here and be short-circuited out of `is_hash_stale`, so a
+                    // precondition-gated one had nothing to compare and skipped
+                    // while the artifact it produced was rewritten underneath it.
+                    // `None` (a relevant file still unreadable right after
+                    // "success," or an ambiguous declared spelling) records a
+                    // fixed, human-legible placeholder — its value is moot, since
+                    // `is_hash_stale` short-circuits to unconditional staleness on
+                    // the same condition before this string is ever compared.
+                    let artifact_hash = {
+                        let unreadable = Unreadable::for_step(step);
+                        let hash = produced_artifact_hash(
+                            step,
+                            self.dir,
+                            self.asset_graph,
+                            self.all_produced,
+                            unreadable,
+                        );
+                        // The step just "succeeded," and the run is about to
+                        // report success, while a name in its own declared
+                        // produces: still cannot be read. Say so — exit 0 will
+                        // not. Asked whenever the hash was withheld, and for a
+                        // command step asked outright, because there the
+                        // unreadable name was left out of the hash rather than
+                        // withholding it and the hash alone no longer says.
+                        //
+                        // Not for an operator that always runs: the warning's
+                        // consequence, re-running, holds for it anyway, and such a
+                        // step may leave a declared output unwritten on purpose
+                        // (`lake_descriptor` writes no `out` for a table the lake
+                        // does not hold), saying so itself.
+                        if (hash.is_none() || unreadable == Unreadable::LeavesTheNameOut)
+                            && !always_runs(step)
+                        {
+                            let missing =
+                                missing_declared_produces(step, self.dir, self.asset_graph);
+                            if !missing.is_empty() {
+                                let consequence = match unreadable {
+                                    Unreadable::WithholdsTheHash => {
+                                        "arc will keep re-running this step until its own work \
+                                         (or the manifest's produces:) matches"
+                                    }
+                                    // A command step is opaque, so re-running it
+                                    // forever on an ordering token is not the
+                                    // trade taken — see `Unreadable`. What is
+                                    // owed instead is saying what arc cannot
+                                    // certify, and what is still holding the
+                                    // step back from running.
+                                    Unreadable::LeavesTheNameOut => {
+                                        "arc cannot tell whether that changed, so this step's \
+                                         skip rests on its preconditions and its command line \
+                                         alone"
+                                    }
+                                };
+                                terminal::eprintln_warning(format!(
+                                    "step '{}' succeeded but does not appear to have produced: {} — {}",
+                                    step.name,
+                                    missing.join(", "),
+                                    consequence
+                                ));
+                            }
+                        }
+                        hash.unwrap_or_else(|| "MISSING".to_string())
+                    };
+                    let remote_state = match (&step_remote, pre_read_validators) {
+                        (
+                            remote_freshness::StepRemoteAssets::Urls { produces, .. },
+                            Some(mut map),
+                        ) => {
+                            // Remote outputs are probed AFTER execution so we record
+                            // the ETag / Last-Modified of what the step just wrote.
+                            let post = if produces.is_empty() {
+                                Some(std::collections::BTreeMap::new())
+                            } else {
+                                remote_freshness::probe_urls(produces)
+                            };
+                            match post {
+                                Some(produced_map) => {
+                                    map.extend(produced_map);
+                                    remote_freshness::encode_remote_state(&map)
+                                }
+                                None => String::new(),
+                            }
+                        }
+                        _ => String::new(),
+                    };
+                    let (pack_usages, pack_hash) = self.pack_plan.usage_for_step(&step.name);
+                    if step.output.is_some() {
+                        let value = output.stdout.as_deref().unwrap_or_default();
+                        progress
+                            .captured_hashes
+                            .insert(step.name.clone(), captured_hash(value, self.scrubber));
+                    }
+                    let param_hash = with_captures(
+                        step_param_fingerprint(
+                            step,
+                            self.dir,
+                            &self.manifest.params,
+                            self.resolved_params,
+                        ),
+                        step,
+                        &self.manifest.leaves(),
+                        self.dir,
+                        &progress.captured_hashes,
+                    );
+                    // What it read from upstream, for a later run's upstream re-run to
+                    // compare against. A step with no skip path never needs it.
+                    let input_hash = if step_can_skip(step) {
+                        upstream_inputs(
+                            step,
+                            &self.manifest.leaves(),
+                            self.dir,
+                            self.state,
+                            self.asset_graph,
+                            self.all_produced,
+                        )?
+                        .map(|inputs| inputs.to_row())
+                        .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    // If a child run flagged any checks (warned or failed), withhold the
+                    // config hash (`""`) so unchanged re-runs re-execute the child and surface
+                    // identical `run.checks`, `flagged_checks`, `notify`, and `--fail-on-warn`
+                    // behaviour instead of skipping as `hash_clean`.
+                    let recorded_sql_hash = if output
+                        .child_run
+                        .as_ref()
+                        .is_some_and(|c| c.checks.warned > 0 || c.checks.failed > 0)
+                    {
+                        ""
+                    } else {
+                        &sql_hash
+                    };
+                    let _ = self.state.record_step(
+                        &step.name,
+                        RanWith {
+                            sql_hash: recorded_sql_hash,
+                            artifact_hash: &artifact_hash,
+                            pack_hash: &pack_hash,
+                            param_hash: &param_hash,
+                            remote_state: &remote_state,
+                            input_hash: &input_hash,
+                        },
+                        StepStatus::Success,
+                    );
+                    // What the step's declared tools were at the moment it ran — the
+                    // identity the next run compares against. Recorded here rather
+                    // than at plan time so a step that was un-skipped and then never
+                    // reached keeps its old identity and runs again.
+                    let record_env_owned = step_uses_env_secrets(step).then(|| {
+                        env_with_step_secrets(
+                            &progress.env_map,
+                            &step.secrets,
+                            self.secret_resolver,
+                        )
+                    });
+                    let record_env = record_env_owned.as_ref().unwrap_or(&progress.env_map);
+                    precondition::record_all(
+                        &step.preconditions,
+                        self.dir,
+                        &step.name,
+                        record_env,
+                        self.all_declared_secret_vars,
+                        Some(&*self.scrubber),
+                    );
+
+                    // If this step captures output, inject it as ARC_PARAM_ for downstream steps.
+                    if let Some(ref output_name) = step.output {
+                        let captured = output.stdout.unwrap_or_default();
+                        let env_key = format!("ARC_PARAM_{}", output_name.to_uppercase());
+                        progress.env_map.insert(env_key, captured);
+                    }
+
+                    last_error = None;
+                    self.stream.step(&step.name, "success");
+                    let measure_own_count = measured.len();
+                    let measure = measure_section(
+                        std::mem::take(&mut measured),
+                        step,
+                        self.db_path,
+                        self.asset_graph,
+                        &mut progress.run_measures,
+                    );
+                    let step_elapsed = step_start.elapsed();
+                    let written =
+                        collect_written_outputs(step, self.dir, self.asset_graph, measure.as_ref());
+                    record_run_written(&mut progress.run_written, &written);
+                    if step.is_check() {
+                        if let Some(section) = check_section.as_ref().filter(|c| !c.success) {
+                            let rows = section.rows_returned;
+                            let detail = self.stdout_style.dimmed(format!(
+                                "({} {})",
+                                terminal::format_count(rows),
+                                if rows == 1 { "row" } else { "rows" }
+                            ));
+                            println!(
+                                "{}",
+                                terminal::format_verb_line(
+                                    self.stdout_style,
+                                    VerbTone::Warn,
+                                    "Warned",
+                                    &step.name,
+                                    Some(&detail),
+                                    Some(step_elapsed),
+                                )
+                            );
+                        } else {
+                            println!(
+                                "{}",
+                                terminal::format_verb_line(
+                                    self.stdout_style,
+                                    VerbTone::Done,
+                                    "Checked",
+                                    &step.name,
+                                    None,
+                                    Some(step_elapsed),
+                                )
+                            );
+                        }
+                    } else if step.is_measure() {
+                        let detail = self.stdout_style.dimmed(format!(
+                            "({} {})",
+                            terminal::format_count(measure_own_count as u64),
+                            if measure_own_count == 1 {
+                                "metric"
+                            } else {
+                                "metrics"
+                            }
+                        ));
+                        println!(
+                            "{}",
+                            terminal::format_verb_line(
+                                self.stdout_style,
+                                VerbTone::Done,
+                                "Measured",
+                                &step.name,
+                                Some(&detail),
+                                Some(step_elapsed),
+                            )
+                        );
+                    } else {
+                        let detail = combine_step_detail(
+                            format_step_outputs(&written, self.stdout_style),
+                            self.staleness
+                                .stale_reasons
+                                .get(&step.name)
+                                .map(String::as_str),
+                            self.stdout_style,
+                        );
+                        println!(
+                            "{}",
+                            terminal::format_verb_line(
+                                self.stdout_style,
+                                VerbTone::Done,
+                                "Ran",
+                                &step.name,
+                                detail.as_deref(),
+                                Some(step_elapsed),
+                            )
+                        );
+                    }
+                    progress.step_outcomes.insert(
+                        step.name.clone(),
+                        contract::StepOutcome {
+                            state: "success".to_string(),
+                            attempts: attempt,
+                            skip_reason: None,
+                            error: None,
+                            start_sec: Some(start_sec),
+                            duration_sec: Some(step_elapsed.as_secs_f64()),
+                            report: output.report,
+                            check: check_section.take(),
+                            measure,
+                            packs: pack_usages,
+                            child_run: output.child_run,
+                        },
+                    );
+                    break;
+                }
+                Err(Error::StepFailed { code, stderr, .. }) => {
+                    let stderr = self.scrubber.scrub(&stderr);
+                    let retry = effective_retry.is_some_and(|p| p.retries(Some(code), &stderr));
+                    last_error = Some(Error::StepFailed {
+                        step: step.name.clone(),
+                        code,
+                        stderr,
+                    });
+                    // Continue to next attempt if retries remain and `retry.on`
+                    // names this failure.
+                    if !retry {
+                        break;
+                    }
+                }
+                Err(Error::SourceAnswered {
+                    answer, message, ..
+                }) => {
+                    last_error = Some(Error::SourceAnswered {
+                        step: step.name.clone(),
+                        answer,
+                        message: self.scrubber.scrub(&message),
+                    });
+                    if !effective_retry.is_some_and(RetryPolicy::retries_answer) {
+                        break;
+                    }
+                }
+                Err(Error::ChildRunFailed {
+                    code,
+                    message,
+                    mut child_run,
+                    retryable,
+                    ..
+                }) => {
+                    let message = self.scrubber.scrub(&message);
+                    if let Some(ref mut cr) = child_run {
+                        for check in &mut cr.flagged_checks {
+                            self.scrubber.scrub_check_section(check);
+                        }
+                    }
+                    let retry = retryable
+                        && effective_retry.is_some_and(|p| p.retries(Some(code), &message));
+                    last_error = Some(Error::ChildRunFailed {
+                        step: step.name.clone(),
+                        code,
+                        message,
+                        child_run,
+                        retryable,
+                    });
+                    if !retry {
+                        break;
+                    }
+                }
+                Err(Error::StepTimeout { .. }) => {
+                    // A timed-out step counts as a failed attempt — retryable.
+                    let retry = effective_retry.is_some_and(|p| p.retries(None, ""));
+                    last_error = Some(Error::StepTimeout {
+                        step: step.name.clone(),
+                    });
+                    if !retry {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let e = self.scrubber.scrub_error(e);
+                    // Non-retryable errors (StepExecution, a refusal by the check just
+                    // before the step runs, a failed error check, etc.) — halt immediately.
+                    let check = match &e {
+                        Error::CheckFailed { check, .. } => Some((**check).clone()),
+                        _ if step.is_check() => {
+                            let mut c = check::not_run(step, &e);
+                            self.scrubber.scrub_check_section(&mut c);
+                            Some(c)
+                        }
+                        _ => None,
+                    };
+                    let step_elapsed = step_start.elapsed();
+                    let fail_detail = match &e {
+                        Error::CheckFailed { check, .. } => {
+                            Some(self.stdout_style.dimmed(format!(
+                                "({} {})",
+                                terminal::format_count(check.rows_returned),
+                                if check.rows_returned == 1 {
+                                    "row"
+                                } else {
+                                    "rows"
+                                }
+                            )))
+                        }
+                        _ => None,
+                    };
+                    println!(
+                        "{}",
+                        terminal::format_verb_line(
+                            self.stdout_style,
+                            VerbTone::Fail,
+                            "Failed",
+                            &step.name,
+                            fail_detail.as_deref(),
+                            Some(step_elapsed),
+                        )
+                    );
+                    let _ = self.state.record_step(
+                        &step.name,
+                        RanWith {
+                            sql_hash: &sql_hash,
+                            ..RanWith::default()
+                        },
+                        StepStatus::Failed,
+                    );
+                    self.stream.step(&step.name, "failed");
+                    progress.step_outcomes.insert(
+                        step.name.clone(),
+                        contract::StepOutcome {
+                            state: "failed".to_string(),
+                            attempts: attempt,
+                            skip_reason: None,
+                            error: Some(step_error_text(&e, self.scrubber)),
+                            start_sec: Some(start_sec),
+                            duration_sec: Some(step_elapsed.as_secs_f64()),
+                            report: None,
+                            check,
+                            measure: None,
+                            packs: Vec::new(),
+                            child_run: None,
+                        },
+                    );
+                    return Err(e);
+                }
+            }
+        }
+
+        // If we exhausted all attempts with an error, record failure and halt.
+        if let Some(err) = last_error {
+            let step_elapsed = step_start.elapsed();
+            println!(
+                "{}",
+                terminal::format_verb_line(
+                    self.stdout_style,
+                    VerbTone::Fail,
+                    "Failed",
+                    &step.name,
+                    None,
+                    Some(step_elapsed),
+                )
+            );
+            progress.executed += 1;
+            let _ = self.state.record_step(
+                &step.name,
+                RanWith {
+                    sql_hash: &sql_hash,
+                    ..RanWith::default()
+                },
+                StepStatus::Failed,
+            );
+            self.stream.step(&step.name, "failed");
+            let child_run = match &err {
+                Error::ChildRunFailed { child_run, .. } => child_run.as_deref().cloned(),
+                _ => None,
+            };
+            progress.step_outcomes.insert(
+                step.name.clone(),
+                contract::StepOutcome {
+                    state: "failed".to_string(),
+                    attempts: attempts_made,
+                    skip_reason: None,
+                    error: Some(step_error_text(&err, self.scrubber)),
+                    start_sec: Some(start_sec),
+                    duration_sec: Some(step_elapsed.as_secs_f64()),
+                    report: None,
+                    // A check whose query did not run counts as failed, whatever its
+                    // severity.
+                    check: step.is_check().then(|| {
+                        let mut c = check::not_run(step, &err);
+                        self.scrubber.scrub_check_section(&mut c);
+                        c
+                    }),
+                    measure: None,
+                    packs: Vec::new(),
+                    child_run,
+                },
+            );
+            return Err(err);
+        }
+
+        Ok(())
+    }
+}

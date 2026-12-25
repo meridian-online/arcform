@@ -470,7 +470,11 @@ fn early_sql_file_failures_keep_state_stream_checks_and_contract_aligned() {
     let engine = MockEngine::new();
     let state = MockStateBackend::new();
     let err = run(check_dir.path(), &engine, &state, false).unwrap_err();
-    assert!(matches!(err, Error::SqlFileNotFound { .. }), "{err:?}");
+    assert!(
+        matches!(&err, Error::SqlFileNotFound { step, path }
+            if step == "missing_check" && path.ends_with("checks/missing.sql")),
+        "{err:?}"
+    );
 
     assert_eq!(
         state.runs.borrow()[0]
@@ -593,7 +597,11 @@ steps:
     let engine3 = MockEngine::new();
     let state3 = MockStateBackend::new();
     let err3 = run(timeout_dir.path(), &engine3, &state3, false).unwrap_err();
-    assert!(matches!(err3, Error::PipelineTimeout { .. }), "{err3:?}");
+    assert!(
+        matches!(&err3, Error::PipelineTimeout { step, elapsed_sec }
+            if step == "timeout_check" && *elapsed_sec > 0.0),
+        "{err3:?}"
+    );
     assert_eq!(
         state3.runs.borrow()[0]
             .1
@@ -732,4 +740,16 @@ fn a_run_hands_the_shared_fetch_cache_to_its_operators() {
         bytes,
         "the bytes came off the shared store"
     );
+}
+
+// A step whose source answered with a refusal ends the run as any failed step does, in the
+// state row as in the run log.
+#[test]
+fn a_refusing_source_ends_the_run_as_failed() {
+    let err = Error::SourceAnswered {
+        step: "fetch".to_string(),
+        answer: crate::error::Answer::Missing,
+        message: "not found".to_string(),
+    };
+    assert_eq!(run_status(&err), "failed");
 }

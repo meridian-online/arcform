@@ -26,6 +26,9 @@ use crate::remote_freshness;
 use crate::state::{self, RanWith, SkipReason, StateBackend, StepStatus};
 use crate::terminal::{self, VerbTone};
 
+mod step_run;
+use step_run::{Progress, StepRun, run_status};
+
 /// Load dotenv files and return their key-value pairs.
 /// Files are loaded in declared order; later files override earlier ones.
 /// Missing files are silently skipped.
@@ -1648,6 +1651,37 @@ pub(crate) fn run_with_overrides_and_scrubber(
     // store before anything is initialised. Touches neither when no step needs a pack.
     let mut pack_plan = PackPlan::build(&manifest)?;
 
+    // Print any warnings from asset discovery (e.g. unparseable SQL).
+    for warning in &asset_graph.warnings {
+        terminal::eprintln_warning(warning);
+    }
+
+    // A case collision (two produces:/depends_on: declarations differing only by
+    // case) is a manifest defect independent of anything on disk — refused before
+    // anything runs, not tolerated with a warning.
+    asset_graph.validate_no_case_collisions()?;
+
+    // Each step comes after the steps that make what it reads.
+    let step_order: Vec<String> = manifest
+        .in_run_order()
+        .into_iter()
+        .map(|s| s.name.clone())
+        .collect();
+    asset_graph.validate_order(&step_order)?;
+
+    // Earlier successful runs' measures are what a check reads as `measure_history`, and
+    // are wanted only when a check or measure step could read them. Under `arc test` a CSV
+    // stands in for them; it is read here, before anything is initialised, so a CSV
+    // that cannot be read leaves no run behind.
+    let reads_history = manifest
+        .leaves()
+        .into_iter()
+        .any(|s| s.is_check() || s.is_measure());
+    let history_csv = match std::env::var_os(check::MEASURE_HISTORY_ENV) {
+        Some(csv) if reads_history => Some(check::history_from_csv(Path::new(&csv))?),
+        _ => None,
+    };
+
     // A block or a wait is read and checked, and not run yet. Refused here, after each
     // check above has had its say and before anything is initialised, so the refusal
     // leaves no run behind.
@@ -1670,6 +1704,12 @@ pub(crate) fn run_with_overrides_and_scrubber(
 
     // Start a new run log.
     let run_id = state.start_run()?;
+    // From here a refusal has a stored run to finish: every error before the first step
+    // goes through this, so none leaves a run with no outcome.
+    let refuse = |e: Error| {
+        let _ = state.finish_run(&run_id, 0, "error", 0);
+        scrubber.scrub_error(e)
+    };
     env_map.insert(RUN_ID_ENV.to_string(), run_id.clone());
     if publish {
         env_map.insert(PUBLISH_ENV.to_string(), "required".to_string());
@@ -1684,28 +1724,6 @@ pub(crate) fn run_with_overrides_and_scrubber(
     // Who produces what — computed once, consulted both by staleness detection and by
     // the artifact hash each successful step records for the *next* run to compare.
     let all_produced = all_produced_assets(&asset_graph);
-
-    // Print any warnings from asset discovery (e.g. unparseable SQL).
-    for warning in &asset_graph.warnings {
-        terminal::eprintln_warning(warning);
-    }
-
-    // A case collision (two produces:/depends_on: declarations differing only by
-    // case) is a manifest defect independent of anything on disk — refused before
-    // anything runs, not tolerated with a warning. Unconditional: the collision
-    // exists in the manifest whether or not `has_assets()` would otherwise gate the
-    // rest of this section.
-    asset_graph.validate_no_case_collisions()?;
-
-    // If the graph has assets, validate step ordering against dependencies.
-    if asset_graph.has_assets() {
-        let step_order: Vec<String> = manifest
-            .in_run_order()
-            .into_iter()
-            .map(|s| s.name.clone())
-            .collect();
-        asset_graph.validate_order(&step_order)?;
-    }
 
     // Determine which steps are stale, and — for the fresh ones — the typed reason
     // they can be skipped (recorded per step in the contract).
@@ -1723,7 +1741,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
         &resolved_params,
         &pack_plan,
     )
-    .map_err(|e| scrubber.scrub_error(e))?;
+    .map_err(refuse)?;
 
     // The steps this run will start: a stale step that publishes is left out of a run
     // that may not publish, so it needs neither its secrets nor its packs.
@@ -1740,20 +1758,13 @@ pub(crate) fn run_with_overrides_and_scrubber(
 
     // Refuse before step 1 (and before downloading packs or running hooks) if any required
     // secret for runnable steps, lifecycle hooks, or active connections is missing or empty.
-    if let Err(e) =
-        crate::secrets::check_missing_secrets(&manifest, &will_run, publish, &secret_resolver)
-    {
-        let _ = state.finish_run(&run_id, 0, "error", 0);
-        return Err(scrubber.scrub_error(e));
-    }
+    crate::secrets::check_missing_secrets(&manifest, &will_run, publish, &secret_resolver)
+        .map_err(refuse)?;
 
     // Every pack a step that will run needs, present and checked before the first step:
     // downloaded where the run may, refused by name where it may not. A step that is
     // skipped needs none of its packs.
-    if let Err(e) = pack_plan.ensure(&will_run, assets) {
-        let _ = state.finish_run(&run_id, 0, "error", 0);
-        return Err(scrubber.scrub_error(e));
-    }
+    pack_plan.ensure(&will_run, assets).map_err(refuse)?;
 
     // The shared fetch cache, resolved once for the run and handed to every operator
     // step. `None` when `$ARCFORM_FETCH_CACHE` says `off` or there is no home
@@ -1761,24 +1772,6 @@ pub(crate) fn run_with_overrides_and_scrubber(
     // cache existed, which is the comparison the cache is held to.
     let fetch_cache = crate::fetch_cache::FetchCache::from_env();
     let forwarded_secrets = std::sync::Mutex::new(Vec::<String>::new());
-    let mut succeeded = 0;
-    let mut executed = 0;
-    let mut skipped = 0;
-    let mut total_retries: usize = 0;
-    let mut run_written: Vec<WrittenOutput> = Vec::new();
-
-    // Earlier successful runs' measures are what a check reads as `measure_history`, and
-    // are wanted only when a check or measure step could read them. Under `arc test` a CSV
-    // stands in for them; it is read here, before the run's stream exists, so a CSV that
-    // cannot be read fails the run without leaving a partial stream behind.
-    let reads_history = manifest
-        .leaves()
-        .into_iter()
-        .any(|s| s.is_check() || s.is_measure());
-    let history_csv = match std::env::var_os(check::MEASURE_HISTORY_ENV) {
-        Some(csv) if reads_history => Some(check::history_from_csv(Path::new(&csv))?),
-        _ => None,
-    };
 
     // --- Live Protocol+Run contract ---
     // Persist the asset graph + a per-step status stream instead of discarding the
@@ -1792,10 +1785,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
     let mut stream = contract::RunStream::create(&runs_dir, &run_id)
         .with_target(manifest.selected_target.clone())
         .with_scrubber(scrubber.clone());
-    let mut step_outcomes: HashMap<String, contract::StepOutcome> = HashMap::new();
     let contract_params = contract::param_entries(&manifest.params, &dotenv_vars, cli_params);
-    // Every measure this run has taken so far, in run order: what a check reads as `measures`.
-    let mut run_measures: IndexMap<String, Option<f64>> = IndexMap::new();
     // Otherwise they come from the run logs with the same parameters, loaded once
     // before the first step.
     let run_history = match history_csv {
@@ -1853,7 +1843,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                 format!("on_init hook '{}' failed: {e}", init_hook.name),
                 &scrubber,
             );
-            let _ = state.finish_run(&run_id, executed, "init_failed", total_retries);
+            let _ = state.finish_run(&run_id, 0, "init_failed", 0);
             init_error = Some(e);
         } else {
             print_hook_result(
@@ -1871,1057 +1861,74 @@ pub(crate) fn run_with_overrides_and_scrubber(
     // --- Step execution loop ---
     // Run the step loop, capturing the result for hook dispatch.
     let mut synced_forwarded_len: usize = 0;
-    // The hash of the value each step has captured in this run, by step name.
-    let mut captured_hashes: HashMap<String, String> = HashMap::new();
-    let step_loop_result: std::result::Result<(), Error> = (|| {
-        if let Some(e) = init_error {
-            return Err(e);
-        }
-        // top level: each entry is run as one. No run reaches here with a block, whose
-        // steps are run by the change that runs a block.
-        for step in manifest.top_level_steps() {
-            let (is_stale, skip_reason) = if overrides.no_publish && step_publishes(step) {
-                (false, Some(SkipReason::ChildPublishDisabled))
-            } else {
-                let mut is_stale = staleness.stale.contains(&step.name);
-                let mut skip_reason = staleness.skip_reasons.get(&step.name).copied();
-                // Stale only because a step upstream of it is: if the steps that ran left
-                // everything this one reads as it last read it, it is fresh after all.
-                if is_stale
-                    && let Some(reason) = staleness.propagated.get(&step.name)
-                    && upstream_unchanged(
-                        step,
-                        &manifest.leaves(),
-                        dir,
-                        state,
-                        &asset_graph,
-                        &all_produced,
-                    )?
-                {
-                    is_stale = false;
-                    skip_reason = Some(*reason);
-                }
-                (is_stale, skip_reason)
+    let mut progress = Progress {
+        env_map,
+        captured_hashes: HashMap::new(),
+        step_outcomes: HashMap::new(),
+        run_measures: IndexMap::new(),
+        run_history,
+        run_written: Vec::new(),
+        executed: 0,
+        succeeded: 0,
+        skipped: 0,
+        total_retries: 0,
+    };
+    let step_loop_result = match init_error {
+        Some(e) => Err(e),
+        None => {
+            let mut step_run = StepRun {
+                manifest: &manifest,
+                dir,
+                effective_source_dir: &effective_source_dir,
+                db_path: &db_path,
+                local_catalog: &local_catalog,
+                engine,
+                state,
+                asset_graph: &asset_graph,
+                all_produced: &all_produced,
+                staleness: &staleness,
+                descriptors: &descriptors,
+                session: &session,
+                pack_plan: &pack_plan,
+                fetch_cache: fetch_cache.as_ref(),
+                resolved_params: &resolved_params,
+                dotenv_vars: &dotenv_vars,
+                secret_resolver: &secret_resolver,
+                all_declared_secret_vars: &all_declared_secret_vars,
+                forwarded_secrets: &forwarded_secrets,
+                synced_forwarded_len: &mut synced_forwarded_len,
+                scrubber: &mut scrubber,
+                extensions: &mut extensions,
+                stream: &mut stream,
+                overrides: &overrides,
+                assets,
+                force,
+                publish,
+                pipeline_start,
+                pipeline_timeout,
+                stdout_style,
             };
-
-            if !is_stale {
-                // Fresh: report the typed reason (hash_clean / precondition_*) and record
-                // it so history selectors can read it back.
-                let detail = skip_reason.map(|r| stdout_style.dimmed(format!("({})", r.as_str())));
-                println!(
-                    "{}",
-                    terminal::format_verb_line(
-                        stdout_style,
-                        VerbTone::Skipped,
-                        "Skipped",
-                        &step.name,
-                        detail.as_deref(),
-                        None,
-                    )
-                );
-                skipped += 1;
-                stream.step(&step.name, "skipped");
-                // A fresh step's tables are measured as a step that ran has them, so the
-                // run's measures have no hole where nothing changed.
-                let measure = measure_section(
-                    IndexMap::new(),
-                    step,
-                    &db_path,
-                    &asset_graph,
-                    &mut run_measures,
-                );
-                step_outcomes.insert(
-                    step.name.clone(),
-                    contract::StepOutcome {
-                        state: "skipped".to_string(),
-                        attempts: 0,
-                        skip_reason,
-                        error: None,
-                        start_sec: None,
-                        duration_sec: None,
-                        report: None,
-                        check: None,
-                        measure,
-                        packs: Vec::new(),
-                        child_run: None,
-                    },
-                );
-                continue;
-            }
-
-            // Check pipeline timeout before executing.
-            if let Some(pt) = pipeline_timeout {
-                let elapsed = pipeline_start.elapsed();
-                if elapsed >= pt {
-                    let detail = stdout_style.dimmed("(pipeline timeout)");
-                    println!(
-                        "{}",
-                        terminal::format_verb_line(
-                            stdout_style,
-                            VerbTone::Fail,
-                            "Failed",
-                            &step.name,
-                            Some(&detail),
-                            None,
-                        )
-                    );
-                    let err = Error::PipelineTimeout {
-                        step: step.name.clone(),
-                        elapsed_sec: elapsed.as_secs_f64(),
-                    };
-                    let _ = state.finish_run(&run_id, executed, "timeout", total_retries);
-                    stream.step(&step.name, "failed");
-                    let check = step.is_check().then(|| {
-                        let mut c = check::not_run(step, &err);
-                        scrubber.scrub_check_section(&mut c);
-                        c
-                    });
-                    step_outcomes.insert(
-                        step.name.clone(),
-                        contract::StepOutcome {
-                            state: "failed".to_string(),
-                            attempts: 0,
-                            skip_reason: None,
-                            error: Some(step_error_text(&err, &scrubber)),
-                            start_sec: None,
-                            duration_sec: None,
-                            report: None,
-                            check,
-                            measure: None,
-                            packs: Vec::new(),
-                            child_run: None,
-                        },
-                    );
-                    return Err(err);
-                }
-            }
-
-            // Compute the SQL hash for this step (for state recording).
-            let sql_hash = if let Some(sql) = step.sql_file() {
-                let sql_path = dir.join(sql);
-                let sql_err = if !sql_path.exists() {
-                    Err(Error::SqlFileNotFound {
-                        step: step.name.clone(),
-                        path: sql_path.clone(),
-                    })
-                } else {
-                    std::fs::read(&sql_path).map_err(|e| Error::FileRead {
-                        path: sql_path.clone(),
-                        source: e,
-                    })
-                };
-                let content = match sql_err {
-                    Ok(content) => content,
-                    Err(err) => {
-                        println!(
-                            "{}",
-                            terminal::format_verb_line(
-                                stdout_style,
-                                VerbTone::Fail,
-                                "Failed",
-                                &step.name,
-                                None,
-                                None,
-                            )
-                        );
-                        let _ = state.finish_run(&run_id, executed, "error", total_retries);
-                        stream.step(&step.name, "failed");
-                        let check = step.is_check().then(|| {
-                            let mut c = check::not_run(step, &err);
-                            scrubber.scrub_check_section(&mut c);
-                            c
-                        });
-                        step_outcomes.insert(
-                            step.name.clone(),
-                            contract::StepOutcome {
-                                state: "failed".to_string(),
-                                attempts: 0,
-                                skip_reason: None,
-                                error: Some(step_error_text(&err, &scrubber)),
-                                start_sec: None,
-                                duration_sec: None,
-                                report: None,
-                                check,
-                                measure: None,
-                                packs: Vec::new(),
-                                child_run: None,
-                            },
-                        );
-                        return Err(err);
-                    }
-                };
-                sql_config_hash(
-                    &manifest,
-                    step,
-                    &content,
-                    asset_graph.steps.get(&step.name),
-                    &descriptors,
-                )
-            } else if step.op.is_some() {
-                staleness
-                    .op_config_hashes
-                    .get(&step.name)
-                    .cloned()
-                    .unwrap_or_else(|| op_config_hash(step, &effective_source_dir))
-                    .unwrap_or_default()
-            } else if step.command.is_some() {
-                command_config_hash(step)
-            } else {
-                String::new()
-            };
-
-            // Whether this exact SQL step has previously succeeded in `_arcform_state`
-            // (preserved across any intervening failed attempt via `last_success_sql_hash`),
-            // used to safely drop a previously created `manage-ddl` `rename_table`
-            // destination on re-run without touching untracked tables or table comments.
-            let rerun_owned_rename = !sql_hash.is_empty()
-                && state
-                    .get_step_state(&step.name)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|prev| prev.last_success_sql_hash == sql_hash);
-
-            let capture_stdout = step.output.is_some();
-
-            // Resolve effective retry policy: step-level overrides defaults wholesale.
-            // Hooks do not inherit manifest defaults — only pipeline steps do.
-            let effective_retry = step
-                .retry
-                .as_ref()
-                .or_else(|| manifest.defaults.as_ref().and_then(|d| d.retry.as_ref()));
-
-            let max_attempts = effective_retry.map_or(1, |r| r.max_attempts);
-
-            let mut last_error = None;
-            // What a check step found on its last attempt, for the record.
-            let mut check_section: Option<contract::CheckSection> = None;
-            // What a measure step measured, for the record and for the checks after it.
-            let mut measured: IndexMap<String, Option<f64>> = IndexMap::new();
-
-            // Wall-clock timer for this step — spans every attempt and its backoff sleep,
-            // captured into the contract as `duration_sec` (per-step timing, replacing the
-            // discarded pipeline-wide retry count).
-            let step_start = Instant::now();
-            let start_sec = step_start.duration_since(pipeline_start).as_secs_f64();
-
-            // The attempts made, which `retry.on` can end before `max_attempts`.
-            let mut attempts_made = 0;
-            for attempt in 1..=max_attempts {
-                attempts_made = attempt;
-                if attempt > 1 {
-                    // Print retry separator.
-                    if let Some(policy) = effective_retry {
-                        let asked = match &last_error {
-                            Some(Error::SourceAnswered { answer, .. }) => answer.retry_after(),
-                            _ => None,
-                        };
-                        let delay = wait_before(policy, attempt, asked);
-                        // A wait that outlasts the run's own time limit would only leave
-                        // the attempt no time, so the failure in hand stands.
-                        if pipeline_timeout
-                            .is_some_and(|limit| outlasts(pipeline_start.elapsed(), delay, limit))
-                        {
-                            attempts_made = attempt - 1;
-                            break;
-                        }
-                        let err_style = terminal::Style::stderr();
-                        let detail = err_style.dimmed(format!(
-                            "(attempt {attempt}/{max_attempts}, backoff {:.1}s)",
-                            delay.as_secs_f64()
-                        ));
-                        eprintln!(
-                            "{}",
-                            terminal::format_verb_line(
-                                err_style,
-                                VerbTone::Warn,
-                                "Retrying",
-                                &step.name,
-                                Some(&detail),
-                                None,
-                            )
-                        );
-                        std::thread::sleep(delay);
-                    }
-                    total_retries += 1;
-                }
-
-                // Capture external remote read validators BEFORE execution (and before
-                // clamping `step_timeout` to the remaining pipeline time, so probe time
-                // is accounted for in the pipeline budget). Re-probed per retry attempt
-                // so a retry never reuses an earlier attempt's validator.
-                let step_remote = if step_can_skip(step) {
-                    step_remote_assets(step, &asset_graph, &all_produced)
-                } else {
-                    remote_freshness::StepRemoteAssets::None
-                };
-                let pre_read_validators = match &step_remote {
-                    remote_freshness::StepRemoteAssets::Urls { reads, .. } if !reads.is_empty() => {
-                        remote_freshness::probe_urls(reads)
-                    }
-                    _ => Some(std::collections::BTreeMap::new()),
-                };
-
-                // Compute step timeout per attempt, clamped to remaining pipeline time.
-                // Recomputed each iteration so backoff sleep, prior attempts and remote
-                // read probes are accounted for.
-                let step_timeout = {
-                    let step_t = step.timeout_sec.map(Duration::from_secs_f64);
-                    if let Some(pt) = pipeline_timeout {
-                        let remaining = pt.saturating_sub(pipeline_start.elapsed());
-                        match step_t {
-                            Some(st) => Some(st.min(remaining)),
-                            None => Some(remaining),
-                        }
-                    } else {
-                        step_t
-                    }
-                };
-
-                let result = if step.is_check()
-                    && let Some(source) = ProtocolSql::step(step, dir)
-                {
-                    // The wrapper counts and samples the check's rows.
-                    StepSqlSession::for_step(
-                        &manifest,
-                        step,
-                        &session,
-                        &secret_resolver,
-                        engine,
-                        &mut extensions,
-                        &all_declared_secret_vars,
-                        &scrubber,
-                    )
-                    .and_then(|step_session| {
-                        run_step_query(
-                            step,
-                            &source,
-                            dir,
-                            engine,
-                            &manifest,
-                            &local_catalog,
-                            &mut extensions,
-                            &db_path,
-                            &env_map,
-                            step_timeout,
-                            &run_measures,
-                            &run_history,
-                            step_session.extra(),
-                            |query, ctx| check::run_check(step, query, ctx),
-                        )
-                    })
-                    .and_then(|mut section| {
-                        scrubber.scrub_check_section(&mut section);
-                        let passed = section.success;
-                        let severity = step.severity_or_default();
-                        if !passed && severity == crate::manifest::Severity::Error {
-                            return Err(Error::CheckFailed {
-                                step: step.name.clone(),
-                                check: Box::new(section),
-                            });
-                        }
-                        if !passed {
-                            terminal::eprintln_warning_scrubbed(
-                                format!(
-                                    "check '{}' found {} rows: {}",
-                                    step.name, section.rows_returned, section.risk
-                                ),
-                                &scrubber,
-                            );
-                        }
-                        check_section = Some(section);
-                        Ok(StepOutput {
-                            stderr: String::new(),
-                            stdout: None,
-                            report: None,
-                            child_run: None,
-                        })
-                    })
-                } else if step.is_measure()
-                    && let Some(source) = ProtocolSql::step(step, dir)
-                {
-                    // The wrapper hands back the one row the measure must return.
-                    StepSqlSession::for_step(
-                        &manifest,
-                        step,
-                        &session,
-                        &secret_resolver,
-                        engine,
-                        &mut extensions,
-                        &all_declared_secret_vars,
-                        &scrubber,
-                    )
-                    .and_then(|step_session| {
-                        run_step_query(
-                            step,
-                            &source,
-                            dir,
-                            engine,
-                            &manifest,
-                            &local_catalog,
-                            &mut extensions,
-                            &db_path,
-                            &env_map,
-                            step_timeout,
-                            &run_measures,
-                            &run_history,
-                            step_session.extra(),
-                            |query, ctx| check::run_measure(step, query, ctx),
-                        )
-                    })
-                    .map(|values| {
-                        measured = values;
-                        StepOutput {
-                            stderr: String::new(),
-                            stdout: None,
-                            report: None,
-                            child_run: None,
-                        }
-                    })
-                } else if let Some(source) = ProtocolSql::step(step, dir) {
-                    // Before each attempt: a step earlier in the run, or an earlier attempt of
-                    // this one, can have written over the file since a check read it.
-                    check_and_prepare(&mut extensions, engine, &source).and_then(|prepared| {
-                        let step_session = StepSqlSession::for_step(
-                            &manifest,
-                            step,
-                            &session,
-                            &secret_resolver,
-                            engine,
-                            &mut extensions,
-                            &all_declared_secret_vars,
-                            &scrubber,
-                        )?;
-                        // A step on a connection runs its one query there, through the
-                        // connection's extension, and lands the result in a local table.
-                        if let Some((alias, kind)) =
-                            crate::connection::resolved_step_connection(&manifest, step)
-                        {
-                            let sql_text =
-                                std::fs::read_to_string(prepared.path()).map_err(|e| {
-                                    Error::FileRead {
-                                        path: source.path.clone(),
-                                        source: e,
-                                    }
-                                })?;
-                            let query = crate::connection::extract_passthrough_query(
-                                &sql_text, &step.name, kind,
-                            )?;
-                            let wrapped = crate::connection::render_passthrough_sql(
-                                alias,
-                                kind,
-                                &query,
-                                Some(&local_catalog),
-                            )?;
-                            let prepared = PreparedSql::copy(&source.path, wrapped.as_bytes())?;
-                            return execute_prepared_sql(
-                                engine,
-                                &db_path,
-                                &source,
-                                &prepared,
-                                &env_map,
-                                step_timeout,
-                                &mut extensions,
-                                step_session.extra(),
-                            );
-                        }
-                        let prepared = if rerun_owned_rename {
-                            let sql_text =
-                                std::fs::read_to_string(prepared.path()).map_err(|e| {
-                                    Error::StepExecution {
-                                        step: source.path.display().to_string(),
-                                        source: e,
-                                    }
-                                })?;
-                            if let Some(dest) =
-                                crate::record::manage_ddl_rename_destination_from_sql(
-                                    &step.name, &sql_text,
-                                )
-                            {
-                                let wrapped = format!(
-                                    "BEGIN TRANSACTION;\nDROP TABLE IF EXISTS {dest};\n{sql_text}COMMIT;\n"
-                                );
-                                PreparedSql::copy(&source.path, wrapped.as_bytes())?
-                            } else {
-                                prepared
-                            }
-                        } else {
-                            prepared
-                        };
-                        ensure_sql_output_parents(step, dir, &asset_graph)?;
-                        let ready_folder = ready_output_folder(step, dir, prepared.path())?;
-                        let result = execute_prepared_sql(
-                            engine,
-                            &db_path,
-                            &source,
-                            &prepared,
-                            &env_map,
-                            step_timeout,
-                            &mut extensions,
-                            step_session.extra(),
-                        );
-                        if let Some(folder) = ready_folder {
-                            folder.finish(result.is_ok());
-                        }
-                        result
-                    })
-                } else if let Some(ref op_ref) = step.op {
-                    operator::resolve(op_ref)
-                        .and_then(|op| Ok((op, pack_plan.resolved_for_step(&step.name)?)))
-                        .and_then(|(op, packs)| {
-                            let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
-                            let (step_env_owned, step_secrets) =
-                                if operator::pinned_script::runs_a_carried_script(op.name()) {
-                                    (
-                                        Some(env_with_step_secrets(
-                                            &env_map,
-                                            &step.secrets,
-                                            &secret_resolver,
-                                        )),
-                                        secret_resolver.resolve_step_secrets(
-                                            step.secrets.iter().map(String::as_str),
-                                        ),
-                                    )
-                                } else {
-                                    let reqs = op.required_secrets(&with)?;
-                                    (
-                                        None,
-                                        secret_resolver.resolve_step_secrets(
-                                            reqs.iter().map(|r| r.env_var.as_str()),
-                                        ),
-                                    )
-                                };
-                            let op_env = step_env_owned.as_ref().unwrap_or(&env_map);
-                            // The dotenv variables ride separately, for an operator
-                            // that asks for a credential by name; `env` is the run's
-                            // own (plus declared `step.secrets` for a carried script), and
-                            // `strip_env` clears every other declared secret from child
-                            // processes.
-                            let ctx = operator::OpContext {
-                                dir,
-                                db_path: db_path.as_path(),
-                                env: op_env,
-                                dotenv: &dotenv_vars,
-                                timeout: step_timeout,
-                                cache: fetch_cache.as_ref(),
-                                packs,
-                                step_name: &step.name,
-                                source_dir: &effective_source_dir,
-                                force,
-                                publish,
-                                no_publish: overrides.no_publish,
-                                offline: assets.offline
-                                    || crate::local_assets::run_plan::offline_from_env(),
-                                assets,
-                                forwarded_secrets: &forwarded_secrets,
-                                secrets: &step_secrets,
-                                strip_env: &all_declared_secret_vars,
-                                scrubber: &scrubber,
-                                parent_inputs: &manifest.inputs,
-                            };
-                            op.run(&with, &ctx)
-                        })
-                } else if let Some(ref command) = step.command {
-                    let step_env = env_with_step_secrets(&env_map, &step.secrets, &secret_resolver);
-                    let step_readonly_vars =
-                        crate::precondition::ToolConfig::env_vars_for(&step.preconditions);
-                    engine.execute_command(
-                        command,
-                        &step_env,
-                        &all_declared_secret_vars,
-                        &step_readonly_vars,
-                        capture_stdout,
-                        Some(&scrubber),
-                        step_timeout,
-                    )
-                } else {
-                    unreachable!("validation ensures sql, command, or op is present")
-                };
-
-                {
-                    let forwarded = forwarded_secrets
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if forwarded.len() > synced_forwarded_len {
-                        scrubber = scrubber.merged_with(&forwarded[synced_forwarded_len..]);
-                        synced_forwarded_len = forwarded.len();
-                        stream.set_scrubber(scrubber.clone());
-                    }
-                }
-
-                match result {
-                    Ok(mut output) => {
-                        if let Some(ref mut cr) = output.child_run {
-                            for check in &mut cr.flagged_checks {
-                                scrubber.scrub_check_section(check);
-                            }
-                        }
-                        succeeded += 1;
-                        executed += 1;
-                        // An operator that captures its child's output (to parse its
-                        // stdout, or to keep its stderr for a failure's error) holds
-                        // back what the child wrote to stderr until it exits. Pass it
-                        // on now: a streaming operator or a `command:` step shows the
-                        // same lines live, and a diagnostic written on success, such
-                        // as a count of rows that embedded as zero vectors, is meant
-                        // to be read.
-                        write_held_stderr(&scrubber.scrub(&output.stderr));
-                        // Hashed AFTER execution, so it reflects what the step just
-                        // wrote — the baseline the *next* run's staleness check
-                        // compares against. Recorded for EVERY step kind, `command:`
-                        // included: a command step used to record an empty string
-                        // here and be short-circuited out of `is_hash_stale`, so a
-                        // precondition-gated one had nothing to compare and skipped
-                        // while the artifact it produced was rewritten underneath it.
-                        // `None` (a relevant file still unreadable right after
-                        // "success," or an ambiguous declared spelling) records a
-                        // fixed, human-legible placeholder — its value is moot, since
-                        // `is_hash_stale` short-circuits to unconditional staleness on
-                        // the same condition before this string is ever compared.
-                        let artifact_hash = {
-                            let unreadable = Unreadable::for_step(step);
-                            let hash = produced_artifact_hash(
-                                step,
-                                dir,
-                                &asset_graph,
-                                &all_produced,
-                                unreadable,
-                            );
-                            // The step just "succeeded," and the run is about to
-                            // report success, while a name in its own declared
-                            // produces: still cannot be read. Say so — exit 0 will
-                            // not. Asked whenever the hash was withheld, and for a
-                            // command step asked outright, because there the
-                            // unreadable name was left out of the hash rather than
-                            // withholding it and the hash alone no longer says.
-                            //
-                            // Not for an operator that always runs: the warning's
-                            // consequence, re-running, holds for it anyway, and such a
-                            // step may leave a declared output unwritten on purpose
-                            // (`lake_descriptor` writes no `out` for a table the lake
-                            // does not hold), saying so itself.
-                            if (hash.is_none() || unreadable == Unreadable::LeavesTheNameOut)
-                                && !always_runs(step)
-                            {
-                                let missing = missing_declared_produces(step, dir, &asset_graph);
-                                if !missing.is_empty() {
-                                    let consequence = match unreadable {
-                                        Unreadable::WithholdsTheHash => {
-                                            "arc will keep re-running this step until its own work \
-                                             (or the manifest's produces:) matches"
-                                        }
-                                        // A command step is opaque, so re-running it
-                                        // forever on an ordering token is not the
-                                        // trade taken — see `Unreadable`. What is
-                                        // owed instead is saying what arc cannot
-                                        // certify, and what is still holding the
-                                        // step back from running.
-                                        Unreadable::LeavesTheNameOut => {
-                                            "arc cannot tell whether that changed, so this step's \
-                                             skip rests on its preconditions and its command line \
-                                             alone"
-                                        }
-                                    };
-                                    terminal::eprintln_warning(format!(
-                                        "step '{}' succeeded but does not appear to have produced: {} — {}",
-                                        step.name,
-                                        missing.join(", "),
-                                        consequence
-                                    ));
-                                }
-                            }
-                            hash.unwrap_or_else(|| "MISSING".to_string())
-                        };
-                        let remote_state = match (&step_remote, pre_read_validators) {
-                            (
-                                remote_freshness::StepRemoteAssets::Urls { produces, .. },
-                                Some(mut map),
-                            ) => {
-                                // Remote outputs are probed AFTER execution so we record
-                                // the ETag / Last-Modified of what the step just wrote.
-                                let post = if produces.is_empty() {
-                                    Some(std::collections::BTreeMap::new())
-                                } else {
-                                    remote_freshness::probe_urls(produces)
-                                };
-                                match post {
-                                    Some(produced_map) => {
-                                        map.extend(produced_map);
-                                        remote_freshness::encode_remote_state(&map)
-                                    }
-                                    None => String::new(),
-                                }
-                            }
-                            _ => String::new(),
-                        };
-                        let (pack_usages, pack_hash) = pack_plan.usage_for_step(&step.name);
-                        if step.output.is_some() {
-                            let value = output.stdout.as_deref().unwrap_or_default();
-                            captured_hashes
-                                .insert(step.name.clone(), captured_hash(value, &scrubber));
-                        }
-                        let param_hash = with_captures(
-                            step_param_fingerprint(step, dir, &manifest.params, &resolved_params),
-                            step,
-                            &manifest.leaves(),
-                            dir,
-                            &captured_hashes,
-                        );
-                        // What it read from upstream, for a later run's upstream re-run to
-                        // compare against. A step with no skip path never needs it.
-                        let input_hash = if step_can_skip(step) {
-                            upstream_input_hash(
-                                step,
-                                &manifest.leaves(),
-                                dir,
-                                state,
-                                &asset_graph,
-                                &all_produced,
-                            )?
-                            .unwrap_or_default()
-                        } else {
-                            String::new()
-                        };
-                        // If a child run flagged any checks (warned or failed), withhold the
-                        // config hash (`""`) so unchanged re-runs re-execute the child and surface
-                        // identical `run.checks`, `flagged_checks`, `notify`, and `--fail-on-warn`
-                        // behaviour instead of skipping as `hash_clean`.
-                        let recorded_sql_hash = if output
-                            .child_run
-                            .as_ref()
-                            .is_some_and(|c| c.checks.warned > 0 || c.checks.failed > 0)
-                        {
-                            ""
-                        } else {
-                            &sql_hash
-                        };
-                        let _ = state.record_step(
-                            &step.name,
-                            RanWith {
-                                sql_hash: recorded_sql_hash,
-                                artifact_hash: &artifact_hash,
-                                pack_hash: &pack_hash,
-                                param_hash: &param_hash,
-                                remote_state: &remote_state,
-                                input_hash: &input_hash,
-                            },
-                            StepStatus::Success,
-                        );
-                        // What the step's declared tools were at the moment it ran — the
-                        // identity the next run compares against. Recorded here rather
-                        // than at plan time so a step that was un-skipped and then never
-                        // reached keeps its old identity and runs again.
-                        let record_env_owned = step_uses_env_secrets(step).then(|| {
-                            env_with_step_secrets(&env_map, &step.secrets, &secret_resolver)
-                        });
-                        let record_env = record_env_owned.as_ref().unwrap_or(&env_map);
-                        precondition::record_all(
-                            &step.preconditions,
-                            dir,
-                            &step.name,
-                            record_env,
-                            &all_declared_secret_vars,
-                            Some(&scrubber),
-                        );
-
-                        // If this step captures output, inject it as ARC_PARAM_ for downstream steps.
-                        if let Some(ref output_name) = step.output {
-                            let captured = output.stdout.unwrap_or_default();
-                            let env_key = format!("ARC_PARAM_{}", output_name.to_uppercase());
-                            env_map.insert(env_key, captured);
-                        }
-
-                        last_error = None;
-                        stream.step(&step.name, "success");
-                        let measure_own_count = measured.len();
-                        let measure = measure_section(
-                            std::mem::take(&mut measured),
-                            step,
-                            &db_path,
-                            &asset_graph,
-                            &mut run_measures,
-                        );
-                        let step_elapsed = step_start.elapsed();
-                        let written =
-                            collect_written_outputs(step, dir, &asset_graph, measure.as_ref());
-                        record_run_written(&mut run_written, &written);
-                        if step.is_check() {
-                            if let Some(section) = check_section.as_ref().filter(|c| !c.success) {
-                                let rows = section.rows_returned;
-                                let detail = stdout_style.dimmed(format!(
-                                    "({} {})",
-                                    terminal::format_count(rows),
-                                    if rows == 1 { "row" } else { "rows" }
-                                ));
-                                println!(
-                                    "{}",
-                                    terminal::format_verb_line(
-                                        stdout_style,
-                                        VerbTone::Warn,
-                                        "Warned",
-                                        &step.name,
-                                        Some(&detail),
-                                        Some(step_elapsed),
-                                    )
-                                );
-                            } else {
-                                println!(
-                                    "{}",
-                                    terminal::format_verb_line(
-                                        stdout_style,
-                                        VerbTone::Done,
-                                        "Checked",
-                                        &step.name,
-                                        None,
-                                        Some(step_elapsed),
-                                    )
-                                );
-                            }
-                        } else if step.is_measure() {
-                            let detail = stdout_style.dimmed(format!(
-                                "({} {})",
-                                terminal::format_count(measure_own_count as u64),
-                                if measure_own_count == 1 {
-                                    "metric"
-                                } else {
-                                    "metrics"
-                                }
-                            ));
-                            println!(
-                                "{}",
-                                terminal::format_verb_line(
-                                    stdout_style,
-                                    VerbTone::Done,
-                                    "Measured",
-                                    &step.name,
-                                    Some(&detail),
-                                    Some(step_elapsed),
-                                )
-                            );
-                        } else {
-                            let detail = combine_step_detail(
-                                format_step_outputs(&written, stdout_style),
-                                staleness.stale_reasons.get(&step.name).map(String::as_str),
-                                stdout_style,
-                            );
-                            println!(
-                                "{}",
-                                terminal::format_verb_line(
-                                    stdout_style,
-                                    VerbTone::Done,
-                                    "Ran",
-                                    &step.name,
-                                    detail.as_deref(),
-                                    Some(step_elapsed),
-                                )
-                            );
-                        }
-                        step_outcomes.insert(
-                            step.name.clone(),
-                            contract::StepOutcome {
-                                state: "success".to_string(),
-                                attempts: attempt,
-                                skip_reason: None,
-                                error: None,
-                                start_sec: Some(start_sec),
-                                duration_sec: Some(step_elapsed.as_secs_f64()),
-                                report: output.report,
-                                check: check_section.take(),
-                                measure,
-                                packs: pack_usages,
-                                child_run: output.child_run,
-                            },
-                        );
-                        break;
-                    }
-                    Err(Error::StepFailed { code, stderr, .. }) => {
-                        let stderr = scrubber.scrub(&stderr);
-                        let retry = effective_retry.is_some_and(|p| p.retries(Some(code), &stderr));
-                        last_error = Some(Error::StepFailed {
-                            step: step.name.clone(),
-                            code,
-                            stderr,
-                        });
-                        // Continue to next attempt if retries remain and `retry.on`
-                        // names this failure.
-                        if !retry {
-                            break;
-                        }
-                    }
-                    Err(Error::SourceAnswered {
-                        answer, message, ..
-                    }) => {
-                        last_error = Some(Error::SourceAnswered {
-                            step: step.name.clone(),
-                            answer,
-                            message: scrubber.scrub(&message),
-                        });
-                        if !effective_retry.is_some_and(RetryPolicy::retries_answer) {
-                            break;
-                        }
-                    }
-                    Err(Error::ChildRunFailed {
-                        code,
-                        message,
-                        mut child_run,
-                        retryable,
-                        ..
-                    }) => {
-                        let message = scrubber.scrub(&message);
-                        if let Some(ref mut cr) = child_run {
-                            for check in &mut cr.flagged_checks {
-                                scrubber.scrub_check_section(check);
-                            }
-                        }
-                        let retry = retryable
-                            && effective_retry.is_some_and(|p| p.retries(Some(code), &message));
-                        last_error = Some(Error::ChildRunFailed {
-                            step: step.name.clone(),
-                            code,
-                            message,
-                            child_run,
-                            retryable,
-                        });
-                        if !retry {
-                            break;
-                        }
-                    }
-                    Err(Error::StepTimeout { .. }) => {
-                        // A timed-out step counts as a failed attempt — retryable.
-                        let retry = effective_retry.is_some_and(|p| p.retries(None, ""));
-                        last_error = Some(Error::StepTimeout {
-                            step: step.name.clone(),
-                        });
-                        if !retry {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let e = scrubber.scrub_error(e);
-                        // Non-retryable errors (StepExecution, a refusal by the check just
-                        // before the step runs, a failed error check, etc.) — halt immediately.
-                        let check = match &e {
-                            Error::CheckFailed { check, .. } => Some((**check).clone()),
-                            _ if step.is_check() => {
-                                let mut c = check::not_run(step, &e);
-                                scrubber.scrub_check_section(&mut c);
-                                Some(c)
-                            }
-                            _ => None,
-                        };
-                        let step_elapsed = step_start.elapsed();
-                        let fail_detail = match &e {
-                            Error::CheckFailed { check, .. } => Some(stdout_style.dimmed(format!(
-                                "({} {})",
-                                terminal::format_count(check.rows_returned),
-                                if check.rows_returned == 1 {
-                                    "row"
-                                } else {
-                                    "rows"
-                                }
-                            ))),
-                            _ => None,
-                        };
-                        println!(
-                            "{}",
-                            terminal::format_verb_line(
-                                stdout_style,
-                                VerbTone::Fail,
-                                "Failed",
-                                &step.name,
-                                fail_detail.as_deref(),
-                                Some(step_elapsed),
-                            )
-                        );
-                        let _ = state.record_step(
-                            &step.name,
-                            RanWith {
-                                sql_hash: &sql_hash,
-                                ..RanWith::default()
-                            },
-                            StepStatus::Failed,
-                        );
-                        let _ = state.finish_run(&run_id, executed, "error", total_retries);
-                        stream.step(&step.name, "failed");
-                        step_outcomes.insert(
-                            step.name.clone(),
-                            contract::StepOutcome {
-                                state: "failed".to_string(),
-                                attempts: attempt,
-                                skip_reason: None,
-                                error: Some(step_error_text(&e, &scrubber)),
-                                start_sec: Some(start_sec),
-                                duration_sec: Some(step_elapsed.as_secs_f64()),
-                                report: None,
-                                check,
-                                measure: None,
-                                packs: Vec::new(),
-                                child_run: None,
-                            },
-                        );
-                        return Err(e);
-                    }
-                }
-            }
-
-            // If we exhausted all attempts with an error, record failure and halt.
-            if let Some(err) = last_error {
-                let step_elapsed = step_start.elapsed();
-                println!(
-                    "{}",
-                    terminal::format_verb_line(
-                        stdout_style,
-                        VerbTone::Fail,
-                        "Failed",
-                        &step.name,
-                        None,
-                        Some(step_elapsed),
-                    )
-                );
-                executed += 1;
-                let _ = state.record_step(
-                    &step.name,
-                    RanWith {
-                        sql_hash: &sql_hash,
-                        ..RanWith::default()
-                    },
-                    StepStatus::Failed,
-                );
-                let _ = state.finish_run(&run_id, executed, "failed", total_retries);
-                stream.step(&step.name, "failed");
-                let child_run = match &err {
-                    Error::ChildRunFailed { child_run, .. } => child_run.as_deref().cloned(),
-                    _ => None,
-                };
-                step_outcomes.insert(
-                    step.name.clone(),
-                    contract::StepOutcome {
-                        state: "failed".to_string(),
-                        attempts: attempts_made,
-                        skip_reason: None,
-                        error: Some(step_error_text(&err, &scrubber)),
-                        start_sec: Some(start_sec),
-                        duration_sec: Some(step_elapsed.as_secs_f64()),
-                        report: None,
-                        // A check whose query did not run counts as failed, whatever its
-                        // severity.
-                        check: step.is_check().then(|| {
-                            let mut c = check::not_run(step, &err);
-                            scrubber.scrub_check_section(&mut c);
-                            c
-                        }),
-                        measure: None,
-                        packs: Vec::new(),
-                        child_run,
-                    },
-                );
-                return Err(err);
-            }
+            // top level: each entry is run as one. No run reaches here with a block, whose
+            // steps are run by the change that runs a block.
+            let result = manifest
+                .top_level_steps()
+                .iter()
+                .try_for_each(|step| step_run.run(step, &mut progress));
+            let status = result.as_ref().err().map_or("success", run_status);
+            let _ = state.finish_run(&run_id, progress.executed, status, progress.total_retries);
+            result
         }
-
-        // All steps succeeded.
-        let _ = state.finish_run(&run_id, executed, "success", total_retries);
-        Ok(())
-    })();
+    };
+    let Progress {
+        env_map,
+        step_outcomes,
+        run_written,
+        executed,
+        succeeded,
+        skipped,
+        total_retries,
+        ..
+    } = progress;
 
     {
         let forwarded = forwarded_secrets
@@ -3229,26 +2236,43 @@ pub(crate) fn run_with_overrides_and_scrubber(
     if changed_after_success || refused_after_success || outputs_failed {
         let _ = state.finish_run(&run_id, executed, &outcome, total_retries);
     }
-    stream.complete(&outcome);
     print!("{}", contract::render_dag(&run_contract));
 
     // A live publish's run log, uploaded beside its snapshot now the record is
     // complete. The snapshot is already committed, so a failed upload fails the run
-    // and names both.
+    // and names both, and a destination that took the record before then is given the
+    // failed run's in its place.
     #[cfg(feature = "http-fetch")]
     let (step_loop_result, record_address) = {
         let uploads = crate::lake::take_run_log_uploads();
         let address = uploads.first().map(|upload| upload.url.clone());
-        match (
-            step_loop_result,
-            upload_run_logs(
+        // What the uploads publish, and how this run's copies are known if one fails.
+        let published = if uploads.is_empty() {
+            Err("nothing was queued".to_string())
+        } else {
+            published_run_log(
                 dir,
                 &runs_dir,
                 &run_id,
-                uploads,
                 scrubber.values(),
                 manifest.check_samples,
-            ),
+            )
+        };
+        // The record as it now stands comes from memory, not the disk, so a record that
+        // could not be rewritten there is still corrected where it was published.
+        let correct = |record: &contract::Contract| {
+            published.as_ref().ok().and_then(|before| {
+                let now = published_contract(record, dir, &scrubber, manifest.check_samples);
+                let (address, uncorrected) = correct_published_run_logs(&uploads, before, &now);
+                for e in &uncorrected {
+                    terminal::eprintln_error_scrubbed(e, &scrubber);
+                }
+                address
+            })
+        };
+        match (
+            step_loop_result,
+            upload_run_logs(&published, uploads.clone()),
         ) {
             (result, Ok(())) => (result, address),
             (Ok(()), Err(e)) => {
@@ -3259,19 +2283,21 @@ pub(crate) fn run_with_overrides_and_scrubber(
                 // code agree.
                 run_contract.run.outcome = "error".to_string();
                 run_contract.run.error = Some(step_error_text(&e, &scrubber));
-                stream.complete("error");
                 write_record(&run_contract, true);
-                (Err(e), None)
+                (Err(e), correct(&run_contract))
             }
             (Err(e), Err(upload)) => {
                 let upload = scrubber.scrub_error(upload);
                 terminal::eprintln_error_scrubbed(&upload, &scrubber);
-                (Err(e), None)
+                (Err(e), correct(&run_contract))
             }
         }
     };
     #[cfg(not(feature = "http-fetch"))]
     let record_address: Option<String> = None;
+
+    // The stream's one `run_complete` line, held until the uploads have settled the outcome.
+    stream.complete(&run_contract.run.outcome);
 
     // --- The webhook, last, so it reports the final outcome ---
     // Its delivery never changes the run's outcome; how it went is written to the record
@@ -3547,28 +2573,17 @@ pub(crate) fn ambient_connection_secrets(
     ambient_connection_secrets_with_lookup(manifest, |var| resolve_env_value(dotenv, var))
 }
 
-/// Upload `<runs_dir>/<run_id>.json`, as [`public_record`] gives it, to each key in
+/// Upload `record`, the run log as [`published_run_log`] gives it, to each key in
 /// `uploads`, only where no object is there yet, or where the object already holds
 /// these bytes (two publish steps in one run queue the same key). Every upload is
 /// tried; the first failure is returned, and any other printed.
 #[cfg(feature = "http-fetch")]
 fn upload_run_logs(
-    dir: &Path,
-    runs_dir: &Path,
-    run_id: &str,
+    record: &std::result::Result<Vec<u8>, String>,
     uploads: Vec<crate::lake::RunLogUpload>,
-    secrets: &[String],
-    check_samples: bool,
 ) -> Result<()> {
     use crate::lake::store::{PutCondition, StoreError};
 
-    if uploads.is_empty() {
-        return Ok(());
-    }
-    let path = runs_dir.join(format!("{run_id}.json"));
-    let record = std::fs::read(&path)
-        .map_err(|e| format!("read {}: {e}", path.display()))
-        .and_then(|bytes| public_record(&bytes, dir, secrets, check_samples));
     let mut first = None;
     for upload in uploads {
         let result = record.clone().and_then(|bytes| {
@@ -3599,6 +2614,115 @@ fn upload_run_logs(
         }
     }
     first.map_or(Ok(()), Err)
+}
+
+/// `<runs_dir>/<run_id>.json` as it is published: read, then given by [`public_record`].
+#[cfg(feature = "http-fetch")]
+fn published_run_log(
+    dir: &Path,
+    runs_dir: &Path,
+    run_id: &str,
+    secrets: &[String],
+    check_samples: bool,
+) -> std::result::Result<Vec<u8>, String> {
+    let path = runs_dir.join(format!("{run_id}.json"));
+    std::fs::read(&path)
+        .map_err(|e| format!("read {}: {e}", path.display()))
+        .and_then(|bytes| public_record(&bytes, dir, secrets, check_samples))
+}
+
+/// How often a published run log is tried before it is left as it is.
+#[cfg(feature = "http-fetch")]
+const CORRECTION_ATTEMPTS: u32 = 3;
+
+/// `record`, the run log in memory, as it is published: the bytes [`published_run_log`] would
+/// give once it is on disk.
+#[cfg(feature = "http-fetch")]
+fn published_contract(
+    record: &contract::Contract,
+    dir: &Path,
+    scrubber: &crate::secrets::SecretScrubber,
+    check_samples: bool,
+) -> std::result::Result<Vec<u8>, String> {
+    contract::contract_json_scrubbed(record, scrubber)
+        .map_err(|e| e.to_string())
+        .and_then(|json| public_record(json.as_bytes(), dir, scrubber.values(), check_samples))
+}
+
+/// After an upload failed: put `now`, the run log as it now stands, wherever `before`, this
+/// run's earlier copy, landed, so no destination records another outcome than the run's. A
+/// destination holding nothing, or a record that is not this run's, is left alone. Every
+/// destination is tried, the one whose upload failed too, since its copy may have landed
+/// with only the reply lost. A run that had failed before its uploads has nothing to
+/// correct, so its destinations are only read, once each. Returns the address of the first
+/// destination holding `now`, and an error for each that could not be corrected.
+#[cfg(feature = "http-fetch")]
+fn correct_published_run_logs(
+    uploads: &[crate::lake::RunLogUpload],
+    before: &[u8],
+    now: &std::result::Result<Vec<u8>, String>,
+) -> (Option<String>, Vec<Error>) {
+    if now.as_deref() == Ok(before) {
+        let holds = |upload: &&crate::lake::RunLogUpload| {
+            let there = upload.store.get(&upload.key).ok().flatten();
+            there.is_some_and(|(bytes, _)| bytes == before)
+        };
+        let found = uploads.iter().find(holds);
+        return (found.map(|upload| upload.url.clone()), Vec::new());
+    }
+    let mut address = None;
+    let mut uncorrected = Vec::new();
+    for upload in uploads {
+        let corrected = match now {
+            Ok(now) => correct_published_run_log(upload, before, now),
+            Err(reason) => Err(reason.clone()),
+        };
+        match corrected {
+            Ok(true) => {
+                address.get_or_insert_with(|| upload.url.clone());
+            }
+            Ok(false) => {}
+            Err(reason) => uncorrected.push(Error::RunLogUpload {
+                key: upload.key.clone(),
+                snapshot_id: upload.snapshot_id,
+                reason: format!(
+                    "a copy written before the run failed may still be there, and could not be \
+                     replaced: {reason}"
+                ),
+            }),
+        }
+    }
+    (address, uncorrected)
+}
+
+/// Replace `before` with `now` at `upload`'s key, and say whether the key holds `now`. Each
+/// attempt reads the object again, so the write is conditional on the bytes it just saw.
+#[cfg(feature = "http-fetch")]
+fn correct_published_run_log(
+    upload: &crate::lake::RunLogUpload,
+    before: &[u8],
+    now: &[u8],
+) -> std::result::Result<bool, String> {
+    use crate::lake::store::PutCondition;
+
+    let mut attempt = 1;
+    loop {
+        let written = match upload.store.get(&upload.key) {
+            Ok(Some((there, _))) if there == now => return Ok(true),
+            Ok(Some((there, etag))) if there == before => upload
+                .store
+                .put(&upload.key, now, PutCondition::IfMatch(etag), None)
+                .map(|_| ()),
+            Ok(_) => return Ok(false),
+            Err(e) => Err(e),
+        };
+        match written {
+            Ok(()) => return Ok(true),
+            Err(e) if attempt == CORRECTION_ATTEMPTS => return Err(e.to_string()),
+            Err(_) => std::thread::sleep(Duration::from_millis(250 * u64::from(attempt))),
+        }
+        attempt += 1;
+    }
 }
 
 /// The run log as it is published beside a snapshot, in a public bucket: the
@@ -3846,8 +2970,9 @@ struct Staleness {
     /// could give, when not evaluated, and the fresh steps downstream of one. Always empty
     /// for a run.
     undecided: std::collections::HashSet<String>,
-    /// Steps in `stale` only because a step upstream of them is, each with the reason it
-    /// would have been skipped otherwise. At its turn in the run such a step is skipped
+    /// Steps in `stale` only because a step upstream of them is, or because an earlier run
+    /// rebuilt what they read and stopped before them, each with the reason it would have
+    /// been skipped otherwise. At its turn in the run such a step is skipped
     /// with that reason after all when nothing it reads changed (see
     /// [`upstream_unchanged`]): the steps upstream that ran rewrote their files with the
     /// same bytes.
@@ -3911,6 +3036,9 @@ fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
 ///   that is otherwise fresh is also kept in `propagated`, and the run skips it after
 ///   all if what it reads proves unchanged once its upstream has run (see
 ///   [`upstream_unchanged`])
+/// - What it reads from upstream is not what it last read (see [`upstream_inputs`]),
+///   though the steps upstream are fresh: a run rebuilt it and stopped before this step.
+///   Such a step is kept in `propagated` too
 ///
 /// For every step that stays fresh, a typed [`SkipReason`] is recorded so the run
 /// contract can distinguish a hash-clean skip from a precondition-driven one.
@@ -4113,6 +3241,33 @@ fn compute_staleness(
             // ask the network or discard a fetch's sidecar, so with no environment
             // neither runs, and only they could say whether this step would run.
             undecided.insert(step.name.clone());
+        }
+    }
+
+    // Phase 1b: A fresh step whose recorded `input_hash` is not what its upstream holds
+    // now never read what is there: a run rebuilt an asset it reads and stopped before
+    // reaching it. The producer is then fresh, so nothing in Phase 2 would reach the
+    // step. It keeps its reason, so like a step Phase 2 reaches it is `propagated` and
+    // decided at its turn: a deleted file its producer writes again with the same bytes
+    // leaves it skipped. A row that is empty or in an earlier format is not compared: running
+    // an unchanged `INSERT` for it would append its rows twice. Nor is an input that cannot
+    // be read now: a file its producer made that is gone makes the producer stale, and
+    // Phase 2 reaches this step from there.
+    for step in leaves.iter().copied() {
+        if stale.contains(&step.name) {
+            continue;
+        }
+        let Some(prior) = state.get_step_state(&step.name)? else {
+            continue;
+        };
+        let Some(read) = UpstreamInputs::recorded(&prior.input_hash) else {
+            continue;
+        };
+        let now = upstream_inputs(step, &leaves, dir, state, asset_graph, all_produced)?;
+        if let Some(now) = now
+            && missed_upstream(&read, &prior.last_run_at, &now)
+        {
+            stale.insert(step.name.clone());
         }
     }
 
@@ -6130,6 +5285,58 @@ fn produced_artifact_hash(
     Some(state::content_hash(buf.as_bytes()))
 }
 
+/// What an [`upstream_inputs`] starts with, naming the entries it is made of. Change
+/// it whenever those entries change, so that a row an earlier arc wrote is not read as
+/// upstream data having changed. arc 0.3.0 wrote the hash alone.
+const INPUT_HASH_FORMAT: &str = "v2:";
+
+/// What a step reads from upstream, as [`upstream_inputs`] finds it.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct UpstreamInputs {
+    /// What each input holds, leaving out the steps that run after the reader.
+    before: std::collections::BTreeMap<String, String>,
+    /// The hash of every input, those steps included.
+    all: String,
+    /// When the step behind each input in `before` last ran. Not recorded.
+    #[serde(skip)]
+    runs: std::collections::BTreeMap<String, String>,
+}
+
+impl UpstreamInputs {
+    /// `None` for a row with none or in another format.
+    fn recorded(input_hash: &str) -> Option<Self> {
+        input_hash
+            .strip_prefix(INPUT_HASH_FORMAT)
+            .and_then(|inputs| serde_json::from_str(inputs).ok())
+    }
+
+    /// The form [`StepState::input_hash`](crate::state::StepState::input_hash) keeps.
+    fn to_row(&self) -> String {
+        format!("{INPUT_HASH_FORMAT}{}", serde_json::json!(self))
+    }
+}
+
+/// What an input compared by its step's last run holds when that step never ran.
+const NEVER_RAN: &str = "never";
+
+/// Whether upstream holds something `now` that a step did not read when it last ran, at
+/// `read_at`, and recorded `read`. An input in both is compared by what it holds. Editing
+/// the manifest can add an input, take one away or change how it is compared, and that alone
+/// is not data that differs. One in only `now` counts when the step behind it has run since.
+/// One in only `read` never does: nothing says whether its step last ran while this one still
+/// read it, and running an unchanged `INSERT` for it would append its rows twice.
+fn missed_upstream(read: &UpstreamInputs, read_at: &str, now: &UpstreamInputs) -> bool {
+    now.before
+        .iter()
+        .any(|(input, holds)| match read.before.get(input) {
+            Some(held) => holds != held,
+            None => now
+                .runs
+                .get(input)
+                .is_some_and(|ran| ran != NEVER_RAN && ran.as_str() > read_at),
+        })
+}
+
 /// A fingerprint of what `step` reads from upstream, recorded when the step succeeds
 /// and compared by [`upstream_unchanged`] once the steps upstream of it have run again.
 ///
@@ -6143,33 +5350,44 @@ fn produced_artifact_hash(
 ///   more than one step produces; a file this step also rewrites in place) enters by
 ///   the identity of each producer's last execution
 ///   ([`StepState::last_run_at`](crate::state::StepState::last_run_at)), so it matches
-///   only while none of them has run since this step last read it.
+///   only while none of them has run since this step last read it. So does a name a
+///   `command:` step declares with no file behind it: such a step may declare a table it
+///   loads by its bare name, which arc takes for a file.
 ///
 /// Every step upstream of this one, directly or through others, that captures its
 /// standard output (`output:`) also enters by its last execution, since what it
 /// captured reaches every later step outside any asset. The exception is a step whose
 /// captured value this one names, which [`capture_staleness`] compares by the value.
 ///
+/// It holds these twice, as [`UpstreamInputs`]. `before` leaves out the steps that run
+/// after this one. Such a step may write a table this one reads, after it reads it, so this
+/// step always looks out of date once it has run, though no run was interrupted: every run's
+/// comparison in [`compute_staleness`] uses `before` ([`missed_upstream`]). `all` counts them,
+/// since what they wrote to a table kept from run to run is new to this step in the next:
+/// [`upstream_unchanged`], asked when a step upstream is stale, uses it. It is the hash arc
+/// 0.3.0 wrote.
+///
 /// `None` when a hashed asset cannot be read or has an ambiguous spelling: an absence
 /// is never evidence of sameness, so nothing unreadable can certify a skip.
-fn upstream_input_hash(
+fn upstream_inputs(
     step: &crate::manifest::Step,
     steps: &[&crate::manifest::Step],
     dir: &Path,
     state: &dyn StateBackend,
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
-) -> Result<Option<String>> {
+) -> Result<Option<UpstreamInputs>> {
     let Some(assets) = asset_graph.steps.get(&step.name) else {
         return Ok(None);
     };
     let last_run = |producer: &str| -> Result<String> {
         Ok(state
             .get_step_state(producer)?
-            .map_or_else(|| "never".to_string(), |s| s.last_run_at))
+            .map_or_else(|| NEVER_RAN.to_string(), |s| s.last_run_at))
     };
     let home = process_home_dir();
     let mut entries: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut runs: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for read in &assets.reads {
         if !all_produced.contains(read.as_str()) {
             continue;
@@ -6190,10 +5408,8 @@ fn upstream_input_hash(
                     Some(raws) if raws.len() > 1 => return Ok(None),
                     _ => read,
                 };
-                let producer_expands_tilde = steps
-                    .iter()
-                    .find(|s| &s.name == *producer_name)
-                    .is_some_and(|s| step_expands_tilde(s));
+                let producer_step = steps.iter().copied().find(|s| &s.name == *producer_name);
+                let producer_expands_tilde = producer_step.is_some_and(step_expands_tilde);
                 let digest = hash_asset_for_step(
                     step,
                     read,
@@ -6203,10 +5419,20 @@ fn upstream_input_hash(
                     home.as_deref(),
                     producer_expands_tilde,
                 );
-                let Some(digest) = digest else {
-                    return Ok(None);
-                };
-                entries.insert(format!("read\u{1f}{read}"), digest);
+                match digest {
+                    Some(digest) => {
+                        let key = format!("read\u{1f}{read}");
+                        runs.insert(key.clone(), last_run(producer_name)?);
+                        entries.insert(key, digest);
+                    }
+                    None if producer_step.is_some_and(|s| s.command.is_some()) => {
+                        entries.insert(
+                            format!("ran\u{1f}{producer_name}"),
+                            last_run(producer_name)?,
+                        );
+                    }
+                    None => return Ok(None),
+                }
             }
             _ => {
                 for (name, _) in &producers {
@@ -6220,7 +5446,8 @@ fn upstream_input_hash(
     // drop_index) depend on that earlier creator's execution so rebuilding the table
     // re-runs them, while an earlier in-place mutator (such as UPDATE) does not force
     // later non-idempotent mutators or index steps to repeat.
-    if let Some(step_pos) = steps.iter().position(|s| s.name == step.name) {
+    let step_pos = steps.iter().position(|s| s.name == step.name);
+    if let Some(step_pos) = step_pos {
         for mutated in assets
             .changes
             .iter()
@@ -6269,14 +5496,26 @@ fn upstream_input_hash(
             entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
         }
     }
-    let mut buf = String::new();
+    let later: std::collections::BTreeSet<String> = steps
+        .iter()
+        .skip_while(|s| s.name != step.name)
+        .skip(1)
+        .map(|s| format!("ran\u{1f}{}", s.name))
+        .collect();
+    let all: String = entries
+        .iter()
+        .map(|(key, value)| format!("{key}\u{1f}{value}\n"))
+        .collect();
+    entries.retain(|key, _| !later.contains(key));
     for (key, value) in &entries {
-        buf.push_str(key);
-        buf.push('\u{1f}');
-        buf.push_str(value);
-        buf.push('\n');
+        // What the rest hold is when their step last ran.
+        runs.entry(key.clone()).or_insert_with(|| value.clone());
     }
-    Ok(Some(state::content_hash(buf.as_bytes())))
+    Ok(Some(UpstreamInputs {
+        before: entries,
+        all: state::content_hash(all.as_bytes()),
+        runs,
+    }))
 }
 
 /// Whether a step that is stale only because a step upstream of it is can stay skipped:
@@ -6287,9 +5526,11 @@ fn upstream_input_hash(
 /// remote catalogue, a command with no preconditions) and rewrite their output with the
 /// same bytes. A step is held to what it reads, not to whether its upstream ran:
 ///
-/// - its recorded [`StepState::input_hash`](crate::state::StepState::input_hash) must
-///   be present and equal to [`upstream_input_hash`] now. An empty one (a step that last
-///   ran before this was recorded) never matches. Comparing against what this step
+/// - [`UpstreamInputs::all`] in its recorded
+///   [`StepState::input_hash`](crate::state::StepState::input_hash) must equal the one
+///   [`upstream_inputs`] gives now. An empty row (a step that last ran before this was
+///   recorded) never matches. arc 0.3.0 wrote that hash alone, with no
+///   [`INPUT_HASH_FORMAT`]. Comparing against what this step
 ///   read, rather than against the upstream step's previous output, keeps a run that
 ///   stopped between the two from leaving it skipped on data it never read.
 /// - its [`produced_artifact_hash`] must still equal the one recorded, checked again
@@ -6324,9 +5565,10 @@ fn upstream_unchanged(
     if capture_staleness(step, steps, dir, state)?.is_some() {
         return Ok(false);
     }
+    let read = UpstreamInputs::recorded(&prior.input_hash).map_or(prior.input_hash, |r| r.all);
     Ok(
-        upstream_input_hash(step, steps, dir, state, asset_graph, all_produced)?
-            .is_some_and(|now| now == prior.input_hash),
+        upstream_inputs(step, steps, dir, state, asset_graph, all_produced)?
+            .is_some_and(|now| now.all == read),
     )
 }
 

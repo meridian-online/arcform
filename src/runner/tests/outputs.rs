@@ -310,7 +310,7 @@ fn collect_written_outputs_with_home_reports_tilde_file_and_directory() {
 }
 
 #[test]
-fn upstream_input_hash_uses_producer_step_tilde_policy_not_sibling_step() {
+fn upstream_inputs_uses_producer_step_tilde_policy_not_sibling_step() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = Manifest::from_yaml_str(
         r#"name: upstream_tilde
@@ -358,7 +358,7 @@ steps:
 
     let all_produced = all_produced_assets(&graph);
     let state = crate::state::mock::MockStateBackend::new();
-    let hash = upstream_input_hash(
+    let inputs = upstream_inputs(
         &manifest.top_level_steps()[1],
         &manifest.leaves(),
         dir.path(),
@@ -368,7 +368,7 @@ steps:
     )
     .unwrap();
     assert!(
-        hash.is_some(),
-        "upstream_input_hash must use op_writer's literal policy, not sql_reader's tilde policy"
+        inputs.is_some(),
+        "upstream_inputs must use op_writer's literal policy, not sql_reader's tilde policy"
     );
 }

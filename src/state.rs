@@ -42,13 +42,13 @@ pub struct StepState {
     /// step whose remote asset yielded no certifiable validator, or a row written before
     /// this column existed.
     pub remote_state: String,
-    /// SHA-256 hex digest over every FILE, DIRECTORY or PATTERN asset this step reads
-    /// that another step in the manifest produces, as those files stood when the step
-    /// last succeeded: what it read from upstream. A run in which an upstream step re-runs
-    /// compares this with the same files after that step has run, and a step whose
-    /// upstream files hash the same is left fresh (see [`crate::runner`]'s
-    /// `upstream_input_hash`). Empty for a step that cannot skip, for a failure, and for
-    /// a row written before this column existed, which never matches.
+    /// What this step read from other steps in the manifest when it last succeeded: a file
+    /// by its hash, a table by when the step that made it last ran. Each run compares it
+    /// with what is there now, and a step that read the same is left fresh (see
+    /// [`crate::runner`]'s `upstream_inputs`). Empty for a step that cannot skip, for a
+    /// failure, and for a row written before this column existed. A marker of the format
+    /// comes first, then each input's value and one SHA-256 hex digest over them all; arc
+    /// 0.3.0 wrote that digest alone.
     pub input_hash: String,
     /// SHA-256 hex digest of the step's SQL/config at its most recent
     /// `StepStatus::Success`, preserved across subsequent failed attempts so a
@@ -195,6 +195,12 @@ fn hash_tree(dir: &Path, counts: impl Fn(&Path) -> bool) -> Option<String> {
     }
     Some(format!("{:x}", hasher.finalize()))
 }
+
+/// The time now in UTC, as SQL for a `TIMESTAMP` column. `current_timestamp` put in one is
+/// the local time, which goes back when daylight saving ends, and [`StepState::last_run_at`]
+/// says which of two steps ran later. A row arc 0.3.0 wrote keeps its local time until its
+/// step runs again.
+const UTC_NOW: &str = "make_timestamp(epoch_us(current_timestamp))";
 
 /// What a step ran with, for [`StateBackend::record_step`]: each field as the one of the
 /// same name in [`StepState`] describes it, and empty where that says a step has none.
@@ -416,8 +422,10 @@ impl StateBackend for DuckDbStateBackend {
             }
         };
         conn.execute(
-            "INSERT OR REPLACE INTO _arcform_state (step_name, sql_hash, artifact_hash, pack_hash, param_hash, remote_state, input_hash, last_success_sql_hash, last_run_at, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, current_timestamp, ?9)",
+            &format!(
+                "INSERT OR REPLACE INTO _arcform_state (step_name, sql_hash, artifact_hash, pack_hash, param_hash, remote_state, input_hash, last_success_sql_hash, last_run_at, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, {UTC_NOW}, ?9)"
+            ),
             duckdb::params![
                 step_name,
                 sql_hash,
@@ -663,6 +671,9 @@ pub mod mock {
         pub total_retries: std::cell::Cell<usize>,
         /// Counts `record_step` calls, standing in for the time a row was written.
         pub writes: std::cell::Cell<usize>,
+        /// How many `get_step_state` calls succeed before one fails. `None` fails none,
+        /// and it is `None` again once one has.
+        pub reads_before_failure: std::cell::Cell<Option<usize>>,
     }
 
     impl MockStateBackend {
@@ -673,6 +684,7 @@ pub mod mock {
                 init_called: RefCell::new(false),
                 total_retries: std::cell::Cell::new(0),
                 writes: std::cell::Cell::new(0),
+                reads_before_failure: std::cell::Cell::new(None),
             }
         }
     }
@@ -684,6 +696,12 @@ pub mod mock {
         }
 
         fn get_step_state(&self, step_name: &str) -> Result<Option<StepState>> {
+            if let Some(left) = self.reads_before_failure.get() {
+                self.reads_before_failure.set(left.checked_sub(1));
+                if left == 0 {
+                    return Err(Error::StateBackend("state read failed".to_string()));
+                }
+            }
             Ok(self.states.borrow().get(step_name).cloned())
         }
 
@@ -722,7 +740,8 @@ pub mod mock {
                     last_success_sql_hash,
                     last_run_at: {
                         self.writes.set(self.writes.get() + 1);
-                        self.writes.get().to_string()
+                        // Padded, so that later sorts after earlier, as a timestamp does.
+                        format!("{:06}", self.writes.get())
                     },
                     status,
                 },
@@ -783,6 +802,26 @@ mod tests {
             prod.protocol_dir.is_some(),
             "the data folder's marker is still written"
         );
+    }
+
+    // One moment is recorded as one time whatever zone the machine is in, so a step that
+    // runs after the clocks go back is still the later one.
+    #[test]
+    fn a_step_is_recorded_at_the_same_time_in_every_time_zone() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        // One transaction, within which the current time stands still.
+        conn.execute_batch("BEGIN").unwrap();
+        let recorded = |zone: &str| -> String {
+            conn.execute_batch(&format!("SET TimeZone = '{zone}'"))
+                .unwrap();
+            conn.query_row(
+                &format!("SELECT CAST(CAST({UTC_NOW} AS TIMESTAMP) AS VARCHAR)"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(recorded("Australia/Sydney"), recorded("America/New_York"));
     }
 
     #[test]
