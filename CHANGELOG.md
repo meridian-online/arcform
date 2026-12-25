@@ -11,6 +11,10 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **A new operator, `describe_write@1`, writes a table's data dictionary and JSON Schema, and the Protocol's lineage.** Each is written only when the step names a file for it.
+  - **`dictionary`** gives each column's name, storage type, FineType label and description, as CSV, JSON or a Markdown table by the file's ending. A description comes from the step's `descriptions`, else the column's comment in the database, else FineType's description of the type.
+  - **`schema`** is the JSON Schema from FineType's profile, checked against every row before it is written, so the table passes `arc table validate` on it. Where a column's values break the rules of its type, those rules are left out, the step warns with the count, and the column carries it as `x-arc-rules-dropped`.
+  - **`lineage`** gives the tables and files each step reads and makes, as `arc protocol read` reports them, and is written again whenever `arcform.yaml` or a SQL file it names changes.
 - **Ten map operations join arc's operation catalogue.** Shapes are DuckDB `GEOMETRY` columns, and each step loads the extension it needs.
   - **`make-geometry`, `measure-geometry`, `buffer-geometry` and `transform-geometry`** make shapes from coordinates or text, measure them on a flat plane or in metres on the earth, grow or shrink them, and reproject, simplify, repair or take the centre of them.
   - **`overlay-geometry`** cuts one table's shapes by another's, and **`test-geometry-relation`** flags how two shapes in a row relate.
