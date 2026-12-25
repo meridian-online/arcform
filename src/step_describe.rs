@@ -219,15 +219,18 @@ impl Writers {
         });
         // A list's step makes its files under one pattern, so a path no step makes by
         // name is looked for among those.
+        // The asset graph has already decided which of the reader's files are a list's
+        // (not the file the list is read from, nor a path outside the folder), and holds
+        // the list's pattern among the reader's reads for those.
         let by_pattern = || {
-            // Only a list before the reader: a file read before a list writes to its
-            // folder was there already, and is not one of the list's.
+            let read = &self.graph.steps.get(reader)?.reads;
             let before = self.order.iter().take_while(|name| *name != reader);
             before.into_iter().find(|name| {
                 self.graph.steps.get(*name).is_some_and(|assets| {
                     assets.produces.iter().any(|made| {
                         assets.declared_kind.get(made)
                             == Some(&crate::asset_kind::AssetKind::Pattern)
+                            && read.contains(made)
                             && crate::block::may_meet(made, &lowered, false)
                     })
                 })

@@ -443,4 +443,19 @@ fn a_file_a_list_writes_names_the_lists_step_as_its_writer() {
         |step: &str| describe(project, step)["values"]["neighbors"]["bound"]["writer"].clone();
     assert_eq!(writer("after"), "write_part");
     assert_eq!(writer("before"), serde_json::Value::Null);
+
+    // The file a list is read from is not one it writes, though it sits beside them.
+    let read_from = list.replace(
+        "{ values: [acme, apex], key: part }",
+        "{ file: build/parts/list.parquet, key: part }",
+    );
+    std::fs::write(
+        project.join("arcform.yaml"),
+        format!(
+            "name: step_describe\nengine: duckdb\ndb: build/fixture.duckdb\n\nsteps:\n{read_from}{}",
+            project_step("after", "after").replace("acme.parquet", "list.parquet")
+        ),
+    )
+    .unwrap();
+    assert_eq!(writer("after"), serde_json::Value::Null);
 }

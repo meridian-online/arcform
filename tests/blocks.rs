@@ -710,8 +710,9 @@ fn reading_a_protocol_lists_inner_steps_with_their_block() {
 
 #[test]
 fn a_file_that_was_there_before_a_list_isnt_one_of_its_files() {
-    // The list is read from a file beside the files it writes, and an earlier step reads
-    // another: neither is made by the list, so each keeps its name and the order holds.
+    // The list is read from a file beside the files it writes, which is not one of them
+    // whoever reads it. A step before the list reads the copy an earlier run left; a step
+    // after it reads the one the list has just written.
     let manifest = protocol(
         "  - name: seed\n    sql: seed.sql\n  - name: b\n    for_each: { file: build/companies/list.csv, key: ticker }\n    steps:\n      - name: write\n        sql: write.sql\n  - name: after\n    sql: after.sql\n  - name: again\n    sql: again.sql\n",
     );
@@ -722,7 +723,7 @@ fn a_file_that_was_there_before_a_list_isnt_one_of_its_files() {
         ),
         (
             "seed.sql",
-            "CREATE OR REPLACE TABLE seed AS SELECT * FROM read_csv('build/companies/seed.csv')",
+            "CREATE OR REPLACE TABLE seed AS SELECT * FROM read_csv('build/companies/ACME.csv')",
         ),
         (
             "write.sql",
@@ -742,7 +743,13 @@ fn a_file_that_was_there_before_a_list_isnt_one_of_its_files() {
             .reads
             .clone()
     };
-    assert_eq!(reads("seed"), ["build/companies/seed.csv"]);
+    assert_eq!(
+        reads("seed")
+            .iter()
+            .map(|name| name.to_lowercase())
+            .collect::<Vec<_>>(),
+        ["build/companies/acme.csv"]
+    );
     assert_eq!(reads("b"), ["build/companies/list.csv"]);
     assert_eq!(reads("after"), ["build/companies/*.csv"]);
     // A later step that reads the list's own file reads that file, not one the list made.

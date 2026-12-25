@@ -653,8 +653,7 @@ impl AssetGraph {
         // pattern, reads the list's pattern: the name the list's step makes it under, so
         // each lookup by name finds the maker. Without this the file would be taken for
         // one from outside the Protocol. Only a step after the one that writes the files
-        // is relinked: the list's own file, or a file an earlier step reads from the same
-        // folder, was there before the list ran and is not one of its files. It comes
+        // is relinked, and never to the file the list itself is read from. It comes
         // after the `assets:` section's reads, which are relinked as a step's own are.
         if !list_made.is_empty() {
             let made_by_name: BTreeSet<String> = graph
@@ -668,20 +667,21 @@ impl AssetGraph {
                 .enumerate()
                 .map(|(at, step)| (step.name.as_str(), at))
                 .collect();
-            // The first step to read each file by name. One read before a list writes was
-            // there before the list ran, so it keeps its name for a later reader too.
-            let mut first_read: BTreeMap<String, usize> = BTreeMap::new();
-            for (reader, assets) in &graph.steps {
-                let Some(at) = place.get(reader.as_str()).copied() else {
-                    continue;
-                };
-                for read in &assets.reads {
-                    if assets.declared_kind.get(read) == Some(&AssetKind::File) {
-                        let first = first_read.entry(read.clone()).or_insert(at);
-                        *first = (*first).min(at);
-                    }
-                }
-            }
+            // The file a list is read from is not one the list writes, whoever reads it.
+            // Any other file is linked: an extra link costs a rerun, and a missed one
+            // hides what the reader depends on.
+            let list_files: BTreeSet<String> = manifest
+                .blocks()
+                .filter(|block| block.for_each.as_ref().is_some_and(|l| l.file.is_some()))
+                .filter_map(|block| graph.steps.get(&block.name))
+                .flat_map(|assets| {
+                    assets
+                        .reads
+                        .iter()
+                        .filter(|read| assets.declared_kind.get(*read) == Some(&AssetKind::File))
+                        .cloned()
+                })
+                .collect();
             for (reader, assets) in graph.steps.iter_mut() {
                 let Some(at) = place.get(reader.as_str()).copied() else {
                     continue;
@@ -689,7 +689,7 @@ impl AssetGraph {
                 let found: Vec<(String, Vec<String>)> = assets
                     .reads
                     .iter()
-                    .filter(|read| !made_by_name.contains(*read))
+                    .filter(|read| !made_by_name.contains(*read) && !list_files.contains(*read))
                     // A path that leaves the folder is never one of a list's files, and
                     // keeps its name so the checks on such paths still see it.
                     .filter(|read| {
@@ -708,9 +708,7 @@ impl AssetGraph {
                         let patterns: Vec<String> = list_made
                             .iter()
                             .filter(|(made, writer)| {
-                                **writer < at
-                                    && first_read.get(read).is_none_or(|first| first > *writer)
-                                    && crate::block::may_meet(made, read, folder)
+                                **writer < at && crate::block::may_meet(made, read, folder)
                             })
                             .map(|(made, _)| made.clone())
                             .collect();
