@@ -1146,3 +1146,151 @@ fn a_mid_run_rewritten_check_naming_a_connection_secret_refuses_before_attaching
         "chk=refused\n"
     );
 }
+
+// A local step whose column name happens to match a remote connection name (`id`) neither
+// attaches that connection nor becomes permanently stale on unchanged reruns.
+#[test]
+fn incidental_column_matching_remote_connection_name_stays_fresh_and_local() {
+    let p = Protocol::new(
+        "name: col_name\nconnections:\n  id:\n    type: postgres\n    host: 127.0.0.1\n    \
+         port: 1\n    database: nope\n    credentials:\n      password: PG_ID_UNSET_PW\n\
+         steps:\n  - name: mk\n    sql: mk.sql\n  - name: ins\n    sql: ins.sql\n",
+    );
+    p.write("mk.sql", "CREATE TABLE IF NOT EXISTS audit (id INTEGER);\n");
+    p.write("ins.sql", "INSERT INTO audit (id) VALUES (1);\n");
+    p.run().ok();
+    let answer = p
+        .arc(&["sql", "query", "SELECT count(*) AS n FROM audit"], &[])
+        .ok()
+        .json();
+    assert_eq!(rows(&answer), &json!([[1]]));
+
+    // Second run with no changes must skip `ins` rather than re-inserting or failing on `id`.
+    let out2 = p.run().ok();
+    assert!(
+        out2.stdout.contains("Skipped ins"),
+        "expected unchanged local insert to skip:\n{}",
+        out2.both()
+    );
+    let answer2 = p
+        .arc(&["sql", "query", "SELECT count(*) AS n FROM audit"], &[])
+        .ok()
+        .json();
+    assert_eq!(rows(&answer2), &json!([[1]]));
+}
+
+// A step reading a stored view over a local SQLite connection skips when unchanged (without
+// `--force`) and reruns automatically when the underlying SQLite file changes.
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn stored_view_consumer_skips_when_unchanged_and_reruns_when_sqlite_file_changes() {
+    let p = Protocol::new(
+        "name: stored_view_stale\nconnections:\n  up:\n    type: sqlite\n    path: data/up.sqlite\n\
+         steps:\n  - name: mk_view\n    sql: mk_view.sql\n",
+    );
+    make_up_sqlite(&p);
+    p.write("mk_view.sql", "CREATE VIEW v AS SELECT * FROM up.t;\n");
+    p.run().ok();
+
+    // Now the manifest holds only the consumer step reading the stored view `v`.
+    p.write(
+        "arcform.yaml",
+        "name: stored_view_stale\nconnections:\n  up:\n    type: sqlite\n    path: data/up.sqlite\n\
+         steps:\n  - name: use_view\n    sql: use_view.sql\n",
+    );
+    p.write(
+        "use_view.sql",
+        "CREATE OR REPLACE TABLE res AS SELECT * FROM v;\n",
+    );
+    p.run().ok();
+    let answer = p
+        .arc(&["sql", "query", "SELECT count(*) AS n FROM res"], &[])
+        .ok()
+        .json();
+    assert_eq!(rows(&answer), &json!([[1]]));
+
+    // Unchanged run without `--force` skips `use_view`.
+    let out2 = p.run().ok();
+    assert!(
+        out2.stdout.contains("Skipped use_view"),
+        "expected unchanged consumer to skip:\n{}",
+        out2.both()
+    );
+
+    // Updating the SQLite file behind stored view `v` makes `use_view` rerun without `--force`.
+    p.sqlite("ATTACH 'data/up.sqlite' AS s (TYPE sqlite); INSERT INTO s.t VALUES (2);");
+    let out3 = p.run().ok();
+    assert!(
+        out3.stdout.contains("Ran use_view"),
+        "expected consumer to rerun after up.sqlite changed:\n{}",
+        out3.both()
+    );
+    let answer3 = p
+        .arc(&["sql", "query", "SELECT count(*) AS n FROM res"], &[])
+        .ok()
+        .json();
+    assert_eq!(rows(&answer3), &json!([[2]]));
+}
+
+// A skipped fresh step does not overwrite a view replacement performed by `on_init`, so a
+// downstream consumer attaches the connection referenced by `on_init`'s replacement.
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn skipped_step_does_not_overwrite_on_init_view_replacement() {
+    let p = Protocol::new(
+        "name: init_override\nconnections:\n  up:\n    type: sqlite\n    path: data/up.sqlite\n  \
+         other:\n    type: sqlite\n    path: data/other.sqlite\n\
+         steps:\n  - name: mk_view\n    sql: mk_view.sql\n  \
+         - name: use_view\n    sql: use_view.sql\n",
+    );
+    make_up_sqlite(&p);
+    p.sqlite(
+        "ATTACH 'data/other.sqlite' AS s (TYPE sqlite); \
+         CREATE TABLE s.t AS SELECT 99 AS id;",
+    );
+    p.write(
+        "mk_view.sql",
+        "CREATE OR REPLACE VIEW v AS SELECT * FROM up.t;\n",
+    );
+    p.write(
+        "use_view.sql",
+        "CREATE OR REPLACE TABLE res AS SELECT * FROM v;\n",
+    );
+    p.run().ok();
+    let answer = p
+        .arc(&["sql", "query", "SELECT id FROM res"], &[])
+        .ok()
+        .json();
+    assert_eq!(rows(&answer), &json!([[1]]));
+
+    // Add an `on_init` hook that replaces `v` to read `other.t`, and edit `use_view.sql` so
+    // `mk_view` is skipped while `use_view` runs.
+    p.write(
+        "arcform.yaml",
+        "name: init_override\nconnections:\n  up:\n    type: sqlite\n    path: data/up.sqlite\n  \
+         other:\n    type: sqlite\n    path: data/other.sqlite\n\
+         hooks:\n  on_init:\n    name: swap_v\n    sql: swap_v.sql\n\
+         steps:\n  - name: mk_view\n    sql: mk_view.sql\n  \
+         - name: use_view\n    sql: use_view.sql\n",
+    );
+    p.write(
+        "swap_v.sql",
+        "CREATE OR REPLACE VIEW v AS SELECT * FROM other.t;\n",
+    );
+    p.write(
+        "use_view.sql",
+        "-- changed so use_view reruns while mk_view stays skipped\n\
+         CREATE OR REPLACE TABLE res AS SELECT * FROM v;\n",
+    );
+    let out = p.run().ok();
+    assert!(
+        out.stdout.contains("Skipped mk_view"),
+        "expected mk_view to stay skipped:\n{}",
+        out.both()
+    );
+    let answer2 = p
+        .arc(&["sql", "query", "SELECT id FROM res"], &[])
+        .ok()
+        .json();
+    assert_eq!(rows(&answer2), &json!([[99]]));
+}

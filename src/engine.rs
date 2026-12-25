@@ -1745,10 +1745,8 @@ impl Engine for DuckDbEngine {
                 out.wait(STDERR_GRACE);
             }
             let stderr = match answer.as_ref().and_then(failing_prelude_connection) {
-                Some(conn) if !stderr.contains(&conn) => {
-                    format!("connection '{conn}': {stderr}")
-                }
-                _ => stderr,
+                Some(conn) => format!("connection '{conn}': {stderr}"),
+                None => stderr,
             };
             let code = status.code().unwrap_or(1);
             return Err(Error::StepFailed {

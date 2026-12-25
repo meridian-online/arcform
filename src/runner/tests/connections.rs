@@ -938,3 +938,70 @@ fn mid_run_rewrite_to_unset_connection_fails_step_and_hook() {
         "hook with unset credential must fail before running SQL"
     );
 }
+
+// A missing SQL file on a step with `connection:` still retains its explicit connection
+// during preflight and `check_secrets --runnable`, refusing missing credentials before any
+// generator step runs.
+#[test]
+fn missing_generated_sql_file_retains_explicit_connection_for_preflight_and_secrets_check() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nconnections:\n  app_db:\n    type: postgres\n    host: db.internal\n    \
+         credentials:\n      password: ARC_TEST_GEN_MISSING_PW\n\
+         steps:\n  - name: gen\n    command: echo generate\n  \
+         - name: extract\n    sql: generated.sql\n    connection: app_db\n",
+        &[],
+    );
+    let report = check_secrets(dir.path(), None, &[], false, true, false).unwrap();
+    assert!(
+        report
+            .missing_required
+            .iter()
+            .any(|v| v == "ARC_TEST_GEN_MISSING_PW"),
+        "expected missing password for generated connection step: {report:?}"
+    );
+
+    let engine = MockEngine::new();
+    let err = run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+    assert!(err.to_string().contains("ARC_TEST_GEN_MISSING_PW"), "{err}");
+    assert!(
+        engine
+            .calls
+            .borrow()
+            .iter()
+            .all(|c| !matches!(c, MockCall::Command { .. })),
+        "generator command must not run when explicit connection credential is missing: {:?}",
+        engine.calls.borrow()
+    );
+}
+
+// Local file-backed connections discovered through connection planning (e.g. via a stored
+// view) are recorded as File reads on the asset graph so artifact hashing and staleness
+// notice when the SQLite file changes on disk.
+#[test]
+fn record_local_connection_reads_adds_sqlite_file_to_asset_graph_and_staleness() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nconnections:\n  up:\n    type: sqlite\n    path: data/up.sqlite\n\
+         steps:\n  - name: use_view\n    sql: use_view.sql\n",
+        &[("use_view.sql", "SELECT 1;"), ("data/up.sqlite", "v1")],
+    );
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let mut graph = AssetGraph::build(&manifest, dir.path());
+    assert!(!graph.steps["use_view"].reads.contains("data/up.sqlite"));
+
+    let mut step_needs = HashMap::new();
+    let mut needs = crate::connection::Needs::none();
+    needs.insert("up");
+    step_needs.insert("use_view".to_string(), needs);
+    graph.record_local_connection_reads(&manifest, &step_needs);
+
+    let step_assets = &graph.steps["use_view"];
+    assert!(step_assets.reads.contains("data/up.sqlite"));
+    assert_eq!(
+        step_assets.declared_kind.get("data/up.sqlite"),
+        Some(&crate::asset_kind::AssetKind::File)
+    );
+}

@@ -151,11 +151,6 @@ impl StepRun<'_> {
                     child_run: None,
                 },
             );
-            if let Some(sql_file) = step.sql_file()
-                && let Ok(sql_text) = std::fs::read_to_string(self.dir.join(sql_file))
-            {
-                self.session.record_sql(&sql_text);
-            }
             return Ok(());
         }
 

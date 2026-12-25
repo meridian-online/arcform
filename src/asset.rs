@@ -253,6 +253,43 @@ fn tables_on(alias: &str, assets: &introspect::SqlAssets) -> BTreeSet<String> {
 }
 
 impl AssetGraph {
+    /// Add local file-backed connections discovered through connection planning (for example
+    /// via a stored view or macro) to each step's `reads` so artifact hashing, upstream
+    /// input tracking, and downstream staleness treat them identically to direct table reads.
+    pub(crate) fn record_local_connection_reads(
+        &mut self,
+        manifest: &Manifest,
+        step_needs: &HashMap<String, crate::connection::Needs>,
+    ) {
+        let catalog = connection_catalog(manifest);
+        let local_files: Vec<(&str, &str)> = catalog
+            .iter()
+            .filter_map(|(alias, target)| match target {
+                ConnectionAssetTarget::LocalFile(path) => Some((alias.as_str(), path.as_str())),
+                ConnectionAssetTarget::Remote => None,
+            })
+            .collect();
+        if local_files.is_empty() {
+            return;
+        }
+        for (step_name, needs) in step_needs {
+            let Some(step_assets) = self.steps.get_mut(step_name) else {
+                continue;
+            };
+            for &(alias, path) in &local_files {
+                if needs.includes(alias) {
+                    StepAssets::record(
+                        &mut step_assets.reads,
+                        &mut step_assets.declared_case,
+                        &mut step_assets.declared_kind,
+                        path,
+                        AssetKind::File,
+                    );
+                }
+            }
+        }
+    }
+
     /// Build the asset graph from a manifest.
     ///
     /// For each step:

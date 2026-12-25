@@ -558,7 +558,6 @@ pub(super) fn would_run_with(
     cli_params: &[(String, String)],
     step_needs: Option<&HashMap<String, crate::connection::Needs>>,
 ) -> Result<WouldRun> {
-    let all_produced = all_produced_assets(asset_graph);
     let snapshot = state::DuckDbStateBackend::for_protocol(manifest, dir)?.snapshot()?;
     let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
     let available_params = resolve_available_params(&manifest.params, &dotenv_vars, cli_params);
@@ -570,11 +569,24 @@ pub(super) fn would_run_with(
         let db_path = manifest.db_path(dir).unwrap_or_default();
         let built = AssetGraph::build_with_sql(manifest, dir, None);
         let session = super::ConnectionSession::new(manifest, dir, &db_path, &resolver, None);
-        Some(session.plan_needs(manifest, dir, &built.sql_steps).steps)
+        Some(session.plan_needs(manifest, dir, &built.sql_steps)?.steps)
     } else {
         None
     };
     let effective_needs = step_needs.or(computed_needs.as_ref());
+    let enriched_graph = effective_needs.map(|needs| {
+        let mut graph = AssetGraph {
+            steps: asset_graph.steps.clone(),
+            step_order: asset_graph.step_order.clone(),
+            warnings: Vec::new(),
+            unreadable: Vec::new(),
+            passthrough_refusals: Vec::new(),
+        };
+        graph.record_local_connection_reads(manifest, needs);
+        graph
+    });
+    let effective_graph = enriched_graph.as_ref().unwrap_or(asset_graph);
+    let all_produced = all_produced_assets(effective_graph);
     let no_strip = std::collections::BTreeSet::new();
     let staleness = compute_staleness(&StalenessInputs {
         protocol: ProtocolAssets {
@@ -582,7 +594,7 @@ pub(super) fn would_run_with(
             dir,
             source_dir: dir,
             state: &snapshot,
-            asset_graph,
+            asset_graph: effective_graph,
             all_produced: &all_produced,
         },
         force: false,

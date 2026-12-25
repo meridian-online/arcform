@@ -642,6 +642,19 @@ impl PlannedConnectionNeeds {
     }
 }
 
+/// Read a SQL file during connection planning: `Ok(None)` when the file has not yet been
+/// generated (`NotFound`), failing closed with [`Error::FileRead`] on any other I/O error.
+fn read_optional_sql_file(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(Error::FileRead {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 /// Per-step connection planner and prelude builder for a run.
 ///
 /// Tracks every connection name declared by the Protocol, the view/macro definitions stored
@@ -701,17 +714,24 @@ impl ConnectionSession {
 
     /// Compute each SQL step's and hook's [`crate::connection::Needs`] in execution order,
     /// propagating view/macro definitions on a working copy of `self.definitions`.
-    fn plan_needs(
+    ///
+    /// When `runnable` is `Some`, only steps in `runnable` record their DDL changes onto the
+    /// working definition map (skipped steps already live in `self.definitions` from the
+    /// database and must not overwrite `on_init`'s replacements). Missing SQL files that have
+    /// not yet been generated still retain any resolved explicit or implicit connection; all
+    /// other file read errors fail closed.
+    fn plan_needs_inner(
         &self,
         manifest: &Manifest,
         dir: &Path,
         step_sqls: &std::collections::BTreeMap<String, crate::introspect::StepSql>,
-    ) -> PlannedConnectionNeeds {
+        runnable: Option<&std::collections::HashSet<String>>,
+    ) -> Result<PlannedConnectionNeeds> {
         if !self.has_connections() {
-            return PlannedConnectionNeeds {
+            return Ok(PlannedConnectionNeeds {
                 steps: HashMap::new(),
                 hooks: Vec::new(),
-            };
+            });
         }
         let catalog = crate::connection::connection_catalog(manifest);
         let mut defs = self.definitions.clone();
@@ -719,7 +739,7 @@ impl ConnectionSession {
 
         if let Some(ref init_hook) = manifest.hooks.on_init
             && let Some(sql_file) = init_hook.sql_file()
-            && let Ok(sql_text) = std::fs::read_to_string(dir.join(sql_file))
+            && let Some(sql_text) = read_optional_sql_file(&dir.join(sql_file))?
         {
             let parsed =
                 crate::introspect::read_sql_with_connections(&sql_text, "duckdb", None, &catalog);
@@ -737,19 +757,35 @@ impl ConnectionSession {
             let Some(sql_file) = step.sql_file() else {
                 continue;
             };
-            let Ok(sql_text) = std::fs::read_to_string(dir.join(sql_file)) else {
-                continue;
-            };
-            let needs = crate::connection::step_needs(
-                manifest,
-                step,
-                &sql_text,
-                step_sqls.get(&step.name),
-                &self.names,
-                &defs,
-            );
-            steps.insert(step.name.clone(), needs);
-            defs.record_sql(&sql_text, &self.names);
+            let is_runnable = runnable.is_none_or(|set| set.contains(&step.name));
+            match read_optional_sql_file(&dir.join(sql_file))? {
+                Some(sql_text) => {
+                    let needs = crate::connection::step_needs(
+                        manifest,
+                        step,
+                        &sql_text,
+                        step_sqls.get(&step.name),
+                        &self.names,
+                        &defs,
+                    );
+                    steps.insert(step.name.clone(), needs);
+                    if is_runnable {
+                        defs.record_sql(&sql_text, &self.names);
+                    }
+                }
+                None => {
+                    // File not generated yet: still retain the step's explicit or implicit
+                    // connection so preflight and `arc secrets check --runnable` check it
+                    // before any generator step runs.
+                    if let Some((alias, _)) =
+                        crate::connection::resolved_step_connection(manifest, step)
+                    {
+                        let mut needs = crate::connection::Needs::none();
+                        needs.insert(alias);
+                        steps.insert(step.name.clone(), needs);
+                    }
+                }
+            }
         }
 
         for hook in [
@@ -761,7 +797,7 @@ impl ConnectionSession {
         .flatten()
         {
             if let Some(sql_file) = hook.sql_file()
-                && let Ok(sql_text) = std::fs::read_to_string(dir.join(sql_file))
+                && let Some(sql_text) = read_optional_sql_file(&dir.join(sql_file))?
             {
                 let parsed = crate::introspect::read_sql_with_connections(
                     &sql_text, "duckdb", None, &catalog,
@@ -775,7 +811,26 @@ impl ConnectionSession {
             }
         }
 
-        PlannedConnectionNeeds { steps, hooks }
+        Ok(PlannedConnectionNeeds { steps, hooks })
+    }
+
+    fn plan_needs(
+        &self,
+        manifest: &Manifest,
+        dir: &Path,
+        step_sqls: &std::collections::BTreeMap<String, crate::introspect::StepSql>,
+    ) -> Result<PlannedConnectionNeeds> {
+        self.plan_needs_inner(manifest, dir, step_sqls, None)
+    }
+
+    fn plan_needs_for_runnable(
+        &self,
+        manifest: &Manifest,
+        dir: &Path,
+        step_sqls: &std::collections::BTreeMap<String, crate::introspect::StepSql>,
+        runnable: &std::collections::HashSet<String>,
+    ) -> Result<PlannedConnectionNeeds> {
+        self.plan_needs_inner(manifest, dir, step_sqls, Some(runnable))
     }
 
     /// Check credentials and extensions for each due step's and SQL hook's connection set
@@ -877,9 +932,10 @@ impl ConnectionSession {
         if !self.has_connections() {
             return Ok(StepConnectionPrelude::default());
         }
-        let Ok(sql_text) = std::fs::read_to_string(sql_path) else {
-            return Ok(StepConnectionPrelude::default());
-        };
+        let sql_text = std::fs::read_to_string(sql_path).map_err(|source| Error::FileRead {
+            path: sql_path.to_path_buf(),
+            source,
+        })?;
         let catalog = crate::connection::connection_catalog(manifest);
         let needs = compute_needs(&sql_text, &catalog, &self.names, &self.definitions);
         if needs.is_empty() {
@@ -1894,7 +1950,7 @@ pub(crate) fn run_with_request(
     // parser instead. A DuckDB 2 that gives no tree at all refuses here too, from the graph's
     // own questions.
     let built_graph = AssetGraph::build_with_sql(&manifest, dir, None);
-    let asset_graph = built_graph.graph;
+    let mut asset_graph = built_graph.graph;
     let step_sqls = built_graph.sql_steps;
     if !asset_graph.unreadable.is_empty() {
         let refusals: Vec<String> = asset_graph.unreadable.iter().map(|u| u.refusal()).collect();
@@ -2014,7 +2070,8 @@ pub(crate) fn run_with_request(
     crate::block::refuse_unbuilt(&manifest)?;
 
     // Load any existing views/macros from the Protocol's database BEFORE `state.init()`
-    // opens it read-write, then plan which connections each step and hook needs.
+    // opens it read-write, then plan which connections each step and hook needs and record
+    // local file-backed connections discovered via views/macros on the asset graph.
     let mut session = ConnectionSession::new(
         &manifest,
         dir,
@@ -2022,7 +2079,8 @@ pub(crate) fn run_with_request(
         &secret_resolver,
         engine_version.as_ref(),
     );
-    let planned_connections = session.plan_needs(&manifest, dir, &step_sqls);
+    let planned_connections = session.plan_needs(&manifest, dir, &step_sqls)?;
+    asset_graph.record_local_connection_reads(&manifest, &planned_connections.steps);
 
     // Initialise the state backend (creates tables if needed).
     state.init()?;
@@ -2098,12 +2156,16 @@ pub(crate) fn run_with_request(
 
     // Validate credentials and extensions only for connections actually needed by due steps
     // or SQL hooks (each step/hook checked on its own prelude), before step 1 and before
-    // creating any run log file under `build/.arcform/runs`.
-    let preflight_sets = planned_connections.preflight_sets(&manifest, &will_run);
+    // creating any run log file under `build/.arcform/runs`. Re-plan with `will_run` so
+    // skipped steps do not overwrite `on_init`'s definition changes.
+    let runnable_connections = session
+        .plan_needs_for_runnable(&manifest, dir, &step_sqls, &will_run)
+        .map_err(refuse)?;
+    let preflight_sets = runnable_connections.preflight_sets(&manifest, &will_run);
     session
         .preflight(&manifest, &preflight_sets, engine, &mut extensions)
         .map_err(refuse)?;
-    let run_needs = planned_connections.for_runnable(&will_run);
+    let run_needs = runnable_connections.for_runnable(&will_run);
 
     // Refuse before step 1 (and before downloading packs or running hooks) if any required
     // secret for runnable steps, lifecycle hooks, or needed connections is missing or empty.
@@ -2987,10 +3049,13 @@ pub(crate) fn check_secrets(
     let resolver = crate::secrets::SecretResolver::new(None, dotenv_vars);
 
     let (runnable_steps, active_connections) = if runnable {
-        let built = AssetGraph::build_with_sql(&manifest, dir, None);
+        let mut built = AssetGraph::build_with_sql(&manifest, dir, None);
         let db_path = manifest.db_path(dir).unwrap_or_default();
         let session = ConnectionSession::new(&manifest, dir, &db_path, &resolver, None);
-        let planned = session.plan_needs(&manifest, dir, &built.sql_steps);
+        let planned = session.plan_needs(&manifest, dir, &built.sql_steps)?;
+        built
+            .graph
+            .record_local_connection_reads(&manifest, &planned.steps);
         let steps: std::collections::HashSet<String> = if force {
             manifest
                 .top_level_steps()
@@ -3011,7 +3076,9 @@ pub(crate) fn check_secrets(
             active.extend(would.undecided);
             active
         };
-        let needs = planned.for_runnable(&steps);
+        let runnable_planned =
+            session.plan_needs_for_runnable(&manifest, dir, &built.sql_steps, &steps)?;
+        let needs = runnable_planned.for_runnable(&steps);
         (Some(steps), Some(needs))
     } else {
         (None, None)

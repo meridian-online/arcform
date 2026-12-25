@@ -1,186 +1,328 @@
-//! Which connections a SQL step, check, measure, or hook actually uses, and the filtered
-//! session prelude that attaches only those.
+//! Per-step connection planning: which declared connections a SQL step, check, measure, or
+//! hook needs attached, plus the view/macro definition table that lets views and macros
+//! carry their underlying connections across DuckDB processes.
 //!
-//! When arc can read a SQL file, it attaches only the connections whose name appears in the
-//! SQL (as a word, inside a string or out) or is reached through a view or macro in the
-//! Protocol's database or an earlier step's SQL. When arc cannot read the SQL fully
-//! (unreadable answer, unread statements, or an unread table function such as `query(...)`
-//! over an assembled string), it falls back to attaching every declared connection.
+//! Each SQL step runs in its own DuckDB process, so `ATTACH` state does not survive across
+//! steps. Attaching only the connections a step uses keeps an unrelated down database from
+//! breaking local steps and stops a step from seeing credentials it does not need. When arc
+//! cannot read a file's SQL fully (unread statements, unread table functions, dynamic SQL
+//! calls such as `query()` / `query_table()` / `json_execute_serialized_sql()`, SQL-running
+//! dot commands such as `.read`, or an unreadable catalogue), the planner falls back to
+//! [`Needs::All`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 
-use super::{
+use duckdb::{AccessMode, Config};
+
+use crate::asset_kind::AssetKind;
+use crate::connection::{
     ConnectionPrelude, ConnectionType, IMPLICIT_ENGINE_ALIAS, PreludeOptions, connection_prelude,
     resolved_step_connection,
 };
+use crate::engine::{cli_batches_and_commands, is_tag_byte, strip_unicode_spaces};
 use crate::error::Result;
 use crate::introspect::{ReadBy, StepSql, next_piece, statement_byte_ranges};
 use crate::manifest::{Manifest, Step};
 
-/// Sentinel recorded in [`Definitions`] when a view's or macro's own SQL runs dynamic SQL
-/// (`query(...)` or `json_execute_serialized_sql(...)`), so anything naming that view or
-/// macro attaches every declared connection. Cannot collide with a connection name.
-const DYNAMIC_SENTINEL: &str = "*";
-
-/// Which connections a step, check, measure, hook, or run needs attached.
-/// Every connection name is lowercased.
+/// Which connections a single SQL step, check, measure, or hook needs attached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Needs {
-    /// Arc could not read the SQL fully, so every connection must be attached.
+    /// Attach every connection declared by the Protocol (plus `_engine` if implied).
+    /// Used when arc could not read the SQL fully or could not read the catalogue.
     All,
-    /// Only these named connections (lowercased; may include [`IMPLICIT_ENGINE_ALIAS`]).
+    /// Attach only these lowercased connection names.
     Only(BTreeSet<String>),
 }
 
 impl Needs {
-    /// No connections needed.
     pub(crate) fn none() -> Self {
-        Self::Only(BTreeSet::new())
+        Needs::Only(BTreeSet::new())
     }
 
-    /// Whether no connection is needed at all.
     pub(crate) fn is_empty(&self) -> bool {
-        matches!(self, Self::Only(set) if set.is_empty())
+        matches!(self, Needs::Only(set) if set.is_empty())
     }
 
-    /// Whether `name` (matched case-insensitively) is included in these needs.
+    pub(crate) fn insert(&mut self, name: &str) {
+        if let Needs::Only(set) = self {
+            set.insert(name.to_ascii_lowercase());
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: Needs) {
+        match (&mut *self, other) {
+            (Needs::All, _) => {}
+            (_, Needs::All) => *self = Needs::All,
+            (Needs::Only(dst), Needs::Only(src)) => dst.extend(src),
+        }
+    }
+
     pub(crate) fn includes(&self, name: &str) -> bool {
         match self {
-            Self::All => true,
-            Self::Only(set) => set.contains(&name.to_ascii_lowercase()),
-        }
-    }
-
-    /// Merge `other` into `self`: `All` absorbs anything; `Only` takes the union.
-    pub(crate) fn merge(&mut self, other: Self) {
-        match (&mut *self, other) {
-            (Self::All, _) => {}
-            (_, Self::All) => *self = Self::All,
-            (Self::Only(a), Self::Only(b)) => a.extend(b),
-        }
-    }
-
-    /// Add one connection name (lowercased) when not already `All`.
-    pub(crate) fn insert(&mut self, name: &str) {
-        if let Self::Only(set) = self {
-            set.insert(name.to_ascii_lowercase());
+            Needs::All => true,
+            Needs::Only(set) => set.contains(&name.to_ascii_lowercase()),
         }
     }
 }
 
-/// Each persistent view or macro known in the Protocol's database or created by an earlier
-/// step's SQL, mapped from its lowercased name to the lowercased connection names (and any
-/// other view/macro names, or [`DYNAMIC_SENTINEL`]) its body names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DefKind {
+    View,
+    Macro,
+}
+
+/// Qualified identity of a persistent view or macro in the Protocol's DuckDB database.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct DefKey {
+    kind: DefKind,
+    /// Schema name lowercased with Unicode awareness (`"main"` when unqualified).
+    schema: String,
+    /// Unquoted object name lowercased with Unicode awareness.
+    name: String,
+}
+
+/// A reference from SQL to a view or macro, optionally schema-qualified.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ObjectRef {
+    kind: DefKind,
+    schema: Option<String>,
+    name: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Definitions(pub BTreeMap<String, BTreeSet<String>>);
+struct DefEntry {
+    connections: BTreeSet<String>,
+    refs: BTreeSet<ObjectRef>,
+    dynamic: bool,
+}
+
+/// Persistent view and macro definitions known for a Protocol's DuckDB database, keyed by
+/// `(kind, schema, name)` so schema-qualified objects never overwrite or cross-contaminate
+/// one another while ambiguous unqualified names conservatively resolve across schemas.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Definitions {
+    entries: BTreeMap<DefKey, DefEntry>,
+    /// Set when an existing database catalogue could not be read or when an earlier step ran
+    /// a dot command (such as `.read`) whose DDL effects could not be tracked.
+    unknown: bool,
+}
+
+struct RawDef {
+    kind: DefKind,
+    schema: String,
+    name: String,
+    body_sql: String,
+}
 
 impl Definitions {
-    /// Load every non-internal persistent view and macro currently stored in the Protocol's
-    /// DuckDB file at `db_path`. Returns an empty map when the database file does not exist
-    /// yet or cannot be opened (for example in unit tests without a real DuckDB file on disk).
-    pub(crate) fn from_database(db_path: &Path, conn_names: &BTreeSet<String>) -> Self {
-        if !db_path.exists() {
-            return Self::default();
+    /// Conservative state returned when an existing catalogue cannot be read or tracked.
+    pub(crate) fn unknown() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            unknown: true,
         }
-        let Ok(config) = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly) else {
-            return Self::default();
-        };
-        let Ok(conn) = crate::scratch_duckdb::open_with_flags(db_path, config) else {
-            return Self::default();
-        };
-        let mut raw: Vec<(String, String)> = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT view_name, sql FROM duckdb_views() WHERE NOT internal AND sql IS NOT NULL",
-        ) && let Ok(rows) = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        }) {
-            for row in rows.flatten() {
-                raw.push((row.0.to_ascii_lowercase(), row.1));
-            }
-        }
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT function_name, macro_definition FROM duckdb_functions() \
-             WHERE NOT internal AND macro_definition IS NOT NULL",
-        ) && let Ok(rows) = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        }) {
-            for row in rows.flatten() {
-                raw.push((row.0.to_ascii_lowercase(), row.1));
-            }
-        }
-        drop(conn);
-        Self::from_raw_entries(raw, conn_names)
     }
 
-    /// Build [`Definitions`] from `(name, body_sql)` pairs (lowercased names) against
-    /// `conn_names`, retaining both direct connection references and references to other
-    /// known definitions so [`needed`] can follow chains of views and macros.
-    fn from_raw_entries(entries: Vec<(String, String)>, conn_names: &BTreeSet<String>) -> Self {
-        let def_names: BTreeSet<String> = entries.iter().map(|(n, _)| n.clone()).collect();
+    #[cfg(test)]
+    pub(crate) fn is_unknown(&self) -> bool {
+        self.unknown
+    }
+
+    /// Load persistent views and macros from an existing DuckDB database file using a
+    /// read-only connection, dropping the handle before returning so callers can later open
+    /// the database read-write.
+    ///
+    /// Only a genuinely absent database (`NotFound`) yields an empty catalogue. Any open,
+    /// prepare, query, row, or metadata failure fails closed by returning [`Self::unknown`].
+    pub(crate) fn from_database(db_path: &Path, conn_names: &BTreeSet<String>) -> Self {
+        match std::fs::metadata(db_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => return Self::unknown(),
+            Ok(_) => {}
+        }
+        match load_database_entries(db_path) {
+            Ok(raw) => Self::from_raw_entries(raw, conn_names),
+            Err(_) => Self::unknown(),
+        }
+    }
+
+    fn from_raw_entries(entries: Vec<RawDef>, conn_names: &BTreeSet<String>) -> Self {
         let mut defs = Definitions::default();
-        for (name, sql) in entries {
-            let refs = extract_body_refs(&sql, &name, conn_names, &def_names);
-            defs.0.entry(name).or_default().extend(refs);
+        for item in entries {
+            let key = DefKey {
+                kind: item.kind,
+                schema: item.schema.to_lowercase(),
+                name: item.name.to_lowercase(),
+            };
+            // `duckdb_views().sql` stores the full `CREATE VIEW ... AS ...` statement; strip
+            // the `CREATE VIEW <name>` prefix so the view's own name is not scanned as a ref.
+            let body = if item.kind == DefKind::View {
+                parse_definition_stmt(&item.body_sql, conn_names)
+                    .and_then(|stmt| match stmt {
+                        DefStmt::Create { body, .. } => Some(body),
+                        DefStmt::Drop { .. } => None,
+                    })
+                    .unwrap_or(&item.body_sql)
+            } else {
+                &item.body_sql
+            };
+            let entry = extract_body_entry(body, &key, conn_names);
+            // Overloaded macros share one `(Macro, schema, name)` key; union their needs.
+            let slot = defs.entries.entry(key).or_default();
+            slot.connections.extend(entry.connections);
+            slot.refs.extend(entry.refs);
+            slot.dynamic |= entry.dynamic;
         }
         defs
     }
 
-    /// Record any persistent views, macros, or functions created (or dropped) by `sql`,
-    /// updating this map in place so later steps that name them attach the connections their
-    /// bodies reach. Session-local `TEMP`/`TEMPORARY` objects are ignored because each SQL
-    /// step runs in its own DuckDB process.
+    /// Record persistent views, macros, or functions created or dropped by `sql`, updating
+    /// this map in place. Session-local `TEMP`/`TEMPORARY` objects are ignored because each
+    /// SQL step runs in its own DuckDB process. `CREATE ... IF NOT EXISTS` preserves an
+    /// existing definition. SQL-executing dot commands (such as `.read`) mark definitions
+    /// unknown so subsequent steps conservatively attach all connections.
     pub(crate) fn record_sql(&mut self, sql: &str, conn_names: &BTreeSet<String>) {
-        let stmts: Vec<&str> = statement_byte_ranges(sql)
-            .into_iter()
-            .filter_map(|(start, end)| sql.get(start..end))
-            .collect();
-        // Collect every name created in this file first so forward references within one
-        // file still link together.
-        let mut known_defs: BTreeSet<String> = self.0.keys().cloned().collect();
-        let mut parsed = Vec::new();
-        for stmt in stmts {
-            match parse_definition_stmt(stmt) {
-                Some(DefStmt::Create { name, body }) => {
-                    known_defs.insert(name.clone());
-                    parsed.push(DefStmt::Create { name, body });
-                }
-                Some(DefStmt::Drop { name }) => {
-                    parsed.push(DefStmt::Drop { name });
-                }
-                None => {}
-            }
+        let (batches, commands) = cli_batches_and_commands(sql.as_bytes());
+        if commands
+            .iter()
+            .any(|cmd| dot_command_mutates_or_runs_sql(cmd))
+        {
+            self.unknown = true;
+            return;
         }
-        for item in parsed {
-            match item {
-                DefStmt::Create { name, body } => {
-                    let refs = extract_body_refs(body, &name, conn_names, &known_defs);
-                    self.0.insert(name, refs);
-                }
-                DefStmt::Drop { name } => {
-                    self.0.remove(&name);
+        for batch in &batches {
+            if batch.text.is_empty() {
+                continue;
+            }
+            let normalized = strip_unicode_spaces(&batch.text);
+            let batch_sql = String::from_utf8_lossy(&normalized);
+            for (start, end) in statement_byte_ranges(&batch_sql) {
+                let Some(stmt) = batch_sql.get(start..end) else {
+                    continue;
+                };
+                match parse_definition_stmt(stmt, conn_names) {
+                    Some(DefStmt::Create {
+                        key,
+                        body,
+                        if_not_exists,
+                    }) => {
+                        let entry = extract_body_entry(body, &key, conn_names);
+                        if if_not_exists {
+                            self.entries.entry(key).or_insert(entry);
+                        } else {
+                            self.entries.insert(key, entry);
+                        }
+                    }
+                    Some(DefStmt::Drop { key }) => {
+                        self.entries.remove(&key);
+                    }
+                    None => {}
                 }
             }
         }
     }
+
+    fn resolve_ref<'a>(&'a self, r: &ObjectRef) -> Vec<(&'a DefKey, &'a DefEntry)> {
+        if let Some(ref schema) = r.schema {
+            let key = DefKey {
+                kind: r.kind,
+                schema: schema.clone(),
+                name: r.name.clone(),
+            };
+            self.entries.get_key_value(&key).into_iter().collect()
+        } else {
+            self.entries
+                .iter()
+                .filter(|(k, _)| k.kind == r.kind && k.name == r.name)
+                .collect()
+        }
+    }
+}
+
+fn load_database_entries(db_path: &Path) -> std::result::Result<Vec<RawDef>, duckdb::Error> {
+    let config = Config::default().access_mode(AccessMode::ReadOnly)?;
+    let conn = crate::scratch_duckdb::open_with_flags(db_path, config)?;
+    let mut raw = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT schema_name, view_name, sql FROM duckdb_views() \
+             WHERE NOT internal AND NOT temporary AND sql IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            match (
+                row.get::<_, String>(0),
+                row.get::<_, String>(1),
+                row.get::<_, String>(2),
+            ) {
+                (Ok(schema), Ok(name), Ok(body_sql)) => Ok(RawDef {
+                    kind: DefKind::View,
+                    schema,
+                    name,
+                    body_sql,
+                }),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+            }
+        })?;
+        for row in rows {
+            raw.push(row?);
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT schema_name, function_name, macro_definition FROM duckdb_functions() \
+             WHERE NOT internal AND database_name != 'temp' AND macro_definition IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            match (
+                row.get::<_, String>(0),
+                row.get::<_, String>(1),
+                row.get::<_, String>(2),
+            ) {
+                (Ok(schema), Ok(name), Ok(body_sql)) => Ok(RawDef {
+                    kind: DefKind::Macro,
+                    schema,
+                    name,
+                    body_sql,
+                }),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+            }
+        })?;
+        for row in rows {
+            raw.push(row?);
+        }
+    }
+    drop(conn);
+    Ok(raw)
 }
 
 /// Which connections `sql` needs attached, given its introspection reading (`assets`, if
 /// available), the Protocol's declared connection names (`names`, lowercased), and known
 /// view/macro definitions (`defs`).
 ///
-/// Answers [`Needs::All`] when arc could not read `sql` fully (`unreadable` is set,
-/// `unread` is non-empty, `read_by` contains [`ReadBy::Nothing`], or any statement holds an
-/// unread table function such as `query(...)` over a runtime string). Otherwise answers the
-/// union of every connection named as a word in `sql` (inside a string literal or outside,
-/// ignoring SQL comments) and every connection reached transitively through views and macros
-/// in `defs`.
+/// Answers [`Needs::All`] when:
+/// - `defs` is unknown (unreadable catalogue or untracked dot command),
+/// - `assets` reports an incomplete reading (`unreadable`, `unread`, `ReadBy::Nothing`, or
+///   any `unread_table_functions`),
+/// - `sql` contains a dot command that can run SQL or touch databases (`.read`, `.open`, …),
+/// - or `sql` calls dynamic SQL (`query`, `query_table`, `json_execute_serialized_sql`, or a
+///   connection-taking function with a non-literal connection argument) directly or through a
+///   referenced view/macro.
+///
+/// Otherwise answers the union of direct connection references (parsed catalogue references,
+/// `USE`/`DETACH`/`CHECKPOINT`/`SHOW TABLES FROM`, connection-taking function calls, and
+/// connection-qualified function calls) and connections reached transitively through views
+/// and macros in `defs`. Incidental column names, aliases, comments, and ordinary string
+/// literals do not trigger attachment.
 pub(crate) fn needed(
     sql: &str,
     assets: Option<&StepSql>,
     names: &BTreeSet<String>,
     defs: &Definitions,
 ) -> Needs {
+    if defs.unknown {
+        return Needs::All;
+    }
     if let Some(step_sql) = assets {
         let incomplete = step_sql.unreadable.is_some()
             || !step_sql.unread.is_empty()
@@ -197,31 +339,68 @@ pub(crate) fn needed(
         return Needs::none();
     }
 
-    let words = sql_words(sql);
-    let mut found = BTreeSet::new();
-    let mut queue: VecDeque<String> = words.into_iter().collect();
-    let mut visited = BTreeSet::new();
+    let (batches, commands) = cli_batches_and_commands(sql.as_bytes());
+    if commands
+        .iter()
+        .any(|cmd| dot_command_can_touch_connections(cmd))
+    {
+        return Needs::All;
+    }
 
-    while let Some(word) = queue.pop_front() {
-        if word == DYNAMIC_SENTINEL {
-            return Needs::All;
-        }
-        if !visited.insert(word.clone()) {
+    let mut found = BTreeSet::new();
+    let mut refs = BTreeSet::new();
+    let mut qualified_views = BTreeSet::new();
+    let mut unqualified_views = BTreeSet::new();
+
+    for batch in &batches {
+        if batch.text.is_empty() {
             continue;
         }
-        if names.contains(&word) {
-            found.insert(word.clone());
+        let normalized = strip_unicode_spaces(&batch.text);
+        let batch_sql = String::from_utf8_lossy(&normalized);
+        let tokens = tokenize_sql(&batch_sql);
+        let extracted = extract_refs_from_tokens(&tokens, names);
+        if extracted.dynamic {
+            return Needs::All;
         }
-        if let Some(conn) = word.strip_prefix("__arc_conn_")
-            && names.contains(conn)
-        {
-            found.insert(conn.to_string());
-        }
-        if let Some(refs) = defs.0.get(&word) {
-            for next in refs {
-                if !visited.contains(next) {
-                    queue.push_back(next.clone());
+        found.extend(extracted.connections);
+        for r in extracted.refs {
+            if r.kind == DefKind::View {
+                if r.schema.is_some() {
+                    qualified_views.insert(r.name.clone());
+                } else {
+                    unqualified_views.insert(r.name.clone());
                 }
+            }
+            refs.insert(r);
+        }
+    }
+
+    if let Some(step_sql) = assets {
+        collect_step_sql_refs(
+            step_sql,
+            names,
+            &qualified_views,
+            &unqualified_views,
+            &mut found,
+            &mut refs,
+        );
+    }
+
+    let mut queue: VecDeque<ObjectRef> = refs.into_iter().collect();
+    let mut visited_keys: BTreeSet<DefKey> = BTreeSet::new();
+
+    while let Some(obj_ref) = queue.pop_front() {
+        for (key, entry) in defs.resolve_ref(&obj_ref) {
+            if !visited_keys.insert(key.clone()) {
+                continue;
+            }
+            if entry.dynamic {
+                return Needs::All;
+            }
+            found.extend(entry.connections.iter().cloned());
+            for next_ref in &entry.refs {
+                queue.push_back(next_ref.clone());
             }
         }
     }
@@ -251,15 +430,7 @@ pub(crate) fn step_needs(
             ConnectionType::Sqlite
             | ConnectionType::Duckdb
             | ConnectionType::Ducklake
-            | ConnectionType::Motherduck => {
-                // `read_sql_on_connection` omits `unread_table_functions`, so scan the
-                // DuckDB-executed query text directly for `query(...)` /
-                // `json_execute_serialized_sql(...)` calls too.
-                if body_calls_dynamic_sql(sql) {
-                    return Needs::All;
-                }
-                needed(sql, assets, names, defs)
-            }
+            | ConnectionType::Motherduck => needed(sql, assets, names, defs),
             ConnectionType::Postgres
             | ConnectionType::Mysql
             | ConnectionType::Bigquery
@@ -338,41 +509,192 @@ pub(crate) fn prelude_for(
     }
 }
 
-/// Extract connection names, known definition names, and [`DYNAMIC_SENTINEL`] referenced by
-/// a view or macro body `body`.
-fn extract_body_refs(
-    body: &str,
-    self_name: &str,
+/// Extract connection aliases and view names discovered by the AST reader (`StepSql`).
+fn collect_step_sql_refs(
+    step_sql: &StepSql,
     conn_names: &BTreeSet<String>,
-    known_defs: &BTreeSet<String>,
-) -> BTreeSet<String> {
-    let mut refs = BTreeSet::new();
-    if body_calls_dynamic_sql(body) {
-        refs.insert(DYNAMIC_SENTINEL.to_string());
-        return refs;
-    }
-    let stripped = strip_sql_comments(body);
-    for word in words_of(&stripped) {
-        if word == self_name {
-            continue;
-        }
-        if conn_names.contains(&word) {
-            refs.insert(word.clone());
-        }
-        if let Some(conn) = word.strip_prefix("__arc_conn_")
-            && conn_names.contains(conn)
+    qualified_views: &BTreeSet<String>,
+    unqualified_views: &BTreeSet<String>,
+    connections: &mut BTreeSet<String>,
+    refs: &mut BTreeSet<ObjectRef>,
+) {
+    for stmt in &step_sql.statements {
+        for name in stmt
+            .inputs
+            .iter()
+            .chain(&stmt.outputs)
+            .chain(&stmt.destroys)
+            .chain(&stmt.tracks_creates)
         {
-            refs.insert(conn.to_string());
+            if stmt.kinds.get(name) == Some(&AssetKind::Remote)
+                && let Some(alias) = name.split(['.', ':']).next()
+                && conn_names.contains(alias)
+            {
+                connections.insert(alias.to_string());
+            }
         }
-        if known_defs.contains(&word) {
-            refs.insert(word);
+        // Only tables/views being READ (`inputs`) resolve against stored view definitions;
+        // `CREATE OR REPLACE VIEW v` or `DROP VIEW v` defines or drops `v` without reading
+        // any prior definition of `v`.
+        for name in &stmt.inputs {
+            if matches!(stmt.kinds.get(name), Some(AssetKind::Table) | None)
+                && (!qualified_views.contains(name) || unqualified_views.contains(name))
+            {
+                refs.insert(ObjectRef {
+                    kind: DefKind::View,
+                    schema: None,
+                    name: name.clone(),
+                });
+            }
+        }
+        for qualified in stmt.through_connections.values().flatten() {
+            if let Some(alias) = qualified.split('.').next()
+                && conn_names.contains(alias)
+            {
+                connections.insert(alias.to_string());
+            }
         }
     }
-    refs
 }
 
-/// Unquote a quoted identifier piece (`"..."` or `` `...` ``) returned by [`next_piece`],
-/// handling unclosed quotes at EOF without panicking or slicing mid-UTF-8.
+/// Extract direct connection references, view/macro references, and dynamic-SQL flag from a
+/// view or macro body.
+fn extract_body_entry(body: &str, self_key: &DefKey, conn_names: &BTreeSet<String>) -> DefEntry {
+    let normalized = strip_unicode_spaces(body.as_bytes());
+    let body_sql = String::from_utf8_lossy(&normalized);
+    let tokens = tokenize_sql(&body_sql);
+    let mut entry = extract_refs_from_tokens(&tokens, conn_names);
+    entry.refs.retain(|r| {
+        !(r.kind == self_key.kind
+            && r.name == self_key.name
+            && r.schema.as_deref().is_none_or(|s| s == self_key.schema))
+    });
+    entry
+}
+
+/// Name of a CLI dot command (the word immediately following `.`, lowercased).
+fn dot_command_name(cmd: &[u8]) -> Option<String> {
+    let rest = cmd.strip_prefix(b".")?;
+    let trimmed = rest
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |i| &rest[i..]);
+    let end = trimmed
+        .iter()
+        .position(|b| b.is_ascii_whitespace())
+        .unwrap_or(trimmed.len());
+    if end == 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&trimmed[..end]).to_ascii_lowercase())
+}
+
+/// Whether a DuckDB CLI dot command can read/execute unseen SQL or inspect attached databases.
+fn dot_command_can_touch_connections(cmd: &[u8]) -> bool {
+    dot_command_name(cmd).is_some_and(|name| {
+        matches!(
+            name.as_str(),
+            "read"
+                | "open"
+                | "shell"
+                | "system"
+                | "import"
+                | "dump"
+                | "schema"
+                | "tables"
+                | "databases"
+                | "excel"
+                | "clone"
+                | "backup"
+                | "restore"
+        )
+    })
+}
+
+/// Whether a DuckDB CLI dot command can execute unseen DDL that creates or drops views/macros.
+fn dot_command_mutates_or_runs_sql(cmd: &[u8]) -> bool {
+    dot_command_name(cmd).is_some_and(|name| {
+        matches!(
+            name.as_str(),
+            "read" | "open" | "shell" | "system" | "import" | "restore"
+        )
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SqlTok {
+    /// Unquoted or quoted identifier, unquoted and lowercased (Unicode-aware).
+    Ident { text: String, quoted: bool },
+    /// Single-quoted, `E'...'`, or dollar-quoted string literal (unquoted text).
+    Str(String),
+    /// Punctuation or non-identifier single byte (`.`, `(`, `)`, `,`, `;`, …).
+    Punct(u8),
+}
+
+impl SqlTok {
+    fn is_kw(&self, kw: &str) -> bool {
+        matches!(self, SqlTok::Ident { text, quoted: false } if text == kw)
+    }
+
+    fn as_ident(&self) -> Option<&str> {
+        match self {
+            SqlTok::Ident { text, .. } => Some(text.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Lex a single normalized SQL batch into tokens, skipping whitespace and SQL comments.
+fn tokenize_sql(sql: &str) -> Vec<SqlTok> {
+    let bytes = sql.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let (end, is_comment) = next_piece(bytes, i);
+        if is_comment {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            quote @ (b'"' | b'`') => {
+                tokens.push(SqlTok::Ident {
+                    text: unquote_ident(&sql[i..end], quote).to_lowercase(),
+                    quoted: true,
+                });
+            }
+            b'\'' => {
+                tokens.push(SqlTok::Str(unquote_ident(&sql[i..end], b'\'')));
+            }
+            b'$' if end > i + 1 => {
+                tokens.push(SqlTok::Str(unquote_dollar_str(&sql[i..end])));
+            }
+            b if is_tag_byte(b, true) => {
+                let is_escape_str =
+                    end - i >= 2 && bytes[i].eq_ignore_ascii_case(&b'e') && bytes[i + 1] == b'\'';
+                if is_escape_str {
+                    tokens.push(SqlTok::Str(unquote_ident(&sql[i + 1..end], b'\'')));
+                } else {
+                    tokens.push(SqlTok::Ident {
+                        text: sql[i..end].to_lowercase(),
+                        quoted: false,
+                    });
+                }
+            }
+            b => {
+                tokens.push(SqlTok::Punct(b));
+            }
+        }
+        i = end;
+    }
+    tokens
+}
+
+/// Unquote a quoted identifier or string piece (`"..."`, `` `...` ``, or `'...'`) returned by
+/// [`next_piece`], handling unclosed quotes at EOF without panicking or slicing mid-UTF-8.
 fn unquote_ident(piece: &str, quote: u8) -> String {
     let inner = piece.get(1..).unwrap_or("");
     let body = if inner.as_bytes().last() == Some(&quote) {
@@ -385,122 +707,380 @@ fn unquote_ident(piece: &str, quote: u8) -> String {
     body.replace(&doubled, &q.to_string())
 }
 
-/// Whether SQL text calls `query(` or `json_execute_serialized_sql(`, ignoring SQL
-/// comments and string literals.
-fn body_calls_dynamic_sql(sql: &str) -> bool {
-    let bytes = sql.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let (end, is_comment) = next_piece(bytes, i);
-        if is_comment {
-            i = end;
-            continue;
-        }
-        match bytes[i] {
-            quote @ (b'"' | b'`') => {
-                let ident = unquote_ident(&sql[i..end], quote);
-                if is_dynamic_fn(&ident) && next_non_trivia_is(bytes, end, b'(') {
-                    return true;
+/// Unquote a dollar-quoted string `$tag$...$tag$` returned by [`next_piece`].
+fn unquote_dollar_str(piece: &str) -> String {
+    let Some(rest) = piece.strip_prefix('$') else {
+        return String::new();
+    };
+    let Some(close_open) = rest.find('$') else {
+        return String::new();
+    };
+    let tag = &piece[..close_open + 2];
+    let after_open = &piece[close_open + 2..];
+    after_open
+        .strip_suffix(tag)
+        .unwrap_or(after_open)
+        .to_string()
+}
+
+/// Parse a dot-separated identifier chain starting at `tokens[idx]`, returning `(parts, next_idx)`.
+fn read_ident_chain(tokens: &[SqlTok], idx: usize) -> Option<(Vec<&str>, usize)> {
+    let first = tokens.get(idx)?.as_ident()?;
+    let mut parts = vec![first];
+    let mut i = idx + 1;
+    while matches!(tokens.get(i), Some(SqlTok::Punct(b'.')))
+        && let Some(next) = tokens.get(i + 1).and_then(SqlTok::as_ident)
+    {
+        parts.push(next);
+        i += 2;
+    }
+    Some((parts, i))
+}
+
+/// Slice the tokens of argument `arg_index` (0-based) of a parenthesised call whose `(` is
+/// at `tokens[open_paren]`.
+fn call_arg_slice(tokens: &[SqlTok], open_paren: usize, arg_index: usize) -> Option<&[SqlTok]> {
+    if !matches!(tokens.get(open_paren), Some(SqlTok::Punct(b'('))) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut current_arg = 0usize;
+    let mut start = open_paren + 1;
+    let mut i = open_paren + 1;
+    while i < tokens.len() {
+        match tokens[i] {
+            SqlTok::Punct(b'(') => depth += 1,
+            SqlTok::Punct(b')') => {
+                if depth == 0 {
+                    return (current_arg == arg_index).then_some(&tokens[start..i]);
                 }
+                depth -= 1;
             }
-            b if is_word_byte(b) => {
-                // `next_piece` returns a full `E'...'` escape string as one piece; skip
-                // string literals so `'query(1)'` is never treated as a call.
-                let is_escape_str =
-                    end - i >= 2 && bytes[i].eq_ignore_ascii_case(&b'e') && bytes[i + 1] == b'\'';
-                if !is_escape_str {
-                    let ident = &sql[i..end];
-                    if is_dynamic_fn(ident) && next_non_trivia_is(bytes, end, b'(') {
-                        return true;
-                    }
+            SqlTok::Punct(b',') if depth == 0 => {
+                if current_arg == arg_index {
+                    return Some(&tokens[start..i]);
                 }
+                current_arg += 1;
+                start = i + 1;
             }
             _ => {}
         }
-        i = end;
+        i += 1;
     }
-    false
+    None
 }
 
-fn is_dynamic_fn(ident: &str) -> bool {
-    ident.eq_ignore_ascii_case("query") || ident.eq_ignore_ascii_case("json_execute_serialized_sql")
+fn is_dynamic_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "query" | "json_execute_serialized_sql" | "query_table"
+    )
 }
 
-fn next_non_trivia_is(bytes: &[u8], mut i: usize, target: u8) -> bool {
-    loop {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+/// Position and optional string prefix of the connection argument for a DuckDB extension
+/// function that takes a connection alias (or internal secret name) as a string argument.
+fn connection_arg_spec(name: &str) -> Option<(usize, &'static str)> {
+    match name {
+        "postgres_query" | "mysql_query" | "bigquery_query" | "redshift_query" | "athena_query"
+        | "sqlite_query" | "postgres_execute" | "mysql_execute" | "bigquery_execute"
+        | "redshift_execute" | "athena_execute" | "sqlite_execute" => Some((0, "")),
+        "snowflake_query" => Some((1, "__arc_conn_")),
+        _ => None,
+    }
+}
+
+/// Extract connection dependencies, view/macro references, and dynamic SQL calls from a
+/// tokenised SQL batch.
+///
+/// Direct connection references come from relation positions (`FROM`, `JOIN`, `INTO`,
+/// `UPDATE`, `TABLE`, `COPY`, `DESCRIBE`, …), database-targeting commands (`USE`, `DETACH`,
+/// `CHECKPOINT`, `SHOW TABLES FROM`), connection-taking functions (`postgres_query`,
+/// `snowflake_query`, …), and connection-qualified function calls. Incidental column names,
+/// aliases, comments, and plain string literals are ignored.
+fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) -> DefEntry {
+    let mut entry = DefEntry::default();
+    let mut expect_relation = false;
+    let mut in_from_list = false;
+    let mut from_paren_depth: Vec<usize> = Vec::new();
+    let mut paren_depth: usize = 0;
+
+    let mut i = 0;
+    while i < tokens.len() {
+        // Track parentheses so commas inside function calls or subqueries don't trigger
+        // outer FROM-list relation scanning.
+        if let SqlTok::Punct(b) = tokens[i] {
+            match b {
+                b'(' => {
+                    paren_depth += 1;
+                    expect_relation = false;
+                }
+                b')' => {
+                    if from_paren_depth.last() == Some(&paren_depth) {
+                        from_paren_depth.pop();
+                        in_from_list = !from_paren_depth.is_empty();
+                    }
+                    paren_depth = paren_depth.saturating_sub(1);
+                    expect_relation = false;
+                }
+                b',' => {
+                    if in_from_list && from_paren_depth.last() == Some(&paren_depth) {
+                        expect_relation = true;
+                    }
+                }
+                b';' => {
+                    expect_relation = false;
+                    in_from_list = false;
+                    from_paren_depth.clear();
+                }
+                _ => {}
+            }
             i += 1;
-        }
-        if i >= bytes.len() {
-            return false;
-        }
-        let (end, is_comment) = next_piece(bytes, i);
-        if is_comment {
-            i = end;
             continue;
         }
-        return bytes[i] == target;
-    }
-}
 
-/// Every identifier-like word in `sql`, lowercased, across both code and string literals,
-/// with SQL comments (`-- ...` and `/* ... */`) removed.
-fn sql_words(sql: &str) -> BTreeSet<String> {
-    words_of(&strip_sql_comments(sql))
-}
-
-fn words_of(text: &str) -> BTreeSet<String> {
-    let mut words = BTreeSet::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if is_word_byte(bytes[i]) {
-            let start = i;
-            while i < bytes.len() && is_word_byte(bytes[i]) {
-                i += 1;
+        // Database-targeting commands that name a connection without a dot:
+        // `USE <conn>`, `DETACH [DATABASE] [IF EXISTS] <conn>`, `[FORCE] CHECKPOINT <conn>`,
+        // `SHOW [ALL] TABLES (FROM | IN) <conn>`.
+        if tokens[i].is_kw("use")
+            && let Some((parts, next)) = read_ident_chain(tokens, i + 1)
+        {
+            if conn_names.contains(parts[0]) {
+                entry.connections.insert(parts[0].to_string());
             }
-            words.insert(text[start..i].to_ascii_lowercase());
-        } else {
-            i += 1;
+            i = next;
+            continue;
         }
-    }
-    words
-}
-
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-/// Replace SQL line (`--`) and block (`/* ... */`, nested) comments with spaces while
-/// keeping string literals (`'...'`, `E'...'`, `"..."`, `` `...` ``, `$tag$...$tag$`) intact,
-/// using the crate's shared SQL lexical scanner [`next_piece`].
-fn strip_sql_comments(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let (end, is_comment) = next_piece(bytes, i);
-        if is_comment {
-            out.push(' ');
-        } else {
-            out.push_str(&sql[i..end]);
+        if tokens[i].is_kw("detach") {
+            let mut j = i + 1;
+            if tokens.get(j).is_some_and(|t| t.is_kw("database")) {
+                j += 1;
+            }
+            if tokens.get(j).is_some_and(|t| t.is_kw("if"))
+                && tokens.get(j + 1).is_some_and(|t| t.is_kw("exists"))
+            {
+                j += 2;
+            }
+            if let Some((parts, next)) = read_ident_chain(tokens, j) {
+                if conn_names.contains(parts[0]) {
+                    entry.connections.insert(parts[0].to_string());
+                }
+                i = next;
+                continue;
+            }
         }
-        i = end;
+        if tokens[i].is_kw("checkpoint")
+            && let Some((parts, next)) = read_ident_chain(tokens, i + 1)
+        {
+            if conn_names.contains(parts[0]) {
+                entry.connections.insert(parts[0].to_string());
+            }
+            i = next;
+            continue;
+        }
+        if tokens[i].is_kw("show") {
+            let mut j = i + 1;
+            if tokens.get(j).is_some_and(|t| t.is_kw("all")) {
+                j += 1;
+            }
+            if tokens.get(j).is_some_and(|t| t.is_kw("tables"))
+                && tokens
+                    .get(j + 1)
+                    .is_some_and(|t| t.is_kw("from") || t.is_kw("in"))
+                && let Some((parts, next)) = read_ident_chain(tokens, j + 2)
+            {
+                if conn_names.contains(parts[0]) {
+                    entry.connections.insert(parts[0].to_string());
+                }
+                i = next;
+                continue;
+            }
+        }
+
+        // Clause-level keywords that start or end relation positions.
+        if let SqlTok::Ident {
+            ref text,
+            quoted: false,
+        } = tokens[i]
+        {
+            match text.as_str() {
+                "from" => {
+                    expect_relation = true;
+                    in_from_list = true;
+                    if from_paren_depth.last() != Some(&paren_depth) {
+                        from_paren_depth.push(paren_depth);
+                    }
+                    i += 1;
+                    continue;
+                }
+                "join" | "lateral" | "into" | "update" | "copy" | "truncate" | "describe"
+                | "desc" | "summarize" | "pivot" | "unpivot" => {
+                    expect_relation = true;
+                    i += 1;
+                    continue;
+                }
+                "table" => {
+                    // `TABLE <rel>` reads a table/view, whereas `CREATE [OR REPLACE] [TEMP]
+                    // TABLE <target>` or `DROP TABLE <target>` targets a DDL object without
+                    // reading any prior view of that name (though `CREATE TABLE conn.t`
+                    // still attaches `conn`).
+                    let is_ddl = i > 0
+                        && tokens[..i]
+                            .iter()
+                            .rev()
+                            .take(4)
+                            .any(|t| t.is_kw("create") || t.is_kw("drop") || t.is_kw("alter"));
+                    if is_ddl {
+                        let mut j = i + 1;
+                        if tokens.get(j).is_some_and(|t| t.is_kw("if")) {
+                            j += 1;
+                            if tokens.get(j).is_some_and(|t| t.is_kw("not")) {
+                                j += 1;
+                            }
+                            if tokens.get(j).is_some_and(|t| t.is_kw("exists")) {
+                                j += 1;
+                            }
+                        }
+                        if let Some((parts, next)) = read_ident_chain(tokens, j) {
+                            if parts.len() >= 2 && conn_names.contains(parts[0]) {
+                                entry.connections.insert(parts[0].to_string());
+                            }
+                            i = next;
+                            continue;
+                        }
+                    } else {
+                        expect_relation = true;
+                    }
+                    i += 1;
+                    continue;
+                }
+                "using" => {
+                    // `JOIN ... USING (col)` has `(` next; `DELETE FROM a USING b` has a table.
+                    if !matches!(tokens.get(i + 1), Some(SqlTok::Punct(b'('))) {
+                        expect_relation = true;
+                    }
+                    i += 1;
+                    continue;
+                }
+                "where" | "group" | "order" | "having" | "limit" | "offset" | "union"
+                | "intersect" | "except" | "qualify" | "window" | "set" | "values" | "select"
+                | "on" | "returning" => {
+                    expect_relation = false;
+                    if from_paren_depth.last() == Some(&paren_depth) {
+                        from_paren_depth.pop();
+                        in_from_list = !from_paren_depth.is_empty();
+                    }
+                    i += 1;
+                    continue;
+                }
+                "as" => {
+                    // Skip table/column alias immediately following `AS` (unless followed by
+                    // `SELECT`/`(`/`TABLE` in `CREATE VIEW ... AS SELECT ...`).
+                    expect_relation = false;
+                    if tokens.get(i + 1).is_some_and(|t| {
+                        matches!(t, SqlTok::Ident { .. })
+                            && !t.is_kw("select")
+                            && !t.is_kw("with")
+                            && !t.is_kw("from")
+                            && !t.is_kw("table")
+                            && !t.is_kw("values")
+                    }) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                "only" => {
+                    // `FROM ONLY tbl` preserves `expect_relation`.
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        // Identifier chain: either a function/macro call (`chain(...)`) or a relation/column.
+        if let Some((parts, next)) = read_ident_chain(tokens, i) {
+            let is_call = matches!(tokens.get(next), Some(SqlTok::Punct(b'(')));
+            if is_call {
+                let fn_name = *parts.last().unwrap();
+                if is_dynamic_fn(fn_name) {
+                    entry.dynamic = true;
+                    return entry;
+                }
+                if let Some((arg_pos, prefix)) = connection_arg_spec(fn_name) {
+                    match call_arg_slice(tokens, next, arg_pos) {
+                        Some([SqlTok::Str(lit)]) => {
+                            let lower = lit.to_lowercase();
+                            if let Some(alias) = lower.strip_prefix(prefix)
+                                && conn_names.contains(alias)
+                            {
+                                entry.connections.insert(alias.to_string());
+                            }
+                        }
+                        _ => {
+                            entry.dynamic = true;
+                            return entry;
+                        }
+                    }
+                } else if parts.len() >= 2 && conn_names.contains(parts[0]) {
+                    entry.connections.insert(parts[0].to_string());
+                } else {
+                    let schema = (parts.len() >= 2).then(|| parts[parts.len() - 2].to_string());
+                    entry.refs.insert(ObjectRef {
+                        kind: DefKind::Macro,
+                        schema,
+                        name: fn_name.to_string(),
+                    });
+                }
+                expect_relation = false;
+                i = next;
+                continue;
+            }
+
+            if expect_relation {
+                expect_relation = false;
+                if parts.len() >= 2 && conn_names.contains(parts[0]) {
+                    entry.connections.insert(parts[0].to_string());
+                } else if parts.len() >= 2 {
+                    entry.refs.insert(ObjectRef {
+                        kind: DefKind::View,
+                        schema: Some(parts[parts.len() - 2].to_string()),
+                        name: parts[parts.len() - 1].to_string(),
+                    });
+                } else {
+                    entry.refs.insert(ObjectRef {
+                        kind: DefKind::View,
+                        schema: None,
+                        name: parts[0].to_string(),
+                    });
+                }
+            }
+            i = next;
+            continue;
+        }
+
+        i += 1;
     }
-    out
+
+    entry
 }
 
 enum DefStmt<'a> {
-    Create { name: String, body: &'a str },
-    Drop { name: String },
+    Create {
+        key: DefKey,
+        body: &'a str,
+        if_not_exists: bool,
+    },
+    Drop {
+        key: DefKey,
+    },
 }
 
-/// Recognise persistent `CREATE [OR REPLACE] (VIEW|MACRO|FUNCTION) [IF NOT EXISTS]
-/// [schema.]<name> ...` and `DROP (VIEW|MACRO|FUNCTION) [TABLE] [IF EXISTS] [schema.]<name>`.
-///
-/// Session-local `TEMP`/`TEMPORARY` definitions and `temp.<name>` qualifiers are ignored so
-/// temporary objects never overwrite or pollute cross-step [`Definitions`].
-fn parse_definition_stmt(stmt: &str) -> Option<DefStmt<'_>> {
+/// Parse a `CREATE [OR REPLACE] [VIEW|MACRO|FUNCTION] ...` or `DROP [VIEW|MACRO|FUNCTION] ...`
+/// statement, returning `None` for any other statement, for `TEMP`/`TEMPORARY` objects, or
+/// for objects qualified under `temp.` or an attached connection name.
+fn parse_definition_stmt<'a>(stmt: &'a str, conn_names: &BTreeSet<String>) -> Option<DefStmt<'a>> {
     let mut cur = Lexer::new(stmt);
     let first = cur.next_word()?;
     if first.eq_ignore_ascii_case("create") {
@@ -515,18 +1095,18 @@ fn parse_definition_stmt(stmt: &str) -> Option<DefStmt<'_>> {
         if word.eq_ignore_ascii_case("temp") || word.eq_ignore_ascii_case("temporary") {
             return None;
         }
-        if !matches!(
-            word.to_ascii_lowercase().as_str(),
-            "view" | "macro" | "function"
-        ) {
-            return None;
-        }
+        let kind = match word.to_ascii_lowercase().as_str() {
+            "view" => DefKind::View,
+            "macro" | "function" => DefKind::Macro,
+            _ => return None,
+        };
         // Optional `TABLE` (e.g. `CREATE MACRO TABLE`) or `IF NOT EXISTS`.
         let mut next = cur.peek_word()?;
         if next.eq_ignore_ascii_case("table") {
             cur.next_word();
             next = cur.peek_word()?;
         }
+        let mut if_not_exists = false;
         if next.eq_ignore_ascii_case("if") {
             cur.next_word();
             if !cur.next_word()?.eq_ignore_ascii_case("not")
@@ -534,22 +1114,23 @@ fn parse_definition_stmt(stmt: &str) -> Option<DefStmt<'_>> {
             {
                 return None;
             }
+            if_not_exists = true;
         }
-        let (name, is_temp) = cur.next_object_name()?;
-        if is_temp {
-            return None;
-        }
+        let key = cur.next_def_key(kind, conn_names)?;
         let body = cur.rest();
-        return Some(DefStmt::Create { name, body });
+        return Some(DefStmt::Create {
+            key,
+            body,
+            if_not_exists,
+        });
     }
     if first.eq_ignore_ascii_case("drop") {
         let word = cur.next_word()?;
-        if !matches!(
-            word.to_ascii_lowercase().as_str(),
-            "view" | "macro" | "function"
-        ) {
-            return None;
-        }
+        let kind = match word.to_ascii_lowercase().as_str() {
+            "view" => DefKind::View,
+            "macro" | "function" => DefKind::Macro,
+            _ => return None,
+        };
         if cur
             .peek_word()
             .is_some_and(|w| w.eq_ignore_ascii_case("table"))
@@ -565,17 +1146,12 @@ fn parse_definition_stmt(stmt: &str) -> Option<DefStmt<'_>> {
                 return None;
             }
         }
-        let (name, is_temp) = cur.next_object_name()?;
-        if is_temp {
-            return None;
-        }
-        return Some(DefStmt::Drop { name });
+        let key = cur.next_def_key(kind, conn_names)?;
+        return Some(DefStmt::Drop { key });
     }
     None
 }
 
-/// Tiny comment- and whitespace-skipping lexer for the header of `CREATE`/`DROP` statements,
-/// delegating comment and quoted-identifier scanning to [`next_piece`].
 struct Lexer<'a> {
     src: &'a str,
     pos: usize,
@@ -586,12 +1162,18 @@ impl<'a> Lexer<'a> {
         Self { src, pos: 0 }
     }
 
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
     fn skip_trivia(&mut self) {
         let bytes = self.src.as_bytes();
-        while self.pos < bytes.len() {
-            if bytes[self.pos].is_ascii_whitespace() {
+        loop {
+            while self.pos < bytes.len() && bytes[self.pos].is_ascii_whitespace() {
                 self.pos += 1;
-                continue;
+            }
+            if self.pos >= bytes.len() {
+                break;
             }
             let (end, is_comment) = next_piece(bytes, self.pos);
             if is_comment {
@@ -613,29 +1195,28 @@ impl<'a> Lexer<'a> {
     fn next_word(&mut self) -> Option<String> {
         self.skip_trivia();
         let bytes = self.src.as_bytes();
-        let start = self.pos;
-        if start >= bytes.len() {
+        if self.pos >= bytes.len() {
             return None;
         }
+        let start = self.pos;
         match bytes[start] {
             quote @ (b'"' | b'`') => {
                 let (end, _) = next_piece(bytes, start);
                 self.pos = end;
                 Some(unquote_ident(&self.src[start..end], quote))
             }
-            b if is_word_byte(b) => {
-                while self.pos < bytes.len() && is_word_byte(bytes[self.pos]) {
-                    self.pos += 1;
-                }
-                Some(self.src[start..self.pos].to_string())
+            b if is_tag_byte(b, true) => {
+                let (end, _) = next_piece(bytes, start);
+                self.pos = end;
+                Some(self.src[start..end].to_string())
             }
             _ => None,
         }
     }
 
-    /// Read `[catalog.][schema.]name` and return `(final_name_lowercased, is_temp_qualified)`,
-    /// where `is_temp_qualified` is true when any qualifying prefix is `temp`.
-    fn next_object_name(&mut self) -> Option<(String, bool)> {
+    /// Read a `[catalog.][schema.]name` object identifier and turn it into a [`DefKey`],
+    /// returning `None` for `temp.` objects or objects qualified under an attached connection.
+    fn next_def_key(&mut self, kind: DefKind, conn_names: &BTreeSet<String>) -> Option<DefKey> {
         let mut parts = vec![self.next_word()?];
         loop {
             self.skip_trivia();
@@ -646,22 +1227,23 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
-        let is_temp = parts[..parts.len() - 1]
-            .iter()
-            .any(|prefix| prefix.eq_ignore_ascii_case("temp"));
-        let last = parts.pop()?.to_ascii_lowercase();
-        Some((last, is_temp))
-    }
-
-    fn rest(&self) -> &'a str {
-        &self.src[self.pos..]
+        let lowered: Vec<String> = parts.into_iter().map(|p| p.to_lowercase()).collect();
+        if lowered.len() >= 2 && (lowered[0] == "temp" || conn_names.contains(&lowered[0])) {
+            return None;
+        }
+        let name = lowered.last()?.clone();
+        let schema = if lowered.len() >= 2 {
+            lowered[lowered.len() - 2].clone()
+        } else {
+            "main".to_string()
+        };
+        Some(DefKey { kind, schema, name })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connection::PreludeMode;
     use crate::introspect::{SqlAssets, UnreadStatement};
 
     fn set(items: &[&str]) -> BTreeSet<String> {
@@ -669,30 +1251,34 @@ mod tests {
     }
 
     #[test]
-    fn needed_finds_direct_words_strings_and_ignores_comments() {
-        let names = set(&["up", "down", "app_db"]);
+    fn needed_finds_direct_refs_and_ignores_comments_columns_and_plain_strings() {
+        let names = set(&["app_db", "warehouse", "id"]);
         let defs = Definitions::default();
 
-        assert_eq!(
-            needed("SELECT 1 AS x;", None, &names, &defs),
-            Needs::Only(BTreeSet::new())
-        );
+        // Direct schema-qualified table reference.
         assert_eq!(
             needed(
-                "-- do not attach down\n/* or app_db */\nSELECT * FROM UP.t;",
+                "CREATE TABLE a AS SELECT * FROM app_db.orders;",
                 None,
                 &names,
                 &defs
             ),
-            Needs::Only(set(&["up"]))
+            Needs::Only(set(&["app_db"]))
         );
+
+        // Connection-taking function calls (`postgres_query`, `snowflake_query`, dollar-quoted).
         assert_eq!(
-            needed("USE app_db; SELECT * FROM orders;", None, &names, &defs),
+            needed(
+                "SELECT * FROM postgres_query('app_db', 'SELECT 1');",
+                None,
+                &names,
+                &defs
+            ),
             Needs::Only(set(&["app_db"]))
         );
         assert_eq!(
             needed(
-                "SELECT * FROM postgres_query('app_db', 'SELECT 1');",
+                "SELECT * FROM postgres_query($$app_db$$, $$SELECT 1$$);",
                 None,
                 &names,
                 &defs
@@ -708,48 +1294,39 @@ mod tests {
             ),
             Needs::Only(set(&["app_db"]))
         );
-        // Escape strings (`E'...'`) keep `--` inside the string as string text, not a comment.
-        assert_eq!(
-            needed(
-                r"SELECT E'it\'s -- not a comment', * FROM up.t;",
-                None,
-                &names,
-                &defs
-            ),
-            Needs::Only(set(&["up"]))
-        );
-        // Word boundaries prevent matching substrings like `setup` or `download`.
-        assert_eq!(
-            needed(
-                "SELECT * FROM setup JOIN download ON setup.id = download.id;",
-                None,
-                &names,
-                &defs
-            ),
-            Needs::Only(BTreeSet::new())
-        );
+
+        // `USE`, `DETACH`, `CHECKPOINT`, and `SHOW TABLES FROM`.
+        for sql in [
+            "USE app_db; SELECT 1;",
+            "DETACH IF EXISTS app_db;",
+            "FORCE CHECKPOINT app_db;",
+            "SHOW TABLES FROM app_db;",
+        ] {
+            assert_eq!(
+                needed(sql, None, &names, &defs),
+                Needs::Only(set(&["app_db"])),
+                "{sql}"
+            );
+        }
+
+        // Incidental column name, table alias, comment, or ordinary string matching a
+        // connection name (`id`, `warehouse`, `app_db`) does NOT attach that connection.
+        for sql in [
+            "INSERT INTO audit(id) VALUES (1);",
+            "SELECT id.x, 'app_db' FROM local_tbl AS id WHERE id.x > 0;",
+            "-- SELECT * FROM warehouse.sales\n/* app_db.orders */\nSELECT 1;",
+        ] {
+            assert_eq!(needed(sql, None, &names, &defs), Needs::none(), "{sql}");
+        }
     }
 
     #[test]
-    fn needed_answers_all_for_incomplete_sql_readings() {
+    fn needed_answers_all_for_incomplete_sql_readings_and_dynamic_calls() {
         let names = set(&["up", "down"]);
         let defs = Definitions::default();
 
-        let unread_fn = StepSql {
-            statements: vec![SqlAssets {
-                unread_table_functions: set(&["query"]),
-                ..Default::default()
-            }],
-            read_by: vec![ReadBy::DuckDb],
-            ..Default::default()
-        };
-        assert_eq!(
-            needed("SELECT * FROM query('x')", Some(&unread_fn), &names, &defs),
-            Needs::All
-        );
-
         let unreadable = StepSql {
-            unreadable: Some("bad json".into()),
+            unreadable: Some("boom".to_string()),
             ..Default::default()
         };
         assert_eq!(
@@ -757,176 +1334,305 @@ mod tests {
             Needs::All
         );
 
-        let unread_stmt = StepSql {
+        let unread = StepSql {
             unread: vec![UnreadStatement {
                 statement: 1,
                 line: 1,
             }],
+            ..Default::default()
+        };
+        assert_eq!(needed("SELECT 1", Some(&unread), &names, &defs), Needs::All);
+
+        let read_by_nothing = StepSql {
             read_by: vec![ReadBy::Nothing],
             ..Default::default()
         };
         assert_eq!(
-            needed("SELECT 1", Some(&unread_stmt), &names, &defs),
+            needed("SELECT 1", Some(&read_by_nothing), &names, &defs),
             Needs::All
         );
+
+        let mut stmt = SqlAssets::default();
+        stmt.unread_table_functions.insert("query".to_string());
+        let unread_fn = StepSql {
+            statements: vec![stmt],
+            ..Default::default()
+        };
+        assert_eq!(
+            needed("SELECT * FROM query('x')", Some(&unread_fn), &names, &defs),
+            Needs::All
+        );
+
+        // Dynamic SQL calls on ordinary DuckDB steps/hooks (even when `assets` reported no
+        // unread table function, e.g. `query(statement_text())` or `query_table(...)`).
+        let clean = StepSql::default();
+        for sql in [
+            "SELECT * FROM query(statement_text());",
+            "SELECT * FROM query /* dyn */ (statement_text());",
+            "SELECT * FROM query -- dyn\n(statement_text());",
+            "SELECT * FROM query_table('up.t');",
+            "SELECT * FROM json_execute_serialized_sql(x);",
+            "SELECT * FROM postgres_query(target_var, 'SELECT 1');",
+            "SELECT * FROM snowflake_query('SELECT 1', secret_var);",
+        ] {
+            assert_eq!(
+                needed(sql, Some(&clean), &names, &defs),
+                Needs::All,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_hash_comments_and_dot_commands_are_handled_as_duckdb_reads_them() {
+        let names = set(&["up", "down"]);
+        let mut defs = Definitions::default();
+
+        // Leading `# down` line is discarded by DuckDB CLI.
+        assert_eq!(
+            needed("# down.t\nSELECT 1;", None, &names, &defs),
+            Needs::none()
+        );
+
+        // `.read` executes unseen SQL and must fall back to `Needs::All`.
+        assert_eq!(
+            needed(".read models/extract.sql\n", None, &names, &defs),
+            Needs::All
+        );
+
+        // Non-SQL dot command before `CREATE VIEW` does not prevent `record_sql` from
+        // recording the view definition.
+        defs.record_sql(".mode csv\nCREATE VIEW v AS SELECT * FROM up.t;\n", &names);
+        assert_eq!(
+            needed("SELECT * FROM v;", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
+
+        // `.read` in an earlier step marks definitions unknown so later steps attach all.
+        defs.record_sql(".read models/make_views.sql\n", &names);
+        assert!(defs.is_unknown());
+        assert_eq!(needed("SELECT * FROM v;", None, &names, &defs), Needs::All);
     }
 
     #[test]
     fn definitions_follow_views_and_macros_transitively_and_handle_cycles() {
-        let names = set(&["up", "down"]);
+        let names = set(&["up", "other"]);
         let mut defs = Definitions::default();
         defs.record_sql(
-            "CREATE OR REPLACE VIEW main.v1 AS SELECT * FROM up.t;\n\
+            "CREATE VIEW v1 AS SELECT * FROM up.t;\n\
              CREATE VIEW v2 AS SELECT * FROM v1;\n\
-             CREATE OR REPLACE MACRO m() AS TABLE SELECT * FROM v2;\n",
+             CREATE MACRO m_no_arg() AS (SELECT count(*) FROM v2);\n\
+             CREATE VIEW cyc_a AS SELECT * FROM cyc_b;\n\
+             CREATE VIEW cyc_b AS SELECT * FROM cyc_a;\n",
             &names,
         );
-        assert_eq!(
-            needed("SELECT * FROM v1;", None, &names, &defs),
-            Needs::Only(set(&["up"]))
-        );
+
         assert_eq!(
             needed("SELECT * FROM v2;", None, &names, &defs),
             Needs::Only(set(&["up"]))
         );
         assert_eq!(
-            needed("SELECT * FROM m();", None, &names, &defs),
+            needed("SELECT m_no_arg();", None, &names, &defs),
             Needs::Only(set(&["up"]))
         );
+        assert_eq!(
+            needed("SELECT * FROM cyc_a;", None, &names, &defs),
+            Needs::none()
+        );
 
-        // Replacing or dropping a view updates what later steps need.
         defs.record_sql("DROP VIEW v1;", &names);
         assert_eq!(
             needed("SELECT * FROM v2;", None, &names, &defs),
-            Needs::Only(BTreeSet::new())
+            Needs::none()
+        );
+    }
+
+    #[test]
+    fn schema_qualified_views_if_not_exists_and_quoted_unicode_names() {
+        let names = set(&["up", "other"]);
+        let mut defs = Definitions::default();
+        defs.record_sql(
+            "CREATE VIEW sales.v AS SELECT * FROM up.t;\n\
+             CREATE VIEW archive.v AS SELECT * FROM other.t;\n\
+             CREATE VIEW IF NOT EXISTS sales.v AS SELECT 1;\n\
+             CREATE VIEW \"Order Details\" AS SELECT * FROM up.t;\n\
+             CREATE VIEW \"Café\" AS SELECT * FROM other.t;\n",
+            &names,
         );
 
-        // Cycles terminate without recursing forever.
-        let mut cyclic = Definitions::default();
-        cyclic.0.insert("a".into(), set(&["b"]));
-        cyclic.0.insert("b".into(), set(&["a", "up"]));
+        // `CREATE VIEW IF NOT EXISTS` kept `sales.v -> up`.
         assert_eq!(
-            needed("SELECT * FROM a;", None, &names, &cyclic),
+            needed("SELECT * FROM sales.v;", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed("SELECT * FROM archive.v;", None, &names, &defs),
+            Needs::Only(set(&["other"]))
+        );
+        // Unqualified `v` conservatively resolves both schemas.
+        assert_eq!(
+            needed("SELECT * FROM v;", None, &names, &defs),
+            Needs::Only(set(&["up", "other"]))
+        );
+        // Dropping `archive.v` leaves `sales.v` intact.
+        defs.record_sql("DROP VIEW archive.v;", &names);
+        assert_eq!(
+            needed("SELECT * FROM sales.v;", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed("SELECT * FROM archive.v;", None, &names, &defs),
+            Needs::none()
+        );
+
+        // Quoted view names with spaces and non-ASCII characters resolve cleanly.
+        assert_eq!(
+            needed("SELECT * FROM \"Order Details\";", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed("SELECT * FROM \"café\";", None, &names, &defs),
+            Needs::Only(set(&["other"]))
+        );
+    }
+
+    #[test]
+    fn definitions_load_views_and_macros_from_real_duckdb_file_and_fail_closed_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.duckdb");
+        let names = set(&["up", "other"]);
+        let absent_defs = Definitions::from_database(&missing, &names);
+        assert!(!absent_defs.is_unknown());
+        assert_eq!(
+            needed("SELECT * FROM v;", None, &names, &absent_defs),
+            Needs::none()
+        );
+
+        // Corrupt database file fails closed (`unknown = true` -> `Needs::All`).
+        let corrupt = dir.path().join("corrupt.duckdb");
+        std::fs::write(&corrupt, b"not a valid duckdb database").unwrap();
+        let corrupt_defs = Definitions::from_database(&corrupt, &names);
+        assert!(corrupt_defs.is_unknown());
+        assert_eq!(
+            needed("SELECT * FROM v;", None, &names, &corrupt_defs),
+            Needs::All
+        );
+
+        // Real DuckDB file with schema-qualified and quoted views plus a persistent macro.
+        let db_path = dir.path().join("stored.duckdb");
+        let up_path = dir.path().join("up.duckdb");
+        let other_path = dir.path().join("other.duckdb");
+        let conn = crate::scratch_duckdb::open(&db_path).unwrap();
+        conn.execute_batch(&format!(
+            "ATTACH '{}' AS up; CREATE TABLE up.t AS SELECT 1 AS n;\n\
+             ATTACH '{}' AS other; CREATE TABLE other.t AS SELECT 2 AS n;\n\
+             CREATE SCHEMA sales;\n\
+             CREATE SCHEMA archive;\n\
+             CREATE VIEW sales.v AS SELECT * FROM up.t;\n\
+             CREATE VIEW archive.v AS SELECT * FROM other.t;\n\
+             CREATE VIEW \"Order Details\" AS SELECT * FROM up.t;\n\
+             CREATE MACRO m_live() AS (SELECT count(*) FROM sales.v);\n",
+            up_path.display(),
+            other_path.display()
+        ))
+        .unwrap();
+        drop(conn);
+
+        let defs = Definitions::from_database(&db_path, &names);
+        assert!(!defs.is_unknown());
+        assert_eq!(
+            needed("SELECT * FROM sales.v;", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed("SELECT * FROM archive.v;", None, &names, &defs),
+            Needs::Only(set(&["other"]))
+        );
+        assert_eq!(
+            needed("SELECT * FROM \"Order Details\";", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed("SELECT m_live();", None, &names, &defs),
             Needs::Only(set(&["up"]))
         );
     }
 
     #[test]
     fn temp_views_and_macros_do_not_overwrite_or_pollute_cross_step_definitions() {
-        let names = set(&["up", "down"]);
+        let names = set(&["up", "other"]);
         let mut defs = Definitions::default();
         defs.record_sql("CREATE VIEW v AS SELECT * FROM up.t;", &names);
-        // Session-local TEMP view of the same name must not clobber persistent `v`.
-        defs.record_sql("CREATE TEMP VIEW v AS SELECT 1;", &names);
-        defs.record_sql("CREATE TEMPORARY VIEW temp.v AS SELECT 1;", &names);
-        defs.record_sql("DROP VIEW temp.v;", &names);
+        defs.record_sql(
+            "CREATE TEMP VIEW v AS SELECT 1;\n\
+             CREATE TEMPORARY VIEW tv AS SELECT * FROM other.t;\n\
+             CREATE VIEW temp.tv2 AS SELECT * FROM other.t;\n\
+             CREATE TEMP MACRO tm() AS (SELECT count(*) FROM other.t);\n\
+             DROP VIEW temp.v;\n",
+            &names,
+        );
         assert_eq!(
             needed("SELECT * FROM v;", None, &names, &defs),
             Needs::Only(set(&["up"]))
         );
-
-        // A session-local TEMP view referencing `down` must not attach `down` for later steps.
-        defs.record_sql("CREATE TEMP VIEW helper AS SELECT * FROM down.t;", &names);
-        defs.record_sql("CREATE VIEW temp.helper2 AS SELECT * FROM down.t;", &names);
         assert_eq!(
-            needed(
-                "SELECT * FROM helper JOIN helper2 USING (id);",
-                None,
-                &names,
-                &defs
-            ),
-            Needs::Only(BTreeSet::new())
+            needed("SELECT * FROM tv;", None, &names, &defs),
+            Needs::none()
         );
+        assert_eq!(
+            needed("SELECT * FROM tv2;", None, &names, &defs),
+            Needs::none()
+        );
+        assert_eq!(needed("SELECT tm();", None, &names, &defs), Needs::none());
     }
 
     #[test]
     fn unclosed_double_quotes_at_eof_do_not_panic() {
-        let names = set(&["up", "down"]);
+        let names = set(&["up"]);
         let mut defs = Definitions::default();
         defs.record_sql("CREATE VIEW \"", &names);
-        defs.record_sql("CREATE VIEW v AS SELECT \"é", &names);
-        defs.record_sql("CREATE VIEW v2 AS SELECT \"", &names);
-        assert_eq!(
-            needed("SELECT \"é", None, &names, &defs),
-            Needs::Only(BTreeSet::new())
-        );
-    }
-
-    #[test]
-    fn definitions_load_views_and_macros_from_real_duckdb_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("shop.duckdb");
-        let up_db = dir.path().join("up.duckdb");
-        {
-            let up = crate::scratch_duckdb::open(&up_db).unwrap();
-            up.execute_batch("CREATE TABLE t AS SELECT 1 AS id;")
-                .unwrap();
-        }
-        {
-            let conn = crate::scratch_duckdb::open(&db).unwrap();
-            conn.execute_batch(&format!(
-                "ATTACH '{}' AS up (READ_ONLY);\n\
-                 CREATE TABLE local_t AS SELECT 1 AS id;\n\
-                 CREATE VIEW v_local AS SELECT * FROM local_t;\n\
-                 CREATE VIEW v_remote AS SELECT * FROM up.t;\n\
-                 CREATE MACRO m_remote() AS TABLE SELECT * FROM up.t;\n",
-                up_db.display()
-            ))
-            .unwrap();
-        }
-        let names = set(&["up", "down"]);
-        let defs = Definitions::from_database(&db, &names);
-        assert_eq!(
-            needed("SELECT * FROM v_remote;", None, &names, &defs),
-            Needs::Only(set(&["up"]))
-        );
-        assert_eq!(
-            needed("SELECT * FROM m_remote();", None, &names, &defs),
-            Needs::Only(set(&["up"]))
-        );
-        assert_eq!(
-            needed("SELECT * FROM v_local;", None, &names, &defs),
-            Needs::Only(BTreeSet::new())
-        );
+        defs.record_sql("CREATE VIEW \"unclosed", &names);
+        assert_eq!(needed("SELECT \"", None, &names, &defs), Needs::none());
     }
 
     #[test]
     fn prelude_for_filters_connections_without_synthesising_implicit_engine() {
         let manifest = Manifest::from_yaml_str(
-            "name: shop\nengine: postgres\nconnections:\n  postgres:\n    type: postgres\n    \
-             host: pg.internal\n  other:\n    type: sqlite\n    path: data/other.sqlite\n\
+            "name: t\nengine: postgres\nconnections:\n  postgres:\n    type: postgres\n    \
+             host: h1\n  other:\n    type: sqlite\n    path: other.sqlite\n\
              steps:\n  - name: s\n    sql: s.sql\n",
         )
         .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
         let opts = PreludeOptions {
-            mode: PreludeMode::Strict,
+            mode: crate::connection::PreludeMode::Strict,
             force_read_only: false,
             include_install: false,
             statically_linked: BTreeSet::new(),
             installed_extensions: None,
         };
-        let p = prelude_for(
+        let prelude = prelude_for(
             &manifest,
             &Needs::Only(set(&["other"])),
-            Path::new("/work/shop"),
-            &HashMap::new(),
+            dir.path(),
+            &env,
             &opts,
         )
         .unwrap();
-        let names: Vec<_> = p.descriptors.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, ["other"]);
-        assert!(
-            p.attach_statements.iter().all(|s| !s.contains("_engine")),
-            "{:?}",
-            p.attach_statements
-        );
+        let names: Vec<&str> = prelude
+            .descriptors
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["other"]);
     }
 
     #[test]
     fn duckdb_executed_connection_step_with_dynamic_query_needs_all_connections() {
         let manifest = Manifest::from_yaml_str(
-            "name: shop\nconnections:\n  up:\n    type: sqlite\n    path: data/up.sqlite\n  \
-             other:\n    type: sqlite\n    path: data/other.sqlite\n  \
+            "name: t\nconnections:\n  up:\n    type: sqlite\n    path: up.sqlite\n  \
+             other:\n    type: sqlite\n    path: other.sqlite\n  \
              pg:\n    type: postgres\n    host: pg.internal\n\
              steps:\n  - name: dyn\n    sql: dyn.sql\n    connection: up\n  \
              - name: plain\n    sql: plain.sql\n    connection: up\n  \
@@ -938,12 +1644,13 @@ mod tests {
         let defs = Definitions::default();
 
         // DuckDB-executed connection step calling `query(...)` (including with comments
-        // between the function name and `(`) falls back to `Needs::All`.
+        // between the function name and `(`) or `query_table(...)` falls back to `Needs::All`.
         let dyn_step = &manifest.top_level_steps()[0];
         for dyn_sql in [
             "SELECT * FROM query('SELECT * FROM ' || 'oth' || 'er.t')",
             "SELECT * FROM query /* dynamic */ ('SELECT * FROM ' || 'oth' || 'er.t')",
             "SELECT * FROM query -- dynamic\n('SELECT * FROM ' || 'oth' || 'er.t')",
+            "SELECT * FROM query_table('other.t')",
         ] {
             let dyn_parsed =
                 crate::asset::read_step_sql(&manifest, dyn_step, dyn_sql, None, &catalog).unwrap();
@@ -1028,5 +1735,40 @@ mod tests {
                 "{view}"
             );
         }
+    }
+
+    #[test]
+    fn needs_merge_and_step_sql_ast_refs_are_honoured() {
+        let mut a = Needs::Only(set(&["up"]));
+        a.merge(Needs::Only(set(&["other"])));
+        assert_eq!(a, Needs::Only(set(&["up", "other"])));
+        assert!(a.includes("UP"));
+        assert!(!a.includes("down"));
+        a.merge(Needs::All);
+        assert_eq!(a, Needs::All);
+        assert!(a.includes("down"));
+
+        let names = set(&["up", "other", "third"]);
+        let mut defs = Definitions::default();
+        defs.record_sql("CREATE VIEW v_ast AS SELECT * FROM third.t;", &names);
+
+        let mut stmt = SqlAssets::default();
+        stmt.inputs.insert("up.orders".to_string());
+        stmt.kinds
+            .insert("up.orders".to_string(), AssetKind::Remote);
+        stmt.inputs.insert("v_ast".to_string());
+        stmt.kinds.insert("v_ast".to_string(), AssetKind::Table);
+        stmt.through_connections
+            .entry("other.sqlite".to_string())
+            .or_default()
+            .insert("other.customers".to_string());
+        let step_sql = StepSql {
+            statements: vec![stmt],
+            ..Default::default()
+        };
+        assert_eq!(
+            needed("SELECT 1;", Some(&step_sql), &names, &defs),
+            Needs::Only(set(&["up", "other", "third"]))
+        );
     }
 }
