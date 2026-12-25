@@ -1049,3 +1049,30 @@ fn a_step_that_no_longer_depends_on_a_command_does_not_run_for_it() {
     run(dir.path(), &engine, &state, false).unwrap();
     assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
 }
+
+/// Starting to read a file is not new data when the step that makes it has not run since: a
+/// step that appends does not run again for the edit.
+#[test]
+fn starting_to_read_an_older_file_does_not_run_an_unchanged_step() {
+    let before = "name: t\nengine: duckdb\nsteps:\n\
+        \x20 - name: make\n    sql: models/make.sql\n    produces: [build/a.txt]\n\
+        \x20 - name: append\n    sql: models/append.sql\n";
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        before,
+        &[
+            ("build/a.txt", "one\n"),
+            ("models/make.sql", "SELECT 1;\n"),
+            ("models/append.sql", "INSERT INTO t VALUES ('b');"),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+
+    let after = format!("{before}    depends_on: [build/a.txt]\n");
+    fs::write(dir.path().join("arcform.yaml"), after).unwrap();
+    let engine = MockEngine::new();
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
+}
