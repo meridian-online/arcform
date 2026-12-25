@@ -196,6 +196,24 @@ fn hash_tree(dir: &Path, counts: impl Fn(&Path) -> bool) -> Option<String> {
     Some(format!("{:x}", hasher.finalize()))
 }
 
+/// What a step ran with, for [`StateBackend::record_step`]: each field as the one of the
+/// same name in [`StepState`] describes it, and empty where that says a step has none.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RanWith<'a> {
+    /// See [`StepState::sql_hash`].
+    pub sql_hash: &'a str,
+    /// See [`StepState::artifact_hash`].
+    pub artifact_hash: &'a str,
+    /// See [`StepState::pack_hash`].
+    pub pack_hash: &'a str,
+    /// See [`StepState::param_hash`].
+    pub param_hash: &'a str,
+    /// See [`StepState::remote_state`].
+    pub remote_state: &'a str,
+    /// See [`StepState::input_hash`].
+    pub input_hash: &'a str,
+}
+
 /// Trait for persisting step execution state across runs.
 pub trait StateBackend {
     /// Initialise the backend (create tables, etc.). Idempotent.
@@ -204,24 +222,9 @@ pub trait StateBackend {
     /// Get the last recorded state for a step, or None if never run.
     fn get_step_state(&self, step_name: &str) -> Result<Option<StepState>>;
 
-    /// Record a step's execution result: its config hash, its combined produced/
-    /// external-read artifact hash (see [`StepState::artifact_hash`]), the packs it ran
-    /// with (see [`StepState::pack_hash`]), the manifest parameters it referenced (see
-    /// [`StepState::param_hash`]), its remote validators (see
-    /// [`StepState::remote_state`]), what it read from upstream (see
-    /// [`StepState::input_hash`]), and status.
-    #[allow(clippy::too_many_arguments)]
-    fn record_step(
-        &self,
-        step_name: &str,
-        sql_hash: &str,
-        artifact_hash: &str,
-        pack_hash: &str,
-        param_hash: &str,
-        remote_state: &str,
-        input_hash: &str,
-        status: StepStatus,
-    ) -> Result<()>;
+    /// Record a step's execution result: what it ran with, and its status.
+    fn record_step(&self, step_name: &str, ran_with: RanWith<'_>, status: StepStatus)
+    -> Result<()>;
 
     /// Record the start of a pipeline run. Returns a run ID.
     fn start_run(&self) -> Result<String>;
@@ -384,14 +387,17 @@ impl StateBackend for DuckDbStateBackend {
     fn record_step(
         &self,
         step_name: &str,
-        sql_hash: &str,
-        artifact_hash: &str,
-        pack_hash: &str,
-        param_hash: &str,
-        remote_state: &str,
-        input_hash: &str,
+        ran_with: RanWith<'_>,
         status: StepStatus,
     ) -> Result<()> {
+        let RanWith {
+            sql_hash,
+            artifact_hash,
+            pack_hash,
+            param_hash,
+            remote_state,
+            input_hash,
+        } = ran_with;
         let conn = self.open()?;
         let last_success_sql_hash = if status == StepStatus::Success {
             sql_hash.to_string()
@@ -574,17 +580,7 @@ impl StateBackend for StateSnapshot {
         Ok(self.steps.get(step_name).cloned())
     }
 
-    fn record_step(
-        &self,
-        step_name: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: StepStatus,
-    ) -> Result<()> {
+    fn record_step(&self, step_name: &str, _: RanWith<'_>, _: StepStatus) -> Result<()> {
         Err(Error::StateBackend(format!(
             "a read-only snapshot of the run state cannot record step {step_name}"
         )))
@@ -694,14 +690,17 @@ pub mod mock {
         fn record_step(
             &self,
             step_name: &str,
-            sql_hash: &str,
-            artifact_hash: &str,
-            pack_hash: &str,
-            param_hash: &str,
-            remote_state: &str,
-            input_hash: &str,
+            ran_with: RanWith<'_>,
             status: StepStatus,
         ) -> Result<()> {
+            let RanWith {
+                sql_hash,
+                artifact_hash,
+                pack_hash,
+                param_hash,
+                remote_state,
+                input_hash,
+            } = ran_with;
             let mut states = self.states.borrow_mut();
             let last_success_sql_hash = if status == StepStatus::Success {
                 sql_hash.to_string()
@@ -798,7 +797,15 @@ mod tests {
 
         backend.init().unwrap();
         backend
-            .record_step("load", "abc", "def", "", "", "", "", StepStatus::Success)
+            .record_step(
+                "load",
+                RanWith {
+                    sql_hash: "abc",
+                    artifact_hash: "def",
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
             .unwrap();
         let snapshot = backend.snapshot().unwrap();
         let load = snapshot.get_step_state("load").unwrap().unwrap();
@@ -810,7 +817,15 @@ mod tests {
         assert!(snapshot.get_step_state("other").unwrap().is_none());
         assert!(
             snapshot
-                .record_step("load", "x", "y", "", "", "", "", StepStatus::Failed)
+                .record_step(
+                    "load",
+                    RanWith {
+                        sql_hash: "x",
+                        artifact_hash: "y",
+                        ..RanWith::default()
+                    },
+                    StepStatus::Failed
+                )
                 .is_err()
         );
     }
@@ -856,12 +871,12 @@ mod tests {
         backend
             .record_step(
                 "probe",
-                "h",
-                "a",
-                "addr@0123",
-                "",
-                "",
-                "",
+                RanWith {
+                    sql_hash: "h",
+                    artifact_hash: "a",
+                    pack_hash: "addr@0123",
+                    ..RanWith::default()
+                },
                 StepStatus::Success,
             )
             .unwrap();
@@ -921,7 +936,16 @@ mod tests {
 
         let fp = r#"{"year":"0123"}"#;
         backend
-            .record_step("trending", "h", "a", "", fp, "", "", StepStatus::Success)
+            .record_step(
+                "trending",
+                RanWith {
+                    sql_hash: "h",
+                    artifact_hash: "a",
+                    param_hash: fp,
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
             .unwrap();
         assert_eq!(
             backend
@@ -986,12 +1010,12 @@ mod tests {
         backend
             .record_step(
                 "remote",
-                "h",
-                "a",
-                "",
-                "",
-                validators,
-                "",
+                RanWith {
+                    sql_hash: "h",
+                    artifact_hash: "a",
+                    remote_state: validators,
+                    ..RanWith::default()
+                },
                 StepStatus::Success,
             )
             .unwrap();
@@ -1041,7 +1065,16 @@ mod tests {
         assert_eq!(input(&backend, "load"), "");
 
         backend
-            .record_step("shape", "h", "a", "", "", "", "in1", StepStatus::Success)
+            .record_step(
+                "shape",
+                RanWith {
+                    sql_hash: "h",
+                    artifact_hash: "a",
+                    input_hash: "in1",
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
             .unwrap();
         assert_eq!(input(&backend, "shape"), "in1");
         assert_eq!(input(&backend.snapshot().unwrap(), "shape"), "in1");
@@ -1146,7 +1179,14 @@ mod tests {
 
         // Record and retrieve.
         backend
-            .record_step("foo", "abc123", "", "", "", "", "", StepStatus::Success)
+            .record_step(
+                "foo",
+                RanWith {
+                    sql_hash: "abc123",
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
             .unwrap();
         let state = backend.get_step_state("foo").unwrap().unwrap();
         assert_eq!(state.sql_hash, "abc123");
@@ -1210,7 +1250,14 @@ mod tests {
         );
         // Tables are usable.
         backend
-            .record_step("s", "h", "", "", "", "", "", StepStatus::Success)
+            .record_step(
+                "s",
+                RanWith {
+                    sql_hash: "h",
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
             .unwrap();
         assert_eq!(backend.get_step_state("s").unwrap().unwrap().sql_hash, "h");
     }
@@ -1226,7 +1273,14 @@ mod tests {
         let sql = "CREATE TABLE foo (id INT);";
         let hash = content_hash(sql.as_bytes());
         backend
-            .record_step("load", &hash, "", "", "", "", "", StepStatus::Success)
+            .record_step(
+                "load",
+                RanWith {
+                    sql_hash: &hash,
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
             .unwrap();
 
         let state = backend.get_step_state("load").unwrap().unwrap();

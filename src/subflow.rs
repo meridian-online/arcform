@@ -761,99 +761,106 @@ fn collect_authored_files(
     let mut top_extra_excluded = extra_excluded.clone();
     top_extra_excluded.extend(recorded_staged_input_paths(canon_source, manifest)?);
     top_extra_excluded.extend(unchanged_output_folders(canon_source, manifest));
-    let mut scopes = vec![ExclusionScope {
+    let scopes = vec![ExclusionScope {
         prefix: String::new(),
         excluded_dbs: top_excluded_dbs.clone(),
         extra_excluded: top_extra_excluded.clone(),
     }];
     let mut active_dirs = BTreeSet::new();
     active_dirs.insert(canon_source.to_path_buf());
-    let mut files = Vec::new();
-    walk_authored_dir(
+    let mut walk = AuthoredWalk {
         canon_source,
-        canon_source,
-        "",
-        &top_excluded_dbs,
-        &top_extra_excluded,
-        &mut scopes,
-        &mut active_dirs,
-        &mut files,
-    )?;
+        top_excluded_dbs: &top_excluded_dbs,
+        top_extra_excluded: &top_extra_excluded,
+        scopes,
+        active_dirs,
+        files: Vec::new(),
+    };
+    walk.visit(canon_source, "")?;
+    let mut files = walk.files;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(files)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_authored_dir(
-    canon_source: &Path,
-    dir: &Path,
-    rel_prefix: &str,
-    top_excluded_dbs: &BTreeSet<String>,
-    top_extra_excluded: &BTreeSet<String>,
-    scopes: &mut Vec<ExclusionScope>,
-    active_dirs: &mut BTreeSet<PathBuf>,
-    out: &mut Vec<(String, PathBuf)>,
-) -> Result<()> {
-    let mut entries: Vec<_> =
-        std::fs::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|e| e.file_name());
+/// The walk [`collect_authored_files`] makes: the exclusions it holds each file to, the
+/// folders it is inside, and the files found so far.
+struct AuthoredWalk<'a> {
+    canon_source: &'a Path,
+    top_excluded_dbs: &'a BTreeSet<String>,
+    top_extra_excluded: &'a BTreeSet<String>,
+    /// The top Protocol's exclusions, then those of each nested one the walk is inside.
+    scopes: Vec<ExclusionScope>,
+    /// The canonical folders the walk is inside, so a symlink cycle ends.
+    active_dirs: BTreeSet<PathBuf>,
+    files: Vec<(String, PathBuf)>,
+}
 
-    for entry in entries {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let rel = if rel_prefix.is_empty() {
-            name
-        } else {
-            format!("{rel_prefix}/{name}")
-        };
-        if is_excluded_in_scopes(&rel, scopes) {
-            continue;
-        }
-        let path = entry.path();
-        let sym_meta = std::fs::symlink_metadata(&path)?;
-        let effective_path = if sym_meta.file_type().is_symlink() {
-            let link_target = std::fs::read_link(&path)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| "<unreadable>".to_string());
-            let canon_target = std::fs::canonicalize(&path).map_err(|e| {
-                Error::ManifestValidation(format!(
-                    "authored symlink '{}' -> '{}' cannot be resolved ({e}); \
-                     remove or fix the dangling symlink inside '{}'",
-                    path.display(),
-                    link_target,
-                    canon_source.display()
-                ))
-            })?;
-            if !canon_target.starts_with(canon_source) {
-                return Err(Error::ManifestValidation(format!(
-                    "authored symlink '{}' -> '{}' resolves to '{}', outside '{}'",
-                    path.display(),
-                    link_target,
-                    canon_target.display(),
-                    canon_source.display()
-                )));
-            }
-            if is_excluded_canonical_target(
-                canon_source,
-                top_excluded_dbs,
-                top_extra_excluded,
-                &canon_target,
-            )? {
+impl AuthoredWalk<'_> {
+    /// Add the authored files under `dir`, each named from `rel_prefix`.
+    fn visit(&mut self, dir: &Path, rel_prefix: &str) -> Result<()> {
+        let mut entries: Vec<_> =
+            std::fs::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            if is_excluded_in_scopes(&rel, &self.scopes) {
                 continue;
             }
-            canon_target
-        } else {
-            path
-        };
+            let path = entry.path();
+            let sym_meta = std::fs::symlink_metadata(&path)?;
+            let effective_path = if sym_meta.file_type().is_symlink() {
+                let link_target = std::fs::read_link(&path)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "<unreadable>".to_string());
+                let canon_target = std::fs::canonicalize(&path).map_err(|e| {
+                    Error::ManifestValidation(format!(
+                        "authored symlink '{}' -> '{}' cannot be resolved ({e}); \
+                         remove or fix the dangling symlink inside '{}'",
+                        path.display(),
+                        link_target,
+                        self.canon_source.display()
+                    ))
+                })?;
+                if !canon_target.starts_with(self.canon_source) {
+                    return Err(Error::ManifestValidation(format!(
+                        "authored symlink '{}' -> '{}' resolves to '{}', outside '{}'",
+                        path.display(),
+                        link_target,
+                        canon_target.display(),
+                        self.canon_source.display()
+                    )));
+                }
+                if is_excluded_canonical_target(
+                    self.canon_source,
+                    self.top_excluded_dbs,
+                    self.top_extra_excluded,
+                    &canon_target,
+                )? {
+                    continue;
+                }
+                canon_target
+            } else {
+                path
+            };
 
-        let meta = std::fs::metadata(&effective_path)?;
-        if meta.is_dir() {
-            let canon_dir = std::fs::canonicalize(&effective_path)?;
-            if !canon_dir.starts_with(canon_source) || !active_dirs.insert(canon_dir.clone()) {
-                continue;
-            }
-            let pushed_scope =
-                if let Some((sub_dbs, sub_staged)) = read_nested_manifest_exclusions(&canon_dir)? {
-                    scopes.push(ExclusionScope {
+            let meta = std::fs::metadata(&effective_path)?;
+            if meta.is_dir() {
+                let canon_dir = std::fs::canonicalize(&effective_path)?;
+                if !canon_dir.starts_with(self.canon_source)
+                    || !self.active_dirs.insert(canon_dir.clone())
+                {
+                    continue;
+                }
+                let pushed_scope = if let Some((sub_dbs, sub_staged)) =
+                    read_nested_manifest_exclusions(&canon_dir)?
+                {
+                    self.scopes.push(ExclusionScope {
                         prefix: rel.clone(),
                         excluded_dbs: sub_dbs,
                         extra_excluded: sub_staged,
@@ -862,26 +869,18 @@ fn walk_authored_dir(
                 } else {
                     false
                 };
-            let res = walk_authored_dir(
-                canon_source,
-                &canon_dir,
-                &rel,
-                top_excluded_dbs,
-                top_extra_excluded,
-                scopes,
-                active_dirs,
-                out,
-            );
-            if pushed_scope {
-                scopes.pop();
+                let res = self.visit(&canon_dir, &rel);
+                if pushed_scope {
+                    self.scopes.pop();
+                }
+                self.active_dirs.remove(&canon_dir);
+                res?;
+            } else if meta.is_file() {
+                self.files.push((rel, effective_path));
             }
-            active_dirs.remove(&canon_dir);
-            res?;
-        } else if meta.is_file() {
-            out.push((rel, effective_path));
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn clean_work_dir(

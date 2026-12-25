@@ -156,10 +156,12 @@ impl Store {
             _ => {
                 let _guard = rt.enter();
                 let dal = crate::storage::build_operator(
-                    op,
-                    scheme,
-                    authority,
-                    credential,
+                    crate::storage::StoreAddress {
+                        context: op,
+                        scheme,
+                        authority,
+                        credential,
+                    },
                     http,
                     None,
                     secret,
