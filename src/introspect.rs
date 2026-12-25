@@ -1584,8 +1584,8 @@ fn record_table_call(call: &FunctionCall, assets: &mut SqlAssets, naming: Naming
         }
     } else if reads_no_table(&call.function) {
         // DuckDB row-generators (`range(…)`, `generate_series(…)`) and catalog
-        // introspection functions (`duckdb_functions()`, `duckdb_tables()`,
-        // `duckdb_secrets()`) produce rows with no backing table at all — there is
+        // introspection functions (`duckdb_columns()`, `duckdb_functions()`,
+        // `duckdb_tables()`, `duckdb_secrets()`) produce rows with no backing table at all — there is
         // nothing to record as an input, and none as the fn name either.
     } else if let Some(alias) = naming.passthrough_call(call) {
         // `postgres_query('app_db', '...')` sends its query to a declared remote
@@ -2199,14 +2199,15 @@ fn is_file_reader(fn_name: &str) -> bool {
 
 /// Whether a table-valued function name produces rows with no backing table to
 /// record — a row-generator (`range`, `generate_series`) or a catalog/introspection
-/// function (`duckdb_functions`, `duckdb_tables`, `duckdb_secrets`). Matched
-/// case-insensitively against the fn name that [`object_name_to_string`] already
+/// function (`duckdb_columns`, `duckdb_functions`, `duckdb_tables`,
+/// `duckdb_secrets`). Matched case-insensitively against the fn name that [`object_name_to_string`] already
 /// lowercased. `glob` is not here: it reads a path pattern, handled alongside
 /// [`is_file_reader`] instead.
 fn reads_no_table(fn_name: &str) -> bool {
-    const NO_TABLE: [&str; 5] = [
+    const NO_TABLE: [&str; 6] = [
         "range",
         "generate_series",
+        "duckdb_columns",
         "duckdb_functions",
         "duckdb_tables",
         "duckdb_secrets",
