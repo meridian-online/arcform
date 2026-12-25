@@ -252,6 +252,690 @@ fn mysql_is_written_joined_and_queried() {
     );
 }
 
+/// The `duckdb` on PATH, which the `arc database` tests set a server up with.
+fn real_duckdb() -> PathBuf {
+    std::env::var_os("PATH")
+        .and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join("duckdb"))
+                .find(|c| c.is_file())
+        })
+        .expect("these tests set a server up with a real DuckDB, and found no `duckdb` on PATH")
+}
+
+/// A PostgreSQL or MySQL server of the test services, reached with the services' own
+/// user through the real `duckdb`, to set up what `arc database` is then asked about.
+struct Server {
+    kind: &'static str,
+    host: String,
+    port: String,
+}
+
+impl Server {
+    fn at(kind: &'static str) -> Self {
+        let at = address(&kind.to_uppercase());
+        let (host, port) = at.split_once(':').unwrap();
+        Server {
+            kind,
+            host: host.to_string(),
+            port: port.to_string(),
+        }
+    }
+
+    /// Run `sql` in a DuckDB that has the server attached read-write as `up`; what it
+    /// printed, as CSV with no header.
+    fn duckdb(&self, sql: &str) -> String {
+        let database = match self.kind {
+            "postgres" => "dbname",
+            _ => "database",
+        };
+        let attach = format!(
+            "LOAD {kind}; ATTACH 'host={} port={} {database}={} user={} password={}' AS up (TYPE {kind});",
+            self.host,
+            self.port,
+            setting("ARC_TEST_DATABASE"),
+            setting("ARC_TEST_USER"),
+            setting("ARC_TEST_PASSWORD"),
+            kind = self.kind,
+        );
+        let out = Command::new(real_duckdb())
+            .args(["-no-init", "-csv", "-noheader", "-c"])
+            .arg(format!("{attach}\n{sql}"))
+            .output()
+            .expect("run duckdb");
+        assert!(
+            out.status.success(),
+            "{sql}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Run each statement on the server, in its own SQL.
+    fn execute(&self, statements: &[&str]) {
+        let calls: String = statements
+            .iter()
+            .map(|sql| {
+                format!(
+                    "CALL {}_execute('up', '{}');\n",
+                    self.kind,
+                    sql.replace('\'', "''")
+                )
+            })
+            .collect();
+        self.duckdb(&calls);
+    }
+
+    /// What the server answers `sql` with, in its own SQL.
+    fn query(&self, sql: &str) -> String {
+        self.duckdb(&format!(
+            "SELECT * FROM {}_query('up', '{}');",
+            self.kind,
+            sql.replace('\'', "''")
+        ))
+    }
+
+    /// The `--connection-json` that names this server, signing in with the variables
+    /// [`Server::arc`] sets.
+    fn connection(&self) -> String {
+        json!({
+            "type": self.kind,
+            "host": self.host,
+            "port": self.port.parse::<u16>().unwrap(),
+            "database": setting("ARC_TEST_DATABASE"),
+            "credentials": {"user": "ARC_LIVE_USER", "password": "ARC_LIVE_PASSWORD"},
+        })
+        .to_string()
+    }
+
+    /// `arc database <args> --connection-json <this server> --json` signed in as `user`:
+    /// whether it succeeded, and the JSON it printed.
+    fn arc_as(&self, user: &str, password: &str, args: &[&str]) -> (bool, Value) {
+        let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .arg("database")
+            .args(args)
+            .args(["--connection-json", &self.connection(), "--json"])
+            .env("ARC_LIVE_USER", user)
+            .env("ARC_LIVE_PASSWORD", password)
+            .output()
+            .expect("spawn arc");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let said = format!(
+            "arc database {args:?}:\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !said.contains(password),
+            "the password was printed:\n{said}"
+        );
+        (
+            out.status.success(),
+            serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {said}")),
+        )
+    }
+
+    /// The same as the services' own user, which must succeed.
+    fn arc(&self, args: &[&str]) -> Value {
+        let (ok, answer) = self.arc_as(
+            &setting("ARC_TEST_USER"),
+            &setting("ARC_TEST_PASSWORD"),
+            args,
+        );
+        assert!(ok, "arc database {args:?} failed: {answer:#}");
+        answer
+    }
+}
+
+/// The entry of `named` whose `key` is `value`.
+fn one<'a>(named: &'a Value, key: &str, value: &str) -> &'a Value {
+    named
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry[key] == value)
+        .unwrap_or_else(|| panic!("nothing with {key} {value} in {named:#}"))
+}
+
+/// What a sample of `orders` and the parents it brought must hold: no more rows than
+/// asked for, spread through the table, and every customer an order names.
+fn assert_sample_joins(server: &Server, sample: &Value, orders: &str, customers: &str) {
+    assert_eq!(sample["stopped_by"], Value::Null, "{sample:#}");
+    let orders_file = one(&sample["files"], "table", orders);
+    let customers_file = one(&sample["files"], "table", customers);
+    assert_eq!(customers_file["parents_of"], orders);
+    let rows = orders_file["rows"].as_u64().unwrap();
+    assert!((1..=1000).contains(&rows), "{sample:#}");
+    let (orders_path, customers_path) = (
+        orders_file["path"].as_str().unwrap(),
+        customers_file["path"].as_str().unwrap(),
+    );
+    let checked = server.duckdb(&format!(
+        "SELECT count(*), max(id) > 5000,
+                (SELECT count(*) FROM read_parquet('{orders_path}') o WHERE o.customer_id
+                 NOT IN (SELECT id FROM read_parquet('{customers_path}'))),
+                (SELECT count(*) FROM read_parquet('{customers_path}') c WHERE c.id
+                 NOT IN (SELECT customer_id FROM read_parquet('{orders_path}')))
+         FROM read_parquet('{orders_path}')"
+    ));
+    assert_eq!(checked, format!("{rows},true,0,0"), "{sample:#}");
+}
+
+// `arc database` against a real PostgreSQL: the server's own row estimate and kept
+// statistics, a sample by `TABLESAMPLE` with the parents its keys name, types DuckDB has
+// no like for, a password of characters that mean something to SQL and to a connection
+// string, and a query the server is made to stop when its time runs out.
+#[test]
+#[ignore = "needs PostgreSQL: scripts/test-services.sh up"]
+fn postgres_is_listed_described_and_sampled() {
+    let server = Server::at("postgres");
+    let schema = unique("shop");
+    let reader = unique("reader");
+    let password = r#"it's;a"te\st"#;
+    server.execute(&[
+        &format!("CREATE SCHEMA {schema}"),
+        &format!(
+            "CREATE TABLE {schema}.customers(id bigint PRIMARY KEY, email text UNIQUE, tier text)"
+        ),
+        &format!(
+            "INSERT INTO {schema}.customers SELECT i, 'c' || i || '@example.com',
+             CASE WHEN i % 10 = 0 THEN NULL WHEN i % 2 = 0 THEN 'gold' ELSE 'basic' END
+             FROM generate_series(1, 5000) i"
+        ),
+        &format!(
+            "CREATE TABLE {schema}.orders(id bigint PRIMARY KEY,
+             customer_id bigint REFERENCES {schema}.customers(id), amount numeric(12, 2))"
+        ),
+        &format!(
+            "INSERT INTO {schema}.orders SELECT i, 1 + (i * 7) % 5000, i * 1.5
+             FROM generate_series(1, 20000) i"
+        ),
+        &format!("CREATE TYPE {schema}.mood AS ENUM ('glad', 'sad')"),
+        &format!(
+            "CREATE TABLE {schema}.odd(id uuid PRIMARY KEY, doc jsonb, tags text[],
+             feeling {schema}.mood, at inet)"
+        ),
+        &format!(
+            "INSERT INTO {schema}.odd VALUES
+             ('6f1c1f0e-8a4f-4c3b-9d0a-1b2c3d4e5f60', '{{\"a\": [1, 2]}}', '{{x,\"y z\"}}', 'glad', '10.0.0.1'),
+             ('6f1c1f0e-8a4f-4c3b-9d0a-1b2c3d4e5f61', NULL, NULL, NULL, NULL)"
+        ),
+        &format!(
+            "CREATE VIEW {schema}.\"Slow View\" AS SELECT pg_sleep(30)::text AS slept, 1 AS one"
+        ),
+        &format!("ANALYZE {schema}.customers"),
+        &format!("ANALYZE {schema}.orders"),
+        &format!(
+            "CREATE ROLE {reader} LOGIN PASSWORD '{}'",
+            password.replace('\'', "''")
+        ),
+        &format!("GRANT USAGE ON SCHEMA {schema} TO {reader}"),
+        &format!("GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {reader}"),
+    ]);
+    let (orders, customers) = (format!("{schema}.orders"), format!("{schema}.customers"));
+
+    // The list: the server's estimate, never a count.
+    let tables = server.arc(&["tables"]);
+    let listed = |name: &str| {
+        tables["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["schema"] == schema.as_str() && t["name"] == name)
+            .unwrap_or_else(|| panic!("no {schema}.{name} in {tables:#}"))
+    };
+    let estimate = listed("orders")["estimated_rows"].as_f64().unwrap();
+    assert!((18_000.0..=22_000.0).contains(&estimate), "{estimate}");
+    assert_eq!(listed("orders")["kind"], "table");
+    assert!(listed("orders")["estimated_bytes"].as_u64().unwrap() > 100_000);
+    assert_eq!(
+        listed("orders")["columns"],
+        json!(["id", "customer_id", "amount"])
+    );
+    assert_eq!(listed("Slow View")["kind"], "view");
+    assert_eq!(listed("Slow View")["estimated_rows"], Value::Null);
+    // The server's own catalogue is not listed.
+    assert!(
+        tables["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["schema"] != "pg_catalog" && t["schema"] != "information_schema")
+    );
+
+    // One table: its keys both ways, and the statistics ANALYZE left.
+    let described = server.arc(&["describe", &customers]);
+    assert_eq!(described["primary_key"], json!(["id"]));
+    assert_eq!(described["unique_keys"], json!([["email"]]));
+    let link = json!({
+        "from": orders, "columns": ["customer_id"], "to": customers, "references": ["id"],
+    });
+    assert_eq!(described["referenced_by"], json!([link]));
+    assert_eq!(
+        server.arc(&["describe", &orders])["foreign_keys"],
+        json!([link])
+    );
+    let tier = one(&described["columns"], "name", "tier");
+    assert_eq!(tier["type"], "text");
+    assert_eq!(tier["nullable"], true);
+    let empty = tier["stats"]["empty_share"].as_f64().unwrap();
+    assert!((0.05..=0.15).contains(&empty), "{tier:#}");
+    let common = tier["stats"]["common"].as_array().unwrap();
+    let share = |value: &str| {
+        common
+            .iter()
+            .find(|c| c[0] == value)
+            .unwrap_or_else(|| panic!("no {value} in {tier:#}"))[1]
+            .as_f64()
+            .unwrap()
+    };
+    assert!((0.45..=0.55).contains(&share("basic")), "{tier:#}");
+    assert!((0.35..=0.45).contains(&share("gold")), "{tier:#}");
+    assert_eq!(tier["stats"]["distinct"], 2.0, "{tier:#}");
+    assert_eq!(one(&described["columns"], "name", "id")["nullable"], false);
+
+    // A sample by the server's own sampling, with the customers its orders name.
+    let into = tempfile::tempdir().unwrap();
+    let dir = into.path().to_str().unwrap();
+    let sample = server.arc(&["sample", &orders, "--into", dir]);
+    assert_eq!(sample["method"], "tablesample system", "{sample:#}");
+    assert_eq!(sample["files"].as_array().unwrap().len(), 2, "{sample:#}");
+    assert_sample_joins(&server, &sample, &orders, &customers);
+
+    // `arc database <args> --json` on this server with one of its settings changed.
+    let with = |key: &str, value: &str, args: &[&str]| -> Value {
+        let mut connection: Value = serde_json::from_str(&server.connection()).unwrap();
+        connection[key] = json!(value);
+        let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .arg("database")
+            .args(args)
+            .args(["--json", "--connection-json", &connection.to_string()])
+            .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+            .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"))
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
+    };
+    // A database that is not there is told apart from a server that is not.
+    let refused = with("database", "no_such_database", &["tables"]);
+    assert_eq!(refused["error"], "not_found", "{refused:#}");
+    // A connection set to one schema lists and describes that schema, a name with no
+    // schema meaning one there, and says so when asked for a table in another.
+    let listed = with("schema", &schema, &["tables"]);
+    assert!(
+        listed["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["schema"] == schema.as_str()),
+        "{listed:#}"
+    );
+    let described = with("schema", &schema, &["describe", "odd"]);
+    assert_eq!(described["schema"], schema.as_str(), "{described:#}");
+    assert_eq!(one(&described["columns"], "name", "doc")["as_text"], true);
+    let other = with("schema", &schema, &["describe", "public.anything"]);
+    assert_eq!(other["error"], "not_found", "{other:#}");
+    assert!(
+        other["message"].as_str().unwrap().contains(&schema),
+        "{other:#}"
+    );
+
+    // Types DuckDB has no like for are described by the server's names, and sampled.
+    let odd = server.arc(&["describe", &format!("{schema}.odd")]);
+    let kind = |name: &str| one(&odd["columns"], "name", name)["type"].clone();
+    assert_eq!(kind("id"), "uuid");
+    assert_eq!(kind("doc"), "jsonb");
+    assert_eq!(kind("tags"), "text[]");
+    assert_eq!(kind("feeling"), format!("{schema}.mood"));
+    assert_eq!(one(&odd["columns"], "name", "doc")["as_text"], true);
+    assert_eq!(one(&odd["columns"], "name", "id")["as_text"], false);
+    let sample = server.arc(&["sample", &format!("{schema}.odd"), "--into", dir]);
+    assert_eq!(sample["files"][0]["rows"], 2, "{sample:#}");
+    assert_eq!(
+        server.duckdb(&format!(
+            "SELECT id::VARCHAR, doc::VARCHAR, tags::VARCHAR, feeling::VARCHAR, \"at\"::VARCHAR
+             FROM read_parquet('{}') WHERE doc IS NOT NULL",
+            sample["files"][0]["path"].as_str().unwrap()
+        )),
+        "6f1c1f0e-8a4f-4c3b-9d0a-1b2c3d4e5f60,\"{\"\"a\"\": [1, 2]}\",\"[x, y z]\",glad,10.0.0.1/32"
+    );
+
+    // A key of a type with no plain text form (a uuid) still finds its parents.
+    server.execute(&[
+        &format!(
+            "CREATE TABLE {schema}.notes(id int PRIMARY KEY,
+             odd_id uuid REFERENCES {schema}.odd(id), on_day date)"
+        ),
+        &format!(
+            "INSERT INTO {schema}.notes VALUES
+             (1, '6f1c1f0e-8a4f-4c3b-9d0a-1b2c3d4e5f60', '2024-02-29'), (2, NULL, NULL)"
+        ),
+    ]);
+    let sample = server.arc(&["sample", &format!("{schema}.notes"), "--into", dir]);
+    let parents = one(&sample["files"], "table", &format!("{schema}.odd"));
+    assert_eq!(parents["rows"], 1, "{sample:#}");
+    assert_eq!(parents["parents_of"], format!("{schema}.notes"));
+
+    // A partition asked for by name has the key it takes from its partitioned table,
+    // once, and that table has it once too, however many partitions there are.
+    server.execute(&[
+        &format!(
+            "CREATE TABLE {schema}.visits(id int, yr int,
+             note_id int REFERENCES {schema}.notes(id), PRIMARY KEY (id, yr))
+             PARTITION BY RANGE (yr)"
+        ),
+        &format!(
+            "CREATE TABLE {schema}.visits_2026 PARTITION OF {schema}.visits
+             FOR VALUES FROM (2026) TO (2027)"
+        ),
+        &format!(
+            "CREATE TABLE {schema}.visits_2027 PARTITION OF {schema}.visits
+             FOR VALUES FROM (2027) TO (2028)"
+        ),
+        &format!("INSERT INTO {schema}.visits VALUES (1, 2026, 1), (2, 2026, 2), (3, 2027, 1)"),
+    ]);
+    for (table, rows) in [("visits_2026", 2), ("visits", 3)] {
+        let table = format!("{schema}.{table}");
+        let described = server.arc(&["describe", &table]);
+        assert_eq!(
+            described["foreign_keys"],
+            json!([{
+                "from": table, "columns": ["note_id"],
+                "to": format!("{schema}.notes"), "references": ["id"],
+            }]),
+            "{described:#}"
+        );
+        let sample = server.arc(&["sample", &table, "--into", dir]);
+        assert_eq!(sample["files"][0]["rows"], rows, "{sample:#}");
+        let parents = one(&sample["files"], "table", &format!("{schema}.notes"));
+        assert_eq!(parents["columns"], json!(["note_id"]), "{sample:#}");
+    }
+    // The table pointed at sees the key from the partitioned table alone.
+    let notes = server.arc(&["describe", &format!("{schema}.notes")]);
+    assert_eq!(
+        notes["referenced_by"].as_array().unwrap().len(),
+        1,
+        "{notes:#}"
+    );
+
+    // A password that would end a SQL string, a statement and a quoted setting signs in.
+    let (ok, as_reader) = server.arc_as(&reader, password, &["describe", &orders]);
+    assert!(ok, "{as_reader:#}");
+    assert_eq!(as_reader["primary_key"], json!(["id"]));
+    // The wrong one is a sign-in error, and no table is written to through any of this.
+    let (ok, refused) = server.arc_as(&reader, "not-the-password", &["tables"]);
+    assert!(!ok);
+    assert_eq!(refused["error"], "sign_in", "{refused:#}");
+
+    // A query that would run for thirty seconds is stopped at its limit, by the server.
+    let started = std::time::Instant::now();
+    let slow = format!("{schema}.\"Slow View\"");
+    let stopped = server.arc(&["sample", &slow, "--into", dir, "--seconds", "3"]);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(15), "took {took:?}");
+    assert_eq!(stopped["stopped_by"], "time", "{stopped:#}");
+    assert_eq!(stopped["files"], json!([]));
+    assert_eq!(
+        server.query(&format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE state = 'active'
+             AND pid <> pg_backend_pid() AND query LIKE '%{schema}%'"
+        )),
+        "0",
+        "the server is still running the query"
+    );
+    // The view is still described, without being run.
+    let started = std::time::Instant::now();
+    let view = server.arc(&["describe", &slow]);
+    assert_eq!(view["columns"][0]["name"], "slept");
+    assert!(started.elapsed() < Duration::from_secs(15));
+
+    server.execute(&[
+        &format!("DROP SCHEMA {schema} CASCADE"),
+        &format!("DROP ROLE {reader}"),
+    ]);
+}
+
+// `arc database` against a real MySQL: the keys `information_schema` holds, a histogram
+// the server keeps, a sample at even intervals along the primary key with the parents its
+// keys name, and a query the server is made to stop when its time runs out.
+#[test]
+#[ignore = "needs MySQL: scripts/test-services.sh up"]
+fn mysql_is_listed_described_and_sampled() {
+    let server = Server::at("mysql");
+    let database = setting("ARC_TEST_DATABASE");
+    let (customers, orders, odd, slow) = (
+        unique("customers"),
+        unique("orders"),
+        unique("odd"),
+        unique("slow"),
+    );
+    server.execute(&[
+        &format!(
+            "CREATE TABLE {customers}(id BIGINT PRIMARY KEY, email VARCHAR(80) UNIQUE,
+             tier VARCHAR(10))"
+        ),
+        &format!(
+            "CREATE TABLE {orders}(id BIGINT PRIMARY KEY, customer_id BIGINT,
+             amount DECIMAL(12, 2), FOREIGN KEY (customer_id) REFERENCES {customers}(id))"
+        ),
+        &format!(
+            "CREATE TABLE {odd}(id INT PRIMARY KEY, doc JSON, feeling ENUM('glad', 'sad'),
+             place POINT, `select` VARCHAR(10))"
+        ),
+        &format!(
+            "INSERT INTO {odd} VALUES (1, '{{\"a\": [1, 2]}}', 'glad', POINT(1, 2), 'it''s'),
+             (2, NULL, NULL, NULL, NULL)"
+        ),
+        &format!("CREATE VIEW {slow} AS SELECT SLEEP(30) AS slept, 1 AS one"),
+    ]);
+    server.duckdb(&format!(
+        "INSERT INTO up.{database}.{customers} SELECT i, 'c' || i || '@example.com',
+         CASE WHEN i % 10 = 0 THEN NULL WHEN i % 2 = 0 THEN 'gold' ELSE 'basic' END
+         FROM range(1, 5001) t(i);
+         INSERT INTO up.{database}.{orders} SELECT i * 3, 1 + (i * 7) % 5000, i * 1.5
+         FROM range(1, 20001) t(i);"
+    ));
+    server.execute(&[
+        &format!("ANALYZE TABLE {customers}"),
+        &format!("ANALYZE TABLE {orders}"),
+        &format!("ANALYZE TABLE {customers} UPDATE HISTOGRAM ON tier"),
+    ]);
+    let named = |table: &str| format!("{database}.{table}");
+
+    // The list is the connection's database alone, with the server's loose estimate.
+    let tables = server.arc(&["tables"]);
+    assert!(
+        tables["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["schema"] == database.as_str()),
+        "{tables:#}"
+    );
+    let listed = one(&tables["tables"], "name", &orders);
+    assert_eq!(listed["kind"], "table");
+    let estimate = listed["estimated_rows"].as_f64().unwrap();
+    assert!((10_000.0..=30_000.0).contains(&estimate), "{estimate}");
+    assert_eq!(listed["columns"], json!(["id", "customer_id", "amount"]));
+    assert_eq!(one(&tables["tables"], "name", &slow)["kind"], "view");
+
+    // One table: its keys both ways, and the histogram the server keeps.
+    let described = server.arc(&["describe", &customers]);
+    assert_eq!(described["schema"], database.as_str());
+    assert_eq!(described["primary_key"], json!(["id"]));
+    assert_eq!(described["unique_keys"], json!([["email"]]));
+    assert_eq!(described["transactional"], true);
+    let link = json!({
+        "from": named(&orders), "columns": ["customer_id"],
+        "to": named(&customers), "references": ["id"],
+    });
+    assert_eq!(described["referenced_by"], json!([link]));
+    assert_eq!(
+        server.arc(&["describe", &named(&orders)])["foreign_keys"],
+        json!([link])
+    );
+    let tier = one(&described["columns"], "name", "tier");
+    assert_eq!(tier["type"], "varchar(10)");
+    let empty = tier["stats"]["empty_share"].as_f64().unwrap();
+    assert!((0.05..=0.15).contains(&empty), "{tier:#}");
+    let common = tier["stats"]["common"].as_array().unwrap();
+    let basic = common
+        .iter()
+        .find(|c| c[0] == "basic")
+        .unwrap_or_else(|| panic!("no basic in {tier:#}"))[1]
+        .as_f64()
+        .unwrap();
+    assert!((0.45..=0.55).contains(&basic), "{tier:#}");
+
+    // A sample at intervals along the key, with the customers its orders name.
+    let into = tempfile::tempdir().unwrap();
+    let dir = into.path().to_str().unwrap();
+    let sample = server.arc(&["sample", &orders, "--into", dir]);
+    assert_eq!(sample["method"], "key intervals", "{sample:#}");
+    assert_eq!(sample["files"].as_array().unwrap().len(), 2, "{sample:#}");
+    assert_eq!(sample["files"][0]["rows"], 1000, "{sample:#}");
+    assert_sample_joins(&server, &sample, &named(&orders), &named(&customers));
+
+    // Types DuckDB has no like for are described by the server's names, and sampled.
+    let described = server.arc(&["describe", &odd]);
+    let kind = |name: &str| one(&described["columns"], "name", name)["type"].clone();
+    assert_eq!(kind("doc"), "json");
+    assert_eq!(kind("feeling"), "enum('glad','sad')");
+    assert_eq!(kind("place"), "point");
+    assert_eq!(one(&described["columns"], "name", "doc")["as_text"], true);
+    let sample = server.arc(&["sample", &odd, "--into", dir]);
+    assert_eq!(sample["method"], "limit", "{sample:#}");
+    assert_eq!(sample["files"][0]["rows"], 2, "{sample:#}");
+    assert_eq!(
+        server.duckdb(&format!(
+            "SELECT feeling::VARCHAR, \"select\" FROM read_parquet('{}') WHERE id = 1",
+            sample["files"][0]["path"].as_str().unwrap()
+        )),
+        "glad,\"it's\""
+    );
+
+    // A key held as bytes still finds its parents: it is sent to the server as bytes.
+    let (devices, readings) = (unique("devices"), unique("readings"));
+    server.execute(&[
+        &format!("CREATE TABLE {devices}(id BINARY(16) PRIMARY KEY, label VARCHAR(10))"),
+        &format!(
+            "CREATE TABLE {readings}(id INT PRIMARY KEY, device_id BINARY(16),
+             FOREIGN KEY (device_id) REFERENCES {devices}(id))"
+        ),
+        &format!(
+            "INSERT INTO {devices} VALUES
+             (UNHEX('00112233445566778899AABBCCDDEEFF'), 'a'),
+             (UNHEX('FFEEDDCCBBAA99887766554433221100'), 'b'),
+             (UNHEX('27005C3B2D2D0A0D1A00FF80C3A9E282'), 'c'),
+             (UNHEX('0102030405060708090A0B0C0D0E0F10'), 'unused')"
+        ),
+        &format!(
+            "INSERT INTO {readings} VALUES
+             (1, UNHEX('00112233445566778899AABBCCDDEEFF')),
+             (2, UNHEX('FFEEDDCCBBAA99887766554433221100')),
+             (3, UNHEX('27005C3B2D2D0A0D1A00FF80C3A9E282')),
+             (4, UNHEX('00112233445566778899AABBCCDDEEFF')), (5, NULL)"
+        ),
+    ]);
+    let sample = server.arc(&["sample", &readings, "--into", dir]);
+    let parents = one(&sample["files"], "table", &named(&devices));
+    assert_eq!(parents["rows"], 3, "{sample:#}");
+    assert_eq!(
+        server.duckdb(&format!(
+            "SELECT string_agg(label, '+' ORDER BY label) FROM read_parquet('{}')",
+            parents["path"].as_str().unwrap()
+        )),
+        "a+b+c"
+    );
+
+    // A key held as TINYINT(1) is a number, not true or false: each value finds its own
+    // parent, and one past 1 is kept.
+    let (kinds, things) = (unique("kinds"), unique("things"));
+    server.execute(&[
+        &format!("CREATE TABLE {kinds}(id TINYINT(1) PRIMARY KEY, label VARCHAR(10))"),
+        &format!("INSERT INTO {kinds} VALUES (0, 'zero'), (1, 'one'), (2, 'two'), (5, 'five')"),
+        &format!(
+            "CREATE TABLE {things}(id INT PRIMARY KEY, kind TINYINT(1),
+             FOREIGN KEY (kind) REFERENCES {kinds}(id))"
+        ),
+        &format!("INSERT INTO {things} VALUES (1, 1), (2, 2), (3, 5), (4, 5)"),
+    ]);
+    let sample = server.arc(&["sample", &things, "--into", dir]);
+    let file_of = |table: &str| {
+        one(&sample["files"], "table", &named(table))["path"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        server.duckdb(&format!(
+            "SELECT string_agg(kind::VARCHAR, '+' ORDER BY id) FROM read_parquet('{}')",
+            file_of(&things)
+        )),
+        "1+2+5+5",
+        "{sample:#}"
+    );
+    assert_eq!(
+        server.duckdb(&format!(
+            "SELECT string_agg(label, '+' ORDER BY id) FROM read_parquet('{}')",
+            file_of(&kinds)
+        )),
+        "one+two+five",
+        "{sample:#}"
+    );
+
+    // A unique key and a foreign key that share a name are each described, and once.
+    let shared = unique("shared");
+    server.execute(&[&format!(
+        "CREATE TABLE {shared}(id INT PRIMARY KEY, code INT, customer_id BIGINT,
+         UNIQUE KEY same (code), KEY by_customer (customer_id),
+         CONSTRAINT same FOREIGN KEY (customer_id) REFERENCES {customers}(id))"
+    )]);
+    let described = server.arc(&["describe", &shared]);
+    assert_eq!(described["unique_keys"], json!([["code"]]), "{described:#}");
+    assert_eq!(
+        described["foreign_keys"],
+        json!([{
+            "from": named(&shared), "columns": ["customer_id"],
+            "to": named(&customers), "references": ["id"],
+        }]),
+        "{described:#}"
+    );
+
+    // The wrong password is a sign-in error.
+    let (ok, refused) = server.arc_as(&setting("ARC_TEST_USER"), "not-the-password", &["tables"]);
+    assert!(!ok);
+    assert_eq!(refused["error"], "sign_in", "{refused:#}");
+
+    // A query that would run for thirty seconds is stopped at its limit, by the server.
+    let started = std::time::Instant::now();
+    let stopped = server.arc(&["sample", &slow, "--into", dir, "--seconds", "3"]);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(15), "took {took:?}");
+    assert_eq!(stopped["stopped_by"], "time", "{stopped:#}");
+    assert_eq!(stopped["files"], json!([]));
+    assert_eq!(
+        server.query(&format!(
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST
+             WHERE ID <> CONNECTION_ID() AND INFO LIKE '%{slow}%'"
+        )),
+        "0",
+        "the server is still running the query"
+    );
+
+    server.execute(&[
+        &format!("DROP VIEW {slow}"),
+        &format!("DROP TABLE {shared}"),
+        &format!("DROP TABLE {things}"),
+        &format!("DROP TABLE {kinds}"),
+        &format!("DROP TABLE {readings}"),
+        &format!("DROP TABLE {devices}"),
+        &format!("DROP TABLE {odd}"),
+        &format!("DROP TABLE {orders}"),
+        &format!("DROP TABLE {customers}"),
+    ]);
+}
+
 /// Inserts the documents in the file named by its first argument into the collection named
 /// by its second, then writes what the server holds there, a nested field and a total it
 /// worked out, to the third.

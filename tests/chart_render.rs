@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 #[cfg(feature = "mcp")]
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 const THEMED: &str =
     "brightfield export-png <PROTOCOL> <PANEL> [--out PATH] [--scale N] [--theme light|dark]";

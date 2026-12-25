@@ -19,7 +19,7 @@ use std::process::Command;
 // Only `step_outcome` is used here; the other helpers serve the suites that run `arc`
 // on the ambient PATH, which these tests must not.
 #[allow(dead_code)]
-mod common;
+use crate::common;
 use common::step_outcome;
 
 fn base_profile_json() -> &'static str {

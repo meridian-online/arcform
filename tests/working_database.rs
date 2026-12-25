@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 // This file reads `arc run`'s output with two of the shared helpers and drives the
 // binary itself, so the helpers that spawn `arc run` go unused here.
 #[allow(dead_code)]
-mod common;
+use crate::common;
 use common::{step_outcome, strip_ansi};
 
 /// A test's own directory, holding its Protocols, arc's data folder and arc's history.

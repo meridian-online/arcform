@@ -4908,6 +4908,256 @@ fn a_column_named_as_a_step_names_its_own_fails_the_run_and_can_be_renamed() {
 }
 
 #[test]
+fn a_table_holding_a_column_a_step_adds_and_drops_fails_the_run_and_names_it() {
+    // The operation, the table it is on, the other it reads, its arguments and the
+    // working columns that no table named before the `:` may hold.
+    let cases: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "sample-rows",
+            "",
+            &["percent=50", "split_column=part"],
+            &["src:__arc_rand", "src:__arc_rn", "src:__ARC_N"],
+        ),
+        (
+            "sample-rows",
+            "",
+            &["percent=50", "split_column=part", "seed=1"],
+            &["src:__arc_src", "src:__arc_rn", "src:__arc_n"],
+        ),
+        (
+            "sample-rows",
+            "",
+            &["count=1", "stratify_by=tags"],
+            &["src:__arc_rand"],
+        ),
+        (
+            "sample-rows",
+            "",
+            &["count=1", "stratify_by=tags", "seed=1"],
+            &["src:__arc_src"],
+        ),
+        (
+            "find-outliers",
+            "",
+            &["column=id"],
+            &["src:__arc_q1", "src:__arc_q3"],
+        ),
+        (
+            "find-outliers",
+            "",
+            &["column=id", "method=zscore", "action=drop_outliers"],
+            &["src:__arc_mu", "src:__arc_sd"],
+        ),
+        (
+            "find-outliers",
+            "",
+            &[
+                "column=id",
+                "method=modified_zscore",
+                "action=keep_outliers",
+            ],
+            &["src:__arc_med", "src:__arc_mad"],
+        ),
+        (
+            "build-features",
+            "",
+            &["mode=bin", "column=id", "bin_strategy=width", "buckets=2"],
+            &["src:__arc_min", "src:__arc_max"],
+        ),
+        (
+            "build-features",
+            "",
+            &["mode=bin", "column=id", "buckets=2"],
+            &["src:__arc_rn"],
+        ),
+        (
+            "classify-neighbours",
+            "train=second",
+            &["features=id", "label_column=tags", "k=1"],
+            &["src:__arc_rn"],
+        ),
+        (
+            "encode-column",
+            "",
+            &["column=tags", "method=one_hot", "include_null=true"],
+            &[
+                "src:__arc_row_id",
+                "src:__arc_key",
+                "src:__arc_present",
+                "src:__arc_null_flag",
+            ],
+        ),
+        ("promote-headers", "", &["mode=promote"], &["src:__arc_rn"]),
+        (
+            "transpose-table",
+            "",
+            &["value_type=VARCHAR"],
+            &["src:__arc_header"],
+        ),
+        (
+            "tokenise-text",
+            "",
+            &["column=tags", "mode=tokens", "tokenizer=whitespace"],
+            &["src:__arc_tokens"],
+        ),
+        (
+            "tokenise-text",
+            "",
+            &["column=tags", "mode=ngrams", "tokenizer=whitespace"],
+            &["src:__arc_raw_tokens", "src:__arc_tokens"],
+        ),
+        (
+            "join-range",
+            "other=second",
+            &["mode=asof", "on=id", "direction=nearest"],
+            &["src:__arc_win_rid", "second:__arc_rid"],
+        ),
+        (
+            "join-range",
+            "other=second",
+            &["mode=asof", "on=id", "tolerance=1"],
+            &["src:__arc_win_rid", "second:__arc_rid"],
+        ),
+        (
+            "join-fuzzy",
+            "other=second",
+            &["left_column=tags", "threshold=0.5", "best_only=true"],
+            &["src:__arc_lid", "second:__arc_rid"],
+        ),
+        (
+            "join-fuzzy",
+            "other=second",
+            &[
+                "left_column=tags",
+                "threshold=0.5",
+                "best_only=true",
+                "score_column=score",
+            ],
+            &["src:__arc_lid", "second:__arc_rid"],
+        ),
+        (
+            "compare-tables",
+            "other=second",
+            &["keys=id"],
+            &["src:__arc_src", "second:__arc_src"],
+        ),
+        (
+            "compare-tables",
+            "other=second",
+            &["keys=id", "mode=summary"],
+            &["second:__arc_src"],
+        ),
+        (
+            "compare-tables",
+            "other=second",
+            &["keys=id", "columns=__arc_present"],
+            &["src:__arc_present"],
+        ),
+    ];
+    let made = |table: &str, holder: &str, column: &str| {
+        let extra = if table == holder { column } else { "note" };
+        format!(
+            "CREATE OR REPLACE TABLE {table} AS SELECT * FROM (VALUES (1, 'a b', 'kept'), (2, 'b', 'too')) t(id, tags, {extra});\n"
+        )
+    };
+    for (operation, read, args, clashes) in cases {
+        // With no such column the step runs, so it is the clash that fails it below.
+        for clash in std::iter::once(&"").chain(*clashes) {
+            let (holder, column) = clash.split_once(':').unwrap_or_default();
+            let (src, second) = (made("src", holder, column), made("second", holder, column));
+            let mut tables = vec![("src", src.as_str())];
+            if !read.is_empty() {
+                tables.push(("second", second.as_str()));
+            }
+            let protocol = protocol_with_tables(&tables);
+            let mut line = vec![
+                "operation",
+                "record",
+                operation,
+                "--on",
+                "src",
+                "--name",
+                "out",
+            ];
+            if !read.is_empty() {
+                line.extend(["--read", read]);
+            }
+            for arg in *args {
+                line.extend(["--arg", arg]);
+            }
+            let case = format!("{operation} {args:?} on {clash:?}");
+            ok(&protocol.arc(&line), &format!("record {case}"));
+            if clash.is_empty() {
+                ok(&protocol.arc(&["run"]), &format!("run {case}"));
+                continue;
+            }
+            let said = failed_run(&protocol, &case);
+            assert!(
+                said.contains(&format!(
+                    "the table {holder} already has a column called {column},"
+                )),
+                "{case} does not name the column:\n{said}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_working_column_only_the_other_table_would_clash_on_is_kept() {
+    let table = |name: &str, column: &str| {
+        format!("CREATE OR REPLACE TABLE {name} AS SELECT 1 AS id, 'kept' AS {column};\n")
+    };
+    let protocol = protocol_with_tables(&[
+        ("src", &table("src", "__arc_rid")),
+        ("second", &table("second", "note")),
+    ]);
+    record_out(
+        &protocol,
+        "join-range",
+        "src",
+        Some("second"),
+        &["mode=asof", "on=id", "direction=nearest"],
+    );
+    assert_step_lineage(&protocol, "out", &["src", "second"]);
+    ok(&protocol.arc(&["run"]), "arc run join-range");
+    assert_eq!(
+        answer::<String>(
+            &protocol,
+            "SELECT concat_ws(' ', id, __arc_rid, second_note) FROM out"
+        ),
+        "1 kept kept"
+    );
+}
+
+#[test]
+fn compare_tables_reads_its_own_columns_where_both_tables_have_ones_of_those_names() {
+    let table = |name: &str, rows: &str| {
+        format!(
+            "CREATE OR REPLACE TABLE {name} AS SELECT *, NULL::INTEGER AS __arc_present, NULL::INTEGER AS __arc_row FROM (VALUES {rows}) t(id, v);\n"
+        )
+    };
+    let protocol = protocol_with_tables(&[
+        ("src", &table("src", "(1, 'a'), (2, 'b'), (3, 'c')")),
+        ("second", &table("second", "(1, 'a'), (2, 'x'), (4, 'd')")),
+    ]);
+    record_out(
+        &protocol,
+        "compare-tables",
+        "src",
+        Some("second"),
+        &["keys=id", "include_same=true"],
+    );
+    ok(&protocol.arc(&["run"]), "arc run compare-tables");
+    assert_eq!(
+        answer::<String>(
+            &protocol,
+            "SELECT string_agg(id || ' ' || status, '; ' ORDER BY id) FROM out"
+        ),
+        "1 same; 2 changed; 3 removed; 4 added"
+    );
+}
+
+#[test]
 fn merge_history_refuses_a_null_effective_date_for_a_row_it_would_write() {
     let dim = (
         "dim",

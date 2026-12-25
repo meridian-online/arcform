@@ -1912,6 +1912,93 @@ def _() -> None:
     check("bin test count parsed", bin_tests == 2, bin_tests)
 
 
+@case("grouped test targets run the matching files first and every other test after")
+def _() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        tests = Path(d) / "tests"
+        (tests / "common").mkdir(parents=True)
+        (tests / "common" / "mod.rs").write_text("")
+        (tests / "alpha_cli.rs").write_text("")
+        (tests / "suite.rs").write_text("//! mod prose;\nmod common;\nmod alpha_cli;\nmod absent;\n")
+        found = mc.test_files_declared_in(Path(d), "tests/suite.rs")
+        check("a root's test files are read, not its helpers", found == {"alpha_cli": "tests/alpha_cli.rs"}, found)
+        (tests / "elsewhere").mkdir()
+        (tests / "elsewhere" / "real.rs").write_text("")
+        (tests / "suite.rs").write_text(
+            '#[cfg(unix)]\n#[path = "elsewhere/real.rs"]\n#[allow(dead_code)]\nmod named;\nmod alpha_cli;\n'
+        )
+        found = mc.test_files_declared_in(Path(d), "tests/suite.rs")
+        want = {"named": "tests/elsewhere/real.rs", "alpha_cli": "tests/alpha_cli.rs"}
+        check("the file a #[path] names is the one read", found == want, found)
+        found = mc.test_files_declared_in(Path(d), "tests/alpha_cli.rs")
+        check("a file that declares none is a target of one file", found == {}, found)
+
+    pkg = mc.PackageLayout(
+        name="demo",
+        rel_root="",
+        has_lib=False,
+        has_enabled_bin=False,
+        has_test_examples=False,
+        integration_tests=[
+            ("extra", "tests/extra.rs"),
+            ("own_env", "tests/own_env.rs"),
+            ("suite", "tests/suite.rs"),
+        ],
+        test_modules={"extra": ["gamma_run"], "suite": ["alpha_cli", "beta_changed", "unrelated_z"]},
+    )
+    layout = mc.WorkspaceLayout([pkg], {"beta_changed"}, has_doctests=False, has_bin_tests=False)
+    mutant = mc.Mutant(
+        path="src/alpha.rs", start=1, end=1, operator="GUARD_FALSE", before="if a {\n",
+        after="if false {\n", probe=f'if panic!("{mc.PROBE_MESSAGE}") {{\n', function="f",
+    )
+    base = ["cargo", "test", "-p", "demo"]
+    both = [*base, "--test", "extra", "--test", "suite", "--"]
+    seen: list[list[str]] = []
+    failing: list[str] = []  # the one command to fail, and the test it names
+
+    def stub(_root, cmd, _timeout):
+        seen.append(cmd)
+        if failing and cmd == failing[0]:
+            return mc.SuiteRun(101, 0, 1, [failing[1]], False, False, 0.1, failing_target=("test", "tests/suite.rs"))
+        return mc.SuiteRun(0, 1, 0, [], False, False, 0.1)
+
+    real = mc.run_suite
+    mc.run_suite = stub
+    try:
+        killers: dict[tuple[str, str], object] = {}
+        run, stage = mc.run_staged(Path("."), layout, [], ["cargo", "test"], mutant, killers, 60)
+        rest = [*both, "--skip", "beta_changed::", "--skip", "alpha_cli::"]
+        check(
+            "a survivor ran the changed and matching files, then all the rest, then the lone target",
+            stage == "full"
+            and seen == [[*both, "beta_changed::", "alpha_cli::"], rest, [*base, "--test", "own_env"]],
+            seen,
+        )
+        seen.clear()
+        failing[:] = [rest, "unrelated_z::holds_it"]
+        run, stage = mc.run_staged(Path("."), layout, [], ["cargo", "test"], mutant, killers, 60)
+        check("a test in no matching file still kills", run.exit_code == 101 and stage == "test:suite", stage)
+        check(
+            "and is remembered by its target and full name",
+            killers[("src/alpha.rs", "f")] == ("test", "suite", "unrelated_z::holds_it"),
+            killers,
+        )
+        seen.clear()
+        failing.clear()
+        mc.run_staged(Path("."), layout, [], ["cargo", "test"], mutant, killers, 60)
+        check(
+            "the next mutant tries that test alone, then its file ahead of the matching ones",
+            seen[:2]
+            == [
+                [*base, "--test", "suite", "--", "unrelated_z::holds_it", "--exact"],
+                [*both, "unrelated_z::", "beta_changed::", "alpha_cli::"],
+            ],
+            seen,
+        )
+    finally:
+        mc.run_suite = real
+
+
 @case("staged execution stops on first kill, remembers killers, and checks everything before SURVIVED")
 def _() -> None:
     pkg = mc.PackageLayout(
