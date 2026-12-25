@@ -196,6 +196,11 @@ fn hash_tree(dir: &Path, counts: impl Fn(&Path) -> bool) -> Option<String> {
     Some(format!("{:x}", hasher.finalize()))
 }
 
+/// The time now in UTC, as SQL for a `TIMESTAMP` column. `current_timestamp` put in one is
+/// the local time, which goes back when daylight saving ends, and [`StepState::last_run_at`]
+/// says which of two steps ran later.
+const UTC_NOW: &str = "make_timestamp(epoch_us(current_timestamp))";
+
 /// What a step ran with, for [`StateBackend::record_step`]: each field as the one of the
 /// same name in [`StepState`] describes it, and empty where that says a step has none.
 #[derive(Debug, Clone, Copy, Default)]
@@ -416,8 +421,10 @@ impl StateBackend for DuckDbStateBackend {
             }
         };
         conn.execute(
-            "INSERT OR REPLACE INTO _arcform_state (step_name, sql_hash, artifact_hash, pack_hash, param_hash, remote_state, input_hash, last_success_sql_hash, last_run_at, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, current_timestamp, ?9)",
+            &format!(
+                "INSERT OR REPLACE INTO _arcform_state (step_name, sql_hash, artifact_hash, pack_hash, param_hash, remote_state, input_hash, last_success_sql_hash, last_run_at, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, {UTC_NOW}, ?9)"
+            ),
             duckdb::params![
                 step_name,
                 sql_hash,
@@ -794,6 +801,26 @@ mod tests {
             prod.protocol_dir.is_some(),
             "the data folder's marker is still written"
         );
+    }
+
+    // One moment is recorded as one time whatever zone the machine is in, so a step that
+    // runs after the clocks go back is still the later one.
+    #[test]
+    fn a_step_is_recorded_at_the_same_time_in_every_time_zone() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        // One transaction, within which the current time stands still.
+        conn.execute_batch("BEGIN").unwrap();
+        let recorded = |zone: &str| -> String {
+            conn.execute_batch(&format!("SET TimeZone = '{zone}'"))
+                .unwrap();
+            conn.query_row(
+                &format!("SELECT CAST(CAST({UTC_NOW} AS TIMESTAMP) AS VARCHAR)"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(recorded("Australia/Sydney"), recorded("America/New_York"));
     }
 
     #[test]
