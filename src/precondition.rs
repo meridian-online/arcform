@@ -190,7 +190,17 @@ impl Precondition {
                 // Any failure to stat or get mtime → stale (not an error).
                 let fresh = (|| -> Option<bool> {
                     let metadata = std::fs::metadata(&file_path).ok()?;
-                    let modified = metadata.modified().ok()?;
+                    // A fetch whose source said nothing had changed leaves the file's date
+                    // alone, so the period runs from when it asked when that is later.
+                    let asked = crate::ingress_meta::read(&file_path)
+                        .and_then(|meta| meta.asked_unix)
+                        .and_then(|at| {
+                            SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(at))
+                        });
+                    let modified = metadata
+                        .modified()
+                        .ok()?
+                        .max(asked.unwrap_or(SystemTime::UNIX_EPOCH));
                     let elapsed = SystemTime::now().duration_since(modified).ok()?;
                     Some(elapsed < period_duration)
                 })();

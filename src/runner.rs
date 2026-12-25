@@ -175,6 +175,29 @@ fn backoff_with(policy: &RetryPolicy, attempt: u32, unit: f64) -> Duration {
     Duration::from_secs_f64(secs)
 }
 
+/// The longest a source's `Retry-After` is waited for when `max_backoff_sec` is unset.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// How long to wait before `attempt`: the policy's backoff, or as long as the source asked
+/// for in `retry_after` when that is longer, up to `max_backoff_sec` or [`MAX_RETRY_AFTER`].
+pub(crate) fn wait_before(
+    policy: &RetryPolicy,
+    attempt: u32,
+    retry_after: Option<Duration>,
+) -> Duration {
+    let cap = policy
+        .max_backoff_sec
+        .and_then(|max| Duration::try_from_secs_f64(max).ok())
+        .unwrap_or(MAX_RETRY_AFTER);
+    backoff_duration(policy, attempt).max(retry_after.unwrap_or_default().min(cap))
+}
+
+/// Whether a run that has taken `elapsed` would be at its `limit` or past it after waiting
+/// for `delay`.
+fn outlasts(elapsed: Duration, delay: Duration, limit: Duration) -> bool {
+    elapsed.saturating_add(delay) >= limit
+}
+
 /// A number drawn evenly between -1 and 1, from the standard library's per-process random
 /// hasher keys and the clock: enough to spread retries apart, and nothing more.
 fn random_unit() -> f64 {
@@ -2342,6 +2365,10 @@ fn inject_failure_env(env: &mut HashMap<String, String>, err: &Error) {
         Error::StepFailed { step, code, .. } => {
             env.insert("ARC_FAILED_STEP".to_string(), step.clone());
             env.insert("ARC_EXIT_CODE".to_string(), code.to_string());
+        }
+        Error::SourceAnswered { step, .. } => {
+            env.insert("ARC_FAILED_STEP".to_string(), step.clone());
+            env.insert("ARC_EXIT_CODE".to_string(), "1".to_string());
         }
         Error::ChildRunFailed {
             step,
@@ -4589,6 +4616,7 @@ fn hash_pattern_files(
     if skip_hidden {
         drop_hidden_matches(&root, &components, &mut matches);
     }
+    crate::ingress_meta::drop_sidecars(pattern, &mut matches);
     matches.sort();
     matches.dedup();
 

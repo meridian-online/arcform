@@ -64,9 +64,10 @@ pub(super) fn run_status(err: &Error) -> &'static str {
     match err {
         Error::PipelineTimeout { .. } => "timeout",
         // Failures `retry:` may try again, once the attempts are used up.
-        Error::StepFailed { .. } | Error::ChildRunFailed { .. } | Error::StepTimeout { .. } => {
-            "failed"
-        }
+        Error::StepFailed { .. }
+        | Error::SourceAnswered { .. }
+        | Error::ChildRunFailed { .. }
+        | Error::StepTimeout { .. } => "failed",
         _ => "error",
     }
 }
@@ -312,7 +313,20 @@ impl StepRun<'_> {
             if attempt > 1 {
                 // Print retry separator.
                 if let Some(policy) = effective_retry {
-                    let delay = backoff_duration(policy, attempt);
+                    let asked = match &last_error {
+                        Some(Error::SourceAnswered { answer, .. }) => answer.retry_after(),
+                        _ => None,
+                    };
+                    let delay = wait_before(policy, attempt, asked);
+                    // A wait that outlasts the run's own time limit would only leave
+                    // the attempt no time, so the failure in hand stands.
+                    if self
+                        .pipeline_timeout
+                        .is_some_and(|limit| outlasts(self.pipeline_start.elapsed(), delay, limit))
+                    {
+                        attempts_made = attempt - 1;
+                        break;
+                    }
                     let err_style = terminal::Style::stderr();
                     let detail = err_style.dimmed(format!(
                         "(attempt {attempt}/{max_attempts}, backoff {:.1}s)",
@@ -937,6 +951,18 @@ impl StepRun<'_> {
                     // Continue to next attempt if retries remain and `retry.on`
                     // names this failure.
                     if !retry {
+                        break;
+                    }
+                }
+                Err(Error::SourceAnswered {
+                    answer, message, ..
+                }) => {
+                    last_error = Some(Error::SourceAnswered {
+                        step: step.name.clone(),
+                        answer,
+                        message: self.scrubber.scrub(&message),
+                    });
+                    if !effective_retry.is_some_and(RetryPolicy::retries_answer) {
                         break;
                     }
                 }

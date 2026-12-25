@@ -24,7 +24,7 @@ use std::time::Duration;
 use serde_yaml::Value;
 
 use crate::engine::StepOutput;
-use crate::error::{Error, Result};
+use crate::error::{Answer, Error, Result};
 
 mod archive_create;
 mod archive_extract;
@@ -391,6 +391,12 @@ pub trait Operator: Sync {
     /// Whether the step fetches data from the network, so `arc test` must give it a
     /// fixture in its place. See `protocol_test::plan_test`.
     fn ingress(&self) -> bool {
+        false
+    }
+
+    /// Whether the operator says what its source answered when that was a refusal, as an
+    /// [`Error::SourceAnswered`]. A list's `not_found` needs a step whose operator does.
+    fn reports_answer(&self) -> bool {
         false
     }
 
@@ -3735,6 +3741,25 @@ pub(crate) fn remote_sources_for(op_ref: &str, with: Option<&Value>) -> Vec<Stri
 /// themselves. Verified against DuckDB 1.5.4 for `\`, LF and `"`.
 pub(crate) fn sql_string_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
+}
+
+/// The failure of a fetch whose source answered `answer` and sent no file.
+fn source_answered(answer: Answer, message: String) -> Error {
+    Error::SourceAnswered {
+        step: String::new(), // runner overwrites with the step name
+        answer,
+        message,
+    }
+}
+
+/// Best-effort wall-clock stamp on a sidecar: when bytes were fetched, for the record,
+/// and when a source was asked, for `modified_after`.
+#[cfg(any(feature = "http-fetch", feature = "opendal"))]
+fn now_unix() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
 }
 
 /// Map any fetch/IO failure to the retryable `StepFailed` so the engine's

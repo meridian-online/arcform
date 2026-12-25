@@ -898,6 +898,15 @@ pub(crate) fn scrub_error(error: Error, secrets: &[String]) -> Error {
             code,
             stderr: scrub_secrets(&stderr, secrets),
         },
+        Error::SourceAnswered {
+            step,
+            answer,
+            message,
+        } => Error::SourceAnswered {
+            step,
+            answer,
+            message: scrub_secrets(&message, secrets),
+        },
         other => other,
     }
 }

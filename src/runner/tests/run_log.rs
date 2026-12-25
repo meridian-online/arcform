@@ -741,3 +741,15 @@ fn a_run_hands_the_shared_fetch_cache_to_its_operators() {
         "the bytes came off the shared store"
     );
 }
+
+// A step whose source answered with a refusal ends the run as any failed step does, in the
+// state row as in the run log.
+#[test]
+fn a_refusing_source_ends_the_run_as_failed() {
+    let err = Error::SourceAnswered {
+        step: "fetch".to_string(),
+        answer: crate::error::Answer::Missing,
+        message: "not found".to_string(),
+    };
+    assert_eq!(run_status(&err), "failed");
+}
