@@ -845,13 +845,17 @@ pub(crate) fn refuse_publish_before_error_check(
             // for a table made outside its block.
             let own_block =
                 conditional_block(check).filter(|block| conditional_block(publish) != Some(*block));
+            // Made means created by a step of the block that runs before the check: a
+            // step that adds rows to an outer table, or rebuilds it after the check, leaves
+            // the check testing what was published.
             let made_in_own_block = |asset: &String| {
                 own_block.is_some_and(|block| {
                     steps
                         .iter()
+                        .take_while(|s| s.name != check.name)
                         .filter(|s| conditional_block(s) == Some(block))
                         .filter_map(|s| graph.steps.get(&s.name))
-                        .any(|made| made.produces.contains(asset))
+                        .any(|made| made.creates.contains(asset))
                 })
             };
             if let Some(asset) = reads

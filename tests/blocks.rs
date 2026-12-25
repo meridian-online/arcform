@@ -421,6 +421,26 @@ fn a_publish_before_a_check_in_one_block_is_refused() {
         stderr.contains("step 'p' publishes before the error check 'c'"),
         "{stderr}"
     );
+
+    // Nor does a block that only adds rows to the outer table, or rebuilds it after its
+    // check: the check still tests what was published.
+    let check = "      - name: c\n        check: c.sql\n        risk: a wrong table\n";
+    let adds = format!("      - name: add\n        sql: add.sql\n{check}");
+    let rebuilds = format!("{check}      - name: make_too\n        sql: make_too.sql\n");
+    for inner in [adds, rebuilds] {
+        let outer = protocol(&format!(
+            "  - name: make\n    sql: make.sql\n  - name: export\n    sql: export.sql\n{}  - name: later\n    only_if: \"SELECT true\"\n    steps:\n{inner}",
+            lake_write(2)
+        ));
+        let mut all = files.to_vec();
+        all.push(("add.sql", "INSERT INTO t VALUES (3)"));
+        let (code, stderr) = run_with(&outer, &all);
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(
+            stderr.contains("step 'p' publishes before the error check 'c'"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
@@ -477,6 +497,25 @@ fn a_child_path_inside_a_block_stays_inside_the_folder() {
         stderr.contains(
             "step 'gate' accesses path '../outside.csv', which leaves the child protocol's folder"
         ),
+        "{stderr}"
+    );
+    // A rooted path that looks like one of a list's files is still a path outside the folder.
+    let rooted = protocol(
+        "  - name: b\n    for_each: { values: [a, b], key: k }\n    steps:\n      - name: w\n        sql: w.sql\n  - name: gate\n    only_if: \"SELECT count(*) > 0 FROM read_csv('/build/x.csv')\"\n    steps:\n      - name: s\n        command: \"true\"\n",
+    );
+    let (code, stderr) = run_with(
+        &parent,
+        &[
+            ("child/arcform.yaml", &rooted),
+            (
+                "child/w.sql",
+                "COPY (SELECT 1 AS n) TO 'build/{{k}}.csv' (FORMAT csv);",
+            ),
+        ],
+    );
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("'/build/x.csv', which leaves the child protocol's folder"),
         "{stderr}"
     );
 }
@@ -675,9 +714,13 @@ fn a_file_that_was_there_before_a_list_isnt_one_of_its_files() {
     // The list is read from a file beside the files it writes, and an earlier step reads
     // another: neither is made by the list, so each keeps its name and the order holds.
     let manifest = protocol(
-        "  - name: seed\n    sql: seed.sql\n  - name: b\n    for_each: { file: build/companies/list.csv, key: ticker }\n    steps:\n      - name: write\n        sql: write.sql\n  - name: after\n    sql: after.sql\n",
+        "  - name: seed\n    sql: seed.sql\n  - name: b\n    for_each: { file: build/companies/list.csv, key: ticker }\n    steps:\n      - name: write\n        sql: write.sql\n  - name: after\n    sql: after.sql\n  - name: again\n    sql: again.sql\n",
     );
     let files = [
+        (
+            "again.sql",
+            "CREATE OR REPLACE TABLE again AS SELECT * FROM read_csv('build/companies/list.csv')",
+        ),
         (
             "seed.sql",
             "CREATE OR REPLACE TABLE seed AS SELECT * FROM read_csv('build/companies/seed.csv')",
@@ -703,4 +746,6 @@ fn a_file_that_was_there_before_a_list_isnt_one_of_its_files() {
     assert_eq!(reads("seed"), ["build/companies/seed.csv"]);
     assert_eq!(reads("b"), ["build/companies/list.csv"]);
     assert_eq!(reads("after"), ["build/companies/*.csv"]);
+    // A later step that reads the list's own file reads that file, not one the list made.
+    assert_eq!(reads("again"), ["build/companies/list.csv"]);
 }

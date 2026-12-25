@@ -220,7 +220,10 @@ impl Writers {
         // A list's step makes its files under one pattern, so a path no step makes by
         // name is looked for among those.
         let by_pattern = || {
-            makers().find(|name| {
+            // Only a list before the reader: a file read before a list writes to its
+            // folder was there already, and is not one of the list's.
+            let before = self.order.iter().take_while(|name| *name != reader);
+            before.into_iter().find(|name| {
                 self.graph.steps.get(*name).is_some_and(|assets| {
                     assets.produces.iter().any(|made| {
                         assets.declared_kind.get(made)

@@ -668,6 +668,20 @@ impl AssetGraph {
                 .enumerate()
                 .map(|(at, step)| (step.name.as_str(), at))
                 .collect();
+            // The first step to read each file by name. One read before a list writes was
+            // there before the list ran, so it keeps its name for a later reader too.
+            let mut first_read: BTreeMap<String, usize> = BTreeMap::new();
+            for (reader, assets) in &graph.steps {
+                let Some(at) = place.get(reader.as_str()).copied() else {
+                    continue;
+                };
+                for read in &assets.reads {
+                    if assets.declared_kind.get(read) == Some(&AssetKind::File) {
+                        let first = first_read.entry(read.clone()).or_insert(at);
+                        *first = (*first).min(at);
+                    }
+                }
+            }
             for (reader, assets) in graph.steps.iter_mut() {
                 let Some(at) = place.get(reader.as_str()).copied() else {
                     continue;
@@ -676,6 +690,15 @@ impl AssetGraph {
                     .reads
                     .iter()
                     .filter(|read| !made_by_name.contains(*read))
+                    // A path that leaves the folder is never one of a list's files, and
+                    // keeps its name so the checks on such paths still see it.
+                    .filter(|read| {
+                        let written = assets.declared_case.get(*read);
+                        !crate::record::leaves_the_folder(read)
+                            && !written.is_some_and(|raws| {
+                                raws.iter().any(|raw| crate::record::leaves_the_folder(raw))
+                            })
+                    })
                     .filter_map(|read| {
                         let folder = match assets.declared_kind.get(read) {
                             Some(AssetKind::File | AssetKind::Pattern) => false,
@@ -685,7 +708,9 @@ impl AssetGraph {
                         let patterns: Vec<String> = list_made
                             .iter()
                             .filter(|(made, writer)| {
-                                **writer < at && crate::block::may_meet(made, read, folder)
+                                **writer < at
+                                    && first_read.get(read).is_none_or(|first| first > *writer)
+                                    && crate::block::may_meet(made, read, folder)
                             })
                             .map(|(made, _)| made.clone())
                             .collect();
