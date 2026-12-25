@@ -31,7 +31,7 @@ mod step_run;
 
 use run_log::step_error_text;
 #[cfg(feature = "http-fetch")]
-use run_log::upload_run_logs;
+use run_log::{correct_published_run_logs, published_contract, published_run_log, upload_run_logs};
 use staleness::{
     ProtocolAssets, StalenessInputs, Unreadable, all_produced_assets, always_runs, captured_hash,
     command_config_hash, compute_staleness, connection_descriptors, missing_declared_produces,
@@ -1650,6 +1650,37 @@ pub(crate) fn run_with_request(
     // store before anything is initialised. Touches neither when no step needs a pack.
     let mut pack_plan = PackPlan::build(&manifest)?;
 
+    // Print any warnings from asset discovery (e.g. unparseable SQL).
+    for warning in &asset_graph.warnings {
+        terminal::eprintln_warning(warning);
+    }
+
+    // A case collision (two produces:/depends_on: declarations differing only by
+    // case) is a manifest defect independent of anything on disk — refused before
+    // anything runs, not tolerated with a warning.
+    asset_graph.validate_no_case_collisions()?;
+
+    // Each step comes after the steps that make what it reads.
+    let step_order: Vec<String> = manifest
+        .top_level_steps()
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
+    asset_graph.validate_order(&step_order)?;
+
+    // Earlier successful runs' measures are what a check reads as `measure_history`, and
+    // are wanted only when a check or measure step could read them. Under `arc test` a CSV
+    // stands in for them; it is read here, before anything is initialised, so a CSV
+    // that cannot be read leaves no run behind.
+    let reads_history = manifest
+        .top_level_steps()
+        .iter()
+        .any(|s| s.is_check() || s.is_measure());
+    let history_csv = match std::env::var_os(check::MEASURE_HISTORY_ENV) {
+        Some(csv) if reads_history => Some(check::history_from_csv(Path::new(&csv))?),
+        _ => None,
+    };
+
     // A block or a wait is read and checked, and not run yet. Refused here, after each
     // check above has had its say and before anything is initialised, so the refusal
     // leaves no run behind.
@@ -1672,6 +1703,12 @@ pub(crate) fn run_with_request(
 
     // Start a new run log.
     let run_id = state.start_run()?;
+    // From here a refusal has a stored run to finish: every error before the first step
+    // goes through this, so none leaves a run with no outcome.
+    let refuse = |e: Error| {
+        let _ = state.finish_run(&run_id, 0, "error", 0);
+        scrubber.scrub_error(e)
+    };
     env_map.insert(RUN_ID_ENV.to_string(), run_id.clone());
     if publish {
         env_map.insert(PUBLISH_ENV.to_string(), "required".to_string());
@@ -1686,28 +1723,6 @@ pub(crate) fn run_with_request(
     // Who produces what — computed once, consulted both by staleness detection and by
     // the artifact hash each successful step records for the *next* run to compare.
     let all_produced = all_produced_assets(&asset_graph);
-
-    // Print any warnings from asset discovery (e.g. unparseable SQL).
-    for warning in &asset_graph.warnings {
-        terminal::eprintln_warning(warning);
-    }
-
-    // A case collision (two produces:/depends_on: declarations differing only by
-    // case) is a manifest defect independent of anything on disk — refused before
-    // anything runs, not tolerated with a warning. Unconditional: the collision
-    // exists in the manifest whether or not `has_assets()` would otherwise gate the
-    // rest of this section.
-    asset_graph.validate_no_case_collisions()?;
-
-    // If the graph has assets, validate step ordering against dependencies.
-    if asset_graph.has_assets() {
-        let step_order: Vec<String> = manifest
-            .top_level_steps()
-            .iter()
-            .map(|s| s.name.clone())
-            .collect();
-        asset_graph.validate_order(&step_order)?;
-    }
 
     // Determine which steps are stale, and — for the fresh ones — the typed reason
     // they can be skipped (recorded per step in the contract).
@@ -1727,7 +1742,7 @@ pub(crate) fn run_with_request(
         resolved_params: &resolved_params,
         packs: &pack_plan,
     })
-    .map_err(|e| scrubber.scrub_error(e))?;
+    .map_err(refuse)?;
 
     // The steps this run will start: a stale step that publishes is left out of a run
     // that may not publish, so it needs neither its secrets nor its packs.
@@ -1744,20 +1759,13 @@ pub(crate) fn run_with_request(
 
     // Refuse before step 1 (and before downloading packs or running hooks) if any required
     // secret for runnable steps, lifecycle hooks, or active connections is missing or empty.
-    if let Err(e) =
-        crate::secrets::check_missing_secrets(&manifest, &will_run, publish, &secret_resolver)
-    {
-        let _ = state.finish_run(&run_id, 0, "error", 0);
-        return Err(scrubber.scrub_error(e));
-    }
+    crate::secrets::check_missing_secrets(&manifest, &will_run, publish, &secret_resolver)
+        .map_err(refuse)?;
 
     // Every pack a step that will run needs, present and checked before the first step:
     // downloaded where the run may, refused by name where it may not. A step that is
     // skipped needs none of its packs.
-    if let Err(e) = pack_plan.ensure(&will_run, assets) {
-        let _ = state.finish_run(&run_id, 0, "error", 0);
-        return Err(scrubber.scrub_error(e));
-    }
+    pack_plan.ensure(&will_run, assets).map_err(refuse)?;
 
     // The shared fetch cache, resolved once for the run and handed to every operator
     // step. `None` when `$ARCFORM_FETCH_CACHE` says `off` or there is no home
@@ -1765,19 +1773,6 @@ pub(crate) fn run_with_request(
     // cache existed, which is the comparison the cache is held to.
     let fetch_cache = crate::fetch_cache::FetchCache::from_env();
     let forwarded_secrets = std::sync::Mutex::new(Vec::<String>::new());
-
-    // Earlier successful runs' measures are what a check reads as `measure_history`, and
-    // are wanted only when a check or measure step could read them. Under `arc test` a CSV
-    // stands in for them; it is read here, before the run's stream exists, so a CSV that
-    // cannot be read fails the run without leaving a partial stream behind.
-    let reads_history = manifest
-        .top_level_steps()
-        .iter()
-        .any(|s| s.is_check() || s.is_measure());
-    let history_csv = match std::env::var_os(check::MEASURE_HISTORY_ENV) {
-        Some(csv) if reads_history => Some(check::history_from_csv(Path::new(&csv))?),
-        _ => None,
-    };
 
     // --- Live Protocol+Run contract ---
     // Persist the asset graph + a per-step status stream instead of discarding the
@@ -2242,26 +2237,43 @@ pub(crate) fn run_with_request(
     if changed_after_success || refused_after_success || outputs_failed {
         let _ = state.finish_run(&run_id, executed, &outcome, total_retries);
     }
-    stream.complete(&outcome);
     print!("{}", contract::render_dag(&run_contract));
 
     // A live publish's run log, uploaded beside its snapshot now the record is
     // complete. The snapshot is already committed, so a failed upload fails the run
-    // and names both.
+    // and names both, and a destination that took the record before then is given the
+    // failed run's in its place.
     #[cfg(feature = "http-fetch")]
     let (step_loop_result, record_address) = {
         let uploads = crate::lake::take_run_log_uploads();
         let address = uploads.first().map(|upload| upload.url.clone());
-        match (
-            step_loop_result,
-            upload_run_logs(
+        // What the uploads publish, and how this run's copies are known if one fails.
+        let published = if uploads.is_empty() {
+            Err("nothing was queued".to_string())
+        } else {
+            published_run_log(
                 dir,
                 &runs_dir,
                 &run_id,
-                uploads,
                 scrubber.values(),
                 manifest.check_samples,
-            ),
+            )
+        };
+        // The record as it now stands comes from memory, not the disk, so a record that
+        // could not be rewritten there is still corrected where it was published.
+        let correct = |record: &contract::Contract| {
+            published.as_ref().ok().and_then(|before| {
+                let now = published_contract(record, dir, &scrubber, manifest.check_samples);
+                let (address, uncorrected) = correct_published_run_logs(&uploads, before, &now);
+                for e in &uncorrected {
+                    terminal::eprintln_error_scrubbed(e, &scrubber);
+                }
+                address
+            })
+        };
+        match (
+            step_loop_result,
+            upload_run_logs(&published, uploads.clone()),
         ) {
             (result, Ok(())) => (result, address),
             (Ok(()), Err(e)) => {
@@ -2272,19 +2284,21 @@ pub(crate) fn run_with_request(
                 // code agree.
                 run_contract.run.outcome = "error".to_string();
                 run_contract.run.error = Some(step_error_text(&e, &scrubber));
-                stream.complete("error");
                 write_record(&run_contract, true);
-                (Err(e), None)
+                (Err(e), correct(&run_contract))
             }
             (Err(e), Err(upload)) => {
                 let upload = scrubber.scrub_error(upload);
                 terminal::eprintln_error_scrubbed(&upload, &scrubber);
-                (Err(e), None)
+                (Err(e), correct(&run_contract))
             }
         }
     };
     #[cfg(not(feature = "http-fetch"))]
     let record_address: Option<String> = None;
+
+    // The stream's one `run_complete` line, held until the uploads have settled the outcome.
+    stream.complete(&run_contract.run.outcome);
 
     // --- The webhook, last, so it reports the final outcome ---
     // Its delivery never changes the run's outcome; how it went is written to the record

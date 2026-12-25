@@ -2386,7 +2386,13 @@ pub mod mock {
         pub catalog: RefCell<ExtensionCatalog>,
         /// Files each command line writes when it runs, as a real command would.
         pub command_writes: RefCell<HashMap<String, Vec<CommandWrite>>>,
+        /// Called with each command line as it runs, for a test that does in-process what an
+        /// operator step would.
+        pub on_command: RefCell<Option<CommandCallback>>,
     }
+
+    /// What a mock command does in-process, given its command line.
+    pub type CommandCallback = Box<dyn Fn(&str)>;
 
     /// A file a mock command writes when it runs: its path and its bytes.
     pub type CommandWrite = (std::path::PathBuf, Vec<u8>);
@@ -2443,6 +2449,7 @@ pub mod mock {
                 statically_linked_asks: RefCell::new(0),
                 catalog: RefCell::new(ExtensionCatalog::default()),
                 command_writes: RefCell::new(HashMap::new()),
+                on_command: RefCell::new(None),
             }
         }
 
@@ -2593,6 +2600,9 @@ pub mod mock {
                 .flatten()
             {
                 std::fs::write(path, bytes).expect("a mock command writes its file");
+            }
+            if let Some(callback) = self.on_command.borrow().as_ref() {
+                callback(command);
             }
 
             // Simulate timeout if configured and a timeout was provided.

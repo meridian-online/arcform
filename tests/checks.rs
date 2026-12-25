@@ -975,4 +975,11 @@ fn an_unreadable_measure_history_csv_fails_the_run_before_it_starts() {
         .map(|d| d.flatten().map(|e| e.file_name()).collect())
         .unwrap_or_default();
     assert!(left.is_empty(), "the run left {left:?}");
+    // The run state lives in the Protocol's database, so no database means no stored run. A
+    // run that is not refused makes it, which shows this looks in the right place.
+    let database = dir.path().join("build/c.duckdb");
+    assert!(!database.exists(), "the refused run set up its state");
+    let (code, _, stderr) = common::arc_run_raw(dir.path());
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(database.exists(), "a run made no {}", database.display());
 }
