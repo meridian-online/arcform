@@ -1369,3 +1369,65 @@ fn tables_are_joined_by_place_and_an_unchanged_run_repeats_nothing() {
         assert_eq!(step["status"]["state"], "skipped", "{step}");
     }
 }
+
+#[test]
+#[ignore = "needs the DuckDB 2.0.1 CLI and downloads extensions"]
+fn a_table_holding_a_column_a_step_adds_and_drops_fails_the_run_and_names_it() {
+    let overlay: &[&str] = &["geometry=geom"];
+    let near: &[&str] = &[
+        "geometry=geom",
+        "relation=within_distance",
+        "distance=10",
+        "surface=earth",
+    ];
+    let forward: &[&str] = &[
+        "address=note",
+        "address_columns=note",
+        "address_geometry=geom",
+    ];
+    let reverse: &[&str] = &[
+        "mode=reverse",
+        "geometry=geom",
+        "address_columns=note",
+        "address_geometry=geom",
+    ];
+    // The operation, the role of its second table, its arguments, the table that holds
+    // the column and the column.
+    for (operation, role, args, holder, column) in [
+        ("overlay-geometry", "other", overlay, "one", "__arc_row"),
+        ("overlay-geometry", "other", overlay, "two", "__arc_row"),
+        ("overlay-geometry", "other", overlay, "one", "__arc_least"),
+        ("join-spatial", "other", near, "one", "__arc_at"),
+        ("join-spatial", "other", near, "two", "__arc_at"),
+        ("geocode-address", "addresses", forward, "one", "__arc_text"),
+        (
+            "geocode-address",
+            "addresses",
+            forward,
+            "one",
+            "__arc_words",
+        ),
+        ("geocode-address", "addresses", reverse, "one", "__arc_at"),
+        ("geocode-address", "addresses", reverse, "one", "__arc_row"),
+    ] {
+        let query = |table: &str| {
+            let extra = if table == holder { column } else { "other" };
+            format!("SELECT 'POINT (1 2)'::GEOMETRY AS geom, 'a' AS note, 'kept' AS {extra}")
+        };
+        let p = Protocol::live(&[("one", &query("one")), ("two", &query("two"))]);
+        p.record(operation, "out", &format!("table=one {role}=two"), args);
+        p.run_fails(&format!(
+            "the table {holder} already has a column called {column},"
+        ));
+    }
+
+    // The second table's columns are prefixed by the time this one is added.
+    let shape = "SELECT 'POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))'::GEOMETRY AS geom";
+    let p = Protocol::live(&[
+        ("one", shape),
+        ("two", &format!("{shape}, 'kept' AS __arc_least")),
+    ]);
+    p.record("overlay-geometry", "out", "table=one other=two", overlay);
+    p.run();
+    assert_eq!(p.rows("SELECT two___arc_least FROM out"), ["kept"]);
+}

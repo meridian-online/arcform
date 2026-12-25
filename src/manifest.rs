@@ -1229,6 +1229,23 @@ pub fn protocol_declared_extensions(manifest: &Manifest) -> Vec<String> {
     out
 }
 
+/// Refuse a `timeout_sec` a run cannot count down from: a negative number, one that is not
+/// finite, or one so long that its end is past what the clock can hold.
+fn validate_timeout(timeout_sec: Option<f64>, setting: &str) -> Result<()> {
+    let Some(secs) = timeout_sec else {
+        return Ok(());
+    };
+    let counted = std::time::Duration::try_from_secs_f64(secs)
+        .ok()
+        .and_then(|limit| std::time::Instant::now().checked_add(limit));
+    if counted.is_none() {
+        return Err(Error::ManifestValidation(format!(
+            "{setting} must be a number of seconds, 0 or more, that a run can last, got {secs}"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate a retry policy's fields.
 fn validate_retry_policy(policy: &RetryPolicy, context: &str) -> Result<()> {
     if let Some(max) = policy.max_backoff_sec
@@ -1681,6 +1698,8 @@ impl Manifest {
 
         crate::connection::validate_connections(self)?;
 
+        validate_timeout(self.timeout_sec, "timeout_sec")?;
+
         // Validate defaults.retry if present.
         if let Some(ref defaults) = self.defaults
             && let Some(ref retry) = defaults.retry
@@ -2024,6 +2043,10 @@ impl Manifest {
             }
         }
         crate::block::validate_wait(step)?;
+        validate_timeout(
+            step.timeout_sec,
+            &format!("step '{}': timeout_sec", step.name),
+        )?;
 
         if step.is_check() || step.is_measure() {
             let kind = if step.is_check() { "check" } else { "measure" };
@@ -2736,6 +2759,29 @@ assets:
             "engine_version '{}' should be valid semver",
             ev
         );
+    }
+
+    #[test]
+    fn a_time_limit_no_clock_can_hold_is_refused() {
+        let step_limit = |limit: &str| {
+            format!("name: p\nsteps:\n  - name: s\n    command: echo\n    timeout_sec: {limit}\n")
+        };
+        let run_limit = |limit: &str| {
+            format!("name: p\ntimeout_sec: {limit}\nsteps:\n  - name: s\n    command: echo\n")
+        };
+        for limit in ["-1", "-0.5", ".nan", ".inf", "-.inf", "1e30", "1.8e19"] {
+            for (yaml, place) in [
+                (step_limit(limit), "step 's': timeout_sec"),
+                (run_limit(limit), "invalid manifest: timeout_sec"),
+            ] {
+                let err = Manifest::from_yaml_str(&yaml).unwrap_err().to_string();
+                assert!(err.contains(place), "{limit}: {err}");
+            }
+        }
+        for limit in ["0", "0.5", "86400"] {
+            Manifest::from_yaml_str(&step_limit(limit)).unwrap();
+            Manifest::from_yaml_str(&run_limit(limit)).unwrap();
+        }
     }
 
     const PIN: &str = "e097b5dfe9ba6de62b87791857cf7f173049f3dc3ec4ad5b32deeca0d3fddacc";

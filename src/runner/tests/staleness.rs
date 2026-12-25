@@ -846,6 +846,41 @@ fn test_v03_failed_step_reruns() {
     assert_eq!(sql_calls.len(), 1, "failed step should re-run");
 }
 
+/// A failed step's row holds the hash of what failed, whether its attempts ran out or it
+/// failed in a way no retry can help.
+#[test]
+fn a_failed_steps_row_holds_the_hash_of_what_it_ran() {
+    let blocked = "COPY orders TO 'out/orders.parquet' (FORMAT parquet);\n";
+    for (sql, retryable) in [("SELECT 1;\n", true), (blocked, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = "name: test\nsteps:\n  - name: s1\n    sql: models/s1.sql\n";
+        // `out` is a file, so the folder the COPY needs cannot be made.
+        setup_project(
+            dir.path(),
+            yaml,
+            &[("models/s1.sql", sql), ("out", "a file\n")],
+        );
+        let engine = MockEngine::new();
+        if retryable {
+            engine.set_failure(1, "error");
+        }
+        let state = MockStateBackend::new();
+        let err = run(dir.path(), &engine, &state, false).unwrap_err();
+        assert_eq!(
+            matches!(err, Error::StepFailed { .. }),
+            retryable,
+            "{err:?}"
+        );
+        let row = state.get_step_state("s1").unwrap().unwrap();
+        assert_eq!(row.status, StepStatus::Failed);
+        assert_eq!(
+            row.sql_hash,
+            crate::state::content_hash(sql.as_bytes()),
+            "{sql}"
+        );
+    }
+}
+
 // Command steps always re-run.
 #[test]
 fn test_v03_command_always_reruns() {

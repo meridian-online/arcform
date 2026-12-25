@@ -450,7 +450,8 @@ fn all_whitespace(z: &[u8]) -> bool {
 
 /// A byte DuckDB allows in a dollar-quote tag: a letter, `_`, or a byte above ASCII, and a
 /// digit anywhere but first. The CLI, the parser's pre-pass and the scanner agree on it.
-fn is_tag_byte(b: u8, first: bool) -> bool {
+/// A name takes the same bytes, and a `$` anywhere but first.
+pub(crate) fn is_tag_byte(b: u8, first: bool) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 || !first && b.is_ascii_digit()
 }
 
@@ -535,11 +536,17 @@ pub(crate) struct CliBatch {
 /// spaces and comments are dropped (`shell.cpp:3200-3205`, `3253-3258`).
 ///
 /// A dot command can itself run SQL or a program, such as `.read` and `.shell`; what it runs
-/// is not read here.
+/// is not read here. [`cli_batches_and_commands`] gives the dot commands too.
 ///
 /// Each batch also says where each of its bytes came from in the file. The `\n` the CLI puts
 /// between two lines of a batch is given the byte after the line before it.
 pub(crate) fn cli_batches_mapped(bytes: &[u8]) -> Vec<CliBatch> {
+    cli_batches_and_commands(bytes).0
+}
+
+/// What [`cli_batches_mapped`] cuts from a file, and the lines the CLI runs as dot commands.
+pub(crate) fn cli_batches_and_commands(bytes: &[u8]) -> (Vec<CliBatch>, Vec<Vec<u8>>) {
+    let mut commands = Vec::new();
     let mut batches = Vec::new();
     let mut sql = Vec::new();
     let mut lines = Vec::new();
@@ -557,6 +564,9 @@ pub(crate) fn cli_batches_mapped(bytes: &[u8]) -> Vec<CliBatch> {
             continue;
         }
         if sql.is_empty() && matches!(line.first(), Some(b'.' | b'#')) {
+            if line.first() == Some(&b'.') {
+                commands.push(line);
+            }
             continue;
         }
         let prior = sql.len();
@@ -587,7 +597,7 @@ pub(crate) fn cli_batches_mapped(bytes: &[u8]) -> Vec<CliBatch> {
         lines,
         origin,
     });
-    batches
+    (batches, commands)
 }
 
 /// The length of the unicode space DuckDB's parser replaces with a space at the start of

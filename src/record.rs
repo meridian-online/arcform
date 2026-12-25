@@ -1384,6 +1384,122 @@ pub(crate) fn leaves_the_folder(path: &str) -> bool {
     false
 }
 
+/// The SQL of a step that adds a column under a name of arc's own (`__arc_…`) and
+/// then renames it, with a statement before the renames that fails the run when
+/// the table read already had a column of that name; any other SQL as it is.
+///
+/// DuckDB does not refuse two columns of one name in a `CREATE TABLE … AS`: it
+/// keeps the first and gives the second a suffix (`__arc_numbered_1`), so the
+/// rename would then take the table's own column for the new one. The statement
+/// looks in the table just made for a suffixed name after the plain one, inside
+/// the step's transaction, so a refused run leaves no table behind. A table that
+/// holds only `__arc_numbered_1` is no clash: the new column comes after it, under
+/// the plain name. A writer therefore names the column in its outermost `SELECT`,
+/// after the table's own. Three put theirs first and so refuse the suffixed name too:
+/// `map-schema`, and `transpose-table` and the matrix of `correlate-columns`, whose
+/// other columns are named from values in the table. The statement reads only `duckdb_columns()`, which arc does not
+/// take for a table the step reads.
+///
+/// Every operation's SQL passes through here ([`Operation::model`]), so a writer
+/// needs no check of its own for the names it renames; one it only works with and
+/// drops again is the writer's to check. `rename-column` is left out: the column
+/// it renames is the table's, and it is how a clash is put right.
+fn refuse_internal_name_clash(operation: &str, step: &str, sql: String) -> String {
+    if operation == column_ops::RENAME_COLUMN {
+        return sql;
+    }
+    let rename = format!("ALTER TABLE {} RENAME COLUMN ", quote_ident(step));
+    let Some(body) = sql.strip_suffix("COMMIT;\n") else {
+        return sql;
+    };
+    // The renames are the last statements before the `COMMIT`. Each is read whole from
+    // the end, since a name in quotes may hold a line break, and reading stops at the
+    // first text that is not one, so text an argument holds is never taken for one.
+    let mut start = body.len();
+    let mut names = Vec::new();
+    while let Some(at) = body[..start].rfind(&rename) {
+        let Some((name, _)) = body[at + rename.len()..start]
+            .strip_suffix(";\n")
+            .and_then(|rest| rest.split_once(" TO "))
+            .filter(|(name, to)| name.starts_with("__arc_") && is_one_name(to))
+        else {
+            break;
+        };
+        names.push(format!("'{name}'"));
+        start = at;
+    }
+    if names.is_empty() {
+        return sql;
+    }
+    names.reverse();
+    let guard = format!(
+        "SELECT CASE WHEN count(*) > 0 THEN error('{operation}: the table made has a second column \
+         called ' || min(own.column_name) || ', a name this step uses for itself; rename that \
+         column of the table read, or the value it is named from, first') END\n\
+         FROM duckdb_columns() AS own\n\
+         JOIN duckdb_columns() AS added\n  \
+           ON added.table_oid = own.table_oid\n  \
+           AND added.database_oid = own.database_oid\n  \
+           AND added.column_index > own.column_index\n  \
+           AND regexp_replace(lower(added.column_name), '_[0-9]+$', '') = lower(own.column_name)\n\
+         WHERE own.database_name = current_database()\n  \
+           AND own.schema_name = current_schema()\n  \
+           AND lower(own.table_name) = lower('{}')\n  \
+           AND lower(own.column_name) IN ({});\n",
+        sql_escape(step),
+        names.join(", "),
+    );
+    format!("{}{guard}{}", &sql[..start], &sql[start..])
+}
+
+/// The statement that fails a run of `operation` when a table it reads already has a
+/// column the step means to add beside `*` and drop again. `tables` pairs each table
+/// read with the names the step gives its working columns there; no name, no statement.
+///
+/// DuckDB gives the second of two columns of one name a suffix, so the step would read
+/// and drop the table's column and leave its own (`__arc_rn_1`), with no error. Nothing
+/// of that shows in the table made, unlike the clash [`refuse_internal_name_clash`]
+/// looks for afterwards, so a writer puts this before its `CREATE` and a refused run
+/// writes nothing. It names only the catalogue, so it adds no table to the step's reads.
+fn refuse_working_columns(operation: &str, tables: &[(&str, &[&str])]) -> String {
+    let clashes: Vec<String> = tables
+        .iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(table, names)| {
+            let names: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
+            format!(
+                "(lower(table_name) = lower('{}') AND lower(column_name) IN ({}))",
+                sql_escape(table),
+                names.join(", ")
+            )
+        })
+        .collect();
+    if clashes.is_empty() {
+        return String::new();
+    }
+    format!(
+        "SELECT CASE WHEN count(*) > 0 THEN error('{operation}: the table ' || \
+         min(table_name || ' already has a column called ' || column_name) || \
+         ', a name this step uses for itself; rename that column first') END\n\
+         FROM duckdb_columns()\n\
+         WHERE database_name = current_database()\n  \
+           AND schema_name = current_schema()\n  \
+           AND ({});\n",
+        clashes.join("\n    OR "),
+    )
+}
+
+/// Whether `text` is one column name as [`column_ident`] writes it, bare or in quotes.
+fn is_one_name(text: &str) -> bool {
+    match text
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        Some(quoted) => !quoted.replace("\"\"", "").contains('"'),
+        None => is_plain(text),
+    }
+}
+
 /// `name` as a double-quoted SQL identifier, a `"` inside it doubled. The step's
 /// own name is always quoted, so a name arc admits that would otherwise read as
 /// SQL — [`valid_step_name`] admits a `"` — cannot break out of the statement.
@@ -2543,7 +2659,7 @@ impl Operation {
             reads: &reads,
             arguments,
         };
-        let sql = (self.sql)(&recording);
+        let sql = refuse_internal_name_clash(self.long_name, name, (self.sql)(&recording));
         let extensions = self.required_extensions(&recording);
         let preview_sql = match self.preview_sql {
             Some(build_preview) => {

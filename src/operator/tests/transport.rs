@@ -1789,7 +1789,7 @@ fn http_fetch_follows_no_link_left_beside_its_output() {
     let (_store, cache) = shared_cache();
     for source in ["the origin", "the shared cache"] {
         let served = server.bytes_served();
-        let planted = PlantedLinks::at(&["build/artifact.part", "build/artifact.bin.arcmeta"]);
+        let planted = PlantedLinks::at(&["build/artifact.bin.part", "build/artifact.bin.arcmeta"]);
         fetch_with(planted.dir(), &server.url("/file"), Some(&cache), "").unwrap();
         planted.assert_not_followed("build/artifact.bin");
         assert_eq!(
@@ -1810,7 +1810,7 @@ fn http_fetch_follows_no_link_left_beside_its_output() {
 #[test]
 fn a_post_follows_no_link_left_beside_its_output() {
     let (url, _requests) = answering(&reply("200 OK", "the price is 3"));
-    let planted = PlantedLinks::at(&["build/artifact.part", "build/artifact.bin.arcmeta"]);
+    let planted = PlantedLinks::at(&["build/artifact.bin.part", "build/artifact.bin.arcmeta"]);
     fetch_with(planted.dir(), &url, None, "method: POST\nbody: ask").unwrap();
     planted.assert_not_followed("build/artifact.bin");
     assert_eq!(
@@ -1861,7 +1861,7 @@ fn html_link_discover_fails_when_its_part_file_cannot_be_written() {
 #[test]
 fn opendal_fetch_follows_no_link_left_beside_its_output() {
     let server = origin::Origin::start(origin::Spec::default());
-    let planted = PlantedLinks::at(&["out.part"]);
+    let planted = PlantedLinks::at(&["out.bin.part"]);
     let env = HashMap::new();
     let with: Value =
         serde_yaml::from_str(&format!("from: {}\nto: out.bin", server.url("/blob"))).unwrap();
@@ -2018,4 +2018,104 @@ fn only_a_broken_request_at_the_time_limit_is_a_timeout() {
     assert!(!timed_out(None, broken()));
     let refused = source_answered(Answer::Missing, "gone".to_string());
     assert!(!timed_out(Some(Duration::ZERO), refused));
+}
+
+// Each fetch writes one file, and it is a name inside the Protocol's folder.
+#[test]
+fn opendal_fetch_and_every_other_fetch_refuse_a_destination_outside_the_protocol() {
+    let outside = tempfile::tempdir().unwrap();
+    let absolute = outside.path().join("a.csv").display().to_string();
+    for dest in [absolute.as_str(), "../a.csv", "build/../../a.csv", ""] {
+        let links = format!("url: http://127.0.0.1:9/a\npattern: a\nout: {dest:?}");
+        let mut fetches = fetches_to("http://127.0.0.1:9/a", dest);
+        fetches.push((&HtmlLinkDiscover, serde_yaml::from_str(&links).unwrap()));
+        for (op, with) in fetches {
+            let refused = match op.assets(&with) {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("{} took {dest:?}", op.name()),
+            };
+            assert!(
+                refused.contains("a file inside the Protocol's folder"),
+                "{}: {refused}",
+                op.name()
+            );
+        }
+    }
+}
+
+/// Whether this build can run `op`: `opendal_fetch` needs its own feature.
+#[cfg(feature = "http-fetch")]
+fn can_run(op: &dyn Operator) -> bool {
+    op.name() != "opendal_fetch" || cfg!(feature = "opendal")
+}
+
+/// The three fetches, each keeping what `url` serves in `dest`.
+fn fetches_to(url: &str, dest: &str) -> Vec<(&'static dyn Operator, Value)> {
+    let with = |yaml: String| serde_yaml::from_str::<Value>(&yaml).unwrap();
+    vec![
+        (&HttpFetch, with(format!("url: {url}\nout: {dest:?}"))),
+        (&OpendalFetch, with(format!("from: {url}\nto: {dest:?}"))),
+        (
+            &Dlt,
+            with(format!(
+                "source: {{ client: {{ base_url: '{url}' }}, resources: [a] }}\nout: {dest:?}"
+            )),
+        ),
+    ]
+}
+
+// People link `build` to a larger drive, so a linked folder is followed.
+#[cfg(all(unix, feature = "http-fetch"))]
+#[test]
+fn an_http_or_opendal_fetch_writes_through_a_linked_folder() {
+    let server = origin::Origin::start(origin::Spec::default());
+    let drive = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(drive.path(), dir.path().join("build")).unwrap();
+    let env = HashMap::new();
+    for (op, with) in fetches_to(&server.url("/blob"), "./build/new/a.csv")
+        .into_iter()
+        .filter(|(op, _)| op.name() != "dlt" && can_run(*op))
+    {
+        op.run(&with, &test_ctx(dir.path(), &env)).unwrap();
+        let landed = drive.path().join("new/a.csv");
+        assert!(landed.is_file(), "{}", op.name());
+        std::fs::remove_file(landed).unwrap();
+    }
+    assert!(dir.path().join("build").is_symlink());
+}
+
+/// An origin that promises more bytes than it sends.
+#[cfg(feature = "http-fetch")]
+const CUT_SHORT: &str = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhalf";
+
+#[cfg(feature = "http-fetch")]
+#[test]
+fn a_failed_http_or_opendal_fetch_keeps_a_last_good_file_named_part() {
+    let (cut_short, _requests) = answering(CUT_SHORT);
+    let (missing, _requests) = answering(&reply("404 Not Found", ""));
+    let dir = tempfile::tempdir().unwrap();
+    let env = HashMap::new();
+    let kept = dir.path().join("a.part");
+    // `http_fetch` makes its unfinished file once an answer has come, and `opendal_fetch`
+    // before it asks. OpenDAL would resume a reply cut short for as long as bytes came.
+    let fetches = [
+        fetches_to(&cut_short, "a.part").swap_remove(0),
+        fetches_to(&missing, "a.part").swap_remove(1),
+    ];
+    for (op, with) in fetches.into_iter().filter(|(op, _)| can_run(*op)) {
+        std::fs::write(&kept, "the last good copy").unwrap();
+        assert!(
+            op.run(&with, &test_ctx(dir.path(), &env)).is_err(),
+            "{}",
+            op.name()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&kept).ok().as_deref(),
+            Some("the last good copy"),
+            "{}",
+            op.name()
+        );
+        assert!(!dir.path().join("a.part.part").exists(), "{}", op.name());
+    }
 }

@@ -23,7 +23,7 @@
 
 use std::path::Path;
 
-mod common;
+use crate::common;
 use common::{arc_run, arc_run_raw, step_outcome};
 
 const MANIFEST: &str = r#"name: trailing_separator
