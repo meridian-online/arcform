@@ -4354,8 +4354,7 @@ fn strip_sql_comments(batch: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(sql.len());
     let mut i = 0;
     while i < sql.len() {
-        let (end, comment) =
-            crate::introspect::next_piece(&sql, i, crate::introspect::CommentRules::DUCKDB);
+        let (end, comment) = crate::introspect::next_piece(&sql, i);
         out.extend_from_slice(if comment { b" " } else { &sql[i..end] });
         i = end;
     }

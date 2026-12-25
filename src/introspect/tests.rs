@@ -573,11 +573,11 @@ fn a_step_the_batches_cannot_place_is_still_read_and_has_no_ranges() {
 #[test]
 fn lexical_ranges_are_dropped_when_the_cut_counts_statements_differently() {
     assert_eq!(
-        lexical_ranges("SELECT 1; SELECT 2;", 3, true, CommentRules::DUCKDB),
+        lexical_ranges("SELECT 1; SELECT 2;", 3, true, &DuckDbDialect {}),
         [None; 3]
     );
     assert_eq!(
-        lexical_ranges("SELECT 1; SELECT 2;", 2, true, CommentRules::DUCKDB),
+        lexical_ranges("SELECT 1; SELECT 2;", 2, true, &DuckDbDialect {}),
         [Some((0, 9)), Some((10, 19))]
     );
 }
@@ -2097,23 +2097,58 @@ fn byte_ranges_read_strings_names_and_comments_as_duckdb_does() {
     }
 }
 
-// Byte ranges: comments end where the engine that runs the SQL ends them.
+// Byte ranges: another engine's SQL is cut by that engine's strings, names and comments.
 #[test]
-fn byte_ranges_end_comments_as_the_engine_does() {
-    let nested = "SELECT 1 /* a /* b */ ; */";
-    let cr = "SELECT 1 -- a\r; SELECT 2";
-    for (engine, in_nested, in_cr) in [
-        ("duckdb", 1, 2),
-        ("postgres", 1, 2),
-        ("mysql", 2, 1),
-        ("bigquery", 2, 1),
-        ("snowflake", 2, 1),
-        ("sqlite", 2, 1),
-    ] {
-        let rules = CommentRules::of(dialect_for_engine(engine).as_ref());
-        assert_eq!(cut_statements(nested, rules).len(), in_nested, "{engine}");
-        assert_eq!(cut_statements(cr, rules).len(), in_cr, "{engine}");
+fn byte_ranges_follow_the_engine_the_sql_is_for() {
+    let texts = |engine: &str, sql: &'static str| -> Vec<&'static str> {
+        cut_statements(sql, dialect_for_engine(engine).as_ref())
+            .into_iter()
+            .map(|(start, end)| &sql[start..end])
+            .collect()
+    };
+    for engine in ["mysql", "bigquery", "snowflake", "sqlite"] {
+        // A comment does not nest, and a `/` before its `*/` opens none.
+        let union = "/* dir/*/ SELECT 1 UNION ALL /* other */ SELECT 2;";
+        assert_eq!(texts(engine, union), [&union[10..]], "{engine}");
     }
+    for engine in ["duckdb", "postgres"] {
+        let nested = "SELECT 1 /* a /* b */ ; */; SELECT 2";
+        assert_eq!(
+            texts(engine, nested),
+            ["SELECT 1 /* a /* b */ ; */;", "SELECT 2"],
+            "{engine}"
+        );
+    }
+    for engine in ["mysql", "bigquery", "snowflake"] {
+        assert_eq!(
+            texts(engine, "# today's; orders\nSELECT 1; # done; é"),
+            ["SELECT 1;"],
+            "{engine}"
+        );
+    }
+    assert_eq!(
+        texts(
+            "postgres",
+            "SELECT a #>> '{b}' FROM t; SELECT 'é;' ;\n\n SELECT é -- c \n"
+        ),
+        [
+            "SELECT a #>> '{b}' FROM t;",
+            "SELECT 'é;' ;",
+            "SELECT é -- c"
+        ]
+    );
+    // DuckDB ends a line comment at a carriage return, which sqlparser-rs does not know.
+    let cr = "SELECT 1 -- a\r; SELECT 2";
+    assert_eq!(texts("duckdb", cr), ["SELECT 1 -- a\r;", "SELECT 2"]);
+    assert_eq!(texts("mysql", cr), [cr]);
+    // Only DuckDB reads U+200B as a space, so another engine's name keeps it.
+    let name = "SELECT * FROM orders\u{200b}";
+    assert_eq!(texts("postgres", name), [name]);
+    // SQL with no tokens, for a string left open, is still cut.
+    assert_eq!(
+        texts("postgres", "SELECT 1; SELECT 'a"),
+        ["SELECT 1;", "SELECT 'a"]
+    );
 }
 
 // Byte ranges: a `;` with no code before it is no statement.
@@ -2914,7 +2949,7 @@ fn a_query_on_a_connection_reads_that_connections_tables() {
     );
 }
 
-// A query on a connection is placed in its file by that engine's own comment rules.
+// A query on a connection is placed in its file by that engine's own comments.
 #[test]
 fn a_query_on_a_connection_is_placed_after_a_comment_holding_an_opener() {
     let sql = ";/* from data/*.csv */ SELECT count(*) FROM orders";

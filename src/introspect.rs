@@ -36,7 +36,7 @@ use sqlparser::dialect::{
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
 
 use crate::asset_kind::AssetKind;
 use crate::connection::{ConnectionAssetTarget, ConnectionCatalog};
@@ -995,18 +995,70 @@ fn line_at(sql: &str, byte: usize) -> usize {
 
 /// Where a step sqlparser-rs reads is cut into statements: where the DuckDB command line
 /// would cut it ([`batched_byte_ranges`]) when `cli_batches`, for a DuckDB step, and where
-/// [`cut_statements`] cuts the file as written otherwise, by another engine's comment rules.
+/// [`cut_statements`] cuts the file as written otherwise, for another engine's.
 /// `None` when the command line's batches cannot be placed in `sql`.
 fn cut_byte_ranges(
     sql: &str,
     cli_batches: bool,
-    comments: CommentRules,
+    dialect: &dyn Dialect,
 ) -> Option<Vec<(usize, usize)>> {
     if cli_batches {
         batched_byte_ranges(sql)
     } else {
-        Some(cut_statements(sql, comments))
+        Some(cut_statements(sql, dialect))
     }
+}
+
+/// The ranges [`statement_byte_ranges`] gives, for SQL in `dialect`. Only DuckDB's SQL is cut
+/// by its bytes: engines differ in what opens and ends a comment, a string and a name, so
+/// another engine's is cut at the tokens sqlparser-rs, which counts its statements, finds. SQL
+/// it finds no tokens in, such as a string left open, is cut by its bytes too.
+fn cut_statements(sql: &str, dialect: &dyn Dialect) -> Vec<(usize, usize)> {
+    if dialect.is::<DuckDbDialect>() {
+        return statement_byte_ranges(sql);
+    }
+    token_byte_ranges(sql, dialect).unwrap_or_else(|| statement_byte_ranges(sql))
+}
+
+/// The byte range of each statement of `sql` by sqlparser-rs's tokens in `dialect`: from its
+/// first token that is no space or comment to its `;`, or to the end of the code or comment
+/// `sql` ends with. `None` when sqlparser-rs cannot tokenise `sql`.
+fn token_byte_ranges(sql: &str, dialect: &dyn Dialect) -> Option<Vec<(usize, usize)>> {
+    let tokens = Tokenizer::new(dialect, sql).tokenize_with_location().ok()?;
+    let lines: Vec<&str> = sql.split_inclusive('\n').collect();
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(lines.iter().scan(0, |at, line| {
+            *at += line.len();
+            Some(*at)
+        }))
+        .collect();
+    // A location is a line and a character in it, each counted from 1.
+    let byte_at = |at: Location| -> Option<usize> {
+        let line = usize::try_from(at.line).ok()?.checked_sub(1)?;
+        let column = usize::try_from(at.column).ok()?.checked_sub(1)?;
+        let within = lines.get(line).map_or(0, |text| {
+            text.chars().take(column).map(char::len_utf8).sum()
+        });
+        Some(line_starts.get(line)? + within)
+    };
+    let mut ranges = Vec::new();
+    let mut start = None;
+    for token in &tokens {
+        match token.token {
+            Token::Whitespace(_) => {}
+            Token::SemiColon => {
+                if let Some(start) = start.take() {
+                    ranges.push((start, byte_at(token.span.end)?));
+                }
+            }
+            _ if start.is_none() => start = Some(byte_at(token.span.start)?),
+            _ => {}
+        }
+    }
+    if let Some(start) = start {
+        ranges.push((start, sql.trim_ascii_end().len()));
+    }
+    Some(ranges)
 }
 
 /// [`statement_byte_ranges`] on each batch the DuckDB command line cuts from `sql`, mapped
@@ -1035,9 +1087,9 @@ fn lexical_ranges(
     sql: &str,
     count: usize,
     cli_batches: bool,
-    comments: CommentRules,
+    dialect: &dyn Dialect,
 ) -> Vec<Option<(usize, usize)>> {
-    let ranges = cut_byte_ranges(sql, cli_batches, comments).unwrap_or_default();
+    let ranges = cut_byte_ranges(sql, cli_batches, dialect).unwrap_or_default();
     if ranges.len() == count {
         ranges.into_iter().map(Some).collect()
     } else {
@@ -1061,12 +1113,11 @@ fn sqlparser_step_with_dialect(
     cli_batches: bool,
     naming: Naming,
 ) -> StepSql {
-    let comments = CommentRules::of(dialect);
     if let Ok(read) = sqlparser_read_with_dialect(sql, dialect, naming) {
         let (statements, is_query): (Vec<_>, Vec<_>) = read.into_iter().unzip();
-        let byte_ranges = lexical_ranges(sql, statements.len(), cli_batches, comments);
+        let byte_ranges = lexical_ranges(sql, statements.len(), cli_batches, dialect);
         let fallback_ranges = if byte_ranges.iter().any(Option::is_none) {
-            let r = cut_statements(sql, comments);
+            let r = cut_statements(sql, dialect);
             (r.len() == statements.len()).then_some(r)
         } else {
             None
@@ -1093,9 +1144,9 @@ fn sqlparser_step_with_dialect(
     let mut step = StepSql::default();
     // A step the command line's batches cannot place is still cut where the plain lexical cut
     // cuts it, so no statement goes unread; its statements have no range.
-    let (cut, placed) = match cut_byte_ranges(sql, cli_batches, comments) {
+    let (cut, placed) = match cut_byte_ranges(sql, cli_batches, dialect) {
         Some(ranges) => (ranges, true),
-        None => (cut_statements(sql, comments), false),
+        None => (cut_statements(sql, dialect), false),
     };
     for (n, (start, end)) in cut.into_iter().enumerate() {
         let line = line_at(sql, start);
@@ -1635,11 +1686,6 @@ fn record_table_call(call: &FunctionCall, assets: &mut SqlAssets, naming: Naming
 /// DuckDB answers, and otherwise cuts each batch of the command line with this and maps the
 /// ranges back to the file ([`batched_byte_ranges`]).
 pub fn statement_byte_ranges(sql: &str) -> Vec<(usize, usize)> {
-    cut_statements(sql, CommentRules::DUCKDB)
-}
-
-/// [`statement_byte_ranges`], for SQL whose comments end by `comments`.
-fn cut_statements(sql: &str, comments: CommentRules) -> Vec<(usize, usize)> {
     let spaced = with_plain_spaces(sql.as_bytes());
     let n = spaced.len();
     let mut ranges = Vec::new();
@@ -1647,11 +1693,11 @@ fn cut_statements(sql: &str, comments: CommentRules) -> Vec<(usize, usize)> {
     let mut i = 0usize;
 
     while i < n {
-        let (end, _) = next_piece(&spaced, i, comments);
+        let (end, _) = next_piece(&spaced, i);
         if spaced[i] == b';' {
             // Include the terminating `;` in the range so a rendered slice reads as a
             // complete statement. A `;` with no code before it ends none.
-            if let Some((start, _)) = trim_code_span(&spaced, seg_start, i, comments) {
+            if let Some((start, _)) = trim_code_span(&spaced, seg_start, i) {
                 ranges.push((start, end));
             }
             seg_start = end;
@@ -1659,7 +1705,7 @@ fn cut_statements(sql: &str, comments: CommentRules) -> Vec<(usize, usize)> {
         i = end;
     }
     // The tail after the last `;` (a file need not terminate its final statement).
-    if let Some(r) = trim_code_span(&spaced, seg_start, n, comments) {
+    if let Some(r) = trim_code_span(&spaced, seg_start, n) {
         ranges.push(r);
     }
     ranges
@@ -1677,42 +1723,17 @@ fn with_plain_spaces(sql: &[u8]) -> Vec<u8> {
     spaced
 }
 
-/// How an engine's comments end, which engines do not agree on.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct CommentRules {
-    /// Whether a `/*` inside a block comment opens another.
-    nest: bool,
-    /// Whether a carriage return ends a `--` comment, as a newline does.
-    end_at_cr: bool,
-}
-
-impl CommentRules {
-    pub(crate) const DUCKDB: Self = Self {
-        nest: true,
-        end_at_cr: true,
-    };
-
-    /// The rules of `dialect`, as sqlparser-rs reads its comments, except that DuckDB ends a
-    /// `--` comment at a carriage return and sqlparser-rs does not.
-    fn of(dialect: &dyn Dialect) -> Self {
-        Self {
-            nest: dialect.supports_nested_comments(),
-            end_at_cr: dialect.is::<DuckDbDialect>() || dialect.is::<PostgreSqlDialect>(),
-        }
-    }
-}
-
 /// Where the piece of SQL that starts at `open` ends, and whether it is a comment. A piece is
 /// a comment, a string, a quoted name, a name or keyword, or any other single byte, as
 /// DuckDB's tokenizer reads them once the parser has replaced the unicode spaces.
 ///
 /// Every reading of SQL by its bytes goes through this, so they agree on what a `;`, a `--` or
 /// a `$` inside a string or a name is.
-pub(crate) fn next_piece(bytes: &[u8], open: usize, comments: CommentRules) -> (usize, bool) {
+pub(crate) fn next_piece(bytes: &[u8], open: usize) -> (usize, bool) {
     let next = bytes.get(open + 1);
     match bytes[open] {
-        b'-' if next == Some(&b'-') => (skip_line_comment(bytes, open, comments), true),
-        b'/' if next == Some(&b'*') => (skip_block_comment(bytes, open, comments), true),
+        b'-' if next == Some(&b'-') => (skip_line_comment(bytes, open), true),
+        b'/' if next == Some(&b'*') => (skip_block_comment(bytes, open), true),
         quote @ (b'\'' | b'"' | b'`') => (skip_string(bytes, open, quote), false),
         b'$' => (skip_dollar_quote(bytes, open).unwrap_or(open + 1), false),
         b if crate::engine::is_tag_byte(b, true) => {
@@ -1770,18 +1791,18 @@ fn skip_string(bytes: &[u8], open: usize, quote: u8) -> usize {
     n
 }
 
-/// Advance past a `-- …` line comment. Returns the index just past the byte that ends it (or
-/// the input end).
-fn skip_line_comment(bytes: &[u8], open: usize, comments: CommentRules) -> usize {
+/// Advance past a `-- …` line comment, which a carriage return ends as a newline does.
+/// Returns the index just past the byte that ends it (or the input end).
+fn skip_line_comment(bytes: &[u8], open: usize) -> usize {
     bytes[open..]
         .iter()
-        .position(|&b| b == b'\n' || comments.end_at_cr && b == b'\r')
+        .position(|b| matches!(b, b'\n' | b'\r'))
         .map_or(bytes.len(), |len| open + len + 1)
 }
 
-/// Advance past a `/* … */` block comment, and those nested in it where they nest. Returns
-/// the index just past the `*/` that closes it (or the input end).
-fn skip_block_comment(bytes: &[u8], open: usize, comments: CommentRules) -> usize {
+/// Advance past a `/* … */` block comment and those nested in it. Returns the index just
+/// past the `*/` that closes it (or the input end).
+fn skip_block_comment(bytes: &[u8], open: usize) -> usize {
     let mut depth = 0usize;
     let mut i = open;
     while let Some(b) = bytes.get(i) {
@@ -1793,7 +1814,7 @@ fn skip_block_comment(bytes: &[u8], open: usize, comments: CommentRules) -> usiz
             (b'*', Some(b'/')) => {
                 depth -= 1;
                 i += 2;
-                if depth == 0 || !comments.nest {
+                if depth == 0 {
                     return i;
                 }
             }
@@ -1830,23 +1851,18 @@ fn skip_dollar_quote(bytes: &[u8], open: usize) -> Option<usize> {
 /// Trim `[start, end)` to the code it contains: skip leading whitespace and comments,
 /// then drop trailing ASCII whitespace. Returns `None` if the span is empty or made up
 /// entirely of whitespace/comments (so blank or comment-only segments are not counted).
-fn trim_code_span(
-    bytes: &[u8],
-    start: usize,
-    end: usize,
-    comments: CommentRules,
-) -> Option<(usize, usize)> {
+fn trim_code_span(bytes: &[u8], start: usize, end: usize) -> Option<(usize, usize)> {
     let mut i = start;
     loop {
         while i < end && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         if i + 1 < end && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-            i = skip_line_comment(bytes, i, comments).min(end);
+            i = skip_line_comment(bytes, i).min(end);
             continue;
         }
         if i + 1 < end && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i = skip_block_comment(bytes, i, comments).min(end);
+            i = skip_block_comment(bytes, i).min(end);
             continue;
         }
         break;
