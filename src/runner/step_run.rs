@@ -400,107 +400,116 @@ impl StepRun<'_> {
             let result = if step.is_check()
                 && let Some(source) = ProtocolSql::step(step, self.dir)
             {
-                // The wrapper counts and samples the check's rows.
-                StepSqlSession::for_step(
-                    step,
-                    &source.path,
-                    false,
-                    &context,
-                    self.session,
-                    self.extensions,
-                )
-                .and_then(|step_session| {
-                    run_step_query(
-                        &SqlRun {
-                            engine: self.engine,
-                            db_path: self.db_path,
-                            source: &source,
-                            env: &progress.env_map,
-                            timeout: step_timeout,
-                            extra: step_session.extra(),
-                        },
-                        &StepQuery {
+                // Recheck the file before building the step's connection session so a file
+                // rewritten mid-run is refused before any unused connection is attached or
+                // validated, matching regular SQL steps and hooks.
+                check_again(self.extensions, self.engine, &source)
+                    .and_then(|()| {
+                        StepSqlSession::for_step(
                             step,
-                            dir: self.dir,
-                            manifest: self.manifest,
-                            local_catalog: self.local_catalog,
-                            measures: &progress.run_measures,
-                            history: &progress.run_history,
-                        },
-                        self.extensions,
-                        |query, ctx| check::run_check(step, query, ctx),
-                    )
-                })
-                .and_then(|mut section| {
-                    self.scrubber.scrub_check_section(&mut section);
-                    let passed = section.success;
-                    let severity = step.severity_or_default();
-                    if !passed && severity == crate::manifest::Severity::Error {
-                        return Err(Error::CheckFailed {
-                            step: step.name.clone(),
-                            check: Box::new(section),
-                        });
-                    }
-                    if !passed {
-                        terminal::eprintln_warning_scrubbed(
-                            format!(
-                                "check '{}' found {} rows: {}",
-                                step.name, section.rows_returned, section.risk
-                            ),
-                            self.scrubber,
-                        );
-                    }
-                    check_section = Some(section);
-                    Ok(StepOutput {
-                        stderr: String::new(),
-                        stdout: None,
-                        report: None,
-                        child_run: None,
+                            &source.path,
+                            false,
+                            &context,
+                            self.session,
+                            self.extensions,
+                        )
                     })
-                })
+                    .and_then(|step_session| {
+                        run_step_query(
+                            &SqlRun {
+                                engine: self.engine,
+                                db_path: self.db_path,
+                                source: &source,
+                                env: &progress.env_map,
+                                timeout: step_timeout,
+                                extra: step_session.extra(),
+                            },
+                            &StepQuery {
+                                step,
+                                dir: self.dir,
+                                manifest: self.manifest,
+                                local_catalog: self.local_catalog,
+                                measures: &progress.run_measures,
+                                history: &progress.run_history,
+                            },
+                            self.extensions,
+                            |query, ctx| check::run_check(step, query, ctx),
+                        )
+                    })
+                    .and_then(|mut section| {
+                        self.scrubber.scrub_check_section(&mut section);
+                        let passed = section.success;
+                        let severity = step.severity_or_default();
+                        if !passed && severity == crate::manifest::Severity::Error {
+                            return Err(Error::CheckFailed {
+                                step: step.name.clone(),
+                                check: Box::new(section),
+                            });
+                        }
+                        if !passed {
+                            terminal::eprintln_warning_scrubbed(
+                                format!(
+                                    "check '{}' found {} rows: {}",
+                                    step.name, section.rows_returned, section.risk
+                                ),
+                                self.scrubber,
+                            );
+                        }
+                        check_section = Some(section);
+                        Ok(StepOutput {
+                            stderr: String::new(),
+                            stdout: None,
+                            report: None,
+                            child_run: None,
+                        })
+                    })
             } else if step.is_measure()
                 && let Some(source) = ProtocolSql::step(step, self.dir)
             {
-                // The wrapper hands back the one row the measure must return.
-                StepSqlSession::for_step(
-                    step,
-                    &source.path,
-                    false,
-                    &context,
-                    self.session,
-                    self.extensions,
-                )
-                .and_then(|step_session| {
-                    run_step_query(
-                        &SqlRun {
-                            engine: self.engine,
-                            db_path: self.db_path,
-                            source: &source,
-                            env: &progress.env_map,
-                            timeout: step_timeout,
-                            extra: step_session.extra(),
-                        },
-                        &StepQuery {
+                // Recheck the file before building the step's connection session, matching
+                // regular SQL steps, checks and hooks.
+                check_again(self.extensions, self.engine, &source)
+                    .and_then(|()| {
+                        StepSqlSession::for_step(
                             step,
-                            dir: self.dir,
-                            manifest: self.manifest,
-                            local_catalog: self.local_catalog,
-                            measures: &progress.run_measures,
-                            history: &progress.run_history,
-                        },
-                        self.extensions,
-                        |query, ctx| check::run_measure(step, query, ctx),
-                    )
-                })
-                .map(|values| {
-                    measured = values;
-                    StepOutput {
-                        stderr: String::new(),
-                        stdout: None,
-                        report: None,
-                        child_run: None,
-                    }
-                })
+                            &source.path,
+                            false,
+                            &context,
+                            self.session,
+                            self.extensions,
+                        )
+                    })
+                    .and_then(|step_session| {
+                        run_step_query(
+                            &SqlRun {
+                                engine: self.engine,
+                                db_path: self.db_path,
+                                source: &source,
+                                env: &progress.env_map,
+                                timeout: step_timeout,
+                                extra: step_session.extra(),
+                            },
+                            &StepQuery {
+                                step,
+                                dir: self.dir,
+                                manifest: self.manifest,
+                                local_catalog: self.local_catalog,
+                                measures: &progress.run_measures,
+                                history: &progress.run_history,
+                            },
+                            self.extensions,
+                            |query, ctx| check::run_measure(step, query, ctx),
+                        )
+                    })
+                    .map(|values| {
+                        measured = values;
+                        StepOutput {
+                            stderr: String::new(),
+                            stdout: None,
+                            report: None,
+                            child_run: None,
+                        }
+                    })
             } else if let Some(source) = ProtocolSql::step(step, self.dir) {
                 // Before each attempt: a step earlier in the run, or an earlier attempt of
                 // this one, can have written over the file since a check read it.

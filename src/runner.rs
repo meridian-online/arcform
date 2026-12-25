@@ -483,8 +483,9 @@ struct StepQuery<'a> {
     history: &'a [check::HistoryRow],
 }
 
-/// Run a check or measure step's one query: its file checked again as a SQL step's is, then
-/// `run` given the query and what it runs with, inside arc's wrapper.
+/// Run a check or measure step's one query inside arc's wrapper. Callers run
+/// [`check_again`] before building the step's session so a file rewritten mid-run is
+/// refused before any unused connection is attached or checked.
 fn run_step_query<T>(
     sql: &SqlRun,
     of: &StepQuery,
@@ -507,7 +508,6 @@ fn run_step_query<T>(
         measures,
         history,
     } = of;
-    check_again(extensions, engine, source)?;
     let query = check::check_query(dir, manifest, step, local_catalog)?;
     let mut ctx = check::QueryContext {
         engine,

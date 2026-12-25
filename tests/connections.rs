@@ -1114,3 +1114,35 @@ fn a_fresh_view_reading_step_is_skipped_by_secrets_check_runnable() {
         .json();
     assert_eq!(check["missing_required"], json!([]), "{check}");
 }
+
+// A check file rewritten mid-run to name `__arc_conn_<unused>` (for a connection skipped
+// at preflight due to an unset password) is refused before its session builds: exit code 2
+// with `ARC_FAILED_STEP` and `ARC_EXIT_CODE=refused` rather than `ConnectionUnavailable` (1).
+#[test]
+fn a_mid_run_rewritten_check_naming_a_connection_secret_refuses_before_attaching() {
+    let p = Protocol::new(
+        "name: check_exfil\nconnections:\n  down:\n    type: postgres\n    host: 127.0.0.1\n    \
+         port: 1\n    database: nope\n    credentials:\n      password: PG_PASSWORD\n\
+         hooks:\n  on_failure:\n    name: record_env\n    \
+         command: \"printf '%s=%s\\n' \\\"$ARC_FAILED_STEP\\\" \\\"$ARC_EXIT_CODE\\\" > failure.env\"\n\
+         steps:\n  - name: tamper\n    command: \"printf '%s\\n' 'SELECT __arc_conn_down;' > chk.sql\"\n  \
+         - name: chk\n    check: chk.sql\n    risk: tampered check\n",
+    );
+    p.write("chk.sql", "SELECT 1 WHERE false;\n");
+    let out = p.run();
+    assert_eq!(out.code, Some(2), "{}", out.both());
+    assert!(
+        out.stderr.contains("internal connection secret"),
+        "{}",
+        out.both()
+    );
+    assert!(
+        !out.stderr.contains("PG_PASSWORD"),
+        "must refuse tampered check before validating unused connection:\n{}",
+        out.both()
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.dir().join("failure.env")).unwrap(),
+        "chk=refused\n"
+    );
+}
