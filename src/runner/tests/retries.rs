@@ -187,16 +187,14 @@ fn a_run_on_a_target_uses_and_records_it() {
         ],
     );
     let engine = MockEngine::new();
-    run_with_options(
+    run_with_request(
         dir.path(),
         &engine,
         &MockStateBackend::new(),
-        false,
-        &[],
-        false,
-        false,
-        AssetRunOptions::default(),
-        Some("prod"),
+        RunRequest {
+            target: Some("prod"),
+            ..Default::default()
+        },
     )
     .unwrap();
     let env = &command_calls(&engine)[0];
@@ -254,16 +252,15 @@ fn cli_params_outrank_a_target_and_no_target_records_none() {
     let dir = tempfile::tempdir().unwrap();
     setup_project(dir.path(), TARGETED_RUN, &[]);
     let engine = MockEngine::new();
-    run_with_options(
+    run_with_request(
         dir.path(),
         &engine,
         &MockStateBackend::new(),
-        false,
-        &[("prefix".to_string(), "cli/".to_string())],
-        false,
-        false,
-        AssetRunOptions::default(),
-        Some("prod"),
+        RunRequest {
+            cli_params: &[("prefix".to_string(), "cli/".to_string())],
+            target: Some("prod"),
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!(command_calls(&engine)[0]["ARC_PARAM_PREFIX"], "cli/");
@@ -515,6 +512,28 @@ steps:
         msg.contains("timed out"),
         "should be a timeout error: {msg}"
     );
+}
+
+// A check and a measure are held to their step's limit as a SQL step is.
+#[test]
+fn a_check_and_a_measure_are_given_their_steps_time_limit() {
+    for (kind, risk) in [("check", "    risk: a row is wrong\n"), ("measure", "")] {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            &format!(
+                "name: t\nsteps:\n  - name: slow\n    {kind}: q.sql\n{risk}    timeout_sec: 5\n"
+            ),
+            &[("q.sql", "SELECT 1 AS n;")],
+        );
+        let engine = MockEngine::new();
+        engine.set_timeout_fire();
+        let err = run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+        assert!(
+            matches!(&err, Error::StepTimeout { step } if step == "slow"),
+            "{kind}: {err:?}"
+        );
+    }
 }
 
 // No timeout → no StepTimeout.

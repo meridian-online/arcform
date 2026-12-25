@@ -1,8 +1,12 @@
 //! Unit tests for running a Protocol, one module per concern, with the helpers more than one
 //! of them uses.
 
+use super::run_log::*;
+use super::staleness::*;
 use super::*;
+use crate::asset::StepAssets;
 use crate::engine::mock::{MockCall, MockEngine};
+use crate::state;
 use crate::state::mock::MockStateBackend;
 use std::fs;
 

@@ -381,7 +381,7 @@ pub trait Operator: Sync {
     }
 
     /// Whether the step leaves out the hidden files `pattern`, one of its own reads,
-    /// matches (see `drop_hidden_matches` in `src/runner.rs`), so a change to one of them
+    /// matches (see `drop_hidden_matches` in `src/runner/staleness.rs`), so a change to one of them
     /// does not make the step stale. `pattern` is spelled as the asset graph names it,
     /// in lower case.
     fn skips_hidden_matches(&self, _with: &Value, _pattern: &str) -> bool {

@@ -1,6 +1,8 @@
+use super::run_log::{correct_published_run_log, public_record};
 use super::*;
 use crate::lake::RunLogUpload;
 use crate::lake::store::{DirStore, ObjectStore, PutCondition, StoreError};
+use crate::state;
 use std::sync::Arc;
 
 fn upload(store: &Arc<DirStore>, key: &str) -> RunLogUpload {

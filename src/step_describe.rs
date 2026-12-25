@@ -27,7 +27,8 @@ use crate::record::refused;
 ///
 /// Runs nothing and writes nothing: it reads the Protocol's files, the input a bound
 /// counts and the run state, read-only, and evaluates no precondition. A Protocol that
-/// has never run is described as one whose every step would run.
+/// has never run is described as one whose every step would run, but for a `command:` step
+/// whose `preconditions:` alone could decide.
 ///
 /// With `target`, the step is described as a run on that target sees it: the target's
 /// parameter values, dotenv files and run state. A target the manifest does not declare

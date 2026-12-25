@@ -183,19 +183,21 @@ pub(super) fn run_pipeline_with_scrubber(
     manifest.select_target(dir, target)?;
     let engine = DuckDbEngine;
     let state = state_backend_for_run(&manifest, dir, overrides.db_override.as_deref())?;
-    crate::runner::run_with_overrides_and_scrubber(
+    crate::runner::run_with_request(
         dir,
         &engine,
         &state,
-        force,
-        &cli_params,
-        publish,
-        fail_on_warn,
-        assets,
-        target,
-        overrides,
-        secrets_input,
-        scrubber_out,
+        crate::runner::RunRequest {
+            force,
+            cli_params: &cli_params,
+            publish,
+            fail_on_warn,
+            assets,
+            target,
+            overrides,
+            secrets_input,
+            scrubber_out,
+        },
     )
 }
 
@@ -260,17 +262,16 @@ pub(super) fn run_registry_entry(
         reference: Some(prepared.reference.clone()),
         ..Default::default()
     };
-    let outcome = crate::runner::run_with_overrides(
+    let outcome = crate::runner::run_with_request(
         &dir,
         &DuckDbEngine,
         &state,
-        force,
-        &prepared.params,
-        false,
-        false,
-        crate::runner::AssetRunOptions::default(),
-        None,
-        overrides,
+        crate::runner::RunRequest {
+            force,
+            cli_params: &prepared.params,
+            overrides,
+            ..Default::default()
+        },
     );
     let named = writeln!(
         out,

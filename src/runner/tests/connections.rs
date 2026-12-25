@@ -207,6 +207,35 @@ fn a_sqlite_step_lands_in_the_catalogue_its_db_file_is_attached_as() {
     }
 }
 
+// A check on such a connection hands the session back to that same catalogue, where its
+// answer is read.
+#[test]
+fn a_sqlite_check_returns_to_the_catalogue_its_db_file_is_attached_as() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\ndb: main.duckdb\nconnections:\n  crm:\n    type: sqlite\n    \
+             path: crm.sqlite\nsteps:\n  - name: named\n    check: named.sql\n    \
+             risk: a customer has no name\n    connection: crm\n",
+        &[
+            ("named.sql", "SELECT * FROM customers\n"),
+            ("crm.sqlite", ""),
+        ],
+    );
+    let engine = MockEngine::new();
+    // The mock hands back no answer, so the check fails once its SQL has been recorded.
+    run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+    let calls = engine.calls.borrow();
+    let Some(MockCall::Sql { sql_content, .. }) =
+        calls.iter().find(|c| matches!(c, MockCall::Sql { .. }))
+    else {
+        panic!("no check ran: {calls:?}");
+    };
+    let there = sql_content.find("USE \"crm\";").expect(sql_content);
+    let back = sql_content.find("USE \"main_db\";").expect(sql_content);
+    assert!(there < back, "{sql_content}");
+}
+
 // A connection with the name DuckDB gives the Protocol's own database, in any case,
 // is refused before anything runs: `USE` could not tell the two apart.
 #[test]

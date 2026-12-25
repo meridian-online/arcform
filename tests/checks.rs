@@ -240,7 +240,9 @@ fn a_passing_check_records_success_and_no_rows() {
         WITH_CHECK,
         &[MAKES_T, ("checks/c.sql", "SELECT * FROM t WHERE n < 0;\n")],
     );
-    common::arc_run(dir.path());
+    let (code, stdout, stderr) = common::arc_run_raw(dir.path());
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(!stderr.contains("check 'c' found"), "{stderr}");
     let record = &records(dir.path())[0];
     assert_eq!(record["contract_version"], "b5/1");
     let check = &step(record, "c")["check"];
