@@ -261,7 +261,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 201] = [
+const MODULE_FILES: [&str; 205] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -509,10 +509,14 @@ const MODULE_FILES: [&str; 201] = [
     "protocol_tree.rs",
     "record.rs",
     "record/acquire_ddl_ops.rs",
+    "record/arguments.rs",
+    "record/column_ops.rs",
     "record/extension_ops.rs",
     "record/format_ops.rs",
+    "record/join_ops.rs",
     "record/model_ops.rs",
     "record/reader_ops.rs",
+    "record/row_ops.rs",
     "record/sink_ops.rs",
     "record/spatial_ops.rs",
     "record/table_ops.rs",
