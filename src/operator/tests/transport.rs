@@ -2092,14 +2092,18 @@ const CUT_SHORT: &str = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: c
 #[cfg(feature = "http-fetch")]
 #[test]
 fn a_failed_http_or_opendal_fetch_keeps_a_last_good_file_named_part() {
-    let (url, _requests) = answering(CUT_SHORT);
+    let (cut_short, _requests) = answering(CUT_SHORT);
+    let (missing, _requests) = answering(&reply("404 Not Found", ""));
     let dir = tempfile::tempdir().unwrap();
     let env = HashMap::new();
     let kept = dir.path().join("a.part");
-    for (op, with) in fetches_to(&url, "a.part")
-        .into_iter()
-        .filter(|(op, _)| op.name() != "dlt" && can_run(*op))
-    {
+    // `http_fetch` makes its unfinished file once an answer has come, and `opendal_fetch`
+    // before it asks. OpenDAL would resume a reply cut short for as long as bytes came.
+    let fetches = [
+        fetches_to(&cut_short, "a.part").swap_remove(0),
+        fetches_to(&missing, "a.part").swap_remove(1),
+    ];
+    for (op, with) in fetches.into_iter().filter(|(op, _)| can_run(*op)) {
         std::fs::write(&kept, "the last good copy").unwrap();
         assert!(
             op.run(&with, &test_ctx(dir.path(), &env)).is_err(),
