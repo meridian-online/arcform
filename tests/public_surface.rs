@@ -262,7 +262,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 206] = [
+const MODULE_FILES: [&str; 207] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -377,6 +377,9 @@ const MODULE_FILES: [&str; 206] = [
     // `datapackage_describe`, over the `finetype` command. Private to the crate: it exports
     // nothing.
     "operator/datapackage_describe.rs",
+    // `describe_write`, a table's dictionary and schema and the Protocol's lineage.
+    // Private to the crate: it exports nothing.
+    "operator/describe_write.rs",
     // Holds a describe step's descriptor to the Parquet it describes, as SQL. Private to
     // the crate: it exports nothing.
     "operator/descriptor_check.rs",
