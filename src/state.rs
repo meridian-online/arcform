@@ -45,7 +45,7 @@ pub struct StepState {
     /// What this step read from other steps in the manifest when it last succeeded: a file
     /// by its hash, a table by when the step that made it last ran. Each run compares it
     /// with what is there now, and a step that read the same is left fresh (see
-    /// [`crate::runner`]'s `upstream_input_hash`). Empty for a step that cannot skip, for a
+    /// [`crate::runner`]'s `upstream_inputs`). Empty for a step that cannot skip, for a
     /// failure, and for a row written before this column existed. A marker of the format
     /// comes first, then each input's value and one SHA-256 hex digest over them all; arc
     /// 0.3.0 wrote that digest alone.

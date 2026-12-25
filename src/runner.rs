@@ -3032,7 +3032,7 @@ fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
 ///   that is otherwise fresh is also kept in `propagated`, and the run skips it after
 ///   all if what it reads proves unchanged once its upstream has run (see
 ///   [`upstream_unchanged`])
-/// - What it reads from upstream is not what it last read (see [`upstream_input_hash`]),
+/// - What it reads from upstream is not what it last read (see [`upstream_inputs`]),
 ///   though the steps upstream are fresh: a run rebuilt it and stopped before this step.
 ///   Such a step is kept in `propagated` too
 ///
@@ -3231,11 +3231,10 @@ fn compute_staleness(
     // reaching it. The producer is then fresh, so nothing in Phase 2 would reach the
     // step. It keeps its reason, so like a step Phase 2 reaches it is `propagated` and
     // decided at its turn: a deleted file its producer writes again with the same bytes
-    // leaves it skipped. A row that is empty or in an earlier format is not compared, and a
-    // step above that was removed, renamed or moved and has not run since is not data that
-    // differs: running an unchanged `INSERT` for either would append its rows twice. Nor is
-    // an input that cannot be read now: a file its producer made that is gone makes the
-    // producer stale, and Phase 2 reaches this step from there.
+    // leaves it skipped. A row that is empty or in an earlier format is not compared: running
+    // an unchanged `INSERT` for it would append its rows twice. Nor is an input that cannot
+    // be read now: a file its producer made that is gone makes the producer stale, and
+    // Phase 2 reaches this step from there.
     for step in manifest.top_level_steps() {
         if stale.contains(&step.name) {
             continue;
@@ -3246,7 +3245,7 @@ fn compute_staleness(
         let Some(read) = UpstreamInputs::recorded(&prior.input_hash) else {
             continue;
         };
-        let now = upstream_input_hash(
+        let now = upstream_inputs(
             step,
             manifest.top_level_steps(),
             dir,
@@ -3254,10 +3253,8 @@ fn compute_staleness(
             asset_graph,
             all_produced,
         )?;
-        if now
-            .as_deref()
-            .and_then(UpstreamInputs::recorded)
-            .is_some_and(|now| read.missed(&now, &prior.last_run_at))
+        if let Some(now) = now
+            && missed_upstream(&read, &prior.last_run_at, &now, state)?
         {
             stale.insert(step.name.clone());
         }
@@ -5283,18 +5280,21 @@ fn produced_artifact_hash(
     Some(state::content_hash(buf.as_bytes()))
 }
 
-/// What an [`upstream_input_hash`] starts with, naming the entries it is made of. Change
+/// What an [`upstream_inputs`] starts with, naming the entries it is made of. Change
 /// it whenever those entries change, so that a row an earlier arc wrote is not read as
 /// upstream data having changed. arc 0.3.0 wrote the hash alone.
 const INPUT_HASH_FORMAT: &str = "v2:";
 
-/// What an [`upstream_input_hash`] holds after its format.
-#[derive(serde::Deserialize)]
+/// What a step reads from upstream, as [`upstream_inputs`] finds it.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct UpstreamInputs {
-    /// What each input held, leaving out the steps that run after the reader.
+    /// What each input holds, leaving out the steps that run after the reader.
     before: std::collections::BTreeMap<String, String>,
     /// The hash of every input, those steps included.
     all: String,
+    /// When the step behind each input in `before` last ran. Not recorded.
+    #[serde(skip)]
+    runs: std::collections::BTreeMap<String, String>,
 }
 
 impl UpstreamInputs {
@@ -5305,23 +5305,52 @@ impl UpstreamInputs {
             .and_then(|inputs| serde_json::from_str(inputs).ok())
     }
 
-    /// Whether `now` holds something the reader has not read, when it last ran at `read_at`:
-    /// an input that held something else then, or one it did not have whose step has run
-    /// since. A step above that was removed, renamed or moved and has not run says nothing.
-    fn missed(&self, now: &Self, read_at: &str) -> bool {
-        now.before
-            .iter()
-            .any(|(input, holds)| match self.before.get(input) {
-                Some(held) => holds != held,
-                None => {
-                    input.starts_with("ran\u{1f}") && holds != NEVER_RAN && holds.as_str() > read_at
-                }
-            })
+    /// The form [`StepState::input_hash`](crate::state::StepState::input_hash) keeps.
+    fn to_row(&self) -> String {
+        format!("{INPUT_HASH_FORMAT}{}", serde_json::json!(self))
     }
 }
 
-/// What an input compared by its step's last run holds when that step never ran.
+/// What starts the name of an input compared by its step's last run.
+const RAN: &str = "ran\u{1f}";
+/// What such an input holds when that step never ran.
 const NEVER_RAN: &str = "never";
+
+/// Whether upstream holds something `now` that a step did not read when it last ran, at
+/// `read_at`, and recorded `read`. An input in both is compared by what it holds. Editing
+/// the manifest can add an input, take one away or change how it is compared, and that alone
+/// is not data that differs: one in only `read` or only `now` counts when the step behind it
+/// has run since.
+fn missed_upstream(
+    read: &UpstreamInputs,
+    read_at: &str,
+    now: &UpstreamInputs,
+    state: &dyn StateBackend,
+) -> Result<bool> {
+    let changed = now
+        .before
+        .iter()
+        .any(|(input, holds)| match read.before.get(input) {
+            Some(held) => holds != held,
+            None => now
+                .runs
+                .get(input)
+                .is_some_and(|ran| ran != NEVER_RAN && ran.as_str() > read_at),
+        });
+    if changed {
+        return Ok(true);
+    }
+    for (input, held) in &read.before {
+        if !now.before.contains_key(input)
+            && let Some(name) = input.strip_prefix(RAN)
+            && let Some(row) = state.get_step_state(name)?
+            && row.last_run_at != *held
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 /// A fingerprint of what `step` reads from upstream, recorded when the step succeeds
 /// and compared by [`upstream_unchanged`] once the steps upstream of it have run again.
@@ -5348,21 +5377,21 @@ const NEVER_RAN: &str = "never";
 /// It holds these twice, as [`UpstreamInputs`]. `before` leaves out the steps that run
 /// after this one. Such a step may write a table this one reads, after it reads it, so this
 /// step always looks out of date once it has run, though no run was interrupted: every run's
-/// comparison in [`compute_staleness`] uses `before`, input by input. `all` counts them,
+/// comparison in [`compute_staleness`] uses `before` ([`missed_upstream`]). `all` counts them,
 /// since what they wrote to a table kept from run to run is new to this step in the next:
 /// [`upstream_unchanged`], asked when a step upstream is stale, uses it. It is the hash arc
 /// 0.3.0 wrote.
 ///
 /// `None` when a hashed asset cannot be read or has an ambiguous spelling: an absence
 /// is never evidence of sameness, so nothing unreadable can certify a skip.
-fn upstream_input_hash(
+fn upstream_inputs(
     step: &crate::manifest::Step,
     steps: &[crate::manifest::Step],
     dir: &Path,
     state: &dyn StateBackend,
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
-) -> Result<Option<String>> {
+) -> Result<Option<UpstreamInputs>> {
     let Some(assets) = asset_graph.steps.get(&step.name) else {
         return Ok(None);
     };
@@ -5373,6 +5402,7 @@ fn upstream_input_hash(
     };
     let home = process_home_dir();
     let mut entries: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut runs: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for read in &assets.reads {
         if !all_produced.contains(read.as_str()) {
             continue;
@@ -5406,7 +5436,9 @@ fn upstream_input_hash(
                 );
                 match digest {
                     Some(digest) => {
-                        entries.insert(format!("read\u{1f}{read}"), digest);
+                        let key = format!("read\u{1f}{read}");
+                        runs.insert(key.clone(), last_run(producer_name)?);
+                        entries.insert(key, digest);
                     }
                     None if producer_step.is_some_and(|s| s.command.is_some()) => {
                         entries.insert(
@@ -5490,10 +5522,15 @@ fn upstream_input_hash(
         .map(|(key, value)| format!("{key}\u{1f}{value}\n"))
         .collect();
     entries.retain(|key, _| !later.contains(key));
-    Ok(Some(format!(
-        "{INPUT_HASH_FORMAT}{}",
-        serde_json::json!({ "before": entries, "all": state::content_hash(all.as_bytes()) })
-    )))
+    for (key, value) in &entries {
+        // What the rest hold is when their step last ran.
+        runs.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    Ok(Some(UpstreamInputs {
+        before: entries,
+        all: state::content_hash(all.as_bytes()),
+        runs,
+    }))
 }
 
 /// Whether a step that is stale only because a step upstream of it is can stay skipped:
@@ -5504,11 +5541,11 @@ fn upstream_input_hash(
 /// remote catalogue, a command with no preconditions) and rewrite their output with the
 /// same bytes. A step is held to what it reads, not to whether its upstream ran:
 ///
-/// - its recorded [`StepState::input_hash`](crate::state::StepState::input_hash) must
-///   be present and equal to [`upstream_input_hash`] now. An empty one (a step that last
-///   ran before this was recorded) never matches. One arc 0.3.0 wrote, a hash with no
-///   [`INPUT_HASH_FORMAT`], is compared with [`UpstreamInputs::all`].
-///   Comparing against what this step
+/// - [`UpstreamInputs::all`] in its recorded
+///   [`StepState::input_hash`](crate::state::StepState::input_hash) must equal the one
+///   [`upstream_inputs`] gives now. An empty row (a step that last ran before this was
+///   recorded) never matches. arc 0.3.0 wrote that hash alone, with no
+///   [`INPUT_HASH_FORMAT`]. Comparing against what this step
 ///   read, rather than against the upstream step's previous output, keeps a run that
 ///   stopped between the two from leaving it skipped on data it never read.
 /// - its [`produced_artifact_hash`] must still equal the one recorded, checked again
@@ -5543,13 +5580,10 @@ fn upstream_unchanged(
     if capture_staleness(step, steps, dir, state)?.is_some() {
         return Ok(false);
     }
+    let read = UpstreamInputs::recorded(&prior.input_hash).map_or(prior.input_hash, |r| r.all);
     Ok(
-        upstream_input_hash(step, steps, dir, state, asset_graph, all_produced)?.is_some_and(
-            |now| {
-                now == prior.input_hash
-                    || UpstreamInputs::recorded(&now).is_some_and(|now| now.all == prior.input_hash)
-            },
-        ),
+        upstream_inputs(step, steps, dir, state, asset_graph, all_produced)?
+            .is_some_and(|now| now.all == read),
     )
 }
 
