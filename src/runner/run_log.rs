@@ -1,7 +1,6 @@
 //! The text of a failure in the run log, and the copy of the run log published beside a
 //! snapshot.
 
-#[cfg(feature = "http-fetch")]
 use std::path::Path;
 #[cfg(feature = "http-fetch")]
 use std::time::Duration;
@@ -179,6 +178,160 @@ pub(super) fn correct_published_run_log(
     }
 }
 
+/// Whether any sensitive secret value survives in any string or object key of `value`.
+fn holds_secret(value: &serde_json::Value, secrets: &[&str]) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => secrets.iter().any(|v| s.contains(v)),
+        Value::Array(items) => items.iter().any(|i| holds_secret(i, secrets)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| secrets.iter().any(|s| k.contains(s)) || holds_secret(v, secrets)),
+        _ => false,
+    }
+}
+
+/// The Protocol directory's path prefixes (raw and canonicalised), trimmed of trailing
+/// slashes, longest-first and deduplicated, for rewriting to `.` in published JSON.
+fn dir_prefixes(dir: &Path) -> Vec<String> {
+    let mut prefixes = vec![dir.display().to_string()];
+    if let Ok(canonical) = dir.canonicalize() {
+        prefixes.push(canonical.display().to_string());
+    }
+    // Without a trailing `/`, so `<dir>/…` is found however the directory was given.
+    for p in &mut prefixes {
+        while p.len() > 1 && p.ends_with('/') {
+            p.pop();
+        }
+    }
+    prefixes.retain(|p| p.len() > 1);
+    prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    prefixes.dedup();
+    prefixes
+}
+
+/// The home directory's path prefixes (raw `$HOME` / `%USERPROFILE%` and, when it differs,
+/// its canonical path), trimmed of trailing separators and non-empty.
+fn home_prefixes() -> Vec<String> {
+    let Some(raw) = super::process_home_dir() else {
+        return Vec::new();
+    };
+    let mut homes = Vec::new();
+    let trimmed = raw.trim_end_matches(std::path::is_separator).to_string();
+    if !trimmed.is_empty() {
+        homes.push(trimmed);
+    }
+    if let Ok(canonical) = Path::new(&raw).canonicalize() {
+        let canonical = canonical.display().to_string();
+        let trimmed = canonical
+            .trim_end_matches(std::path::is_separator)
+            .to_string();
+        if !trimmed.is_empty() {
+            homes.push(trimmed);
+        }
+    }
+    homes.sort_by_key(|h| std::cmp::Reverse(h.len()));
+    homes.dedup();
+    homes
+}
+
+fn rewrite_prefixes(s: &str, prefixes: &[String]) -> String {
+    let mut out = s.to_string();
+    for prefix in prefixes {
+        if out == *prefix {
+            return ".".to_string();
+        }
+        out = out.replace(&format!("{prefix}/"), "./");
+    }
+    out
+}
+
+/// Rewrite the Protocol directory's prefixes to `.` in every string and object key of
+/// `value`, and set `leaked` if any key or string still names the home directory or a path
+/// under it.
+fn walk_public_paths(
+    value: &mut serde_json::Value,
+    prefixes: &[String],
+    homes: &[String],
+    leaked: &mut bool,
+) {
+    use serde_json::Value;
+    // Anywhere in the string, a home path inside SQL text, an argument or an
+    // error message is published as surely as one standing alone. A match must
+    // end the path component: `/home/alices` is not under `/home/alice`, and
+    // nor is `/home/alice.config` or `/home/alice..x`, but `/home/alice.` or
+    // `/home/alice...` ending a sentence is.
+    let path_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    let under_home = |s: &str| {
+        homes.iter().any(|h| {
+            s.match_indices(h.as_str()).any(|(at, _)| {
+                let mut rest = s[at + h.len()..].chars();
+                match rest.next() {
+                    None => true,
+                    Some(c) if std::path::is_separator(c) => true,
+                    // A run of dots is punctuation unless a name follows it.
+                    Some('.') => rest.find(|c| *c != '.').is_none_or(|c| !path_char(c)),
+                    Some(c) => !path_char(c),
+                }
+            })
+        })
+    };
+    match value {
+        Value::String(s) => {
+            *s = rewrite_prefixes(s, prefixes);
+            *leaked |= under_home(s);
+        }
+        Value::Array(items) => {
+            for item in items {
+                walk_public_paths(item, prefixes, homes, leaked);
+            }
+        }
+        Value::Object(map) => {
+            let entries = std::mem::take(map);
+            for (key, mut item) in entries {
+                let key = rewrite_prefixes(&key, prefixes);
+                *leaked |= under_home(&key);
+                walk_public_paths(&mut item, prefixes, homes, leaked);
+                map.insert(key, item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The `notify:` webhook's payload as it is posted off the machine: refused if any secret
+/// value survives in it, with the Protocol directory rewritten to `.` and refused outright
+/// if any key or string still names the home directory or a path under it. The local run
+/// log keeps its paths.
+pub(super) fn public_notify_payload(
+    mut payload: serde_json::Value,
+    dir: &Path,
+    secrets: &[String],
+) -> std::result::Result<Vec<u8>, String> {
+    use crate::engine::MIN_HEURISTIC_SECRET_LEN as MIN_SECRET_LEN;
+
+    let secrets: Vec<&str> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|v| v.len() >= MIN_SECRET_LEN)
+        .collect();
+    if holds_secret(&payload, &secrets) {
+        return Err(
+            "a credential value appears in the payload, so the webhook was not sent".into(),
+        );
+    }
+    let prefixes = dir_prefixes(dir);
+    let homes = home_prefixes();
+    let mut leaked = false;
+    walk_public_paths(&mut payload, &prefixes, &homes, &mut leaked);
+    if leaked {
+        return Err(
+            "the payload names a path under the home directory, so the webhook was not sent".into(),
+        );
+    }
+    serde_json::to_vec(&payload).map_err(|e| format!("the payload could not be written: {e}"))
+}
+
 /// The run log as it is published beside a snapshot, in a public bucket: the
 /// Protocol directory, which the record names absolutely, rewritten to `.` in every
 /// key and string, and refused outright if any key or string still names the home
@@ -228,96 +381,11 @@ pub(super) fn public_record(
             _ => {}
         }
     }
-    fn holds(value: &serde_json::Value, secrets: &[&str]) -> bool {
-        use serde_json::Value;
-        match value {
-            Value::String(s) => secrets.iter().any(|v| s.contains(v)),
-            Value::Array(items) => items.iter().any(|i| holds(i, secrets)),
-            Value::Object(map) => map
-                .iter()
-                .any(|(k, v)| secrets.iter().any(|s| k.contains(s)) || holds(v, secrets)),
-            _ => false,
-        }
-    }
-
-    fn rewrite(s: &str, prefixes: &[String]) -> String {
-        let mut out = s.to_string();
-        for prefix in prefixes {
-            if out == *prefix {
-                return ".".to_string();
-            }
-            out = out.replace(&format!("{prefix}/"), "./");
-        }
-        out
-    }
-    fn walk(
-        value: &mut serde_json::Value,
-        prefixes: &[String],
-        home: Option<&str>,
-        leaked: &mut bool,
-    ) {
-        use serde_json::Value;
-        // Anywhere in the string, a home path inside SQL text, an argument or an
-        // error message is published as surely as one standing alone. A match must
-        // end the path component: `/home/alices` is not under `/home/alice`, and
-        // nor is `/home/alice.config` or `/home/alice..x`, but `/home/alice.` or
-        // `/home/alice...` ending a sentence is.
-        let path_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
-        let under_home = |s: &str| {
-            home.is_some_and(|h| {
-                s.match_indices(h).any(|(at, _)| {
-                    let mut rest = s[at + h.len()..].chars();
-                    match rest.next() {
-                        None | Some('/') => true,
-                        // A run of dots is punctuation unless a name follows it.
-                        Some('.') => rest.find(|c| *c != '.').is_none_or(|c| !path_char(c)),
-                        Some(c) => !path_char(c),
-                    }
-                })
-            })
-        };
-        match value {
-            Value::String(s) => {
-                *s = rewrite(s, prefixes);
-                *leaked |= under_home(s);
-            }
-            Value::Array(items) => {
-                for item in items {
-                    walk(item, prefixes, home, leaked);
-                }
-            }
-            Value::Object(map) => {
-                let entries = std::mem::take(map);
-                for (key, mut item) in entries {
-                    let key = rewrite(&key, prefixes);
-                    *leaked |= under_home(&key);
-                    walk(&mut item, prefixes, home, leaked);
-                    map.insert(key, item);
-                }
-            }
-            _ => {}
-        }
-    }
 
     let mut record: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("the record is not JSON: {e}"))?;
-    let mut prefixes = vec![dir.display().to_string()];
-    if let Ok(canonical) = dir.canonicalize() {
-        prefixes.push(canonical.display().to_string());
-    }
-    // Without a trailing `/`, so `<dir>/…` is found however the directory was given.
-    for p in &mut prefixes {
-        while p.len() > 1 && p.ends_with('/') {
-            p.pop();
-        }
-    }
-    prefixes.retain(|p| p.len() > 1);
-    prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
-    prefixes.dedup();
-    let home = std::env::var("HOME")
-        .ok()
-        .map(|h| h.trim_end_matches('/').to_string())
-        .filter(|h| !h.is_empty());
+    let prefixes = dir_prefixes(dir);
+    let homes = home_prefixes();
     scrub(&mut record);
     // With `check_samples: false` no sample row leaves the machine; the column
     // names stay, so a reader still sees what the check selected. A check's error is
@@ -373,7 +441,7 @@ pub(super) fn public_record(
         .map(String::as_str)
         .filter(|v| v.len() >= MIN_SECRET_LEN)
         .collect();
-    if holds(&record, &secrets) {
+    if holds_secret(&record, &secrets) {
         return Err(
             "a credential value appears in the record, and the bucket is public; \
              not uploading it"
@@ -384,12 +452,7 @@ pub(super) fn public_record(
     // point at the setting to change.
     let mut connection_leaked = false;
     if let Some(connections) = record.pointer_mut("/run/engine/connections") {
-        walk(
-            connections,
-            &prefixes,
-            home.as_deref(),
-            &mut connection_leaked,
-        );
+        walk_public_paths(connections, &prefixes, &homes, &mut connection_leaked);
     }
     if connection_leaked {
         return Err(
@@ -400,7 +463,7 @@ pub(super) fn public_record(
         );
     }
     let mut leaked = false;
-    walk(&mut record, &prefixes, home.as_deref(), &mut leaked);
+    walk_public_paths(&mut record, &prefixes, &homes, &mut leaked);
     if leaked {
         return Err(
             "the record names a path under the home directory, and the bucket is public; \
@@ -409,4 +472,111 @@ pub(super) fn public_record(
         );
     }
     serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_payload(risk: &str) -> serde_json::Value {
+        serde_json::json!({
+            "version": "v1",
+            "run_id": "20261226-080000-abcdef01",
+            "protocol": "hierarchy",
+            "outcome": "partial",
+            "checks": { "passed": 0, "warned": 0, "failed": 1 },
+            "failed_checks": [
+                {
+                    "name": "parents",
+                    "severity": "error",
+                    "risk": risk,
+                    "rows_returned": 1
+                }
+            ],
+            "log": null
+        })
+    }
+
+    #[test]
+    fn public_notify_payload_refuses_home_path_and_keeps_sibling_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = super::super::process_home_dir()
+            .unwrap()
+            .trim_end_matches(std::path::is_separator)
+            .to_string();
+
+        // Path under home directory, bare home, and sentence-ending home are refused
+        // without repeating the home path in the error.
+        for bad in [
+            format!("missing file {home}/elsewhere/source.csv"),
+            format!("ran in {home}"),
+            format!("ran in {home}."),
+            format!("ran in {home}..."),
+        ] {
+            let err = public_notify_payload(sample_payload(&bad), dir.path(), &[]).unwrap_err();
+            assert!(err.contains("home directory"), "{bad}: {err}");
+            assert!(!err.contains(&home), "{bad}: {err}");
+        }
+
+        // Sibling names that only share the home path as a string prefix are allowed.
+        for ok in [
+            format!("see {home}es/source.csv"),
+            format!("see {home}.config/x"),
+            format!("see {home}..x"),
+        ] {
+            let bytes = public_notify_payload(sample_payload(&ok), dir.path(), &[]).unwrap();
+            let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(parsed["failed_checks"][0]["risk"], ok);
+        }
+    }
+
+    #[test]
+    fn public_notify_payload_rewrites_protocol_dir_to_dot() {
+        let dir = tempfile::tempdir().unwrap();
+        let shown = dir.path().display().to_string();
+        let canonical = dir.path().canonicalize().unwrap().display().to_string();
+
+        let bytes = public_notify_payload(
+            sample_payload(&format!("broken rows in {shown}/data/codes.csv")),
+            dir.path(),
+            &[],
+        )
+        .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains(&shown), "{text}");
+        assert!(!text.contains(&canonical), "{text}");
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            parsed["failed_checks"][0]["risk"],
+            "broken rows in ./data/codes.csv"
+        );
+    }
+
+    #[test]
+    fn public_notify_payload_refuses_surviving_secret_and_ignores_short_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "super-secret-token-9876".to_string();
+
+        // A surviving secret in any field (such as protocol name or risk) refuses delivery
+        // without echoing the secret.
+        let mut with_secret_protocol = sample_payload("an orphaned code");
+        with_secret_protocol["protocol"] = serde_json::json!(format!("proto-{secret}"));
+        let err = public_notify_payload(
+            with_secret_protocol,
+            dir.path(),
+            std::slice::from_ref(&secret),
+        )
+        .unwrap_err();
+        assert!(err.contains("credential"), "{err}");
+        assert!(!err.contains(&secret), "{err}");
+
+        // Values shorter than MIN_HEURISTIC_SECRET_LEN do not falsely trip the guard.
+        let short = "v1".to_string();
+        public_notify_payload(
+            sample_payload("an orphaned code"),
+            dir.path(),
+            std::slice::from_ref(&short),
+        )
+        .unwrap();
+    }
 }

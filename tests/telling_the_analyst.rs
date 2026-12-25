@@ -9,9 +9,11 @@
 use crate::common;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const RISK: &str = "an orphaned code publishes a broken hierarchy";
@@ -134,6 +136,76 @@ fn receiver(codes: Vec<Option<u16>>) -> (String, std::thread::JoinHandle<Vec<Rec
         received
     });
     (url, handle)
+}
+
+/// A receiver that answers 200 to every request until [`OpenReceiver::finish`] stops it,
+/// handing back every request it actually read. Unlike `receiver`, it neither blocks when
+/// nothing is posted nor drops the socket before `arc` runs, so a test asserting nothing
+/// was sent catches a stray post by reading its body.
+struct OpenReceiver {
+    url: String,
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: std::thread::JoinHandle<Vec<Received>>,
+}
+
+impl OpenReceiver {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/hooks/never-print-this-path");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            loop {
+                let (stream, _) = listener.accept().unwrap();
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut reader = BufReader::new(stream);
+                let mut headers = Vec::new();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        let (name, value) = (name.trim().to_lowercase(), value.trim().to_string());
+                        if name == "content-length" {
+                            length = value.parse().unwrap();
+                        }
+                        headers.push((name, value));
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                received.push(Received { headers, body });
+                let mut stream = reader.into_inner();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+            received
+        });
+        OpenReceiver {
+            url,
+            addr,
+            stop,
+            handle,
+        }
+    }
+
+    fn finish(self) -> Vec<Received> {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        self.handle.join().unwrap()
+    }
 }
 
 fn assert_never_names(url: &str, texts: &[&str]) {
@@ -640,6 +712,122 @@ fn a_failed_on_init_respects_notify_on_and_records_undelivered_webhook() {
     );
     assert!(
         stderr.contains("warning: the notify webhook was not delivered: the receiver answered 500"),
+        "{stderr}"
+    );
+    assert_never_names(&url, &[&stdout, &stderr, &text]);
+}
+
+#[test]
+fn a_webhook_never_carries_the_home_directory_path() {
+    let home = std::env::var("HOME")
+        .unwrap()
+        .trim_end_matches('/')
+        .to_string();
+    let home_risk = format!("broken rows from {home}/elsewhere/source.csv");
+    let home_risk_yaml = serde_json::to_string(&home_risk).unwrap();
+
+    // 1. A failing check whose risk names a path under the home directory: nothing is
+    //    posted, the local record keeps the check's risk and records the undelivered
+    //    webhook, stderr warns, and the run keeps the check's exit code.
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = format!(
+        "name: hierarchy\ndb: build/h.duckdb\nnotify:\n  webhook: ARC_NOTIFY_URL\nsteps:\n  - name: load\n    sql: models/load.sql\n  - name: parents\n    check: checks/parents.sql\n    risk: {home_risk_yaml}\n    severity: error\n"
+    );
+    std::fs::write(dir.path().join("arcform.yaml"), manifest).unwrap();
+    for (path, sql) in [
+        (
+            "models/load.sql",
+            "CREATE OR REPLACE TABLE codes AS SELECT '11-1' AS code;\n",
+        ),
+        ("checks/parents.sql", "SELECT code FROM codes;\n"),
+    ] {
+        let full = dir.path().join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, sql).unwrap();
+    }
+
+    let recv = OpenReceiver::start();
+    let url = recv.url.clone();
+    let (code, stdout, stderr) = arc(dir.path(), &["run"], &[("ARC_NOTIFY_URL", &url)]);
+    let received = recv.finish();
+
+    assert!(
+        received.is_empty(),
+        "the webhook posted a body carrying the home path: {:?}",
+        received
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(code, Some(2), "{stdout}\n{stderr}");
+    let (record, text) = read_record(dir.path());
+    assert_eq!(
+        record["steps"][1]["check"]["risk"], home_risk,
+        "local record must keep the check's risk:\n{text}"
+    );
+    let notify = &record["run"]["notify"];
+    assert_eq!(notify["delivered"], false, "{notify}");
+    assert_eq!(notify["attempts"], 0, "{notify}");
+    assert!(notify.get("status").is_none(), "{notify}");
+    let err = notify["error"].as_str().expect("undelivered notify error");
+    assert!(err.contains("home directory"), "{err}");
+    assert!(
+        !err.contains(&home),
+        "notify error must not quote HOME: {err}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "warning: the notify webhook was not delivered: {err}"
+        )),
+        "{stderr}"
+    );
+    assert_never_names(&url, &[&stdout, &stderr, &text]);
+
+    // 2. A warning check with the same risk leaves the run green (exit 0) while still
+    //    refusing the webhook with a warning and keeping the local record.
+    let warn_dir = tempfile::tempdir().unwrap();
+    let warn_manifest = format!(
+        "name: hierarchy\ndb: build/h.duckdb\nnotify:\n  webhook: ARC_NOTIFY_URL\nsteps:\n  - name: load\n    sql: models/load.sql\n  - name: parents\n    check: checks/parents.sql\n    risk: {home_risk_yaml}\n    severity: warn\n"
+    );
+    std::fs::write(warn_dir.path().join("arcform.yaml"), warn_manifest).unwrap();
+    for (path, sql) in [
+        (
+            "models/load.sql",
+            "CREATE OR REPLACE TABLE codes AS SELECT '11-1' AS code;\n",
+        ),
+        ("checks/parents.sql", "SELECT code FROM codes;\n"),
+    ] {
+        let full = warn_dir.path().join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, sql).unwrap();
+    }
+
+    let recv = OpenReceiver::start();
+    let url = recv.url.clone();
+    let (code, stdout, stderr) = arc(warn_dir.path(), &["run"], &[("ARC_NOTIFY_URL", &url)]);
+    let received = recv.finish();
+
+    assert!(
+        received.is_empty(),
+        "the webhook posted a body carrying the home path: {:?}",
+        received
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    let (record, text) = read_record(warn_dir.path());
+    assert_eq!(record["run"]["outcome"], "success");
+    assert_eq!(record["steps"][1]["check"]["risk"], home_risk);
+    assert_eq!(record["run"]["notify"]["delivered"], false);
+    assert_eq!(record["run"]["notify"]["attempts"], 0);
+    let err = record["run"]["notify"]["error"].as_str().unwrap();
+    assert!(err.contains("home directory"), "{err}");
+    assert!(!err.contains(&home), "{err}");
+    assert!(
+        stderr.contains(&format!(
+            "warning: the notify webhook was not delivered: {err}"
+        )),
         "{stderr}"
     );
     assert_never_names(&url, &[&stdout, &stderr, &text]);
