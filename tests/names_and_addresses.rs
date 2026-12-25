@@ -463,6 +463,28 @@ fn reconcile_says_which_column_it_could_not_read_and_asks_the_service_nothing() 
     assert!(service.asked.lock().unwrap().is_empty());
 }
 
+/// A step that cannot write its table says which operator failed, and which table.
+#[test]
+fn a_step_that_cannot_write_its_table_names_its_operator() {
+    let service = Service::start(|_, queries| (200, vec![], known(queries)));
+    let seed = format!("{BANKS}\nCREATE OR REPLACE VIEW matched AS SELECT 1 AS id;");
+    let standardise = "  - name: names\n    op: standardise_contact@1\n    with:\n      \
+                       input: banks\n      output: matched\n      name_column: bank\n";
+    for (operator, step) in [
+        ("reconcile", service.step("")),
+        ("standardise_contact", standardise.to_string()),
+    ] {
+        let dir = protocol(&seed, &step);
+        let out = arc(dir.path(), &["run"], &[]);
+        assert!(!out.status.success());
+        assert!(
+            said(&out).contains(&format!("{operator}: write output table 'matched'")),
+            "{}",
+            said(&out)
+        );
+    }
+}
+
 /// `arc test` loads the matches and the candidates from files, and asks no service.
 #[test]
 fn a_protocol_that_matches_names_is_tested_from_fixtures_without_its_service() {
