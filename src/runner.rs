@@ -4396,64 +4396,38 @@ pub(crate) fn check_secrets(
     )
 }
 
-/// Strip `--` line comments and `/* ... */` block comments from SQL while keeping single-
-/// and double-quoted literals intact, so a comment naming `ARC_PARAM_*` does not make a
-/// step depend on that parameter.
-fn strip_sql_comments(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' | b'"' => {
-                let quote = bytes[i];
-                out.push(quote);
-                i += 1;
-                while i < bytes.len() {
-                    out.push(bytes[i]);
-                    if bytes[i] == quote {
-                        i += 1;
-                        if i < bytes.len() && bytes[i] == quote {
-                            out.push(bytes[i]);
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                out.push(b' ');
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                let mut depth = 1usize;
-                i += 2;
-                while i < bytes.len() && depth > 0 {
-                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                out.push(b' ');
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
+/// The text of a SQL file outside its comments, as DuckDB's command line reads the file, so a
+/// comment naming `ARC_PARAM_*` does not make a step depend on that parameter.
+///
+/// Each batch of SQL is read alone, so a quote left open on a line DuckDB does not read as
+/// SQL hides nothing in the SQL after it. A dot command, such as `.shell`, can use a
+/// parameter too, so each is kept as it is.
+fn sql_file_outside_comments(file: &[u8]) -> String {
+    let (batches, commands) = crate::engine::cli_batches_and_commands(file);
+    let mut out = Vec::new();
+    for batch in &batches {
+        out.extend(strip_sql_comments(&batch.text));
+        out.push(b'\n');
+    }
+    for command in &commands {
+        out.extend_from_slice(command);
+        out.push(b'\n');
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// One batch of SQL with each comment replaced by a space, and strings and names kept whole,
+/// so a comment marker inside a string hides nothing after it.
+fn strip_sql_comments(batch: &[u8]) -> Vec<u8> {
+    let sql = crate::engine::strip_unicode_spaces(batch);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < sql.len() {
+        let (end, comment) = crate::introspect::next_piece(&sql, i);
+        out.extend_from_slice(if comment { b" " } else { &sql[i..end] });
+        i = end;
+    }
+    out
 }
 
 /// Whether `haystack` contains `needle` bounded on both sides by non-identifier ASCII
@@ -4513,7 +4487,7 @@ fn step_env_texts(step: &crate::manifest::Step, dir: &Path) -> Option<Vec<String
     let mut texts: Vec<String> = Vec::new();
     if let Some(sql) = step.sql_file() {
         let bytes = std::fs::read(dir.join(sql)).ok()?;
-        texts.push(strip_sql_comments(&String::from_utf8_lossy(&bytes)));
+        texts.push(sql_file_outside_comments(&bytes));
     } else if let Some(cmd) = &step.command {
         texts.push(cmd.clone());
     } else if let Some(op) = &step.op

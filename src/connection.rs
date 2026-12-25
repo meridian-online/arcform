@@ -22,7 +22,8 @@ mod passthrough;
 mod prelude;
 
 pub(crate) use passthrough::{
-    extract_passthrough_query, query_writes, render_check_passthrough_expr, render_passthrough_sql,
+    ByteOffsets, extract_passthrough_query, query_writes, render_check_passthrough_expr,
+    render_passthrough_sql,
 };
 pub(crate) use prelude::resolved_step_connection;
 pub use prelude::{
