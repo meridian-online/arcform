@@ -399,7 +399,7 @@ fn body_calls_dynamic_sql(sql: &str) -> bool {
         match bytes[i] {
             quote @ (b'"' | b'`') => {
                 let ident = unquote_ident(&sql[i..end], quote);
-                if is_dynamic_fn(&ident) && next_non_ws_is(bytes, end, b'(') {
+                if is_dynamic_fn(&ident) && next_non_trivia_is(bytes, end, b'(') {
                     return true;
                 }
             }
@@ -410,7 +410,7 @@ fn body_calls_dynamic_sql(sql: &str) -> bool {
                     end - i >= 2 && bytes[i].eq_ignore_ascii_case(&b'e') && bytes[i + 1] == b'\'';
                 if !is_escape_str {
                     let ident = &sql[i..end];
-                    if is_dynamic_fn(ident) && next_non_ws_is(bytes, end, b'(') {
+                    if is_dynamic_fn(ident) && next_non_trivia_is(bytes, end, b'(') {
                         return true;
                     }
                 }
@@ -426,11 +426,21 @@ fn is_dynamic_fn(ident: &str) -> bool {
     ident.eq_ignore_ascii_case("query") || ident.eq_ignore_ascii_case("json_execute_serialized_sql")
 }
 
-fn next_non_ws_is(bytes: &[u8], mut i: usize, target: u8) -> bool {
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
+fn next_non_trivia_is(bytes: &[u8], mut i: usize, target: u8) -> bool {
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return false;
+        }
+        let (end, is_comment) = next_piece(bytes, i);
+        if is_comment {
+            i = end;
+            continue;
+        }
+        return bytes[i] == target;
     }
-    bytes.get(i) == Some(&target)
 }
 
 /// Every identifier-like word in `sql`, lowercased, across both code and string literals,
@@ -927,40 +937,54 @@ mod tests {
         let names = all_connection_names(&manifest);
         let defs = Definitions::default();
 
-        // DuckDB-executed connection step calling `query(...)` falls back to `Needs::All`.
+        // DuckDB-executed connection step calling `query(...)` (including with comments
+        // between the function name and `(`) falls back to `Needs::All`.
         let dyn_step = &manifest.top_level_steps()[0];
-        let dyn_sql = "SELECT * FROM query('SELECT * FROM ' || 'oth' || 'er.t')";
-        let dyn_parsed =
-            crate::asset::read_step_sql(&manifest, dyn_step, dyn_sql, None, &catalog).unwrap();
-        assert_eq!(
-            step_needs(
-                &manifest,
-                dyn_step,
-                dyn_sql,
-                Some(&dyn_parsed),
-                &names,
-                &defs
-            ),
-            Needs::All
-        );
+        for dyn_sql in [
+            "SELECT * FROM query('SELECT * FROM ' || 'oth' || 'er.t')",
+            "SELECT * FROM query /* dynamic */ ('SELECT * FROM ' || 'oth' || 'er.t')",
+            "SELECT * FROM query -- dynamic\n('SELECT * FROM ' || 'oth' || 'er.t')",
+        ] {
+            let dyn_parsed =
+                crate::asset::read_step_sql(&manifest, dyn_step, dyn_sql, None, &catalog).unwrap();
+            assert_eq!(
+                step_needs(
+                    &manifest,
+                    dyn_step,
+                    dyn_sql,
+                    Some(&dyn_parsed),
+                    &names,
+                    &defs
+                ),
+                Needs::All,
+                "{dyn_sql}"
+            );
+        }
 
         // Plain DuckDB-executed connection step attaches only its own connection, even
-        // when a SQL comment mentions `query(...)`.
+        // when a SQL comment mentions `query(...)` or `query` is a column name at EOF.
         let plain_step = &manifest.top_level_steps()[1];
-        let plain_sql = "-- query('other.t')\nSELECT * FROM customers";
-        let plain_parsed =
-            crate::asset::read_step_sql(&manifest, plain_step, plain_sql, None, &catalog).unwrap();
-        assert_eq!(
-            step_needs(
-                &manifest,
-                plain_step,
-                plain_sql,
-                Some(&plain_parsed),
-                &names,
-                &defs,
-            ),
-            Needs::Only(set(&["up"]))
-        );
+        for plain_sql in [
+            "-- query('other.t')\nSELECT * FROM customers",
+            "SELECT query",
+            "SELECT query FROM customers",
+        ] {
+            let plain_parsed =
+                crate::asset::read_step_sql(&manifest, plain_step, plain_sql, None, &catalog)
+                    .unwrap();
+            assert_eq!(
+                step_needs(
+                    &manifest,
+                    plain_step,
+                    plain_sql,
+                    Some(&plain_parsed),
+                    &names,
+                    &defs,
+                ),
+                Needs::Only(set(&["up"])),
+                "{plain_sql}"
+            );
+        }
 
         // Remote server passthrough attaches only its own connection even if its SQL mentions
         // `query(...)` or another connection's name.
@@ -987,17 +1011,22 @@ mod tests {
         let names = set(&["up", "down"]);
         let mut defs = Definitions::default();
         defs.record_sql(
-            "CREATE VIEW \"MyView\" AS -- query('down.t')\nSELECT * FROM up.t;\n\
-             CREATE VIEW v_dyn AS SELECT * FROM \"query\"('SELECT 1');\n",
+            "CREATE VIEW \"MyView\" AS -- query('down.t')\nSELECT \"col\", \"query\" FROM up.t;\n\
+             CREATE VIEW v_dyn AS SELECT * FROM \"query\"('SELECT 1');\n\
+             CREATE VIEW v_block AS SELECT * FROM query /* dyn */ ('SELECT 1');\n\
+             CREATE VIEW v_line AS SELECT * FROM query -- dyn\n('SELECT 1');\n",
             &names,
         );
         assert_eq!(
             needed("SELECT * FROM myview;", None, &names, &defs),
             Needs::Only(set(&["up"]))
         );
-        assert_eq!(
-            needed("SELECT * FROM v_dyn;", None, &names, &defs),
-            Needs::All
-        );
+        for view in ["v_dyn", "v_block", "v_line"] {
+            assert_eq!(
+                needed(&format!("SELECT * FROM {view};"), None, &names, &defs),
+                Needs::All,
+                "{view}"
+            );
+        }
     }
 }
