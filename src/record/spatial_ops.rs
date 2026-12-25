@@ -949,9 +949,10 @@ fn overlay_geometry_sql(recording: &Recording) -> String {
     let h = column_or(arguments, "other_geometry", recording.text("geometry"));
     let prefix = join_prefix(arguments.get("prefix"), other);
 
+    // Rows are joined back by number, so each table is numbered once.
     let rows = format!(
-        "__arc_left AS (SELECT *, row_number() OVER () AS __arc_row FROM {t}),\n     \
-         __arc_right AS (SELECT *, row_number() OVER () AS __arc_row FROM {o})"
+        "__arc_left AS MATERIALIZED (SELECT *, row_number() OVER () AS __arc_row FROM {t}),\n     \
+         __arc_right AS MATERIALIZED (SELECT *, row_number() OVER () AS __arc_row FROM {o})"
     );
     // Every shape of one table with the shapes of the other that meet it, as one.
     let cover = |name: &str, side: &str, shape: &str, by: &str, by_shape: &str| {
@@ -962,11 +963,12 @@ fn overlay_geometry_sql(recording: &Recording) -> String {
                GROUP BY {side}.__arc_row)"
         )
     };
+    let other_columns = format!("COLUMNS(__arc_right.* EXCLUDE (__arc_row)) AS '{prefix}\\0'");
     let shared = format!(
         "__arc_shared AS (\n       \
            SELECT __arc_left.* EXCLUDE (__arc_row) REPLACE (\n                \
              ST_CollectionExtract(ST_Intersection(__arc_left.{g}, __arc_right.{h})) AS {g}),\n              \
-             COLUMNS(__arc_right.* EXCLUDE (__arc_row)) AS '{prefix}\\0',\n              \
+             {other_columns},\n              \
              {} AS __arc_least\n       \
            FROM __arc_left JOIN __arc_right ON ST_Intersects(__arc_left.{g}, __arc_right.{h}))",
         least_dimension(&format!("__arc_left.{g}"), &format!("__arc_right.{h}")),
@@ -984,13 +986,16 @@ fn overlay_geometry_sql(recording: &Recording) -> String {
     let some_left = |side: &str, shape: &str| {
         format!("__arc_cover IS NULL OR NOT ST_IsEmpty(ST_Difference({side}.{shape}, __arc_cover))")
     };
-    let left_outside = format!(
-        "SELECT __arc_left.* EXCLUDE (__arc_row) REPLACE ({} AS {g})\n\
-         FROM __arc_left LEFT JOIN __arc_left_cover USING (__arc_row)\n\
-         WHERE {}",
-        outside("__arc_left", &g),
-        some_left("__arc_left", &g),
-    );
+    // What is left of `side`, with `more` columns from the tables `joined` adds.
+    let remainder = |side: &str, shape: &str, more: &str, joined: &str| {
+        format!(
+            "SELECT __arc_left.* EXCLUDE (__arc_row) REPLACE ({} AS {g}){more}\n\
+             FROM {side} LEFT JOIN {side}_cover USING (__arc_row){joined}\n\
+             WHERE {}",
+            outside(side, shape),
+            some_left(side, shape),
+        )
+    };
     let left_cover = cover("__arc_left_cover", "__arc_left", &g, "__arc_right", &h);
 
     let query = match choice(arguments, "kind", &OVERLAYS) {
@@ -1006,16 +1011,30 @@ fn overlay_geometry_sql(recording: &Recording) -> String {
              WHERE NOT ST_IsEmpty({g}) AND ST_Dimension({g}) >= __arc_least",
             least_dimension(&format!("__arc_left.{g}"), "__arc_cover"),
         ),
-        "difference" => format!("WITH {rows},\n     {left_cover}\n{left_outside}"),
+        "difference" => format!(
+            "WITH {rows},\n     {left_cover}\n{}",
+            remainder("__arc_left", &g, "", ""),
+        ),
+        // Every part lists the columns of both tables in one order, and is matched
+        // by position: a prefixed name `table` already has is given a suffix in the
+        // first part alone, so by name `other`'s values would land in `table`'s
+        // column. Joining on `false` fills the absent table's columns with NULL.
         "union" => format!(
             "WITH {rows},\n     {shared},\n     {left_cover},\n     {}\n\
-             {keep_shared}\nUNION ALL BY NAME\n{left_outside}\nUNION ALL BY NAME\n\
-             SELECT {} AS {g}, COLUMNS(__arc_right.* EXCLUDE (__arc_row)) AS '{prefix}\\0'\n\
-             FROM __arc_right LEFT JOIN __arc_right_cover USING (__arc_row)\n\
-             WHERE {}",
+             {keep_shared}\nUNION ALL\n{}\nUNION ALL\n{}",
             cover("__arc_right_cover", "__arc_right", &h, "__arc_left", &g),
-            outside("__arc_right", &h),
-            some_left("__arc_right", &h),
+            remainder(
+                "__arc_left",
+                &g,
+                &format!(",\n       {other_columns}"),
+                "\nLEFT JOIN __arc_right ON false",
+            ),
+            remainder(
+                "__arc_right",
+                &h,
+                &format!(",\n       {other_columns}"),
+                "\nLEFT JOIN __arc_left ON false",
+            ),
         ),
         _ => unreachable!("admitted overlay enum"),
     };
@@ -1236,7 +1255,7 @@ fn geocode_forward_sql(recording: &Recording) -> String {
         "WITH __arc_known AS (\n       \
            SELECT {} AS __arc_text, {postcode} AS __arc_postcode, {at} AS __arc_at\n       \
            FROM {known}\n       \
-           WHERE {at} IS NOT NULL),\n     \
+           WHERE {at} IS NOT NULL AND NOT ST_IsEmpty({at})),\n     \
          __arc_by_address AS (\n       \
            SELECT __arc_text, {middle}\n       \
            FROM __arc_known WHERE __arc_text <> '' GROUP BY __arc_text),\n     \
@@ -1288,7 +1307,7 @@ fn geocode_reverse_sql(recording: &Recording) -> String {
            SELECT {} AS __arc_text, {} AS __arc_at\n       \
            FROM {known}\n       \
            WHERE {} <> ''),\n     \
-         __arc_asked AS (\n       \
+         __arc_asked AS MATERIALIZED (\n       \
            SELECT *, {} AS __arc_at, row_number() OVER () AS __arc_row\n       \
            FROM {t}),\n     \
          __arc_near AS (\n       \
