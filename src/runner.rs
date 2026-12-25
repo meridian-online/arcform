@@ -2232,26 +2232,43 @@ pub(crate) fn run_with_overrides_and_scrubber(
     if changed_after_success || refused_after_success || outputs_failed {
         let _ = state.finish_run(&run_id, executed, &outcome, total_retries);
     }
-    stream.complete(&outcome);
     print!("{}", contract::render_dag(&run_contract));
 
     // A live publish's run log, uploaded beside its snapshot now the record is
     // complete. The snapshot is already committed, so a failed upload fails the run
-    // and names both.
+    // and names both, and a destination that took the record before then is given the
+    // failed run's in its place.
     #[cfg(feature = "http-fetch")]
     let (step_loop_result, record_address) = {
         let uploads = crate::lake::take_run_log_uploads();
         let address = uploads.first().map(|upload| upload.url.clone());
-        match (
-            step_loop_result,
-            upload_run_logs(
+        // What the uploads publish, and how this run's copies are known if one fails.
+        let published = if uploads.is_empty() {
+            Err("nothing was queued".to_string())
+        } else {
+            published_run_log(
                 dir,
                 &runs_dir,
                 &run_id,
-                uploads,
                 scrubber.values(),
                 manifest.check_samples,
-            ),
+            )
+        };
+        // The record as it now stands comes from memory, not the disk, so a record that
+        // could not be rewritten there is still corrected where it was published.
+        let correct = |record: &contract::Contract| {
+            published.as_ref().ok().and_then(|before| {
+                let now = published_contract(record, dir, &scrubber, manifest.check_samples);
+                let (address, uncorrected) = correct_published_run_logs(&uploads, before, &now);
+                for e in &uncorrected {
+                    terminal::eprintln_error_scrubbed(e, &scrubber);
+                }
+                address
+            })
+        };
+        match (
+            step_loop_result,
+            upload_run_logs(&published, uploads.clone()),
         ) {
             (result, Ok(())) => (result, address),
             (Ok(()), Err(e)) => {
@@ -2262,19 +2279,21 @@ pub(crate) fn run_with_overrides_and_scrubber(
                 // code agree.
                 run_contract.run.outcome = "error".to_string();
                 run_contract.run.error = Some(step_error_text(&e, &scrubber));
-                stream.complete("error");
                 write_record(&run_contract, true);
-                (Err(e), None)
+                (Err(e), correct(&run_contract))
             }
             (Err(e), Err(upload)) => {
                 let upload = scrubber.scrub_error(upload);
                 terminal::eprintln_error_scrubbed(&upload, &scrubber);
-                (Err(e), None)
+                (Err(e), correct(&run_contract))
             }
         }
     };
     #[cfg(not(feature = "http-fetch"))]
     let record_address: Option<String> = None;
+
+    // The stream's one `run_complete` line, held until the uploads have settled the outcome.
+    stream.complete(&run_contract.run.outcome);
 
     // --- The webhook, last, so it reports the final outcome ---
     // Its delivery never changes the run's outcome; how it went is written to the record
@@ -2550,28 +2569,17 @@ pub(crate) fn ambient_connection_secrets(
     ambient_connection_secrets_with_lookup(manifest, |var| resolve_env_value(dotenv, var))
 }
 
-/// Upload `<runs_dir>/<run_id>.json`, as [`public_record`] gives it, to each key in
+/// Upload `record`, the run log as [`published_run_log`] gives it, to each key in
 /// `uploads`, only where no object is there yet, or where the object already holds
 /// these bytes (two publish steps in one run queue the same key). Every upload is
 /// tried; the first failure is returned, and any other printed.
 #[cfg(feature = "http-fetch")]
 fn upload_run_logs(
-    dir: &Path,
-    runs_dir: &Path,
-    run_id: &str,
+    record: &std::result::Result<Vec<u8>, String>,
     uploads: Vec<crate::lake::RunLogUpload>,
-    secrets: &[String],
-    check_samples: bool,
 ) -> Result<()> {
     use crate::lake::store::{PutCondition, StoreError};
 
-    if uploads.is_empty() {
-        return Ok(());
-    }
-    let path = runs_dir.join(format!("{run_id}.json"));
-    let record = std::fs::read(&path)
-        .map_err(|e| format!("read {}: {e}", path.display()))
-        .and_then(|bytes| public_record(&bytes, dir, secrets, check_samples));
     let mut first = None;
     for upload in uploads {
         let result = record.clone().and_then(|bytes| {
@@ -2602,6 +2610,115 @@ fn upload_run_logs(
         }
     }
     first.map_or(Ok(()), Err)
+}
+
+/// `<runs_dir>/<run_id>.json` as it is published: read, then given by [`public_record`].
+#[cfg(feature = "http-fetch")]
+fn published_run_log(
+    dir: &Path,
+    runs_dir: &Path,
+    run_id: &str,
+    secrets: &[String],
+    check_samples: bool,
+) -> std::result::Result<Vec<u8>, String> {
+    let path = runs_dir.join(format!("{run_id}.json"));
+    std::fs::read(&path)
+        .map_err(|e| format!("read {}: {e}", path.display()))
+        .and_then(|bytes| public_record(&bytes, dir, secrets, check_samples))
+}
+
+/// How often a published run log is tried before it is left as it is.
+#[cfg(feature = "http-fetch")]
+const CORRECTION_ATTEMPTS: u32 = 3;
+
+/// `record`, the run log in memory, as it is published: the bytes [`published_run_log`] would
+/// give once it is on disk.
+#[cfg(feature = "http-fetch")]
+fn published_contract(
+    record: &contract::Contract,
+    dir: &Path,
+    scrubber: &crate::secrets::SecretScrubber,
+    check_samples: bool,
+) -> std::result::Result<Vec<u8>, String> {
+    contract::contract_json_scrubbed(record, scrubber)
+        .map_err(|e| e.to_string())
+        .and_then(|json| public_record(json.as_bytes(), dir, scrubber.values(), check_samples))
+}
+
+/// After an upload failed: put `now`, the run log as it now stands, wherever `before`, this
+/// run's earlier copy, landed, so no destination records another outcome than the run's. A
+/// destination holding nothing, or a record that is not this run's, is left alone. Every
+/// destination is tried, the one whose upload failed too, since its copy may have landed
+/// with only the reply lost. A run that had failed before its uploads has nothing to
+/// correct, so its destinations are only read, once each. Returns the address of the first
+/// destination holding `now`, and an error for each that could not be corrected.
+#[cfg(feature = "http-fetch")]
+fn correct_published_run_logs(
+    uploads: &[crate::lake::RunLogUpload],
+    before: &[u8],
+    now: &std::result::Result<Vec<u8>, String>,
+) -> (Option<String>, Vec<Error>) {
+    if now.as_deref() == Ok(before) {
+        let holds = |upload: &&crate::lake::RunLogUpload| {
+            let there = upload.store.get(&upload.key).ok().flatten();
+            there.is_some_and(|(bytes, _)| bytes == before)
+        };
+        let found = uploads.iter().find(holds);
+        return (found.map(|upload| upload.url.clone()), Vec::new());
+    }
+    let mut address = None;
+    let mut uncorrected = Vec::new();
+    for upload in uploads {
+        let corrected = match now {
+            Ok(now) => correct_published_run_log(upload, before, now),
+            Err(reason) => Err(reason.clone()),
+        };
+        match corrected {
+            Ok(true) => {
+                address.get_or_insert_with(|| upload.url.clone());
+            }
+            Ok(false) => {}
+            Err(reason) => uncorrected.push(Error::RunLogUpload {
+                key: upload.key.clone(),
+                snapshot_id: upload.snapshot_id,
+                reason: format!(
+                    "a copy written before the run failed may still be there, and could not be \
+                     replaced: {reason}"
+                ),
+            }),
+        }
+    }
+    (address, uncorrected)
+}
+
+/// Replace `before` with `now` at `upload`'s key, and say whether the key holds `now`. Each
+/// attempt reads the object again, so the write is conditional on the bytes it just saw.
+#[cfg(feature = "http-fetch")]
+fn correct_published_run_log(
+    upload: &crate::lake::RunLogUpload,
+    before: &[u8],
+    now: &[u8],
+) -> std::result::Result<bool, String> {
+    use crate::lake::store::PutCondition;
+
+    let mut attempt = 1;
+    loop {
+        let written = match upload.store.get(&upload.key) {
+            Ok(Some((there, _))) if there == now => return Ok(true),
+            Ok(Some((there, etag))) if there == before => upload
+                .store
+                .put(&upload.key, now, PutCondition::IfMatch(etag), None)
+                .map(|_| ()),
+            Ok(_) => return Ok(false),
+            Err(e) => Err(e),
+        };
+        match written {
+            Ok(()) => return Ok(true),
+            Err(e) if attempt == CORRECTION_ATTEMPTS => return Err(e.to_string()),
+            Err(_) => std::thread::sleep(Duration::from_millis(250 * u64::from(attempt))),
+        }
+        attempt += 1;
+    }
 }
 
 /// The run log as it is published beside a snapshot, in a public bucket: the
