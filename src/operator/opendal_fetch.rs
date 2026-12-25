@@ -24,13 +24,13 @@ use crate::error::{Error, Result};
 use crate::storage::OpendalCredential;
 
 #[cfg(feature = "opendal")]
-use super::fetch_failed;
-#[cfg(feature = "opendal")]
 use super::headers_env::resolve_headers_env;
 use super::headers_env::{HeaderSecret, headers_env_requirements, validate_headers_and_env};
 #[cfg(not(feature = "opendal"))]
 use super::transport_missing;
 use super::{OpAssets, OpContext, Operator, store};
+#[cfg(feature = "opendal")]
+use super::{fetch_failed, now_unix};
 
 pub(super) struct OpendalFetch;
 
@@ -100,6 +100,10 @@ impl Operator for OpendalFetch {
     }
 
     fn ingress(&self) -> bool {
+        true
+    }
+
+    fn reports_answer(&self) -> bool {
         true
     }
 
@@ -179,19 +183,54 @@ impl Operator for OpendalFetch {
             http_opts,
             ctx,
         )?;
+        // The store is asked for the object's tag before its bytes, so a tag is never newer
+        // than the bytes it is kept with: an object replaced in between is fetched again.
+        let asked = now_unix();
+        let etag = store.etag(path);
+        if let Some(tag) = &etag
+            && let Some(held) = crate::ingress_meta::read(&out)
+            && held.url == cfg.from
+            && held.request_headers == cfg.headers
+            && held.etag.as_ref() == Some(tag)
+            && crate::fetch_cache::hash_file(&out).is_ok_and(|hash| hash == held.sha256)
+        {
+            let mut meta = held;
+            meta.asked_unix = asked;
+            let _ = crate::ingress_meta::write(&out, &meta);
+            return Ok(StepOutput {
+                stderr: String::new(),
+                stdout: None,
+                report: None,
+                child_run: None,
+            });
+        }
         let tmp = out.with_extension("part");
         let mut file = crate::new_file::create_new_file(&tmp)
             .map_err(|e| fetch_failed(format!("opendal_fetch: write {}: {}", tmp.display(), e)))?;
         let read = store.read(path, &mut file);
         drop(file);
-        read.and_then(|()| {
-            std::fs::rename(&tmp, &out).map_err(|e| {
-                fetch_failed(format!("opendal_fetch: rename {}: {}", out.display(), e))
+        let sha256 = read
+            .and_then(|()| {
+                let place = |e| fetch_failed(format!("opendal_fetch: {}: {e}", out.display()));
+                crate::fetch_cache::hash_file(&tmp)
+                    .and_then(|sha256| std::fs::rename(&tmp, &out).map(|()| sha256))
+                    .map_err(place)
             })
-        })
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })?;
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
+        let _ = crate::ingress_meta::write(
+            &out,
+            &crate::ingress_meta::FetchMeta {
+                url: cfg.from.clone(),
+                request_headers: cfg.headers.clone(),
+                etag,
+                sha256,
+                fetched_unix: now_unix(),
+                asked_unix: asked,
+                ..Default::default()
+            },
+        );
 
         Ok(StepOutput {
             stderr: String::new(),

@@ -1349,6 +1349,7 @@ pub(super) fn hash_pattern_files(
     if skip_hidden {
         drop_hidden_matches(&root, &components, &mut matches);
     }
+    crate::ingress_meta::drop_sidecars(pattern, &mut matches);
     matches.sort();
     matches.dedup();
 

@@ -1,7 +1,7 @@
 //! The ingress **freshness contract** — content identity persisted next to a
 //! fetched artifact.
 //!
-//! An `http_fetch` writes a sidecar (`<out>.arcmeta`, YAML) recording the remote
+//! An `http_fetch` or `opendal_fetch` writes a sidecar (`<out>.arcmeta`, YAML) recording the remote
 //! identity of what it pulled: the `ETag`/`Last-Modified` the server returned, the
 //! `sha256` of the bytes, and — where the origin publishes one ahead of the transfer
 //! — the content hash it declared. That sidecar is what makes a fetch *content-aware*
@@ -21,7 +21,10 @@
 //! operator has nothing to replay, so the server answers with bytes rather than a
 //! `304`. The `fresh` gate does exactly that when the artifact fails its hash.
 //!
-//! Written by `http_fetch`, read by the `fresh` precondition — hence its own module.
+//! It also records when the source was last asked, a `304` included, which is what the
+//! `modified_after` gate counts from when that is later than the file's own date.
+//!
+//! Written by the fetch operators, read by the preconditions — hence its own module.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -61,6 +64,11 @@ pub struct FetchMeta {
     /// Best-effort fetch time (unix seconds) — audit only.
     #[serde(default)]
     pub fetched_unix: Option<u64>,
+    /// When the source was last asked for the artifact (unix seconds), whether it sent
+    /// bytes or said they had not changed. Absent when nothing was asked: a pinned
+    /// artifact taken from the shared cache.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked_unix: Option<u64>,
 }
 
 /// Sidecar path for a fetched artifact: `<out>.arcmeta` (appended, so
@@ -69,6 +77,21 @@ pub fn meta_path(out: &Path) -> PathBuf {
     let mut s = out.as_os_str().to_owned();
     s.push(".arcmeta");
     PathBuf::from(s)
+}
+
+/// Whether `path` is the sidecar of a file beside it. Such a file is arc's own record, not
+/// data: it changes each time the source is asked, so hashing it with the folder it sits
+/// in would make every reader of that folder stale when nothing had changed.
+pub fn is_sidecar(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "arcmeta") && path.with_extension("").is_file()
+}
+
+/// Take the sidecars out of `matches`, the files `pattern` matches, unless the pattern asks
+/// for them by their ending, as `raw/*.arcmeta` does.
+pub fn drop_sidecars(pattern: &str, matches: &mut Vec<PathBuf>) {
+    if !pattern.ends_with(".arcmeta") {
+        matches.retain(|path| !is_sidecar(path));
+    }
 }
 
 /// Read the sidecar for `out`, or `None` if it's absent or unparseable.
@@ -124,6 +147,7 @@ mod tests {
             sha256: "deadbeef".to_string(),
             content_sha256: Some("c0ffee".to_string()),
             fetched_unix: Some(1_784_000_000),
+            asked_unix: Some(1_784_000_600),
         };
         write(&out, &meta).unwrap();
         let back = read(&out).expect("sidecar reads back");
@@ -132,6 +156,7 @@ mod tests {
         assert_eq!(back.last_modified, meta.last_modified);
         assert_eq!(back.sha256, meta.sha256);
         assert_eq!(back.content_sha256, meta.content_sha256);
+        assert_eq!(back.asked_unix, meta.asked_unix);
         assert_eq!(
             back.request_headers.get("User-Agent").map(String::as_str),
             Some("meridian")
@@ -154,7 +179,23 @@ mod tests {
         write(&out, &meta).unwrap();
         let on_disk = std::fs::read_to_string(meta_path(&out)).unwrap();
         assert!(!on_disk.contains("content_sha256"), "{}", on_disk);
+        assert!(!on_disk.contains("asked_unix"), "{}", on_disk);
         assert!(read(&out).unwrap().content_sha256.is_none());
+    }
+
+    // Rewriting a sidecar leaves a folder's hash as it was; a file of that name with no
+    // artifact beside it is somebody's data and still counts.
+    #[test]
+    fn a_folders_hash_leaves_sidecars_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = || crate::state::hash_directory_contents(dir.path()).unwrap();
+        let out = dir.path().join("a.csv");
+        std::fs::write(&out, b"id\n1\n").unwrap();
+        let bare = hash();
+        write(&out, &FetchMeta::default()).unwrap();
+        assert_eq!(hash(), bare);
+        std::fs::write(dir.path().join("b.arcmeta"), b"data").unwrap();
+        assert_ne!(hash(), bare);
     }
 
     #[test]

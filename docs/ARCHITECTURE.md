@@ -457,9 +457,9 @@ Ten map-shape SQL operations live in `src/record/spatial_ops.rs` (`Stage::Model`
 - **`make-geometry`** makes points from two coordinate columns, or shapes from well-known text, well-known binary (raw or hexadecimal) or GeoJSON. `crs` labels the shapes with a coordinate system and moves nothing. A value that is not a shape fails the step unless `unreadable` is `null`.
 - **`measure-geometry`** adds area, length, perimeter, or the distance to a second shape in the row.
 - **`buffer-geometry`** and **`transform-geometry`** (reproject, simplify, repair, centroid, envelope, flip) change the shapes in place, or in a new column with `into`.
-- **`overlay-geometry`** cuts one table's shapes by another's: `intersection` (a row for each overlapping pair), `clip` and `difference` (a row for each shape of `table`), or `union` (every intersection piece, then what is left of each table). Two areas that share only an edge do not overlap; two lines that cross do, at a point.
+- **`overlay-geometry`** cuts one table's shapes by another's: `intersection` (a row for each overlapping pair), `clip` and `difference` (a row for each shape of `table`), or `union` (every intersection piece, then what is left of each table). Where `table` already has a column named as one of `other`'s is renamed, `other`'s takes a `_1` suffix, in every kind that keeps both. Two areas that share only an edge do not overlap; two lines that cross do, at a point.
 - **`test-geometry-relation`** flags a relation between two shapes in a row, and **`join-spatial`** joins two tables on the same five: intersects, contains, within, touches and within a distance.
-- **`geocode-address`** looks addresses up in a table the explorer supplies, comparing them as words (case, accents, punctuation and short forms such as `St` make no difference), then by the postcode an address ends with. The `match_count` column shows when a point is the centre of several known addresses. `reverse` finds the nearest address within `max_distance` metres. No service is called.
+- **`geocode-address`** looks addresses up in a table the explorer supplies, comparing them as words (case, accents, punctuation and short forms such as `St` make no difference), then by the postcode an address ends with. A known address whose point is NULL or empty is left out. The `match_count` column shows when a point is the centre of several known addresses. `reverse` finds the nearest address within `max_distance` metres. No service is called.
 - **`grid-cell`** gives each point its H3 cell, and the cell's outline with `boundary_column`.
 - **`route-network`** finds the cheapest path between two places, or every place within a cost, over a table of links.
 
@@ -612,7 +612,16 @@ arc refuses some steps at manifest load, before `uv` runs, each with one line na
 - a parameter of `type: resolve` or `type: incremental`;
 - a `write_disposition` other than `replace`.
 
-It fails, exiting 1 with one line and writing nothing, on an HTTP error dlt's retries do not recover, on a page the `data_selector` matches nothing in, on an `expect_total.path` the first response does not hold or that is not a count, and on a short fetch (`fetched N of M records; refusing to write a partial file`).
+It fails, exiting 1 with one line and writing nothing, on an HTTP error dlt's retries do not recover, on a page the `data_selector` matches nothing in, on an `expect_total.path` the first response does not hold or that is not a count, and on a short fetch (`fetched N of M records; refusing to write a partial file`). When the API's own answer stopped it, a second and last line gives the status (`arc-source-status: 404`), which arc reads and leaves out of the message. A refusal by an OAuth2 token endpoint gives no such line, since it says nothing of the resource.
+
+### What a fetch's source answered
+
+`http_fetch`, `opendal_fetch` and `dlt` report a refusal by their source as `Error::SourceAnswered`, which carries an `Answer`: the HTTP status with any `Retry-After`, or `Missing` for a store that holds no such object. `Operator::reports_answer` names the operators that do. The error prints, exits and sets `ARC_EXIT_CODE` as a failed step with exit code 1 does, so only code that asks can tell them apart: `retry.on: [http]` matches it, and the wait before the next attempt follows `Retry-After`.
+
+- **`opendal_fetch` reports `Missing` for every address OpenDAL reads, `https://` included,** and any other refusal as a plain failure, since OpenDAL's error gives no status. FTP and SFTP servers only fail, since what one says of a missing file it may also say of one it will not show.
+- **`opendal_fetch` asks a bucket or web server for the object's tag before its bytes,** and keeps the tag in the same `<out>.arcmeta` record `http_fetch` writes. When the tag, the address, the step's `headers` and the copy's own hash all match, nothing is downloaded. A file server has no tag, so it is read each time.
+- **`asked_unix` in that record is when the source was last asked,** a "nothing changed" answer included. `modified_after` counts from it when it is later than the file's date. It stays out of the run log.
+- **The hash of a folder, a pattern or a child Protocol's files leaves these records out.** They change each time a source is asked, so counting them would make every step that reads the folder run again when no data had changed. A pattern that ends in `.arcmeta` asks for them and is hashed with them, and the check made before arc replaces a folder it wrote counts every file.
 
 Rulings behind it:
 
@@ -1291,7 +1300,7 @@ CLI errors rendered by `cli_main` call `Error::diagnostic()` (`src/error.rs`) an
 - **`ServiceSecret`** - one top-level `secrets:<name>` DuckDB service credential declaration (`type`, non-secret metadata, and `env:` variable names; exported on `arcform::spec`).
 - **`PackPin`** - an explicit revision pin (`rev`, `sha256`) under top-level `packs:` in `arcform.yaml` (exported on `arcform::spec`).
 - **`Step`** — a pipeline step: one of `sql` (path to .sql file), `check` or `measure` (path to a one-query .sql file), `op` (an operator) or `command` (shell string). Has `produces`, `depends_on`, `preconditions`; a check also has `risk` and `severity`.
-- **`Precondition`** — typed freshness check. Variants: `modified_after` (file age), `fresh` (a fetched artifact's recorded identity vs. the remote), `command` (shell exit code), `tool` (the identity of an external binary or artifact the step did not produce — a reported version or a content hash). AND semantics — all must pass to skip.
+- **`Precondition`** — typed freshness check. Variants: `modified_after` (the time since the file was written or, for a fetched file, since its source was last asked), `fresh` (a fetched artifact's recorded identity vs. the remote), `command` (shell exit code), `tool` (the identity of an external binary or artifact the step did not produce — a reported version or a content hash). AND semantics — all must pass to skip.
 - **`AssetOverride`** — manual asset dependency declaration (for command steps; SQL steps auto-discover).
 - **`MeasureHistory`** — what `measure_history` reads: `window`, a `HistoryWindow` of `Runs(n)` (default 30) or `Since(duration)`, and `ignore_params`, the declared parameters left out when matching earlier runs.
 - **`CheckSection`** — a check step's entry in the run log: `name`, `risk`, `severity`, `success`, `rows_returned`, `sample`, `sample_columns`, and `error` when the query did not run.
