@@ -556,6 +556,7 @@ const MODULE_FILES: [&str; 205] = [
     "runner.rs",
     "runner/run_log_upload_tests.rs",
     "runner/tests.rs",
+    "runner/tests/captures.rs",
     "runner/tests/child_runs.rs",
     "runner/tests/connections.rs",
     "runner/tests/directory_assets.rs",
