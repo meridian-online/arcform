@@ -3231,9 +3231,11 @@ fn compute_staleness(
     // reaching it. The producer is then fresh, so nothing in Phase 2 would reach the
     // step. It keeps its reason, so like a step Phase 2 reaches it is `propagated` and
     // decided at its turn: a deleted file its producer writes again with the same bytes
-    // leaves it skipped. An `input_hash` that is empty or in an earlier format says
-    // nothing here: a format that differs is not data that differs, and running an
-    // unchanged `INSERT` for it would append its rows twice.
+    // leaves it skipped. An `input_hash` that is empty, in an earlier format or over other
+    // inputs (a step above was removed, renamed or moved) says nothing here: none of these
+    // is data that differs, and running an unchanged `INSERT` for one would append its rows
+    // twice. Nor does an input that cannot be read now: a file its producer made that is
+    // gone makes the producer stale, and Phase 2 reaches this step from there.
     for step in manifest.top_level_steps() {
         if stale.contains(&step.name) {
             continue;
@@ -3241,7 +3243,7 @@ fn compute_staleness(
         let Some(prior) = state.get_step_state(&step.name)? else {
             continue;
         };
-        let Some((prior_before, _)) = input_hash_parts(&prior.input_hash) else {
+        let Some((prior_inputs, prior_before, _)) = input_hash_parts(&prior.input_hash) else {
             continue;
         };
         let now = upstream_input_hash(
@@ -3252,7 +3254,11 @@ fn compute_staleness(
             asset_graph,
             all_produced,
         )?;
-        if now.as_deref().and_then(input_hash_parts).map(|(b, _)| b) != Some(prior_before) {
+        if now
+            .as_deref()
+            .and_then(input_hash_parts)
+            .is_some_and(|(inputs, before, _)| inputs == prior_inputs && before != prior_before)
+        {
             stale.insert(step.name.clone());
         }
     }
@@ -5282,11 +5288,17 @@ fn produced_artifact_hash(
 /// upstream data having changed. arc 0.3.0 wrote the hash alone.
 const INPUT_HASH_FORMAT: &str = "v2:";
 
-/// The two hashes of an [`upstream_input_hash`]: over what the steps before the reader
-/// left, and over that with the steps after it. `None` for a row with none or in another
-/// format.
-fn input_hash_parts(input_hash: &str) -> Option<(&str, &str)> {
-    input_hash.strip_prefix(INPUT_HASH_FORMAT)?.split_once('/')
+/// The three hashes of an [`upstream_input_hash`]: over which inputs the steps before the
+/// reader left, over those with what each held, and over the last with the steps after it.
+/// `None` for a row with none or in another format.
+fn input_hash_parts(input_hash: &str) -> Option<(&str, &str, &str)> {
+    input_hash
+        .strip_prefix(INPUT_HASH_FORMAT)
+        .and_then(|hashes| hashes.split_once('/'))
+        .and_then(|(inputs, rest)| {
+            rest.split_once('/')
+                .map(|(before, all)| (inputs, before, all))
+        })
 }
 
 /// A fingerprint of what `step` reads from upstream, recorded when the step succeeds
@@ -5311,13 +5323,14 @@ fn input_hash_parts(input_hash: &str) -> Option<(&str, &str)> {
 /// captured reaches every later step outside any asset. The exception is a step whose
 /// captured value this one names, which [`capture_staleness`] compares by the value.
 ///
-/// It holds two hashes of these, [`input_hash_parts`]. The first leaves out the steps
+/// It holds three hashes of these, [`input_hash_parts`]. The first two leave out the steps
 /// that run after this one. Such a step may write a table this one reads, after it reads
 /// it, so this step always looks out of date once it has run, though no run was
-/// interrupted: every run's comparison in [`compute_staleness`] uses the first. The
-/// second counts them, since what they wrote to a table kept from run to run is new to
+/// interrupted: every run's comparison in [`compute_staleness`] uses the second, when the
+/// first, over the names of the inputs alone, says they are the same inputs. The last
+/// counts them, since what they wrote to a table kept from run to run is new to
 /// this step in the next: [`upstream_unchanged`], asked when a step upstream is stale,
-/// uses the second. It is the hash arc 0.3.0 wrote.
+/// uses the last. It is the hash arc 0.3.0 wrote.
 ///
 /// `None` when a hashed asset cannot be read or has an ambiguous spelling: an absence
 /// is never evidence of sameness, so nothing unreadable can certify a skip.
@@ -5451,16 +5464,18 @@ fn upstream_input_hash(
         .skip(1)
         .map(|s| format!("ran\u{1f}{}", s.name))
         .collect();
-    let (mut before, mut all) = (String::new(), String::new());
+    let (mut inputs, mut before, mut all) = (String::new(), String::new(), String::new());
     for (key, value) in &entries {
         let entry = format!("{key}\u{1f}{value}\n");
         if !later.contains(key) {
+            inputs.push_str(&format!("{key}\n"));
             before.push_str(&entry);
         }
         all.push_str(&entry);
     }
     Ok(Some(format!(
-        "{INPUT_HASH_FORMAT}{}/{}",
+        "{INPUT_HASH_FORMAT}{}/{}/{}",
+        state::content_hash(inputs.as_bytes()),
         state::content_hash(before.as_bytes()),
         state::content_hash(all.as_bytes())
     )))
@@ -5477,7 +5492,7 @@ fn upstream_input_hash(
 /// - its recorded [`StepState::input_hash`](crate::state::StepState::input_hash) must
 ///   be present and equal to [`upstream_input_hash`] now. An empty one (a step that last
 ///   ran before this was recorded) never matches. One arc 0.3.0 wrote, a hash with no
-///   [`INPUT_HASH_FORMAT`], is compared with the second of [`input_hash_parts`].
+///   [`INPUT_HASH_FORMAT`], is compared with the last of [`input_hash_parts`].
 ///   Comparing against what this step
 ///   read, rather than against the upstream step's previous output, keeps a run that
 ///   stopped between the two from leaving it skipped on data it never read.
@@ -5517,7 +5532,7 @@ fn upstream_unchanged(
         upstream_input_hash(step, steps, dir, state, asset_graph, all_produced)?.is_some_and(
             |now| {
                 now == prior.input_hash
-                    || input_hash_parts(&now).is_some_and(|(_, all)| all == prior.input_hash)
+                    || input_hash_parts(&now).is_some_and(|(_, _, all)| all == prior.input_hash)
             },
         ),
     )

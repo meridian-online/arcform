@@ -621,7 +621,7 @@ fn a_fingerprint_arc_0_3_0_wrote_still_matches_unchanged_inputs() {
     for name in ["load", "shape"] {
         let mut states = state.states.borrow_mut();
         let row = states.get_mut(name).unwrap();
-        row.input_hash = input_hash_parts(&row.input_hash).unwrap().1.to_string();
+        row.input_hash = input_hash_parts(&row.input_hash).unwrap().2.to_string();
     }
     let engine = MockEngine::new();
     run(dir.path(), &engine, &state, false).unwrap();
@@ -789,4 +789,30 @@ fn a_failed_state_read_does_not_run_an_unchanged_step() {
         failed += 1;
     }
     assert!(failed > 0);
+}
+
+/// Taking a step out of the manifest is not new data: a step that changed the
+/// table it made does not run again for it, which would append its rows twice.
+#[test]
+fn removing_an_upstream_step_does_not_run_an_unchanged_step() {
+    let load = "  - name: load\n    sql: models/load.sql\n";
+    let append = "  - name: append\n    sql: models/append.sql\n";
+    let manifest = |steps: &str| format!("name: t\nengine: duckdb\nsteps:\n{steps}");
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        &manifest(&format!("{load}{append}")),
+        &[
+            ("models/load.sql", "CREATE TABLE t AS SELECT 1;"),
+            ("models/append.sql", "INSERT INTO t VALUES ('b');"),
+        ],
+    );
+    let state = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+
+    // The table is loaded, so the step that loaded it goes.
+    fs::write(dir.path().join("arcform.yaml"), manifest(append)).unwrap();
+    let engine = MockEngine::new();
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
 }
