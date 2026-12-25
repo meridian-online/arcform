@@ -251,7 +251,15 @@ pub(crate) fn step_needs(
             ConnectionType::Sqlite
             | ConnectionType::Duckdb
             | ConnectionType::Ducklake
-            | ConnectionType::Motherduck => needed(sql, assets, names, defs),
+            | ConnectionType::Motherduck => {
+                // `read_sql_on_connection` omits `unread_table_functions`, so scan the
+                // DuckDB-executed query text directly for `query(...)` /
+                // `json_execute_serialized_sql(...)` calls too.
+                if body_calls_dynamic_sql(&strip_sql_comments(sql)) {
+                    return Needs::All;
+                }
+                needed(sql, assets, names, defs)
+            }
             ConnectionType::Postgres
             | ConnectionType::Mysql
             | ConnectionType::Bigquery
@@ -901,6 +909,32 @@ mod tests {
             p.attach_statements.iter().all(|s| !s.contains("_engine")),
             "{:?}",
             p.attach_statements
+        );
+    }
+
+    #[test]
+    fn duckdb_executed_connection_step_with_dynamic_query_needs_all_connections() {
+        let manifest = Manifest::from_yaml_str(
+            "name: shop\nconnections:\n  up:\n    type: sqlite\n    path: data/up.sqlite\n  \
+             other:\n    type: sqlite\n    path: data/other.sqlite\n\
+             steps:\n  - name: dyn\n    sql: dyn.sql\n    connection: up\n",
+        )
+        .unwrap();
+        let step = &manifest.top_level_steps()[0];
+        let sql = "SELECT * FROM query('SELECT * FROM ' || 'oth' || 'er.t')";
+        let catalog = crate::connection::connection_catalog(&manifest);
+        let parsed = crate::asset::read_step_sql(&manifest, step, sql, None, &catalog).unwrap();
+        let names = all_connection_names(&manifest);
+        assert_eq!(
+            step_needs(
+                &manifest,
+                step,
+                sql,
+                Some(&parsed),
+                &names,
+                &Definitions::default(),
+            ),
+            Needs::All
         );
     }
 }
