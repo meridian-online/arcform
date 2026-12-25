@@ -857,3 +857,68 @@ fn a_reader_runs_after_the_step_an_interrupted_run_failed_at_is_removed() {
     run(dir.path(), &after, &state, false).unwrap();
     assert!(sql_run(&after).is_empty(), "{:?}", sql_run(&after));
 }
+
+/// A step added above a reader, or renamed, that ran in an interrupted run wrote something
+/// the reader has not read, though the reader's row does not name it.
+#[test]
+fn a_reader_runs_after_an_interrupted_run_ran_a_step_added_or_renamed_above_it() {
+    let load = "  - name: load\n    sql: models/load.sql\n";
+    let rest = "  - name: other\n    command: \"echo other\"\n\
+        \x20 - name: report\n    sql: models/report.sql\n";
+    let manifest = |steps: &str| format!("name: t\nengine: duckdb\nsteps:\n{steps}{rest}");
+    let read = "CREATE TABLE u AS SELECT * FROM t;";
+    let added = format!("{load}  - name: extra\n    sql: models/extra.sql\n");
+    let renamed = load.replace("name: load", "name: fill");
+    for edited in [added, renamed] {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            &manifest(load),
+            &[
+                ("models/load.sql", "CREATE TABLE t AS SELECT 1;"),
+                ("models/extra.sql", "INSERT INTO t VALUES ('b');"),
+                ("models/report.sql", read),
+            ],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+
+        fs::write(dir.path().join("arcform.yaml"), manifest(&edited)).unwrap();
+        let interrupted = MockEngine::new();
+        interrupted.set_fail_on_call(1, 1, "other failed");
+        assert!(run(dir.path(), &interrupted, &state, false).is_err());
+        assert_eq!(sql_run(&interrupted).len(), 1, "{edited}");
+
+        let resumed = MockEngine::new();
+        run(dir.path(), &resumed, &state, false).unwrap();
+        assert_eq!(sql_run(&resumed), [read], "{edited}");
+        let after = MockEngine::new();
+        run(dir.path(), &after, &state, false).unwrap();
+        assert!(sql_run(&after).is_empty(), "{:?}", sql_run(&after));
+    }
+}
+
+/// What counts as something a reader that last ran at "5" has not read.
+#[test]
+fn an_input_is_missed_when_it_changed_or_its_new_step_ran_since() {
+    let inputs = |held: &[(&str, &str)]| UpstreamInputs {
+        before: held
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        all: String::new(),
+    };
+    let read = inputs(&[("ran\u{1f}load", "3"), ("read\u{1f}a.txt", "aa")]);
+    for (now, missed) in [
+        (("ran\u{1f}load", "3"), false),
+        (("ran\u{1f}load", "6"), true),
+        (("read\u{1f}a.txt", "bb"), true),
+        (("ran\u{1f}new", "4"), false),
+        (("ran\u{1f}new", "6"), true),
+        (("ran\u{1f}new", "never"), false),
+        // Its hash is no time. A file a new step makes is in the reader's own hash.
+        (("read\u{1f}b.txt", "bb"), false),
+    ] {
+        assert_eq!(read.missed(&inputs(&[now]), "5"), missed, "{now:?}");
+    }
+}

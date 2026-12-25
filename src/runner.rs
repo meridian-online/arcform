@@ -3231,11 +3231,11 @@ fn compute_staleness(
     // reaching it. The producer is then fresh, so nothing in Phase 2 would reach the
     // step. It keeps its reason, so like a step Phase 2 reaches it is `propagated` and
     // decided at its turn: a deleted file its producer writes again with the same bytes
-    // leaves it skipped. Only an input both the row and this run have is compared, and a row
-    // that is empty or in an earlier format has none: a step above that was removed, renamed
-    // or moved is not data that differs, and running an unchanged `INSERT` for it would
-    // append its rows twice. Nor is an input that cannot be read now: a file its producer
-    // made that is gone makes the producer stale, and Phase 2 reaches this step from there.
+    // leaves it skipped. A row that is empty or in an earlier format is not compared, and a
+    // step above that was removed, renamed or moved and has not run since is not data that
+    // differs: running an unchanged `INSERT` for either would append its rows twice. Nor is
+    // an input that cannot be read now: a file its producer made that is gone makes the
+    // producer stale, and Phase 2 reaches this step from there.
     for step in manifest.top_level_steps() {
         if stale.contains(&step.name) {
             continue;
@@ -3257,7 +3257,7 @@ fn compute_staleness(
         if now
             .as_deref()
             .and_then(UpstreamInputs::recorded)
-            .is_some_and(|now| read.differ(&now))
+            .is_some_and(|now| read.missed(&now, &prior.last_run_at))
         {
             stale.insert(step.name.clone());
         }
@@ -5305,14 +5305,23 @@ impl UpstreamInputs {
             .and_then(|inputs| serde_json::from_str(inputs).ok())
     }
 
-    /// Whether an input both hold is not the same in each. One that only one of them holds
-    /// says nothing: a step above was added, removed, renamed or moved.
-    fn differ(&self, now: &Self) -> bool {
-        self.before
+    /// Whether `now` holds something the reader has not read, when it last ran at `read_at`:
+    /// an input that held something else then, or one it did not have whose step has run
+    /// since. A step above that was removed, renamed or moved and has not run says nothing.
+    fn missed(&self, now: &Self, read_at: &str) -> bool {
+        now.before
             .iter()
-            .any(|(input, held)| now.before.get(input).is_some_and(|holds| holds != held))
+            .any(|(input, holds)| match self.before.get(input) {
+                Some(held) => holds != held,
+                None => {
+                    input.starts_with("ran\u{1f}") && holds != NEVER_RAN && holds.as_str() > read_at
+                }
+            })
     }
 }
+
+/// What an input compared by its step's last run holds when that step never ran.
+const NEVER_RAN: &str = "never";
 
 /// A fingerprint of what `step` reads from upstream, recorded when the step succeeds
 /// and compared by [`upstream_unchanged`] once the steps upstream of it have run again.
@@ -5360,7 +5369,7 @@ fn upstream_input_hash(
     let last_run = |producer: &str| -> Result<String> {
         Ok(state
             .get_step_state(producer)?
-            .map_or_else(|| "never".to_string(), |s| s.last_run_at))
+            .map_or_else(|| NEVER_RAN.to_string(), |s| s.last_run_at))
     };
     let home = process_home_dir();
     let mut entries: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();

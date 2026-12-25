@@ -732,7 +732,8 @@ pub mod mock {
                     last_success_sql_hash,
                     last_run_at: {
                         self.writes.set(self.writes.get() + 1);
-                        self.writes.get().to_string()
+                        // Padded, so that later sorts after earlier, as a timestamp does.
+                        format!("{:06}", self.writes.get())
                     },
                     status,
                 },
