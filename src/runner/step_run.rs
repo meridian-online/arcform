@@ -45,6 +45,8 @@ pub(super) struct StepRun<'a> {
 pub(super) struct Progress {
     /// The environment of each step to come, with the outputs earlier steps captured.
     pub(super) env_map: HashMap<String, String>,
+    /// The hash of the value each step has captured in this run, by step name.
+    pub(super) captured_hashes: HashMap<String, String>,
     /// Each step's outcome so far, for the run log.
     pub(super) step_outcomes: HashMap<String, contract::StepOutcome>,
     /// Every measure this run has taken so far, in run order: what a check reads as
@@ -762,11 +764,23 @@ impl StepRun<'_> {
                         _ => String::new(),
                     };
                     let (pack_usages, pack_hash) = self.pack_plan.usage_for_step(&step.name);
-                    let param_hash = step_param_fingerprint(
+                    if step.output.is_some() {
+                        let value = output.stdout.as_deref().unwrap_or_default();
+                        progress
+                            .captured_hashes
+                            .insert(step.name.clone(), captured_hash(value, self.scrubber));
+                    }
+                    let param_hash = with_captures(
+                        step_param_fingerprint(
+                            step,
+                            self.dir,
+                            &self.manifest.params,
+                            self.resolved_params,
+                        ),
                         step,
+                        self.manifest.top_level_steps(),
                         self.dir,
-                        &self.manifest.params,
-                        self.resolved_params,
+                        &progress.captured_hashes,
                     );
                     // What it read from upstream, for a later run's upstream re-run to
                     // compare against. A step with no skip path never needs it.
@@ -798,12 +812,14 @@ impl StepRun<'_> {
                     };
                     let _ = self.state.record_step(
                         &step.name,
-                        recorded_sql_hash,
-                        &artifact_hash,
-                        &pack_hash,
-                        &param_hash,
-                        &remote_state,
-                        &input_hash,
+                        RanWith {
+                            sql_hash: recorded_sql_hash,
+                            artifact_hash: &artifact_hash,
+                            pack_hash: &pack_hash,
+                            param_hash: &param_hash,
+                            remote_state: &remote_state,
+                            input_hash: &input_hash,
+                        },
                         StepStatus::Success,
                     );
                     // What the step's declared tools were at the moment it ran — the
@@ -1043,12 +1059,10 @@ impl StepRun<'_> {
                     );
                     let _ = self.state.record_step(
                         &step.name,
-                        &sql_hash,
-                        "",
-                        "",
-                        "",
-                        "",
-                        "",
+                        RanWith {
+                            sql_hash: &sql_hash,
+                            ..RanWith::default()
+                        },
                         StepStatus::Failed,
                     );
                     self.stream.step(&step.name, "failed");
@@ -1090,12 +1104,10 @@ impl StepRun<'_> {
             progress.executed += 1;
             let _ = self.state.record_step(
                 &step.name,
-                &sql_hash,
-                "",
-                "",
-                "",
-                "",
-                "",
+                RanWith {
+                    sql_hash: &sql_hash,
+                    ..RanWith::default()
+                },
                 StepStatus::Failed,
             );
             self.stream.step(&step.name, "failed");

@@ -23,7 +23,7 @@ use crate::operator;
 use crate::precondition;
 use crate::precondition::Precondition;
 use crate::remote_freshness;
-use crate::state::{self, SkipReason, StateBackend, StepStatus};
+use crate::state::{self, RanWith, SkipReason, StateBackend, StepStatus};
 use crate::terminal::{self, VerbTone};
 
 mod step_run;
@@ -1867,6 +1867,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
     let mut synced_forwarded_len: usize = 0;
     let mut progress = Progress {
         env_map,
+        captured_hashes: HashMap::new(),
         step_outcomes: HashMap::new(),
         run_measures: IndexMap::new(),
         run_history,
@@ -2909,7 +2910,12 @@ fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
 ///   [`remote_freshness`])
 /// - A manifest parameter it references (through `ARC_PARAM_<NAME>`) changed value, was
 ///   not recorded at its last run, or was removed from the manifest (see [`param_staleness`])
-/// - An upstream step (via asset graph) is stale (downstream propagation). Such a step
+/// - A value it names that an earlier step captured with `output:` is not the one it last
+///   read (see [`capture_staleness`])
+/// - It captures a value that a skippable step which may run names: the value is not kept
+///   between runs, so that step would otherwise find it unset
+/// - An upstream step (via the asset graph, or by capturing a value this step names) is
+///   stale (downstream propagation). Such a step
 ///   that is otherwise fresh is also kept in `propagated`, and the run skips it after
 ///   all if what it reads proves unchanged once its upstream has run (see
 ///   [`upstream_unchanged`])
@@ -3042,6 +3048,13 @@ fn compute_staleness(
             }
         }
 
+        if hash_check != HashCheck::Stale
+            && let Some(reason) = capture_staleness(step, manifest.top_level_steps(), dir, state)?
+        {
+            hash_check = HashCheck::Stale;
+            stale_reasons.insert(step.name.clone(), reason);
+        }
+
         if step.preconditions.is_empty() {
             // No preconditions — hash + remote validators + parameters.
             match hash_check {
@@ -3097,9 +3110,23 @@ fn compute_staleness(
         }
     }
 
+    // Which earlier steps capture a value each skippable step names. A source that cannot
+    // be read has already made its step stale.
+    let captures: HashMap<&str, std::collections::BTreeMap<String, &crate::manifest::Step>> =
+        manifest
+            .top_level_steps()
+            .iter()
+            .filter(|s| step_can_skip(s))
+            .filter_map(|s| {
+                let named = step_captures(s, manifest.top_level_steps(), dir)?;
+                (!named.is_empty()).then_some((s.name.as_str(), named))
+            })
+            .collect();
+    let downstream_of = |roots: &[String]| downstream_steps(roots, asset_graph, &captures);
+
     // Phase 2: Downstream propagation.
     let directly_stale: Vec<String> = stale.iter().cloned().collect();
-    let downstream = asset_graph.downstream_steps(&directly_stale);
+    let downstream = downstream_of(&directly_stale);
     for step_name in downstream {
         stale.insert(step_name);
     }
@@ -3171,12 +3198,45 @@ fn compute_staleness(
                 // Clear any skip reason so Phase 3 treats this creator as directly
                 // stale rather than provisionally skippable via `propagated`.
                 reasons.remove(&creator_name);
-                for ds in asset_graph.downstream_steps(&[creator_name]) {
+                for ds in downstream_of(&[creator_name]) {
                     stale.insert(ds);
                 }
                 pulled_any = true;
             }
         }
+    }
+
+    // Phase 2c: A captured value lives only as long as the run, so a skippable step that may
+    // run needs the steps whose values it names to run too. That includes a step stale only
+    // because of its upstream: whether it runs is settled at its turn, after the commands
+    // before it have been skipped or run. Each step brought in can make more steps stale,
+    // which may name other values, so this repeats until nothing is added.
+    loop {
+        let mut pulled: Vec<String> = Vec::new();
+        for reader in manifest.top_level_steps() {
+            if !stale.contains(&reader.name) {
+                continue;
+            }
+            for capturer in captures
+                .get(reader.name.as_str())
+                .into_iter()
+                .flat_map(|named| named.values())
+            {
+                let provisional = reasons.remove(&capturer.name).is_some();
+                if stale.insert(capturer.name.clone()) || provisional {
+                    stale_reasons
+                        .entry(capturer.name.clone())
+                        .or_insert_with(|| {
+                            format!("step '{}' needs the value it captures", reader.name)
+                        });
+                    pulled.push(capturer.name.clone());
+                }
+            }
+        }
+        if pulled.is_empty() {
+            break;
+        }
+        stale.extend(downstream_of(&pulled));
     }
 
     // Phase 3: A fresh step dragged stale by an upstream change executes unless, at its
@@ -3192,7 +3252,7 @@ fn compute_staleness(
     // A fresh step downstream of an undecided one is undecided too: it runs exactly
     // when that one does. A step already stale, itself or from upstream, is not.
     let undecided_roots: Vec<String> = undecided.iter().cloned().collect();
-    undecided.extend(asset_graph.downstream_steps(&undecided_roots));
+    undecided.extend(downstream_of(&undecided_roots));
     undecided.retain(|name| !stale.contains(name));
 
     Ok(Staleness {
@@ -3441,11 +3501,27 @@ fn step_referenced_params(
     dir: &Path,
     manifest_params: &IndexMap<String, Param>,
 ) -> Option<std::collections::BTreeSet<String>> {
-    let mut referenced = std::collections::BTreeSet::new();
     if manifest_params.is_empty() {
-        return Some(referenced);
+        return Some(std::collections::BTreeSet::new());
     }
+    let texts = step_env_texts(step, dir)?;
+    Some(
+        manifest_params
+            .keys()
+            .filter(|name| names_env_param(&texts, name))
+            .cloned()
+            .collect(),
+    )
+}
 
+/// Whether any of `texts` names `ARC_PARAM_<NAME_UPPERCASED>`.
+fn names_env_param(texts: &[String], name: &str) -> bool {
+    let env_key = format!("ARC_PARAM_{}", name.to_uppercase());
+    texts.iter().any(|t| contains_ident(t, &env_key))
+}
+
+/// The texts [`step_referenced_params`] scans for `step`, or `None` when one cannot be read.
+fn step_env_texts(step: &crate::manifest::Step, dir: &Path) -> Option<Vec<String>> {
     let mut texts: Vec<String> = Vec::new();
     if let Some(sql) = step.sql_file() {
         let bytes = std::fs::read(dir.join(sql)).ok()?;
@@ -3469,13 +3545,161 @@ fn step_referenced_params(
         }
     }
 
-    for name in manifest_params.keys() {
-        let env_key = format!("ARC_PARAM_{}", name.to_uppercase());
-        if texts.iter().any(|t| contains_ident(t, &env_key)) {
-            referenced.insert(name.clone());
+    Some(texts)
+}
+
+/// What the keys for captured values start with in a step's `param_hash` map, beside the
+/// manifest parameters'.
+const CAPTURE_KEY: &str = "output:";
+/// The key a step that captures a value keeps that value's hash under.
+const CAPTURED_KEY: &str = "output:captured";
+/// What the key for a captured value a step read starts with; the upper-cased name follows.
+const CAPTURE_READ_KEY: &str = "output:read:";
+
+/// The hash the state keeps of a captured value. Every declared secret in it is replaced
+/// first, because the state never holds a hash of one.
+fn captured_hash(value: &str, scrubber: &crate::secrets::SecretScrubber) -> String {
+    state::content_hash(scrubber.scrub(value).as_bytes())
+}
+
+/// The captured values `step` names through `ARC_PARAM_<NAME>`, found as
+/// [`step_referenced_params`] finds a parameter: each upper-cased name, with the step that
+/// captures it. When several earlier steps capture one name the last is the one read.
+/// `None` when the step's source cannot be read.
+fn step_captures<'a>(
+    step: &crate::manifest::Step,
+    steps: &'a [crate::manifest::Step],
+    dir: &Path,
+) -> Option<std::collections::BTreeMap<String, &'a crate::manifest::Step>> {
+    let mut captures: std::collections::BTreeMap<String, &crate::manifest::Step> = steps
+        .iter()
+        .take_while(|s| s.name != step.name)
+        .filter_map(|s| Some((s.output.as_ref()?.to_uppercase(), s)))
+        .collect();
+    if !captures.is_empty() {
+        let texts = step_env_texts(step, dir)?;
+        captures.retain(|name, _| names_env_param(&texts, name));
+    }
+    Some(captures)
+}
+
+/// `param_hash` with the captured values added: the one `step` captured itself, and each
+/// one it read. `captured` holds this run's, by the step that captured it. A value whose
+/// step was skipped was not there to read, so it is left out rather than claimed.
+fn with_captures(
+    param_hash: String,
+    step: &crate::manifest::Step,
+    steps: &[crate::manifest::Step],
+    dir: &Path,
+    captured: &HashMap<String, String>,
+) -> String {
+    let Some(named) = step_captures(step, steps, dir) else {
+        return param_hash;
+    };
+    let mut added: Vec<(String, &String)> = named
+        .iter()
+        .filter_map(|(name, by)| {
+            Some((format!("{CAPTURE_READ_KEY}{name}"), captured.get(&by.name)?))
+        })
+        .collect();
+    if step.output.is_some()
+        && let Some(own) = captured.get(&step.name)
+    {
+        added.push((CAPTURED_KEY.to_string(), own));
+    }
+    if added.is_empty() {
+        return param_hash;
+    }
+    let mut map: std::collections::BTreeMap<String, String> = if param_hash.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        match serde_json::from_str(&param_hash) {
+            Ok(map) => map,
+            Err(_) => return param_hash,
+        }
+    };
+    map.extend(added.into_iter().map(|(k, v)| (k, v.clone())));
+    serde_json::to_string(&map).unwrap_or(param_hash)
+}
+
+/// The `param_hash` map the state holds for the step called `name`: empty when it holds none.
+fn recorded_params(
+    name: &str,
+    state: &dyn StateBackend,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    Ok(state
+        .get_step_state(name)?
+        .and_then(|row| serde_json::from_str(&row.param_hash).ok())
+        .unwrap_or_default())
+}
+
+/// Why a captured value `step` names is not the one it read at its last success, or `None`
+/// when each is. The value now is the last one its step captured, in this run or an
+/// earlier one. A step that last ran before arc recorded what it captured is not compared.
+/// A value the step read that no earlier step captures any more is a change too.
+fn capture_staleness(
+    step: &crate::manifest::Step,
+    steps: &[crate::manifest::Step],
+    dir: &Path,
+    state: &dyn StateBackend,
+) -> Result<Option<String>> {
+    let Some(named) = step_captures(step, steps, dir) else {
+        return Ok(Some(
+            "step source could not be read for parameters".to_string(),
+        ));
+    };
+    let read = recorded_params(&step.name, state)?;
+    if let Some(gone) = read
+        .keys()
+        .filter_map(|key| key.strip_prefix(CAPTURE_READ_KEY))
+        .find(|name| !named.contains_key(*name))
+    {
+        return Ok(Some(format!(
+            "output '{}' is no longer captured",
+            gone.to_lowercase()
+        )));
+    }
+    for (name, by) in &named {
+        let Some(now) = recorded_params(&by.name, state)?.remove(CAPTURED_KEY) else {
+            continue;
+        };
+        let shown = by.output.as_deref().unwrap_or(name);
+        match read.get(&format!("{CAPTURE_READ_KEY}{name}")) {
+            Some(then) if *then == now => {}
+            Some(_) => return Ok(Some(format!("output '{shown}' changed"))),
+            None => {
+                return Ok(Some(format!(
+                    "output '{shown}' not recorded at the step's last run"
+                )));
+            }
         }
     }
-    Some(referenced)
+    Ok(None)
+}
+
+/// `roots` and every step downstream of one: through an asset, or by naming a value it
+/// captures.
+fn downstream_steps(
+    roots: &[String],
+    asset_graph: &AssetGraph,
+    captures: &HashMap<&str, std::collections::BTreeMap<String, &crate::manifest::Step>>,
+) -> std::collections::HashSet<String> {
+    let mut found: std::collections::HashSet<String> = roots.iter().cloned().collect();
+    loop {
+        let from: Vec<String> = found.iter().cloned().collect();
+        found.extend(asset_graph.downstream_steps(&from));
+        let readers: Vec<String> = captures
+            .iter()
+            .filter(|(name, named)| {
+                !found.contains(**name) && named.values().any(|by| found.contains(&by.name))
+            })
+            .map(|(name, _)| name.to_string())
+            .collect();
+        if readers.is_empty() {
+            return found;
+        }
+        found.extend(readers);
+    }
 }
 
 /// Canonical, secret-safe fingerprint of the manifest parameters a step reads:
@@ -3575,7 +3799,7 @@ fn param_staleness(
 
     let removed: Vec<&str> = prior
         .keys()
-        .filter(|k| !referenced.contains(*k))
+        .filter(|k| !referenced.contains(*k) && !k.starts_with(CAPTURE_KEY))
         .map(String::as_str)
         .collect();
 
@@ -4949,7 +5173,8 @@ fn produced_artifact_hash(
 ///
 /// Every step upstream of this one, directly or through others, that captures its
 /// standard output (`output:`) also enters by its last execution, since what it
-/// captured reaches every later step outside any asset.
+/// captured reaches every later step outside any asset. The exception is a step whose
+/// captured value this one names, which [`capture_staleness`] compares by the value.
 ///
 /// `None` when a hashed asset cannot be read or has an ambiguous spelling: an absence
 /// is never evidence of sameness, so nothing unreadable can certify a skip.
@@ -5059,7 +5284,13 @@ fn upstream_input_hash(
             }
         }
     }
+    // One whose value this step names is compared by that value instead (see
+    // [`capture_staleness`]).
+    let named = step_captures(step, steps, dir).unwrap_or_default();
     for name in upstream {
+        if named.values().any(|by| &by.name == name) {
+            continue;
+        }
         if steps.iter().any(|s| &s.name == name && s.output.is_some()) {
             entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
         }
@@ -5090,6 +5321,8 @@ fn upstream_input_hash(
 /// - its [`produced_artifact_hash`] must still equal the one recorded, checked again
 ///   here because the steps that ran before it in this run could have written to its
 ///   outputs or to a file it reads that no step declares.
+/// - each captured value it names must be the one it last read (see
+///   [`capture_staleness`]).
 fn upstream_unchanged(
     step: &crate::manifest::Step,
     steps: &[crate::manifest::Step],
@@ -5112,6 +5345,9 @@ fn upstream_unchanged(
         Unreadable::for_step(step),
     );
     if artifacts.as_deref() != Some(prior.artifact_hash.as_str()) {
+        return Ok(false);
+    }
+    if capture_staleness(step, steps, dir, state)?.is_some() {
         return Ok(false);
     }
     Ok(

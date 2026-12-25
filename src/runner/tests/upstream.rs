@@ -385,27 +385,13 @@ impl StateBackend for LosesLoadAfterFetch {
     fn record_step(
         &self,
         step_name: &str,
-        sql_hash: &str,
-        artifact_hash: &str,
-        pack_hash: &str,
-        param_hash: &str,
-        remote_state: &str,
-        input_hash: &str,
+        ran_with: RanWith<'_>,
         status: StepStatus,
     ) -> Result<()> {
         if step_name == "fetch" {
             self.fetched.set(true);
         }
-        self.inner.record_step(
-            step_name,
-            sql_hash,
-            artifact_hash,
-            pack_hash,
-            param_hash,
-            remote_state,
-            input_hash,
-            status,
-        )
+        self.inner.record_step(step_name, ran_with, status)
     }
 
     fn start_run(&self) -> Result<String> {

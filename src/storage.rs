@@ -521,18 +521,26 @@ pub(crate) struct HttpOperatorOptions {
     pub(crate) credentialed: bool,
 }
 
-/// Build an OpenDAL [`opendal::Operator`] for `scheme` + `authority` (host, bucket, or container).
+/// The store [`build_operator`] reaches, and what signs in to it.
+#[cfg(feature = "opendal")]
+#[derive(Clone, Copy)]
+pub(crate) struct StoreAddress<'a> {
+    /// What is reaching the store, named first in each error.
+    pub(crate) context: &'a str,
+    pub(crate) scheme: &'a str,
+    /// The host, bucket or container.
+    pub(crate) authority: &'a str,
+    pub(crate) credential: Option<&'a OpendalCredential>,
+}
+
+/// Build an OpenDAL [`opendal::Operator`] for the store at `address`.
 ///
 /// Shared by `opendal_fetch@1` and `arc storage ls`. Dispatches GCS HMAC credentials
 /// (`key_id` + `secret`) through `services::S3` targeting [`GCS_S3_INTEROP_ENDPOINT`]
 /// (or an explicit `endpoint` override) in path-style mode with `region = "auto"`.
 #[cfg(feature = "opendal")]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_operator<FReq, FOpt, FErr>(
-    context: &str,
-    scheme: &str,
-    authority: &str,
-    credential: Option<&OpendalCredential>,
+    address: StoreAddress<'_>,
     http_opts: Option<HttpOperatorOptions>,
     timeout: Option<Duration>,
     req_secret: FReq,
@@ -546,6 +554,12 @@ where
 {
     use opendal::{Operator as DalOperator, services};
 
+    let StoreAddress {
+        context,
+        scheme,
+        authority,
+        credential,
+    } = address;
     let build_err = |msg: String| make_err(msg);
 
     match scheme {
@@ -1587,10 +1601,12 @@ pub(crate) fn list_storage(
         }
 
         let op = match build_operator(
-            "storage ls",
-            &parsed_uri.scheme,
-            &parsed_uri.bucket,
-            credential.as_ref(),
+            StoreAddress {
+                context: "storage ls",
+                scheme: &parsed_uri.scheme,
+                authority: &parsed_uri.bucket,
+                credential: credential.as_ref(),
+            },
             None,
             Some(STORAGE_LS_TIMEOUT),
             |var| {
@@ -2045,10 +2061,12 @@ mod tests {
             serde_json::from_str(r#"{"type":"gcs","env":{"key_id":"GCS_K","secret":"GCS_S"}}"#)
                 .unwrap();
         let op = build_operator(
-            "storage ls",
-            "gs",
-            "demo-gcs-bucket",
-            Some(&cred),
+            StoreAddress {
+                context: "storage ls",
+                scheme: "gs",
+                authority: "demo-gcs-bucket",
+                credential: Some(&cred),
+            },
             None,
             None,
             |var| Ok(format!("val-{var}")),
@@ -2104,10 +2122,12 @@ mod tests {
         let cred: OpendalCredential =
             serde_json::from_str(r#"{"type":"webhdfs","env":{"token":"HDFS_TOKEN"}}"#).unwrap();
         let op = build_operator(
-            "opendal_fetch",
-            "webhdfs",
-            &authority,
-            Some(&cred),
+            StoreAddress {
+                context: "opendal_fetch",
+                scheme: "webhdfs",
+                authority: &authority,
+                credential: Some(&cred),
+            },
             None,
             Some(Duration::from_secs(10)),
             |_| Ok(TOKEN.to_string()),
