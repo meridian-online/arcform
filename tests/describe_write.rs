@@ -9,8 +9,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-#[allow(dead_code)]
-mod common;
+use crate::common;
 
 fn arc(dir: &Path, args: &[&str], finetype: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_arc"));

@@ -19,7 +19,7 @@ name = "x"
 include = ["/src/**", "/build.rs", "/skills/**", "/operators/a/a.py", "/Cargo.toml"]
 """
 
-LIB = "mod engine;\nmod protocol_test;\n"
+LIB = "mod engine;\nmod operator;\nmod protocol_test;\n"
 
 ENGINE = '''
 pub fn f() {}
@@ -187,6 +187,124 @@ expect("an uncovered #[tokio::test] is refused", code, out, 1, "real_duckdb_answ
 code, out = run(**{"tests__nested__helper.rs": "#[test]\n#[ignore]\nfn stray() {}\n"})
 expect("an ignored test outside a test target is refused", code, out, 1, "tests/nested/helper.rs")
 
+# Files grouped into one target: `autotests = false` and a root that declares them.
+GROUPED = {
+    "Cargo.toml": CARGO + 'autotests = false\n\n[features]\ndefault = ["cli"]\ncli = []\n\n[[test]]\nname = "tools"\n'
+                          'path = "tests/tools.rs"\nrequired-features = ["cli"]\n',
+    "tests__tools.rs": "mod common;\nmod uv_operator;\n",
+    "tests__common__mod.rs": "pub fn help() {}\n",
+}
+TOOLS = "--test tools uv_operator::"
+
+
+def grouped(tool=TOOLS, **replace):
+    wf = WORKFLOW.replace("--test uv_operator", tool)
+    return run(**{**GROUPED, "DOTgithub__workflows__ci.yml": wf, **replace})
+
+
+code, out = grouped()
+expect("a file declared by a target's root is that target's module", code, out, 0, "3 ignored tests")
+code, out = grouped("--test tools")
+expect("a target run whole covers its modules", code, out, 0, "3 ignored tests")
+code, out = grouped("--test tools common::")
+expect("an ignored test in a grouped file no filter selects is refused", code, out, 1,
+       "tests/uv_operator.rs", "uv_operator::a_uv_step_runs", "--test tools")
+FULL = "uv_operator::a_uv_step_runs"
+wf = WORKFLOW.replace("--test uv_operator \\\n            -- --include-ignored",
+                      f"--test tools -- --include-ignored --exact {FULL} --skip SKIPPED")
+for skip, want in (("uv_operator::", 0), (FULL, 1)):
+    code, out = run(**{**GROUPED, "DOTgithub__workflows__ci.yml": wf.replace("SKIPPED", skip)})
+    expect(f"--exact with --skip {skip} {'leaves the test out' if want else 'skips nothing'}", code, out, want)
+code, out = grouped("--no-default-features --test tools uv_operator::")
+expect("a target whose required feature is off does not run its tests", code, out, 1,
+       "a_uv_step_runs", "features: cli")
+code, out = grouped(**{"tests__stray.rs": "#[test]\nfn never_compiled() {}\n"})
+expect("a test file no target declares is refused", code, out, 1, "tests/stray.rs", "no test target compiles it")
+code, out = grouped("--test tools uv_operator:: uv_operatr::")
+expect("a filter that names no test is refused", code, out, 1, "uv_operatr::", "names no test")
+code, out = grouped(**{"tests__tools.rs": GROUPED["tests__tools.rs"] + "mod other;\n",
+                       "tests__other.rs": "#[test]\nfn other() {}\n",
+                       "tests__uv_operator.rs": INTEGRATION.replace(
+    "fn a_uv_step_runs() {}", "fn a_uv_step_runs() { unsafe { std::env::set_var(\"A\", \"b\") } }")})
+expect("a grouped file that sets an environment variable is refused", code, out, 1,
+       "tests/uv_operator.rs:6", "set_var")
+code, out = run(**{"tests__uv_operator.rs": INTEGRATION.replace(
+    "fn a_uv_step_runs() {}", "fn a_uv_step_runs() { unsafe { std::env::set_var(\"A\", \"b\") } }")})
+expect("a file with a target of its own may set one", code, out, 0)
+code, out = grouped(**{"DOTgithub__workflows__more.yml": "jobs:\n  a:\n    steps:\n"
+                       "      - run: cargo test --test tools uv_operator:: -- --include-ignored\n"})
+expect("a filter's colon in a one-line run: is refused", code, out, 1, "more.yml:4", "invalid YAML")
+SET_VAR = "#[test]\nfn sets_one() { unsafe { std::env::set_var(\"A\", \"b\") } }\n"
+code, out = grouped(**{"tests__tools.rs": GROUPED["tests__tools.rs"] + SET_VAR})
+expect("a test in a grouping root that sets one is refused", code, out, 1, "tests/tools.rs:4", "set_var")
+code, out = grouped(**{"tests__tools.rs": GROUPED["tests__tools.rs"] + '#[cfg(not(feature = "cli"))]\nmod never;\n',
+                       "tests__never.rs": "#[test]\nfn unreachable() {}\n"})
+expect("a file declared under a gate its target rules out is refused", code, out, 1,
+       "tests/never.rs", "nothing in it is ever compiled")
+PLAIN = "#[test]\nfn plain() {}\n"
+for name, command, want in (
+        ("a misspelt filter over every target is refused", "cargo test --workspace -- plian::", 1),
+        ("a misspelt filter over --tests is refused", "cargo test --tests -- plian::", 1),
+        ("a filter over every target that names a test passes", "cargo test --workspace -- plain::", 0),
+        ("--ignored on a file with no ignored test is refused", "cargo test --test tools -- --ignored plain::", 1),
+        ("--include-ignored on one runs its tests", "cargo test --test tools -- --include-ignored plain::", 0),
+        ("a filter whose every test is skipped is refused", "cargo test --test tools -- plain:: --skip plain::", 1)):
+    code, out = grouped(**{"tests__tools.rs": GROUPED["tests__tools.rs"] + "mod plain;\n", "tests__plain.rs": PLAIN,
+                           "DOTgithub__workflows__more.yml": f"jobs:\n  a:\n    steps:\n      - run: |\n          {command}\n"})
+    expect(name, code, out, want, *(["names no test"] if want else []))
+MORE = "jobs:\n  a:\n    steps:\n      - run: "
+for name, command, want, text in (
+        ("a misspelt filter in a single-quoted run: is refused", "'cargo test --test tools uv_operatr::'", 1, "names no test"),
+        ("a misspelt filter in a double-quoted run: is refused", '"cargo test --test tools uv_operatr::"', 1, "names no test"),
+        ("a quoted run: that names a test passes", '"cargo test --test tools -- --include-ignored uv_operator::"', 0, ""),
+        ("a command whose quotes do not close is an error", "|\n          cargo test --test tools 'uv", 2, "cannot read"),
+        ("printed text over several lines that names a command is an error",
+         '|\n          echo "run\n          cargo test --test tools\n          "', 2, "cannot read"),
+        ("cargo and test may stand further apart", "cargo  test --lib enginee", 1, "the filter enginee"),
+        ("the second command of a line is read too",
+         "cargo test --test tools -- --include-ignored uv_operator:: && cargo test --lib enginee", 1, "names no test"),
+        ("a command after an assignment and before a redirect is read",
+         "|\n          A=1 cargo test --lib enginee 2>&1 | tee log", 1, "the filter enginee"),
+        ("a command printed and not run is not read", 'echo "cargo test --lib enginee"', 0, ""),
+        ("a plain run: over two lines is one command", "cargo test --lib\n          enginee", 1, "the filter enginee"),
+        ("--exact with a macro's module names no test", "cargo test --lib -- --exact --include-ignored protocol_test::fixture::tests", 1,
+         "names no test"),
+        ("a name past a macro's module is not taken on trust",
+         "cargo test --lib -- --include-ignored protocol_test::fixture::tests::twoo", 1, "names no test")):
+    code, out = run(**{**GROUPED, "DOTgithub__workflows__ci.yml": WORKFLOW.replace("--test uv_operator", TOOLS),
+                       "DOTgithub__workflows__more.yml": MORE + command + "\n"})
+    expect(name, code, out, want, text)
+code, out = grouped("--test tools common::", **{"DOTgithub__workflows__more.yml":
+                    "jobs:\n  a:\n    steps:\n      - name: cargo test --test tools -- --include-ignored\n        run: true\n"})
+expect("a step's name covers nothing", code, out, 1, "uv_operator::a_uv_step_runs")
+for name, script in (
+        ("a command that only lists tests covers none", "cargo test --test tools -- --list --ignored"),
+        ("a command that only builds tests covers none", "cargo test --no-run --test tools -- --ignored")):
+    code, out = grouped("--test tools common::", **{"DOTgithub__workflows__more.yml": MORE + "|\n          " + script + "\n"})
+    expect(name, code, out, 1, "uv_operator::a_uv_step_runs")
+for name, line in (("a heredoc", "cat <<EOF\n          text\n          EOF"),
+                   ("a quoted <<", "echo 'VALUE<<EOF' >> \"$GITHUB_ENV\"")):
+    for then, want, text in (("cargo test --lib enginee", 2, "a step of its own"), ("true", 0, "")):
+        code, out = run(**{"DOTgithub__workflows__more.yml": MORE + f"|\n          {line}\n          {then}\n"})
+        expect(f"{name} in a step that runs `{then}` is {'refused' if want else 'fine'}", code, out, want, text)
+for flag in ("--doc", "--examples", "--example=e", "--bench b"):
+    code, out = grouped("--test tools common::", **{"DOTgithub__workflows__more.yml":
+                        MORE + f"cargo test {flag} -- --ignored\n"})
+    expect(f"{flag} covers no integration test", code, out, 1, "uv_operator::a_uv_step_runs")
+code, out = run(**{"DOTgithub__workflows__more.yml": MORE + "cargo test --doc some_item\n"})
+expect("a filter on documentation tests is not judged", code, out, 0)
+code, out = run(**{"src__lib.rs": LIB.replace("mod engine;\n", "")})
+expect("a source file no module declares is refused, with its filter", code, out, 1,
+       "src/engine.rs: neither the library nor the binary compiles it", "the filter engine::extension_tests")
+AT_PATH = {"tests__tools.rs": GROUPED["tests__tools.rs"] + '#[path = "elsewhere/real.rs"]\nmod named;\n',
+           "tests__elsewhere__real.rs": PLAIN}
+code, out = grouped(**AT_PATH)
+expect("a file a #[path] names is compiled", code, out, 0)
+code, out = grouped(**{**AT_PATH, "tests__named.rs": PLAIN})
+expect("the usual file beside a #[path] is not", code, out, 1, "tests/named.rs", "no test target compiles it")
+code, out = grouped(**{"tests__tools.rs": None})
+expect("a target whose root is missing is refused", code, out, 1, "tests/tools.rs", "not there")
+
 code, out = run(**{"Cargo.toml": CARGO.replace(', "/operators/a/a.py"', "")})
 expect("an embedded file left out of include is refused", code, out, 1,
        "src/operator.rs", "operators/a/a.py")
@@ -202,13 +320,17 @@ code, out = run(**{"skills__README.md": "maintainer notes\n",
 expect("a file build.rs does not embed is not required", code, out, 0)
 
 code, out = run(**{"src__operator.rs": EMBED + "\n#[cfg(test)]\nmod reference;\n",
-                   "src__operator__reference.rs": 'const F: &str = include_str!("../../tests/fixtures/f.json");\n',
+                   "src__operator__reference.rs": 'const F: &str = include_str!("../../tests/fixtures/f.json");\nmod deep;\n',
                    "src__operator__reference__deep.rs": 'const G: &str = include_str!("../../../tests/g.json");\n'})
 expect("an embed in a file declared #[cfg(test)] mod name; is not required", code, out, 0)
 code, out = run(**{"src__operator.rs": EMBED + "\nmod reference;\n",
                    "src__operator__reference.rs": 'const F: &str = include_str!("../../tests/fixtures/f.json");\n'})
 expect("an embed in an out-of-line module compiled into the crate is required", code, out, 1,
        "src/operator/reference.rs", "tests/fixtures/f.json")
+
+code, out = run(**{"src__lib.rs": LIB + '#[cfg(test)]\n#[path = "operator.rs"]\nmod operator_tests;\n',
+                   "Cargo.toml": CARGO.replace(', "/operators/a/a.py"', "")})
+expect("an embed in a file compiled into the crate and its tests is required", code, out, 1, "operators/a/a.py")
 
 wf = WORKFLOW.replace("engine::extension_tests protocol_test\n", "engine::extension_tests protocol_test --skip one\n")
 code, out = run(**{"DOTgithub__workflows__ci.yml": wf})

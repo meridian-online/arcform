@@ -1038,8 +1038,23 @@ fn overlay_geometry_sql(recording: &Recording) -> String {
         ),
         _ => unreachable!("admitted overlay enum"),
     };
+    // What is added beside each table's own columns: `other`'s are prefixed by the time
+    // the least dimension joins them.
+    let (on_table, on_other): (&[&str], &[&str]) = match choice(arguments, "kind", &OVERLAYS) {
+        "intersection" => (&["__arc_row", "__arc_least"], &["__arc_row"]),
+        "clip" => (&["__arc_row", "__arc_cover", "__arc_least"], &["__arc_row"]),
+        "difference" => (&["__arc_row", "__arc_cover"], &["__arc_row"]),
+        _ => (
+            &["__arc_row", "__arc_cover", "__arc_least"],
+            &["__arc_row", "__arc_cover"],
+        ),
+    };
+    let guard = refuse_working_columns(
+        OVERLAY_GEOMETRY,
+        &[(recording.on, on_table), (other, on_other)],
+    );
     format!(
-        "{}CREATE OR REPLACE TABLE {step} AS\n{query};\n",
+        "{}{guard}CREATE OR REPLACE TABLE {step} AS\n{query};\n",
         load_extensions_sql(&["spatial"])
     )
 }
@@ -1283,9 +1298,13 @@ fn geocode_forward_sql(recording: &Recording) -> String {
         first(&by_postcode, "__arc_n"),
         first(&every, "__arc_n"),
     );
+    let guard = refuse_working_columns(
+        GEOCODE_ADDRESS,
+        &[(recording.on, &["__arc_text", "__arc_words"])],
+    );
     makes_and_names(
         recording,
-        &load_extensions_sql(&["spatial"]),
+        &format!("{}{guard}", load_extensions_sql(&["spatial"])),
         &query,
         &[
             &column_or(arguments, "into", "geometry"),
@@ -1328,9 +1347,13 @@ fn geocode_reverse_sql(recording: &Recording) -> String {
         lon_lat(&recording.column("geometry")),
         near_in_latitude("__arc_asked.__arc_at", "__arc_known.__arc_at", &max),
     );
+    let guard = refuse_working_columns(
+        GEOCODE_ADDRESS,
+        &[(recording.on, &["__arc_at", "__arc_row"])],
+    );
     makes_and_names(
         recording,
-        &format!("{}{XY_ORDER}", load_extensions_sql(&["spatial"])),
+        &format!("{}{XY_ORDER}{guard}", load_extensions_sql(&["spatial"])),
         &query,
         &[
             &column_or(arguments, "into", "address"),
@@ -1623,8 +1646,12 @@ fn join_spatial_sql(recording: &Recording) -> String {
         );
     }
     let (at, other_at) = ("__arc_left.__arc_at", "__arc_right.__arc_at");
+    let guard = refuse_working_columns(
+        JOIN_SPATIAL,
+        &[(recording.on, &["__arc_at"]), (other, &["__arc_at"])],
+    );
     format!(
-        "{load}{XY_ORDER}CREATE OR REPLACE TABLE {step} AS\n\
+        "{load}{XY_ORDER}{guard}CREATE OR REPLACE TABLE {step} AS\n\
          WITH __arc_left AS (SELECT *, {} AS __arc_at FROM {t}),\n     \
               __arc_right AS (SELECT *, {} AS __arc_at FROM {o})\n\
          SELECT __arc_left.* EXCLUDE (__arc_at), COLUMNS(__arc_right.* EXCLUDE (__arc_at)) AS '{prefix}\\0'\n\

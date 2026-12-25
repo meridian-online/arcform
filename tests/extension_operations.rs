@@ -3077,4 +3077,30 @@ SELECT * FROM (VALUES
             "",
         ]
     );
+
+    // The table's own column would be read as the parsed address.
+    let clash = Protocol::live();
+    clash.add_sql_step(
+        "seed",
+        "models/00_seed.sql",
+        "CREATE OR REPLACE TABLE offices AS SELECT '1 Main St, Austin, TX' AS addr, 'kept' AS __arc_address;\n",
+    );
+    clash.ok(&[
+        "operation",
+        "record",
+        "parse-address",
+        "--on",
+        "offices",
+        "--name",
+        "out",
+        "--arg",
+        "column=addr",
+    ]);
+    let run = clash.arc(&["run"]);
+    let said = String::from_utf8_lossy(&[run.stdout, run.stderr].concat()).into_owned();
+    assert!(!run.status.success(), "{said}");
+    assert!(
+        said.contains("the table offices already has a column called __arc_address,"),
+        "{said}"
+    );
 }

@@ -1047,16 +1047,19 @@ fn find_outliers_sql(recording: &Recording) -> String {
         ),
     };
 
+    let working: Vec<&str> = exclude_list.split(", ").collect();
+    let guard = refuse_working_columns(FIND_OUTLIERS, &[(recording.on, &working)]);
+
     match action {
         "keep_outliers" => format!(
-            "CREATE OR REPLACE TABLE {table} AS\n\
+            "{guard}CREATE OR REPLACE TABLE {table} AS\n\
              WITH {stats_ctes}\n\
              SELECT * EXCLUDE ({exclude_list})\n\
              FROM __arc_stats\n\
              WHERE {flag_expr};\n"
         ),
         "drop_outliers" => format!(
-            "CREATE OR REPLACE TABLE {table} AS\n\
+            "{guard}CREATE OR REPLACE TABLE {table} AS\n\
              WITH {stats_ctes}\n\
              SELECT * EXCLUDE ({exclude_list})\n\
              FROM __arc_stats\n\
@@ -1075,7 +1078,7 @@ fn find_outliers_sql(recording: &Recording) -> String {
             };
             format!(
                 "BEGIN TRANSACTION;\n\
-                 CREATE OR REPLACE TABLE {table} AS\n\
+                 {guard}CREATE OR REPLACE TABLE {table} AS\n\
                  WITH {stats_ctes}\n\
                  SELECT * EXCLUDE ({exclude_list}),\n\
                         {flag_expr} AS __arc_outlier{score_select}\n\
@@ -2127,9 +2130,13 @@ fn build_features_sql(recording: &Recording) -> String {
                 .unwrap_or(&default_into);
             if strategy == "width" {
                 let val = format!("CAST({col} AS DOUBLE)");
+                let guard = refuse_working_columns(
+                    BUILD_FEATURES,
+                    &[(recording.on, &["__arc_min", "__arc_max"])],
+                );
                 format!(
                     "BEGIN TRANSACTION;\n\
-                     CREATE OR REPLACE TABLE {table} AS\n\
+                     {guard}CREATE OR REPLACE TABLE {table} AS\n\
                      WITH __arc_bounds AS (\n\
                        SELECT *,\n\
                               min({val}) {over_part} AS __arc_min,\n\
@@ -2146,6 +2153,8 @@ fn build_features_sql(recording: &Recording) -> String {
                     column_ident(into),
                 )
             } else {
+                let guard =
+                    refuse_working_columns(BUILD_FEATURES, &[(recording.on, &["__arc_rn"])]);
                 let ntile_over = match partition_by {
                     Some(p) => format!(
                         "OVER (PARTITION BY {p}\nORDER BY CAST({col} AS DOUBLE) ASC, __arc_rn ASC)"
@@ -2154,7 +2163,7 @@ fn build_features_sql(recording: &Recording) -> String {
                 };
                 format!(
                     "BEGIN TRANSACTION;\n\
-                     CREATE OR REPLACE TABLE {table} AS\n\
+                     {guard}CREATE OR REPLACE TABLE {table} AS\n\
                      WITH __arc_src AS MATERIALIZED (\n\
                        SELECT *, row_number() OVER () AS __arc_rn\n\
                        FROM {from}\n\
@@ -3340,9 +3349,10 @@ fn classify_neighbours_sql(recording: &Recording) -> String {
         .to_string(),
     };
 
+    let guard = refuse_working_columns(CLASSIFY_NEIGHBOURS, &[(recording.on, &["__arc_rn"])]);
     format!(
         "BEGIN TRANSACTION;\n\
-         CREATE OR REPLACE TABLE {table} AS\n\
+         {guard}CREATE OR REPLACE TABLE {table} AS\n\
          WITH __arc_q_all AS MATERIALIZED (\n\
            SELECT *, row_number() OVER () AS __arc_rn\n\
            FROM {from}\n\

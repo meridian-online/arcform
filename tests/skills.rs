@@ -82,7 +82,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 const ARC: &str = env!("CARGO_BIN_EXE_arc");
 

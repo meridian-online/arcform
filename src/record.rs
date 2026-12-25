@@ -1451,6 +1451,43 @@ fn refuse_internal_name_clash(operation: &str, step: &str, sql: String) -> Strin
     format!("{}{guard}{}", &sql[..start], &sql[start..])
 }
 
+/// The statement that fails a run of `operation` when a table it reads already has a
+/// column the step means to add beside `*` and drop again. `tables` pairs each table
+/// read with the names the step gives its working columns there; no name, no statement.
+///
+/// DuckDB gives the second of two columns of one name a suffix, so the step would read
+/// and drop the table's column and leave its own (`__arc_rn_1`), with no error. Nothing
+/// of that shows in the table made, unlike the clash [`refuse_internal_name_clash`]
+/// looks for afterwards, so a writer puts this before its `CREATE` and a refused run
+/// writes nothing. It names only the catalogue, so it adds no table to the step's reads.
+fn refuse_working_columns(operation: &str, tables: &[(&str, &[&str])]) -> String {
+    let clashes: Vec<String> = tables
+        .iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(table, names)| {
+            let names: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
+            format!(
+                "(lower(table_name) = lower('{}') AND lower(column_name) IN ({}))",
+                sql_escape(table),
+                names.join(", ")
+            )
+        })
+        .collect();
+    if clashes.is_empty() {
+        return String::new();
+    }
+    format!(
+        "SELECT CASE WHEN count(*) > 0 THEN error('{operation}: the table ' || \
+         min(table_name || ' already has a column called ' || column_name) || \
+         ', a name this step uses for itself; rename that column first') END\n\
+         FROM duckdb_columns()\n\
+         WHERE database_name = current_database()\n  \
+           AND schema_name = current_schema()\n  \
+           AND ({});\n",
+        clashes.join("\n    OR "),
+    )
+}
+
 /// Whether `text` is one column name as [`column_ident`] writes it, bare or in quotes.
 fn is_one_name(text: &str) -> bool {
     match text

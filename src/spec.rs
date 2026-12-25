@@ -101,6 +101,22 @@
 //! - [`IMPLICIT_ENGINE_ALIAS`]: the name a top-level non-DuckDB `engine:` is attached
 //!   under when no connection is named after it
 //!
+//! What `arc database` answers with (the `database::types` module; plain values with no
+//! behaviour beyond reading and writing a table's name, so a tool that asks arc about a
+//! database reads the answer into the types arc wrote it from):
+//!
+//! - [`TableRef`]: a table as a reader names it, `schema.name`, read and written with
+//!   DuckDB's quoting
+//! - [`TableEntry`], [`TableKind`]: one table or view of a database, with its column
+//!   names and the row count and size the database keeps for it
+//! - [`TableDescription`], [`ColumnEntry`], [`ColumnStats`], [`ForeignKey`]: one table's
+//!   columns, keys in both directions, triggers and kept statistics
+//! - [`Sample`], [`SampleFile`]: the Parquet files a sample was written to, and the limit
+//!   that stopped it, if one did
+//! - [`Limits`], [`Limit`]: how much one request may read and for how long
+//! - [`DatabaseError`], [`DatabaseErrorCode`]: why a request failed, its message already
+//!   scrubbed of every credential
+//!
 //! Vetted DuckDB extension metadata (read-only, compiled into the crate):
 //!
 //! - [`ExtensionSource`], [`VettedExtensionInfo`], [`vetted_extensions`] — the repository
@@ -389,6 +405,10 @@ pub use crate::connection::{
     Connection, ConnectionDescriptor, ConnectionPrelude, ConnectionType, IMPLICIT_ENGINE_ALIAS,
     PreludeMode, PreludeOptions, PreludeTempFile, RequiredExtension, SkippedConnection,
     connection_prelude,
+};
+pub use crate::database::types::{
+    ColumnEntry, ColumnStats, DatabaseError, DatabaseErrorCode, ForeignKey, Limit, Limits, Sample,
+    SampleFile, TableDescription, TableEntry, TableKind, TableRef,
 };
 pub use crate::edit::{
     Landing, PathPart, SpecEdit, ValidatedSpec, apply_edits, apply_yaml_edits, create_spec,

@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-mod common;
+use crate::common;
 use common::{arc_run, step_outcome, strip_ansi};
 
 const MANIFEST: &str = r#"name: lake_publish

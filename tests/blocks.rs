@@ -2,8 +2,7 @@
 //! that breaks a rule by name before anything runs, and refuses to run one whose setting
 //! this version reads and can't run yet. Through the real `arc` binary.
 
-#[allow(dead_code)]
-mod common;
+use crate::common;
 
 use common::blocks::{ALL_COMPANIES_SQL, COMPANIES, folder, has_log, run};
 

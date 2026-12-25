@@ -2,14 +2,7 @@
 //! a `Retry-After` is waited for, a stuck source ends at the step's `timeout_sec`, and
 //! `modified_after` counts from when the source was last asked.
 
-#[path = "common/site.rs"]
-#[allow(dead_code)]
-mod site;
-
-#[allow(dead_code)]
-mod common;
-
-use site::Site;
+use crate::common::{self, site::Site};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};

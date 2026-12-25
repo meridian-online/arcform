@@ -19,7 +19,7 @@
 //!   6. **an agent is told** — `arc mcp`'s `protocol_run` carries the same warning.
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::{Command, Output};
