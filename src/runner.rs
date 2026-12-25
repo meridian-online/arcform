@@ -1650,6 +1650,37 @@ pub(crate) fn run_with_overrides_and_scrubber(
     // store before anything is initialised. Touches neither when no step needs a pack.
     let mut pack_plan = PackPlan::build(&manifest)?;
 
+    // Print any warnings from asset discovery (e.g. unparseable SQL).
+    for warning in &asset_graph.warnings {
+        terminal::eprintln_warning(warning);
+    }
+
+    // A case collision (two produces:/depends_on: declarations differing only by
+    // case) is a manifest defect independent of anything on disk — refused before
+    // anything runs, not tolerated with a warning.
+    asset_graph.validate_no_case_collisions()?;
+
+    // Each step comes after the steps that make what it reads.
+    let step_order: Vec<String> = manifest
+        .top_level_steps()
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
+    asset_graph.validate_order(&step_order)?;
+
+    // Earlier successful runs' measures are what a check reads as `measure_history`, and
+    // are wanted only when a check or measure step could read them. Under `arc test` a CSV
+    // stands in for them; it is read here, before anything is initialised, so a CSV
+    // that cannot be read leaves no run behind.
+    let reads_history = manifest
+        .top_level_steps()
+        .iter()
+        .any(|s| s.is_check() || s.is_measure());
+    let history_csv = match std::env::var_os(check::MEASURE_HISTORY_ENV) {
+        Some(csv) if reads_history => Some(check::history_from_csv(Path::new(&csv))?),
+        _ => None,
+    };
+
     // A block or a wait is read and checked, and not run yet. Refused here, after each
     // check above has had its say and before anything is initialised, so the refusal
     // leaves no run behind.
@@ -1672,6 +1703,12 @@ pub(crate) fn run_with_overrides_and_scrubber(
 
     // Start a new run log.
     let run_id = state.start_run()?;
+    // From here a refusal has a stored run to finish: every error before the first step
+    // goes through this, so none leaves a run with no outcome.
+    let refuse = |e: Error| {
+        let _ = state.finish_run(&run_id, 0, "error", 0);
+        scrubber.scrub_error(e)
+    };
     env_map.insert(RUN_ID_ENV.to_string(), run_id.clone());
     if publish {
         env_map.insert(PUBLISH_ENV.to_string(), "required".to_string());
@@ -1686,28 +1723,6 @@ pub(crate) fn run_with_overrides_and_scrubber(
     // Who produces what — computed once, consulted both by staleness detection and by
     // the artifact hash each successful step records for the *next* run to compare.
     let all_produced = all_produced_assets(&asset_graph);
-
-    // Print any warnings from asset discovery (e.g. unparseable SQL).
-    for warning in &asset_graph.warnings {
-        terminal::eprintln_warning(warning);
-    }
-
-    // A case collision (two produces:/depends_on: declarations differing only by
-    // case) is a manifest defect independent of anything on disk — refused before
-    // anything runs, not tolerated with a warning. Unconditional: the collision
-    // exists in the manifest whether or not `has_assets()` would otherwise gate the
-    // rest of this section.
-    asset_graph.validate_no_case_collisions()?;
-
-    // If the graph has assets, validate step ordering against dependencies.
-    if asset_graph.has_assets() {
-        let step_order: Vec<String> = manifest
-            .top_level_steps()
-            .iter()
-            .map(|s| s.name.clone())
-            .collect();
-        asset_graph.validate_order(&step_order)?;
-    }
 
     // Determine which steps are stale, and — for the fresh ones — the typed reason
     // they can be skipped (recorded per step in the contract).
@@ -1725,7 +1740,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
         &resolved_params,
         &pack_plan,
     )
-    .map_err(|e| scrubber.scrub_error(e))?;
+    .map_err(refuse)?;
 
     // The steps this run will start: a stale step that publishes is left out of a run
     // that may not publish, so it needs neither its secrets nor its packs.
@@ -1742,20 +1757,13 @@ pub(crate) fn run_with_overrides_and_scrubber(
 
     // Refuse before step 1 (and before downloading packs or running hooks) if any required
     // secret for runnable steps, lifecycle hooks, or active connections is missing or empty.
-    if let Err(e) =
-        crate::secrets::check_missing_secrets(&manifest, &will_run, publish, &secret_resolver)
-    {
-        let _ = state.finish_run(&run_id, 0, "error", 0);
-        return Err(scrubber.scrub_error(e));
-    }
+    crate::secrets::check_missing_secrets(&manifest, &will_run, publish, &secret_resolver)
+        .map_err(refuse)?;
 
     // Every pack a step that will run needs, present and checked before the first step:
     // downloaded where the run may, refused by name where it may not. A step that is
     // skipped needs none of its packs.
-    if let Err(e) = pack_plan.ensure(&will_run, assets) {
-        let _ = state.finish_run(&run_id, 0, "error", 0);
-        return Err(scrubber.scrub_error(e));
-    }
+    pack_plan.ensure(&will_run, assets).map_err(refuse)?;
 
     // The shared fetch cache, resolved once for the run and handed to every operator
     // step. `None` when `$ARCFORM_FETCH_CACHE` says `off` or there is no home
@@ -1763,19 +1771,6 @@ pub(crate) fn run_with_overrides_and_scrubber(
     // cache existed, which is the comparison the cache is held to.
     let fetch_cache = crate::fetch_cache::FetchCache::from_env();
     let forwarded_secrets = std::sync::Mutex::new(Vec::<String>::new());
-
-    // Earlier successful runs' measures are what a check reads as `measure_history`, and
-    // are wanted only when a check or measure step could read them. Under `arc test` a CSV
-    // stands in for them; it is read here, before the run's stream exists, so a CSV that
-    // cannot be read fails the run without leaving a partial stream behind.
-    let reads_history = manifest
-        .top_level_steps()
-        .iter()
-        .any(|s| s.is_check() || s.is_measure());
-    let history_csv = match std::env::var_os(check::MEASURE_HISTORY_ENV) {
-        Some(csv) if reads_history => Some(check::history_from_csv(Path::new(&csv))?),
-        _ => None,
-    };
 
     // --- Live Protocol+Run contract ---
     // Persist the asset graph + a per-step status stream instead of discarding the

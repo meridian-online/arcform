@@ -330,3 +330,36 @@ steps:
         "error should mention the bad duration: {msg}"
     );
 }
+
+// A tool that cannot be identified stops the run while it decides which steps to run,
+// after the run has started: the stored run finishes as `error` with no step executed.
+#[test]
+fn a_missing_tool_finishes_the_stored_run_as_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = r#"
+name: test
+steps:
+  - name: describe
+    command: "echo describing"
+    preconditions:
+      - tool:
+          path: bin/not_installed
+          contents: true
+"#;
+    setup_project(dir.path(), yaml, &[]);
+    let engine = MockEngine::new();
+    let db = dir.path().join("state.duckdb");
+    let state = crate::state::DuckDbStateBackend::new(&db);
+    let err = run(dir.path(), &engine, &state, false).unwrap_err();
+    assert!(err.to_string().contains("not_installed"), "{err}");
+
+    let conn = crate::scratch_duckdb::open(&db).unwrap();
+    let runs: Vec<(Option<String>, Option<i64>, bool)> = conn
+        .prepare("SELECT outcome, steps_executed, finished_at IS NOT NULL FROM _arcform_runs")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert_eq!(runs, [(Some("error".to_string()), Some(0), true)]);
+}

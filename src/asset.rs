@@ -886,14 +886,6 @@ impl AssetGraph {
         }
         found
     }
-
-    /// Check if this graph has any asset information worth validating.
-    /// Returns false if no steps have any known assets (pure v0.1 manifest).
-    pub fn has_assets(&self) -> bool {
-        self.steps
-            .values()
-            .any(|sa| !sa.produces.is_empty() || !sa.reads.is_empty())
-    }
 }
 
 /// Whether a normalised written path `norm` of `kind` overlaps a declared normalised input path.
@@ -1868,7 +1860,7 @@ mod tests {
         graph.validate_order(&order).unwrap();
     }
 
-    // Empty graph (no assets at all) has_assets returns false.
+    // A bare command step gives the graph no assets, and its order is valid.
     #[test]
     fn test_no_assets_graph() {
         let dir = tempfile::tempdir().unwrap();
@@ -1879,7 +1871,14 @@ mod tests {
             &[],
         );
 
-        assert!(!graph.has_assets(), "bare command step has no assets");
+        assert!(
+            graph
+                .steps
+                .values()
+                .all(|sa| sa.produces.is_empty() && sa.reads.is_empty()),
+            "bare command step has no assets"
+        );
+        graph.validate_order(&["greet".to_string()]).unwrap();
     }
 
     // upstream_assets walks producers' reads to a fixed point, and stops on a cycle.
