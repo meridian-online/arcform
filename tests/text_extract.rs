@@ -50,6 +50,14 @@ steps:
       column: body
       language: false
       prefix: review_
+  - name: language_only
+    op: analyse_text@1
+    with:
+      input: corpus
+      output: corpus_language
+      column: body
+      sentiment: false
+      prefix: doc_
 "#,
     )
     .unwrap();
@@ -135,6 +143,31 @@ steps:
             "review_sentiment_negative",
             "review_sentiment_neutral",
             "review_sentiment_label",
+        ]
+    );
+
+    // Language-only step with prefix writes only the five prefixed language columns.
+    let lang_cols = rows("SELECT column_name FROM (DESCRIBE corpus_language)");
+    assert_eq!(
+        lang_cols,
+        [
+            "id",
+            "body",
+            "doc_language_code",
+            "doc_language_name",
+            "doc_language_script",
+            "doc_language_confidence",
+            "doc_language_reliable",
+        ]
+    );
+    let lang_only_rows = rows(
+        "SELECT concat_ws('|', id, coalesce(doc_language_code, 'null')) \
+         FROM corpus_language ORDER BY id",
+    );
+    assert_eq!(
+        lang_only_rows,
+        [
+            "1|eng", "2|eng", "3|eng", "4|fra", "5|deu", "6|null", "7|null",
         ]
     );
 

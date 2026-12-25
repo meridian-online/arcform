@@ -349,5 +349,32 @@ mod tests {
                 .contains("`sentiment: true`, `language: true` or both")
         );
         assert!(refused("{input: a, output: main.A, column: c}").contains("different table"));
+        assert!(
+            refused("{input: a, output: b, column: c, prefix: '   '}")
+                .contains("`prefix` must be a non-empty column name")
+        );
+        assert!(
+            refused("{input: a, output: b, column: c, prefix: \"bad\\u0001\"}")
+                .contains("invalid control characters")
+        );
+
+        let lang_only = AnalyseTextConfig::parse(
+            &serde_yaml::from_str(
+                "{input: a, output: b, column: c, sentiment: false, prefix: doc_}",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let names: Vec<String> = lang_only.added().into_iter().map(|c| c.name).collect();
+        assert_eq!(
+            names,
+            [
+                "doc_language_code",
+                "doc_language_name",
+                "doc_language_script",
+                "doc_language_confidence",
+                "doc_language_reliable",
+            ]
+        );
     }
 }

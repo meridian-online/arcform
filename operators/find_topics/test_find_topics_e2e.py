@@ -175,6 +175,36 @@ class EndToEnd(unittest.TestCase):
         indices = [r["row_index"] for r in weights.to_pylist()]
         self.assertEqual(indices, [i for i in range(len(CORPUS)) for _ in range(2)])
 
+    def test_nanosecond_timestamp_id_preserves_type_order_and_refuses_duplicates(self):
+        # Non-zero nanoseconds would raise ValueError if converted through Python datetime.
+        base_ns = 1_700_000_000_000_000_123
+        ns_values = [base_ns + i * 1_000_000_007 for i in range(len(CORPUS))]
+        reversed_ns = list(reversed(ns_values))
+        table = pa.table({
+            "ts": pa.array(reversed_ns, type=pa.timestamp("ns", tz="UTC")),
+            "body": [t for _, t in reversed(CORPUS)],
+        })
+        _, weights = self.ok(
+            table, "--column", "body", "--id", "ts", "--topics", "2", "--top-words", "3"
+        )
+        self.assertEqual(weights.schema.field("ts").type, pa.timestamp("ns", tz="UTC"))
+        # Read raw int64 ticks to verify exact nanosecond values and sorted ascending order.
+        raw_ticks = weights.column("ts").cast(pa.int64()).to_pylist()
+        self.assertEqual(raw_ticks, [t for t in ns_values for _ in range(2)])
+
+        # Duplicate nanosecond timestamps are refused cleanly with exit 2.
+        self.out.unlink()
+        self.weights.unlink()
+        dup_ns = [base_ns, base_ns, base_ns + 1, base_ns + 2]
+        dup_table = pa.table({
+            "ts": pa.array(dup_ns, type=pa.timestamp("ns")),
+            "body": ["alpha beta", "alpha gamma", "delta epsilon", "delta zeta"],
+        })
+        self.assertIn(
+            "repeats",
+            self.refused(dup_table, "--column", "body", "--id", "ts", "--topics", "2", "--min-df", "1"),
+        )
+
     def test_refusals_after_reading_the_table(self):
         good = {"doc_id": ["a", "b", "c", "d"], "body": ["alpha beta", "alpha gamma", "delta epsilon", "delta zeta"]}
         args = ("--column", "body", "--id", "doc_id", "--topics", "2", "--min-df", "1")

@@ -184,8 +184,14 @@ def _check_text_type(pa, arrow_type, col_name: str) -> None:
 
 
 def _read(path: str, column: str, id_col: str | None):
-    """Read `(ids, id_type, texts)` from `path`, sorted by `id` when `id_col` is given."""
+    """Read `(ids_array, texts)` from `path`, sorted by `id` when `id_col` is given.
+
+    Sorting and deduplication stay in Arrow (`pyarrow.compute`) rather than converting
+    ids through Python objects, so nanosecond timestamps (`timestamp[ns]`) and other
+    Arrow scalar types survive intact without pandas or precision loss.
+    """
     import pyarrow as pa
+    import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
     try:
@@ -214,27 +220,29 @@ def _read(path: str, column: str, id_col: str | None):
             raise Refusal(f"the table has no column {id_col!r}")
         id_field = table.schema.field(id_col)
         _check_id_type(pa, id_field.type, id_col)
-        raw_ids = table.column(id_col).to_pylist()
-        null_ids = sum(1 for v in raw_ids if v is None)
-        if null_ids:
+        id_arr = table.column(id_col).combine_chunks()
+        if id_arr.null_count:
             raise Refusal(
-                f"{null_ids} rows have a NULL {id_col!r}; filter them in a SQL step first"
+                f"{id_arr.null_count} rows have a NULL {id_col!r}; filter them in a SQL step first"
             )
-        seen = set()
-        for v in raw_ids:
-            if v in seen:
-                raise Refusal(f"id column {id_col!r} repeats {v!r}; each document needs one id")
-            seen.add(v)
-        order = sorted(range(len(raw_ids)), key=lambda i: raw_ids[i])
-        ids = [raw_ids[i] for i in order]
+        indices = pc.sort_indices(id_arr)
+        ids_array = pc.take(id_arr, indices)
+        n = len(ids_array)
+        if n > 1:
+            same_as_next = pc.equal(ids_array.slice(0, n - 1), ids_array.slice(1))
+            if pc.any(same_as_next).as_py():
+                dup_idx = same_as_next.to_pylist().index(True)
+                dup_text = ids_array.slice(dup_idx, 1).cast(pa.string())[0].as_py()
+                raise Refusal(
+                    f"id column {id_col!r} repeats {dup_text!r}; each document needs one id"
+                )
+        order = indices.to_pylist()
         texts = [str(raw_texts[i]) for i in order]
-        id_type = id_field.type
     else:
-        ids = list(range(len(raw_texts)))
+        ids_array = pa.array(range(len(raw_texts)), pa.int64())
         texts = [str(v) for v in raw_texts]
-        id_type = pa.int64()
 
-    return ids, id_type, texts
+    return ids_array, texts
 
 
 def run(
@@ -270,12 +278,13 @@ def run(
 
     import numpy as np
     import pyarrow as pa
+    import pyarrow.compute as pc
     import pyarrow.parquet as pq
     from sklearn.decomposition import LatentDirichletAllocation
     from sklearn.feature_extraction.text import CountVectorizer
 
     try:
-        ids, id_type, texts = _read(input_path, column, id_col)
+        ids_array, texts = _read(input_path, column, id_col)
         n_docs = len(texts)
         if n_docs < topics:
             raise Refusal(
@@ -343,18 +352,18 @@ def run(
         )
 
         id_col_out = id_col if id_col is not None else "row_index"
-        w_ids = []
+        repeat_indices: list[int] = []
         w_topics: list[int] = []
         w_weights: list[float] = []
-        for doc_idx, doc_id in enumerate(ids):
+        for doc_idx in range(n_docs):
             for new_num, raw_idx in enumerate(order, start=1):
-                w_ids.append(doc_id)
+                repeat_indices.append(doc_idx)
                 w_topics.append(new_num)
                 w_weights.append(float(doc_topic[doc_idx, raw_idx]))
 
         weights_table = pa.table(
             {
-                id_col_out: pa.array(w_ids, id_type),
+                id_col_out: pc.take(ids_array, pa.array(repeat_indices, pa.int64())),
                 "topic": pa.array(w_topics, pa.int32()),
                 "weight": pa.array(w_weights, pa.float64()),
             }

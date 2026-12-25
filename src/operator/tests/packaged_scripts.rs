@@ -994,6 +994,10 @@ fn find_topics_refuses_bad_settings_before_uv_starts() {
             "{bad_path}"
         );
     }
+    assert!(
+        assets_for("find_topics", Some(&find_topics_with("max_df: 1"))).is_ok(),
+        "max_df: 1 is the inclusive upper bound"
+    );
 }
 
 #[cfg(unix)]

@@ -113,6 +113,15 @@ fn check_with_names_each_way_a_block_falls_short() {
     assert_eq!(max_bound.len(), 1, "{max_bound:?}");
     assert!(max_bound[0].contains("above the most, 1"), "{max_bound:?}");
 
+    assert!(
+        faults(
+            "find_topics",
+            json!({"input": "i", "column": "c", "topics": 2, "out": "t", "weights": "w", "max_df": 1}),
+        )
+        .is_empty(),
+        "max_df: 1 is inclusive and accepted"
+    );
+
     let pattern = faults(
         "uv",
         json!({"script": "s", "sha256": "xyz", "reads": ["a"], "produces": ["b"], "deps": ["numpy>=1"]}),
