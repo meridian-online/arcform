@@ -3183,7 +3183,11 @@ fn database_sample_text(sample: &crate::database::Sample) -> String {
     let mut out = String::new();
     for file in &sample.files {
         let how = match &file.parents_of {
-            Some(child) => format!("parents of {}", escape_terminal_control(child)),
+            Some(child) => format!(
+                "parents of {} by {}",
+                escape_terminal_control(child),
+                escape_terminal_control(&file.columns.join(", "))
+            ),
             None => sample.method.clone(),
         };
         out.push_str(&format!(

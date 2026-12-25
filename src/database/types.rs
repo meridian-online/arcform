@@ -210,7 +210,8 @@ pub struct ForeignKey {
 /// What `arc database sample` wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sample {
-    /// The sampled table's file first, then one for each parent whose rows were fetched.
+    /// The sampled table's file first, then one for each key whose parent rows were
+    /// fetched. A table with two keys to one parent has a file for each.
     pub files: Vec<SampleFile>,
     /// How the rows were chosen: `tablesample system`, `key intervals`, `reservoir`,
     /// or `limit` (the first rows the database returned).
@@ -229,6 +230,11 @@ pub struct SampleFile {
     pub rows: u64,
     /// For a parent's file, the sampled table whose keys chose its rows.
     pub parents_of: Option<String>,
+    /// For a parent's file, the sampled table's columns whose values chose its rows.
+    /// Empty for the sampled table's own file.
+    pub columns: Vec<String>,
+    /// For a parent's file, its own columns those values are found in, in matching order.
+    pub references: Vec<String>,
 }
 
 /// A limit a request can stop at.

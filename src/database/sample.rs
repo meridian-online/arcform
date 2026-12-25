@@ -91,6 +91,8 @@ impl Attached {
                     path: path.clone(),
                     rows,
                     parents_of: None,
+                    columns: Vec::new(),
+                    references: Vec::new(),
                 });
             }
             Err(e) if e.code == DatabaseErrorCode::TimeLimit => return stopped(sample),
@@ -123,6 +125,8 @@ impl Attached {
                     path: file,
                     rows,
                     parents_of: Some(facts.named()),
+                    columns: link.columns.clone(),
+                    references: link.references.clone(),
                 }),
                 // The sample holds no key for this parent.
                 Ok(None) => {}

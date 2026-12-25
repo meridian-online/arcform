@@ -98,7 +98,8 @@ fn port_tried(kind: Kind, own: Option<u16>, set: Option<&str>) -> Option<u16> {
 /// also send the first byte of its greeting within `seconds`: something that accepts a
 /// connection and says nothing is not a MySQL server. The host name is looked up within
 /// `seconds` too. A connection that names no host, as a file's does not, or a socket
-/// file, is not checked, and nor is MySQL's `localhost`, which its client reaches
+/// file, is not checked, whatever host the client's environment would give it, and nor
+/// is MySQL's `localhost`, which its client reaches
 /// through a socket file. The port tried is the one the client will use, which without a
 /// `port:` is `PGPORT` or `MYSQL_TCP_PORT` where arc's own environment sets it.
 fn answers(kind: Kind, connection: &Connection, seconds: u64) -> Result<(), DatabaseError> {

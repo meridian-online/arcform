@@ -290,6 +290,9 @@ fn assert_samples_the_shop(shop: &Shop, connection: &str) {
     assert_eq!(orders["parents_of"], Value::Null);
     let customers = file(&sample, "main.customers");
     assert_eq!(customers["parents_of"], "main.orders");
+    assert_eq!(orders["columns"], json!([]));
+    assert_eq!(customers["columns"], json!(["customer_id"]));
+    assert_eq!(customers["references"], json!(["id"]));
     let (orders, customers) = (
         orders["path"].as_str().unwrap(),
         customers["path"].as_str().unwrap(),
@@ -728,6 +731,68 @@ fn a_duckdb_file_answers_in_text_follows_with_and_refuses_what_it_cannot_do() {
         assert_eq!(out.error()["error"], "refused", "{args:?}");
     }
     assert!(!shop.root.path().join("bad").exists());
+}
+
+/// Two keys to one parent give two files, and each says which key chose its rows.
+#[test]
+fn two_keys_to_one_parent_each_say_which_they_are() {
+    let shop = Shop {
+        root: tempfile::tempdir().unwrap(),
+    };
+    shop.duckdb(
+        "ATTACH 'shop.duckdb' AS shop; USE shop;
+         CREATE TABLE addresses(id BIGINT PRIMARY KEY, street VARCHAR);
+         INSERT INTO addresses SELECT i, 's' || i FROM range(1, 1001) t(i);
+         CREATE TABLE parcels(id BIGINT PRIMARY KEY,
+             sent_from BIGINT REFERENCES addresses(id),
+             sent_to BIGINT REFERENCES addresses(id));
+         INSERT INTO parcels SELECT i, 1 + i % 400, 401 + i % 600 FROM range(1, 3001) t(i);",
+    );
+    let sample = shop
+        .arc(&[
+            "sample",
+            "parcels",
+            "--into",
+            "out",
+            "--rows",
+            "30",
+            "--connection-json",
+            DUCKDB,
+            "--json",
+        ])
+        .json();
+    let files = sample["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3, "{sample:#}");
+    let parcels = files[0]["path"].as_str().unwrap();
+    for column in ["sent_from", "sent_to"] {
+        let parents = files
+            .iter()
+            .find(|f| f["columns"] == json!([column]))
+            .unwrap_or_else(|| panic!("no file for {column}: {sample:#}"));
+        assert_eq!(parents["table"], "main.addresses");
+        assert_eq!(parents["references"], json!(["id"]));
+        // Every address this key names is in this key's file.
+        let missing = shop.duckdb(&format!(
+            "SELECT count(*) FROM read_parquet('{parcels}') p WHERE p.{column} NOT IN (
+                 SELECT id FROM read_parquet('{}'))",
+            parents["path"].as_str().unwrap()
+        ));
+        assert_eq!(missing.trim(), "0", "{column}");
+    }
+    // For a reader, each line names its key.
+    let out = shop.arc(&[
+        "sample",
+        "parcels",
+        "--into",
+        "text",
+        "--connection-json",
+        DUCKDB,
+    ]);
+    assert_eq!(out.code, Some(0), "{}", out.both());
+    for key in ["sent_from", "sent_to"] {
+        let line = format!("(parents of main.parcels by {key})");
+        assert!(out.stdout.contains(&line), "{line} in {}", out.stdout);
+    }
 }
 
 #[test]
