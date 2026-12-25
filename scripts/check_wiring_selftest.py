@@ -209,6 +209,12 @@ expect("a target run whole covers its modules", code, out, 0, "3 ignored tests")
 code, out = grouped("--test tools common::")
 expect("an ignored test in a grouped file no filter selects is refused", code, out, 1,
        "tests/uv_operator.rs", "uv_operator::a_uv_step_runs", "--test tools")
+FULL = "uv_operator::a_uv_step_runs"
+wf = WORKFLOW.replace("--test uv_operator \\\n            -- --include-ignored",
+                      f"--test tools -- --include-ignored --exact {FULL} --skip SKIPPED")
+for skip, want in (("uv_operator::", 0), (FULL, 1)):
+    code, out = run(**{**GROUPED, "DOTgithub__workflows__ci.yml": wf.replace("SKIPPED", skip)})
+    expect(f"--exact with --skip {skip} {'leaves the test out' if want else 'skips nothing'}", code, out, want)
 code, out = grouped("--no-default-features --test tools uv_operator::")
 expect("a target whose required feature is off does not run its tests", code, out, 1,
        "a_uv_step_runs", "features: cli")
@@ -252,6 +258,9 @@ for name, command, want, text in (
         ("a misspelt filter in a double-quoted run: is refused", '"cargo test --test tools uv_operatr::"', 1, "names no test"),
         ("a quoted run: that names a test passes", '"cargo test --test tools -- --include-ignored uv_operator::"', 0, ""),
         ("a command whose quotes do not close is an error", "|\n          cargo test --test tools 'uv", 2, "cannot read"),
+        ("printed text over several lines that names a command is an error",
+         '|\n          echo "run\n          cargo test --test tools\n          "', 2, "cannot read"),
+        ("cargo and test may stand further apart", "cargo  test --lib enginee", 1, "the filter enginee"),
         ("the second command of a line is read too",
          "cargo test --test tools -- --include-ignored uv_operator:: && cargo test --lib enginee", 1, "names no test"),
         ("a command after an assignment and before a redirect is read",
@@ -311,13 +320,17 @@ code, out = run(**{"skills__README.md": "maintainer notes\n",
 expect("a file build.rs does not embed is not required", code, out, 0)
 
 code, out = run(**{"src__operator.rs": EMBED + "\n#[cfg(test)]\nmod reference;\n",
-                   "src__operator__reference.rs": 'const F: &str = include_str!("../../tests/fixtures/f.json");\n',
+                   "src__operator__reference.rs": 'const F: &str = include_str!("../../tests/fixtures/f.json");\nmod deep;\n',
                    "src__operator__reference__deep.rs": 'const G: &str = include_str!("../../../tests/g.json");\n'})
 expect("an embed in a file declared #[cfg(test)] mod name; is not required", code, out, 0)
 code, out = run(**{"src__operator.rs": EMBED + "\nmod reference;\n",
                    "src__operator__reference.rs": 'const F: &str = include_str!("../../tests/fixtures/f.json");\n'})
 expect("an embed in an out-of-line module compiled into the crate is required", code, out, 1,
        "src/operator/reference.rs", "tests/fixtures/f.json")
+
+code, out = run(**{"src__lib.rs": LIB + '#[cfg(test)]\n#[path = "operator.rs"]\nmod operator_tests;\n',
+                   "Cargo.toml": CARGO.replace(', "/operators/a/a.py"', "")})
+expect("an embed in a file compiled into the crate and its tests is required", code, out, 1, "operators/a/a.py")
 
 wf = WORKFLOW.replace("engine::extension_tests protocol_test\n", "engine::extension_tests protocol_test --skip one\n")
 code, out = run(**{"DOTgithub__workflows__ci.yml": wf})

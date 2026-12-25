@@ -539,17 +539,17 @@ BEFORE_COMMAND = re.compile(r"[A-Za-z_]\w*=.*|!|if|then|else|do|time|exec|env|co
 def cargo_test_commands(text):
     """The arguments of every `cargo test` the `run:` scripts of a workflow run,
     each command of a line apart and its redirects left out. One that only builds or
-    lists tests runs none. A line that names one and cannot be read is a Fault:
-    passed over, it would go unchecked. So is a script that holds a `<<` as well, since
-    telling a heredoc's text from commands takes a shell."""
+    lists tests runs none. A script that runs one is a Fault when a line of it leaves a
+    quote open or it holds a `<<`: telling quoted text over several lines, or a
+    heredoc's, from commands takes a shell, and passed over it would go unchecked."""
     cmds = []
     for script in run_scripts(text):
-        if "cargo test" in script and "<<" in script:
+        if not re.search(r"\bcargo\s+test\b", script):
+            continue
+        if "<<" in script:
             raise Fault("cannot read a `run:` that has both `cargo test` and `<<`: "
                         "give each a step of its own")
         for line in re.sub(r"\\\n\s*", " ", script).splitlines():
-            if "cargo test" not in line:
-                continue
             lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
             lexer.whitespace_split = True
             try:
@@ -684,6 +684,11 @@ def parse_cargo_test(args):
             "default_features": default_features}
 
 
+def skipped(cmd, full):
+    """True when a `--skip` of `cmd` leaves out the test of this full name."""
+    return full in cmd["skips"] if cmd["exact"] else any(s in full for s in cmd["skips"])
+
+
 def selects(cmd, target, mods, name):
     if not cmd["ignored"]:
         return False
@@ -699,7 +704,7 @@ def selects(cmd, target, mods, name):
             return False  # a skip may take any of the names the macro makes
         return not cmd["filters"] or any(f in prefix for f in cmd["filters"])
     full = "::".join(mods + [name])
-    if any(s in full for s in cmd["skips"]):
+    if skipped(cmd, full):
         return False
     if not cmd["filters"]:
         return True
@@ -722,7 +727,7 @@ def names_a_test(filt, cmd, target, mods, test):
         prefix = "::".join(mods) + "::"
         return not cmd["exact"] and not cmd["skips"] and filt in prefix
     full = "::".join(mods + [test["name"]])
-    if any(s == full if cmd["exact"] else s in full for s in cmd["skips"]):
+    if skipped(cmd, full):
         return False
     return filt == full if cmd["exact"] else filt in full
 
@@ -835,23 +840,8 @@ def main():
         print(f"check_wiring: {e}", file=sys.stderr)
         return 2
 
-    # The gates each file inherits: those on the `mod name;` that declares it,
-    # or of an ancestor of it.
     roots = test_targets(manifest, [s[0] for s in scanned])
     places = module_places(roots, {s[0]: s[3] for s in scanned})
-    declared = []
-    for rel, _, _, child_mods, _ in scanned:
-        for mods, cfgs, named in child_mods:
-            if cfgs:
-                file = child_files(rel, mods, named, roots)[0]
-                declared.append((file, file.removesuffix(".rs") + "/", cfgs))
-
-    def file_cfgs(rel):
-        out = ()
-        for file, folder, cfgs in declared:
-            if rel == file or rel.startswith(folder):
-                out += cfgs
-        return out
 
     problems = []
     problems += [f"{at}: a colon in this one-line `run:` makes the workflow invalid YAML, so GitHub runs "
@@ -938,10 +928,11 @@ def main():
     for rel, _, embeds, _, _ in scanned:
         if rel.startswith("tests/"):
             continue  # integration tests are never packaged or built from the crate
-        inherited = file_cfgs(rel)
+        # The gates on each way the library or the binary reaches this file.
+        inherited = [cfgs for target, _, cfgs in places.get(rel, []) if target in CRATE_ROOTS.values()] or [()]
         base = PurePosixPath(rel).parent
         for macro, lit, ln, cfgs in embeds:
-            if test_only(inherited + cfgs):
+            if all(test_only(gates + cfgs) for gates in inherited):
                 continue
             target = PurePosixPath(*(base / lit).parts)
             parts = []
