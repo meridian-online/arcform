@@ -663,20 +663,22 @@ fn without_an_environment_a_precondition_leaves_a_step_undecided_unless_it_is_st
     }
 
     let no_strip = std::collections::BTreeSet::new();
-    let staleness = compute_staleness(
-        &manifest,
-        dir.path(),
-        dir.path(),
-        &state,
-        &asset_graph,
-        &all_produced,
-        false,
-        None,
-        &no_strip,
-        None,
-        &HashMap::new(),
-        &PackPlan::default(),
-    )
+    let staleness = compute_staleness(&StalenessInputs {
+        protocol: ProtocolAssets {
+            manifest: &manifest,
+            dir: dir.path(),
+            source_dir: dir.path(),
+            state: &state,
+            asset_graph: &asset_graph,
+            all_produced: &all_produced,
+        },
+        force: false,
+        env: None,
+        strip_env: &no_strip,
+        secret_resolver: None,
+        resolved_params: &HashMap::new(),
+        packs: &PackPlan::default(),
+    })
     .unwrap();
     let sorted = |set: &std::collections::HashSet<String>| {
         let mut names: Vec<String> = set.iter().cloned().collect();
@@ -702,20 +704,22 @@ fn project_is_stale(dir: &Path, state: &MockStateBackend) -> bool {
     let all_produced = all_produced_assets(&asset_graph);
     let env = HashMap::new();
     let no_strip = std::collections::BTreeSet::new();
-    compute_staleness(
-        &manifest,
-        dir,
-        dir,
-        state,
-        &asset_graph,
-        &all_produced,
-        false,
-        Some(&env),
-        &no_strip,
-        None,
-        &env,
-        &PackPlan::default(),
-    )
+    compute_staleness(&StalenessInputs {
+        protocol: ProtocolAssets {
+            manifest: &manifest,
+            dir,
+            source_dir: dir,
+            state,
+            asset_graph: &asset_graph,
+            all_produced: &all_produced,
+        },
+        force: false,
+        env: Some(&env),
+        strip_env: &no_strip,
+        secret_resolver: None,
+        resolved_params: &env,
+        packs: &PackPlan::default(),
+    })
     .unwrap()
     .stale
     .contains("project")
