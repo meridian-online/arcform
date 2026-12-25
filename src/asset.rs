@@ -364,7 +364,7 @@ impl AssetGraph {
         let mut unread_calls: Vec<(&str, String)> = Vec::new();
 
         // The files a list's steps write, each as the pattern over every item, lowercased.
-        let mut list_made: BTreeMap<String, usize> = BTreeMap::new();
+        let mut list_made: BTreeMap<String, (usize, Option<String>)> = BTreeMap::new();
 
         // Phase 1 & 2: Infer from SQL + merge declared fields. A block has a node of its
         // own, just before its steps', holding what its list and its condition read and
@@ -618,7 +618,15 @@ impl AssetGraph {
             if in_list {
                 for name in &step_assets.produces {
                     if step_assets.declared_kind.get(name) == Some(&AssetKind::Pattern) {
-                        list_made.entry(name.clone()).or_insert(at);
+                        // The file this list is read from, as `may_meet` compares names.
+                        let read_from = manifest
+                            .block_of(&written.name)
+                            .and_then(|block| block.for_each.as_ref())
+                            .and_then(|list| list.file.as_deref())
+                            .map(|file| {
+                                crate::manifest::normalize_declared_path(file).to_lowercase()
+                            });
+                        list_made.entry(name.clone()).or_insert((at, read_from));
                     }
                 }
             }
@@ -667,21 +675,9 @@ impl AssetGraph {
                 .enumerate()
                 .map(|(at, step)| (step.name.as_str(), at))
                 .collect();
-            // The file a list is read from is not one the list writes, whoever reads it.
+            // The file a list is read from is not one that list writes, whoever reads it.
             // Any other file is linked: an extra link costs a rerun, and a missed one
             // hides what the reader depends on.
-            let list_files: BTreeSet<String> = manifest
-                .blocks()
-                .filter(|block| block.for_each.as_ref().is_some_and(|l| l.file.is_some()))
-                .filter_map(|block| graph.steps.get(&block.name))
-                .flat_map(|assets| {
-                    assets
-                        .reads
-                        .iter()
-                        .filter(|read| assets.declared_kind.get(*read) == Some(&AssetKind::File))
-                        .cloned()
-                })
-                .collect();
             for (reader, assets) in graph.steps.iter_mut() {
                 let Some(at) = place.get(reader.as_str()).copied() else {
                     continue;
@@ -689,7 +685,7 @@ impl AssetGraph {
                 let found: Vec<(String, Vec<String>)> = assets
                     .reads
                     .iter()
-                    .filter(|read| !made_by_name.contains(*read) && !list_files.contains(*read))
+                    .filter(|read| !made_by_name.contains(*read))
                     // A path that leaves the folder is never one of a list's files, and
                     // keeps its name so the checks on such paths still see it.
                     .filter(|read| {
@@ -705,10 +701,14 @@ impl AssetGraph {
                             Some(AssetKind::Directory) => true,
                             _ => return None,
                         };
+                        let as_compared =
+                            crate::manifest::normalize_declared_path(read).to_lowercase();
                         let patterns: Vec<String> = list_made
                             .iter()
-                            .filter(|(made, writer)| {
-                                **writer < at && crate::block::may_meet(made, read, folder)
+                            .filter(|(made, (writer, read_from))| {
+                                *writer < at
+                                    && read_from.as_deref() != Some(as_compared.as_str())
+                                    && crate::block::may_meet(made, read, folder)
                             })
                             .map(|(made, _)| made.clone())
                             .collect();

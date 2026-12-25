@@ -754,4 +754,25 @@ fn a_file_that_was_there_before_a_list_isnt_one_of_its_files() {
     assert_eq!(reads("after"), ["build/companies/*.csv"]);
     // A later step that reads the list's own file reads that file, not one the list made.
     assert_eq!(reads("again"), ["build/companies/list.csv"]);
+
+    // A file one list writes and a later list is read from is the first list's file.
+    let two = protocol(
+        "  - name: a\n    for_each: { values: [emea, apac], key: region }\n    steps:\n      - name: write_list\n        sql: write_list.sql\n  - name: b\n    for_each: { file: ./build/lists/emea.csv, key: ticker }\n    steps:\n      - name: write\n        sql: write.sql\n",
+    );
+    let read = reading(
+        &two,
+        &[
+            (
+                "write_list.sql",
+                "COPY (SELECT 'ACME' AS ticker) TO 'build/lists/{{region}}.csv' (FORMAT csv);",
+            ),
+            (
+                "write.sql",
+                "COPY (SELECT 1 AS n) TO 'build/companies/{{ticker}}.csv' (FORMAT csv);",
+            ),
+        ],
+    )
+    .expect("the Protocol reads");
+    let b = read.steps.iter().find(|s| s.name == "b").unwrap();
+    assert_eq!(b.reads, ["build/lists/*.csv"]);
 }

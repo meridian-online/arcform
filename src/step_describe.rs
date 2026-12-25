@@ -224,6 +224,10 @@ impl Writers {
         // the list's pattern among the reader's reads for those.
         let by_pattern = || {
             let read = &self.graph.steps.get(reader)?.reads;
+            // A path the graph still holds under its own name was not linked to a list.
+            if read.contains(&lowered) {
+                return None;
+            }
             let before = self.order.iter().take_while(|name| *name != reader);
             before.into_iter().find(|name| {
                 self.graph.steps.get(*name).is_some_and(|assets| {
