@@ -3220,3 +3220,79 @@ fn a_path_in_a_remote_query_is_not_a_local_read() {
     assert_eq!(local.inputs, set(&["data/crm.sqlite", "x.csv"]));
     assert_eq!(local.kinds["x.csv"], AssetKind::File);
 }
+
+#[test]
+fn guarded_parse_expression_subqueries_and_statement_forms_hold_under_sqlparser() {
+    // 1. parse_sql_guarded rejects tokenizer errors and chained EXPLAIN prefixes while
+    // accepting normal SQL.
+    assert!(parse_sql_guarded(&DuckDbDialect {}, "SELECT 'unterminated").is_err());
+    let deep_explain = format!("{}SELECT 1;", "EXPLAIN ANALYZE ".repeat(500));
+    assert!(parse_sql_guarded(&DuckDbDialect {}, &deep_explain).is_err());
+    assert!(parse_sql_guarded(&DuckDbDialect {}, "SELECT 1;").is_ok());
+
+    // 2. TopLevelSubqueryVisitor keeps nested CTEs scoped to their declaring subquery
+    // while visiting sibling subqueries in the same expression.
+    let nested_cte =
+        sqlparser_step("SELECT (WITH c AS (SELECT * FROM b) SELECT (SELECT count(*) FROM c));")
+            .merged();
+    assert_eq!(nested_cte.inputs, set(&["b"]));
+    let siblings =
+        sqlparser_step("SELECT 1 WHERE EXISTS (SELECT 1 FROM a) AND EXISTS (SELECT 1 FROM b);")
+            .merged();
+    assert_eq!(siblings.inputs, set(&["a", "b"]));
+
+    // 3. EXPLAIN ANALYZE unwraps to the inner statement's form and outputs, while plain
+    // EXPLAIN stays session-only.
+    let explain_analyze = sqlparser_step("EXPLAIN ANALYZE COPY orders TO 'out.csv';").merged();
+    assert_eq!(explain_analyze.form, StatementForm::CopyTo);
+    assert_eq!(explain_analyze.inputs, set(&["orders"]));
+    assert_eq!(explain_analyze.creates, set(&["out.csv"]));
+    let explain_plain = sqlparser_step("EXPLAIN COPY orders TO 'out.csv';").merged();
+    assert_eq!(explain_plain.form, StatementForm::Session);
+    assert!(explain_plain.creates.is_empty());
+
+    // 4. PostgreSQL SELECT ... INTO records the created table and Create form.
+    let pg_into = sqlparser_step_with_dialect(
+        "SELECT id INTO new_orders FROM orders;",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_into.form, StatementForm::Create);
+    assert_eq!(pg_into.creates, set(&["new_orders"]));
+    assert_eq!(pg_into.inputs, set(&["orders"]));
+
+    // 5. Default SqlAssets does not set reads_whole_database; ExportDatabase without a
+    // declared connection does.
+    assert!(!SqlAssets::default().reads_whole_database);
+    let export_stmt = duckdb_lineage::Statement {
+        text: "EXPORT DATABASE 'build/out'".to_string(),
+        line: 1,
+        byte_range: Some((0, 27)),
+        form: duckdb_lineage::Form::ExportDatabase,
+        reads: Vec::new(),
+        produces: vec![Relation::File("build/out".to_string())],
+        destroys: Vec::new(),
+        with: Vec::new(),
+        calls: Vec::new(),
+        options: Vec::new(),
+        explained: false,
+        is_create: false,
+        or_replace: false,
+        session_only: false,
+        writes_file: true,
+        file_destination: Some("build/out".to_string()),
+        export_database: None,
+    };
+    let export_assets = duckdb_statement(&export_stmt);
+    assert!(export_assets.reads_whole_database);
+    let query_stmt = duckdb_lineage::Statement {
+        form: duckdb_lineage::Form::Query,
+        produces: Vec::new(),
+        writes_file: false,
+        file_destination: None,
+        ..export_stmt
+    };
+    assert!(!duckdb_statement(&query_stmt).reads_whole_database);
+}
