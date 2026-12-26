@@ -630,45 +630,66 @@ fn hook_reading(
     warnings: &mut Vec<String>,
 ) -> Result<StepReading> {
     let (stage, stage_authored) = hook.resolved_stage();
-    let (statements, reads, creates, changes) = if let Some(sql_path) = hook.sql.as_deref()
-        && let Ok(sql_content) = std::fs::read_to_string(dir.join(sql_path))
-    {
-        // Lifecycle hooks run on the Protocol's own DuckDB database even when `engine:`
-        // is a non-DuckDB runnable engine; on an unrunnable engine keep its dialect.
-        let step_sql = if engine_is_runnable(&manifest.engine) {
-            crate::introspect::read_sql_with_connections(
-                &sql_content,
-                "duckdb",
-                duckdb,
-                connections,
-            )
-        } else {
-            crate::introspect::read_sql_for_engine_with(&sql_content, &manifest.engine, duckdb)
-        };
-        if let Some(reason) = &step_sql.unreadable {
-            return Err(Error::SqlReader(unreadable_refusal(
-                &hook.name, sql_path, reason,
+    let (statements, reads, creates, changes) = if let Some(sql_path) = hook.sql.as_deref() {
+        let rel_path = Path::new(sql_path);
+        let full = dir.join(rel_path);
+        if !crate::protocol_files::stays_inside_by_name(rel_path)
+            || !crate::protocol_files::resolves_inside(dir, &full)?
+        {
+            return Err(Error::ManifestValidation(format!(
+                "SQL path '{sql_path}' resolves outside the Protocol directory"
             )));
         }
-        for unread in &step_sql.unread {
-            warnings.push(unread_warning(&hook.name, sql_path, unread));
+        match std::fs::read_to_string(&full) {
+            Ok(sql_content) => {
+                // Lifecycle hooks run on the Protocol's own DuckDB database even when `engine:`
+                // is a non-DuckDB runnable engine; on an unrunnable engine keep its dialect.
+                let step_sql = if engine_is_runnable(&manifest.engine) {
+                    crate::introspect::read_sql_with_connections(
+                        &sql_content,
+                        "duckdb",
+                        duckdb,
+                        connections,
+                    )
+                } else {
+                    crate::introspect::read_sql_for_engine_with(
+                        &sql_content,
+                        &manifest.engine,
+                        duckdb,
+                    )
+                };
+                if let Some(reason) = &step_sql.unreadable {
+                    return Err(Error::SqlReader(unreadable_refusal(
+                        &hook.name, sql_path, reason,
+                    )));
+                }
+                for unread in &step_sql.unread {
+                    warnings.push(unread_warning(&hook.name, sql_path, unread));
+                }
+                let statements = build_statement_readings(hook, &step_sql);
+                let merged = step_sql.merged();
+                let lower_sorted = |names: &BTreeSet<String>| -> Vec<String> {
+                    names
+                        .iter()
+                        .map(|name| name.to_lowercase())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect()
+                };
+                (
+                    statements,
+                    lower_sorted(&merged.inputs),
+                    lower_sorted(&merged.creates),
+                    lower_sorted(&merged.changes),
+                )
+            }
+            Err(e) => {
+                warnings.push(format!(
+                    "could not read {sql_path}: {e} \u{2014} treating as opaque hook"
+                ));
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            }
         }
-        let statements = build_statement_readings(hook, &step_sql);
-        let merged = step_sql.merged();
-        let lower_sorted = |names: &BTreeSet<String>| -> Vec<String> {
-            names
-                .iter()
-                .map(|name| name.to_lowercase())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect()
-        };
-        (
-            statements,
-            lower_sorted(&merged.inputs),
-            lower_sorted(&merged.creates),
-            lower_sorted(&merged.changes),
-        )
     } else {
         (Vec::new(), Vec::new(), Vec::new(), Vec::new())
     };
@@ -930,14 +951,28 @@ fn build_asset_readings(manifest: &Manifest, graph: &AssetGraph) -> Vec<AssetRea
                 }
             };
 
+            // Mirror `AssetGraph::validate_no_case_collisions`: producer spelling is
+            // authoritative on disk even when a downstream reader spells the name in a
+            // different case; fall back to readers only for external sources with no producer.
             let mut spellings = BTreeSet::new();
-            for step_name in creators.iter().chain(&changers).chain(&readers) {
+            for step_name in creators.iter().chain(&changers) {
                 if let Some(raws) = graph
                     .steps
                     .get(step_name)
                     .and_then(|sa| sa.declared_case.get(&name))
                 {
                     spellings.extend(raws.iter().cloned());
+                }
+            }
+            if spellings.is_empty() {
+                for step_name in &readers {
+                    if let Some(raws) = graph
+                        .steps
+                        .get(step_name)
+                        .and_then(|sa| sa.declared_case.get(&name))
+                    {
+                        spellings.extend(raws.iter().cloned());
+                    }
                 }
             }
             let as_written = if spellings.len() == 1 {
@@ -997,6 +1032,7 @@ mod tests {
                 calls: Vec::new(),
                 with: Vec::new(),
                 options: Vec::new(),
+                explained: false,
                 is_create: false,
                 or_replace: false,
                 session_only: true,
