@@ -25,10 +25,10 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     AlterTable, AlterTableOperation, AlterView, AlterViewOperation, CopySource, CopyTarget,
-    CreateView, Expr, FromTable, FunctionArg, FunctionArgExpr, Insert, Merge, MergeAction,
-    MergeInsertKind, MergeUpdateKind, ObjectName, RenameTableNameKind, Statement, TableFactor,
-    TableFunctionArgs, TableObject, TableWithJoins, Update, UpdateTableFromKind, Value,
-    visit_expressions,
+    CreateView, DescribeAlias, Expr, FromTable, FunctionArg, FunctionArgExpr, Insert, Merge,
+    MergeAction, MergeInsertKind, MergeUpdateKind, ObjectName, RenameTableNameKind, Statement,
+    TableFactor, TableFunctionArgs, TableObject, TableWithJoins, Update, UpdateTableFromKind,
+    UtilityOption, Value, visit_expressions,
 };
 use sqlparser::dialect::{
     BigQueryDialect, Dialect, DuckDbDialect, GenericDialect, MySqlDialect, PostgreSqlDialect,
@@ -2217,6 +2217,37 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Nami
     extract_from_statement_in_scope(stmt, assets, naming, &[]);
 }
 
+/// Whether `EXPLAIN (…)` utility options enable `ANALYZE`/`ANALYSE` execution.
+fn explain_options_analyze(options: Option<&Vec<UtilityOption>>) -> bool {
+    let Some(options) = options else {
+        return false;
+    };
+    options.iter().any(|opt| {
+        if !(opt.name.value.eq_ignore_ascii_case("analyze")
+            || opt.name.value.eq_ignore_ascii_case("analyse"))
+        {
+            return false;
+        }
+        let off = opt.arg.as_ref().is_some_and(|expr| match expr {
+            Expr::Value(v) => match &v.value {
+                Value::Boolean(b) => !*b,
+                Value::Number(n, _) => n == "0",
+                Value::SingleQuotedString(s) => matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "false" | "0" | "f" | "no" | "n" | "off"
+                ),
+                _ => false,
+            },
+            Expr::Identifier(id) => matches!(
+                id.value.to_ascii_lowercase().as_str(),
+                "false" | "off" | "no" | "n" | "f"
+            ),
+            _ => false,
+        });
+        !off
+    })
+}
+
 fn extract_from_statement_in_scope(
     mut stmt: &Statement,
     assets: &mut SqlAssets,
@@ -2224,12 +2255,27 @@ fn extract_from_statement_in_scope(
     scope: &[String],
 ) {
     // Unwrap EXPLAIN [ANALYZE] iteratively so nested explain nodes cannot recurse.
-    // Plain EXPLAIN is session-only; EXPLAIN ANALYZE executes the inner statement.
+    // DESCRIBE/DESC <query> is a read-only query; plain EXPLAIN is session-only;
+    // EXPLAIN ANALYZE / EXPLAIN (ANALYZE) executes the inner statement.
     while let Statement::Explain {
-        analyze, statement, ..
+        describe_alias,
+        analyze,
+        options,
+        statement,
+        ..
     } = stmt
     {
-        if *analyze {
+        if matches!(
+            describe_alias,
+            DescribeAlias::Describe | DescribeAlias::Desc
+        ) {
+            assets.form = StatementForm::Query;
+            if let Statement::Query(query) = statement.as_ref() {
+                extract_inputs_from_query(query, assets, naming, scope);
+            }
+            return;
+        }
+        if *analyze || explain_options_analyze(options.as_ref()) {
             stmt = statement;
         } else {
             assets.form = StatementForm::Session;
