@@ -813,15 +813,30 @@ fn build_statement_readings_for(
                 .inputs
                 .iter()
                 .filter(|name| !(filter_reserved && crate::check::is_reserved_table(name)));
+            let mut stmt_creates = through_tables(assets, &assets.creates, &assets.through_creates);
+            for tables in assets.through_creates.values() {
+                stmt_creates.extend(tables.iter().cloned());
+            }
+            let stmt_creates: Vec<String> = stmt_creates.into_iter().collect();
+            let mut stmt_destroys =
+                through_tables(assets, &assets.destroys, &assets.through_destroys);
+            for tables in assets.through_destroys.values() {
+                stmt_destroys.extend(tables.iter().cloned());
+            }
+            let stmt_destroys: Vec<String> = stmt_destroys.into_iter().collect();
             StatementReading {
                 index,
                 line,
                 byte_range,
                 form: assets.form,
-                reads: through_tables(assets, reads),
-                creates: through_tables(assets, &assets.creates),
-                changes: through_tables(assets, &assets.changes),
-                destroys: through_tables(assets, &assets.destroys),
+                reads: through_tables(assets, reads, &assets.through_reads)
+                    .into_iter()
+                    .collect(),
+                creates: stmt_creates,
+                changes: through_tables(assets, &assets.changes, &assets.through_changes)
+                    .into_iter()
+                    .collect(),
+                destroys: stmt_destroys,
                 internal: assets.internal.iter().cloned().collect(),
                 file_destination: assets.file_destination.clone(),
                 dynamic_table_calls: assets.dynamic_table_calls,
@@ -832,23 +847,25 @@ fn build_statement_readings_for(
         .collect()
 }
 
-/// `names` with each local connection's database file replaced by the tables the
-/// statement names in it (`local_crm.customers`), so a statement keeps its table-level
-/// reading while the graph tracks the file.
+/// `names` with each local connection's database file replaced by the tables this
+/// statement touched for that verb (`local_crm.customers`), so a statement keeps its
+/// per-verb table-level reading while the graph tracks the file.
 fn through_tables<'a>(
     assets: &'a crate::introspect::SqlAssets,
     names: impl IntoIterator<Item = &'a String>,
-) -> Vec<String> {
+    verb_through: &'a BTreeMap<String, BTreeSet<String>>,
+) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for name in names {
-        match assets.through_connections.get(name) {
-            Some(tables) => out.extend(tables.iter().cloned()),
-            None => {
-                out.insert(name.clone());
+        if assets.through_connections.contains_key(name) {
+            if let Some(tables) = verb_through.get(name) {
+                out.extend(tables.iter().cloned());
             }
+        } else {
+            out.insert(name.clone());
         }
     }
-    out.into_iter().collect()
+    out
 }
 
 fn declared_field(raw_step: Option<&serde_yaml::Value>, key: &str) -> Declared {
@@ -1022,6 +1039,7 @@ mod tests {
                 session_only: true,
                 writes_file: false,
                 file_destination: None,
+                export_database: None,
             }],
         }
     }

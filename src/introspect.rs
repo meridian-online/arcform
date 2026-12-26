@@ -36,7 +36,7 @@ use sqlparser::dialect::{
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
 
 use crate::asset_kind::AssetKind;
 use crate::connection::{ConnectionAssetTarget, ConnectionCatalog, placed_tokens};
@@ -84,6 +84,13 @@ pub struct SqlAssets {
     /// tables named through that connection (`local_crm.customers`), lowercased: the file
     /// is the asset, and these keep the table-level reading for `arc protocol read`.
     pub(crate) through_connections: BTreeMap<String, BTreeSet<String>>,
+    /// Per-verb qualified tables on local file-backed connections so `StatementReading`
+    /// keeps reads, creates, changes, and destroys distinct when one statement touches
+    /// multiple tables on the same local database file.
+    pub(crate) through_reads: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) through_creates: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) through_changes: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) through_destroys: BTreeMap<String, BTreeSet<String>>,
     /// How this statement acts on the database and filesystem.
     pub(crate) form: StatementForm,
     /// Case-preserved literal file or directory destination for `CopyTo` and
@@ -92,6 +99,10 @@ pub struct SqlAssets {
     /// Whether this statement calls a dynamic table function (`query`, `query_table`,
     /// or `json_execute_serialized_sql`).
     pub(crate) dynamic_table_calls: bool,
+    /// Whether this statement reads the whole local Protocol database without naming
+    /// individual tables (for example `EXPORT DATABASE 'dir'`), preventing incremental
+    /// staleness checks from skipping it when earlier tables change.
+    pub(crate) reads_whole_database: bool,
 }
 
 impl Default for SqlAssets {
@@ -107,9 +118,14 @@ impl Default for SqlAssets {
             kinds: BTreeMap::new(),
             unread_table_functions: BTreeSet::new(),
             through_connections: BTreeMap::new(),
+            through_reads: BTreeMap::new(),
+            through_creates: BTreeMap::new(),
+            through_changes: BTreeMap::new(),
+            through_destroys: BTreeMap::new(),
             form: StatementForm::Other,
             file_destination: None,
             dynamic_table_calls: false,
+            reads_whole_database: false,
         }
     }
 }
@@ -281,10 +297,16 @@ impl SqlAssets {
         self.inputs.insert(name);
     }
 
-    fn note_through(&mut self, table: &TableAsset) {
+    fn note_through(
+        map: &mut BTreeMap<String, BTreeSet<String>>,
+        all: &mut BTreeMap<String, BTreeSet<String>>,
+        table: &TableAsset,
+    ) {
         if let Some(qualified) = &table.through {
-            self.through_connections
-                .entry(table.name.clone())
+            map.entry(table.name.clone())
+                .or_default()
+                .insert(qualified.clone());
+            all.entry(table.name.clone())
                 .or_default()
                 .insert(qualified.clone());
         }
@@ -296,18 +318,28 @@ impl SqlAssets {
             self.internal.insert(table.name);
             return;
         }
-        self.note_through(&table);
+        Self::note_through(
+            &mut self.through_reads,
+            &mut self.through_connections,
+            &table,
+        );
         self.record_input(table.name, table.kind);
     }
 
     /// Record a table the statement writes. A write into a local connection's database
-    /// file changes that file, whatever the statement does to the table in it.
+    /// file changes that file, whatever the statement does to the table in it, while
+    /// preserving whether the statement created or changed the table for statement-level
+    /// readings.
     fn record_table_output(&mut self, table: TableAsset, verb: OutputVerb) {
         if table.is_scratch() {
             self.internal.insert(table.name);
             return;
         }
-        self.note_through(&table);
+        let target_through = match verb {
+            OutputVerb::Create => &mut self.through_creates,
+            OutputVerb::Change => &mut self.through_changes,
+        };
+        Self::note_through(target_through, &mut self.through_connections, &table);
         let verb = if table.kind == AssetKind::File {
             OutputVerb::Change
         } else {
@@ -317,12 +349,18 @@ impl SqlAssets {
     }
 
     /// Record a table the statement drops. A drop inside a local connection's database
-    /// file changes that file.
+    /// file changes that file at the graph level while remaining a destroy at the
+    /// statement level.
     fn record_table_destroyed(&mut self, table: TableAsset) {
         if table.is_scratch() {
             self.internal.insert(table.name);
         } else if table.kind == AssetKind::File {
-            self.record_table_output(table, OutputVerb::Change);
+            Self::note_through(
+                &mut self.through_destroys,
+                &mut self.through_connections,
+                &table,
+            );
+            self.record_output(table.name, table.kind, OutputVerb::Change);
         } else {
             self.destroys.insert(table.name);
         }
@@ -590,6 +628,21 @@ fn merge(into: &mut SqlAssets, from: SqlAssets) {
             .or_default()
             .extend(tables);
     }
+    for (file, tables) in from.through_reads {
+        into.through_reads.entry(file).or_default().extend(tables);
+    }
+    for (file, tables) in from.through_creates {
+        into.through_creates.entry(file).or_default().extend(tables);
+    }
+    for (file, tables) in from.through_changes {
+        into.through_changes.entry(file).or_default().extend(tables);
+    }
+    for (file, tables) in from.through_destroys {
+        into.through_destroys
+            .entry(file)
+            .or_default()
+            .extend(tables);
+    }
     if into.form == StatementForm::Other && from.form != StatementForm::Other {
         into.form = from.form;
     }
@@ -597,6 +650,7 @@ fn merge(into: &mut SqlAssets, from: SqlAssets) {
         into.file_destination = from.file_destination;
     }
     into.dynamic_table_calls |= from.dynamic_table_calls;
+    into.reads_whole_database |= from.reads_whole_database;
 }
 
 /// The warning for a statement of `step`, in `file`, that no reader could read. Both
@@ -1271,11 +1325,114 @@ fn sqlparser_read_with_dialect(
     for stmt in &statements {
         let mut assets = SqlAssets::default();
         extract_from_statement(stmt, &mut assets, naming);
-        let is_query = matches!(stmt, sqlparser::ast::Statement::Query(_))
-            && assets.form == StatementForm::Query;
+        let is_query = matches!(
+            stmt,
+            sqlparser::ast::Statement::Query(q) if !crate::connection::query_writes(q)
+        ) && assets.form == StatementForm::Query;
         per_statement.push((assets, is_query));
     }
     Ok(per_statement)
+}
+
+/// Returns `true` when any statement in `tokens` chains `EXPLAIN`/`DESCRIBE`/`DESC`
+/// prefixes (`EXPLAIN ANALYZE EXPLAIN …`, `DESCRIBE DESCRIBE …`). `sqlparser`'s
+/// `parse_explain` recurses through `parse_statement` without decrementing its
+/// recursion counter before rejecting nested explains, so deep chains can overflow the
+/// thread stack.
+fn has_chained_explain(tokens: &[TokenWithSpan]) -> bool {
+    let skip_ws = |mut i: usize| -> usize {
+        while i < tokens.len() && matches!(tokens[i].token, Token::Whitespace(_)) {
+            i += 1;
+        }
+        i
+    };
+    let is_explain_kw = |tok: &Token| -> Option<Keyword> {
+        match unquoted_keyword(tok, false) {
+            Some(kw @ (Keyword::EXPLAIN | Keyword::DESCRIBE | Keyword::DESC)) => Some(kw),
+            _ => None,
+        }
+    };
+
+    let mut i = 0;
+    while i < tokens.len() {
+        i = skip_ws(i);
+        if i >= tokens.len() {
+            break;
+        }
+        let mut depth = 0usize;
+        while i < tokens.len() {
+            let Some(kw) = is_explain_kw(&tokens[i].token) else {
+                break;
+            };
+            depth += 1;
+            i = skip_ws(i + 1);
+            if kw == Keyword::EXPLAIN && i < tokens.len() && tokens[i].token == Token::LParen {
+                let mut parens = 0usize;
+                while i < tokens.len() {
+                    match tokens[i].token {
+                        Token::LParen => parens += 1,
+                        Token::RParen => {
+                            parens = parens.saturating_sub(1);
+                            if parens == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                i = skip_ws(i);
+            } else if i < tokens.len()
+                && unquoted_keyword(&tokens[i].token, false) == Some(Keyword::QUERY)
+            {
+                let next = skip_ws(i + 1);
+                if next < tokens.len()
+                    && unquoted_keyword(&tokens[next].token, false) == Some(Keyword::PLAN)
+                {
+                    i = skip_ws(next + 1);
+                }
+            } else if i < tokens.len()
+                && unquoted_keyword(&tokens[i].token, false) == Some(Keyword::ESTIMATE)
+            {
+                i = skip_ws(i + 1);
+            } else {
+                if i < tokens.len()
+                    && unquoted_keyword(&tokens[i].token, false) == Some(Keyword::ANALYZE)
+                {
+                    i = skip_ws(i + 1);
+                }
+                if i < tokens.len()
+                    && unquoted_keyword(&tokens[i].token, false) == Some(Keyword::VERBOSE)
+                {
+                    i = skip_ws(i + 1);
+                }
+                if i < tokens.len()
+                    && unquoted_keyword(&tokens[i].token, false) == Some(Keyword::FORMAT)
+                {
+                    i = skip_ws(i + 1);
+                    if i < tokens.len() && !matches!(tokens[i].token, Token::SemiColon | Token::EOF)
+                    {
+                        i = skip_ws(i + 1);
+                    }
+                }
+            }
+            if depth > 2
+                || (depth >= 2
+                    && i < tokens.len()
+                    && !matches!(tokens[i].token, Token::SemiColon | Token::EOF))
+            {
+                return true;
+            }
+        }
+        while i < tokens.len() && tokens[i].token != Token::SemiColon {
+            i += 1;
+        }
+        if i < tokens.len() {
+            i += 1;
+        }
+    }
+    false
 }
 
 /// Parses `sql` in `dialect`, retrying once with `SELECT` projection lists replaced by `1`
@@ -1284,14 +1441,22 @@ fn parse_sql_with_projection_fallback(
     sql: &str,
     dialect: &dyn Dialect,
 ) -> Result<Vec<Statement>, Vec<String>> {
-    let err = match Parser::parse_sql(dialect, sql) {
+    let tokens = Tokenizer::new(dialect, sql)
+        .tokenize_with_location()
+        .map_err(|err| vec![err.to_string()])?;
+    if has_chained_explain(&tokens) {
+        return Err(vec!["Explain must be root of the plan".to_string()]);
+    }
+    let err = match Parser::new(dialect)
+        .with_tokens_with_locations(tokens.clone())
+        .parse_statements()
+    {
         Ok(statements) => return Ok(statements),
         Err(err) => err,
     };
-    let Ok(tokens) = Tokenizer::new(dialect, sql).tokenize() else {
-        return Err(vec![err.to_string()]);
-    };
-    let Some(rewritten) = elide_select_projections(&tokens, dialect.supports_from_first_select())
+    let plain_tokens: Vec<Token> = tokens.into_iter().map(|t| t.token).collect();
+    let Some(rewritten) =
+        elide_select_projections(&plain_tokens, dialect.supports_from_first_select())
     else {
         return Err(vec![err.to_string()]);
     };
@@ -1595,6 +1760,26 @@ fn duckdb_statement_named(statement: &duckdb_lineage::Statement, naming: Naming)
         file_destination: statement.file_destination.clone(),
         ..SqlAssets::default()
     };
+    if statement.form == duckdb_lineage::Form::ExportDatabase {
+        let exported_conn = statement.export_database.as_deref().and_then(|db| {
+            let alias = db.to_lowercase();
+            naming
+                .connections
+                .get(&alias)
+                .map(|target| (alias, target.clone()))
+        });
+        match exported_conn {
+            Some((alias, ConnectionAssetTarget::Remote)) => {
+                assets.record_input(format!("{alias}:"), AssetKind::Remote);
+            }
+            Some((_, ConnectionAssetTarget::LocalFile(path))) => {
+                assets.record_input(path, AssetKind::File);
+            }
+            None => {
+                assets.reads_whole_database = true;
+            }
+        }
+    }
     let options: Vec<(String, CopyOptionValue)> = statement
         .options
         .iter()
@@ -2015,11 +2200,24 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Nami
 }
 
 fn extract_from_statement_in_scope(
-    stmt: &Statement,
+    mut stmt: &Statement,
     assets: &mut SqlAssets,
     naming: Naming,
     scope: &[String],
 ) {
+    // Unwrap EXPLAIN [ANALYZE] iteratively so nested explain nodes cannot recurse.
+    // Plain EXPLAIN is session-only; EXPLAIN ANALYZE executes the inner statement.
+    while let Statement::Explain {
+        analyze, statement, ..
+    } = stmt
+    {
+        if *analyze {
+            stmt = statement;
+        } else {
+            assets.form = StatementForm::Session;
+            return;
+        }
+    }
     match stmt {
         // CREATE TABLE foo (...)
         // CREATE [OR REPLACE] TABLE foo AS SELECT ...
@@ -2238,11 +2436,19 @@ fn extract_from_statement_in_scope(
                 .insert(naming.object(&create_index.table_name).name);
         }
 
-        // DROP TABLE/VIEW — destructive operation
-        Statement::Drop { names, .. } => {
+        // DROP TABLE/VIEW — destructive operation; non-table drops (`DROP INDEX`,
+        // `DROP MACRO`, etc.) mutate metadata without destroying a table or view asset.
+        Statement::Drop {
+            object_type, names, ..
+        } => {
             assets.form = StatementForm::Mutate;
-            for name in names {
-                assets.record_table_destroyed(naming.object(name));
+            if matches!(
+                object_type,
+                sqlparser::ast::ObjectType::Table | sqlparser::ast::ObjectType::View
+            ) {
+                for name in names {
+                    assets.record_table_destroyed(naming.object(name));
+                }
             }
         }
 
@@ -2321,21 +2527,13 @@ fn extract_from_statement_in_scope(
             }
         }
 
-        // SELECT ... FROM — standalone select (or WITH ... INSERT/UPDATE/DELETE/MERGE)
+        // SELECT ... FROM — standalone select (or WITH ... INSERT/UPDATE/DELETE/MERGE,
+        // or SELECT ... INTO)
         Statement::Query(query) => {
             assets.form = StatementForm::Query;
             extract_inputs_from_query(query, assets, naming, scope);
-        }
-
-        // EXPLAIN [ANALYZE] <stmt> — plain EXPLAIN is session-only; EXPLAIN ANALYZE
-        // executes the inner statement.
-        Statement::Explain {
-            analyze, statement, ..
-        } => {
-            if *analyze {
-                extract_from_statement_in_scope(statement, assets, naming, scope);
-            } else {
-                assets.form = StatementForm::Session;
+            if assets.form == StatementForm::Query && crate::connection::query_writes(query) {
+                assets.form = StatementForm::Mutate;
             }
         }
 
@@ -2413,9 +2611,43 @@ fn extract_inputs_from_set_expr(
 ) {
     match set_expr {
         sqlparser::ast::SetExpr::Select(select) => {
+            if let Some(into) = &select.into {
+                assets.form = StatementForm::Create;
+                for target in &into.targets {
+                    match target {
+                        Expr::Identifier(ident) => {
+                            assets.record_table_output(
+                                naming.table(&[ident.value.as_str()]),
+                                OutputVerb::Create,
+                            );
+                        }
+                        Expr::CompoundIdentifier(parts) => {
+                            let names: Vec<&str> = parts.iter().map(|p| p.value.as_str()).collect();
+                            if !names.is_empty() {
+                                assets
+                                    .record_table_output(naming.table(&names), OutputVerb::Create);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             for table in &select.from {
                 extract_inputs_from_table_with_joins(table, assets, naming, scope);
             }
+            for item in &select.projection {
+                extract_inputs_from_visit(item, assets, naming, scope);
+            }
+            if let Some(selection) = &select.selection {
+                extract_inputs_from_expr(selection, assets, naming, scope);
+            }
+            if let Some(having) = &select.having {
+                extract_inputs_from_expr(having, assets, naming, scope);
+            }
+            if let Some(qualify) = &select.qualify {
+                extract_inputs_from_expr(qualify, assets, naming, scope);
+            }
+            extract_inputs_from_visit(&select.group_by, assets, naming, scope);
         }
         sqlparser::ast::SetExpr::SetOperation { left, right, .. } => {
             extract_inputs_from_set_expr(left, assets, naming, scope);
@@ -2444,12 +2676,22 @@ fn extract_inputs_from_table_with_joins(
     extract_inputs_from_table_factor(&twj.relation, assets, naming, scope);
     for join in &twj.joins {
         extract_inputs_from_table_factor(&join.relation, assets, naming, scope);
+        extract_inputs_from_visit(&join.join_operator, assets, naming, scope);
     }
 }
 
 fn extract_inputs_from_expr(expr: &Expr, assets: &mut SqlAssets, naming: Naming, scope: &[String]) {
-    let _ = visit_expressions(expr, |node| {
-        match node {
+    extract_inputs_from_visit(expr, assets, naming, scope);
+}
+
+fn extract_inputs_from_visit<T: sqlparser::ast::Visit>(
+    node: &T,
+    assets: &mut SqlAssets,
+    naming: Naming,
+    scope: &[String],
+) {
+    let _ = visit_expressions(node, |expr| {
+        match expr {
             Expr::Subquery(query)
             | Expr::In {
                 target: InTarget::Subquery(query),
