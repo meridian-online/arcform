@@ -91,19 +91,22 @@ impl StepRun<'_> {
             let mut skip_reason = self.staleness.skip_reasons.get(&step.name).copied();
             // Stale only because a step upstream of it is: if the steps that ran left
             // everything this one reads as it last read it, it is fresh after all.
-            if is_stale
-                && let Some(reason) = self.staleness.propagated.get(&step.name)
-                && upstream_unchanged(
+            if is_stale && let Some(reason) = self.staleness.propagated.get(&step.name) {
+                match upstream_unchanged(
                     step,
                     self.manifest.top_level_steps(),
                     self.dir,
                     self.state,
                     self.asset_graph,
                     self.all_produced,
-                )?
-            {
-                is_stale = false;
-                skip_reason = Some(*reason);
+                ) {
+                    Ok(true) => {
+                        is_stale = false;
+                        skip_reason = Some(*reason);
+                    }
+                    Ok(false) => {}
+                    Err(err) => return Err(self.fail_step_state(step, progress, None, err)),
+                }
             }
             (is_stale, skip_reason)
         };
@@ -276,13 +279,16 @@ impl StepRun<'_> {
         // (preserved across any intervening failed attempt via `last_success_sql_hash`),
         // used to safely drop a previously created `manage-ddl` `rename_table`
         // destination on re-run without touching untracked tables or table comments.
-        let rerun_owned_rename = !sql_hash.is_empty()
-            && self
-                .state
-                .get_step_state(&step.name)
-                .ok()
-                .flatten()
-                .is_some_and(|prev| prev.last_success_sql_hash == sql_hash);
+        let prior_sql_state = if step.sql.is_some() {
+            match self.state.get_step_state(&step.name) {
+                Ok(prev) => prev,
+                Err(err) => return Err(self.fail_step_state(step, progress, None, err)),
+            }
+        } else {
+            None
+        };
+        let rerun_owned_rename =
+            prior_sql_state.is_some_and(|prev| prev.last_success_sql_hash == sql_hash);
 
         let capture_stdout = step.output.is_some();
 
@@ -644,7 +650,6 @@ impl StepRun<'_> {
                             self.scrubber.scrub_check_section(check);
                         }
                     }
-                    progress.succeeded += 1;
                     progress.executed += 1;
                     // An operator that captures its child's output (to parse its
                     // stdout, or to keep its stderr for a failure's error) holds
@@ -765,16 +770,30 @@ impl StepRun<'_> {
                     // What it read from upstream, for a later run's upstream re-run to
                     // compare against. A step with no skip path never needs it.
                     let input_hash = if step_can_skip(step) {
-                        upstream_inputs(
+                        match upstream_inputs(
                             step,
                             self.manifest.top_level_steps(),
                             self.dir,
                             self.state,
                             self.asset_graph,
                             self.all_produced,
-                        )?
-                        .map(|inputs| inputs.to_row())
-                        .unwrap_or_default()
+                        ) {
+                            Ok(inputs) => inputs.map(|inputs| inputs.to_row()).unwrap_or_default(),
+                            Err(err) => {
+                                return Err(self.fail_step_state(
+                                    step,
+                                    progress,
+                                    Some(ExecutedState {
+                                        attempts: attempt,
+                                        start_sec,
+                                        elapsed: step_start.elapsed(),
+                                        check: None,
+                                        child_run: output.child_run,
+                                    }),
+                                    err,
+                                ));
+                            }
+                        }
                     } else {
                         String::new()
                     };
@@ -791,7 +810,7 @@ impl StepRun<'_> {
                     } else {
                         &sql_hash
                     };
-                    let _ = self.state.record_step(
+                    if let Err(err) = self.state.record_step(
                         &step.name,
                         RanWith {
                             sql_hash: recorded_sql_hash,
@@ -802,7 +821,21 @@ impl StepRun<'_> {
                             input_hash: &input_hash,
                         },
                         StepStatus::Success,
-                    );
+                    ) {
+                        return Err(self.fail_step_state(
+                            step,
+                            progress,
+                            Some(ExecutedState {
+                                attempts: attempt,
+                                start_sec,
+                                elapsed: step_start.elapsed(),
+                                check: check_section.take(),
+                                child_run: output.child_run,
+                            }),
+                            err,
+                        ));
+                    }
+                    progress.succeeded += 1;
                     // What the step's declared tools were at the moment it ran — the
                     // identity the next run compares against. Recorded here rather
                     // than at plan time so a step that was un-skipped and then never
@@ -1038,14 +1071,7 @@ impl StepRun<'_> {
                             Some(step_elapsed),
                         )
                     );
-                    let _ = self.state.record_step(
-                        &step.name,
-                        RanWith {
-                            sql_hash: &sql_hash,
-                            ..RanWith::default()
-                        },
-                        StepStatus::Failed,
-                    );
+                    record_failed_step_state(self.state, &step.name, &sql_hash, self.scrubber);
                     self.stream.step(&step.name, "failed");
                     progress.step_outcomes.insert(
                         step.name.clone(),
@@ -1083,14 +1109,7 @@ impl StepRun<'_> {
                 )
             );
             progress.executed += 1;
-            let _ = self.state.record_step(
-                &step.name,
-                RanWith {
-                    sql_hash: &sql_hash,
-                    ..RanWith::default()
-                },
-                StepStatus::Failed,
-            );
+            record_failed_step_state(self.state, &step.name, &sql_hash, self.scrubber);
             self.stream.step(&step.name, "failed");
             let child_run = match &err {
                 Error::ChildRunFailed { child_run, .. } => child_run.as_deref().cloned(),
@@ -1122,5 +1141,90 @@ impl StepRun<'_> {
         }
 
         Ok(())
+    }
+
+    /// Record a step that failed while reading or writing its state row: print `Failed`,
+    /// emit its stream event and `StepOutcome` (preserving any check or child-run results
+    /// already produced when the step executed), and return the scrubbed error.
+    fn fail_step_state(
+        &mut self,
+        step: &crate::manifest::Step,
+        progress: &mut Progress,
+        executed: Option<ExecutedState>,
+        err: Error,
+    ) -> Error {
+        let err = self.scrubber.scrub_error(err);
+        let (attempts, start_sec, duration_sec, elapsed, check, child_run) = match executed {
+            Some(exec) => (
+                exec.attempts,
+                Some(exec.start_sec),
+                Some(exec.elapsed.as_secs_f64()),
+                Some(exec.elapsed),
+                exec.check,
+                exec.child_run,
+            ),
+            None => (0, None, None, None, None, None),
+        };
+        println!(
+            "{}",
+            terminal::format_verb_line(
+                self.stdout_style,
+                VerbTone::Fail,
+                "Failed",
+                &step.name,
+                None,
+                elapsed,
+            )
+        );
+        self.stream.step(&step.name, "failed");
+        progress.step_outcomes.insert(
+            step.name.clone(),
+            contract::StepOutcome {
+                state: "failed".to_string(),
+                attempts,
+                skip_reason: None,
+                error: Some(step_error_text(&err, self.scrubber)),
+                start_sec,
+                duration_sec,
+                report: None,
+                check,
+                measure: None,
+                packs: Vec::new(),
+                child_run,
+            },
+        );
+        err
+    }
+}
+
+/// What a step had already produced before a post-execution state read or write failed.
+struct ExecutedState {
+    attempts: u32,
+    start_sec: f64,
+    elapsed: Duration,
+    check: Option<contract::CheckSection>,
+    child_run: Option<contract::ChildRunInfo>,
+}
+
+/// Record a failed step's row in the state backend, warning on stderr if the write also
+/// fails so the step's own error stays the one reported.
+fn record_failed_step_state(
+    state: &dyn StateBackend,
+    step_name: &str,
+    sql_hash: &str,
+    scrubber: &crate::secrets::SecretScrubber,
+) {
+    if let Err(err) = state.record_step(
+        step_name,
+        RanWith {
+            sql_hash,
+            ..RanWith::default()
+        },
+        StepStatus::Failed,
+    ) {
+        terminal::eprintln_warning_scrubbed(
+            format!("could not record step '{step_name}' failure in run state: {err}"),
+            scrubber,
+        );
     }
 }

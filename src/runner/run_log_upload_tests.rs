@@ -1512,3 +1512,148 @@ hooks:
         .unwrap();
     assert_eq!(second_state, "success");
 }
+
+/// A state backend wrapper whose `finish_run` fails from `fail_from` (1-based) onwards.
+struct FailingFinishState {
+    inner: state::DuckDbStateBackend,
+    fail_from: usize,
+    calls: std::cell::Cell<usize>,
+}
+
+impl StateBackend for FailingFinishState {
+    fn init(&self) -> Result<()> {
+        self.inner.init()
+    }
+
+    fn get_step_state(&self, step_name: &str) -> Result<Option<state::StepState>> {
+        self.inner.get_step_state(step_name)
+    }
+
+    fn record_step(
+        &self,
+        step_name: &str,
+        ran_with: state::RanWith<'_>,
+        status: state::StepStatus,
+    ) -> Result<()> {
+        self.inner.record_step(step_name, ran_with, status)
+    }
+
+    fn start_run(&self) -> Result<String> {
+        self.inner.start_run()
+    }
+
+    fn finish_run(
+        &self,
+        run_id: &str,
+        steps_executed: usize,
+        outcome: &str,
+        total_retries: usize,
+    ) -> Result<()> {
+        let call = self.calls.get() + 1;
+        self.calls.set(call);
+        if call >= self.fail_from {
+            return Err(Error::StateBackend("finish_run locked".to_string()));
+        }
+        self.inner
+            .finish_run(run_id, steps_executed, outcome, total_retries)
+    }
+}
+
+/// Failure after a publish commit has landed:
+/// - If `finish_run` fails after the steps succeeded, the run fails and the local run log,
+///   published run log and status stream all agree on `partial`.
+/// - If the run-log upload fails and the subsequent `finish_run` update also fails, the
+///   upload error is preserved and the local run log, corrected published run log and status
+///   stream all agree on `error`.
+#[test]
+fn a_failed_finish_run_after_a_publish_commit_keeps_published_and_local_records_aligned() {
+    let run_with_state =
+        |dir: &Path, stores: Vec<Arc<dyn ObjectStore>>, fail_from: usize| -> (Result<()>, String) {
+            let mut yaml =
+                "name: p\ndb: p.duckdb\nsteps:\n  - name: build\n    command: echo build\n"
+                    .to_string();
+            for n in 0..stores.len() {
+                yaml.push_str(&format!(
+                    "  - name: publish{n}\n    command: echo publish {n}\n"
+                ));
+            }
+            std::fs::write(dir.join("arcform.yaml"), yaml).unwrap();
+            let runs = contract::runs_dir(dir);
+            let engine = crate::engine::mock::MockEngine::new();
+            let during = runs.clone();
+            *engine.on_command.borrow_mut() = Some(Box::new(move |command| {
+                let Some(n) = command.strip_prefix("echo publish ") else {
+                    return;
+                };
+                let n: usize = n.parse().unwrap();
+                let key = format!("lake{n}/{}.json", only_run_id(&during));
+                let url = format!("https://lake.example/{key}");
+                crate::lake::queue_run_log_upload(Arc::clone(&stores[n]), key, url, 7);
+            }));
+            let db = dir.join("p.duckdb");
+            let state = FailingFinishState {
+                inner: state::DuckDbStateBackend::new(&db),
+                fail_from,
+                calls: std::cell::Cell::new(0),
+            };
+            let result = run(dir, &engine, &state, false);
+            let run_id = only_run_id(&runs);
+            (result, run_id)
+        };
+
+    // 1. Steps succeeded and queued a publish run log, then `finish_run` fails on call 1.
+    let dir1 = tempfile::tempdir().unwrap();
+    let good1: Arc<dyn ObjectStore> = Arc::new(DirStore::new(dir1.path().join("good")));
+    let (res1, run_id1) = run_with_state(dir1.path(), vec![Arc::clone(&good1)], 1);
+    assert!(
+        matches!(&res1, Err(Error::StateBackend(m)) if m.contains("finish_run locked")),
+        "{res1:?}"
+    );
+    let runs1 = contract::runs_dir(dir1.path());
+    let local1: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(runs1.join(format!("{run_id1}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(local1["run"]["outcome"], "partial");
+    assert_eq!(
+        published_outcome(good1.as_ref(), &format!("lake0/{run_id1}.json")).as_deref(),
+        Some("partial")
+    );
+    let stream1: Vec<String> = std::fs::read_to_string(runs1.join(format!("{run_id1}.jsonl")))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|l| l["event"] == "run_complete")
+        .map(|l| l["outcome"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(stream1, ["partial"]);
+
+    // 2. Steps succeeded (`finish_run` call 1 succeeded), upload 1 fails, and `finish_run`
+    //    call 2 (updating to `error`) fails -> upload error is preserved and records agree.
+    let dir2 = tempfile::tempdir().unwrap();
+    let good2: Arc<dyn ObjectStore> = Arc::new(DirStore::new(dir2.path().join("good")));
+    let (res2, run_id2) = run_with_state(
+        dir2.path(),
+        vec![Arc::clone(&good2), unwritable(dir2.path())],
+        2,
+    );
+    assert!(matches!(res2, Err(Error::RunLogUpload { .. })), "{res2:?}");
+    let runs2 = contract::runs_dir(dir2.path());
+    let local2: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(runs2.join(format!("{run_id2}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(local2["run"]["outcome"], "error");
+    assert_eq!(
+        published_outcome(good2.as_ref(), &format!("lake0/{run_id2}.json")).as_deref(),
+        Some("error")
+    );
+    let stream2: Vec<String> = std::fs::read_to_string(runs2.join(format!("{run_id2}.jsonl")))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|l| l["event"] == "run_complete")
+        .map(|l| l["outcome"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(stream2, ["error"]);
+}
