@@ -1179,4 +1179,59 @@ fn record_local_connection_reads_adds_sqlite_file_to_asset_graph_and_staleness()
     let w_swap = would_run(&m_swap, swap_dir.path(), &built_swap.graph).unwrap();
     assert!(!w_swap.stale.contains("mk_view"), "{:?}", w_swap.stale);
     assert!(w_swap.stale.contains("use_view"), "{:?}", w_swap.stale);
+
+    // A stored view over a remote connection (`pg`) makes `would_run` mark `use_view` stale
+    // via `step_needs` even when the recorded `sql_hash` equals the plain SQL bytes hash.
+    let remote_dir = tempfile::tempdir().unwrap();
+    setup_project(
+        remote_dir.path(),
+        "name: remote_view\ndb: local.duckdb\nconnections:\n  pg:\n    type: postgres\n    \
+         host: db.internal\n\
+         steps:\n  - name: use_view\n    sql: use_view.sql\n",
+        &[("use_view.sql", "SELECT * FROM v;")],
+    );
+    let pg_duck = remote_dir.path().join("pg.duckdb");
+    let conn_r = crate::scratch_duckdb::open(&remote_dir.path().join("local.duckdb")).unwrap();
+    conn_r
+        .execute_batch(&format!(
+            "ATTACH '{}' AS pg; CREATE TABLE pg.t AS SELECT 1 AS n;\n\
+             CREATE VIEW v AS SELECT * FROM pg.t;",
+            pg_duck.display()
+        ))
+        .unwrap();
+    drop(conn_r);
+
+    let m_remote = Manifest::load(remote_dir.path()).unwrap();
+    let backend_r =
+        crate::state::DuckDbStateBackend::for_protocol(&m_remote, remote_dir.path()).unwrap();
+    backend_r.init().unwrap();
+    let built_r = AssetGraph::build_with_sql(&m_remote, remote_dir.path(), None);
+    let all_prod_r = all_produced_assets(&built_r.graph);
+    let plain_hash = crate::state::content_hash(b"SELECT * FROM v;");
+    let ah_r = produced_artifact_hash(
+        &m_remote.top_level_steps()[0],
+        remote_dir.path(),
+        &built_r.graph,
+        &all_prod_r,
+        Unreadable::WithholdsTheHash,
+    )
+    .unwrap();
+    backend_r
+        .record_step(
+            "use_view",
+            crate::state::RanWith {
+                sql_hash: &plain_hash,
+                artifact_hash: &ah_r,
+                pack_hash: "",
+                param_hash: "",
+                remote_state: "",
+                input_hash: "",
+            },
+            crate::state::StepStatus::Success,
+        )
+        .unwrap();
+    drop(backend_r);
+
+    let w_remote = would_run(&m_remote, remote_dir.path(), &built_r.graph).unwrap();
+    assert!(w_remote.stale.contains("use_view"), "{:?}", w_remote.stale);
 }
