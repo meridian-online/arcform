@@ -1441,12 +1441,20 @@ COPY a TO 'Build/Out.csv' (HEADER);\n";
             .is_empty()
     );
 
-    // Unterminated / unparseable SQL fails closed with read_by == "nothing" and form == Other.
-    let bad = read_sql_statements("COPY t TO 'unended", "duckdb", &default_options()).unwrap();
-    assert_eq!(bad.len(), 1);
-    assert_eq!(bad[0].read_by, "nothing");
-    assert_eq!(bad[0].form, StatementForm::Other);
-    assert!(bad[0].unread.is_some());
+    // Unterminated / unparseable SQL fails closed with read_by == "nothing" and form == Other
+    // without panicking, including unclosed parenthesised option groups.
+    for malformed in [
+        "COPY t TO 'unended",
+        "EXPLAIN (",
+        "EXPLAIN (;",
+        "COPY t TO 'x.csv' (PARTITION_BY (",
+    ] {
+        let bad = read_sql_statements(malformed, "duckdb", &default_options()).unwrap();
+        assert_eq!(bad.len(), 1, "{malformed:?}");
+        assert_eq!(bad[0].read_by, "nothing", "{malformed:?}");
+        assert_eq!(bad[0].form, StatementForm::Other, "{malformed:?}");
+        assert!(bad[0].unread.is_some(), "{malformed:?}");
+    }
 
     // Non-DuckDB engine uses sqlparser-rs in that dialect without invoking DuckDB.
     let pg = read_sql_statements(
@@ -1465,12 +1473,24 @@ COPY a TO 'Build/Out.csv' (HEADER);\n";
 
 #[test]
 fn hook_sql_path_containment_and_missing_file_warning_are_enforced() {
-    // 1. Hook SQL path with `..` traversal is refused.
-    let escape_dir = tempfile::tempdir().unwrap();
+    // 1. Hook SQL path with `..` traversal is refused even when top-level `inputs:` is
+    // declared (so `validate_no_input_writes` cannot read the outside file first).
+    let parent = tempfile::tempdir().unwrap();
+    std::fs::write(
+        parent.path().join("outside.sql"),
+        "COPY (SELECT 1 AS x) TO 'build/parts/out.csv';\n",
+    )
+    .unwrap();
+    let escape_dir = parent.path().join("protocol");
+    std::fs::create_dir_all(&escape_dir).unwrap();
     write_protocol(
-        escape_dir.path(),
+        &escape_dir,
         "\
 name: hook_escape
+inputs:
+  parts:
+    path: build/parts/
+    kind: directory
 hooks:
   on_init:
     name: init_hook
@@ -1481,24 +1501,32 @@ steps:
 ",
         &[],
     );
-    let err = read_protocol(escape_dir.path(), &default_options())
+    let err = read_protocol(&escape_dir, &default_options())
         .expect_err("hook SQL path escaping dir must be refused")
         .to_string();
-    assert!(err.contains("outside"), "{err}");
+    assert!(
+        err.contains("outside") && !err.contains("inputs.parts"),
+        "{err}"
+    );
 
-    // 2. Hook SQL symlink pointing outside the Protocol directory is refused.
+    // 2. Hook SQL symlink pointing outside the Protocol directory is refused even when
+    // top-level `inputs:` is declared and the symlink target writes to that input.
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
         let outside = tempfile::tempdir().unwrap();
         let secret = outside.path().join("outside.sql");
-        std::fs::write(&secret, "SELECT 1;\n").unwrap();
+        std::fs::write(&secret, "COPY (SELECT 1 AS x) TO 'build/parts/out.csv';\n").unwrap();
 
         let link_dir = tempfile::tempdir().unwrap();
         write_protocol(
             link_dir.path(),
             "\
 name: hook_symlink_escape
+inputs:
+  parts:
+    path: build/parts/
+    kind: directory
 hooks:
   on_init:
     name: init_hook
@@ -1514,7 +1542,10 @@ steps:
         let err = read_protocol(link_dir.path(), &default_options())
             .expect_err("hook SQL symlink escaping dir must be refused")
             .to_string();
-        assert!(err.contains("outside"), "{err}");
+        assert!(
+            err.contains("outside") && !err.contains("inputs.parts"),
+            "{err}"
+        );
     }
 
     // 3. Missing hook SQL file inside the directory records a warning rather than silently
