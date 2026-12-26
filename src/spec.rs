@@ -209,11 +209,12 @@
 //! Reading a Protocol without running it (the `protocol_reading` module's docs
 //! carry the detail; reads the folder and writes nothing):
 //!
-//! - [`read_protocol`], [`ReadOptions`]: read a Protocol's steps, statements,
-//!   declarations, and assets without running anything
+//! - [`read_protocol`], [`read_sql_statements`], [`ReadOptions`]: read a Protocol's
+//!   steps, lifecycle hooks, statements, declarations, and assets (or a single SQL text
+//!   in memory) without running anything
 //! - [`ProtocolReading`], [`StepReading`], [`StepKind`], [`OperatorRef`],
-//!   [`StatementReading`], [`Declared`], [`AssetReading`]: the read step and
-//!   asset shapes
+//!   [`StatementReading`], [`StatementForm`], [`Declared`], [`AssetReading`]: the read
+//!   step, statement, and asset shapes
 //! - [`operator_roles`], [`OperatorRoles`], [`OperatorRole`]: what each
 //!   described operator reads, writes, and fetches from by `with:` role,
 //!   including operators gated behind optional runtime features
@@ -438,9 +439,10 @@ pub use crate::protocol_read::{
 };
 pub use crate::protocol_reading::{
     AssetReading, CheckWithResult, Declared, OperatorRef, OperatorRole, OperatorRoles,
-    OperatorStepAsset, OperatorStepAssets, ProtocolReading, ReadOptions, StatementReading,
-    StepKind, StepReading, WithFault, check_operator_with, default_stage_for_operator,
-    operator_catalog_names, operator_preview_sql, operator_roles, read_protocol,
+    OperatorStepAsset, OperatorStepAssets, ProtocolReading, ReadOptions, StatementForm,
+    StatementReading, StepKind, StepReading, WithFault, check_operator_with,
+    default_stage_for_operator, operator_catalog_names, operator_preview_sql, operator_roles,
+    read_protocol, read_sql_statements,
 };
 pub use crate::record::{
     DeclaredOutput, GENERATED_MARKER, OperationModel, OperationRequest, OutputKind,

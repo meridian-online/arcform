@@ -12,10 +12,11 @@ use serde::Serialize;
 use crate::asset::{AssetGraph, StepAssets};
 use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
 use crate::connection::{
-    ConnectionDescriptor, PreludeMode, PreludeOptions, connection_prelude, resolved_step_connection,
+    ConnectionCatalog, ConnectionDescriptor, PreludeMode, PreludeOptions, connection_catalog,
+    connection_prelude, engine_is_runnable, resolved_step_connection,
 };
 use crate::error::{Error, Result};
-use crate::introspect::{ReadBy, StepSql, UnreadStatement, unread_warning};
+use crate::introspect::{ReadBy, StepSql, UnreadStatement, unread_warning, unreadable_refusal};
 use crate::manifest::{MANIFEST_FILENAME, Manifest, Step};
 
 /// Options controlling how [`read_protocol`] inspects a Protocol.
@@ -32,8 +33,9 @@ pub struct ReadOptions {
 pub struct ProtocolReading {
     pub name: String,
     /// Steps in run order: `on_init` hook (if any), pipeline `steps`, then `on_success`,
-    /// `on_failure`, and `on_exit` hooks (listed with empty statements, assets, and
-    /// `Declared::Absent`).
+    /// `on_failure`, and `on_exit` hooks. SQL hooks carry their parsed statements and
+    /// asset references; `command:` hooks leave them empty. Hooks do not enter
+    /// [`ProtocolReading::assets`].
     pub steps: Vec<StepReading>,
     /// Assets touched by the pipeline, sorted by lowercased name.
     pub assets: Vec<AssetReading>,
@@ -53,8 +55,8 @@ pub struct StepReading {
     pub kind: StepKind,
     /// Resolved operator details for `op:` steps.
     pub operator: Option<OperatorRef>,
-    /// Per-statement lineage for `sql:`, `check:`, and `measure:` pipeline steps;
-    /// empty for hooks, `op:`, and `command:` steps.
+    /// Per-statement lineage for `sql:`, `check:`, and `measure:` pipeline steps and
+    /// `sql:` lifecycle hooks; empty for `command:` hooks, `op:`, and `command:` steps.
     pub statements: Vec<StatementReading>,
     /// Assets read by this step, lowercased and sorted.
     pub reads: Vec<String>,
@@ -105,8 +107,9 @@ pub enum StepKind {
     /// A `measure:` pipeline step.
     Measure,
     /// A lifecycle hook (`on_init`, `on_success`, `on_failure`, or `on_exit`), listed in
-    /// run order with empty `statements`, `reads`, `creates`, `changes`, and
-    /// `Declared::Absent`, consistent with `AssetGraph::build` which only graphs `steps`.
+    /// run order. A `sql:` hook carries its parsed `statements`, `reads`, `creates`, and
+    /// `changes`; a `command:` hook leaves them empty. Hooks always carry `Declared::Absent`
+    /// and do not enter [`ProtocolReading::assets`], consistent with `AssetGraph::build`.
     Hook,
 }
 
@@ -269,7 +272,33 @@ pub fn default_stage_for_operator(op_ref: &str) -> Option<&'static str> {
     crate::operator::default_stage(op_ref)
 }
 
-/// Arc's reading of a single SQL statement within a step.
+/// How a SQL statement acts on the database and filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatementForm {
+    /// A read-only query (`SELECT`, `FROM`, `VALUES`, `PIVOT`, `DESCRIBE`, `SUMMARIZE`, `SHOW`).
+    Query,
+    /// A session or transaction control statement (`SET`, `SET VARIABLE`, `RESET`, `LOAD`,
+    /// `INSTALL`, `FORCE INSTALL`, `PRAGMA`, `USE`, `ATTACH`, `DETACH`, `BEGIN`,
+    /// `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `ABORT`, plain `EXPLAIN`,
+    /// `COPY ... TO STDOUT`).
+    Session,
+    /// `CREATE TABLE`, `CREATE VIEW`, or another `CREATE` without `OR REPLACE`.
+    Create,
+    /// `CREATE OR REPLACE TABLE`, `CREATE OR REPLACE VIEW`, or another `CREATE OR REPLACE`.
+    CreateOrReplace,
+    /// An in-place database mutation (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `MERGE`,
+    /// `ALTER`, `DROP`, `COPY ... FROM`, `CREATE INDEX`, `COMMENT ON`, `CALL`, `CHECKPOINT`).
+    Mutate,
+    /// `COPY ... TO` writing to a file, directory, or URL (literal or dynamic destination).
+    CopyTo,
+    /// `EXPORT DATABASE` writing the database to a directory.
+    ExportDatabase,
+    /// A statement arc could not classify (unread or unparsed).
+    Other,
+}
+
+/// Arc's reading of a single SQL statement within a step or SQL hook.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatementReading {
     /// 1-based statement index within the step's SQL file.
@@ -279,10 +308,24 @@ pub struct StatementReading {
     pub line: usize,
     /// `[start, end)` byte offsets in the SQL file, if placeable.
     pub byte_range: Option<(usize, usize)>,
+    /// How this statement acts on the database and filesystem.
+    pub form: StatementForm,
     pub reads: Vec<String>,
     pub creates: Vec<String>,
     pub changes: Vec<String>,
+    /// Assets dropped by this statement (`DROP TABLE`, `DROP VIEW`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub destroys: Vec<String>,
     pub internal: Vec<String>,
+    /// Case-preserved literal file or directory destination for `CopyTo` and
+    /// `ExportDatabase` statements; `None` for dynamic destinations or statements that
+    /// do not write files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_destination: Option<String>,
+    /// Whether this statement calls a dynamic table function (`query`, `query_table`,
+    /// or `json_execute_serialized_sql`) whose targets cannot be determined statically.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dynamic_table_calls: bool,
     /// Which reader produced this reading: `"duckdb"`, `"sqlparser"`, or `"nothing"`.
     pub read_by: String,
     /// Warning text when `read_by` is `"nothing"`.
@@ -304,10 +347,44 @@ pub enum Declared {
 /// A pipeline asset and the steps that create or modify it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AssetReading {
+    /// Lowercased asset name used as graph identity across steps and statements.
     pub name: String,
+    /// Case-preserved name as written in SQL or `arcform.yaml` (for example
+    /// `"Build/Report.csv"` or `"s3://MyBucket/Key.parquet"`), when a single spelling
+    /// differs from `name`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_written: Option<String>,
     pub kind: String,
     pub created_by: Vec<String>,
     pub changed_by: Vec<String>,
+}
+
+/// Read the SQL statements of `sql` in memory without touching disk, opening a database,
+/// or running anything.
+///
+/// `engine` selects the SQL dialect: `"duckdb"` reads through the DuckDB CLI named by
+/// `options.duckdb` (or `ARC_DUCKDB_BIN`/`duckdb` on `PATH`), falling back to
+/// sqlparser-rs when no DuckDB 2 executable answers; any other engine name reads through
+/// sqlparser-rs in that engine's dialect.
+///
+/// Returns an error only when a DuckDB 2 executable answered for `sql` with an answer
+/// arc could not read.
+pub fn read_sql_statements(
+    sql: &str,
+    engine: &str,
+    options: &ReadOptions,
+) -> Result<Vec<StatementReading>> {
+    let step_sql =
+        crate::introspect::read_sql_for_engine_with(sql, engine, options.duckdb.as_deref());
+    if let Some(reason) = step_sql.unreadable {
+        return Err(Error::SqlReader(reason));
+    }
+    Ok(build_statement_readings_for(&step_sql, false, |entry| {
+        format!(
+            "could not read statement {} (line {}) \u{2014} treating it as reading nothing",
+            entry.statement, entry.line
+        )
+    }))
 }
 
 /// Read and validate the Protocol in `dir` without executing any step or writing
@@ -359,9 +436,18 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
         .collect();
     graph.validate_order(&step_order)?;
 
+    let hook_catalog = connection_catalog(&manifest);
+    let mut warnings = graph.warnings.clone();
     let mut steps = Vec::with_capacity(manifest.top_level_steps().len() + 4);
     if let Some(ref hook) = manifest.hooks.on_init {
-        steps.push(hook_reading(hook));
+        steps.push(hook_reading(
+            hook,
+            &manifest,
+            dir,
+            options.duckdb.as_deref(),
+            &hook_catalog,
+            &mut warnings,
+        )?);
     }
     for (idx, step) in manifest.top_level_steps().iter().enumerate() {
         let raw_step = raw_steps.and_then(|seq| seq.get(idx));
@@ -380,7 +466,14 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
     .into_iter()
     .flatten()
     {
-        steps.push(hook_reading(hook));
+        steps.push(hook_reading(
+            hook,
+            &manifest,
+            dir,
+            options.duckdb.as_deref(),
+            &hook_catalog,
+            &mut warnings,
+        )?);
     }
 
     let assets = build_asset_readings(&manifest, &graph);
@@ -390,7 +483,7 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
         name: manifest.name,
         steps,
         assets,
-        warnings: graph.warnings,
+        warnings,
         connections,
     })
 }
@@ -528,16 +621,65 @@ fn connection_descriptors(manifest: &Manifest, dir: &Path) -> Result<Vec<Connect
     Ok(prelude.descriptors)
 }
 
-fn hook_reading(hook: &Step) -> StepReading {
+fn hook_reading(
+    hook: &Step,
+    manifest: &Manifest,
+    dir: &Path,
+    duckdb: Option<&Path>,
+    connections: &ConnectionCatalog,
+    warnings: &mut Vec<String>,
+) -> Result<StepReading> {
     let (stage, stage_authored) = hook.resolved_stage();
-    StepReading {
+    let (statements, reads, creates, changes) = if let Some(sql_path) = hook.sql.as_deref()
+        && let Ok(sql_content) = std::fs::read_to_string(dir.join(sql_path))
+    {
+        // Lifecycle hooks run on the Protocol's own DuckDB database even when `engine:`
+        // is a non-DuckDB runnable engine; on an unrunnable engine keep its dialect.
+        let step_sql = if engine_is_runnable(&manifest.engine) {
+            crate::introspect::read_sql_with_connections(
+                &sql_content,
+                "duckdb",
+                duckdb,
+                connections,
+            )
+        } else {
+            crate::introspect::read_sql_for_engine_with(&sql_content, &manifest.engine, duckdb)
+        };
+        if let Some(reason) = &step_sql.unreadable {
+            return Err(Error::SqlReader(unreadable_refusal(
+                &hook.name, sql_path, reason,
+            )));
+        }
+        for unread in &step_sql.unread {
+            warnings.push(unread_warning(&hook.name, sql_path, unread));
+        }
+        let statements = build_statement_readings(hook, &step_sql);
+        let merged = step_sql.merged();
+        let lower_sorted = |names: &BTreeSet<String>| -> Vec<String> {
+            names
+                .iter()
+                .map(|name| name.to_lowercase())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        (
+            statements,
+            lower_sorted(&merged.inputs),
+            lower_sorted(&merged.creates),
+            lower_sorted(&merged.changes),
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    };
+    Ok(StepReading {
         name: hook.name.clone(),
         kind: StepKind::Hook,
         operator: None,
-        statements: Vec::new(),
-        reads: Vec::new(),
-        creates: Vec::new(),
-        changes: Vec::new(),
+        statements,
+        reads,
+        creates,
+        changes,
         sources: Vec::new(),
         depends_on: Declared::Absent,
         produces: Declared::Absent,
@@ -546,7 +688,7 @@ fn hook_reading(hook: &Step) -> StepReading {
         stage_authored,
         group: hook.group.clone(),
         tags: hook.tags.clone(),
-    }
+    })
 }
 
 fn build_step_reading(
@@ -629,6 +771,16 @@ fn operator_ref(reference: &str) -> OperatorRef {
 fn build_statement_readings(step: &Step, step_sql: &StepSql) -> Vec<StatementReading> {
     let file = step.sql_file().unwrap_or_default();
     let filter_reserved = step.is_check() || step.is_measure();
+    build_statement_readings_for(step_sql, filter_reserved, |entry| {
+        unread_warning(&step.name, file, entry)
+    })
+}
+
+fn build_statement_readings_for(
+    step_sql: &StepSql,
+    filter_reserved: bool,
+    format_unread: impl Fn(&UnreadStatement) -> String,
+) -> Vec<StatementReading> {
     step_sql
         .statements
         .iter()
@@ -648,7 +800,7 @@ fn build_statement_readings(step: &Step, step_sql: &StepSql) -> Vec<StatementRea
                         statement: index,
                         line,
                     });
-                Some(unread_warning(&step.name, file, &entry))
+                Some(format_unread(&entry))
             } else {
                 None
             };
@@ -660,10 +812,14 @@ fn build_statement_readings(step: &Step, step_sql: &StepSql) -> Vec<StatementRea
                 index,
                 line,
                 byte_range,
+                form: assets.form,
                 reads: through_tables(assets, reads),
                 creates: through_tables(assets, &assets.creates),
                 changes: through_tables(assets, &assets.changes),
+                destroys: through_tables(assets, &assets.destroys),
                 internal: assets.internal.iter().cloned().collect(),
+                file_destination: assets.file_destination.clone(),
+                dynamic_table_calls: assets.dynamic_table_calls,
                 read_by: read_by_kind.as_str().to_string(),
                 unread,
             }
@@ -774,8 +930,25 @@ fn build_asset_readings(manifest: &Manifest, graph: &AssetGraph) -> Vec<AssetRea
                 }
             };
 
+            let mut spellings = BTreeSet::new();
+            for step_name in creators.iter().chain(&changers).chain(&readers) {
+                if let Some(raws) = graph
+                    .steps
+                    .get(step_name)
+                    .and_then(|sa| sa.declared_case.get(&name))
+                {
+                    spellings.extend(raws.iter().cloned());
+                }
+            }
+            let as_written = if spellings.len() == 1 {
+                spellings.into_iter().next().filter(|raw| raw != &name)
+            } else {
+                None
+            };
+
             AssetReading {
                 name,
+                as_written,
                 kind: kind.to_string(),
                 created_by: creators,
                 changed_by: changers,
@@ -824,6 +997,11 @@ mod tests {
                 calls: Vec::new(),
                 with: Vec::new(),
                 options: Vec::new(),
+                is_create: false,
+                or_replace: false,
+                session_only: true,
+                writes_file: false,
+                file_destination: None,
             }],
         }
     }

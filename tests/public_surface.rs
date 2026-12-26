@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 180] = [
+const EXPORTED: [(&str, &str); 182] = [
     ("Answer", "error.rs"),
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
@@ -194,6 +194,7 @@ const EXPORTED: [(&str, &str); 180] = [
     // Reading a Protocol without running it: steps, statements, declarations, and assets.
     ("ReadOptions", "protocol_reading.rs"),
     ("read_protocol", "protocol_reading.rs"),
+    ("read_sql_statements", "protocol_reading.rs"),
     ("ProtocolReading", "protocol_reading.rs"),
     ("StepReading", "protocol_reading.rs"),
     ("StepKind", "protocol_reading.rs"),
@@ -209,6 +210,7 @@ const EXPORTED: [(&str, &str); 180] = [
     ("operator_catalog_names", "protocol_reading.rs"),
     ("operator_preview_sql", "protocol_reading.rs"),
     ("default_stage_for_operator", "protocol_reading.rs"),
+    ("StatementForm", "protocol_reading.rs"),
     ("StatementReading", "protocol_reading.rs"),
     ("Declared", "protocol_reading.rs"),
     ("AssetReading", "protocol_reading.rs"),
@@ -675,7 +677,7 @@ const MODULE_FILES: [&str; 218] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 129] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 130] = [
     (
         "block.rs",
         "ForEach",
@@ -1327,6 +1329,11 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 129] = [
         "protocol_reading.rs",
         "CheckWithResult",
         &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "StatementForm",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq", "Serialize"],
     ),
     (
         "protocol_reading.rs",
@@ -2675,6 +2682,7 @@ fn exported_modules_declare_only_contracted_items() {
         frozen(&[
             "ReadOptions",
             "read_protocol",
+            "read_sql_statements",
             "ProtocolReading",
             "StepReading",
             "StepKind",
@@ -2690,6 +2698,7 @@ fn exported_modules_declare_only_contracted_items() {
             "operator_catalog_names",
             "operator_preview_sql",
             "default_stage_for_operator",
+            "StatementForm",
             "StatementReading",
             "Declared",
             "AssetReading",
