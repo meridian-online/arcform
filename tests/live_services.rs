@@ -904,12 +904,13 @@ fn a_dropped_connection_is_opened_again_once() {
     assert_eq!(first["id"], 1, "{first:#}");
     assert!(first.get("ok").is_some(), "{first:#}");
 
-    // 2. Terminate the session's backend(s) in PostgreSQL; the next `tables` reopens once
-    // and answers cleanly.
-    let _ = server.query(
+    // 2. Terminate only this child's backend(s) in PostgreSQL so parallel live tests are
+    // unaffected; the next `tables` reopens once and answers cleanly.
+    let _ = server.query(&format!(
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-         WHERE application_name LIKE 'arc_browse_%' AND pid <> pg_backend_pid()",
-    );
+         WHERE application_name LIKE 'arc_browse_{}_%' AND pid <> pg_backend_pid()",
+        child.id()
+    ));
     send(&json!({ "id": 2, "do": "tables" }));
     let reconnected = recv();
     assert_eq!(reconnected["id"], 2, "{reconnected:#}");

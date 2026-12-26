@@ -293,6 +293,7 @@ pub(super) fn open_attached(
         dir: dir.to_path_buf(),
         env,
         secrets: RefCell::new(Vec::new()),
+        attached: Cell::new(false),
         statement_timeout_ms: Cell::new(seconds.max(1).saturating_mul(1_000)),
         first_deadline: Cell::new(None),
         application_name,
@@ -429,6 +430,10 @@ pub(crate) struct Attached {
     env: HashMap<String, String>,
     /// Every credential DuckDB was handed, scrubbed from what it says back.
     secrets: RefCell<Vec<String>>,
+    /// Whether the connection is currently attached in `self.conn` (cleared before a
+    /// PostgreSQL timeout re-attach so a failed re-attach does not leave `within`
+    /// believing the alias is still attached).
+    attached: Cell<bool>,
     /// The statement timeout a PostgreSQL server was given when this was attached.
     statement_timeout_ms: Cell<u64>,
     /// When the request this was opened for must have finished by, until that request
@@ -499,7 +504,9 @@ impl Attached {
                 let settings = read_as_held(self.kind);
                 self.conn
                     .execute_batch(settings)
-                    .map_err(|e| self.failure(&e.to_string()))
+                    .map_err(|e| self.failure(&e.to_string()))?;
+                self.attached.set(true);
+                Ok(())
             }
             Err(reason) => Err(DatabaseError::new(
                 classify(&reason),
@@ -526,6 +533,12 @@ impl Attached {
             env: self.env.clone(),
             application_name,
         })
+    }
+
+    /// Clear the opening deadline so a long-lived browsing session gives each request its
+    /// own fresh time limit rather than consuming the opening connect budget.
+    pub(super) fn clear_first_deadline(&self) {
+        self.first_deadline.set(None);
     }
 
     /// Attach or clear the cancellation flag for the currently running request.
@@ -567,12 +580,13 @@ impl Attached {
         };
         let wanted = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1);
         let held = self.statement_timeout_ms.get();
-        if held >= wanted && held - wanted <= TIMEOUT_SLACK_MS {
+        if self.attached.get() && held >= wanted && held - wanted <= TIMEOUT_SLACK_MS {
             return Ok(());
         }
+        self.attached.set(false);
         self.conn
             .execute_batch(&format!(
-                "DETACH {}; DROP SECRET IF EXISTS {};",
+                "DETACH IF EXISTS {}; DROP SECRET IF EXISTS {};",
                 ident(&self.alias),
                 ident(&format!("__arc_conn_{}", self.alias))
             ))
@@ -913,6 +927,9 @@ pub(super) fn query_duckdb_many(
     let rows_limit = req.limits.rows.max(1);
     let select = format!("SELECT * FROM ({stmt}) AS __arc_q LIMIT {rows_limit}");
 
+    if clock.is_cancelled() {
+        return Err(cancelled_error());
+    }
     let Some(left) = clock.left() else {
         return Ok(Sample {
             files: Vec::new(),
@@ -1087,7 +1104,7 @@ impl Remote for Attached {
     }
 }
 
-fn cancelled_error() -> DatabaseError {
+pub(super) fn cancelled_error() -> DatabaseError {
     DatabaseError::new(DatabaseErrorCode::Cancelled, "the request was cancelled")
 }
 

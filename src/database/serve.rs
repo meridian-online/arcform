@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 
 use super::{
     Attached, DatabaseError, DatabaseErrorCode, Limits, MultiDuckDbQuery, PgCancelInfo, QueryIn,
-    Remote, TableRef, cancel_postgres_backend, open_attached, query_duckdb_many,
+    Remote, TableRef, cancel_postgres_backend, cancelled_error, open_attached, query_duckdb_many,
 };
 use crate::connection::{Connection, ConnectionType};
 use crate::secrets::{MAX_SECRETS_INPUT_BYTES, SecretInput, SecretResolver};
@@ -409,6 +409,9 @@ impl Session {
                 app_name,
             )
             .map_err(|e| scrub_error(e, &opening.secret_values))?;
+            // A browsing session holds connections open across idle intervals; each
+            // request starts its own clock rather than inheriting the opening deadline.
+            attached.clear_first_deadline();
             remotes.insert(name.clone(), attached);
         }
         Ok(Self {
@@ -589,6 +592,9 @@ impl Session {
 
             {
                 let mut state = cancel_state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.queued_cancels.remove(&id) || cancelled.load(Ordering::SeqCst) {
+                    return Err(cancelled_error());
+                }
                 state.running = Some(RunningCancel {
                     id,
                     cancelled: Arc::clone(&cancelled),
@@ -637,15 +643,12 @@ impl Session {
                 )
             };
 
-            // Register this handle under the lock; if cancel already fired between retry
-            // attempts, stop immediately before running anything.
+            // Register this handle under the lock; if cancel arrived between parsing and
+            // execution (or between retry attempts), stop immediately before running.
             {
                 let mut state = cancel_state.lock().unwrap_or_else(|e| e.into_inner());
-                if cancelled.load(Ordering::SeqCst) {
-                    return Err(DatabaseError::new(
-                        DatabaseErrorCode::Cancelled,
-                        "the request was cancelled",
-                    ));
+                if state.queued_cancels.remove(&id) || cancelled.load(Ordering::SeqCst) {
+                    return Err(cancelled_error());
                 }
                 state.running = Some(RunningCancel {
                     id,
@@ -1043,5 +1046,33 @@ mod tests {
         );
         assert_eq!(reply["id"], 42);
         assert_eq!(reply["error"]["code"], "cancelled");
+    }
+
+    #[test]
+    fn first_request_after_open_starts_its_own_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("shop.duckdb");
+        crate::scratch_duckdb::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE t(id INT); INSERT INTO t VALUES (1);")
+            .unwrap();
+
+        let opening = read_opening(
+            &mut BufReader::new(
+                r#"{"connections": {"shop": {"type": "duckdb", "path": "shop.duckdb"}}}"#
+                    .as_bytes(),
+            ),
+            Some(dir.path()),
+        )
+        .unwrap();
+        let session = Session::open(opening).unwrap();
+        let remote = session.remotes.get("shop").unwrap();
+        // A session connection clears its opening deadline so a request asking for 30s
+        // gets a fresh ~30s budget rather than being clamped to the opening 10s budget.
+        let left = remote.clock(30).left().unwrap();
+        assert!(
+            left > Duration::from_secs(20),
+            "expected fresh ~30s budget, got {left:?}"
+        );
     }
 }

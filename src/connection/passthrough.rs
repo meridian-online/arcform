@@ -986,4 +986,54 @@ mod tests {
         let sql = render_passthrough_sql("crm", ConnectionType::Sqlite, &query, Some("t")).unwrap();
         assert!(sql.ends_with("WHERE id > 0; USE \"t\";"), "{sql}");
     }
+
+    #[test]
+    fn extract_single_select_accepts_one_read_query_and_refuses_writes() {
+        for kind in [ConnectionType::Postgres, ConnectionType::Mysql] {
+            // Plain SELECT, CTE, comments and trailing semicolons are cut verbatim.
+            assert_eq!(
+                extract_single_select("  -- lead\nSELECT id, amount FROM orders;  -- tail\n", kind)
+                    .unwrap(),
+                "SELECT id, amount FROM orders",
+                "{kind:?}"
+            );
+            assert_eq!(
+                extract_single_select(
+                    "WITH recent AS (SELECT id FROM orders) SELECT * FROM recent;;",
+                    kind
+                )
+                .unwrap(),
+                "WITH recent AS (SELECT id FROM orders) SELECT * FROM recent",
+                "{kind:?}"
+            );
+
+            // Every non-SELECT, write, multi-statement, empty or broken query is refused.
+            for bad in [
+                "",
+                "   -- comment only",
+                "DELETE FROM orders",
+                "INSERT INTO orders VALUES (1)",
+                "UPDATE orders SET amount = 0",
+                "CREATE TABLE copy_orders AS SELECT * FROM orders",
+                "SELECT * INTO new_orders FROM orders",
+                "SELECT 1; SELECT 2",
+                "SELECT FROM",
+            ] {
+                let err = extract_single_select(bad, kind)
+                    .expect_err(&format!("{kind:?} must refuse {bad:?}"));
+                assert!(!err.is_empty(), "{kind:?}: {bad:?}");
+            }
+        }
+
+        // PostgreSQL data-modifying CTEs and COPY are refused too.
+        for bad in [
+            "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d",
+            "WITH u AS (UPDATE orders SET amount = 0 RETURNING *) SELECT * FROM u",
+            "COPY orders TO '/tmp/out.csv'",
+        ] {
+            let err = extract_single_select(bad, ConnectionType::Postgres)
+                .expect_err(&format!("postgres must refuse {bad:?}"));
+            assert!(!err.is_empty(), "{bad:?}");
+        }
+    }
 }
