@@ -781,6 +781,9 @@ fn is_dynamic_fn(name: &str) -> bool {
 /// is immediately preceded by `CREATE`, `DROP`, or `ALTER` plus zero or more DDL modifiers
 /// (`OR`, `REPLACE`, `TEMP`, `TEMPORARY`, `UNIQUE`, …), never crossing `;` or `AS`.
 fn preceded_by_ddl_verb(tokens: &[SqlTok], idx: usize) -> bool {
+    if idx >= 2 && tokens[idx - 1].is_kw("on") && tokens[idx - 2].is_kw("comment") {
+        return true;
+    }
     let mut j = idx;
     while j > 0 {
         j -= 1;
@@ -799,6 +802,16 @@ fn preceded_by_ddl_verb(tokens: &[SqlTok], idx: usize) -> bool {
         }
     }
     false
+}
+
+/// SQL special-syntax functions whose parenthesised argument list uses `FROM` as an
+/// expression separator (never a relation clause): `EXTRACT(YEAR FROM col)`,
+/// `TRIM(' ' FROM col)`, `SUBSTRING(s FROM 1 FOR 3)`, `OVERLAY(s PLACING x FROM 1)`, …
+fn is_expr_from_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "extract" | "trim" | "substring" | "substr" | "overlay" | "position"
+    )
 }
 
 /// Position and optional string prefix of the connection argument for a DuckDB extension
@@ -849,6 +862,7 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
     let mut expect_relation = false;
     let mut in_from_list = false;
     let mut from_paren_depth: Vec<usize> = Vec::new();
+    let mut expr_from_depths: Vec<usize> = Vec::new();
     let mut paren_depth: usize = 0;
 
     let mut i = 0;
@@ -864,6 +878,9 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                     paren_depth += 1;
                 }
                 b')' => {
+                    if expr_from_depths.last() == Some(&paren_depth) {
+                        expr_from_depths.pop();
+                    }
                     if from_paren_depth.last() == Some(&paren_depth) {
                         from_paren_depth.pop();
                         in_from_list = !from_paren_depth.is_empty();
@@ -872,14 +889,13 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                     expect_relation = false;
                 }
                 b',' => {
-                    if in_from_list && from_paren_depth.last() == Some(&paren_depth) {
-                        expect_relation = true;
-                    }
+                    expect_relation = in_from_list && from_paren_depth.last() == Some(&paren_depth);
                 }
                 b';' => {
                     expect_relation = false;
                     in_from_list = false;
                     from_paren_depth.clear();
+                    expr_from_depths.clear();
                 }
                 _ => {}
             }
@@ -953,22 +969,38 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
         {
             match text.as_str() {
                 "from" => {
-                    expect_relation = true;
-                    in_from_list = true;
-                    if from_paren_depth.last() != Some(&paren_depth) {
-                        from_paren_depth.push(paren_depth);
+                    let is_distinct_from = i > 0 && tokens[i - 1].is_kw("distinct");
+                    let in_expr_from = expr_from_depths.last() == Some(&paren_depth);
+                    if !is_distinct_from && !in_expr_from {
+                        expect_relation = true;
+                        in_from_list = true;
+                        if from_paren_depth.last() != Some(&paren_depth) {
+                            from_paren_depth.push(paren_depth);
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                "desc" => {
+                    // `DESC` is a `DESCRIBE` alias only at statement/subquery start or after
+                    // `AS`, never in `ORDER BY col DESC`.
+                    let is_describe = i == 0
+                        || matches!(tokens[i - 1], SqlTok::Punct(b';' | b'('))
+                        || tokens[i - 1].is_kw("as");
+                    if is_describe {
+                        expect_relation = true;
                     }
                     i += 1;
                     continue;
                 }
                 "join" | "lateral" | "into" | "update" | "copy" | "truncate" | "describe"
-                | "desc" | "summarize" | "pivot" | "unpivot" | "pivot_wider" | "pivot_longer" => {
+                | "summarize" | "pivot" | "unpivot" | "pivot_wider" | "pivot_longer" => {
                     expect_relation = true;
                     i += 1;
                     continue;
                 }
                 "table" | "schema" | "view" | "sequence" | "type" | "macro" | "function"
-                | "index" => {
+                | "index" | "column" => {
                     if preceded_by_ddl_verb(tokens, i) {
                         let mut j = i + 1;
                         if matches!(text.as_str(), "macro" | "function")
@@ -1117,6 +1149,10 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                             return entry;
                         }
                     }
+                } else if parts.len() == 1 && is_expr_from_fn(fn_name) {
+                    // Track the opening `(` depth so `FROM` inside `EXTRACT(YEAR FROM x)` or
+                    // `TRIM(' ' FROM x)` is not mistaken for a relation clause.
+                    expr_from_depths.push(paren_depth + 1);
                 } else if parts.len() >= 2 && conn_names.contains(parts[0]) {
                     entry.connections.insert(parts[0].to_string());
                 } else {
@@ -1403,15 +1439,37 @@ mod tests {
             );
         }
 
-        // Incidental column name, table alias, function argument after comma, comment, or
-        // ordinary string matching a connection name does NOT attach that connection.
+        // Incidental column name, table alias, function argument after comma, expression
+        // `FROM` (`EXTRACT`, `TRIM`, `IS DISTINCT FROM`), `ORDER BY ... DESC, ...`, comment,
+        // or ordinary string matching a connection name does NOT attach that connection.
         for sql in [
             "INSERT INTO audit(id) VALUES (1);",
             "SELECT id.x, 'app_db' FROM local_tbl AS id WHERE id.x > 0;",
             "SELECT * FROM range(1, id.x);",
+            "SELECT EXTRACT(YEAR FROM id.created_at) FROM local_tbl AS id;",
+            "SELECT TRIM(' ' FROM id.name) FROM local_tbl AS id;",
+            "SELECT a IS DISTINCT FROM id.x, id.y FROM local_tbl AS id;",
+            "SELECT id.x, id.y FROM local_tbl AS id ORDER BY id.y DESC, id.x;",
             "-- SELECT * FROM warehouse.sales\n/* app_db.orders */\nSELECT 1;",
         ] {
             assert_eq!(needed(sql, None, &names, &defs), Needs::none(), "{sql}");
+        }
+
+        // DuckDB `FROM`-first, `DESC`, `EXISTS`, and `EXTRACT(...)` followed by a subquery
+        // at the same paren depth still attach their connection.
+        for sql in [
+            "FROM app_db.orders;",
+            "DESC app_db.orders;",
+            "SELECT 1; DESC app_db.orders;",
+            "SELECT * FROM (DESC app_db.orders);",
+            "SELECT exists(SELECT 1 FROM app_db.orders);",
+            "SELECT EXTRACT(YEAR FROM id.created_at), (SELECT count(*) FROM app_db.orders) FROM local_tbl AS id;",
+        ] {
+            assert_eq!(
+                needed(sql, None, &names, &defs),
+                Needs::Only(set(&["app_db"])),
+                "{sql}"
+            );
         }
     }
 
@@ -1912,6 +1970,8 @@ mod tests {
             "CREATE UNIQUE INDEX idx ON up.t USING ART (id);",
             "CREATE INDEX ON up.t USING ART (id);",
             "DROP INDEX up.idx;",
+            "COMMENT ON VIEW up.v IS 'note';",
+            "COMMENT ON COLUMN up.t.c IS 'note';",
         ] {
             assert_eq!(
                 needed(sql, None, &names, &defs),
@@ -1924,9 +1984,17 @@ mod tests {
             "CREATE INDEX ON local_t USING ART (id);",
             "CREATE INDEX ON main.local_t USING ART (id);",
             "CREATE INDEX ON up USING ART (id);",
+            "COMMENT ON VIEW local_v IS 'note';",
+            "SELECT column FROM local_t;",
         ] {
             assert_eq!(needed(sql, None, &names, &defs), Needs::none(), "{sql}");
         }
+        // `CREATE VIEW v_desc AS DESC up.t;` exercises `DESC` after `AS`.
+        defs.record_sql("CREATE VIEW v_desc AS DESC up.t;", &names);
+        assert_eq!(
+            needed("SELECT * FROM v_desc;", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
         // `CREATE OR REPLACE TABLE v_tbl AS SELECT 1;` is DDL creating `v_tbl`, NOT a read
         // of the existing view `v_tbl`.
         assert_eq!(
@@ -1970,6 +2038,15 @@ mod tests {
         );
         assert_eq!(
             needed("SELECT type(1);", None, &kw_names, &kw_defs),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed(
+                "SELECT * FROM a JOIN b ON type(1) = 1;",
+                None,
+                &kw_names,
+                &kw_defs
+            ),
             Needs::Only(set(&["up"]))
         );
         assert_eq!(
