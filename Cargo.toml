@@ -171,6 +171,7 @@ opendal = { version = "0.59", features = ["services-http", "services-s3", "servi
 # ReqwestTransport. reqwest 0.13 is version-matched to OpenDAL's transport.
 opendal-http-transport-reqwest = { version = "0.59", optional = true }
 reqwest = { version = "0.13", default-features = false, optional = true }
+http = { version = "1", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal"], optional = true }
 # SFTP for the opendal_* operators (src/sftp.rs). OpenDAL's own SFTP service starts the
 # system `ssh` program, which cannot be given a password and is not on every machine, so
@@ -263,7 +264,7 @@ image-embed = ["dep:tract-onnx", "dep:image"]
 # azblob://, ftp://, sftp://, webhdfs://) and the `arc storage ls` bridge.
 # Without it the operators are still validated and described, as above, and
 # `arc storage ls` reports `missing_feature`.
-opendal = ["dep:opendal", "dep:opendal-http-transport-reqwest", "dep:reqwest", "dep:tokio", "dep:russh", "dep:russh-sftp", "dep:suppaftp"]
+opendal = ["dep:opendal", "dep:opendal-http-transport-reqwest", "dep:reqwest", "dep:http", "dep:tokio", "dep:russh", "dep:russh-sftp", "dep:suppaftp"]
 # The `arc mcp` entry point: a Model Context Protocol server over stdio that
 # federates the `finetype` CLI as tools and adds arc's own (the set is in src/mcp).
 # Gated OFF by default (like `opendal`) so the flagship binary stays lean and pulls
