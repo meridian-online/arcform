@@ -1489,8 +1489,8 @@ fn protocol_reading_summary_names_connections() {
 #[test]
 fn write_protocol_reading_summary_renders_all_step_kinds_assets_and_warnings() {
     use crate::protocol_reading::{
-        AssetReading, Declared, OperatorRef, ProtocolReading, StatementReading, StepKind,
-        StepReading,
+        AssetReading, Declared, OperatorRef, ProtocolReading, StatementForm, StatementReading,
+        StepKind, StepReading,
     };
 
     let empty = ProtocolReading {
@@ -1509,10 +1509,14 @@ fn write_protocol_reading_summary_renders_all_step_kinds_assets_and_warnings() {
         index,
         line: index,
         byte_range: None,
+        form: StatementForm::Query,
         reads: Vec::new(),
         creates: Vec::new(),
         changes: Vec::new(),
+        destroys: Vec::new(),
         internal: Vec::new(),
+        file_destination: None,
+        dynamic_table_calls: false,
         read_by: "sqlparser".to_string(),
         unread: None,
     };
@@ -1646,12 +1650,14 @@ fn write_protocol_reading_summary_renders_all_step_kinds_assets_and_warnings() {
         assets: vec![
             AssetReading {
                 name: "orders".to_string(),
+                as_written: None,
                 kind: "table".to_string(),
                 created_by: vec!["load".to_string()],
                 changed_by: vec!["patch".to_string()],
             },
             AssetReading {
                 name: "raw_orders".to_string(),
+                as_written: None,
                 kind: "source".to_string(),
                 created_by: Vec::new(),
                 changed_by: Vec::new(),

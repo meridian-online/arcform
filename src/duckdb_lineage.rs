@@ -140,6 +140,8 @@ pub(crate) enum Form {
     Delete,
     Merge,
     Copy,
+    /// `EXPORT DATABASE 'dir' [(...)]` or `EXPORT DATABASE <db> TO 'dir' [(...)]`.
+    ExportDatabase,
     Pivot,
     /// `SET VARIABLE`: it reads what its value's expression reads.
     SetVariable,
@@ -174,6 +176,23 @@ pub(crate) struct Statement {
     pub(crate) with: Vec<String>,
     /// The options of a `COPY … TO`, in order. Empty for any other statement.
     pub(crate) options: Vec<CopyOption>,
+    /// Whether this statement was wrapped in `EXPLAIN [ANALYZE]`.
+    pub(crate) explained: bool,
+    /// Whether this statement is a `CREATE` (other than `CREATE INDEX`).
+    pub(crate) is_create: bool,
+    /// Whether this `CREATE` statement carried `OR REPLACE`.
+    pub(crate) or_replace: bool,
+    /// Whether this statement only affects the current session or returns query rows
+    /// without mutating persistent database objects.
+    pub(crate) session_only: bool,
+    /// Whether this statement writes files outside the database (`COPY … TO` with a
+    /// literal or expression target, or `EXPORT DATABASE`), excluding `STDOUT`.
+    pub(crate) writes_file: bool,
+    /// Case-preserved literal destination when `writes_file` is true and the target is
+    /// a string literal; `None` for dynamic destinations or non-file-writing statements.
+    pub(crate) file_destination: Option<String>,
+    /// Named source database in `EXPORT DATABASE <db> TO ...`, when given.
+    pub(crate) export_database: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -472,6 +491,13 @@ struct Frame {
     /// Whether the frame's `WITH` clause carried `RECURSIVE`.
     recursive: bool,
     options: Vec<CopyOption>,
+    explained: bool,
+    is_create: bool,
+    or_replace: bool,
+    session_only: bool,
+    writes_file: bool,
+    file_destination: Option<String>,
+    export_database: Option<String>,
 }
 
 fn frame(piece: &Piece) -> Frame {
@@ -480,71 +506,82 @@ fn frame(piece: &Piece) -> Frame {
         tokens: &piece.tokens,
         at: 0,
     };
-    let framed = if w.eat("create") {
-        create(&mut w)
-    } else if w.eat("drop") {
-        drop_stmt(&mut w)
-    } else if w.eat("alter") {
-        alter(&mut w)
-    } else if w.eat_all(&["comment", "on"]) {
-        // `COMMENT ON TABLE|COLUMN|VIEW … IS …` changes a description, not a table's rows.
-        Some(Frame::no_data())
-    } else if w.eat("insert") {
-        insert(&mut w)
-    } else if w.eat("update") {
-        update(&mut w)
-    } else if w.eat("delete") {
-        delete(&mut w)
-    } else if w.eat("truncate") {
-        truncate(&mut w)
-    } else if w.eat("merge") {
-        merge(&mut w)
-    } else if w.eat("copy") {
-        copy(&mut w)
-    } else if w.is(0, "with") {
-        with_pivot(&mut w)
-    } else if eat_pivot(&mut w) {
-        pivot(&mut w)
-    } else if w.eat("set") {
-        set(&mut w)
-    } else if w.eat("call") {
-        Some(call(&mut w))
-    } else if w.eat("attach") {
-        Some(attach(&mut w))
-    } else if w.eat("force") {
-        // `FORCE INSTALL` and `FORCE CHECKPOINT`, the two statements that open with it.
-        Some(Frame::no_data())
-    } else {
-        NO_DATA.iter().any(|kw| w.is(0, kw)).then(Frame::no_data)
-    };
-    framed
+    frame_from(&mut w)
         .or_else(|| {
             // A query DuckDB gives no tree for because a `PIVOT` sits inside it.
             w.at = 0;
             w.rest_without_nested_pivots().map(|query| Frame {
                 queries: vec![query],
+                session_only: true,
                 ..Frame::empty(Form::Query)
             })
         })
         .unwrap_or_else(|| Frame::empty(Form::Unread(piece.tokens[0].word.to_uppercase())))
 }
 
-/// First words of a statement that reads and produces no table. `SET` is framed on its
-/// own, because `SET VARIABLE` can read one, and so are `CALL` and `ATTACH`, which can read
-/// a file.
-const NO_DATA: [&str; 11] = [
-    "install",
-    "load",
-    "pragma",
-    "reset",
-    "use",
-    "checkpoint",
-    "begin",
-    "commit",
-    "rollback",
-    "abort",
-    "detach",
+fn frame_from(w: &mut Words) -> Option<Frame> {
+    if w.eat("create") {
+        create(w)
+    } else if w.eat("drop") {
+        drop_stmt(w)
+    } else if w.eat("alter") {
+        alter(w)
+    } else if w.eat_all(&["comment", "on"]) {
+        // `COMMENT ON TABLE|COLUMN|VIEW … IS …` changes a description, not a table's rows.
+        Some(Frame::no_data())
+    } else if w.eat("insert") {
+        insert(w)
+    } else if w.eat("update") {
+        update(w)
+    } else if w.eat("delete") {
+        delete(w)
+    } else if w.eat("truncate") {
+        truncate(w)
+    } else if w.eat("merge") {
+        merge(w)
+    } else if w.eat("copy") {
+        copy(w)
+    } else if w.eat("export") {
+        export(w)
+    } else if w.eat("explain") {
+        explain(w)
+    } else if w.is(0, "with") {
+        with_pivot(w)
+    } else if eat_pivot(w) {
+        pivot(w)
+    } else if w.eat("set") {
+        set(w)
+    } else if w.eat("call") {
+        Some(call(w))
+    } else if w.eat("attach") {
+        Some(attach(w))
+    } else if w.eat("force") {
+        // `FORCE INSTALL` is session-only; `FORCE CHECKPOINT` flushes storage.
+        if w.is(0, "install") {
+            Some(Frame::session())
+        } else {
+            Some(Frame::no_data())
+        }
+    } else if w.eat_all(&["start", "transaction"]) || SESSION_NO_DATA.iter().any(|kw| w.is(0, kw)) {
+        Some(Frame::session())
+    } else {
+        MUTATING_NO_DATA
+            .iter()
+            .any(|kw| w.is(0, kw))
+            .then(Frame::no_data)
+    }
+}
+
+/// First words of a statement that reads and produces no table and leaves nothing in
+/// the database for a later step. `SET` is framed on its own, because `SET VARIABLE` can
+/// read a table, and so are `CALL` and `ATTACH`, which can read a file.
+const SESSION_NO_DATA: [&str; 10] = [
+    "install", "load", "pragma", "reset", "use", "begin", "commit", "rollback", "abort", "detach",
 ];
+
+/// First words of a statement that reads and produces no table asset but may touch
+/// persistent database storage.
+const MUTATING_NO_DATA: [&str; 1] = ["checkpoint"];
 
 impl Frame {
     fn empty(form: Form) -> Frame {
@@ -557,11 +594,25 @@ impl Frame {
             with: Vec::new(),
             recursive: false,
             options: Vec::new(),
+            explained: false,
+            is_create: false,
+            or_replace: false,
+            session_only: false,
+            writes_file: false,
+            file_destination: None,
+            export_database: None,
         }
     }
 
     fn no_data() -> Frame {
         Frame::empty(Form::NoData)
+    }
+
+    fn session() -> Frame {
+        Frame {
+            session_only: true,
+            ..Frame::empty(Form::NoData)
+        }
     }
 }
 
@@ -576,20 +627,32 @@ fn eat_pivot(w: &mut Words) -> bool {
 /// `TYPE`, `[UNIQUE] INDEX`), which makes no asset: an index changes how its table is read,
 /// not what it holds.
 fn create(w: &mut Words) -> Option<Frame> {
-    w.eat_all(&["or", "replace"]);
+    let or_replace = w.eat_all(&["or", "replace"]);
     let _ = w.eat("temp") || w.eat("temporary") || w.eat("persistent");
     if w.eat("function") || w.eat("macro") {
-        return Some(Frame::no_data());
+        return Some(Frame {
+            is_create: true,
+            or_replace,
+            ..Frame::no_data()
+        });
     }
     if w.eat("type") {
-        return Some(create_type(w));
+        return Some(Frame {
+            is_create: true,
+            or_replace,
+            ..create_type(w)
+        });
     }
     if w.eat("index") || w.eat_all(&["unique", "index"]) {
         return Some(create_index(w));
     }
     const NON_TABLE_CREATES: [&str; 3] = ["schema", "secret", "sequence"];
     if NON_TABLE_CREATES.iter().any(|kw| w.eat(kw)) || w.eat_all(&["extension", "repository"]) {
-        return Some(Frame::no_data());
+        return Some(Frame {
+            is_create: true,
+            or_replace,
+            ..Frame::no_data()
+        });
     }
     let form = if w.eat("table") {
         Form::CreateTable
@@ -606,6 +669,8 @@ fn create(w: &mut Words) -> Option<Frame> {
     if !w.eat("as") {
         return Some(Frame {
             produces: vec![Relation::Table(name)],
+            is_create: true,
+            or_replace,
             ..Frame::empty(form)
         });
     }
@@ -621,6 +686,9 @@ fn create(w: &mut Words) -> Option<Frame> {
         return Some(Frame {
             form,
             produces: vec![Relation::Table(name)],
+            is_create: true,
+            or_replace,
+            session_only: false,
             ..body
         });
     }
@@ -631,6 +699,8 @@ fn create(w: &mut Words) -> Option<Frame> {
     Some(Frame {
         produces: vec![Relation::Table(name)],
         queries: vec![query],
+        is_create: true,
+        or_replace,
         ..Frame::empty(form)
     })
 }
@@ -665,8 +735,7 @@ fn create_type(w: &mut Words) -> Frame {
         let labels_are_written = w
             .word(1)
             .is_none_or(|first| first == ")" || first.starts_with('\''));
-        if !labels_are_written {
-            let inner = w.group();
+        if !labels_are_written && let Some(inner) = w.group() {
             return Frame {
                 queries: vec![w.text[inner].to_string()],
                 ..Frame::no_data()
@@ -702,7 +771,7 @@ fn attach(w: &mut Words) -> Frame {
         .collect();
     Frame {
         reads,
-        ..Frame::no_data()
+        ..Frame::session()
     }
 }
 
@@ -804,10 +873,7 @@ fn with_pivot(w: &mut Words) -> Option<Frame> {
         } else {
             w.eat("materialized");
         }
-        if !w.is(0, "(") {
-            return None;
-        }
-        let inner = w.group();
+        let inner = w.group()?;
         let query = w.text[inner].trim();
         if query.is_empty() {
             return None;
@@ -838,6 +904,7 @@ fn with_pivot(w: &mut Words) -> Option<Frame> {
         queries,
         with,
         recursive,
+        session_only: true,
         ..Frame::empty(Form::Pivot)
     })
 }
@@ -1052,40 +1119,206 @@ fn merge(w: &mut Words) -> Option<Frame> {
     })
 }
 
-/// `COPY name [(cols)] TO 'file' [options]`, `COPY name [(cols)] FROM 'file'`, `COPY
-/// (query) TO 'file' [options]`. A target DuckDB takes as a bare name, `COPY t TO out`, is
-/// not framed.
+/// `COPY name [(cols)] TO 'file'|<expr>|STDOUT [options]`, `COPY name [(cols)] FROM 'file'`,
+/// `COPY (query) TO 'file'|<expr>|STDOUT [options]`. `COPY FROM DATABASE a TO b` copies
+/// between databases and is not a file write.
 fn copy(w: &mut Words) -> Option<Frame> {
+    if w.eat_all(&["from", "database"]) {
+        return None;
+    }
     let Some(name) = w.name() else {
-        let inner = w.group();
+        let inner = w.group()?;
         if !w.eat("to") {
             return None;
         }
-        let file = w.string()?;
-        return Some(Frame {
-            produces: vec![Relation::File(file)],
-            queries: vec![w.text[inner].to_string()],
-            options: copy_options(w),
-            ..Frame::empty(Form::Copy)
-        });
+        let query = w.text[inner].to_string();
+        if w.eat("stdout") {
+            return Some(Frame {
+                queries: vec![query],
+                session_only: true,
+                ..Frame::empty(Form::Copy)
+            });
+        }
+        if let Some(file) = w.string() {
+            return Some(Frame {
+                produces: vec![Relation::File(file.clone())],
+                queries: vec![query],
+                options: copy_options(w),
+                writes_file: true,
+                file_destination: Some(file),
+                ..Frame::empty(Form::Copy)
+            });
+        }
+        if has_non_literal_target(w) {
+            return Some(Frame {
+                queries: vec![query],
+                writes_file: true,
+                ..Frame::empty(Form::Copy)
+            });
+        }
+        return None;
     };
     let table = Relation::Table(name);
     if w.is(0, "(") {
         w.group();
     }
-    let (reads, produces, options) = if w.eat("to") {
-        let file = Relation::File(w.string()?);
-        (table, file, copy_options(w))
-    } else if w.eat("from") {
-        (Relation::File(w.string()?), table, Vec::new())
-    } else {
+    if w.eat("to") {
+        if w.eat("stdout") {
+            return Some(Frame {
+                reads: vec![table],
+                session_only: true,
+                ..Frame::empty(Form::Copy)
+            });
+        }
+        if let Some(file) = w.string() {
+            return Some(Frame {
+                reads: vec![table],
+                produces: vec![Relation::File(file.clone())],
+                options: copy_options(w),
+                writes_file: true,
+                file_destination: Some(file),
+                ..Frame::empty(Form::Copy)
+            });
+        }
+        if has_non_literal_target(w) {
+            return Some(Frame {
+                reads: vec![table],
+                writes_file: true,
+                ..Frame::empty(Form::Copy)
+            });
+        }
         return None;
-    };
+    }
+    if w.eat("from") {
+        let file = Relation::File(w.string()?);
+        return Some(Frame {
+            reads: vec![file],
+            produces: vec![table],
+            ..Frame::empty(Form::Copy)
+        });
+    }
+    None
+}
+
+/// Whether the next token can open a non-literal file destination (an expression, bare
+/// identifier, etc.), excluding malformed unterminated string tokens that [`Words::string`]
+/// already rejected.
+fn has_non_literal_target(w: &Words) -> bool {
+    w.word(0)
+        .is_some_and(|word| !crate::duckdb_tokens::opens_string_literal(word))
+}
+
+/// `EXPORT DATABASE 'dir' [(options)]` or `EXPORT DATABASE <db> TO 'dir' [(options)]`.
+fn export(w: &mut Words) -> Option<Frame> {
+    if !w.eat("database") {
+        return None;
+    }
+    if let Some(dir) = w.string() {
+        return Some(Frame {
+            produces: vec![Relation::File(dir.clone())],
+            writes_file: true,
+            file_destination: Some(dir),
+            ..Frame::empty(Form::ExportDatabase)
+        });
+    }
+    let saved = w.at;
+    if let Some(db) = w.name()
+        && w.eat("to")
+    {
+        let export_database = (db.catalog.is_none() && db.schema.is_none()).then_some(db.name);
+        if let Some(dir) = w.string() {
+            return Some(Frame {
+                produces: vec![Relation::File(dir.clone())],
+                writes_file: true,
+                file_destination: Some(dir),
+                export_database,
+                ..Frame::empty(Form::ExportDatabase)
+            });
+        }
+        if has_non_literal_target(w) {
+            return Some(Frame {
+                writes_file: true,
+                export_database,
+                ..Frame::empty(Form::ExportDatabase)
+            });
+        }
+        return None;
+    }
+    w.at = saved;
+    if has_non_literal_target(w) {
+        return Some(Frame {
+            writes_file: true,
+            ..Frame::empty(Form::ExportDatabase)
+        });
+    }
+    None
+}
+
+/// `EXPLAIN [(options)] [ANALYZE|ANALYSE] <stmt>`. Plain `EXPLAIN` plans without running
+/// side effects; `EXPLAIN ANALYZE` executes the inner statement and carries its effects.
+/// Consumes any chain of `EXPLAIN` prefixes iteratively so repeated prefixes cannot
+/// overflow the stack.
+fn explain(w: &mut Words) -> Option<Frame> {
+    let mut all_analyze = true;
+    loop {
+        let mut analyze = false;
+        if w.is(0, "(") {
+            let from = w.at + 1;
+            w.group();
+            if w.tokens
+                .get(w.at.saturating_sub(1))
+                .is_none_or(|t| t.word != ")")
+                || w.at.saturating_sub(1) < from
+            {
+                return None;
+            }
+            let inside = &w.tokens[from..w.at - 1];
+            for item in items(inside) {
+                if let Some(first) = item.first()
+                    && (first.word.eq_ignore_ascii_case("analyze")
+                        || first.word.eq_ignore_ascii_case("analyse"))
+                {
+                    let off = item.get(1).is_some_and(|v| {
+                        matches!(
+                            v.word.to_ascii_lowercase().as_str(),
+                            "false" | "0" | "'false'" | "'0'" | "'f'" | "'no'" | "'n'"
+                        )
+                    });
+                    if !off {
+                        analyze = true;
+                    }
+                }
+            }
+        }
+        if w.eat("analyze") || w.eat("analyse") {
+            analyze = true;
+        }
+        all_analyze &= analyze;
+        if !all_analyze {
+            return Some(Frame {
+                explained: true,
+                ..Frame::session()
+            });
+        }
+        if !w.eat("explain") {
+            break;
+        }
+    }
+    w.word(0)?;
+    let inner_at = w.at;
+    if let Some(mut inner) = frame_from(w) {
+        inner.explained = true;
+        return Some(inner);
+    }
+    w.at = inner_at;
+    let query = w
+        .rest_without_nested_pivots()
+        .unwrap_or_else(|| w.rest().to_string());
     Some(Frame {
-        reads: vec![reads],
-        produces: vec![produces],
-        options,
-        ..Frame::empty(Form::Copy)
+        queries: vec![query],
+        explained: true,
+        session_only: true,
+        ..Frame::empty(Form::Query)
     })
 }
 
@@ -1103,7 +1336,11 @@ fn copy_options(w: &mut Words) -> Vec<CopyOption> {
         } else if w.is(0, "(") {
             let from = w.at + 1;
             w.group();
-            let inside = &w.tokens[from..w.at.saturating_sub(1)];
+            let end = w.at.saturating_sub(1);
+            if end < from {
+                break;
+            }
+            let inside = &w.tokens[from..end];
             Some(ArgValue::List(
                 items(inside)
                     .into_iter()
@@ -1168,7 +1405,7 @@ fn pivot(w: &mut Words) -> Option<Frame> {
     } else if let Some(file) = w.string() {
         (vec![Relation::File(file)], Vec::new())
     } else {
-        let inner = w.group();
+        let inner = w.group()?;
         (Vec::new(), vec![w.text[inner].to_string()])
     };
     if !w.eat("on") {
@@ -1181,15 +1418,16 @@ fn pivot(w: &mut Words) -> Option<Frame> {
     Some(Frame {
         reads,
         queries,
+        session_only: true,
         ..Frame::empty(Form::Pivot)
     })
 }
 
 /// `SET VARIABLE name = expr` reads what `SELECT expr` reads. Any other `SET` changes a
-/// setting.
+/// setting. Both leave nothing persistent in the database.
 fn set(w: &mut Words) -> Option<Frame> {
     if !w.eat("variable") {
-        return Some(Frame::no_data());
+        return Some(Frame::session());
     }
     let _name = w.ident();
     if !(w.eat("=") || w.eat("to")) {
@@ -1197,6 +1435,7 @@ fn set(w: &mut Words) -> Option<Frame> {
     }
     Some(Frame {
         queries: vec![format!("SELECT {}", w.rest())],
+        session_only: true,
         ..Frame::empty(Form::SetVariable)
     })
 }
@@ -1268,7 +1507,10 @@ impl Words<'_> {
                 tokens: self.tokens,
                 at,
             };
-            let inner = group.group();
+            let Some(inner) = group.group() else {
+                at += 1;
+                continue;
+            };
             let mut source = Words {
                 text: self.text,
                 tokens: self.tokens,
@@ -1456,22 +1698,24 @@ impl Words<'_> {
         }
     }
 
-    /// A single-quoted string, without its quotes.
+    /// A DuckDB string literal (`'...'`, `E'...'`, `N'...'`, `X'...'`, `B'...'`,
+    /// dollar-quoted `$$...$$`, and continued `'a'\n'b'` literals), decoded to its text.
     fn string(&mut self) -> Option<String> {
-        let value = match self.word(0) {
-            Some(word) if word.starts_with('\'') => word
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))?
-                .replace("''", "'"),
-            _ => return None,
-        };
-        self.at += 1;
+        let (value, next) = crate::duckdb_tokens::decode_string_literal(
+            self.text.as_bytes(),
+            self.tokens,
+            self.at,
+        )?;
+        self.at = next;
         Some(value)
     }
 
     /// Steps past the parenthesised group at the cursor and returns the text inside it.
-    /// A frame is used only for a statement DuckDB parsed, where the group closes.
-    fn group(&mut self) -> Range<usize> {
+    /// Returns `None` if the cursor is not on `(` or if the group never closes before EOF.
+    fn group(&mut self) -> Option<Range<usize>> {
+        if !self.is(0, "(") {
+            return None;
+        }
         let open = self.offset();
         let mut depth = 0usize;
         while let Some(token) = self.tokens.get(self.at) {
@@ -1481,13 +1725,13 @@ impl Words<'_> {
                 ")" => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        return open + 1..token.start;
+                        return Some(open + 1..token.start);
                     }
                 }
                 _ => {}
             }
         }
-        open + 1..self.text.len()
+        None
     }
 }
 
@@ -1528,10 +1772,23 @@ fn read_statement(
         calls: Vec::new(),
         with: Vec::new(),
         options: frame.options,
+        explained: frame.explained,
+        is_create: frame.is_create,
+        or_replace: frame.or_replace,
+        session_only: frame.session_only,
+        writes_file: frame.writes_file,
+        file_destination: frame.file_destination,
+        export_database: frame.export_database,
     };
     match answer(tree) {
         Answer::Tree(tree) => {
             statement.form = Form::Query;
+            statement.session_only = true;
+            statement.is_create = false;
+            statement.or_replace = false;
+            statement.writes_file = false;
+            statement.file_destination = None;
+            statement.export_database = None;
             statement.reads.clear();
             statement.produces.clear();
             statement.destroys.clear();
@@ -1544,6 +1801,12 @@ fn read_statement(
         }
         Answer::Parser(message) => {
             statement.form = Form::NotParsed(message);
+            statement.session_only = false;
+            statement.is_create = false;
+            statement.or_replace = false;
+            statement.writes_file = false;
+            statement.file_destination = None;
+            statement.export_database = None;
             return Ok(statement);
         }
         Answer::Other(reason) => return Err(Refusal::Unreadable(reason)),
@@ -1556,6 +1819,9 @@ fn read_statement(
             Answer::Tree(tree) => parsed_trees.push((tree, text.as_str())),
             _ => {
                 statement.form = Form::Unread(piece.tokens[0].word.to_uppercase());
+                statement.session_only = false;
+                statement.is_create = false;
+                statement.or_replace = false;
                 return Ok(statement);
             }
         }
@@ -2792,12 +3058,17 @@ mod tests {
                 expect(Form::Copy, &["file 'in.csv'"], &["s.t"]),
                 expect(Form::Copy, &["t"], &["file 'it's.csv'"]),
                 expect(Form::Unread("COPY".to_string()), &[], &[]),
-                expect(Form::Unread("COPY".to_string()), &[], &[]),
-                expect(Form::Unread("COPY".to_string()), &[], &[]),
+                expect(Form::Copy, &["a"], &[]),
+                expect(Form::Copy, &["t"], &[]),
             ],
-            "COPY reads or writes the file its string names; COPY FROM DATABASE, and a COPY \
-             to a bare name, are unread"
+            "COPY reads or writes the file its string names; non-literal COPY TO still reads \
+             its source and flags a file write; COPY FROM DATABASE stays unread"
         );
+        assert!(!s[0].writes_file && s[0].file_destination.is_none());
+        assert!(s[1].writes_file && s[1].file_destination.as_deref() == Some("it's.csv"));
+        assert!(!s[2].writes_file && s[2].file_destination.is_none());
+        assert!(s[3].writes_file && s[3].file_destination.is_none());
+        assert!(s[4].writes_file && s[4].file_destination.is_none());
     }
 
     fn pivots_read_their_source(ask: &mut dyn Ask) {
@@ -4008,6 +4279,84 @@ mod tests {
             framed_url.produces,
             vec![Relation::File("s3://b/a.parquet".to_string())]
         );
+    }
+
+    /// Malformed COPY/PIVOT groups fail closed, and EXPORT DATABASE / EXPLAIN ANALYZE
+    /// preserve their targets and analysis flags at the frame layer.
+    #[test]
+    fn malformed_copy_pivot_and_export_frames_fail_closed() {
+        let piece_of = |sql: &str, words: &[&str]| {
+            let mut tokens = Vec::new();
+            let mut at = 0;
+            for word in words {
+                let start = sql[at..].find(word).unwrap() + at;
+                tokens.push(Token {
+                    start,
+                    token_type: String::new(),
+                    word: (*word).to_string(),
+                });
+                at = start + word.len();
+            }
+            Piece {
+                text: sql.to_string(),
+                tokens,
+                line: 1,
+                byte_range: Some((0, sql.len())),
+            }
+        };
+
+        for (sql, words) in [
+            ("COPY ) TO", &["COPY", ")", "TO"][..]),
+            ("COPY ) TO 'x.csv'", &["COPY", ")", "TO", "'x.csv'"][..]),
+            ("COPY (SELECT 1", &["COPY", "(", "SELECT", "1"][..]),
+            (
+                "COPY a.b.c.d TO 'x.csv'",
+                &["COPY", "a", ".", "b", ".", "c", ".", "d", "TO", "'x.csv'"][..],
+            ),
+            ("PIVOT", &["PIVOT"][..]),
+            ("PIVOT )", &["PIVOT", ")"][..]),
+            (
+                "PIVOT a.b.c.d ON col",
+                &["PIVOT", "a", ".", "b", ".", "c", ".", "d", "ON", "col"][..],
+            ),
+        ] {
+            let piece = piece_of(sql, words);
+            let framed = frame(&piece);
+            assert!(
+                matches!(framed.form, Form::Unread(_)),
+                "{sql}: expected Unread, got {:?}",
+                framed.form
+            );
+        }
+
+        let export_named = piece_of(
+            "EXPORT DATABASE archive TO 'build/out'",
+            &["EXPORT", "DATABASE", "archive", "TO", "'build/out'"],
+        );
+        let framed_named = frame(&export_named);
+        assert_eq!(framed_named.form, Form::ExportDatabase);
+        assert_eq!(framed_named.export_database.as_deref(), Some("archive"));
+        assert_eq!(framed_named.file_destination.as_deref(), Some("build/out"));
+
+        let export_expr = piece_of(
+            "EXPORT DATABASE dir_var",
+            &["EXPORT", "DATABASE", "dir_var"],
+        );
+        let framed_expr = frame(&export_expr);
+        assert_eq!(framed_expr.form, Form::ExportDatabase);
+        assert!(framed_expr.writes_file);
+        assert_eq!(framed_expr.export_database, None);
+        assert_eq!(framed_expr.file_destination, None);
+
+        let explain_analyze = piece_of(
+            "EXPLAIN ANALYZE COPY orders TO 'out.csv'",
+            &["EXPLAIN", "ANALYZE", "COPY", "orders", "TO", "'out.csv'"],
+        );
+        let framed_explain = frame(&explain_analyze);
+        assert_eq!(framed_explain.form, Form::Copy);
+        assert!(framed_explain.explained);
+        assert!(framed_explain.writes_file);
+        assert_eq!(framed_explain.file_destination.as_deref(), Some("out.csv"));
     }
 
     /// The reader takes nothing from the parser arc reads other steps with.

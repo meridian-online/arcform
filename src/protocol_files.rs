@@ -102,6 +102,19 @@ pub(crate) fn resolves_inside(dir: &Path, path: &Path) -> Result<bool> {
     }
 }
 
+/// Resolve a manifest-supplied SQL path `sql_path` inside `dir`, refusing traversal
+/// components (`..`, root/drive prefixes) and symbolic links escaping `dir`.
+pub(crate) fn checked_sql_path(dir: &Path, sql_path: &str) -> Result<PathBuf> {
+    let rel_path = Path::new(sql_path);
+    let full = dir.join(rel_path);
+    if !stays_inside_by_name(rel_path) || !resolves_inside(dir, &full)? {
+        return Err(Error::ManifestValidation(format!(
+            "SQL path '{sql_path}' resolves outside the Protocol directory"
+        )));
+    }
+    Ok(full)
+}
+
 /// Whether `path` may be atomically replaced inside `dir`. The replacement is renamed
 /// into `path`'s folder, so that folder must resolve inside `dir` (a linked folder
 /// outside holding a link back in is refused); then `path` itself must resolve inside
@@ -238,7 +251,7 @@ pub(crate) fn not_a_check_in_dir(dir: &Path, content: &str) -> Option<String> {
 /// write in a CTE, `SELECT ... INTO`) is refused, as a run would refuse it.
 fn is_single_query_in_dialect(content: &str, dialect: &str) -> bool {
     let dialect = crate::introspect::dialect_for_engine(dialect);
-    match sqlparser::parser::Parser::parse_sql(&*dialect, content).as_deref() {
+    match crate::introspect::parse_sql_guarded(&*dialect, content).as_deref() {
         Ok([sqlparser::ast::Statement::Query(query)]) => !crate::connection::query_writes(query),
         _ => false,
     }
