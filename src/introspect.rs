@@ -1050,7 +1050,7 @@ fn cut_statements(sql: &str, dialect: &dyn Dialect) -> Vec<(usize, usize)> {
 fn token_byte_ranges(sql: &str, dialect: &dyn Dialect) -> Option<Vec<(usize, usize)>> {
     let text = sql.strip_prefix('\u{feff}').unwrap_or(sql);
     let mark = sql.len() - text.len();
-    let tokens = placed_tokens(text, dialect).ok()??;
+    let tokens = placed_tokens(text, dialect)?;
     let mut ranges = Vec::new();
     let mut start = None;
     for token in &tokens {

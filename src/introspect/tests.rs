@@ -2180,6 +2180,11 @@ fn byte_ranges_follow_the_engine_the_sql_is_for() {
         texts("mysql", hint),
         ["/*!40101 SET NAMES utf8 */;", "SELECT 1"]
     );
+    // Adjacent statements with no space after `;` still place cleanly.
+    assert_eq!(
+        token_byte_ranges("SELECT 1;SELECT 2", &MySqlDialect {}),
+        Some(vec![(0, 9), (9, 17)])
+    );
     // Two statements inside one hint cannot be split by bytes, so token_byte_ranges returns None.
     assert!(token_byte_ranges("/*! SELECT 1; SELECT 2 */", &MySqlDialect {}).is_none());
     // Only DuckDB reads U+200B as a space, so another engine's name keeps it.

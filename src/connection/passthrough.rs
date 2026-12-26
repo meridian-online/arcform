@@ -14,7 +14,7 @@ use sqlparser::ast::{Query, SetExpr, Statement, Visit, Visitor};
 use sqlparser::dialect::Dialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Location, Token, Tokenizer, TokenizerError, Whitespace};
+use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
 
 use super::ConnectionType;
 use crate::error::{Error, Result};
@@ -81,14 +81,12 @@ pub(crate) fn extract_passthrough_query(
             ));
         }
     };
-    let placed = placed_tokens(sql, dialect.as_ref()).map_err(|e| unreadable(&e))?;
+    let placed = placed_tokens(sql, dialect.as_ref());
     let cut_matches = |slice: &str, expected: &Query| {
-        Parser::parse_sql(dialect.as_ref(), slice)
-            .ok()
-            .is_some_and(|parsed| match parsed.as_slice() {
-                [Statement::Query(cut)] => cut.to_string() == expected.to_string(),
-                _ => false,
-            })
+        matches!(
+            Parser::parse_sql(dialect.as_ref(), slice).as_deref(),
+            Ok([Statement::Query(cut)]) if cut.to_string() == expected.to_string()
+        )
     };
 
     match statement {
@@ -257,16 +255,13 @@ pub(crate) struct PlacedToken {
 /// in `sql`. When `dialect` expands `/*! … */` version hints and `sql` may hold one, each
 /// hint comment is located whole by masking `/*!` to `/* ` (the same three ASCII bytes, so
 /// every line, column and byte offset stays aligned with `sql`), and its inner tokens all
-/// take the whole comment's span. Returns `Ok(None)` if a hint comment cannot be closed and
-/// placed cleanly.
-pub(crate) fn placed_tokens(
-    sql: &str,
-    dialect: &dyn Dialect,
-) -> std::result::Result<Option<Vec<PlacedToken>>, TokenizerError> {
+/// take the whole comment's span. Returns `None` if `sql` cannot be tokenised or a hint
+/// comment cannot be closed and placed cleanly.
+pub(crate) fn placed_tokens(sql: &str, dialect: &dyn Dialect) -> Option<Vec<PlacedToken>> {
     let offsets = ByteOffsets::new(sql);
     if !dialect.supports_multiline_comment_hints() || !sql.contains("/*!") {
-        let tokens = Tokenizer::new(dialect, sql).tokenize_with_location()?;
-        return Ok(Some(
+        let tokens = Tokenizer::new(dialect, sql).tokenize_with_location().ok()?;
+        return Some(
             tokens
                 .into_iter()
                 .filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF))
@@ -276,29 +271,26 @@ pub(crate) fn placed_tokens(
                     end: offsets.of(t.span.end),
                 })
                 .collect(),
-        ));
+        );
     }
 
     let masked = sql.replace("/*!", "/* ");
-    let tokens = Tokenizer::new(dialect, &masked).tokenize_with_location()?;
+    let tokens = Tokenizer::new(dialect, &masked)
+        .tokenize_with_location()
+        .ok()?;
     let mut placed = Vec::with_capacity(tokens.len());
     for t in tokens {
         match t.token {
             Token::Whitespace(Whitespace::MultiLineComment(_)) => {
                 let c_start = offsets.of(t.span.start);
                 let c_end = offsets.of(t.span.end);
-                let Some(raw) = sql.get(c_start..c_end) else {
-                    return Ok(None);
-                };
+                let raw = sql.get(c_start..c_end)?;
                 if !raw.starts_with("/*!") {
                     continue;
                 }
-                let Some(comment) = raw
+                let comment = raw
                     .strip_prefix("/*")
-                    .and_then(|rest| rest.strip_suffix("*/"))
-                else {
-                    return Ok(None);
-                };
+                    .and_then(|rest| rest.strip_suffix("*/"))?;
                 let hint_content = comment
                     .strip_prefix('!')
                     .unwrap_or(comment)
@@ -309,7 +301,7 @@ pub(crate) fn placed_tokens(
                 // sqlparser-rs's hint expander does not recursively expand nested `/*!`
                 // comments; mask any nested opener so the inner tokens match its parse.
                 let inner_masked = hint_content.replace("/*!", "/* ");
-                for inner in Tokenizer::new(dialect, &inner_masked).tokenize()? {
+                for inner in Tokenizer::new(dialect, &inner_masked).tokenize().ok()? {
                     if !matches!(inner, Token::Whitespace(_) | Token::EOF) {
                         placed.push(PlacedToken {
                             token: inner,
@@ -327,7 +319,7 @@ pub(crate) fn placed_tokens(
             }),
         }
     }
-    Ok(Some(placed))
+    Some(placed)
 }
 
 /// Drops leading and trailing `;` tokens from `code`, returning the inner slice along with
@@ -1104,6 +1096,10 @@ mod tests {
             ),
             (
                 "CREATE TABLE t AS /*!50000 SELECT id FROM orders */",
+                "/*!50000 SELECT id FROM orders */",
+            ),
+            (
+                "CREATE TABLE t AS/*!50000 SELECT id FROM orders */",
                 "/*!50000 SELECT id FROM orders */",
             ),
             (
