@@ -29,9 +29,9 @@ mod run_log;
 mod staleness;
 mod step_run;
 
-use run_log::step_error_text;
 #[cfg(feature = "http-fetch")]
 use run_log::{correct_published_run_logs, published_contract, published_run_log, upload_run_logs};
+use run_log::{public_notify_payload, step_error_text};
 use staleness::{
     ProtocolAssets, StalenessInputs, Unreadable, all_produced_assets, always_runs, captured_hash,
     command_config_hash, compute_staleness, connection_descriptors, missing_declared_produces,
@@ -1997,7 +1997,7 @@ pub(crate) fn run_with_request(
         **slot = Some(scrubber.clone());
     }
     // Each connection's non-secret settings, for the steps' config hashes and run log.
-    let descriptors = connection_descriptors(&manifest, dir);
+    let descriptors = connection_descriptors(&manifest, dir, Some(&secret_resolver));
     base_asset_graph.validate_passthrough_refs(&manifest)?;
 
     // Plumbed here for the `run_protocol` operator, which passes `--source-dir` so
@@ -2760,6 +2760,8 @@ pub(crate) fn run_with_request(
             notify,
             &run_contract,
             record_address.as_deref(),
+            dir,
+            &scrubber,
             &secret_resolver,
         );
         if let Some(ref mut error) = delivery.error {
@@ -2885,13 +2887,16 @@ pub(crate) const RUN_LOG_ENV: &str = "ARC_RUN_LOG";
 pub(crate) const CHECKS_STATUS_ENV: &str = "ARC_CHECKS_STATUS";
 
 /// Send the `notify:` webhook for `record`, naming `address` as the published record's.
-/// Nothing is sent, and the delivery says why, when the URL's variable holds nothing or
-/// a secret is named and its variable holds nothing (an unsigned post where a signed one was
-/// asked for would let a receiver accept anyone's).
+/// Nothing is sent, and the delivery says why, when the URL's variable holds nothing, a
+/// secret is named and its variable holds nothing (an unsigned post where a signed one was
+/// asked for would let a receiver accept anyone's), or the payload still holds a credential
+/// value or a path under the home directory.
 fn send_notify(
     notify: &crate::manifest::Notify,
     record: &contract::Contract,
     address: Option<&str>,
+    dir: &Path,
+    scrubber: &crate::secrets::SecretScrubber,
     resolver: &crate::secrets::SecretResolver,
 ) -> contract::NotifyDelivery {
     let undelivered = |error: String| contract::NotifyDelivery {
@@ -2917,9 +2922,15 @@ fn send_notify(
         },
         None => None,
     };
-    let body = match serde_json::to_vec(&notify::payload(record, address)) {
-        Ok(body) => body,
+    let mut scrubbed = record.clone();
+    scrubber.scrub_contract(&mut scrubbed);
+    let payload = match serde_json::to_value(notify::payload(&scrubbed, address)) {
+        Ok(payload) => payload,
         Err(e) => return undelivered(format!("the payload could not be written: {e}")),
+    };
+    let body = match public_notify_payload(payload, dir, scrubber.values()) {
+        Ok(body) => body,
+        Err(reason) => return undelivered(reason),
     };
     #[cfg(feature = "http-fetch")]
     {

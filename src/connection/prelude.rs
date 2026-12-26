@@ -2307,6 +2307,82 @@ steps:
     }
 
     #[test]
+    fn statement_timeout_reaches_postgres_connection_strings_and_not_mysql() {
+        let within = |yaml: &str, vars: &[(&str, &str)], ms: Option<u64>| {
+            let manifest = load(yaml).expect("manifest loads");
+            connection_prelude_within(
+                &manifest,
+                Path::new(PROTOCOL_DIR),
+                &env(vars),
+                &strict(),
+                ms,
+            )
+            .expect("builds")
+        };
+
+        // Postgres with ambient auth: carries the limit when asked, and not when none is given.
+        let pg_ambient = with_connection(
+            "  app_db:\n    type: postgres\n    host: db.internal\n    port: 5432\n    \
+             database: app\n    options:\n      sslmode: require\n",
+        );
+        let p = within(&pg_ambient, &[], Some(3_000));
+        assert_eq!(
+            attaches(&p),
+            [
+                "ATTACH 'host=db.internal port=5432 dbname=app sslmode=require \
+                 options=''-c statement_timeout=3000''' AS \"app_db\" (TYPE postgres, READ_ONLY);"
+            ]
+        );
+        let p = within(&pg_ambient, &[], None);
+        assert_eq!(
+            attaches(&p),
+            [
+                "ATTACH 'host=db.internal port=5432 dbname=app sslmode=require' \
+                 AS \"app_db\" (TYPE postgres, READ_ONLY);"
+            ]
+        );
+
+        // Postgres with credentials: credentials stay in the secret while the limit rides in ATTACH.
+        let pg_creds_vars = [("PG_USER", "analyst"), ("PG_PASSWORD", "pw")];
+        let p = within(POSTGRES_WITH_CREDENTIALS, &pg_creds_vars, Some(3_000));
+        assert_eq!(
+            attaches(&p),
+            [
+                "ATTACH 'options=''-c statement_timeout=3000''' AS \"app_db\" \
+                 (TYPE postgres, SECRET __arc_conn_app_db, READ_ONLY);"
+            ]
+        );
+        let p = within(POSTGRES_WITH_CREDENTIALS, &pg_creds_vars, None);
+        assert_eq!(
+            attaches(&p),
+            ["ATTACH '' AS \"app_db\" (TYPE postgres, SECRET __arc_conn_app_db, READ_ONLY);"]
+        );
+
+        // MySQL never receives PostgreSQL's statement_timeout option, with or without credentials.
+        let mysql_ambient = with_connection(
+            "  m:\n    type: mysql\n    host: h\n    port: 3306\n    database: app\n",
+        );
+        let p = within(&mysql_ambient, &[], Some(3_000));
+        assert_eq!(
+            attaches(&p),
+            ["ATTACH 'host=h port=3306 database=app' AS \"m\" (TYPE mysql, READ_ONLY);"]
+        );
+        let mysql_creds = with_connection(
+            "  m:\n    type: mysql\n    host: h\n    port: 3306\n    database: app\n    \
+             credentials:\n      user: MY_USER\n      password: MY_PWD\n",
+        );
+        let p = within(
+            &mysql_creds,
+            &[("MY_USER", "u"), ("MY_PWD", "mypw")],
+            Some(3_000),
+        );
+        assert_eq!(
+            attaches(&p),
+            ["ATTACH '' AS \"m\" (TYPE mysql, SECRET __arc_conn_m, READ_ONLY);"]
+        );
+    }
+
+    #[test]
     fn httpfs_and_aws_are_required_and_their_absence_skips_offline() {
         let yaml = with_connection("  remote:\n    type: duckdb\n    path: s3://bucket/x.duckdb\n");
         let p = prelude(&yaml, &[], &strict()).expect("builds");

@@ -157,15 +157,34 @@ impl Operator for DescribeWrite {
         Ok(assets)
     }
 
-    /// Lineage is read from `arcform.yaml` and the SQL files it names, which are no
-    /// asset of the graph, so a change to any of them makes the step stale here. The arc
-    /// version is in it because the reading is arc's own.
+    /// Lineage is read from `arcform.yaml` and the SQL files it names, and a dictionary's
+    /// descriptions can come from `COMMENT ON` steps that change no asset in the graph, so
+    /// changes to those files make the step stale here. The arc version is in lineage's
+    /// digest because the reading is arc's own.
     fn extra_config_hash(&self, with: &Value, source_dir: &Path) -> ExtraConfigHash {
-        match DescribeWriteConfig::parse(with) {
-            Ok(cfg) if cfg.lineage.is_none() => ExtraConfigHash::None,
-            Ok(_) => protocol_digest(source_dir)
-                .map_or(ExtraConfigHash::AlwaysStale, ExtraConfigHash::Digest),
-            Err(_) => ExtraConfigHash::AlwaysStale,
+        let Ok(cfg) = DescribeWriteConfig::parse(with) else {
+            return ExtraConfigHash::AlwaysStale;
+        };
+        let lineage = if cfg.lineage.is_some() {
+            match protocol_digest(source_dir) {
+                Some(digest) => Some(digest),
+                None => return ExtraConfigHash::AlwaysStale,
+            }
+        } else {
+            None
+        };
+        let comments = if cfg.dictionary.is_some() {
+            match comment_digest(source_dir) {
+                Some(digest) => Some(digest),
+                None => return ExtraConfigHash::AlwaysStale,
+            }
+        } else {
+            None
+        };
+        match (lineage, comments) {
+            (Some(l), Some(c)) => ExtraConfigHash::Digest(format!("{l}+{c}")),
+            (Some(d), None) | (None, Some(d)) => ExtraConfigHash::Digest(d),
+            (None, None) => ExtraConfigHash::None,
         }
     }
 
@@ -231,8 +250,8 @@ fn protocol_digest(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).ok()?;
     let manifest = Manifest::from_yaml_str(&text).ok()?;
     let sql: BTreeSet<&str> = manifest
-        .top_level_steps()
-        .iter()
+        .leaves()
+        .into_iter()
         .filter_map(|s| s.sql_file())
         .collect();
     let mut digest = Sha256::new();
@@ -247,6 +266,136 @@ fn protocol_digest(dir: &Path) -> Option<String> {
         add(&std::fs::read(dir.join(path)).ok()?);
     }
     Some(format!("lineage:{:x}", digest.finalize()))
+}
+
+/// Whether a SQL file may set a database comment (`COMMENT ON` outside SQL comments and
+/// strings), or uses a DuckDB shell `.read` command whose target cannot be seen here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SqlCommentPresence {
+    None,
+    HasCommentOn,
+    Opaque,
+}
+
+fn sql_comment_presence(file: &[u8]) -> SqlCommentPresence {
+    let (batches, commands) = crate::engine::cli_batches_and_commands(file);
+    let mut has_comment = false;
+    for cmd in &commands {
+        let trimmed = cmd.trim_ascii_start();
+        if trimmed.len() >= 5
+            && trimmed[..5].eq_ignore_ascii_case(b".read")
+            && trimmed
+                .get(5)
+                .is_none_or(|b| b.is_ascii_whitespace() || *b == b'"' || *b == b'\'')
+        {
+            return SqlCommentPresence::Opaque;
+        }
+        if command_may_comment(&String::from_utf8_lossy(cmd)) {
+            has_comment = true;
+        }
+    }
+    if has_comment
+        || batches
+            .iter()
+            .any(|batch| batch_has_comment_on(&batch.text))
+    {
+        SqlCommentPresence::HasCommentOn
+    } else {
+        SqlCommentPresence::None
+    }
+}
+
+/// Whether one SQL batch contains adjacent `COMMENT` and `ON` tokens outside SQL comments
+/// and string literals.
+fn batch_has_comment_on(batch: &[u8]) -> bool {
+    let sql = crate::engine::strip_unicode_spaces(batch);
+    let mut i = 0;
+    let mut saw_comment = false;
+    while i < sql.len() {
+        let (end, is_comment) = crate::introspect::next_piece(&sql, i);
+        if !is_comment {
+            let piece = &sql[i..end];
+            if !piece.iter().all(|b| b.is_ascii_whitespace()) {
+                if saw_comment && piece.eq_ignore_ascii_case(b"on") {
+                    return true;
+                }
+                saw_comment = piece.eq_ignore_ascii_case(b"comment");
+            }
+        }
+        i = end;
+    }
+    false
+}
+
+/// Whether a shell command text contains adjacent `comment` and `on` words.
+fn command_may_comment(cmd: &str) -> bool {
+    let mut saw_comment = false;
+    for word in cmd
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+    {
+        if saw_comment && word.eq_ignore_ascii_case("on") {
+            return true;
+        }
+        saw_comment = word.eq_ignore_ascii_case("comment");
+    }
+    false
+}
+
+/// A digest of every step (and `on_init` hook) in the Protocol that can set a database
+/// comment outside the asset graph (`COMMENT ON` changes no table asset), or `None` when
+/// the Protocol, a SQL file, a `.read` target, or a dynamic block around such a step
+/// cannot be checked statically.
+fn comment_digest(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).ok()?;
+    let manifest = Manifest::from_yaml_str(&text).ok()?;
+    let mut digest = Sha256::new();
+    let mut add = |bytes: &[u8]| {
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    };
+    let steps = manifest
+        .hooks
+        .on_init
+        .iter()
+        .map(|s| (true, 0usize, s))
+        .chain(
+            manifest
+                .leaves()
+                .into_iter()
+                .enumerate()
+                .map(|(idx, s)| (false, idx, s)),
+        );
+    for (is_hook, index, step) in steps {
+        let mut include = |kind: &[u8], extra: &[u8], payload: &[u8]| -> Option<()> {
+            if !is_hook
+                && let Some(block) = manifest.block_of(&step.name)
+                && (block.only_if.is_some() || block.for_each.is_some())
+            {
+                return None;
+            }
+            add(kind);
+            add(&[u8::from(is_hook)]);
+            add(&(index as u64).to_le_bytes());
+            add(step.name.as_bytes());
+            add(extra);
+            add(payload);
+            Some(())
+        };
+        if let Some(path) = step.sql_file() {
+            let bytes = std::fs::read(dir.join(path)).ok()?;
+            match sql_comment_presence(&bytes) {
+                SqlCommentPresence::None => {}
+                SqlCommentPresence::Opaque => return None,
+                SqlCommentPresence::HasCommentOn => include(b"sql", path.as_bytes(), &bytes)?,
+            }
+        } else if let Some(cmd) = &step.command
+            && command_may_comment(cmd)
+        {
+            include(b"cmd", b"", cmd.as_bytes())?;
+        }
+    }
+    Some(format!("dictionary:{:x}", digest.finalize()))
 }
 
 /// The lineage file: each step's reads, creates, changes and web sources, and each asset
@@ -437,12 +586,12 @@ fn dictionary(
             label: table.schema["properties"][&column.name][LABEL_KEY]
                 .as_str()
                 .map(str::to_string),
-            description: [given.get(&column.name), column.comment.as_ref()]
-                .into_iter()
-                .flatten()
+            description: given
+                .get(&column.name)
                 .map(|text| text.trim())
-                .find(|text| !text.is_empty())
-                .map(str::to_string),
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+                .or_else(|| column.comment.as_deref().and_then(comment_description)),
         })
         .collect();
     if entries
@@ -458,6 +607,26 @@ fn dictionary(
         }
     }
     Ok(entries)
+}
+
+/// The description carried by a database column comment: the `description` string when
+/// the comment is a JSON object (as `set-column-metadata` writes), or the trimmed comment
+/// text otherwise. Blank text, and a JSON object with no non-empty string `description`,
+/// return `None` so the dictionary falls back to FineType's description.
+fn comment_description(comment: &str) -> Option<String> {
+    let text = comment.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(Json::Object(map)) = serde_json::from_str::<Json>(text) {
+        return map
+            .get("description")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    Some(text.to_string())
 }
 
 /// The first line of what FineType's taxonomy says of `label`; the lines after it are
@@ -803,18 +972,132 @@ mod tests {
     }
 
     #[test]
-    fn only_lineage_goes_stale_with_the_protocols_own_files() {
+    fn column_comment_description_unwraps_json_metadata_and_leaves_plain_text() {
+        assert_eq!(
+            comment_description(r#"{"description":"Order total","role":"measure"}"#).as_deref(),
+            Some("Order total")
+        );
+        assert_eq!(
+            comment_description(
+                r#"  {"description":"  Order's total  ","format":"currency","role":"measure","unit":"USD"}  "#
+            )
+            .as_deref(),
+            Some("Order's total")
+        );
+        // JSON object without a non-empty string description returns None so FineType's
+        // taxonomy description is not blocked.
+        for empty_json in [
+            r#"{"role":"measure","unit":"USD"}"#,
+            r#"{"description":"","role":"measure"}"#,
+            r#"{"description":"   ","role":"measure"}"#,
+            r#"{"description":null,"role":"measure"}"#,
+            r#"{"description":123,"role":"measure"}"#,
+            r#"{}"#,
+        ] {
+            assert_eq!(comment_description(empty_json), None, "{empty_json}");
+        }
+        assert_eq!(
+            comment_description("  When they signed up.  ").as_deref(),
+            Some("When they signed up.")
+        );
+        assert_eq!(
+            comment_description("{USD} amount").as_deref(),
+            Some("{USD} amount")
+        );
+        assert_eq!(comment_description("   "), None);
+    }
+
+    #[test]
+    fn dictionary_extracts_json_comment_and_falls_back_when_blank_or_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = std::collections::HashMap::new();
+        let ctx = crate::operator::tests::test_ctx(dir.path(), &env);
+        let table = Table {
+            located: ("main".into(), "orders".into()),
+            columns: vec![
+                Column {
+                    name: "amount".into(),
+                    storage_type: "DOUBLE".into(),
+                    comment: Some(r#"{"description":"Order total","role":"measure"}"#.into()),
+                },
+                Column {
+                    name: "role_only".into(),
+                    storage_type: "VARCHAR".into(),
+                    comment: Some(r#"{"role":"dimension","unit":"code"}"#.into()),
+                },
+                Column {
+                    name: "overridden".into(),
+                    storage_type: "BIGINT".into(),
+                    comment: Some(r#"{"description":"From DB","role":"identifier"}"#.into()),
+                },
+                Column {
+                    name: "blank_override".into(),
+                    storage_type: "VARCHAR".into(),
+                    comment: Some(r#"{"description":"From DB","role":"dimension"}"#.into()),
+                },
+            ],
+            schema: json!({}),
+        };
+        let given = BTreeMap::from([
+            ("overridden".into(), "From step".into()),
+            ("blank_override".into(), "   ".into()),
+        ]);
+        let entries = dictionary(&table, &given, &ctx).unwrap();
+        assert_eq!(entries[0].description.as_deref(), Some("Order total"));
+        assert_eq!(entries[1].description, None);
+        assert_eq!(entries[2].description.as_deref(), Some("From step"));
+        assert_eq!(entries[3].description.as_deref(), Some("From DB"));
+    }
+
+    #[test]
+    fn only_lineage_and_dictionary_go_stale_with_the_protocols_own_files() {
         let dir = tempfile::tempdir().unwrap();
         let write = |file: &str, text: &str| std::fs::write(dir.path().join(file), text).unwrap();
         write(
             "arcform.yaml",
-            "name: p\nengine: duckdb\nsteps:\n  - name: a\n    sql: a.sql\n",
+            "name: p\nengine: duckdb\nsteps:\n  - name: a\n    sql: a.sql\n  \
+             - name: note\n    sql: note.sql\n",
         );
         write("a.sql", "CREATE TABLE a AS SELECT 1 AS x;");
+        write("note.sql", "COMMENT ON COLUMN a.x IS 'First';");
         let hash = |yaml: &str| {
             DescribeWrite.extra_config_hash(&serde_yaml::from_str(yaml).unwrap(), dir.path())
         };
         assert_eq!(hash("{input: a, schema: s.json}"), ExtraConfigHash::None);
+
+        let dict_first = hash("{input: a, dictionary: d.json}");
+        assert!(matches!(dict_first, ExtraConfigHash::Digest(_)));
+        assert_eq!(dict_first, hash("{input: a, dictionary: d.json}"));
+
+        // Editing an unrelated SQL step (no `COMMENT ON`) leaves the dictionary digest alone.
+        write("a.sql", "CREATE TABLE a AS SELECT 2 AS x;");
+        assert_eq!(dict_first, hash("{input: a, dictionary: d.json}"));
+
+        // Editing a `COMMENT ON` SQL step moves the dictionary digest.
+        write(
+            "note.sql",
+            "COMMENT /* inline */ ON COLUMN a.x IS 'Second';",
+        );
+        let dict_second = hash("{input: a, dictionary: d.json}");
+        assert_ne!(dict_first, dict_second);
+
+        // Removing `COMMENT ON` from that file moves the dictionary digest again.
+        write(
+            "note.sql",
+            "-- COMMENT ON COLUMN a.x IS 'just a comment';\nSELECT 'COMMENT ON';",
+        );
+        let dict_third = hash("{input: a, dictionary: d.json}");
+        assert_ne!(dict_second, dict_third);
+
+        // A `.read` command fails closed to AlwaysStale.
+        write("note.sql", ".read other.sql\n");
+        assert_eq!(
+            hash("{input: a, dictionary: d.json}"),
+            ExtraConfigHash::AlwaysStale
+        );
+        write("note.sql", "COMMENT ON COLUMN a.x IS 'Second';");
+
+        // Lineage still tracks the whole Protocol.
         let first = hash("{lineage: l.json}");
         assert!(matches!(first, ExtraConfigHash::Digest(_)));
         assert_eq!(first, hash("{lineage: l.json}"));
@@ -823,10 +1106,15 @@ mod tests {
         assert_ne!(first, second);
         write(
             "arcform.yaml",
-            "name: q\nengine: duckdb\nsteps:\n  - name: a\n    sql: a.sql\n",
+            "name: q\nengine: duckdb\nsteps:\n  - name: a\n    sql: a.sql\n  \
+             - name: note\n    sql: note.sql\n",
         );
         assert_ne!(second, hash("{lineage: l.json}"));
         std::fs::remove_file(dir.path().join("a.sql")).unwrap();
         assert_eq!(hash("{lineage: l.json}"), ExtraConfigHash::AlwaysStale);
+        assert_eq!(
+            hash("{input: a, dictionary: d.json}"),
+            ExtraConfigHash::AlwaysStale
+        );
     }
 }

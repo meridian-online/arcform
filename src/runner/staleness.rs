@@ -182,7 +182,7 @@ pub(super) fn compute_staleness(inputs: &StalenessInputs) -> Result<Staleness> {
     }
 
     // What each connection a step reaches is, for its config hash.
-    let descriptors = connection_descriptors(manifest, dir);
+    let descriptors = connection_descriptors(manifest, dir, secret_resolver);
 
     // Phase 1: Check each step's own staleness, and note why a fresh step is skippable.
     // Reasons are provisional until downstream propagation settles (Phase 3).
@@ -1040,22 +1040,31 @@ pub(super) fn command_config_hash(step: &crate::manifest::Step) -> String {
 }
 
 /// Each connection's non-secret settings, as a run records them: from the manifest, and
-/// for the connection a top-level `engine:` implies, from the `dotenv:` files and the
-/// process environment. Builds the prelude only to read its descriptors: nothing is
-/// refused, attached or started.
+/// for the connection a top-level `engine:` implies, from `secret_resolver` (process
+/// environment, explicit `--secrets-stdin`/`--secrets-file` channel, then `dotenv:`
+/// files), falling back to process environment over `dotenv:` when called without one.
+/// Builds the prelude only to read its descriptors: nothing is refused, attached or
+/// started.
 pub(super) fn connection_descriptors(
     manifest: &Manifest,
     dir: &Path,
+    secret_resolver: Option<&crate::secrets::SecretResolver>,
 ) -> Vec<crate::connection::ConnectionDescriptor> {
     use crate::connection::{PreludeMode, PreludeOptions, connection_prelude};
     if manifest.connections.is_empty() && crate::introspect::engine_is_duckdb(&manifest.engine) {
         return Vec::new();
     }
-    let dotenv = load_dotenv_files(dir, &manifest.dotenv);
+    let lookup = match secret_resolver {
+        Some(resolver) => resolver.connection_env_map(),
+        None => {
+            let dotenv = load_dotenv_files(dir, &manifest.dotenv);
+            connection_lookup(&dotenv)
+        }
+    };
     connection_prelude(
         manifest,
         dir,
-        &connection_lookup(&dotenv),
+        &lookup,
         &PreludeOptions {
             mode: PreludeMode::BestEffort,
             force_read_only: false,

@@ -1047,7 +1047,7 @@ fn record_local_connection_reads_adds_sqlite_file_to_asset_graph_and_staleness()
     let backend = crate::state::DuckDbStateBackend::for_protocol(&m, db_dir.path()).unwrap();
     backend.init().unwrap();
     let built = AssetGraph::build_with_sql(&m, db_dir.path(), None);
-    let descriptors = connection_descriptors(&m, db_dir.path());
+    let descriptors = connection_descriptors(&m, db_dir.path(), None);
     let mut needs = crate::connection::Needs::none();
     needs.insert("up");
     let mut step_needs_map = HashMap::new();
@@ -1125,7 +1125,7 @@ fn record_local_connection_reads_adds_sqlite_file_to_asset_graph_and_staleness()
         crate::state::DuckDbStateBackend::for_protocol(&m_swap, swap_dir.path()).unwrap();
     backend_swap.init().unwrap();
     let built_swap = AssetGraph::build_with_sql(&m_swap, swap_dir.path(), None);
-    let desc_swap = connection_descriptors(&m_swap, swap_dir.path());
+    let desc_swap = connection_descriptors(&m_swap, swap_dir.path(), None);
     let mut needs_up = crate::connection::Needs::none();
     needs_up.insert("up");
     let map_up = HashMap::from([
@@ -1234,4 +1234,289 @@ fn record_local_connection_reads_adds_sqlite_file_to_asset_graph_and_staleness()
 
     let w_remote = would_run(&m_remote, remote_dir.path(), &built_r.graph).unwrap();
     assert!(w_remote.stale.contains("use_view"), "{:?}", w_remote.stale);
+}
+
+// With `engine: sqlite`, `ARC_SQLITE_PATH` in `.env` overridden through `--secrets-stdin`
+// (or `--secrets-file`), the run log and the step's configuration hash record the database
+// path the session actually attached, not the shadowed dotenv value.
+#[test]
+fn engine_sqlite_secrets_stdin_override_records_attached_path_and_config_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql = "SELECT * FROM customers;\n";
+    setup_project(
+        dir.path(),
+        "name: crm\nengine: sqlite\ndotenv: [.env]\nsteps:\n  - name: extract\n    sql: extract.sql\n",
+        &[
+            ("extract.sql", sql),
+            (".env", "ARC_SQLITE_PATH=data/from_dotenv.sqlite\n"),
+        ],
+    );
+
+    // Baseline run using dotenv alone.
+    let dotenv_engine = MockEngine::new();
+    let dotenv_state = MockStateBackend::new();
+    run(dir.path(), &dotenv_engine, &dotenv_state, false).unwrap();
+    let dotenv_hash = dotenv_state
+        .get_step_state("extract")
+        .unwrap()
+        .unwrap()
+        .sql_hash;
+
+    // Override ARC_SQLITE_PATH through --secrets-stdin.
+    let stdin_engine = MockEngine::new();
+    let stdin_state = MockStateBackend::new();
+    let input = crate::secrets::SecretInput::from_stdin_reader(
+        br#"{"ARC_SQLITE_PATH": "data/from_stdin.sqlite"}"#.as_slice(),
+    )
+    .unwrap();
+    run_with_request(
+        dir.path(),
+        &stdin_engine,
+        &stdin_state,
+        RunRequest {
+            secrets_input: Some(input),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Verify which database path the session prelude actually attached.
+    let attached_path = {
+        let calls = stdin_engine.calls.borrow();
+        let Some(MockCall::Sql {
+            prelude: Some(prelude),
+            ..
+        }) = calls.iter().find(|c| matches!(c, MockCall::Sql { .. }))
+        else {
+            panic!("no SQL step with a prelude ran: {calls:?}");
+        };
+        assert!(
+            prelude.contains("data/from_stdin.sqlite"),
+            "prelude should attach stdin path:\n{prelude}"
+        );
+        assert!(
+            !prelude.contains("data/from_dotenv.sqlite"),
+            "prelude must not attach shadowed dotenv path:\n{prelude}"
+        );
+        "data/from_stdin.sqlite"
+    };
+
+    // The run log must name the same database path that was attached.
+    let record = latest_record(dir.path());
+    assert_eq!(
+        record["run"]["engine"]["connections"],
+        serde_json::json!([{
+            "name": "_engine",
+            "type": "sqlite",
+            "read_only": true,
+            "path": attached_path,
+        }])
+    );
+
+    // The step's recorded config hash must incorporate the attached path, not dotenv's.
+    let stdin_hash = stdin_state
+        .get_step_state("extract")
+        .unwrap()
+        .unwrap()
+        .sql_hash;
+    assert_ne!(
+        stdin_hash, dotenv_hash,
+        "config hash must change when --secrets-stdin overrides ARC_SQLITE_PATH"
+    );
+
+    // When ARC_SQLITE_PATH is absent from dotenv and provided only via --secrets-stdin,
+    // both the attached prelude and the run log must still record it.
+    fs::write(dir.path().join(".env"), "").unwrap();
+    let stdin_only_engine = MockEngine::new();
+    let stdin_only_state = MockStateBackend::new();
+    let stdin_only_input = crate::secrets::SecretInput::from_stdin_reader(
+        br#"{"ARC_SQLITE_PATH": "data/stdin_only.sqlite"}"#.as_slice(),
+    )
+    .unwrap();
+    run_with_request(
+        dir.path(),
+        &stdin_only_engine,
+        &stdin_only_state,
+        RunRequest {
+            secrets_input: Some(stdin_only_input),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let stdin_only_record = latest_record(dir.path());
+    assert_eq!(
+        stdin_only_record["run"]["engine"]["connections"],
+        serde_json::json!([{
+            "name": "_engine",
+            "type": "sqlite",
+            "read_only": true,
+            "path": "data/stdin_only.sqlite",
+        }])
+    );
+    let stdin_only_hash = stdin_only_state
+        .get_step_state("extract")
+        .unwrap()
+        .unwrap()
+        .sql_hash;
+    assert_ne!(stdin_only_hash, stdin_hash);
+
+    // A --secrets-stdin override pointing under $HOME must be recorded accurately so
+    // `public_record` refuses publishing the run log.
+    #[cfg(all(unix, feature = "http-fetch"))]
+    {
+        let home = std::env::var("HOME").expect("HOME set on unix");
+        let home_dir = tempfile::tempdir().unwrap();
+        setup_project(
+            home_dir.path(),
+            "name: crm\nengine: sqlite\ndotenv: [.env]\nsteps:\n  - name: extract\n    sql: extract.sql\n",
+            &[
+                ("extract.sql", sql),
+                (".env", "ARC_SQLITE_PATH=data/from_dotenv.sqlite\n"),
+            ],
+        );
+        let home_db = format!("{home}/private/crm.sqlite");
+        let payload = serde_json::json!({ "ARC_SQLITE_PATH": home_db }).to_string();
+        let home_input =
+            crate::secrets::SecretInput::from_stdin_reader(payload.as_bytes()).unwrap();
+        run_with_request(
+            home_dir.path(),
+            &MockEngine::new(),
+            &MockStateBackend::new(),
+            RunRequest {
+                secrets_input: Some(home_input),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rec = latest_record(home_dir.path());
+        let err =
+            public_record(rec.to_string().as_bytes(), home_dir.path(), &[], false).unwrap_err();
+        assert!(
+            err.contains("run.engine.connections"),
+            "public_record should refuse the stdin-overridden home path: {err}"
+        );
+    }
+}
+
+// `connection_descriptors` shares SecretResolver precedence (process env > explicit
+// `--secrets-stdin`/`--secrets-file` > `dotenv:`, with blank values treated as unset),
+// and falls back to `dotenv:` when called without a resolver.
+#[test]
+fn connection_descriptors_follow_secret_resolver_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql = "SELECT * FROM customers;\n";
+    setup_project(
+        dir.path(),
+        "name: crm\nengine: sqlite\ndotenv: [.env]\nsteps:\n  - name: extract\n    sql: extract.sql\n",
+        &[
+            ("extract.sql", sql),
+            (".env", "ARC_SQLITE_PATH=data/from_dotenv.sqlite\n"),
+        ],
+    );
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
+    let path_of = |resolver: Option<&crate::secrets::SecretResolver>| {
+        connection_descriptors(&manifest, dir.path(), resolver)
+            .into_iter()
+            .next()
+            .and_then(|d| d.path)
+    };
+
+    // Explicit channel overrides dotenv.
+    let stdin = crate::secrets::SecretInput::from_stdin_reader(
+        br#"{"ARC_SQLITE_PATH": "data/from_stdin.sqlite"}"#.as_slice(),
+    )
+    .unwrap();
+    let r_stdin = crate::secrets::SecretResolver::with_process_env(
+        std::collections::BTreeMap::new(),
+        Some(stdin),
+        dotenv.clone(),
+    );
+    assert_eq!(
+        path_of(Some(&r_stdin)).as_deref(),
+        Some("data/from_stdin.sqlite")
+    );
+
+    // Process env overrides explicit channel and dotenv.
+    let stdin2 = crate::secrets::SecretInput::from_stdin_reader(
+        br#"{"ARC_SQLITE_PATH": "data/from_stdin.sqlite"}"#.as_slice(),
+    )
+    .unwrap();
+    let r_proc = crate::secrets::SecretResolver::with_process_env(
+        std::collections::BTreeMap::from([(
+            "ARC_SQLITE_PATH".to_string(),
+            "data/from_env.sqlite".to_string(),
+        )]),
+        Some(stdin2),
+        dotenv.clone(),
+    );
+    assert_eq!(
+        path_of(Some(&r_proc)).as_deref(),
+        Some("data/from_env.sqlite")
+    );
+
+    // Blank value in explicit channel counts as unset and falls back to dotenv.
+    let blank_stdin =
+        crate::secrets::SecretInput::from_stdin_reader(br#"{"ARC_SQLITE_PATH": "   "}"#.as_slice())
+            .unwrap();
+    let r_blank = crate::secrets::SecretResolver::with_process_env(
+        std::collections::BTreeMap::new(),
+        Some(blank_stdin),
+        dotenv,
+    );
+    assert_eq!(
+        path_of(Some(&r_blank)).as_deref(),
+        Some("data/from_dotenv.sqlite")
+    );
+
+    // Without a resolver (read-only queries), descriptors read dotenv.
+    assert_eq!(path_of(None).as_deref(), Some("data/from_dotenv.sqlite"));
+
+    // `sql_config_hash` with the resolver-backed descriptor matches what `run_with_request`
+    // records in state when `--secrets-file` overrides dotenv.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let secrets_path = dir.path().join("secrets.env");
+        fs::write(&secrets_path, "ARC_SQLITE_PATH=data/from_file.sqlite\n").unwrap();
+        fs::set_permissions(&secrets_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let file_input = crate::secrets::SecretInput::from_file(&secrets_path).unwrap();
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        run_with_request(
+            dir.path(),
+            &engine,
+            &state,
+            RunRequest {
+                secrets_input: Some(file_input),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let record = latest_record(dir.path());
+        assert_eq!(
+            record["run"]["engine"]["connections"][0]["path"],
+            "data/from_file.sqlite"
+        );
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let expected_input = crate::secrets::SecretInput::from_file(&secrets_path).unwrap();
+        let expected_resolver = crate::secrets::SecretResolver::with_process_env(
+            std::collections::BTreeMap::new(),
+            Some(expected_input),
+            load_dotenv_files(dir.path(), &manifest.dotenv),
+        );
+        let expected_descriptors =
+            connection_descriptors(&manifest, dir.path(), Some(&expected_resolver));
+        let expected_hash = sql_config_hash(
+            &manifest,
+            &manifest.top_level_steps()[0],
+            sql.as_bytes(),
+            graph.steps.get("extract"),
+            &expected_descriptors,
+        );
+        assert_eq!(
+            state.get_step_state("extract").unwrap().unwrap().sql_hash,
+            expected_hash
+        );
+    }
 }

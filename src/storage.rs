@@ -797,11 +797,28 @@ where
             )
         }
         "ftp" => {
+            if has_control_chars(authority) {
+                return Err(build_err(format!(
+                    "{context}: FTP server address cannot contain control characters"
+                )));
+            }
             let mut builder = services::Ftp::default().endpoint(&format!("ftp://{authority}"));
             builder = match credential {
-                Some(cred) => builder
-                    .user(&req_secret(&cred.env["username"])?)
-                    .password(&req_secret(&cred.env["password"])?),
+                Some(cred) => {
+                    let user = req_secret(&cred.env["username"])?;
+                    let password = req_secret(&cred.env["password"])?;
+                    if has_control_chars(&user) {
+                        return Err(build_err(format!(
+                            "{context}: FTP username cannot contain control characters"
+                        )));
+                    }
+                    if has_control_chars(&password) {
+                        return Err(build_err(format!(
+                            "{context}: FTP password cannot contain control characters"
+                        )));
+                    }
+                    builder.user(&user).password(&password)
+                }
                 None => builder.user("anonymous").password("anonymous"),
             };
             DalOperator::new(builder).map_err(|e| build_err(format!("{context}: ftp backend: {e}")))
@@ -1018,13 +1035,18 @@ pub(crate) struct ParsedStorageUri {
     pub(crate) canonical_uri: String,
 }
 
+/// True when `value` contains an ASCII control character (including CR, LF and NUL).
+pub(crate) fn has_control_chars(value: &str) -> bool {
+    value.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 /// Parse and validate an object-store URI (`s3://`, `r2://`, `gcs://`, `gs://`,
 /// `azblob://`, `az://`, `azure://`). Refuses unsupported schemes, inline
 /// credentials (`@`), query/fragment components, leading `/`, empty segments,
 /// `.` and `..` segments, and control characters.
 #[cfg(any(feature = "opendal", test))]
 pub(crate) fn parse_storage_uri(raw: &str) -> std::result::Result<ParsedStorageUri, StorageError> {
-    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if has_control_chars(raw) {
         return Err(StorageError::new(
             StorageErrorCode::InvalidUri,
             "storage URI cannot contain control characters",
@@ -1082,7 +1104,7 @@ pub(crate) fn parse_store_url(raw: &str) -> std::result::Result<ParsedStorageUri
             ),
         ));
     };
-    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if has_control_chars(raw) {
         return Err(StorageError::new(
             StorageErrorCode::InvalidUri,
             "storage URI cannot contain control characters",
@@ -2206,6 +2228,9 @@ mod tests {
             "ftp://files.example//etc/passwd",
             "ftp://files.example/raw/../a.csv",
             "ftp://files.example/a.csv?x=1",
+            "ftp://files.example/a.csv\r\nDELE b.csv",
+            "ftp://files.example/a.csv\nDELE b.csv",
+            "ftp://files.example/a.csv\0b",
             "FTP://files.example/a.csv",
             "https://files.example/a.csv",
             "files.example/a.csv",
@@ -2213,6 +2238,62 @@ mod tests {
             let refused = parse_store_url(url).expect_err(url);
             assert!(!refused.message.contains("hunter2"), "{}", refused.message);
         }
+    }
+
+    #[cfg(feature = "opendal")]
+    #[test]
+    fn ftp_operator_refuses_control_characters_in_login_and_address() {
+        let cred: OpendalCredential =
+            serde_yaml::from_str("{ type: ftp, env: { username: U, password: P } }").unwrap();
+        let open = |authority: &str, user: &str, pass: &str| {
+            build_operator(
+                StoreAddress {
+                    context: "test",
+                    scheme: "ftp",
+                    authority,
+                    credential: Some(&cred),
+                },
+                None,
+                None,
+                |var| match var {
+                    "U" => Ok(user.to_string()),
+                    "P" => Ok(pass.to_string()),
+                    other => Err(Error::ManifestValidation(format!("missing {other}"))),
+                },
+                |_| None,
+                Error::ManifestValidation,
+            )
+        };
+        assert!(open("files.example", "alice", "hunter2").is_ok());
+
+        for bad in [
+            "alice\r\nDELE a.csv",
+            "alice\nDELE a.csv",
+            "alice\rDELE a.csv",
+            "alice\0",
+            "alice\x1b",
+            "alice\x7f",
+        ] {
+            let err = open("files.example", bad, "hunter2")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("FTP username"), "{bad:?}: {err}");
+            assert!(!err.contains("DELE"), "{bad:?}: {err}");
+            assert!(!err.contains("alice"), "{bad:?}: {err}");
+
+            let pass = bad.replace("alice", "hunter2");
+            let err = open("files.example", "alice", &pass)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("FTP password"), "{pass:?}: {err}");
+            assert!(!err.contains("hunter2"), "{pass:?}: {err}");
+            assert!(!err.contains("DELE"), "{pass:?}: {err}");
+        }
+
+        let err = open("files.example\r\n", "alice", "hunter2")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("FTP server address"), "{err}");
     }
 
     #[test]

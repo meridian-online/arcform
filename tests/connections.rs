@@ -84,14 +84,42 @@ impl Protocol {
 
     /// `arc <args>` in the Protocol's folder, with `env` added to a cleared environment.
     fn arc(&self, args: &[&str], env: &[(&str, &str)]) -> Out {
+        self.arc_with_stdin(args, env, None)
+    }
+
+    /// `arc <args>` in the Protocol's folder, optionally writing `stdin_bytes` to stdin.
+    fn arc_with_stdin(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+        stdin_bytes: Option<&[u8]>,
+    ) -> Out {
+        use std::io::Write;
+        use std::process::Stdio;
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_arc"));
         cmd.current_dir(self.dir())
             .args(args)
-            .env("ARCFORM_DB_DIR", self.root.path().join("arc-db"));
+            .env("ARCFORM_DB_DIR", self.root.path().join("arc-db"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
         for var in CLEARED {
             cmd.env_remove(var);
         }
-        let out = cmd.envs(env.iter().copied()).output().expect("spawn arc");
+        let mut child = cmd.envs(env.iter().copied()).spawn().expect("spawn arc");
+        if let Some(bytes) = stdin_bytes {
+            child
+                .stdin
+                .take()
+                .expect("piped stdin")
+                .write_all(bytes)
+                .expect("write stdin");
+        }
+        let out = child.wait_with_output().expect("wait for arc");
         Out {
             code: out.status.code(),
             stdout: common::strip_ansi(&String::from_utf8_lossy(&out.stdout)),
@@ -505,6 +533,57 @@ fn engine_sqlite_lands_tables_in_the_protocols_own_duckdb_database() {
     // hash it, so the engine's steps run every time.
     let again = p.run().ok();
     assert_eq!(common::step_outcome(&again.stdout, "au_customers"), "ran");
+}
+
+// With `engine: sqlite`, `ARC_SQLITE_PATH` in `dotenv:` and another database given over
+// `--secrets-stdin`, the run queries the stdin database and records that same path in
+// `run.engine.connections`.
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn engine_sqlite_secrets_stdin_override_records_queried_database_path() {
+    let p = Protocol::new(
+        "name: crm\nengine: sqlite\ndb: build/crm.duckdb\ndotenv: [.env]\nsteps:\n  \
+         - name: items\n    sql: items.sql\n",
+    );
+    p.write("items.sql", "SELECT id, source FROM items ORDER BY id\n");
+    std::fs::create_dir_all(p.dir().join("data")).unwrap();
+    p.sqlite(
+        "ATTACH 'data/from_dotenv.sqlite' AS s (TYPE sqlite); \
+         CREATE TABLE s.items AS SELECT 1 AS id, 'dotenv' AS source;",
+    );
+    p.sqlite(
+        "ATTACH 'data/from_stdin.sqlite' AS s (TYPE sqlite); \
+         CREATE TABLE s.items AS SELECT 2 AS id, 'stdin' AS source;",
+    );
+    p.write(".env", "ARC_SQLITE_PATH=data/from_dotenv.sqlite\n");
+
+    let ran = p
+        .arc_with_stdin(
+            &["run", "--secrets-stdin"],
+            &[],
+            Some(br#"{"ARC_SQLITE_PATH": "data/from_stdin.sqlite"}"#),
+        )
+        .ok();
+    assert_eq!(common::step_outcome(&ran.stdout, "items"), "ran");
+
+    let queried = p
+        .arc(
+            &["sql", "query", "SELECT id, source FROM items ORDER BY id"],
+            &[],
+        )
+        .ok();
+    assert_eq!(rows(&queried.json()), &json!([[2, "stdin"]]));
+
+    let record = p.newest_record();
+    assert_eq!(
+        record["run"]["engine"]["connections"],
+        json!([{
+            "name": "_engine",
+            "type": "sqlite",
+            "read_only": true,
+            "path": "data/from_stdin.sqlite"
+        }])
+    );
 }
 
 // ---------------------------------------------------------------------------------------
