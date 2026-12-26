@@ -41,15 +41,16 @@ use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 use crate::asset_kind::AssetKind;
 use crate::connection::{ConnectionAssetTarget, ConnectionCatalog, placed_tokens};
 use crate::duckdb_lineage::{self, ArgValue, Relation, TableCall};
+use crate::protocol_reading::StatementForm;
 
 /// Assets discovered from parsing a SQL file.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlAssets {
     /// Tables/views or files this SQL creates, writes to, or modifies (the union of
     /// `creates` and `changes`).
     pub outputs: BTreeSet<String>,
     /// Tables/views or files this SQL creates (`CREATE TABLE`, `CREATE OR REPLACE`,
-    /// `CREATE VIEW`, `COPY … TO`).
+    /// `CREATE VIEW`, `COPY … TO`, `EXPORT DATABASE`).
     pub creates: BTreeSet<String>,
     /// Tables/views this SQL modifies (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `ALTER`,
     /// `COPY … FROM`).
@@ -83,6 +84,34 @@ pub struct SqlAssets {
     /// tables named through that connection (`local_crm.customers`), lowercased: the file
     /// is the asset, and these keep the table-level reading for `arc protocol read`.
     pub(crate) through_connections: BTreeMap<String, BTreeSet<String>>,
+    /// How this statement acts on the database and filesystem.
+    pub(crate) form: StatementForm,
+    /// Case-preserved literal file or directory destination for `CopyTo` and
+    /// `ExportDatabase` statements; `None` for dynamic destinations or other statements.
+    pub(crate) file_destination: Option<String>,
+    /// Whether this statement calls a dynamic table function (`query`, `query_table`,
+    /// or `json_execute_serialized_sql`).
+    pub(crate) dynamic_table_calls: bool,
+}
+
+impl Default for SqlAssets {
+    fn default() -> Self {
+        Self {
+            outputs: BTreeSet::new(),
+            creates: BTreeSet::new(),
+            changes: BTreeSet::new(),
+            inputs: BTreeSet::new(),
+            internal: BTreeSet::new(),
+            destroys: BTreeSet::new(),
+            tracks_creates: BTreeSet::new(),
+            kinds: BTreeMap::new(),
+            unread_table_functions: BTreeSet::new(),
+            through_connections: BTreeMap::new(),
+            form: StatementForm::Other,
+            file_destination: None,
+            dynamic_table_calls: false,
+        }
+    }
 }
 
 /// How a statement's table names are recorded: against the Protocol's connections, and
@@ -561,6 +590,13 @@ fn merge(into: &mut SqlAssets, from: SqlAssets) {
             .or_default()
             .extend(tables);
     }
+    if into.form == StatementForm::Other && from.form != StatementForm::Other {
+        into.form = from.form;
+    }
+    if into.file_destination.is_none() && from.file_destination.is_some() {
+        into.file_destination = from.file_destination;
+    }
+    into.dynamic_table_calls |= from.dynamic_table_calls;
 }
 
 /// The warning for a statement of `step`, in `file`, that no reader could read. Both
@@ -690,6 +726,9 @@ pub(crate) fn read_sql_on_connection(
             statement.record_output(table.to_string(), AssetKind::Table, OutputVerb::Create);
         }
         statement.internal = read.internal;
+        statement.form = read.form;
+        statement.file_destination = read.file_destination;
+        statement.dynamic_table_calls = read.dynamic_table_calls;
     }
     step
 }
@@ -1230,12 +1269,8 @@ fn sqlparser_read_with_dialect(
     for stmt in &statements {
         let mut assets = SqlAssets::default();
         extract_from_statement(stmt, &mut assets, naming);
-        // Per-statement CTE filtering: a CTE reference is step-internal, not an input.
-        let internal: Vec<String> = assets.internal.iter().cloned().collect();
-        for cte_name in internal {
-            assets.inputs.remove(&cte_name);
-        }
-        per_statement.push((assets, matches!(stmt, sqlparser::ast::Statement::Query(_))));
+        let is_query = assets.form == StatementForm::Query;
+        per_statement.push((assets, is_query));
     }
     Ok(per_statement)
 }
@@ -1453,14 +1488,14 @@ fn duckdb_output_verb(statement: &duckdb_lineage::Statement, produced: &Relation
     use duckdb_lineage::Form;
     match (&statement.form, produced) {
         (Form::CreateTable | Form::CreateView, _) => OutputVerb::Create,
-        (Form::Copy, Relation::File(_)) => OutputVerb::Create,
+        (Form::Copy | Form::ExportDatabase, Relation::File(_)) => OutputVerb::Create,
         (Form::Copy, Relation::Table(_)) => OutputVerb::Change,
         (Form::Alter | Form::Insert | Form::Update | Form::Delete | Form::Merge, _) => {
             OutputVerb::Change
         }
         (Form::Unread(word), _) => match (word.as_str(), produced) {
             ("CREATE", _) => OutputVerb::Create,
-            ("COPY", Relation::File(_)) => OutputVerb::Create,
+            ("COPY" | "EXPORT", Relation::File(_)) => OutputVerb::Create,
             _ => OutputVerb::Change,
         },
         (Form::NotParsed(_), Relation::File(_)) => OutputVerb::Create,
@@ -1485,6 +1520,60 @@ fn duckdb_output_verb(statement: &duckdb_lineage::Statement, produced: &Relation
             | Form::NoData,
             _,
         ) => OutputVerb::Change,
+        (Form::ExportDatabase, Relation::Table(_)) => OutputVerb::Change,
+    }
+}
+
+fn duckdb_statement_form(statement: &duckdb_lineage::Statement) -> StatementForm {
+    use duckdb_lineage::Form;
+    match &statement.form {
+        Form::Query | Form::Pivot => StatementForm::Query,
+        Form::SetVariable => StatementForm::Session,
+        Form::CreateTable | Form::CreateView => {
+            if statement.or_replace {
+                StatementForm::CreateOrReplace
+            } else {
+                StatementForm::Create
+            }
+        }
+        Form::CreateIndex
+        | Form::Drop
+        | Form::Alter
+        | Form::Insert
+        | Form::Update
+        | Form::Delete
+        | Form::Merge => StatementForm::Mutate,
+        Form::Copy => {
+            if statement.writes_file {
+                StatementForm::CopyTo
+            } else if statement.session_only {
+                StatementForm::Session
+            } else {
+                StatementForm::Mutate
+            }
+        }
+        Form::ExportDatabase => StatementForm::ExportDatabase,
+        Form::NoData => {
+            if statement.session_only {
+                StatementForm::Session
+            } else if statement.is_create {
+                if statement.or_replace {
+                    StatementForm::CreateOrReplace
+                } else {
+                    StatementForm::Create
+                }
+            } else {
+                StatementForm::Mutate
+            }
+        }
+        Form::Unread(word) if statement.writes_file => {
+            if word == "EXPORT" {
+                StatementForm::ExportDatabase
+            } else {
+                StatementForm::CopyTo
+            }
+        }
+        Form::Unread(_) | Form::NotParsed(_) => StatementForm::Other,
     }
 }
 
@@ -1498,7 +1587,11 @@ fn duckdb_statement(statement: &duckdb_lineage::Statement) -> SqlAssets {
 
 /// [`duckdb_statement`], naming tables by `naming`.
 fn duckdb_statement_named(statement: &duckdb_lineage::Statement, naming: Naming) -> SqlAssets {
-    let mut assets = SqlAssets::default();
+    let mut assets = SqlAssets {
+        form: duckdb_statement_form(statement),
+        file_destination: statement.file_destination.clone(),
+        ..SqlAssets::default()
+    };
     let options: Vec<(String, CopyOptionValue)> = statement
         .options
         .iter()
@@ -1515,13 +1608,22 @@ fn duckdb_statement_named(statement: &duckdb_lineage::Statement, naming: Naming)
         };
         match produced {
             Relation::Table(table) => assets.record_table_output(naming.duckdb_table(table), verb),
-            // The one file a statement produces is a `COPY … TO` target.
+            // A file produced by `EXPORT DATABASE` is a directory (or remote URL); one
+            // produced by `COPY … TO` is classified from the statement's options.
             Relation::File(path) => {
-                let kind = match copy_to_target_kind(path, &options) {
-                    AssetKind::File if statement.options.iter().any(is_directory_format) => {
+                let kind = if statement.form == duckdb_lineage::Form::ExportDatabase {
+                    if crate::asset_kind::is_remote(path) {
+                        AssetKind::Remote
+                    } else {
                         AssetKind::Directory
                     }
-                    kind => kind,
+                } else {
+                    match copy_to_target_kind(path, &options) {
+                        AssetKind::File if statement.options.iter().any(is_directory_format) => {
+                            AssetKind::Directory
+                        }
+                        kind => kind,
+                    }
                 };
                 assets.record_output(path.clone(), kind, verb)
             }
@@ -1655,7 +1757,15 @@ struct FunctionCall {
 
 /// What a table function call reads, by the same rules whichever reader found it.
 fn record_table_call(call: &FunctionCall, assets: &mut SqlAssets, naming: Naming) {
-    if is_file_reader(&call.function) || call.function == "glob" {
+    if matches!(
+        call.function.as_str(),
+        "query" | "query_table" | "json_execute_serialized_sql"
+    ) {
+        // Dynamic table functions evaluate a SQL string or table name at runtime, so
+        // their targets cannot be determined statically.
+        assets.dynamic_table_calls = true;
+        assets.unread_table_functions.insert(call.function.clone());
+    } else if is_file_reader(&call.function) || call.function == "glob" {
         // `read_parquet('x.parquet')` / `read_csv([...])` / `glob('data/*.csv')` etc: the
         // function reads a path — file contents, or, for `glob`, the filenames it lists —
         // so its path literal(s) are file/directory/pattern inputs, not the opaque fn name.
@@ -1896,33 +2006,82 @@ fn trim_code_span(bytes: &[u8], start: usize, end: usize) -> Option<(usize, usiz
     Some((i, j))
 }
 
-/// Extract table names from a single SQL statement.
+/// Extract table names and statement form from a single SQL statement.
 fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Naming) {
+    extract_from_statement_in_scope(stmt, assets, naming, &[]);
+}
+
+fn extract_from_statement_in_scope(
+    stmt: &Statement,
+    assets: &mut SqlAssets,
+    naming: Naming,
+    scope: &[String],
+) {
     match stmt {
         // CREATE TABLE foo (...)
-        // CREATE TABLE foo AS SELECT ...
+        // CREATE [OR REPLACE] TABLE foo AS SELECT ...
         Statement::CreateTable(create) => {
+            assets.form = if create.or_replace {
+                StatementForm::CreateOrReplace
+            } else {
+                StatementForm::Create
+            };
             assets.record_table_output(naming.object(&create.name), OutputVerb::Create);
 
             // If it's a CTAS, the query's FROM tables are inputs.
             if let Some(ref query) = create.query {
-                extract_inputs_from_query(query, assets, naming);
+                extract_inputs_from_query(query, assets, naming, scope);
             }
         }
 
-        // CREATE VIEW foo AS SELECT ...
-        Statement::CreateView(CreateView { name, query, .. }) => {
+        // CREATE [OR REPLACE] VIEW foo AS SELECT ...
+        Statement::CreateView(CreateView {
+            or_replace,
+            name,
+            query,
+            ..
+        }) => {
+            assets.form = if *or_replace {
+                StatementForm::CreateOrReplace
+            } else {
+                StatementForm::Create
+            };
             assets.record_table_output(naming.object(name), OutputVerb::Create);
-            extract_inputs_from_query(query, assets, naming);
+            extract_inputs_from_query(query, assets, naming, scope);
+        }
+
+        // CREATE [OR REPLACE] MACRO / FUNCTION / SCHEMA / SECRET / SEQUENCE / TYPE
+        Statement::CreateMacro { or_replace, .. }
+        | Statement::CreateSchema { or_replace, .. }
+        | Statement::CreateSecret { or_replace, .. } => {
+            assets.form = if *or_replace {
+                StatementForm::CreateOrReplace
+            } else {
+                StatementForm::Create
+            };
+        }
+        Statement::CreateFunction(cf) => {
+            assets.form = if cf.or_replace {
+                StatementForm::CreateOrReplace
+            } else {
+                StatementForm::Create
+            };
+        }
+        Statement::CreateSequence { .. }
+        | Statement::CreateType { .. }
+        | Statement::CreateDomain(_)
+        | Statement::CreateDatabase { .. } => {
+            assets.form = StatementForm::Create;
         }
 
         // INSERT INTO foo SELECT ...
         Statement::Insert(Insert { table, source, .. }) => {
+            assets.form = StatementForm::Mutate;
             if let TableObject::TableName(name) = table {
                 assets.record_table_output(naming.object(name), OutputVerb::Change);
             }
             if let Some(src) = source {
-                extract_inputs_from_query(src.as_ref(), assets, naming);
+                extract_inputs_from_query(src.as_ref(), assets, naming, scope);
             }
         }
 
@@ -1934,30 +2093,32 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Nami
             selection,
             ..
         }) => {
+            assets.form = StatementForm::Mutate;
             if let TableFactor::Table { name, .. } = &table.relation {
                 assets.record_table_output(naming.object(name), OutputVerb::Change);
             }
             for join in &table.joins {
-                extract_inputs_from_table_factor(&join.relation, assets, naming);
+                extract_inputs_from_table_factor(&join.relation, assets, naming, scope);
             }
             if let Some(
                 UpdateTableFromKind::BeforeSet(tables) | UpdateTableFromKind::AfterSet(tables),
             ) = from
             {
                 for twj in tables {
-                    extract_inputs_from_table_with_joins(twj, assets, naming);
+                    extract_inputs_from_table_with_joins(twj, assets, naming, scope);
                 }
             }
             for assignment in assignments {
-                extract_inputs_from_expr(&assignment.value, assets, naming);
+                extract_inputs_from_expr(&assignment.value, assets, naming, scope);
             }
             if let Some(expr) = selection {
-                extract_inputs_from_expr(expr, assets, naming);
+                extract_inputs_from_expr(expr, assets, naming, scope);
             }
         }
 
         // DELETE FROM target USING ... WHERE ...
         Statement::Delete(delete) => {
+            assets.form = StatementForm::Mutate;
             let from_tables = match &delete.from {
                 FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
             };
@@ -1967,27 +2128,27 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Nami
                         assets.record_table_output(naming.object(name), OutputVerb::Change);
                     }
                     for join in &first.joins {
-                        extract_inputs_from_table_factor(&join.relation, assets, naming);
+                        extract_inputs_from_table_factor(&join.relation, assets, naming, scope);
                     }
                 }
                 for twj in from_tables.iter().skip(1) {
-                    extract_inputs_from_table_with_joins(twj, assets, naming);
+                    extract_inputs_from_table_with_joins(twj, assets, naming, scope);
                 }
             } else {
                 for name in &delete.tables {
                     assets.record_table_output(naming.object(name), OutputVerb::Change);
                 }
                 for twj in from_tables {
-                    extract_inputs_from_table_with_joins(twj, assets, naming);
+                    extract_inputs_from_table_with_joins(twj, assets, naming, scope);
                 }
             }
             if let Some(using) = &delete.using {
                 for twj in using {
-                    extract_inputs_from_table_with_joins(twj, assets, naming);
+                    extract_inputs_from_table_with_joins(twj, assets, naming, scope);
                 }
             }
             if let Some(expr) = &delete.selection {
-                extract_inputs_from_expr(expr, assets, naming);
+                extract_inputs_from_expr(expr, assets, naming, scope);
             }
         }
 
@@ -1996,6 +2157,13 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Nami
         Statement::Copy {
             source, to, target, ..
         } => {
+            assets.form = if !*to {
+                StatementForm::Mutate
+            } else if matches!(target, CopyTarget::Stdout) {
+                StatementForm::Session
+            } else {
+                StatementForm::CopyTo
+            };
             match source {
                 CopySource::Table { table_name, .. } => {
                     // COPY <table> ... — table is the source being read/written
@@ -2016,6 +2184,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Nami
                             // DuckDB's reader reads (`copy_to_target_kind`): sqlparser-rs
                             // parses no DuckDB option list, so what it reads is one file.
                             assets.record_table_input(naming.object(table_name));
+                            assets.file_destination = Some(filename.clone());
                             assets.record_output(
                                 filename.clone(),
                                 copy_to_target_kind(filename, &[]),
@@ -2031,7 +2200,11 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Nami
                             assets
                                 .record_table_output(naming.object(table_name), OutputVerb::Change);
                         }
-                        _ => {}
+                        _ => {
+                            if *to {
+                                assets.record_table_input(naming.object(table_name));
+                            }
+                        }
                     }
                 }
                 CopySource::Query(query) => {
@@ -2040,8 +2213,9 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Nami
                     // 'file'` records above, with the target classified the same way.
                     // The parser refuses `COPY (query) FROM`, so a query source is
                     // always a `TO`.
-                    extract_inputs_from_query(query, assets, naming);
+                    extract_inputs_from_query(query, assets, naming, scope);
                     if let CopyTarget::File { filename } = target {
+                        assets.file_destination = Some(filename.clone());
                         assets.record_output(
                             filename.clone(),
                             copy_to_target_kind(filename, &[]),
@@ -2055,6 +2229,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Nami
         // CREATE INDEX — makes no table asset and reads no row data, but tracks
         // earlier creators of the indexed table so rebuilds re-run the index step
         Statement::CreateIndex(create_index) => {
+            assets.form = StatementForm::Mutate;
             assets
                 .tracks_creates
                 .insert(naming.object(&create_index.table_name).name);
@@ -2062,6 +2237,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Nami
 
         // DROP TABLE/VIEW — destructive operation
         Statement::Drop { names, .. } => {
+            assets.form = StatementForm::Mutate;
             for name in names {
                 assets.record_table_destroyed(naming.object(name));
             }
@@ -2069,6 +2245,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Nami
 
         // TRUNCATE TABLE — empties rows, changing the table without dropping it
         Statement::Truncate(truncate) => {
+            assets.form = StatementForm::Mutate;
             for target in &truncate.table_names {
                 assets.record_table_output(naming.object(&target.name), OutputVerb::Change);
             }
@@ -2078,6 +2255,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Nami
         Statement::AlterTable(AlterTable {
             name, operations, ..
         }) => {
+            assets.form = StatementForm::Mutate;
             assets.record_table_output(naming.object(name), OutputVerb::Change);
             for op in operations {
                 if let AlterTableOperation::RenameTable { table_name } = op {
@@ -2093,9 +2271,10 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Nami
         Statement::AlterView(AlterView {
             name, operation, ..
         }) => {
+            assets.form = StatementForm::Mutate;
             assets.record_table_output(naming.object(name), OutputVerb::Change);
             if let AlterViewOperation::As { query, .. } = operation {
-                extract_inputs_from_query(query, assets, naming);
+                extract_inputs_from_query(query, assets, naming, scope);
             }
         }
 
@@ -2107,20 +2286,21 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Nami
             clauses,
             ..
         }) => {
+            assets.form = StatementForm::Mutate;
             if let TableFactor::Table { name, .. } = table {
                 assets.record_table_output(naming.object(name), OutputVerb::Change);
             }
-            extract_inputs_from_table_factor(source, assets, naming);
-            extract_inputs_from_expr(on, assets, naming);
+            extract_inputs_from_table_factor(source, assets, naming, scope);
+            extract_inputs_from_expr(on, assets, naming, scope);
             for clause in clauses {
                 if let Some(pred) = &clause.predicate {
-                    extract_inputs_from_expr(pred, assets, naming);
+                    extract_inputs_from_expr(pred, assets, naming, scope);
                 }
                 match &clause.action {
                     MergeAction::Update(update) => {
                         if let MergeUpdateKind::Set(assignments) = &update.kind {
                             for assignment in assignments {
-                                extract_inputs_from_expr(&assignment.value, assets, naming);
+                                extract_inputs_from_expr(&assignment.value, assets, naming, scope);
                             }
                         }
                     }
@@ -2128,7 +2308,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Nami
                         if let MergeInsertKind::Values(values) = &insert.kind {
                             for row in &values.rows {
                                 for expr in &row.content {
-                                    extract_inputs_from_expr(expr, assets, naming);
+                                    extract_inputs_from_expr(expr, assets, naming, scope);
                                 }
                             }
                         }
@@ -2138,58 +2318,116 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Nami
             }
         }
 
-        // SELECT ... FROM — standalone select, extract inputs
+        // SELECT ... FROM — standalone select (or WITH ... INSERT/UPDATE/DELETE/MERGE)
         Statement::Query(query) => {
-            extract_inputs_from_query(query, assets, naming);
+            assets.form = StatementForm::Query;
+            extract_inputs_from_query(query, assets, naming, scope);
         }
 
-        // All other statements — no asset extraction
+        // EXPLAIN [ANALYZE] <stmt> — plain EXPLAIN is session-only; EXPLAIN ANALYZE
+        // executes the inner statement.
+        Statement::Explain {
+            analyze, statement, ..
+        } => {
+            if *analyze {
+                extract_from_statement_in_scope(statement, assets, naming, scope);
+            } else {
+                assets.form = StatementForm::Session;
+            }
+        }
+
+        // Session / transaction control statements that leave no persistent database change.
+        Statement::Set(_)
+        | Statement::Load { .. }
+        | Statement::Install { .. }
+        | Statement::Pragma { .. }
+        | Statement::Use(_)
+        | Statement::AttachDuckDBDatabase { .. }
+        | Statement::AttachDatabase { .. }
+        | Statement::DetachDuckDBDatabase { .. }
+        | Statement::StartTransaction { .. }
+        | Statement::Commit { .. }
+        | Statement::Rollback { .. }
+        | Statement::Discard { .. } => {
+            assets.form = StatementForm::Session;
+        }
+
+        // Read-only introspection queries.
+        Statement::ShowTables { .. }
+        | Statement::ShowVariable { .. }
+        | Statement::ShowColumns { .. }
+        | Statement::ShowFunctions { .. }
+        | Statement::ShowCreate { .. }
+        | Statement::ShowStatus { .. }
+        | Statement::ExplainTable { .. } => {
+            assets.form = StatementForm::Query;
+        }
+
+        // Other mutating DDL/DML statements.
+        Statement::Comment { .. } | Statement::Call(_) => {
+            assets.form = StatementForm::Mutate;
+        }
+
+        // All other statements — unclassified (`StatementForm::Other`).
         _ => {}
     }
 }
 
 /// Extract input table names from a query (SELECT ... FROM ... JOIN ...).
-/// Also collects CTE names into `assets.internal`.
+/// Also collects CTE names into `assets.internal` and resolves CTE references against
+/// the lexical scope stack so a non-recursive `WITH a AS (SELECT * FROM a)` still
+/// records `a` as an input.
 fn extract_inputs_from_query(
     query: &sqlparser::ast::Query,
     assets: &mut SqlAssets,
     naming: Naming,
+    scope: &[String],
 ) {
-    extract_inputs_from_set_expr(&query.body, assets, naming);
-
-    // Handle CTEs — they define local names, and their queries read from tables.
-    // CTE names are captured in `internal` (step-internal assets).
+    let mut inner = scope.to_vec();
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
-            // Record the CTE name as an internal asset.
-            assets.internal.insert(cte.alias.name.value.to_lowercase());
-            // The CTE's body reads from tables — those are real inputs.
-            extract_inputs_from_query(&cte.query, assets, naming);
+            let name = cte.alias.name.value.to_lowercase();
+            assets.internal.insert(name.clone());
+            let mut body_scope = inner.clone();
+            if with.recursive {
+                body_scope.push(name.clone());
+            }
+            extract_inputs_from_query(&cte.query, assets, naming, &body_scope);
+            inner.push(name);
         }
     }
+
+    extract_inputs_from_set_expr(&query.body, assets, naming, &inner);
 }
 
 /// Recursively extract input table names from a set expression.
-/// Handles SELECT, UNION/EXCEPT/INTERSECT, and nested queries.
+/// Handles SELECT, UNION/EXCEPT/INTERSECT, nested queries, and WITH-prefixed DML.
 fn extract_inputs_from_set_expr(
     set_expr: &sqlparser::ast::SetExpr,
     assets: &mut SqlAssets,
     naming: Naming,
+    scope: &[String],
 ) {
     match set_expr {
         sqlparser::ast::SetExpr::Select(select) => {
             for table in &select.from {
-                extract_inputs_from_table_with_joins(table, assets, naming);
+                extract_inputs_from_table_with_joins(table, assets, naming, scope);
             }
         }
         sqlparser::ast::SetExpr::SetOperation { left, right, .. } => {
-            extract_inputs_from_set_expr(left, assets, naming);
-            extract_inputs_from_set_expr(right, assets, naming);
+            extract_inputs_from_set_expr(left, assets, naming, scope);
+            extract_inputs_from_set_expr(right, assets, naming, scope);
         }
         sqlparser::ast::SetExpr::Query(query) => {
-            extract_inputs_from_query(query, assets, naming);
+            extract_inputs_from_query(query, assets, naming, scope);
         }
-        // Values, Insert, Update, Table — no table references to extract.
+        sqlparser::ast::SetExpr::Insert(stmt)
+        | sqlparser::ast::SetExpr::Update(stmt)
+        | sqlparser::ast::SetExpr::Delete(stmt)
+        | sqlparser::ast::SetExpr::Merge(stmt) => {
+            extract_from_statement_in_scope(stmt, assets, naming, scope);
+        }
+        // Values, Table — no table references to extract.
         _ => {}
     }
 }
@@ -2198,14 +2436,15 @@ fn extract_inputs_from_table_with_joins(
     twj: &TableWithJoins,
     assets: &mut SqlAssets,
     naming: Naming,
+    scope: &[String],
 ) {
-    extract_inputs_from_table_factor(&twj.relation, assets, naming);
+    extract_inputs_from_table_factor(&twj.relation, assets, naming, scope);
     for join in &twj.joins {
-        extract_inputs_from_table_factor(&join.relation, assets, naming);
+        extract_inputs_from_table_factor(&join.relation, assets, naming, scope);
     }
 }
 
-fn extract_inputs_from_expr(expr: &Expr, assets: &mut SqlAssets, naming: Naming) {
+fn extract_inputs_from_expr(expr: &Expr, assets: &mut SqlAssets, naming: Naming, scope: &[String]) {
     let _ = visit_expressions(expr, |node| {
         match node {
             Expr::Subquery(query)
@@ -2215,7 +2454,7 @@ fn extract_inputs_from_expr(expr: &Expr, assets: &mut SqlAssets, naming: Naming)
             }
             | Expr::Exists {
                 subquery: query, ..
-            } => extract_inputs_from_query(query, assets, naming),
+            } => extract_inputs_from_query(query, assets, naming, scope),
             _ => {}
         }
         ControlFlow::<()>::Continue(())
@@ -2223,7 +2462,12 @@ fn extract_inputs_from_expr(expr: &Expr, assets: &mut SqlAssets, naming: Naming)
 }
 
 /// Extract a table name from a table factor (FROM clause item).
-fn extract_inputs_from_table_factor(factor: &TableFactor, assets: &mut SqlAssets, naming: Naming) {
+fn extract_inputs_from_table_factor(
+    factor: &TableFactor,
+    assets: &mut SqlAssets,
+    naming: Naming,
+    scope: &[String],
+) {
     match factor {
         // A bare table reference, a single-quoted file/URL path, or a table-valued function
         // call (`args: Some`).
@@ -2233,7 +2477,7 @@ fn extract_inputs_from_table_factor(factor: &TableFactor, assets: &mut SqlAssets
                 let mut reads_a_query = false;
                 for arg in &table_args.args {
                     if let Some(query) = query_argument(arg) {
-                        extract_inputs_from_query(query, assets, naming);
+                        extract_inputs_from_query(query, assets, naming, scope);
                         reads_a_query = true;
                     } else if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
                         path_literals(expr, &mut paths);
@@ -2268,24 +2512,27 @@ fn extract_inputs_from_table_factor(factor: &TableFactor, assets: &mut SqlAssets
                 Some(ident) if ident.quote_style == Some('\'') => {
                     assets.record_input(ident.value.clone(), read_path_kind(&ident.value));
                 }
+                Some(ident) if name.0.len() == 1 && scope.contains(&ident.value.to_lowercase()) => {
+                    // Resolves to an in-scope CTE, not an external table.
+                }
                 _ => assets.record_table_input(naming.object(name)),
             },
         },
         TableFactor::Derived { subquery, .. } => {
-            extract_inputs_from_query(subquery, assets, naming);
+            extract_inputs_from_query(subquery, assets, naming, scope);
         }
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
-            extract_inputs_from_table_with_joins(table_with_joins, assets, naming);
+            extract_inputs_from_table_with_joins(table_with_joins, assets, naming, scope);
         }
         // PIVOT wraps a source table — extract the inner table as an input.
         TableFactor::Pivot { table, .. } => {
-            extract_inputs_from_table_factor(table, assets, naming);
+            extract_inputs_from_table_factor(table, assets, naming, scope);
         }
         // UNPIVOT wraps a source table — extract the inner table as an input.
         TableFactor::Unpivot { table, .. } => {
-            extract_inputs_from_table_factor(table, assets, naming);
+            extract_inputs_from_table_factor(table, assets, naming, scope);
         }
         // TableFunction, MatchRecognize, etc. — skip
         _ => {}

@@ -6,7 +6,8 @@ use std::process::Command;
 
 use arcform::spec::{
     AssetReading, Declared, OperatorRef, OperatorRole, OperatorRoles, ProtocolReading, ReadOptions,
-    StatementReading, StepKind, StepReading, operator_roles, read_protocol,
+    StatementForm, StatementReading, StepKind, StepReading, operator_roles, read_protocol,
+    read_sql_statements,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -530,9 +531,17 @@ fn hooks_checks_and_measures_carry_their_kinds_and_run_order() {
     assert_eq!(measure_step.reads, vec!["orders"]);
     assert_eq!(measure_step.statements[0].reads, vec!["orders"]);
 
+    let init_hook = step(&reading, "init_hook");
+    assert_eq!(init_hook.kind, StepKind::Hook);
+    assert!(init_hook.statements.is_empty());
+    assert!(init_hook.reads.is_empty());
+    assert!(init_hook.creates.is_empty());
+    assert!(init_hook.changes.is_empty());
+
     let exit_hook = step(&reading, "exit_hook");
     assert_eq!(exit_hook.kind, StepKind::Hook);
-    assert!(exit_hook.statements.is_empty());
+    assert_eq!(exit_hook.statements.len(), 1);
+    assert_eq!(exit_hook.statements[0].form, StatementForm::Query);
     assert!(exit_hook.reads.is_empty());
     assert!(exit_hook.creates.is_empty());
     assert!(exit_hook.changes.is_empty());
@@ -1052,4 +1061,404 @@ fn the_default_stage_is_exported_for_every_catalogue_operator_a_step_can_be_grou
         .filter(|name| default_stage_for_operator(name).is_some())
         .count();
     assert!(staged >= 16, "{staged} operators have a default stage");
+}
+
+#[test]
+fn file_writes_export_database_and_case_preserved_destinations_are_exposed() {
+    let dir = tempfile::tempdir().unwrap();
+    let export_sql = "\
+LOAD httpfs;\n\
+SET VARIABLE out_path = 'Build/Dynamic.csv';\n\
+CREATE OR REPLACE TABLE Orders AS SELECT 1 AS id;\n\
+COPY Orders TO 'Build/OrdersOut.csv' (HEADER);\n\
+COPY Orders TO (getvariable('out_path'));\n\
+COPY (SELECT * FROM Orders) TO out_bare;\n\
+COPY Orders TO STDOUT;\n\
+EXPORT DATABASE 'Build/ExportDir' (FORMAT parquet);\n\
+EXPORT DATABASE memory TO 'Build/MemExport';\n\
+EXPLAIN COPY Orders TO 'Build/NotWritten.csv';\n\
+EXPLAIN ANALYZE COPY Orders TO 'Build/AnalyzedOut.csv';\n\
+COPY FROM DATABASE a TO b;\n";
+    write_protocol(
+        dir.path(),
+        "\
+name: file_writes
+engine: duckdb
+steps:
+  - name: export_all
+    sql: models/export.sql
+  - name: parquet_op
+    op: parquet_export@1
+    with:
+      input: orders
+      dest: Build/OpOut.parquet
+  - name: cmd_step
+    command: echo ok
+    produces: [Build/CmdReport.pdf]
+",
+        &[("models/export.sql", export_sql)],
+    );
+
+    let reading = read_protocol(dir.path(), &default_options()).unwrap();
+    let stmts = &step(&reading, "export_all").statements;
+    assert_eq!(stmts.len(), 12, "{stmts:?}");
+
+    assert_eq!(stmts[0].form, StatementForm::Session);
+    assert_eq!(stmts[0].file_destination, None);
+
+    assert_eq!(stmts[1].form, StatementForm::Session);
+    assert_eq!(stmts[1].file_destination, None);
+
+    assert_eq!(stmts[2].form, StatementForm::CreateOrReplace);
+    assert_eq!(stmts[2].creates, vec!["orders"]);
+    assert_eq!(stmts[2].file_destination, None);
+
+    // Literal COPY ... TO preserves destination case and byte range.
+    assert_eq!(stmts[3].form, StatementForm::CopyTo);
+    assert_eq!(
+        stmts[3].file_destination.as_deref(),
+        Some("Build/OrdersOut.csv")
+    );
+    assert_eq!(stmts[3].creates, vec!["Build/OrdersOut.csv"]);
+    let r3 = stmts[3].byte_range.expect("copy literal range");
+    assert_eq!(
+        &export_sql[r3.0..r3.1],
+        "COPY Orders TO 'Build/OrdersOut.csv' (HEADER);"
+    );
+
+    // Dynamic expression COPY ... TO is CopyTo with None destination and keeps its read.
+    assert_eq!(stmts[4].form, StatementForm::CopyTo);
+    assert_eq!(stmts[4].file_destination, None);
+    assert_eq!(stmts[4].reads, vec!["orders"]);
+    assert!(stmts[4].creates.is_empty());
+    let r4 = stmts[4].byte_range.expect("copy expr range");
+    assert_eq!(
+        &export_sql[r4.0..r4.1],
+        "COPY Orders TO (getvariable('out_path'));"
+    );
+
+    // Non-literal bare-name COPY ... TO is CopyTo with None destination and keeps query read.
+    assert_eq!(stmts[5].form, StatementForm::CopyTo);
+    assert_eq!(stmts[5].file_destination, None);
+    assert_eq!(stmts[5].reads, vec!["orders"]);
+    assert!(stmts[5].creates.is_empty());
+
+    // COPY ... TO STDOUT is session-only, not a file write.
+    assert_eq!(stmts[6].form, StatementForm::Session);
+    assert_eq!(stmts[6].file_destination, None);
+    assert_eq!(stmts[6].reads, vec!["orders"]);
+
+    // EXPORT DATABASE exposes directory destination case-preserved and byte range.
+    assert_eq!(stmts[7].form, StatementForm::ExportDatabase);
+    assert_eq!(
+        stmts[7].file_destination.as_deref(),
+        Some("Build/ExportDir")
+    );
+    assert_eq!(stmts[7].creates, vec!["Build/ExportDir"]);
+    let r7 = stmts[7].byte_range.expect("export database range");
+    assert_eq!(
+        &export_sql[r7.0..r7.1],
+        "EXPORT DATABASE 'Build/ExportDir' (FORMAT parquet);"
+    );
+
+    // EXPORT DATABASE <db> TO 'dir' form.
+    assert_eq!(stmts[8].form, StatementForm::ExportDatabase);
+    assert_eq!(
+        stmts[8].file_destination.as_deref(),
+        Some("Build/MemExport")
+    );
+
+    // Plain EXPLAIN does not execute writes; EXPLAIN ANALYZE does.
+    assert_eq!(stmts[9].form, StatementForm::Session);
+    assert_eq!(stmts[9].file_destination, None);
+    assert!(stmts[9].creates.is_empty());
+
+    assert_eq!(stmts[10].form, StatementForm::CopyTo);
+    assert_eq!(
+        stmts[10].file_destination.as_deref(),
+        Some("Build/AnalyzedOut.csv")
+    );
+    let r10 = stmts[10].byte_range.expect("explain analyze range");
+    assert_eq!(
+        &export_sql[r10.0..r10.1],
+        "EXPLAIN ANALYZE COPY Orders TO 'Build/AnalyzedOut.csv';"
+    );
+
+    // COPY FROM DATABASE copies between databases, not to a file.
+    assert_eq!(stmts[11].form, StatementForm::Other);
+    assert_eq!(stmts[11].file_destination, None);
+
+    // AssetReading preserves original case in `as_written` while keeping lowercased `name`.
+    let csv = asset(&reading, "build/ordersout.csv");
+    assert_eq!(csv.as_written.as_deref(), Some("Build/OrdersOut.csv"));
+    assert_eq!(csv.kind, "file");
+
+    let exp = asset(&reading, "build/exportdir");
+    assert_eq!(exp.as_written.as_deref(), Some("Build/ExportDir"));
+    assert_eq!(exp.kind, "directory");
+
+    let op_out = asset(&reading, "build/opout.parquet");
+    assert_eq!(op_out.as_written.as_deref(), Some("Build/OpOut.parquet"));
+    assert_eq!(op_out.kind, "file");
+
+    let cmd_out = asset(&reading, "build/cmdreport.pdf");
+    assert_eq!(cmd_out.as_written.as_deref(), Some("Build/CmdReport.pdf"));
+    assert_eq!(cmd_out.kind, "file");
+
+    // Lowercase table assets omit `as_written` in JSON.
+    let orders = asset(&reading, "orders");
+    assert_eq!(orders.as_written, None);
+    let json = serde_json::to_value(orders).unwrap();
+    assert!(json.get("as_written").is_none());
+}
+
+#[test]
+fn export_database_into_declared_input_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        dir.path(),
+        "\
+name: export_into_input
+inputs:
+  raw:
+    path: build/raw/
+    kind: directory
+steps:
+  - name: bad_export
+    sql: models/bad.sql
+",
+        &[("models/bad.sql", "EXPORT DATABASE 'build/raw/dump';\n")],
+    );
+    let err = read_protocol(dir.path(), &default_options())
+        .expect_err("EXPORT DATABASE into declared input must be refused")
+        .to_string();
+    assert!(
+        err.contains("bad_export") && err.contains("inputs.raw"),
+        "{err}"
+    );
+}
+
+#[test]
+fn statement_forms_idempotency_and_dynamic_calls_agree_across_readers() {
+    let sql = "\
+LOAD httpfs;\n\
+SET threads = 2;\n\
+PRAGMA version;\n\
+SELECT 1;\n\
+CREATE TABLE plain_t AS SELECT 1 AS id;\n\
+CREATE OR REPLACE TABLE repl_t AS SELECT * FROM plain_t;\n\
+CREATE VIEW plain_v AS SELECT * FROM repl_t;\n\
+CREATE OR REPLACE VIEW repl_v AS SELECT * FROM repl_t;\n\
+INSERT INTO plain_t VALUES (2);\n\
+UPDATE plain_t SET id = 3;\n\
+DELETE FROM plain_t WHERE id = 3;\n\
+DROP VIEW plain_v;\n\
+CREATE OR REPLACE TABLE dyn_q AS SELECT * FROM query('SELECT 1');\n\
+CREATE OR REPLACE TABLE dyn_qt AS SELECT * FROM query_table('plain_t');\n\
+CREATE OR REPLACE TABLE self_cte AS WITH self_cte AS (SELECT * FROM self_cte) SELECT * FROM self_cte;\n";
+
+    let expected_forms = [
+        StatementForm::Session,
+        StatementForm::Session,
+        StatementForm::Session,
+        StatementForm::Query,
+        StatementForm::Create,
+        StatementForm::CreateOrReplace,
+        StatementForm::Create,
+        StatementForm::CreateOrReplace,
+        StatementForm::Mutate,
+        StatementForm::Mutate,
+        StatementForm::Mutate,
+        StatementForm::Mutate,
+        StatementForm::CreateOrReplace,
+        StatementForm::CreateOrReplace,
+        StatementForm::CreateOrReplace,
+    ];
+
+    for (label, opts) in [
+        ("duckdb", default_options()),
+        (
+            "sqlparser",
+            ReadOptions {
+                duckdb: Some(PathBuf::from("/nonexistent/duckdb")),
+            },
+        ),
+    ] {
+        let stmts = read_sql_statements(sql, "duckdb", &opts).unwrap();
+        let forms: Vec<StatementForm> = stmts.iter().map(|s| s.form).collect();
+        assert_eq!(forms, expected_forms, "reader: {label}");
+        assert_eq!(stmts[11].destroys, vec!["plain_v"], "reader: {label}");
+        assert!(!stmts[5].dynamic_table_calls, "reader: {label}");
+        assert!(stmts[12].dynamic_table_calls, "reader: {label}");
+        assert!(stmts[13].dynamic_table_calls, "reader: {label}");
+        assert!(
+            stmts[14].reads.contains(&"self_cte".to_string()),
+            "non-recursive self-named CTE must record table read ({label}): {:?}",
+            stmts[14].reads
+        );
+    }
+}
+
+#[test]
+fn lifecycle_hook_sql_readings_expose_statements_connections_and_file_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        dir.path(),
+        "\
+name: hook_sql_reading
+engine: duckdb
+connections:
+  app:
+    type: sqlite
+    path: data/App.sqlite
+    read_only: false
+  warehouse:
+    type: postgres
+    host: db.example.com
+hooks:
+  on_init:
+    name: init_hook
+    sql: hooks/init.sql
+  on_success:
+    name: success_hook
+    sql: hooks/success.sql
+  on_failure:
+    name: failure_hook
+    sql: hooks/failure.sql
+  on_exit:
+    name: exit_hook
+    command: echo done
+steps:
+  - name: build
+    sql: models/build.sql
+",
+        &[
+            (
+                "hooks/init.sql",
+                "CREATE OR REPLACE TABLE hook_tmp AS SELECT * FROM app.items;\n",
+            ),
+            (
+                "hooks/success.sql",
+                "INSERT INTO app.audit SELECT * FROM orders;\n\
+                 COPY orders TO 'Build/HookOut.csv' (HEADER);\n",
+            ),
+            (
+                "hooks/failure.sql",
+                "DROP TABLE warehouse.public.staging_lock;\n",
+            ),
+            (
+                "models/build.sql",
+                "CREATE OR REPLACE TABLE orders AS SELECT 1 AS id;\n",
+            ),
+        ],
+    );
+
+    let reading = read_protocol(dir.path(), &default_options()).unwrap();
+
+    let init = step(&reading, "init_hook");
+    assert_eq!(init.kind, StepKind::Hook);
+    assert_eq!(init.statements.len(), 1);
+    assert_eq!(init.statements[0].form, StatementForm::CreateOrReplace);
+    assert_eq!(init.statements[0].reads, vec!["app.items"]);
+    assert_eq!(init.statements[0].creates, vec!["hook_tmp"]);
+    assert_eq!(init.reads, vec!["data/app.sqlite"]);
+    assert_eq!(init.creates, vec!["hook_tmp"]);
+
+    let success = step(&reading, "success_hook");
+    assert_eq!(success.kind, StepKind::Hook);
+    assert_eq!(success.statements.len(), 2);
+    assert_eq!(success.statements[0].form, StatementForm::Mutate);
+    assert_eq!(success.statements[0].changes, vec!["app.audit"]);
+    assert_eq!(success.statements[0].reads, vec!["orders"]);
+    assert_eq!(success.statements[1].form, StatementForm::CopyTo);
+    assert_eq!(
+        success.statements[1].file_destination.as_deref(),
+        Some("Build/HookOut.csv")
+    );
+    assert_eq!(success.changes, vec!["data/app.sqlite"]);
+    assert_eq!(success.creates, vec!["build/hookout.csv"]);
+    assert_eq!(success.reads, vec!["orders"]);
+
+    let failure = step(&reading, "failure_hook");
+    assert_eq!(failure.kind, StepKind::Hook);
+    assert_eq!(failure.statements.len(), 1);
+    assert_eq!(failure.statements[0].form, StatementForm::Mutate);
+    assert_eq!(
+        failure.statements[0].destroys,
+        vec!["warehouse.public.staging_lock"]
+    );
+
+    let exit = step(&reading, "exit_hook");
+    assert_eq!(exit.kind, StepKind::Hook);
+    assert!(exit.statements.is_empty());
+    assert!(exit.reads.is_empty());
+    assert!(exit.creates.is_empty());
+    assert!(exit.changes.is_empty());
+
+    // Hooks remain excluded from `ProtocolReading::assets`.
+    assert!(
+        !reading.assets.iter().any(|a| a.name == "hook_tmp"
+            || a.name == "build/hookout.csv"
+            || a.name == "data/app.sqlite"),
+        "hook assets must not enter ProtocolReading::assets: {:?}",
+        reading.assets
+    );
+}
+
+#[test]
+fn read_sql_statements_supports_stripping_non_duckdb_dialects_and_unreadable_failures() {
+    let sql = "\
+LOAD httpfs;\n\
+CREATE OR REPLACE TABLE a AS SELECT 1 AS x;\n\
+COPY a TO 'Build/Out.csv' (HEADER);\n";
+    let stmts = read_sql_statements(sql, "duckdb", &default_options()).unwrap();
+    assert_eq!(stmts.len(), 3);
+    assert_eq!(stmts[0].form, StatementForm::Session);
+    assert_eq!(stmts[1].form, StatementForm::CreateOrReplace);
+    assert_eq!(stmts[2].form, StatementForm::CopyTo);
+    assert_eq!(stmts[2].file_destination.as_deref(), Some("Build/Out.csv"));
+
+    // Byte ranges cut the file-writing statement cleanly in reverse order.
+    let mut stripped = sql.to_string();
+    for stmt in stmts.iter().rev().filter(|s| {
+        matches!(
+            s.form,
+            StatementForm::CopyTo | StatementForm::ExportDatabase
+        )
+    }) {
+        let (start, end) = stmt.byte_range.expect("byte range");
+        stripped.replace_range(start..end, "");
+    }
+    assert_eq!(
+        stripped.trim_end(),
+        "LOAD httpfs;\nCREATE OR REPLACE TABLE a AS SELECT 1 AS x;"
+    );
+
+    // Empty / comment-only SQL yields no statements.
+    assert!(
+        read_sql_statements("-- only a comment\n   \n", "duckdb", &default_options())
+            .unwrap()
+            .is_empty()
+    );
+
+    // Unterminated / unparseable SQL fails closed with read_by == "nothing" and form == Other.
+    let bad = read_sql_statements("COPY t TO 'unended", "duckdb", &default_options()).unwrap();
+    assert_eq!(bad.len(), 1);
+    assert_eq!(bad[0].read_by, "nothing");
+    assert_eq!(bad[0].form, StatementForm::Other);
+    assert!(bad[0].unread.is_some());
+
+    // Non-DuckDB engine uses sqlparser-rs in that dialect without invoking DuckDB.
+    let pg = read_sql_statements(
+        "SELECT DISTINCT ON (id) id FROM public.orders;",
+        "postgres",
+        &ReadOptions {
+            duckdb: Some(PathBuf::from("/nonexistent/duckdb")),
+        },
+    )
+    .unwrap();
+    assert_eq!(pg.len(), 1);
+    assert_eq!(pg[0].read_by, "sqlparser");
+    assert_eq!(pg[0].form, StatementForm::Query);
+    assert_eq!(pg[0].reads, vec!["orders"]);
 }
