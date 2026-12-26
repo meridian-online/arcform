@@ -1191,6 +1191,17 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
             i = next;
             continue;
         }
+        if tokens[i].is_kw("export")
+            && tokens.get(i + 1).is_some_and(|t| t.is_kw("database"))
+            && let Some((parts, next)) = read_ident_chain(tokens, i + 2)
+            && tokens.get(next).is_some_and(|t| t.is_kw("to"))
+        {
+            if conn_names.contains(parts[0]) {
+                entry.connections.insert(parts[0].to_string());
+            }
+            i = next + 1;
+            continue;
+        }
         if tokens[i].is_kw("show") {
             let mut j = i + 1;
             let has_all = tokens.get(j).is_some_and(|t| t.is_kw("all"));
@@ -1782,11 +1793,12 @@ mod tests {
             Needs::Only(set(&["app_db"]))
         );
 
-        // `USE`, `DETACH`, `CHECKPOINT`, and `SHOW TABLES FROM`.
+        // `USE`, `DETACH`, `CHECKPOINT`, `EXPORT DATABASE <conn> TO`, and `SHOW TABLES FROM`.
         for sql in [
             "USE app_db; SELECT 1;",
             "DETACH IF EXISTS app_db;",
             "FORCE CHECKPOINT app_db;",
+            "EXPORT DATABASE app_db TO 'build/export';",
             "SHOW TABLES FROM app_db;",
         ] {
             assert_eq!(

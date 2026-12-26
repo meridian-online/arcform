@@ -72,6 +72,10 @@ pub struct StepAssets {
     /// query names there, lowercased and as written without the connection's alias
     /// (`orders`, `public.orders`): what [`AssetGraph::validate_passthrough_refs`] checks.
     pub(crate) connection_reads: Option<(String, BTreeSet<String>)>,
+    /// Whether this step reads the whole local Protocol database without naming
+    /// individual tables (such as `EXPORT DATABASE 'dir'`), preventing incremental
+    /// staleness checks from skipping it when earlier tables change.
+    pub(crate) reads_whole_database: bool,
 }
 
 impl StepAssets {
@@ -502,6 +506,7 @@ impl AssetGraph {
                         step_assets.internal.extend(sql_assets.internal);
                         step_assets.destroys.extend(sql_assets.destroys);
                         step_assets.tracks_creates.extend(sql_assets.tracks_creates);
+                        step_assets.reads_whole_database |= sql_assets.reads_whole_database;
                         if let Some(target) =
                             crate::record::manage_ddl_drop_index_target(&sql_content)
                         {

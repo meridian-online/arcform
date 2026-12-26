@@ -191,6 +191,8 @@ pub(crate) struct Statement {
     /// Case-preserved literal destination when `writes_file` is true and the target is
     /// a string literal; `None` for dynamic destinations or non-file-writing statements.
     pub(crate) file_destination: Option<String>,
+    /// Named source database in `EXPORT DATABASE <db> TO ...`, when given.
+    pub(crate) export_database: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -495,6 +497,7 @@ struct Frame {
     session_only: bool,
     writes_file: bool,
     file_destination: Option<String>,
+    export_database: Option<String>,
 }
 
 fn frame(piece: &Piece) -> Frame {
@@ -597,6 +600,7 @@ impl Frame {
             session_only: false,
             writes_file: false,
             file_destination: None,
+            export_database: None,
         }
     }
 
@@ -1201,10 +1205,11 @@ fn copy(w: &mut Words) -> Option<Frame> {
 }
 
 /// Whether the next token can open a non-literal file destination (an expression, bare
-/// identifier, etc.), excluding malformed unterminated string tokens that `Words::string`
+/// identifier, etc.), excluding malformed unterminated string tokens that [`Words::string`]
 /// already rejected.
 fn has_non_literal_target(w: &Words) -> bool {
-    w.word(0).is_some_and(|word| !word.starts_with('\''))
+    w.word(0)
+        .is_some_and(|word| !crate::duckdb_tokens::opens_string_literal(word))
 }
 
 /// `EXPORT DATABASE 'dir' [(options)]` or `EXPORT DATABASE <db> TO 'dir' [(options)]`.
@@ -1221,18 +1226,23 @@ fn export(w: &mut Words) -> Option<Frame> {
         });
     }
     let saved = w.at;
-    if w.name().is_some() && w.eat("to") {
+    if let Some(db) = w.name()
+        && w.eat("to")
+    {
+        let export_database = (db.catalog.is_none() && db.schema.is_none()).then_some(db.name);
         if let Some(dir) = w.string() {
             return Some(Frame {
                 produces: vec![Relation::File(dir.clone())],
                 writes_file: true,
                 file_destination: Some(dir),
+                export_database,
                 ..Frame::empty(Form::ExportDatabase)
             });
         }
         if has_non_literal_target(w) {
             return Some(Frame {
                 writes_file: true,
+                export_database,
                 ..Frame::empty(Form::ExportDatabase)
             });
         }
@@ -1250,44 +1260,53 @@ fn export(w: &mut Words) -> Option<Frame> {
 
 /// `EXPLAIN [(options)] [ANALYZE|ANALYSE] <stmt>`. Plain `EXPLAIN` plans without running
 /// side effects; `EXPLAIN ANALYZE` executes the inner statement and carries its effects.
+/// Consumes any chain of `EXPLAIN` prefixes iteratively so repeated prefixes cannot
+/// overflow the stack.
 fn explain(w: &mut Words) -> Option<Frame> {
-    let mut analyze = false;
-    if w.is(0, "(") {
-        let from = w.at + 1;
-        w.group();
-        if w.tokens
-            .get(w.at.saturating_sub(1))
-            .is_none_or(|t| t.word != ")")
-            || w.at.saturating_sub(1) < from
-        {
-            return None;
-        }
-        let inside = &w.tokens[from..w.at - 1];
-        for item in items(inside) {
-            if let Some(first) = item.first()
-                && (first.word.eq_ignore_ascii_case("analyze")
-                    || first.word.eq_ignore_ascii_case("analyse"))
+    let mut all_analyze = true;
+    loop {
+        let mut analyze = false;
+        if w.is(0, "(") {
+            let from = w.at + 1;
+            w.group();
+            if w.tokens
+                .get(w.at.saturating_sub(1))
+                .is_none_or(|t| t.word != ")")
+                || w.at.saturating_sub(1) < from
             {
-                let off = item.get(1).is_some_and(|v| {
-                    matches!(
-                        v.word.to_ascii_lowercase().as_str(),
-                        "false" | "0" | "'false'" | "'0'" | "'f'" | "'no'" | "'n'"
-                    )
-                });
-                if !off {
-                    analyze = true;
+                return None;
+            }
+            let inside = &w.tokens[from..w.at - 1];
+            for item in items(inside) {
+                if let Some(first) = item.first()
+                    && (first.word.eq_ignore_ascii_case("analyze")
+                        || first.word.eq_ignore_ascii_case("analyse"))
+                {
+                    let off = item.get(1).is_some_and(|v| {
+                        matches!(
+                            v.word.to_ascii_lowercase().as_str(),
+                            "false" | "0" | "'false'" | "'0'" | "'f'" | "'no'" | "'n'"
+                        )
+                    });
+                    if !off {
+                        analyze = true;
+                    }
                 }
             }
         }
-    }
-    if w.eat("analyze") || w.eat("analyse") {
-        analyze = true;
-    }
-    if !analyze {
-        return Some(Frame {
-            explained: true,
-            ..Frame::session()
-        });
+        if w.eat("analyze") || w.eat("analyse") {
+            analyze = true;
+        }
+        all_analyze &= analyze;
+        if !all_analyze {
+            return Some(Frame {
+                explained: true,
+                ..Frame::session()
+            });
+        }
+        if !w.eat("explain") {
+            break;
+        }
     }
     w.word(0)?;
     let inner_at = w.at;
@@ -1680,16 +1699,15 @@ impl Words<'_> {
         }
     }
 
-    /// A single-quoted string, without its quotes.
+    /// A DuckDB string literal (`'...'`, `E'...'`, `N'...'`, `X'...'`, `B'...'`,
+    /// dollar-quoted `$$...$$`, and continued `'a'\n'b'` literals), decoded to its text.
     fn string(&mut self) -> Option<String> {
-        let value = match self.word(0) {
-            Some(word) if word.starts_with('\'') => word
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))?
-                .replace("''", "'"),
-            _ => return None,
-        };
-        self.at += 1;
+        let (value, next) = crate::duckdb_tokens::decode_string_literal(
+            self.text.as_bytes(),
+            self.tokens,
+            self.at,
+        )?;
+        self.at = next;
         Some(value)
     }
 
@@ -1758,6 +1776,7 @@ fn read_statement(
         session_only: frame.session_only,
         writes_file: frame.writes_file,
         file_destination: frame.file_destination,
+        export_database: frame.export_database,
     };
     match answer(tree) {
         Answer::Tree(tree) => {
@@ -1767,6 +1786,7 @@ fn read_statement(
             statement.or_replace = false;
             statement.writes_file = false;
             statement.file_destination = None;
+            statement.export_database = None;
             statement.reads.clear();
             statement.produces.clear();
             statement.destroys.clear();
@@ -1784,6 +1804,7 @@ fn read_statement(
             statement.or_replace = false;
             statement.writes_file = false;
             statement.file_destination = None;
+            statement.export_database = None;
             return Ok(statement);
         }
         Answer::Other(reason) => return Err(Refusal::Unreadable(reason)),

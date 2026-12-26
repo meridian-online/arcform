@@ -241,6 +241,17 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
             stale.insert(step.name.clone());
             continue;
         }
+        // A SQL step that exports the whole local database (`EXPORT DATABASE 'dir'`)
+        // reads every table without naming them individually, so incremental staleness
+        // cannot certify a skip when earlier tables may have changed.
+        if asset_graph
+            .steps
+            .get(&step.name)
+            .is_some_and(|sa| sa.reads_whole_database)
+        {
+            stale.insert(step.name.clone());
+            continue;
+        }
 
         // Config staleness (a `sql:` file's bytes, an `op:` step's `with:` block, a
         // `command:` step's own command line), local artifact staleness (do the bytes

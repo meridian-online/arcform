@@ -1144,6 +1144,7 @@ fn test_alter_table_rename_to_records_new_name() {
         session_only: false,
         writes_file: false,
         file_destination: None,
+        export_database: None,
     };
     let duckdb_out = duckdb_statement(&duckdb_stmt);
     assert_eq!(duckdb_out.creates, sqlparser_out.creates);
@@ -1181,6 +1182,7 @@ fn test_alter_table_rename_to_records_new_name() {
         session_only: false,
         writes_file: false,
         file_destination: None,
+        export_database: None,
     };
     let db_q = duckdb_statement(&db_q_stmt);
     assert_eq!(db_q.creates, sp_q.creates);
@@ -1221,6 +1223,7 @@ fn test_create_index_tracks_indexed_table_creators() {
         session_only: false,
         writes_file: false,
         file_destination: None,
+        export_database: None,
     };
     let db = duckdb_statement(&db_stmt);
     assert_eq!(db.tracks_creates, sp.tracks_creates);
@@ -1587,6 +1590,7 @@ fn test_columnar_readers_lift_file_pattern_and_remote_paths() {
                 session_only: false,
                 writes_file: false,
                 file_destination: None,
+                export_database: None,
             };
             let by_duckdb = duckdb_statement(&stmt);
             assert_eq!(
@@ -2926,6 +2930,7 @@ fn duckdbs_reading_keeps_a_connections_tables_apart_from_local_ones() {
         session_only: false,
         writes_file: false,
         file_destination: None,
+        export_database: None,
     };
     let assets = duckdb_statement_named(&statement, naming);
     assert_eq!(
@@ -3186,6 +3191,7 @@ fn a_passthrough_call_names_its_connection_by_position() {
         session_only: true,
         writes_file: false,
         file_destination: None,
+        export_database: None,
     };
     let inputs = |statement| duckdb_statement_named(&statement, naming).inputs;
     assert_eq!(
