@@ -651,6 +651,11 @@ impl Session {
             {
                 let mut state = cancel_state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.queued_cancels.remove(&id) || cancelled.load(Ordering::SeqCst) {
+                    // Clear any armed opening deadline (for example from a reconnect just
+                    // completed) so the next request on this handle gets a fresh clock.
+                    if let Some(remote) = self.remotes.get(&target) {
+                        remote.clear_first_deadline();
+                    }
                     return Err(cancelled_error());
                 }
                 state.running = Some(RunningCancel {
@@ -695,6 +700,11 @@ impl Session {
                         request.timeout_seconds(),
                         app_name,
                     )?;
+                    if cancelled.load(Ordering::SeqCst) {
+                        fresh.clear_first_deadline();
+                        self.remotes.insert(target.clone(), fresh);
+                        return Err(cancelled_error());
+                    }
                     self.remotes.insert(target.clone(), fresh);
                 }
                 Err(err) => return Err(err),

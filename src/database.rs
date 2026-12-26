@@ -124,6 +124,17 @@ fn port_tried(kind: Kind, own: Option<u16>, set: Option<&str>) -> Option<u16> {
 /// through a socket file. The port tried is the one the client will use, which without a
 /// `port:` is `PGPORT` or `MYSQL_TCP_PORT` where arc's own environment sets it.
 fn answers(kind: Kind, connection: &Connection, seconds: u64) -> Result<(), DatabaseError> {
+    // A limit of no seconds still gets a second to try in.
+    let deadline = Instant::now() + Duration::from_secs(seconds.max(1));
+    answers_until(kind, connection, deadline)
+}
+
+/// Same as [`answers`], bounded by an explicit `deadline`.
+fn answers_until(
+    kind: Kind,
+    connection: &Connection,
+    deadline: Instant,
+) -> Result<(), DatabaseError> {
     use std::net::{TcpStream, ToSocketAddrs};
 
     let Some(host) = connection.host.as_deref().filter(|h| !h.starts_with('/')) else {
@@ -144,8 +155,6 @@ fn answers(kind: Kind, connection: &Connection, seconds: u64) -> Result<(), Data
             format!("nothing answered at {host}:{port}: {why}"),
         )
     };
-    // A limit of no seconds still gets a second to try in.
-    let deadline = Instant::now() + Duration::from_secs(seconds.max(1));
     // A lookup has no limit of its own, so it is waited for on another thread.
     let (found, lookup) = mpsc::channel();
     let name = (host.to_string(), port);
@@ -877,21 +886,20 @@ pub(super) fn query_duckdb_many(
         )
     })?;
 
+    let time_stopped = || Sample {
+        files: Vec::new(),
+        method: "duckdb".to_string(),
+        stopped_by: Some(Limit::Time),
+    };
     let env = req.secrets.connection_env_map();
     let mut all_secrets = Vec::new();
     for (name, connection) in req.connections {
         if clock.is_cancelled() {
             return Err(cancelled_error());
         }
-        let Some(left) = clock.left() else {
-            return Ok(Sample {
-                files: Vec::new(),
-                method: "duckdb".to_string(),
-                stopped_by: Some(Limit::Time),
-            });
-        };
-        let remaining_secs = left.as_secs().max(1);
-        let remaining_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1);
+        if clock.left().is_none() {
+            return Ok(time_stopped());
+        }
         let kind = match connection.r#type {
             ConnectionType::Postgres => Kind::Postgres,
             ConnectionType::Mysql => Kind::Mysql,
@@ -916,14 +924,24 @@ pub(super) fn query_duckdb_many(
             }
         }
         let mut prepared = connection.clone();
+        answers_until(kind, &prepared, clock.deadline).map_err(|e| map_cancel(&clock, e))?;
+        if clock.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        let Some(left_after_probe) = clock.left() else {
+            return Ok(time_stopped());
+        };
+        let remaining_ms = u64::try_from(left_after_probe.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let connect_secs = remaining_ms.div_ceil(1_000).clamp(1, CONNECT_TIMEOUT);
         if kind == Kind::Postgres {
             prepared
                 .options
                 .entry("connect_timeout".to_string())
-                .or_insert_with(|| remaining_secs.clamp(1, CONNECT_TIMEOUT).to_string());
+                .or_insert_with(|| connect_secs.to_string());
         }
-        answers(kind, &prepared, remaining_secs).map_err(|e| map_cancel(&clock, e))?;
-        let attached_secrets = crate::inspect::attach_one_read_only(
+        let attached_secrets = match crate::inspect::attach_one_read_only(
             &conn,
             name,
             &prepared,
@@ -933,20 +951,31 @@ pub(super) fn query_duckdb_many(
                 statement_timeout_ms: Some(remaining_ms),
                 application_name: req.application_name,
             },
-        )
-        .map_err(|reason| {
-            map_cancel(
-                &clock,
-                DatabaseError::new(
-                    classify(&reason),
-                    format!("arc could not open connection '{name}': {reason}"),
-                ),
-            )
-        })?;
+        ) {
+            Ok(secrets) => secrets,
+            Err(reason) => {
+                let err = map_cancel(
+                    &clock,
+                    DatabaseError::new(
+                        classify(&reason),
+                        format!("arc could not open connection '{name}': {reason}"),
+                    ),
+                );
+                if err.code == DatabaseErrorCode::TimeLimit {
+                    return Ok(time_stopped());
+                }
+                return Err(err);
+            }
+        };
         all_secrets.extend(attached_secrets);
-        if kind == Kind::Mysql {
-            conn.execute_batch(read_as_held(Kind::Mysql))
-                .map_err(|e| map_cancel(&clock, failed(&e.to_string(), &all_secrets)))?;
+        if kind == Kind::Mysql
+            && let Err(e) = conn.execute_batch(read_as_held(Kind::Mysql))
+        {
+            let err = map_cancel(&clock, failed(&e.to_string(), &all_secrets));
+            if err.code == DatabaseErrorCode::TimeLimit {
+                return Ok(time_stopped());
+            }
+            return Err(err);
         }
     }
     let _proto_guard = match req.protocol {
