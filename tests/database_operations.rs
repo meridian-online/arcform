@@ -372,7 +372,8 @@ fn query_in_database_records_connection_on_the_step() {
     assert_eq!(read_json["arguments"]["connection"], "shop_db");
     assert_eq!(read_json["arguments"]["query"], query);
 
-    // `arc operation update` updates the connection in arcform.yaml as well as the query.
+    // `arc operation update` updates the connection in arcform.yaml as well as the query,
+    // and includes `"connection"` in its `--json` output.
     let updated = p.arc(&[
         "operation",
         "update",
@@ -382,8 +383,10 @@ fn query_in_database_records_connection_on_the_step() {
         "connection=archive_db",
         "--arg",
         "query=SELECT id FROM orders",
+        "--json",
     ]);
-    ok(&updated, "operation update query-in-database");
+    let updated_json: Value = serde_json::from_str(&ok(&updated, "operation update")).unwrap();
+    assert_eq!(updated_json["connection"], "archive_db");
     let manifest_after = Manifest::load(&p.dir).unwrap();
     assert_eq!(
         manifest_after.top_level_steps()[0].connection.as_deref(),
@@ -393,6 +396,114 @@ fn query_in_database_records_connection_on_the_step() {
     assert!(
         model_after.ends_with("SELECT id FROM orders\n"),
         "{model_after}"
+    );
+
+    // Switching from query-in-database to read-table clears `connection:` from arcform.yaml
+    // and omits `"connection"` from `--json`.
+    let to_read = p.arc(&[
+        "operation",
+        "update",
+        "--step",
+        "big_orders",
+        "--operation",
+        "read-table",
+        "--arg",
+        "connection=shop_db",
+        "--arg",
+        "table=main.orders",
+        "--json",
+    ]);
+    let to_read_json: Value =
+        serde_json::from_str(&ok(&to_read, "operation update to read-table")).unwrap();
+    assert!(
+        to_read_json.get("connection").is_none(),
+        "read-table update must omit connection: {to_read_json}"
+    );
+    let manifest_read = Manifest::load(&p.dir).unwrap();
+    assert_eq!(manifest_read.top_level_steps()[0].connection, None);
+
+    // Switching back from read-table to query-in-database adds `connection:` back.
+    let to_query = p.arc(&[
+        "operation",
+        "update",
+        "--step",
+        "big_orders",
+        "--operation",
+        "query-in-database",
+        "--arg",
+        "connection=shop_db",
+        "--arg",
+        "query=SELECT id FROM orders",
+        "--json",
+    ]);
+    let to_query_json: Value =
+        serde_json::from_str(&ok(&to_query, "operation update to query-in-database")).unwrap();
+    assert_eq!(to_query_json["connection"], "shop_db");
+    let manifest_query = Manifest::load(&p.dir).unwrap();
+    assert_eq!(
+        manifest_query.top_level_steps()[0].connection.as_deref(),
+        Some("shop_db")
+    );
+
+    // Updating a step with an undeclared connection is refused without touching disk.
+    let before_bad_update = p.snapshot();
+    let bad_update = p.arc(&[
+        "operation",
+        "update",
+        "--step",
+        "big_orders",
+        "--arg",
+        "connection=missing_db",
+    ]);
+    let bad_msg = fail(&bad_update, "operation update undeclared connection");
+    assert!(bad_msg.contains("missing_db"), "{bad_msg}");
+    assert!(bad_msg.contains("shop_db"), "{bad_msg}");
+    assert!(bad_msg.contains("archive_db"), "{bad_msg}");
+    assert_eq!(p.snapshot(), before_bad_update);
+
+    // Updating a non-query-in-database step that carries `connection:` in arcform.yaml
+    // to `read-table` clears that stale `connection:` key.
+    ok(
+        &p.arc(&[
+            "operation",
+            "record",
+            "read-file",
+            "--name",
+            "from_file",
+            "--arg",
+            "path=data/orders.csv",
+        ]),
+        "record read-file",
+    );
+    let yaml_with_conn = p.read("arcform.yaml").replace(
+        "  - name: from_file\n    sql: models/02_from_file.sql\n",
+        "  - name: from_file\n    sql: models/02_from_file.sql\n    connection: shop_db\n",
+    );
+    std::fs::write(p.dir.join("arcform.yaml"), yaml_with_conn).unwrap();
+    assert_eq!(
+        Manifest::load(&p.dir).unwrap().top_level_steps()[1]
+            .connection
+            .as_deref(),
+        Some("shop_db")
+    );
+    ok(
+        &p.arc(&[
+            "operation",
+            "update",
+            "--step",
+            "from_file",
+            "--operation",
+            "read-table",
+            "--arg",
+            "connection=shop_db",
+            "--arg",
+            "table=main.orders",
+        ]),
+        "update non-query-in-database step with connection to read-table",
+    );
+    assert_eq!(
+        Manifest::load(&p.dir).unwrap().top_level_steps()[1].connection,
+        None
     );
 }
 
@@ -408,7 +519,10 @@ fn query_in_database_refuses_a_write() {
         "UPDATE orders SET amount = 0",
         "DROP TABLE orders",
         "SELECT 1; SELECT 2",
+        "SELECT 1 /*! ; DELETE FROM orders */",
         "SELECT * INTO new_orders FROM orders",
+        "CREATE TABLE other_table AS SELECT 1 AS n",
+        "\u{feff}SELECT 1",
         "   ",
     ] {
         let out = p.arc(&[
@@ -453,6 +567,50 @@ fn query_in_database_refuses_a_write() {
     }
 
     assert_eq!(p.snapshot(), before, "refused writes left files behind");
+
+    // Dialect-specific check: a query valid in DuckDB (`SELECT * EXCLUDE (id)`)
+    // passes offline `operation_model` but is refused when recorded against a
+    // `type: postgres` connection.
+    let duckdb_only = "SELECT * EXCLUDE (id) FROM orders";
+    let mut args = Map::new();
+    args.insert("connection".to_string(), json!("pg_db"));
+    args.insert("query".to_string(), json!(duckdb_only));
+    let empty = Map::new();
+    assert!(
+        operation_model(&OperationRequest {
+            long_name: "query-in-database",
+            on: None,
+            reads: &empty,
+            name: "duckdb_only",
+            arguments: &args,
+            description: None,
+            stage: None,
+            group: None,
+            tags: &[],
+            secrets: &[],
+            connection: None,
+        })
+        .is_ok(),
+        "DuckDB-valid query passes offline operation_model"
+    );
+    let pg_out = p.arc(&[
+        "operation",
+        "record",
+        "query-in-database",
+        "--name",
+        "duckdb_only",
+        "--arg",
+        "connection=pg_db",
+        "--arg",
+        &format!("query={duckdb_only}"),
+    ]);
+    let pg_msg = fail(&pg_out, "DuckDB-only query on postgres connection");
+    assert!(pg_msg.contains("postgres"), "{pg_msg}");
+    assert_eq!(
+        p.snapshot(),
+        before,
+        "refused dialect mismatch left files behind"
+    );
 }
 
 #[test]

@@ -3087,13 +3087,16 @@ pub(crate) struct OperationUpdated {
     pub(crate) extensions: Vec<String>,
     /// Resulting top-level secrets declared on the step.
     pub(crate) secrets: Vec<String>,
+    /// Resulting `connection:` declared on the step, or `None` for a DuckDB SQL step.
+    pub(crate) connection: Option<String>,
     /// True if the SQL file or `arcform.yaml` changed on disk.
     pub(crate) changed: bool,
 }
 
 impl OperationUpdated {
     /// Structured JSON representation shared by `arc operation update --json`
-    /// and `arc mcp`'s `operation_update`. Omits `extensions` and `secrets` when empty.
+    /// and `arc mcp`'s `operation_update`. Omits `extensions`, `secrets` and
+    /// `connection` when absent or empty.
     pub(crate) fn to_json(&self, step: &str) -> serde_json::Value {
         let mut out = serde_json::json!({
             "step": step,
@@ -3107,6 +3110,9 @@ impl OperationUpdated {
         }
         if !self.secrets.is_empty() {
             out["secrets"] = serde_json::json!(self.secrets);
+        }
+        if let Some(connection) = &self.connection {
+            out["connection"] = serde_json::json!(connection);
         }
         out
     }
@@ -3429,7 +3435,9 @@ fn update_operation_with_catalogue(
                 },
             )
         }
-        None if prev_op_conn.is_some() && existing.connection.is_some() => {
+        None if (prev_op_conn.is_some() || op.long_name == database_ops::READ_TABLE)
+            && existing.connection.is_some() =>
+        {
             (None, crate::edit::StepDescriptionEdit::Clear)
         }
         None => (
@@ -3501,6 +3509,7 @@ fn update_operation_with_catalogue(
         notes,
         extensions: synced_extensions,
         secrets: synced_secrets,
+        connection: expected_connection.map(str::to_string),
         changed: sql_changed || manifest_changed,
     })
 }

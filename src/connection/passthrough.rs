@@ -59,6 +59,27 @@ pub(crate) fn extract_passthrough_query(
     step_name: &str,
     conn_type: ConnectionType,
 ) -> Result<PassthroughQuery> {
+    extract_passthrough_inner(sql, step_name, conn_type, true)
+}
+
+/// Like [`extract_passthrough_query`], but admits only a single read-only query
+/// (`SELECT` or `WITH ... SELECT`) and refuses `CREATE TABLE ... AS SELECT`, so
+/// an operation whose step writes `STEP_TABLE` (`query-in-database`) always
+/// lands its rows under `step_name`.
+pub(crate) fn extract_passthrough_select(
+    sql: &str,
+    step_name: &str,
+    conn_type: ConnectionType,
+) -> Result<PassthroughQuery> {
+    extract_passthrough_inner(sql, step_name, conn_type, false)
+}
+
+fn extract_passthrough_inner(
+    sql: &str,
+    step_name: &str,
+    conn_type: ConnectionType,
+    allow_create_table: bool,
+) -> Result<PassthroughQuery> {
     let sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
     let dialect = dialect_for_engine(conn_type.passthrough_dialect());
     let unreadable = |e: &dyn std::fmt::Display| {
@@ -121,6 +142,11 @@ pub(crate) fn extract_passthrough_query(
                 remote_sql: slice.to_string(),
             })
         }
+        Statement::CreateTable(_) if !allow_create_table => Err(refuse(
+            step_name,
+            "is a CREATE TABLE statement; give only the SELECT or WITH ... SELECT query, \
+             and arc lands its result under the step's name",
+        )),
         Statement::CreateTable(ct) => {
             let Some(query) = &ct.query else {
                 return Err(refuse(

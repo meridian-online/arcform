@@ -146,7 +146,7 @@ pub(super) fn validate_against_manifest(
             .get("query")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        crate::connection::extract_passthrough_query(query, step_name, conn.r#type)?;
+        crate::connection::extract_passthrough_select(query, step_name, conn.r#type)?;
     }
     Ok(())
 }
@@ -282,6 +282,12 @@ fn query_in_database_checks(arguments: &serde_json::Map<String, serde_json::Valu
         .get("query")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
+    if query.starts_with('\u{feff}') {
+        return Err(refused(format!(
+            "the argument `query` of `{QUERY_IN_DATABASE}` starts with a UTF-8 byte-order mark \
+             (BOM); remove the leading BOM"
+        )));
+    }
     if query.trim().is_empty() {
         return Err(refused(format!(
             "the argument `query` of `{QUERY_IN_DATABASE}` is empty or blank"
@@ -294,11 +300,14 @@ fn query_in_database_checks(arguments: &serde_json::Map<String, serde_json::Valu
     }
 
     // Without a Protocol manifest (e.g. `operation_model`), the connection's
-    // dialect is unknown. Check with `extract_passthrough_query` across the
-    // dialects arc runs: a valid read-only query in any supported dialect passes
-    // here (and `record_operation` / `update_operation` re-checks it in the
-    // declared connection's exact dialect), while writes, multi-statement
-    // scripts, and unparseable text fail every dialect.
+    // dialect is unknown. Check with `extract_passthrough_select` across every
+    // dialect arc runs without short-circuiting: any non-parse, non-empty
+    // refusal (writes, CREATE TABLE, multi-statement scripts, SELECT ... INTO,
+    // or unplaceable version-hint cuts) fails immediately even if another
+    // dialect treats the syntax as a comment. A query passes offline only when
+    // at least one dialect accepts it and none raises such a refusal, and
+    // `record_operation` / `update_operation` re-checks it in the declared
+    // connection's exact dialect.
     const DIALECTS: [ConnectionType; 7] = [
         ConnectionType::Athena,
         ConnectionType::Duckdb,
@@ -308,14 +317,17 @@ fn query_in_database_checks(arguments: &serde_json::Map<String, serde_json::Valu
         ConnectionType::Snowflake,
         ConnectionType::Redshift,
     ];
+    let mut any_ok = false;
     let mut first_err = None;
     let mut semantic_err = None;
     for kind in DIALECTS {
-        match crate::connection::extract_passthrough_query(query, QUERY_IN_DATABASE, kind) {
-            Ok(_) => return Ok(()),
+        match crate::connection::extract_passthrough_select(query, QUERY_IN_DATABASE, kind) {
+            Ok(_) => any_ok = true,
             Err(err) => {
                 let msg = err.to_string();
-                if semantic_err.is_none() && !msg.contains("could not be read as") {
+                let is_parse_or_empty =
+                    msg.contains("could not be read as") || msg.contains("holds no statement");
+                if !is_parse_or_empty && semantic_err.is_none() {
                     semantic_err = Some(err);
                 } else if first_err.is_none() {
                     first_err = Some(err);
@@ -323,9 +335,14 @@ fn query_in_database_checks(arguments: &serde_json::Map<String, serde_json::Valu
             }
         }
     }
-    Err(semantic_err
-        .or(first_err)
-        .expect("DIALECTS is non-empty and every dialect returned Err"))
+    if let Some(err) = semantic_err {
+        return Err(err);
+    }
+    if any_ok {
+        Ok(())
+    } else {
+        Err(first_err.expect("DIALECTS is non-empty and every dialect returned Err"))
+    }
 }
 
 fn query_in_database_sql(recording: &Recording) -> String {
