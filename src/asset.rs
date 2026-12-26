@@ -271,6 +271,43 @@ impl AssetGraph {
         graph
     }
 
+    /// Return a clone of this graph with connection reads for `step_name` updated to match
+    /// its runtime `needs` (adding newly needed local database files and dropping stale
+    /// connection reads from a rewritten SQL file unless explicitly declared in `depends_on:`).
+    pub(crate) fn with_step_local_connection_reads(
+        &self,
+        manifest: &Manifest,
+        step_name: &str,
+        needs: &crate::connection::Needs,
+    ) -> Self {
+        let single = HashMap::from([(step_name.to_string(), needs.clone())]);
+        let mut graph = self.with_local_connection_reads(manifest, &single);
+        if let Some(step_assets) = graph.steps.get_mut(step_name) {
+            let declared_depends: BTreeSet<String> = manifest
+                .top_level_steps()
+                .iter()
+                .find(|s| s.name == step_name)
+                .into_iter()
+                .flat_map(|s| s.depends_on.iter())
+                .map(|d| crate::manifest::normalize_declared_path(d).to_lowercase())
+                .collect();
+            let unused: Vec<_> = connection_catalog(manifest)
+                .into_iter()
+                .filter(|(alias, _)| !needs.includes(alias))
+                .collect();
+            step_assets.reads.retain(|name| {
+                declared_depends.contains(name)
+                    || !unused.iter().any(|(alias, target)| {
+                        name.strip_prefix(alias.as_str())
+                            .is_some_and(|rest| rest.starts_with('.') || rest.starts_with(':'))
+                            || matches!(target, ConnectionAssetTarget::LocalFile(path)
+                                if path.to_lowercase() == *name)
+                    })
+            });
+        }
+        graph
+    }
+
     /// Add local file-backed connections discovered through connection planning (for example
     /// via a stored view or macro) to each step's `reads` so artifact hashing, upstream
     /// input tracking, and downstream staleness treat them identically to direct table reads.

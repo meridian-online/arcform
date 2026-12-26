@@ -663,7 +663,7 @@ fn without_an_environment_a_precondition_leaves_a_step_undecided_unless_it_is_st
     }
 
     let no_strip = std::collections::BTreeSet::new();
-    let staleness = compute_staleness(&StalenessInputs {
+    let staleness = compute_staleness(&mut StalenessInputs {
         protocol: ProtocolAssets {
             manifest: &manifest,
             dir: dir.path(),
@@ -679,6 +679,7 @@ fn without_an_environment_a_precondition_leaves_a_step_undecided_unless_it_is_st
         resolved_params: &HashMap::new(),
         packs: &PackPlan::default(),
         step_needs: None,
+        external_cache: None,
     })
     .unwrap();
     let sorted = |set: &std::collections::HashSet<String>| {
@@ -705,7 +706,7 @@ fn project_is_stale(dir: &Path, state: &MockStateBackend) -> bool {
     let all_produced = all_produced_assets(&asset_graph);
     let env = HashMap::new();
     let no_strip = std::collections::BTreeSet::new();
-    compute_staleness(&StalenessInputs {
+    compute_staleness(&mut StalenessInputs {
         protocol: ProtocolAssets {
             manifest: &manifest,
             dir,
@@ -721,6 +722,7 @@ fn project_is_stale(dir: &Path, state: &MockStateBackend) -> bool {
         resolved_params: &env,
         packs: &PackPlan::default(),
         step_needs: None,
+        external_cache: None,
     })
     .unwrap()
     .stale

@@ -15,6 +15,7 @@ pub(super) struct StepRun<'a> {
     pub(super) local_catalog: &'a str,
     pub(super) engine: &'a dyn Engine,
     pub(super) state: &'a dyn StateBackend,
+    pub(super) base_asset_graph: &'a AssetGraph,
     pub(super) asset_graph: &'a AssetGraph,
     pub(super) all_produced: &'a std::collections::HashSet<String>,
     pub(super) staleness: &'a Staleness,
@@ -77,6 +78,22 @@ pub(super) fn run_status(err: &Error) -> &'static str {
 }
 
 impl StepRun<'_> {
+    /// Whether `step`'s live connection needs (from its current SQL file and the
+    /// session's live view/macro definitions after `on_init` and executed steps) differ
+    /// from the planned needs certified during pre-run staleness.
+    fn live_needs_stale(&self, step: &crate::manifest::Step) -> Result<bool> {
+        let Some(sql_file) = step.sql_file() else {
+            return Ok(false);
+        };
+        let Some(planned_needs) = self.step_needs.get(&step.name) else {
+            return Ok(false);
+        };
+        let live_needs =
+            self.session
+                .needs_for_step(self.manifest, step, &self.dir.join(sql_file))?;
+        Ok(live_needs != *planned_needs)
+    }
+
     /// Runs `step`, or skips it when it is fresh, and records its state row, stream line,
     /// printed line and outcome. Never calls `state.finish_run`: the caller does, once,
     /// because a step that fails does not always end the run.
@@ -106,7 +123,11 @@ impl StepRun<'_> {
                 is_stale = false;
                 skip_reason = Some(*reason);
             }
-            (is_stale, skip_reason)
+            if is_stale || self.live_needs_stale(step)? {
+                (true, None)
+            } else {
+                (false, skip_reason)
+            }
         };
 
         if !is_stale {
@@ -201,7 +222,7 @@ impl StepRun<'_> {
         }
 
         // Compute the SQL hash for this step (for state recording).
-        let sql_hash = if let Some(sql) = step.sql_file() {
+        let (mut sql_hash, sql_content) = if let Some(sql) = step.sql_file() {
             let sql_path = self.dir.join(sql);
             let sql_err = if !sql_path.exists() {
                 Err(Error::SqlFileNotFound {
@@ -253,25 +274,29 @@ impl StepRun<'_> {
                     return Err(err);
                 }
             };
-            sql_config_hash_with_needs(
+            let hash = sql_config_hash_with_needs(
                 self.manifest,
                 step,
                 &content,
                 self.asset_graph.steps.get(&step.name),
                 self.descriptors,
                 self.step_needs.get(&step.name),
-            )
+            );
+            (hash, Some(content))
         } else if step.op.is_some() {
-            self.staleness
-                .op_config_hashes
-                .get(&step.name)
-                .cloned()
-                .unwrap_or_else(|| op_config_hash(step, self.effective_source_dir))
-                .unwrap_or_default()
+            (
+                self.staleness
+                    .op_config_hashes
+                    .get(&step.name)
+                    .cloned()
+                    .unwrap_or_else(|| op_config_hash(step, self.effective_source_dir))
+                    .unwrap_or_default(),
+                None,
+            )
         } else if step.command.is_some() {
-            command_config_hash(step)
+            (command_config_hash(step), None)
         } else {
-            String::new()
+            (String::new(), None)
         };
 
         // Whether this exact SQL step has previously succeeded in `_arcform_state`
@@ -304,6 +329,9 @@ impl StepRun<'_> {
         let mut check_section: Option<contract::CheckSection> = None;
         // What a measure step measured, for the record and for the checks after it.
         let mut measured: IndexMap<String, Option<f64>> = IndexMap::new();
+        // Live connection needs actually attached by a regular SQL step when it ran, so
+        // generated/rewritten SQL files and view-redirected steps record accurate hashes.
+        let mut executed_needs: Option<crate::connection::Needs> = None;
 
         // Wall-clock timer for this step — spans every attempt and its backoff sleep,
         // captured into the contract as `duration_sec` (per-step timing, replacing the
@@ -514,6 +542,7 @@ impl StepRun<'_> {
                         self.session,
                         self.extensions,
                     )?;
+                    executed_needs = step_session.needs.clone();
                     let sql_run = SqlRun {
                         engine: self.engine,
                         db_path: self.db_path,
@@ -672,6 +701,30 @@ impl StepRun<'_> {
                     {
                         self.session.record_sql(&sql_text);
                     }
+                    let runtime_graph = executed_needs
+                        .as_ref()
+                        .filter(|actual| self.step_needs.get(&step.name) != Some(*actual))
+                        .map(|actual| {
+                            self.base_asset_graph.with_step_local_connection_reads(
+                                self.manifest,
+                                &step.name,
+                                actual,
+                            )
+                        });
+                    let record_graph = runtime_graph.as_ref().unwrap_or(self.asset_graph);
+                    if let (Some(content), Some(actual)) =
+                        (sql_content.as_deref(), executed_needs.as_ref())
+                        && runtime_graph.is_some()
+                    {
+                        sql_hash = sql_config_hash_with_needs(
+                            self.manifest,
+                            step,
+                            content,
+                            record_graph.steps.get(&step.name),
+                            self.descriptors,
+                            Some(actual),
+                        );
+                    }
                     if let Some(ref mut cr) = output.child_run {
                         for check in &mut cr.flagged_checks {
                             self.scrubber.scrub_check_section(check);
@@ -704,7 +757,7 @@ impl StepRun<'_> {
                         let hash = produced_artifact_hash(
                             step,
                             self.dir,
-                            self.asset_graph,
+                            record_graph,
                             self.all_produced,
                             unreadable,
                         );
@@ -724,8 +777,7 @@ impl StepRun<'_> {
                         if (hash.is_none() || unreadable == Unreadable::LeavesTheNameOut)
                             && !always_runs(step)
                         {
-                            let missing =
-                                missing_declared_produces(step, self.dir, self.asset_graph);
+                            let missing = missing_declared_produces(step, self.dir, record_graph);
                             if !missing.is_empty() {
                                 let consequence = match unreadable {
                                     Unreadable::WithholdsTheHash => {
@@ -803,7 +855,7 @@ impl StepRun<'_> {
                             self.manifest.top_level_steps(),
                             self.dir,
                             self.state,
-                            self.asset_graph,
+                            record_graph,
                             self.all_produced,
                         )?
                         .map(|inputs| inputs.to_row())

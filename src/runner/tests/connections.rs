@@ -1520,3 +1520,698 @@ fn connection_descriptors_follow_secret_resolver_precedence() {
         );
     }
 }
+
+// `preflight_assets` refuses unknown `--read-only` names and applies valid `--read-only`
+// overrides before checking staleness so a step whose connection mode changes makes its
+// downstream asset-pack step due.
+#[test]
+fn preflight_assets_applies_and_validates_read_only_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: ro_preflight\ndb: local.duckdb\n\
+         packs:\n  clip-vit-b32:\n    rev: \"2024-10\"\n    \
+         sha256: \"bd47c04fd099228725cc6de90e40f0a1a9e574cd1917f98eb6181eb19fa1ae02\"\n\
+         connections:\n  up:\n    type: sqlite\n    \
+         path: data/up.sqlite\n    read_only: false\n\
+         steps:\n  - name: load\n    sql: load.sql\n  \
+         - name: embed\n    op: image_embed@1\n    with:\n      input: staged\n      \
+         output: embedded\n      column: path\n",
+        &[
+            ("load.sql", "CREATE TABLE staged AS SELECT * FROM up.t;\n"),
+            ("data/up.sqlite", "v1"),
+        ],
+    );
+
+    // Unknown connection name is refused identically to `arc run --read-only`.
+    let err = preflight_assets(dir.path(), false, &[], None, &["nope".to_string()]).unwrap_err();
+    assert!(
+        err.to_string().contains("--read-only 'nope'"),
+        "expected unknown --read-only refusal, got: {err}"
+    );
+
+    // Record both steps as fresh under the manifest's `read_only: false`.
+    let m = Manifest::load(dir.path()).unwrap();
+    let backend = crate::state::DuckDbStateBackend::for_protocol(&m, dir.path()).unwrap();
+    backend.init().unwrap();
+    let built = AssetGraph::build_with_sql(&m, dir.path(), None);
+    let descriptors = connection_descriptors(&m, dir.path(), None);
+    let mut needs_up = crate::connection::Needs::none();
+    needs_up.insert("up");
+    let step_needs = HashMap::from([("load".to_string(), needs_up.clone())]);
+    let enriched = built.graph.with_local_connection_reads(&m, &step_needs);
+    let all_produced = all_produced_assets(&enriched);
+    let load_step = &m.top_level_steps()[0];
+    let embed_step = &m.top_level_steps()[1];
+    let load_sql_hash = sql_config_hash_with_needs(
+        &m,
+        load_step,
+        b"CREATE TABLE staged AS SELECT * FROM up.t;\n",
+        enriched.steps.get("load"),
+        &descriptors,
+        Some(&needs_up),
+    );
+    let load_art_hash = produced_artifact_hash(
+        load_step,
+        dir.path(),
+        &enriched,
+        &all_produced,
+        Unreadable::WithholdsTheHash,
+    )
+    .unwrap();
+    backend
+        .record_step(
+            "load",
+            crate::state::RanWith {
+                sql_hash: &load_sql_hash,
+                artifact_hash: &load_art_hash,
+                pack_hash: "",
+                param_hash: "",
+                remote_state: "",
+                input_hash: "",
+            },
+            crate::state::StepStatus::Success,
+        )
+        .unwrap();
+    let embed_cfg_hash = op_config_hash(embed_step, dir.path()).unwrap();
+    let embed_art_hash = produced_artifact_hash(
+        embed_step,
+        dir.path(),
+        &enriched,
+        &all_produced,
+        Unreadable::WithholdsTheHash,
+    )
+    .unwrap();
+    let embed_pack_hash =
+        "clip-vit-b32@bd47c04fd099228725cc6de90e40f0a1a9e574cd1917f98eb6181eb19fa1ae02";
+    backend
+        .record_step(
+            "embed",
+            crate::state::RanWith {
+                sql_hash: &embed_cfg_hash,
+                artifact_hash: &embed_art_hash,
+                pack_hash: embed_pack_hash,
+                param_hash: "",
+                remote_state: "",
+                input_hash: "",
+            },
+            crate::state::StepStatus::Success,
+        )
+        .unwrap();
+    drop(backend);
+
+    let count_packs = |r: &crate::local_assets::run_plan::PreflightReport| {
+        r.satisfied.len()
+            + r.auto_download.len()
+            + r.confirm_required.len()
+            + r.corrupt.len()
+            + r.unknown_pins.len()
+    };
+
+    // Without `--read-only`, both steps are fresh so preflight reports zero needed packs.
+    let clean = preflight_assets(dir.path(), false, &[], None, &[]).unwrap();
+    assert_eq!(count_packs(&clean), 0, "{clean:?}");
+
+    // With `--read-only up`, `load`'s descriptor changes -> `load` and `embed` go stale
+    // -> preflight reports `clip-vit-b32`.
+    let ro = preflight_assets(dir.path(), false, &[], None, &["up".to_string()]).unwrap();
+    assert_eq!(count_packs(&ro), 1, "{ro:?}");
+}
+
+// Re-running graph validations on the reconciled asset graph catches step-order violations,
+// case collisions, and publish-before-error-check violations on local SQLite connections
+// discovered only through a stored view.
+#[test]
+fn reconciled_local_connection_reads_enforce_order_case_collisions_and_publish_before_check() {
+    let seed_view = |dir: &Path| {
+        let up_duck = dir.join("up.duckdb");
+        let conn = crate::scratch_duckdb::open(&dir.join("local.duckdb")).unwrap();
+        conn.execute_batch(&format!(
+            "ATTACH '{}' AS up; CREATE TABLE up.t AS SELECT 1 AS n;\n\
+             CREATE VIEW a AS SELECT * FROM up.t;",
+            up_duck.display()
+        ))
+        .unwrap();
+    };
+
+    // 1) Step ordering: `use_view` reads `data/up.sqlite` via stored view `a` before `make_up` produces it.
+    let order_dir = tempfile::tempdir().unwrap();
+    setup_project(
+        order_dir.path(),
+        "name: order_view\ndb: local.duckdb\nconnections:\n  up:\n    type: sqlite\n    \
+         path: data/up.sqlite\n\
+         steps:\n  - name: use_view\n    sql: use_view.sql\n  \
+         - name: make_up\n    command: echo make\n    produces: [data/up.sqlite]\n",
+        &[("use_view.sql", "SELECT * FROM a;"), ("data/up.sqlite", "")],
+    );
+    seed_view(order_dir.path());
+    let engine = MockEngine::new();
+    let err = run(order_dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+    assert!(
+        err.to_string().contains("use_view") && err.to_string().contains("make_up"),
+        "expected step-order refusal on reconciled local-connection read, got: {err}"
+    );
+    assert_eq!(sql_runs(&engine), 0, "{:?}", engine.calls.borrow());
+
+    // 2) Case collision: `depends_on: [DATA/UP.sqlite]` collides with `data/up.sqlite` from stored view `a`.
+    let case_dir = tempfile::tempdir().unwrap();
+    setup_project(
+        case_dir.path(),
+        "name: case_view\ndb: local.duckdb\nconnections:\n  up:\n    type: sqlite\n    \
+         path: data/up.sqlite\n\
+         steps:\n  - name: use_view\n    sql: use_view.sql\n    depends_on: [DATA/UP.sqlite]\n",
+        &[("use_view.sql", "SELECT * FROM a;"), ("data/up.sqlite", "")],
+    );
+    seed_view(case_dir.path());
+    let engine2 = MockEngine::new();
+    let err2 = run(case_dir.path(), &engine2, &MockStateBackend::new(), false).unwrap_err();
+    assert!(
+        err2.to_string().to_ascii_lowercase().contains("case"),
+        "expected case-collision refusal on reconciled local-connection read, got: {err2}"
+    );
+    assert_eq!(sql_runs(&engine2), 0, "{:?}", engine2.calls.borrow());
+
+    // 3) Publish before error check: remote-producing SQL step reads `data/up.sqlite` via `a`
+    // before an error check reading `data/up.sqlite`.
+    let pub_dir = tempfile::tempdir().unwrap();
+    setup_project(
+        pub_dir.path(),
+        "name: pub_view\ndb: local.duckdb\nconnections:\n  up:\n    type: sqlite\n    \
+         path: data/up.sqlite\n\
+         steps:\n  - name: pub_step\n    sql: pub_step.sql\n    produces: [s3://bucket/out.parquet]\n  \
+         - name: chk\n    check: chk.sql\n    risk: stale source\n    depends_on: [data/up.sqlite]\n",
+        &[
+            ("pub_step.sql", "SELECT * FROM a;"),
+            ("chk.sql", "SELECT 1;"),
+            ("data/up.sqlite", ""),
+        ],
+    );
+    seed_view(pub_dir.path());
+    let engine3 = MockEngine::new();
+    let err3 = run(pub_dir.path(), &engine3, &MockStateBackend::new(), false).unwrap_err();
+    assert!(
+        err3.to_string()
+            .contains("publishes before the error check"),
+        "expected publish-before-error-check refusal on reconciled graph, got: {err3}"
+    );
+    assert_eq!(sql_runs(&engine3), 0, "{:?}", engine3.calls.borrow());
+}
+
+// Multi-pass connection reconciliation caches command preconditions and remote freshness
+// probes so each executes at most once per step per run even when `on_init` forces a
+// second staleness pass.
+#[test]
+fn multi_pass_connection_reconciliation_caches_preconditions_and_remote_freshness() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let head_hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_thread = Arc::clone(&head_hits);
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(false).unwrap();
+        // Accept up to 2 connections in case caching ever regresses, with a short timeout
+        // on the second so the test finishes immediately when cached at 1.
+        for i in 0..2 {
+            if i == 1 {
+                let _ = listener.set_nonblocking(true);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            hits_for_thread.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("http://{addr}/data.csv");
+    setup_project(
+        dir.path(),
+        &format!(
+            "name: cache_passes\ndb: local.duckdb\nconnections:\n  up:\n    type: sqlite\n    \
+             path: data/up.sqlite\n  other:\n    type: sqlite\n    path: data/other.sqlite\n\
+             hooks:\n  on_init:\n    name: swap_v\n    sql: swap_v.sql\n\
+             steps:\n  - name: mk_view\n    sql: mk_view.sql\n  \
+             - name: use_view\n    sql: use_view.sql\n  \
+             - name: gate\n    command: echo gate\n    preconditions:\n      \
+               - command: \"echo hit >> prec_hits.txt\"\n  \
+             - name: remote_step\n    sql: remote_step.sql\n    depends_on: [\"{url}\"]\n"
+        ),
+        &[
+            ("swap_v.sql", "CREATE VIEW v (x) AS SELECT * FROM b;"),
+            ("mk_view.sql", "CREATE VIEW v AS SELECT * FROM a;"),
+            ("use_view.sql", "SELECT * FROM customers;"),
+            ("remote_step.sql", "SELECT 1;"),
+            ("data/up.sqlite", "v1"),
+            ("data/other.sqlite", "v1"),
+        ],
+    );
+    {
+        let up_duck = dir.path().join("up.duckdb");
+        let other_duck = dir.path().join("other.duckdb");
+        let conn = crate::scratch_duckdb::open(&dir.path().join("local.duckdb")).unwrap();
+        conn.execute_batch(&format!(
+            "ATTACH '{}' AS up; CREATE TABLE up.t AS SELECT 1 AS n;\n\
+             ATTACH '{}' AS other; CREATE TABLE other.t AS SELECT 2 AS n;\n\
+             CREATE VIEW a AS SELECT * FROM up.t;\n\
+             CREATE VIEW b AS SELECT * FROM other.t;\n\
+             CREATE VIEW v AS SELECT * FROM a;\n\
+             CREATE VIEW customers AS SELECT * FROM v;",
+            up_duck.display(),
+            other_duck.display()
+        ))
+        .unwrap();
+    }
+
+    let m = Manifest::load(dir.path()).unwrap();
+    let built = AssetGraph::build_with_sql(&m, dir.path(), None);
+    let desc = connection_descriptors(&m, dir.path(), None);
+    let mut needs_up = crate::connection::Needs::none();
+    needs_up.insert("up");
+    let map_up = HashMap::from([
+        ("mk_view".to_string(), needs_up.clone()),
+        ("use_view".to_string(), needs_up.clone()),
+    ]);
+    let enriched = built.graph.with_local_connection_reads(&m, &map_up);
+    let all_prod = all_produced_assets(&enriched);
+    let state = MockStateBackend::new();
+
+    for (idx, bytes) in [
+        (0usize, b"CREATE VIEW v AS SELECT * FROM a;".as_slice()),
+        (1usize, b"SELECT * FROM customers;".as_slice()),
+    ] {
+        let step = &m.top_level_steps()[idx];
+        let sh = sql_config_hash_with_needs(
+            &m,
+            step,
+            bytes,
+            enriched.steps.get(&step.name),
+            &desc,
+            Some(&needs_up),
+        );
+        let ah = produced_artifact_hash(
+            step,
+            dir.path(),
+            &enriched,
+            &all_prod,
+            Unreadable::WithholdsTheHash,
+        )
+        .unwrap();
+        state
+            .record_step(
+                &step.name,
+                crate::state::RanWith {
+                    sql_hash: &sh,
+                    artifact_hash: &ah,
+                    ..Default::default()
+                },
+                crate::state::StepStatus::Success,
+            )
+            .unwrap();
+    }
+    let gate_step = &m.top_level_steps()[2];
+    let gate_sh = command_config_hash(gate_step);
+    let gate_ah = produced_artifact_hash(
+        gate_step,
+        dir.path(),
+        &enriched,
+        &all_prod,
+        Unreadable::LeavesTheNameOut,
+    )
+    .unwrap();
+    state
+        .record_step(
+            "gate",
+            crate::state::RanWith {
+                sql_hash: &gate_sh,
+                artifact_hash: &gate_ah,
+                ..Default::default()
+            },
+            crate::state::StepStatus::Success,
+        )
+        .unwrap();
+
+    let remote_step = &m.top_level_steps()[3];
+    let remote_sh = sql_config_hash_with_needs(
+        &m,
+        remote_step,
+        b"SELECT 1;",
+        enriched.steps.get("remote_step"),
+        &desc,
+        None,
+    );
+    let remote_ah = produced_artifact_hash(
+        remote_step,
+        dir.path(),
+        &enriched,
+        &all_prod,
+        Unreadable::WithholdsTheHash,
+    )
+    .unwrap();
+    let remote_state =
+        crate::remote_freshness::encode_remote_state(&std::collections::BTreeMap::from([(
+            url.clone(),
+            crate::remote_freshness::RemoteValidator {
+                etag: Some("\"v1\"".to_string()),
+                last_modified: None,
+            },
+        )]));
+    state
+        .record_step(
+            "remote_step",
+            crate::state::RanWith {
+                sql_hash: &remote_sh,
+                artifact_hash: &remote_ah,
+                remote_state: &remote_state,
+                ..Default::default()
+            },
+            crate::state::StepStatus::Success,
+        )
+        .unwrap();
+
+    let engine = MockEngine::new();
+    run(dir.path(), &engine, &state, false).unwrap();
+    let _ = server.join();
+
+    let prec_hits = fs::read_to_string(dir.path().join("prec_hits.txt")).unwrap();
+    assert_eq!(
+        prec_hits.lines().count(),
+        1,
+        "command precondition must evaluate once across multi-pass reconciliation, got:\n{prec_hits}"
+    );
+    assert_eq!(
+        head_hits.load(Ordering::SeqCst),
+        1,
+        "remote freshness probe must execute once across multi-pass reconciliation"
+    );
+}
+
+// Generated SQL files and provisionally skipped upstream view definitions record and
+// re-check live runtime connection needs so subsequent runs hash the right connections
+// and local database files.
+#[test]
+fn generated_sql_step_and_provisionally_skipped_view_record_and_detect_live_needs() {
+    // 1) Generated SQL file: does not exist at startup; step 1 generates `s2.sql` reading
+    // local SQLite connection `local_crm`. Step 2 records `sql_hash` + `artifact_hash` with it.
+    let gen_dir = tempfile::tempdir().unwrap();
+    let gen_sql_path = gen_dir.path().join("s2.sql");
+    setup_project(
+        gen_dir.path(),
+        "name: gen_sql\nconnections:\n  local_crm:\n    type: sqlite\n    \
+         path: data/local_crm.sqlite\n\
+         steps:\n  - name: make_sql\n    command: echo make\n    preconditions:\n      \
+           - command: \"test -f s2.sql\"\n  \
+         - name: use_gen\n    sql: s2.sql\n",
+        &[("data/local_crm.sqlite", "v1")],
+    );
+    let gen_sql_body = "CREATE TABLE crm_customers AS SELECT * FROM local_crm.public.customers;";
+    let gen_engine = MockEngine::new();
+    let path_for_gen = gen_sql_path.clone();
+    *gen_engine.on_command.borrow_mut() = Some(Box::new(move |_| {
+        fs::write(&path_for_gen, gen_sql_body).unwrap();
+    }));
+    let gen_state = MockStateBackend::new();
+    run(gen_dir.path(), &gen_engine, &gen_state, false).unwrap();
+
+    // Recorded hashes must match `local_crm`'s descriptor and file so run 2 skips `use_gen`.
+    let m_gen = Manifest::load(gen_dir.path()).unwrap();
+    let built_gen = AssetGraph::build_with_sql(&m_gen, gen_dir.path(), None);
+    let desc_gen = connection_descriptors(&m_gen, gen_dir.path(), None);
+    let mut needs_crm = crate::connection::Needs::none();
+    needs_crm.insert("local_crm");
+    let expected_gen_sql_hash = sql_config_hash_with_needs(
+        &m_gen,
+        &m_gen.top_level_steps()[1],
+        gen_sql_body.as_bytes(),
+        built_gen.graph.steps.get("use_gen"),
+        &desc_gen,
+        Some(&needs_crm),
+    );
+    let all_prod_gen = all_produced_assets(&built_gen.graph);
+    let expected_gen_art_hash = produced_artifact_hash(
+        &m_gen.top_level_steps()[1],
+        gen_dir.path(),
+        &built_gen.graph,
+        &all_prod_gen,
+        Unreadable::WithholdsTheHash,
+    )
+    .unwrap();
+    let rec_gen = gen_state.get_step_state("use_gen").unwrap().unwrap();
+    assert_eq!(rec_gen.sql_hash, expected_gen_sql_hash);
+    assert_eq!(rec_gen.artifact_hash, expected_gen_art_hash);
+
+    // Second run with unchanged `data/local_crm.sqlite` skips `use_gen` cleanly.
+    let gen_engine2 = MockEngine::new();
+    run(gen_dir.path(), &gen_engine2, &gen_state, false).unwrap();
+    assert_eq!(
+        sql_runs(&gen_engine2),
+        0,
+        "unchanged generated SQL step must skip on second run"
+    );
+
+    // Mid-run rewrite from a connection-using SQL file to pure local SQL (`Needs::none()`)
+    // clears `local_crm` from the recorded `sql_hash` so the next run skips cleanly too.
+    let rewrite_dir = tempfile::tempdir().unwrap();
+    let rewrite_sql_path = rewrite_dir.path().join("s2.sql");
+    let rewrite_done_path = rewrite_dir.path().join("rewritten.flag");
+    setup_project(
+        rewrite_dir.path(),
+        "name: rewrite_to_local\nconnections:\n  local_crm:\n    type: sqlite\n    \
+         path: data/local_crm.sqlite\n\
+         steps:\n  - name: rewrite\n    command: echo rewrite\n    preconditions:\n      \
+           - command: \"test -f rewritten.flag\"\n  \
+         - name: use_gen\n    sql: s2.sql\n",
+        &[("s2.sql", gen_sql_body), ("data/local_crm.sqlite", "v1")],
+    );
+    let rw_engine = MockEngine::new();
+    let path_for_rw = rewrite_sql_path.clone();
+    let flag_for_rw = rewrite_done_path.clone();
+    *rw_engine.on_command.borrow_mut() = Some(Box::new(move |_| {
+        fs::write(&path_for_rw, "SELECT 1;").unwrap();
+        fs::write(&flag_for_rw, "ok").unwrap();
+    }));
+    let rw_state = MockStateBackend::new();
+    run(rewrite_dir.path(), &rw_engine, &rw_state, false).unwrap();
+    assert_eq!(
+        rw_state
+            .get_step_state("use_gen")
+            .unwrap()
+            .unwrap()
+            .sql_hash,
+        crate::state::content_hash(b"SELECT 1;"),
+        "step rewritten mid-run to pure local SQL must record plain content hash without local_crm"
+    );
+    let rw_engine2 = MockEngine::new();
+    run(rewrite_dir.path(), &rw_engine2, &rw_state, false).unwrap();
+    assert_eq!(
+        sql_runs(&rw_engine2),
+        0,
+        "step rewritten to pure local SQL must skip on unchanged next run"
+    );
+
+    // Explicit `depends_on:` on a local connection file is preserved by
+    // `with_step_local_connection_reads` even when SQL needs drop that connection.
+    let dep_dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dep_dir.path(),
+        "name: explicit_dep\nconnections:\n  local_crm:\n    type: sqlite\n    \
+         path: data/local_crm.sqlite\n\
+         steps:\n  - name: s\n    sql: s.sql\n    depends_on: [data/local_crm.sqlite]\n",
+        &[("s.sql", gen_sql_body), ("data/local_crm.sqlite", "v1")],
+    );
+    let m_dep = Manifest::load(dep_dir.path()).unwrap();
+    let g_dep = AssetGraph::build(&m_dep, dep_dir.path());
+    let updated_dep =
+        g_dep.with_step_local_connection_reads(&m_dep, "s", &crate::connection::Needs::none());
+    assert!(
+        updated_dep.steps["s"]
+            .reads
+            .contains("data/local_crm.sqlite"),
+        "explicit depends_on must be kept: {:?}",
+        updated_dep.steps["s"].reads
+    );
+
+    // 2) Provisionally skipped `mk_view` leaves `on_init`'s replacement (`v -> b -> other.t`)
+    // active at runtime: `use_view` must NOT skip as planned under `up`, must attach
+    // `other`, and must record `other`'s sql_hash + `data/other.sqlite`'s artifact_hash.
+    let prov_dir = tempfile::tempdir().unwrap();
+    setup_project(
+        prov_dir.path(),
+        "name: prov_skip\ndb: local.duckdb\nconnections:\n  up:\n    type: sqlite\n    \
+         path: data/up.sqlite\n  other:\n    type: sqlite\n    path: data/other.sqlite\n\
+         hooks:\n  on_init:\n    name: swap_v\n    sql: swap_v.sql\n\
+         steps:\n  - name: emit\n    command: echo emit\n    produces: [flag.txt]\n  \
+         - name: mk_view\n    sql: mk_view.sql\n    depends_on: [flag.txt]\n  \
+         - name: use_view\n    sql: use_view.sql\n",
+        &[
+            ("swap_v.sql", "CREATE VIEW v (x) AS SELECT * FROM b;"),
+            ("mk_view.sql", "CREATE VIEW v AS SELECT * FROM a;"),
+            ("use_view.sql", "SELECT * FROM customers;"),
+            ("flag.txt", "same"),
+            ("data/up.sqlite", "up_v1"),
+            ("data/other.sqlite", "other_v1"),
+        ],
+    );
+    {
+        let up_duck = prov_dir.path().join("up.duckdb");
+        let other_duck = prov_dir.path().join("other.duckdb");
+        let conn = crate::scratch_duckdb::open(&prov_dir.path().join("local.duckdb")).unwrap();
+        conn.execute_batch(&format!(
+            "ATTACH '{}' AS up; CREATE TABLE up.t AS SELECT 1 AS n;\n\
+             ATTACH '{}' AS other; CREATE TABLE other.t AS SELECT 2 AS n;\n\
+             CREATE VIEW a AS SELECT * FROM up.t;\n\
+             CREATE VIEW b AS SELECT * FROM other.t;\n\
+             CREATE VIEW v AS SELECT * FROM a;\n\
+             CREATE VIEW customers AS SELECT * FROM v;",
+            up_duck.display(),
+            other_duck.display()
+        ))
+        .unwrap();
+    }
+    let m_prov = Manifest::load(prov_dir.path()).unwrap();
+    let built_prov = AssetGraph::build_with_sql(&m_prov, prov_dir.path(), None);
+    let desc_prov = connection_descriptors(&m_prov, prov_dir.path(), None);
+    let mut needs_up = crate::connection::Needs::none();
+    needs_up.insert("up");
+    let mut needs_other = crate::connection::Needs::none();
+    needs_other.insert("other");
+    let map_up = HashMap::from([
+        ("mk_view".to_string(), needs_up.clone()),
+        ("use_view".to_string(), needs_up.clone()),
+    ]);
+    let enriched_up = built_prov
+        .graph
+        .with_local_connection_reads(&m_prov, &map_up);
+    let all_prod_prov = all_produced_assets(&enriched_up);
+    let prov_state = MockStateBackend::new();
+
+    // Seed `emit`, `mk_view` (recording `flag.txt` in `input_hash`), and `use_view` under `up`.
+    let emit_step = &m_prov.top_level_steps()[0];
+    let emit_ah = produced_artifact_hash(
+        emit_step,
+        prov_dir.path(),
+        &enriched_up,
+        &all_prod_prov,
+        Unreadable::LeavesTheNameOut,
+    )
+    .unwrap();
+    prov_state
+        .record_step(
+            "emit",
+            crate::state::RanWith {
+                sql_hash: &command_config_hash(emit_step),
+                artifact_hash: &emit_ah,
+                ..Default::default()
+            },
+            crate::state::StepStatus::Success,
+        )
+        .unwrap();
+
+    for (idx, bytes) in [
+        (1usize, b"CREATE VIEW v AS SELECT * FROM a;".as_slice()),
+        (2usize, b"SELECT * FROM customers;".as_slice()),
+    ] {
+        let step = &m_prov.top_level_steps()[idx];
+        let sh = sql_config_hash_with_needs(
+            &m_prov,
+            step,
+            bytes,
+            enriched_up.steps.get(&step.name),
+            &desc_prov,
+            Some(&needs_up),
+        );
+        let ah = produced_artifact_hash(
+            step,
+            prov_dir.path(),
+            &enriched_up,
+            &all_prod_prov,
+            Unreadable::WithholdsTheHash,
+        )
+        .unwrap();
+        let ih = upstream_inputs(
+            step,
+            m_prov.top_level_steps(),
+            prov_dir.path(),
+            &prov_state,
+            &enriched_up,
+            &all_prod_prov,
+        )
+        .unwrap()
+        .map(|u| u.to_row())
+        .unwrap_or_default();
+        prov_state
+            .record_step(
+                &step.name,
+                crate::state::RanWith {
+                    sql_hash: &sh,
+                    artifact_hash: &ah,
+                    input_hash: &ih,
+                    ..Default::default()
+                },
+                crate::state::StepStatus::Success,
+            )
+            .unwrap();
+    }
+
+    let prov_engine = MockEngine::new();
+    run(prov_dir.path(), &prov_engine, &prov_state, false).unwrap();
+
+    // `on_init` ran, `mk_view` skipped via `upstream_unchanged`, and `use_view` ran with `other`!
+    let calls = prov_engine.calls.borrow();
+    let sql_calls: Vec<(&str, Option<&str>)> = calls
+        .iter()
+        .filter_map(|c| match c {
+            MockCall::Sql {
+                sql_content,
+                prelude,
+                ..
+            } => Some((sql_content.as_str(), prelude.as_deref())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sql_calls.len(),
+        2,
+        "expected on_init + use_view only: {sql_calls:?}"
+    );
+    let use_prelude = sql_calls[1]
+        .1
+        .expect("use_view must attach on_init's `other` connection");
+    assert!(use_prelude.contains("AS \"other\""), "{use_prelude}");
+    assert!(!use_prelude.contains("AS \"up\""), "{use_prelude}");
+
+    // Verify `use_view` recorded `other`'s sql_hash and `data/other.sqlite`'s artifact_hash.
+    let enriched_other =
+        built_prov
+            .graph
+            .with_step_local_connection_reads(&m_prov, "use_view", &needs_other);
+    let expected_other_sh = sql_config_hash_with_needs(
+        &m_prov,
+        &m_prov.top_level_steps()[2],
+        b"SELECT * FROM customers;",
+        enriched_other.steps.get("use_view"),
+        &desc_prov,
+        Some(&needs_other),
+    );
+    let expected_other_ah = produced_artifact_hash(
+        &m_prov.top_level_steps()[2],
+        prov_dir.path(),
+        &enriched_other,
+        &all_prod_prov,
+        Unreadable::WithholdsTheHash,
+    )
+    .unwrap();
+    let rec_use = prov_state.get_step_state("use_view").unwrap().unwrap();
+    assert_eq!(rec_use.sql_hash, expected_other_sh);
+    assert_eq!(rec_use.artifact_hash, expected_other_ah);
+}

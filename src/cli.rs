@@ -2835,8 +2835,13 @@ fn dispatch_inner(
                 let target = crate::manifest::chosen_target(target);
                 enter_protocol_dir(&dir)?;
                 let dir = std::env::current_dir()?;
-                let report =
-                    crate::runner::preflight_assets(&dir, force, &cli_params, target.as_deref())?;
+                let report = crate::runner::preflight_assets(
+                    &dir,
+                    force,
+                    &cli_params,
+                    target.as_deref(),
+                    &read_only,
+                )?;
                 print_preflight(&report, json, &mut std::io::stdout())
             } else {
                 // Read explicit secrets BEFORE `enter_protocol_dir` changes cwd, so a relative

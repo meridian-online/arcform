@@ -84,6 +84,15 @@ pub(super) struct ProtocolAssets<'a> {
     pub(super) all_produced: &'a std::collections::HashSet<String>,
 }
 
+/// External side-effect results cached across multi-pass connection reconciliation in
+/// [`compute_staleness`] so command preconditions and remote freshness probes run at most
+/// once per step per run even when `on_init` view/macro reconciliation takes multiple passes.
+#[derive(Default)]
+pub(super) struct ExternalStalenessCache {
+    preconditions: HashMap<String, bool>,
+    remote_freshness: HashMap<String, remote_freshness::RemoteFreshness>,
+}
+
 /// What [`compute_staleness`] decides from.
 pub(super) struct StalenessInputs<'a> {
     pub(super) protocol: ProtocolAssets<'a>,
@@ -97,6 +106,8 @@ pub(super) struct StalenessInputs<'a> {
     /// Per-step needed connections (from SQL words, views, macros, or `All` when unread),
     /// folded into SQL config hashes and remote-connection staleness when present.
     pub(super) step_needs: Option<&'a HashMap<String, crate::connection::Needs>>,
+    /// Optional cross-pass cache for command preconditions and remote freshness probes.
+    pub(super) external_cache: Option<&'a mut ExternalStalenessCache>,
 }
 
 /// Determine which steps are stale and need to execute.
@@ -143,8 +154,8 @@ pub(super) struct StalenessInputs<'a> {
 /// always passes its environment. `resolved_params` carries the run's resolved
 /// `ARC_PARAM_*` values (every manifest parameter for a run, or the available values for
 /// a read-only `would_run` query).
-pub(super) fn compute_staleness(inputs: &StalenessInputs) -> Result<Staleness> {
-    let &StalenessInputs {
+pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Staleness> {
+    let StalenessInputs {
         protocol,
         force,
         env,
@@ -153,7 +164,16 @@ pub(super) fn compute_staleness(inputs: &StalenessInputs) -> Result<Staleness> {
         resolved_params,
         packs,
         step_needs,
+        external_cache,
     } = inputs;
+    let protocol = *protocol;
+    let force = *force;
+    let env = *env;
+    let strip_env = *strip_env;
+    let secret_resolver = *secret_resolver;
+    let resolved_params = *resolved_params;
+    let packs = *packs;
+    let step_needs = *step_needs;
     let ProtocolAssets {
         manifest,
         dir,
@@ -231,6 +251,7 @@ pub(super) fn compute_staleness(inputs: &StalenessInputs) -> Result<Staleness> {
             step_needs.and_then(|map| map.get(&step.name)),
             env.is_some(),
             Some(&mut op_config_hashes),
+            external_cache.as_deref_mut(),
         )?;
         let mut param_undecided = false;
         // Config and outputs hold: a pack or referenced parameter may still have moved.
@@ -296,13 +317,25 @@ pub(super) fn compute_staleness(inputs: &StalenessInputs) -> Result<Staleness> {
                 _ => None,
             };
             let prec_env = step_env_owned.as_ref().unwrap_or(env);
-            let preconditions_fresh = precondition::evaluate_all(
-                &step.preconditions,
-                dir,
-                &step.name,
-                prec_env,
-                strip_env,
-            )?;
+            let preconditions_fresh = match external_cache
+                .as_ref()
+                .and_then(|cache| cache.preconditions.get(&step.name).copied())
+            {
+                Some(fresh) => fresh,
+                None => {
+                    let fresh = precondition::evaluate_all(
+                        &step.preconditions,
+                        dir,
+                        &step.name,
+                        prec_env,
+                        strip_env,
+                    )?;
+                    if let Some(cache) = external_cache.as_deref_mut() {
+                        cache.preconditions.insert(step.name.clone(), fresh);
+                    }
+                    fresh
+                }
+            };
             if hash_check != HashCheck::Fresh || !preconditions_fresh {
                 stale.insert(step.name.clone());
             } else if param_undecided {
@@ -588,7 +621,7 @@ pub(super) fn would_run_with_plan(
     let staleness = loop {
         let enriched = asset_graph.with_local_connection_reads(manifest, &planned.steps);
         let all_produced = all_produced_assets(&enriched);
-        let st = compute_staleness(&StalenessInputs {
+        let st = compute_staleness(&mut StalenessInputs {
             protocol: ProtocolAssets {
                 manifest,
                 dir,
@@ -604,6 +637,7 @@ pub(super) fn would_run_with_plan(
             resolved_params: &available_params,
             packs,
             step_needs: Some(&planned.steps),
+            external_cache: None,
         })?;
         let mut active = st.stale.clone();
         active.extend(st.undecided.iter().cloned());
@@ -1231,6 +1265,7 @@ pub(super) enum HashCheck {
 /// same outputs" — never "do the outputs still hold." An asset-centric engine has to
 /// ask the second question too, from the assets themselves, or a corrupted artifact
 /// with an unchanged SQL/op config looks identical to a genuinely fresh one.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn is_hash_stale(
     protocol: &ProtocolAssets,
     descriptors: &[crate::connection::ConnectionDescriptor],
@@ -1238,6 +1273,7 @@ pub(super) fn is_hash_stale(
     needs: Option<&crate::connection::Needs>,
     allow_network: bool,
     op_config_hashes: Option<&mut std::collections::BTreeMap<String, Option<String>>>,
+    external_cache: Option<&mut ExternalStalenessCache>,
 ) -> Result<HashCheck> {
     let &ProtocolAssets {
         manifest,
@@ -1342,12 +1378,25 @@ pub(super) fn is_hash_stale(
 
             // Config and local artifacts hold — now check any remote assets this step
             // reads or produces against their recorded validators.
-            let remote = step_remote_assets(step, asset_graph, all_produced);
-            match remote_freshness::check_step_remote_freshness(
-                &remote,
-                &prior_state.remote_state,
-                allow_network,
-            ) {
+            let freshness = match external_cache
+                .as_ref()
+                .and_then(|cache| cache.remote_freshness.get(&step.name).copied())
+            {
+                Some(cached) => cached,
+                None => {
+                    let remote = step_remote_assets(step, asset_graph, all_produced);
+                    let probed = remote_freshness::check_step_remote_freshness(
+                        &remote,
+                        &prior_state.remote_state,
+                        allow_network,
+                    );
+                    if let Some(cache) = external_cache {
+                        cache.remote_freshness.insert(step.name.clone(), probed);
+                    }
+                    probed
+                }
+            };
+            match freshness {
                 remote_freshness::RemoteFreshness::Fresh => Ok(HashCheck::Fresh),
                 remote_freshness::RemoteFreshness::Stale => Ok(HashCheck::Stale),
                 remote_freshness::RemoteFreshness::Undecided => Ok(HashCheck::Undecided),

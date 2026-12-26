@@ -33,11 +33,11 @@ mod step_run;
 use run_log::{correct_published_run_logs, published_contract, published_run_log, upload_run_logs};
 use run_log::{public_notify_payload, step_error_text};
 use staleness::{
-    ProtocolAssets, StalenessInputs, Unreadable, all_produced_assets, always_runs, captured_hash,
-    command_config_hash, compute_staleness, connection_descriptors, missing_declared_produces,
-    op_config_hash, produced_artifact_hash, sql_config_hash_with_needs, step_can_skip,
-    step_param_fingerprint, step_remote_assets, upstream_inputs, upstream_unchanged, with_captures,
-    would_run_with, would_run_with_plan,
+    ExternalStalenessCache, ProtocolAssets, StalenessInputs, Unreadable, all_produced_assets,
+    always_runs, captured_hash, command_config_hash, compute_staleness, connection_descriptors,
+    missing_declared_produces, op_config_hash, produced_artifact_hash, sql_config_hash_with_needs,
+    step_can_skip, step_param_fingerprint, step_remote_assets, upstream_inputs, upstream_unchanged,
+    with_captures, would_run_with, would_run_with_plan,
 };
 pub(crate) use staleness::{
     WouldRun, component_matches, drop_hidden_matches, expand_pattern, would_run,
@@ -277,6 +277,7 @@ struct StepSqlSession<'a> {
     env_vars: std::collections::BTreeMap<String, String>,
     temp_files: Vec<crate::connection::PreludeTempFile>,
     secrets_to_scrub: Vec<String>,
+    needs: Option<crate::connection::Needs>,
     strip_env_vars: &'a std::collections::BTreeSet<String>,
     scrubber: &'a crate::secrets::SecretScrubber,
     preload_extensions: &'a [String],
@@ -325,6 +326,7 @@ impl<'a> StepSqlSession<'a> {
                 env_vars: conn.env_vars,
                 temp_files: conn.temp_files,
                 secrets_to_scrub: conn.secrets,
+                needs: conn.needs,
                 strip_env_vars,
                 scrubber,
                 preload_extensions: &step.extensions,
@@ -368,6 +370,7 @@ impl<'a> StepSqlSession<'a> {
             env_vars: conn.env_vars,
             temp_files: conn.temp_files,
             secrets_to_scrub,
+            needs: conn.needs,
             strip_env_vars,
             scrubber,
             preload_extensions: &step.extensions,
@@ -585,6 +588,7 @@ struct StepConnectionPrelude {
     env_vars: std::collections::BTreeMap<String, String>,
     temp_files: Vec<crate::connection::PreludeTempFile>,
     secrets: Vec<String>,
+    needs: Option<crate::connection::Needs>,
 }
 
 /// Per-step connection needs computed before execution, together with per-hook needs so
@@ -653,6 +657,13 @@ fn read_optional_sql_file(path: &Path) -> Result<Option<String>> {
             source,
         }),
     }
+}
+
+fn read_sql_file(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path).map_err(|source| Error::FileRead {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Per-step connection planner and prelude builder for a run.
@@ -865,6 +876,27 @@ impl ConnectionSession {
         Ok(())
     }
 
+    /// Compute the live connection needs for `step` from its current SQL file and the
+    /// session's current view/macro definitions (after `on_init` and executed steps).
+    fn needs_for_step(
+        &self,
+        manifest: &Manifest,
+        step: &crate::manifest::Step,
+        sql_path: &Path,
+    ) -> Result<crate::connection::Needs> {
+        let sql_text = read_sql_file(sql_path)?;
+        let catalog = crate::connection::connection_catalog(manifest);
+        let parsed = crate::asset::read_step_sql(manifest, step, &sql_text, None, &catalog).ok();
+        Ok(crate::connection::step_needs(
+            manifest,
+            step,
+            &sql_text,
+            parsed.as_ref(),
+            &self.names,
+            &self.definitions,
+        ))
+    }
+
     /// Build the filtered connection prelude for one SQL step, check, or measure.
     fn for_step_sql(
         &mut self,
@@ -932,14 +964,14 @@ impl ConnectionSession {
         if !self.has_connections() {
             return Ok(StepConnectionPrelude::default());
         }
-        let sql_text = std::fs::read_to_string(sql_path).map_err(|source| Error::FileRead {
-            path: sql_path.to_path_buf(),
-            source,
-        })?;
+        let sql_text = read_sql_file(sql_path)?;
         let catalog = crate::connection::connection_catalog(manifest);
         let needs = compute_needs(&sql_text, &catalog, &self.names, &self.definitions);
         if needs.is_empty() {
-            return Ok(StepConnectionPrelude::default());
+            return Ok(StepConnectionPrelude {
+                needs: Some(needs),
+                ..Default::default()
+            });
         }
         let statically_linked = extensions.statically_linked(engine).clone();
         let prelude = prelude_for(
@@ -967,6 +999,7 @@ impl ConnectionSession {
             secrets: connection_scrub_list(manifest, &self.lookup, &prelude),
             env_vars: prelude.env_vars,
             temp_files: prelude.temp_files,
+            needs: Some(needs),
         })
     }
 
@@ -1760,6 +1793,18 @@ pub(crate) struct RunRequest<'a> {
     pub scrubber_out: Option<&'a mut Option<crate::secrets::SecretScrubber>>,
 }
 
+fn apply_read_only_overrides(manifest: &mut Manifest, names: &[String]) -> Result<()> {
+    for name in names {
+        let Some(conn) = manifest.connections.get_mut(name) else {
+            return Err(Error::ManifestValidation(format!(
+                "--read-only '{name}': connection '{name}' is not declared under connections:"
+            )));
+        };
+        conn.read_only = Some(true);
+    }
+    Ok(())
+}
+
 /// Run a pipeline as `arc run` does.
 pub(crate) fn run_with_request(
     dir: &Path,
@@ -1780,14 +1825,7 @@ pub(crate) fn run_with_request(
     } = request;
     let mut manifest = Manifest::load(dir)?;
     manifest.select_target(dir, target)?;
-    for name in &overrides.read_only_connections {
-        let Some(conn) = manifest.connections.get_mut(name) else {
-            return Err(Error::ManifestValidation(format!(
-                "--read-only '{name}': connection '{name}' is not declared under connections:"
-            )));
-        };
-        conn.read_only = Some(true);
-    }
+    apply_read_only_overrides(&mut manifest, &overrides.read_only_connections)?;
     let publish = !overrides.no_publish && (publish || manifest.publish_required());
 
     // Once the manifest has loaded and its target is chosen, and before the checks below,
@@ -2125,13 +2163,14 @@ pub(crate) fn run_with_request(
     let mut all_produced;
     let mut staleness;
     let mut will_run;
+    let mut external_cache = ExternalStalenessCache::default();
     let max_passes = manifest.top_level_steps().len() + 2;
     let mut pass = 0;
     loop {
         asset_graph =
             base_asset_graph.with_local_connection_reads(&manifest, &planned_connections.steps);
         all_produced = all_produced_assets(&asset_graph);
-        staleness = compute_staleness(&StalenessInputs {
+        staleness = compute_staleness(&mut StalenessInputs {
             protocol: ProtocolAssets {
                 manifest: &manifest,
                 dir,
@@ -2147,6 +2186,7 @@ pub(crate) fn run_with_request(
             resolved_params: &resolved_params,
             packs: &pack_plan,
             step_needs: Some(&planned_connections.steps),
+            external_cache: Some(&mut external_cache),
         })
         .map_err(refuse)?;
         will_run = if overrides.no_publish {
@@ -2169,6 +2209,13 @@ pub(crate) fn run_with_request(
         }
         planned_connections = reconciled;
     }
+
+    // Re-run graph validations on the reconciled asset graph so local-connection reads
+    // discovered through stored views/macros enforce publish-before-check, case-collision,
+    // and step-order invariants identically to direct SQL reads.
+    crate::check::refuse_publish_before_error_check(&manifest, &asset_graph).map_err(refuse)?;
+    asset_graph.validate_no_case_collisions().map_err(refuse)?;
+    asset_graph.validate_order(&step_order).map_err(refuse)?;
 
     // Validate credentials and extensions only for connections actually needed by due steps
     // or SQL hooks (each step/hook checked on its own prelude), before step 1 and before
@@ -2318,6 +2365,7 @@ pub(crate) fn run_with_request(
                 local_catalog: &local_catalog,
                 engine,
                 state,
+                base_asset_graph: &base_asset_graph,
                 asset_graph: &asset_graph,
                 all_produced: &all_produced,
                 staleness: &staleness,
@@ -3035,9 +3083,11 @@ pub(crate) fn preflight_assets(
     force: bool,
     cli_params: &[(String, String)],
     target: Option<&str>,
+    read_only_connections: &[String],
 ) -> Result<PreflightReport> {
     let mut manifest = Manifest::load(dir)?;
     manifest.select_target(dir, target)?;
+    apply_read_only_overrides(&mut manifest, read_only_connections)?;
     let packs = PackPlan::build(&manifest)?;
     let mut steps: std::collections::HashSet<String> = std::collections::HashSet::new();
     if force {

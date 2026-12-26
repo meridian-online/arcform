@@ -161,7 +161,7 @@ impl Definitions {
                 parse_definition_stmt(&item.body_sql, conn_names)
                     .and_then(|stmt| match stmt {
                         DefStmt::Create { body, .. } => Some(body),
-                        DefStmt::Drop { .. } => None,
+                        DefStmt::Drop { .. } | DefStmt::Rename { .. } => None,
                     })
                     .unwrap_or(&item.body_sql)
             } else {
@@ -216,6 +216,11 @@ impl Definitions {
                     }
                     Some(DefStmt::Drop { key }) => {
                         self.entries.remove(&key);
+                    }
+                    Some(DefStmt::Rename { old, new }) => {
+                        if let Some(entry) = self.entries.remove(&old) {
+                            self.entries.insert(new, entry);
+                        }
                     }
                     None => {}
                 }
@@ -296,29 +301,34 @@ fn load_database_entries(db_path: &Path) -> std::result::Result<Vec<RawDef>, duc
     Ok(raw)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewScope {
+    /// SQL runs against the Protocol's own DuckDB catalogue, so bare table names can refer
+    /// to persistent views stored there.
+    Local,
+    /// SQL runs after `USE "<external>";` (a DuckDB-executed `connection:` step), so bare
+    /// table names resolve on that connection rather than the Protocol's stored views.
+    ExternalConnection,
+}
+
 /// Which connections `sql` needs attached, given its introspection reading (`assets`, if
 /// available), the Protocol's declared connection names (`names`, lowercased), and known
 /// view/macro definitions (`defs`).
-///
-/// Answers [`Needs::All`] when:
-/// - `defs` is unknown (unreadable catalogue or untracked dot command),
-/// - `assets` reports an incomplete reading (`unreadable`, `unread`, `ReadBy::Nothing`, or
-///   any `unread_table_functions`),
-/// - `sql` contains a dot command that can run SQL or touch databases (`.read`, `.open`, …),
-/// - or `sql` calls dynamic SQL (`query`, `query_table`, `json_execute_serialized_sql`, or a
-///   connection-taking function with a non-literal connection argument) directly or through a
-///   referenced view/macro.
-///
-/// Otherwise answers the union of direct connection references (parsed catalogue references,
-/// `USE`/`DETACH`/`CHECKPOINT`/`SHOW TABLES FROM`, connection-taking function calls, and
-/// connection-qualified function calls) and connections reached transitively through views
-/// and macros in `defs`. Incidental column names, aliases, comments, and ordinary string
-/// literals do not trigger attachment.
 pub(crate) fn needed(
     sql: &str,
     assets: Option<&StepSql>,
     names: &BTreeSet<String>,
     defs: &Definitions,
+) -> Needs {
+    needed_in_scope(sql, assets, names, defs, ViewScope::Local)
+}
+
+fn needed_in_scope(
+    sql: &str,
+    assets: Option<&StepSql>,
+    names: &BTreeSet<String>,
+    defs: &Definitions,
+    scope: ViewScope,
 ) -> Needs {
     if defs.unknown {
         return Needs::All;
@@ -365,6 +375,12 @@ pub(crate) fn needed(
         }
         found.extend(extracted.connections);
         for r in extracted.refs {
+            if scope == ViewScope::ExternalConnection
+                && r.kind == DefKind::View
+                && r.schema.is_none()
+            {
+                continue;
+            }
             if r.kind == DefKind::View {
                 if r.schema.is_some() {
                     qualified_views.insert(r.name.clone());
@@ -380,6 +396,7 @@ pub(crate) fn needed(
         collect_step_sql_refs(
             step_sql,
             names,
+            scope,
             &qualified_views,
             &unqualified_views,
             &mut found,
@@ -415,7 +432,9 @@ pub(crate) fn needed(
 ///   `athena`, `redshift`) runs its query inside that server, so DuckDB needs only that one
 ///   connection attached (even if sqlparser-rs could not read vendor-specific syntax).
 /// - A passthrough step on a DuckDB-executed connection (`sqlite`, `duckdb`, `ducklake`,
-///   `motherduck`) needs that connection plus any connections its DuckDB SQL names.
+///   `motherduck`) runs after `USE "<alias>";`, so bare table names resolve on that
+///   connection rather than the Protocol's stored views; it still attaches any explicitly
+///   referenced connection or falls back to [`Needs::All`] on dynamic SQL.
 /// - Any other SQL step, check, measure, or hook uses [`needed`].
 pub(crate) fn step_needs(
     manifest: &Manifest,
@@ -430,7 +449,9 @@ pub(crate) fn step_needs(
             ConnectionType::Sqlite
             | ConnectionType::Duckdb
             | ConnectionType::Ducklake
-            | ConnectionType::Motherduck => needed(sql, assets, names, defs),
+            | ConnectionType::Motherduck => {
+                needed_in_scope(sql, assets, names, defs, ViewScope::ExternalConnection)
+            }
             ConnectionType::Postgres
             | ConnectionType::Mysql
             | ConnectionType::Bigquery
@@ -513,6 +534,7 @@ pub(crate) fn prelude_for(
 fn collect_step_sql_refs(
     step_sql: &StepSql,
     conn_names: &BTreeSet<String>,
+    scope: ViewScope,
     qualified_views: &BTreeSet<String>,
     unqualified_views: &BTreeSet<String>,
     connections: &mut BTreeSet<String>,
@@ -533,18 +555,21 @@ fn collect_step_sql_refs(
                 connections.insert(alias.to_string());
             }
         }
-        // Only tables/views being READ (`inputs`) resolve against stored view definitions;
-        // `CREATE OR REPLACE VIEW v` or `DROP VIEW v` defines or drops `v` without reading
-        // any prior definition of `v`.
-        for name in &stmt.inputs {
-            if matches!(stmt.kinds.get(name), Some(AssetKind::Table) | None)
-                && (!qualified_views.contains(name) || unqualified_views.contains(name))
-            {
-                refs.insert(ObjectRef {
-                    kind: DefKind::View,
-                    schema: None,
-                    name: name.clone(),
-                });
+        // Only tables/views being READ (`inputs`) in a local catalogue resolve against stored
+        // view definitions; `CREATE OR REPLACE VIEW v` or `DROP VIEW v` defines or drops `v`
+        // without reading any prior definition, and external `USE "<conn>"` steps resolve bare
+        // table names on `<conn>` rather than the Protocol's stored views.
+        if scope == ViewScope::Local {
+            for name in &stmt.inputs {
+                if matches!(stmt.kinds.get(name), Some(AssetKind::Table) | None)
+                    && (!qualified_views.contains(name) || unqualified_views.contains(name))
+                {
+                    refs.insert(ObjectRef {
+                        kind: DefKind::View,
+                        schema: None,
+                        name: name.clone(),
+                    });
+                }
             }
         }
         for qualified in stmt.through_connections.values().flatten() {
@@ -814,6 +839,153 @@ fn is_expr_from_fn(name: &str) -> bool {
     )
 }
 
+/// DuckDB metadata table functions that inspect all attached catalogues unless filtered by
+/// `database_name = '<alias>'`.
+fn is_catalog_metadata_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "duckdb_tables"
+            | "duckdb_views"
+            | "duckdb_columns"
+            | "duckdb_schemas"
+            | "duckdb_databases"
+            | "duckdb_indexes"
+            | "duckdb_sequences"
+            | "duckdb_types"
+            | "duckdb_constraints"
+            | "duckdb_functions"
+    )
+}
+
+/// Bounds `[start, end)` of the semicolon-delimited statement containing `tokens[idx]`.
+fn statement_bounds(tokens: &[SqlTok], idx: usize) -> (usize, usize) {
+    let start = tokens[..idx]
+        .iter()
+        .rposition(|t| *t == SqlTok::Punct(b';'))
+        .map_or(0, |p| p + 1);
+    let end = tokens[idx..]
+        .iter()
+        .position(|t| *t == SqlTok::Punct(b';'))
+        .map_or(tokens.len(), |off| idx + off);
+    (start, end)
+}
+
+/// Inspect a metadata-query statement (`duckdb_tables()`, `information_schema.*`, …) for a
+/// single unconditional `database_name = '<alias>'` or `table_catalog = '<alias>'` filter.
+///
+/// Returns `Some(Some(alias))` when narrowed to one declared connection, `Some(None)` when
+/// narrowed to a non-connection catalogue (e.g. `'main'` or `'memory'`), and `None` when
+/// unrestricted, combined with `OR`, or dynamically filtered (requiring `Needs::All`).
+fn catalog_filter_connection(
+    stmt: &[SqlTok],
+    conn_names: &BTreeSet<String>,
+) -> Option<Option<String>> {
+    if stmt.iter().any(|t| t.is_kw("or")) {
+        return None;
+    }
+    let mut matched: Option<String> = None;
+    let mut i = 0;
+    while i < stmt.len() {
+        let is_cat_col = stmt[i]
+            .as_ident()
+            .is_some_and(|w| matches!(w, "database_name" | "table_catalog"));
+        if is_cat_col {
+            let lit = if matches!(stmt.get(i + 1), Some(SqlTok::Punct(b'=')))
+                && let Some(SqlTok::Str(s)) = stmt.get(i + 2)
+            {
+                i += 3;
+                Some(s.to_lowercase())
+            } else if i >= 2
+                && matches!(stmt.get(i - 1), Some(SqlTok::Punct(b'=')))
+                && let Some(SqlTok::Str(s)) = stmt.get(i - 2)
+            {
+                i += 1;
+                Some(s.to_lowercase())
+            } else {
+                // Non-equality or non-literal filter (`IN`, `!=`, `LIKE`, variable, …) —
+                // cannot narrow safely.
+                return None;
+            };
+            let val = lit?;
+            match &matched {
+                Some(prev) if prev != &val => return None,
+                None => matched = Some(val),
+                _ => {}
+            }
+            continue;
+        }
+        i += 1;
+    }
+    matched.map(|val| conn_names.contains(&val).then_some(val))
+}
+
+/// Skip a balanced `(...)` group starting at `tokens[open]`, returning the index right after
+/// its matching `)`.
+fn skip_balanced_parens(tokens: &[SqlTok], open: usize) -> Option<usize> {
+    if !matches!(tokens.get(open), Some(SqlTok::Punct(b'('))) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < tokens.len() {
+        match tokens[i] {
+            SqlTok::Punct(b'(') => depth += 1,
+            SqlTok::Punct(b')') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Collect CTE names defined by a `WITH [RECURSIVE] name [(cols)] AS [(...)] [, ...]` clause
+/// starting at `tokens[with_idx]` so unqualified references to those CTEs are not resolved
+/// against persistent views of the same name.
+fn collect_cte_names_at_with(tokens: &[SqlTok], with_idx: usize) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut j = with_idx + 1;
+    if tokens.get(j).is_some_and(|t| t.is_kw("recursive")) {
+        j += 1;
+    }
+    loop {
+        let Some(name) = tokens.get(j).and_then(SqlTok::as_ident) else {
+            break;
+        };
+        let mut k = j + 1;
+        if matches!(tokens.get(k), Some(SqlTok::Punct(b'('))) {
+            let Some(after_cols) = skip_balanced_parens(tokens, k) else {
+                break;
+            };
+            k = after_cols;
+        }
+        if !tokens.get(k).is_some_and(|t| t.is_kw("as")) {
+            break;
+        }
+        k += 1;
+        if tokens.get(k).is_some_and(|t| t.is_kw("not")) {
+            k += 1;
+        }
+        if tokens.get(k).is_some_and(|t| t.is_kw("materialized")) {
+            k += 1;
+        }
+        let Some(after_body) = skip_balanced_parens(tokens, k) else {
+            break;
+        };
+        names.insert(name.to_string());
+        if matches!(tokens.get(after_body), Some(SqlTok::Punct(b','))) {
+            j = after_body + 1;
+        } else {
+            break;
+        }
+    }
+    names
+}
+
 /// Position and optional string prefix of the connection argument for a DuckDB extension
 /// function that takes a connection alias (or internal secret name) as a string argument.
 fn connection_arg_spec(name: &str) -> Option<(usize, &'static str)> {
@@ -863,6 +1035,7 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
     let mut in_from_list = false;
     let mut from_paren_depth: Vec<usize> = Vec::new();
     let mut expr_from_depths: Vec<usize> = Vec::new();
+    let mut cte_scopes: Vec<(usize, BTreeSet<String>)> = Vec::new();
     let mut paren_depth: usize = 0;
 
     let mut i = 0;
@@ -885,6 +1058,9 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                         from_paren_depth.pop();
                         in_from_list = !from_paren_depth.is_empty();
                     }
+                    while cte_scopes.last().is_some_and(|(d, _)| *d == paren_depth) {
+                        cte_scopes.pop();
+                    }
                     paren_depth = paren_depth.saturating_sub(1);
                     expect_relation = false;
                 }
@@ -896,6 +1072,7 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                     in_from_list = false;
                     from_paren_depth.clear();
                     expr_from_depths.clear();
+                    cte_scopes.clear();
                 }
                 _ => {}
             }
@@ -944,20 +1121,30 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
         }
         if tokens[i].is_kw("show") {
             let mut j = i + 1;
-            if tokens.get(j).is_some_and(|t| t.is_kw("all")) {
+            let has_all = tokens.get(j).is_some_and(|t| t.is_kw("all"));
+            if has_all {
                 j += 1;
             }
-            if tokens.get(j).is_some_and(|t| t.is_kw("tables"))
-                && tokens
+            if tokens.get(j).is_some_and(|t| t.is_kw("databases")) {
+                entry.dynamic = true;
+                return entry;
+            }
+            if tokens.get(j).is_some_and(|t| t.is_kw("tables")) {
+                if tokens
                     .get(j + 1)
                     .is_some_and(|t| t.is_kw("from") || t.is_kw("in"))
-                && let Some((parts, next)) = read_ident_chain(tokens, j + 2)
-            {
-                if conn_names.contains(parts[0]) {
-                    entry.connections.insert(parts[0].to_string());
+                    && let Some((parts, next)) = read_ident_chain(tokens, j + 2)
+                {
+                    if conn_names.contains(parts[0]) {
+                        entry.connections.insert(parts[0].to_string());
+                    }
+                    i = next;
+                    continue;
                 }
-                i = next;
-                continue;
+                if has_all {
+                    entry.dynamic = true;
+                    return entry;
+                }
             }
         }
 
@@ -969,7 +1156,10 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
         {
             match text.as_str() {
                 "from" => {
-                    let is_distinct_from = i > 0 && tokens[i - 1].is_kw("distinct");
+                    let is_distinct_from = i >= 2
+                        && tokens[i - 1].is_kw("distinct")
+                        && (tokens[i - 2].is_kw("is")
+                            || (i >= 3 && tokens[i - 2].is_kw("not") && tokens[i - 3].is_kw("is")));
                     let in_expr_from = expr_from_depths.last() == Some(&paren_depth);
                     if !is_distinct_from && !in_expr_from {
                         expect_relation = true;
@@ -1075,9 +1265,22 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                     i += 1;
                     continue;
                 }
+                "with" => {
+                    expect_relation = false;
+                    if from_paren_depth.last() == Some(&paren_depth) {
+                        from_paren_depth.pop();
+                        in_from_list = !from_paren_depth.is_empty();
+                    }
+                    let ctes = collect_cte_names_at_with(tokens, i);
+                    if !ctes.is_empty() {
+                        cte_scopes.push((paren_depth, ctes));
+                    }
+                    i += 1;
+                    continue;
+                }
                 "where" | "group" | "order" | "having" | "limit" | "offset" | "union"
                 | "intersect" | "except" | "qualify" | "window" | "set" | "values" | "select"
-                | "with" | "returning" => {
+                | "returning" => {
                     expect_relation = false;
                     if from_paren_depth.last() == Some(&paren_depth) {
                         from_paren_depth.pop();
@@ -1153,6 +1356,18 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                     // Track the opening `(` depth so `FROM` inside `EXTRACT(YEAR FROM x)` or
                     // `TRIM(' ' FROM x)` is not mistaken for a relation clause.
                     expr_from_depths.push(paren_depth + 1);
+                } else if is_catalog_metadata_fn(fn_name) {
+                    let (s, e) = statement_bounds(tokens, i);
+                    match catalog_filter_connection(&tokens[s..e], conn_names) {
+                        Some(Some(alias)) => {
+                            entry.connections.insert(alias);
+                        }
+                        Some(None) => {}
+                        None => {
+                            entry.dynamic = true;
+                            return entry;
+                        }
+                    }
                 } else if parts.len() >= 2 && conn_names.contains(parts[0]) {
                     entry.connections.insert(parts[0].to_string());
                 } else {
@@ -1172,13 +1387,25 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                 expect_relation = false;
                 if parts.len() >= 2 && conn_names.contains(parts[0]) {
                     entry.connections.insert(parts[0].to_string());
+                } else if parts.len() >= 2 && parts[0] == "information_schema" {
+                    let (s, e) = statement_bounds(tokens, i);
+                    match catalog_filter_connection(&tokens[s..e], conn_names) {
+                        Some(Some(alias)) => {
+                            entry.connections.insert(alias);
+                        }
+                        Some(None) => {}
+                        None => {
+                            entry.dynamic = true;
+                            return entry;
+                        }
+                    }
                 } else if parts.len() >= 2 {
                     entry.refs.insert(ObjectRef {
                         kind: DefKind::View,
                         schema: Some(parts[parts.len() - 2].to_string()),
                         name: parts[parts.len() - 1].to_string(),
                     });
-                } else {
+                } else if !cte_scopes.iter().any(|(_, set)| set.contains(parts[0])) {
                     entry.refs.insert(ObjectRef {
                         kind: DefKind::View,
                         schema: None,
@@ -1205,43 +1432,49 @@ enum DefStmt<'a> {
     Drop {
         key: DefKey,
     },
+    Rename {
+        old: DefKey,
+        new: DefKey,
+    },
 }
 
-/// Parse a `CREATE [OR REPLACE] [VIEW|MACRO|FUNCTION] ...` or `DROP [VIEW|MACRO|FUNCTION] ...`
-/// statement, returning `None` for any other statement, for `TEMP`/`TEMPORARY` objects, or
-/// for objects qualified under `temp.` or an attached connection name.
+/// Parse a `CREATE [OR REPLACE] [VIEW|MACRO|FUNCTION] ...`, `DROP [VIEW|MACRO|FUNCTION] ...`,
+/// or `ALTER VIEW [IF EXISTS] <old> RENAME TO <new>` statement, returning `None` for any
+/// other statement, for `TEMP`/`TEMPORARY` objects, or for objects qualified under `temp.` or
+/// an attached connection name. Quoted identifiers are never mistaken for SQL keywords.
 fn parse_definition_stmt<'a>(stmt: &'a str, conn_names: &BTreeSet<String>) -> Option<DefStmt<'a>> {
     let mut cur = Lexer::new(stmt);
     let first = cur.next_word()?;
-    if first.eq_ignore_ascii_case("create") {
+    if first.is_kw("create") {
         let mut word = cur.next_word()?;
-        if word.eq_ignore_ascii_case("or") {
+        if word.is_kw("or") {
             let replace = cur.next_word()?;
-            if !replace.eq_ignore_ascii_case("replace") {
+            if !replace.is_kw("replace") {
                 return None;
             }
             word = cur.next_word()?;
         }
-        if word.eq_ignore_ascii_case("temp") || word.eq_ignore_ascii_case("temporary") {
+        if word.is_kw("temp") || word.is_kw("temporary") {
             return None;
         }
-        let kind = match word.to_ascii_lowercase().as_str() {
-            "view" => DefKind::View,
-            "macro" | "function" => DefKind::Macro,
-            _ => return None,
+        let kind = if word.is_kw("view") {
+            DefKind::View
+        } else if word.is_kw("macro") || word.is_kw("function") {
+            DefKind::Macro
+        } else {
+            return None;
         };
-        // Optional `TABLE` (e.g. `CREATE MACRO TABLE`) or `IF NOT EXISTS`.
+        // Optional `TABLE` (only for `CREATE MACRO TABLE`, never `CREATE VIEW "table"`) and
+        // optional unquoted `IF NOT EXISTS`.
         let mut next = cur.peek_word()?;
-        if next.eq_ignore_ascii_case("table") {
+        if kind == DefKind::Macro && next.is_kw("table") {
             cur.next_word();
             next = cur.peek_word()?;
         }
         let mut if_not_exists = false;
-        if next.eq_ignore_ascii_case("if") {
+        if next.is_kw("if") {
             cur.next_word();
-            if !cur.next_word()?.eq_ignore_ascii_case("not")
-                || !cur.next_word()?.eq_ignore_ascii_case("exists")
-            {
+            if !cur.next_word()?.is_kw("not") || !cur.next_word()?.is_kw("exists") {
                 return None;
             }
             if_not_exists = true;
@@ -1254,32 +1487,62 @@ fn parse_definition_stmt<'a>(stmt: &'a str, conn_names: &BTreeSet<String>) -> Op
             if_not_exists,
         });
     }
-    if first.eq_ignore_ascii_case("drop") {
+    if first.is_kw("drop") {
         let word = cur.next_word()?;
-        let kind = match word.to_ascii_lowercase().as_str() {
-            "view" => DefKind::View,
-            "macro" | "function" => DefKind::Macro,
-            _ => return None,
+        let kind = if word.is_kw("view") {
+            DefKind::View
+        } else if word.is_kw("macro") || word.is_kw("function") {
+            DefKind::Macro
+        } else {
+            return None;
         };
-        if cur
-            .peek_word()
-            .is_some_and(|w| w.eq_ignore_ascii_case("table"))
-        {
+        if kind == DefKind::Macro && cur.peek_word().is_some_and(|w| w.is_kw("table")) {
             cur.next_word();
         }
-        if cur
-            .peek_word()
-            .is_some_and(|w| w.eq_ignore_ascii_case("if"))
-        {
+        if cur.peek_word().is_some_and(|w| w.is_kw("if")) {
             cur.next_word();
-            if !cur.next_word()?.eq_ignore_ascii_case("exists") {
+            if !cur.next_word()?.is_kw("exists") {
                 return None;
             }
         }
         let key = cur.next_def_key(kind, conn_names)?;
         return Some(DefStmt::Drop { key });
     }
+    if first.is_kw("alter") {
+        let word = cur.next_word()?;
+        if !word.is_kw("view") {
+            return None;
+        }
+        if cur.peek_word().is_some_and(|w| w.is_kw("if")) {
+            cur.next_word();
+            if !cur.next_word()?.is_kw("exists") {
+                return None;
+            }
+        }
+        let old = cur.next_def_key(DefKind::View, conn_names)?;
+        if !cur.next_word()?.is_kw("rename") || !cur.next_word()?.is_kw("to") {
+            return None;
+        }
+        let new_name = cur.next_word()?.text.to_lowercase();
+        let new = DefKey {
+            kind: DefKind::View,
+            schema: old.schema.clone(),
+            name: new_name,
+        };
+        return Some(DefStmt::Rename { old, new });
+    }
     None
+}
+
+struct LexWord {
+    text: String,
+    quoted: bool,
+}
+
+impl LexWord {
+    fn is_kw(&self, kw: &str) -> bool {
+        !self.quoted && self.text.eq_ignore_ascii_case(kw)
+    }
 }
 
 struct Lexer<'a> {
@@ -1314,7 +1577,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn peek_word(&self) -> Option<String> {
+    fn peek_word(&self) -> Option<LexWord> {
         let mut copy = Lexer {
             src: self.src,
             pos: self.pos,
@@ -1322,7 +1585,7 @@ impl<'a> Lexer<'a> {
         copy.next_word()
     }
 
-    fn next_word(&mut self) -> Option<String> {
+    fn next_word(&mut self) -> Option<LexWord> {
         self.skip_trivia();
         let bytes = self.src.as_bytes();
         if self.pos >= bytes.len() {
@@ -1333,12 +1596,18 @@ impl<'a> Lexer<'a> {
             quote @ (b'"' | b'`') => {
                 let (end, _) = next_piece(bytes, start);
                 self.pos = end;
-                Some(unquote_ident(&self.src[start..end], quote))
+                Some(LexWord {
+                    text: unquote_ident(&self.src[start..end], quote),
+                    quoted: true,
+                })
             }
             b if is_tag_byte(b, true) => {
                 let (end, _) = next_piece(bytes, start);
                 self.pos = end;
-                Some(self.src[start..end].to_string())
+                Some(LexWord {
+                    text: self.src[start..end].to_string(),
+                    quoted: false,
+                })
             }
             _ => None,
         }
@@ -1347,12 +1616,12 @@ impl<'a> Lexer<'a> {
     /// Read a `[catalog.][schema.]name` object identifier and turn it into a [`DefKey`],
     /// returning `None` for `temp.` objects or objects qualified under an attached connection.
     fn next_def_key(&mut self, kind: DefKind, conn_names: &BTreeSet<String>) -> Option<DefKey> {
-        let mut parts = vec![self.next_word()?];
+        let mut parts = vec![self.next_word()?.text];
         loop {
             self.skip_trivia();
             if self.src.as_bytes().get(self.pos) == Some(&b'.') {
                 self.pos += 1;
-                parts.push(self.next_word()?);
+                parts.push(self.next_word()?.text);
             } else {
                 break;
             }
@@ -2074,6 +2343,216 @@ mod tests {
                 &defs
             ),
             Needs::none()
+        );
+    }
+
+    #[test]
+    fn cte_shadowing_catalog_metadata_alter_rename_external_scope_and_quoted_keywords() {
+        let names = set(&["up", "other"]);
+        let mut defs = Definitions::default();
+        defs.record_sql(
+            "CREATE VIEW v AS SELECT * FROM up.t;\n\
+             CREATE VIEW \"table\" AS SELECT * FROM up.t;\n\
+             CREATE VIEW \"if\" AS SELECT * FROM other.t;\n\
+             CREATE VIEW customers AS SELECT * FROM other.t;\n",
+            &names,
+        );
+
+        // 1) CTE shadowing persistent view `v`: local CTE (plain, RECURSIVE, column-list,
+        // NOT MATERIALIZED, comma-separated) does not attach `up`, while malformed WITH,
+        // explicit `main.v`, or a CTE body reading `up.t` still attaches `up`.
+        assert_eq!(
+            needed(
+                "WITH v AS (SELECT 1 AS id) INSERT INTO audit SELECT id FROM v;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::none()
+        );
+        assert_eq!(
+            needed(
+                "WITH RECURSIVE a AS (SELECT 1), v (id) AS NOT MATERIALIZED (SELECT 2) SELECT * FROM v;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::none()
+        );
+        assert_eq!(
+            needed("WITH v AS broken SELECT * FROM v;", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed(
+                "WITH v AS (SELECT 1 AS id) SELECT * FROM main.v;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed(
+                "WITH x AS (SELECT * FROM v) SELECT * FROM x;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["up"]))
+        );
+        // Nested CTE pops when subquery closes so outer `FROM v` still resolves `v`.
+        assert_eq!(
+            needed(
+                "SELECT * FROM (WITH v AS (SELECT 1) SELECT * FROM v) sub JOIN v ON true;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["up"]))
+        );
+
+        // 2) `UNION DISTINCT FROM` vs `IS [NOT] DISTINCT FROM`.
+        assert_eq!(
+            needed(
+                "SELECT a IS NOT DISTINCT FROM up.x FROM local_t AS up;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::none()
+        );
+        assert_eq!(
+            needed(
+                "SELECT * FROM local_t UNION DISTINCT FROM up.t;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["up"]))
+        );
+
+        // 3) Catalogue metadata queries (`duckdb_tables`, `information_schema`, `SHOW`).
+        assert_eq!(
+            needed(
+                "SELECT 1; SELECT count(*) FROM duckdb_tables() WHERE database_name = 'up'; SELECT 2;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed(
+                "SELECT count(*) FROM duckdb_tables() WHERE 'up' = database_name;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed(
+                "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'main';",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::none()
+        );
+        assert_eq!(
+            needed("SELECT count(*) FROM duckdb_tables();", None, &names, &defs),
+            Needs::All
+        );
+        assert_eq!(
+            needed(
+                "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'up' OR schema_name = 'main';",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::All
+        );
+        assert_eq!(
+            needed(
+                "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'up' AND database_name = 'other';",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::All
+        );
+        assert_eq!(
+            needed(
+                "SELECT count(*) FROM duckdb_tables() WHERE database_name LIKE 'u%';",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::All
+        );
+        assert_eq!(
+            needed(
+                "SELECT * FROM information_schema.tables WHERE table_catalog = 'up';",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed(
+                "SELECT * FROM information_schema.tables;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::All
+        );
+        assert_eq!(needed("SHOW ALL TABLES;", None, &names, &defs), Needs::All);
+        assert_eq!(needed("SHOW DATABASES;", None, &names, &defs), Needs::All);
+
+        // 4) Quoted keyword view names (`"table"`, `"if"`).
+        assert_eq!(
+            needed("SELECT * FROM \"table\";", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed("SELECT * FROM \"if\";", None, &names, &defs),
+            Needs::Only(set(&["other"]))
+        );
+        defs.record_sql("DROP VIEW \"if\";", &names);
+        assert_eq!(
+            needed("SELECT * FROM \"if\";", None, &names, &defs),
+            Needs::none()
+        );
+
+        // 5) `ALTER VIEW v RENAME TO w` moves the definition from `v` to `w`.
+        defs.record_sql("ALTER VIEW v RENAME TO w;", &names);
+        assert_eq!(
+            needed("SELECT * FROM v;", None, &names, &defs),
+            Needs::none()
+        );
+        assert_eq!(
+            needed("SELECT * FROM w;", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
+
+        // 6) DuckDB-executed `connection: up` step resolves bare `customers` in `up`, NOT
+        // the Protocol database's stored `customers` view over `other`.
+        let manifest = Manifest::from_yaml_str(
+            "name: t\nconnections:\n  up:\n    type: sqlite\n    path: up.sqlite\n  \
+             other:\n    type: postgres\n    host: pg.internal\n\
+             steps:\n  - name: s\n    sql: s.sql\n    connection: up\n",
+        )
+        .unwrap();
+        let catalog = crate::connection::connection_catalog(&manifest);
+        let step = &manifest.top_level_steps()[0];
+        let sql = "SELECT * FROM customers";
+        let parsed = crate::asset::read_step_sql(&manifest, step, sql, None, &catalog).unwrap();
+        assert_eq!(
+            step_needs(&manifest, step, sql, Some(&parsed), &names, &defs),
+            Needs::Only(set(&["up"]))
         );
     }
 }

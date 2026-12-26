@@ -1395,3 +1395,113 @@ fn skipped_step_does_not_overwrite_on_init_view_replacement() {
         .json();
     assert_eq!(rows(&answer4), &json!([[2]]));
 }
+
+// A CTE shadowing a persistent view backed by a remote connection neither attaches that
+// connection nor turns an unchanged local step permanently stale.
+#[test]
+fn cte_shadowing_remote_view_stays_local_and_skips_on_rerun() {
+    let p = Protocol::new(
+        "name: cte_shadow\ndb: local.duckdb\nconnections:\n  down:\n    type: postgres\n    \
+         host: 127.0.0.1\n    port: 1\n    database: nope\n    credentials:\n      \
+         password: PG_CTE_UNSET_PW\n\
+         steps:\n  - name: mk\n    sql: mk.sql\n  - name: ins\n    sql: ins.sql\n",
+    );
+    // Seed a stored view `v` that references `down.t` using a local DuckDB file as `down`.
+    let seed = Command::new("duckdb")
+        .current_dir(p.dir())
+        .arg("local.duckdb")
+        .arg("-c")
+        .arg("ATTACH 'down.duckdb' AS down; CREATE TABLE down.t AS SELECT 99 AS id; CREATE VIEW v AS SELECT * FROM down.t;")
+        .output()
+        .expect("duckdb CLI available");
+    assert!(
+        seed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    p.write("mk.sql", "CREATE TABLE IF NOT EXISTS audit (id INTEGER);\n");
+    p.write(
+        "ins.sql",
+        "WITH v AS (SELECT 1 AS id) INSERT INTO audit SELECT id FROM v;\n",
+    );
+    p.run().ok();
+
+    let answer1 = p
+        .arc(&["sql", "query", "SELECT count(*) AS n FROM audit"], &[])
+        .ok()
+        .json();
+    assert_eq!(rows(&answer1), &json!([[1]]));
+
+    // Second run must skip `ins` without failing on `down`'s unset password or duplicating rows.
+    let out2 = p.run().ok();
+    assert!(
+        out2.stdout.contains("Skipped ins"),
+        "expected CTE-shadowed local insert to skip:\n{}",
+        out2.both()
+    );
+    let answer2 = p
+        .arc(&["sql", "query", "SELECT count(*) AS n FROM audit"], &[])
+        .ok()
+        .json();
+    assert_eq!(rows(&answer2), &json!([[1]]));
+}
+
+// Catalogue metadata queries such as `duckdb_tables()` attach declared connections so
+// catalog introspection sees external tables.
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn duckdb_tables_catalog_query_attaches_declared_connections() {
+    let p = Protocol::new(
+        "name: cat_meta\nconnections:\n  up:\n    type: sqlite\n    path: data/up.sqlite\n\
+         steps:\n  - name: inspect\n    sql: inspect.sql\n",
+    );
+    make_up_sqlite(&p);
+    p.write(
+        "inspect.sql",
+        "CREATE OR REPLACE TABLE found AS \
+         SELECT count(*) AS n FROM duckdb_tables() WHERE database_name = 'up';\n",
+    );
+    p.run().ok();
+    let answer = p
+        .arc(&["sql", "query", "SELECT n FROM found"], &[])
+        .ok()
+        .json();
+    assert_eq!(rows(&answer), &json!([[1]]));
+}
+
+// A generated SQL file referencing a local SQLite connection records the runtime
+// connection hash and skips cleanly on an unchanged second run without duplicating rows.
+#[test]
+#[ignore = "needs DuckDB's sqlite extension installed"]
+fn generated_sql_file_with_connection_skips_on_unchanged_second_run() {
+    let p = Protocol::new(
+        "name: gen_sqlite\nconnections:\n  up:\n    type: sqlite\n    path: data/up.sqlite\n\
+         steps:\n  - name: mk_audit\n    sql: mk_audit.sql\n  \
+         - name: gen\n    command: \"printf '%s\\n' 'INSERT INTO audit SELECT id FROM up.t;' > gen.sql\"\n    \
+           preconditions:\n      - command: \"test -f gen.sql\"\n  \
+         - name: run_gen\n    sql: gen.sql\n",
+    );
+    make_up_sqlite(&p);
+    p.write(
+        "mk_audit.sql",
+        "CREATE TABLE IF NOT EXISTS audit (id INTEGER);\n",
+    );
+    p.run().ok();
+    let answer1 = p
+        .arc(&["sql", "query", "SELECT count(*) AS n FROM audit"], &[])
+        .ok()
+        .json();
+    assert_eq!(rows(&answer1), &json!([[1]]));
+
+    let out2 = p.run().ok();
+    assert!(
+        out2.stdout.contains("Skipped run_gen"),
+        "expected generated SQL step to skip on unchanged rerun:\n{}",
+        out2.both()
+    );
+    let answer2 = p
+        .arc(&["sql", "query", "SELECT count(*) AS n FROM audit"], &[])
+        .ok()
+        .json();
+    assert_eq!(rows(&answer2), &json!([[1]]));
+}
