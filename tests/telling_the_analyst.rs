@@ -831,4 +831,60 @@ fn a_webhook_never_carries_the_home_directory_path() {
         "{stderr}"
     );
     assert_never_names(&url, &[&stdout, &stderr, &text]);
+
+    // 3. A sensitive secret that survives into an identifier field (such as the Protocol's
+    //    name) also refuses the webhook without echoing the secret, leaving the run green.
+    let lowercase_secret = "whsec_mfkq9r8gkyqrtwjupd8ilpzio2lalasw";
+    let secret_dir = tempfile::tempdir().unwrap();
+    let secret_manifest = format!(
+        "name: proto_{lowercase_secret}\ndb: build/h.duckdb\nnotify:\n  webhook: ARC_NOTIFY_URL\n  secret: ARC_NOTIFY_SECRET\nsteps:\n  - name: load\n    sql: models/load.sql\n  - name: parents\n    check: checks/parents.sql\n    risk: {RISK}\n    severity: warn\n"
+    );
+    std::fs::write(secret_dir.path().join("arcform.yaml"), secret_manifest).unwrap();
+    for (path, sql) in [
+        (
+            "models/load.sql",
+            "CREATE OR REPLACE TABLE codes AS SELECT '11-1' AS code;\n",
+        ),
+        ("checks/parents.sql", "SELECT code FROM codes;\n"),
+    ] {
+        let full = secret_dir.path().join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, sql).unwrap();
+    }
+
+    let recv = OpenReceiver::start();
+    let url = recv.url.clone();
+    let (code, stdout, stderr) = arc(
+        secret_dir.path(),
+        &["run"],
+        &[
+            ("ARC_NOTIFY_URL", &url),
+            ("ARC_NOTIFY_SECRET", lowercase_secret),
+        ],
+    );
+    let received = recv.finish();
+
+    assert!(
+        received.is_empty(),
+        "the webhook posted a body carrying a surviving secret: {:?}",
+        received
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    let (record, text) = read_record(secret_dir.path());
+    assert_eq!(record["run"]["outcome"], "success");
+    assert_eq!(record["run"]["notify"]["delivered"], false);
+    assert_eq!(record["run"]["notify"]["attempts"], 0);
+    let err = record["run"]["notify"]["error"].as_str().unwrap();
+    assert!(err.contains("credential"), "{err}");
+    assert!(!err.contains(lowercase_secret), "{err}");
+    assert!(
+        stderr.contains(&format!(
+            "warning: the notify webhook was not delivered: {err}"
+        )),
+        "{stderr}"
+    );
+    assert_never_names(&url, &[&stdout, &stderr, &text]);
 }

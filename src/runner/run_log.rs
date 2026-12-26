@@ -200,7 +200,7 @@ fn dir_prefixes(dir: &Path) -> Vec<String> {
     }
     // Without a trailing `/`, so `<dir>/…` is found however the directory was given.
     for p in &mut prefixes {
-        while p.len() > 1 && p.ends_with('/') {
+        while p.ends_with('/') {
             p.pop();
         }
     }
@@ -267,9 +267,9 @@ fn walk_public_paths(
                 let mut rest = s[at + h.len()..].chars();
                 match rest.next() {
                     None => true,
-                    Some(c) if std::path::is_separator(c) => true,
                     // A run of dots is punctuation unless a name follows it.
                     Some('.') => rest.find(|c| *c != '.').is_none_or(|c| !path_char(c)),
+                    // Path separators (`/` and `\`) are not `path_char`, so they match here too.
                     Some(c) => !path_char(c),
                 }
             })
@@ -584,6 +584,7 @@ mod tests {
         let canonical = dir.path().canonicalize().unwrap().display().to_string();
 
         assert!(dir_prefixes(Path::new("/")).is_empty());
+        assert!(dir_prefixes(Path::new("a")).is_empty());
 
         let bytes = public_notify_payload(
             sample_payload(&format!("broken rows in {shown}/data/codes.csv")),
@@ -613,12 +614,31 @@ mod tests {
         let exact_min = "s".repeat(MIN_LEN);
         let below_min = "z".repeat(MIN_LEN - 1);
 
-        // A surviving secret of length >= MIN_HEURISTIC_SECRET_LEN in any field (such as
-        // protocol name or risk) refuses delivery without echoing the secret.
+        // A surviving secret of length >= MIN_HEURISTIC_SECRET_LEN in any field (object
+        // value, array element, or object key) refuses delivery without echoing the secret.
         let mut with_secret_protocol = sample_payload("an orphaned code");
         with_secret_protocol["protocol"] = serde_json::json!(format!("proto-{exact_min}"));
         let err = public_notify_payload(
             with_secret_protocol,
+            dir.path(),
+            std::slice::from_ref(&exact_min),
+        )
+        .unwrap_err();
+        assert!(err.contains("credential"), "{err}");
+        assert!(!err.contains(&exact_min), "{err}");
+
+        let err = public_notify_payload(
+            sample_payload(&format!("risk mentions {exact_min}")),
+            dir.path(),
+            std::slice::from_ref(&exact_min),
+        )
+        .unwrap_err();
+        assert!(err.contains("credential"), "{err}");
+        assert!(!err.contains(&exact_min), "{err}");
+
+        let with_secret_key = serde_json::json!({ format!("k-{exact_min}"): "ok" });
+        let err = public_notify_payload(
+            with_secret_key,
             dir.path(),
             std::slice::from_ref(&exact_min),
         )
