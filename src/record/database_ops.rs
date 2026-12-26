@@ -19,6 +19,36 @@ use crate::database::types::TableRef;
 pub(super) const READ_TABLE: &str = "read-table";
 pub(super) const QUERY_IN_DATABASE: &str = "query-in-database";
 
+/// How database-operation argument checks use a Protocol manifest.
+#[derive(Clone, Copy)]
+pub(super) enum ManifestMode<'a> {
+    /// Recording or updating a step against a Protocol manifest: the
+    /// referenced connection must be declared, and `query-in-database` is
+    /// validated strictly in that connection's own SQL dialect.
+    Target(&'a Manifest),
+    /// Building a model offline (`operation_model` / unit tests): no manifest
+    /// is present, so `query-in-database` runs the conservative multi-dialect
+    /// check.
+    Offline,
+    /// Verifying an already-recorded `-- operation:` header for `as_recorded`:
+    /// `read-table` does not require the previously recorded connection to
+    /// still exist in `arcform.yaml`, and `query-in-database` accepts a query
+    /// valid in any supported dialect so unmodified models remain
+    /// `as_recorded: true` even after a connection is renamed or its `type:`
+    /// changes.
+    ReadBack,
+}
+
+const ALL_PASSTHROUGH_DIALECTS: [ConnectionType; 7] = [
+    ConnectionType::Athena,
+    ConnectionType::Duckdb,
+    ConnectionType::Postgres,
+    ConnectionType::Mysql,
+    ConnectionType::Bigquery,
+    ConnectionType::Snowflake,
+    ConnectionType::Redshift,
+];
+
 pub(super) const READ_TABLE_OP: Operation = Operation {
     long_name: READ_TABLE,
     stage: Stage::Connect,
@@ -155,7 +185,7 @@ fn read_table_parameters() -> serde_json::Value {
 
 pub(super) fn check_read_table(
     arguments: &serde_json::Map<String, serde_json::Value>,
-    manifest: Option<&Manifest>,
+    mode: ManifestMode<'_>,
 ) -> Result<()> {
     let connection = arguments
         .get("connection")
@@ -192,7 +222,7 @@ pub(super) fn check_read_table(
             )));
         }
     }
-    if let Some(manifest) = manifest
+    if let ManifestMode::Target(manifest) = mode
         && !manifest.connections.contains_key(connection)
     {
         return Err(undeclared_connection(connection, manifest));
@@ -251,14 +281,15 @@ fn query_in_database_parameters() -> serde_json::Value {
 }
 
 /// Validate `query-in-database` arguments: checks the connection name syntax,
-/// refuses leading UTF-8 BOM, empty text, and NUL bytes, and then either
-/// validates `query` strictly in the declared connection's dialect when
-/// `manifest` is available, or runs the conservative offline multi-dialect
-/// check when no manifest is present (such as `operation_model`).
+/// refuses leading UTF-8 BOM, empty text, and NUL bytes, and validates `query`
+/// according to `mode`: strictly in the declared connection's dialect for
+/// [`ManifestMode::Target`], conservatively across every dialect for
+/// [`ManifestMode::Offline`], or accepting any supported dialect for
+/// [`ManifestMode::ReadBack`].
 pub(super) fn check_query_in_database(
     arguments: &serde_json::Map<String, serde_json::Value>,
     step_name: &str,
-    manifest: Option<&Manifest>,
+    mode: ManifestMode<'_>,
 ) -> Result<()> {
     let connection = arguments
         .get("connection")
@@ -287,68 +318,76 @@ pub(super) fn check_query_in_database(
         )));
     }
 
-    if let Some(manifest) = manifest {
-        let Some(conn) = manifest.connections.get(connection) else {
-            return Err(undeclared_connection(connection, manifest));
-        };
-        crate::connection::extract_passthrough_select(query, step_name, conn.r#type)?;
-        return Ok(());
-    }
-
-    // Without a Protocol manifest (e.g. `operation_model`), the connection's
-    // dialect is unknown. Check with `extract_passthrough_select` across every
-    // dialect arc runs without short-circuiting: any non-parse, non-empty
-    // refusal (writes, CREATE TABLE, multi-statement scripts, SELECT ... INTO,
-    // or unplaceable version-hint cuts) fails immediately even if another
-    // dialect treats the syntax as a comment. A query passes offline only when
-    // at least one dialect accepts it and none raises such a refusal.
-    const DIALECTS: [ConnectionType; 7] = [
-        ConnectionType::Athena,
-        ConnectionType::Duckdb,
-        ConnectionType::Postgres,
-        ConnectionType::Mysql,
-        ConnectionType::Bigquery,
-        ConnectionType::Snowflake,
-        ConnectionType::Redshift,
-    ];
-    let mut any_ok = false;
-    let mut first_err = None;
-    let mut semantic_err = None;
-    for kind in DIALECTS {
-        match crate::connection::extract_passthrough_select(query, step_name, kind) {
-            Ok(_) => any_ok = true,
-            Err(err) => {
-                let msg = err.to_string();
-                let is_parse_or_empty =
-                    msg.contains("could not be read as") || msg.contains("holds no statement");
-                if !is_parse_or_empty && semantic_err.is_none() {
-                    semantic_err = Some(err);
-                } else if first_err.is_none() {
-                    first_err = Some(err);
-                }
+    match mode {
+        ManifestMode::Target(manifest) => {
+            let Some(conn) = manifest.connections.get(connection) else {
+                return Err(undeclared_connection(connection, manifest));
+            };
+            crate::connection::extract_passthrough_select(query, step_name, conn.r#type)?;
+            Ok(())
+        }
+        ManifestMode::ReadBack => {
+            if ALL_PASSTHROUGH_DIALECTS.iter().any(|&kind| {
+                crate::connection::extract_passthrough_select(query, step_name, kind).is_ok()
+            }) {
+                Ok(())
+            } else {
+                Err(refused(format!(
+                    "the argument `query` of `{QUERY_IN_DATABASE}` could not be read as a \
+                     read-only SQL query in any supported dialect"
+                )))
             }
         }
-    }
-    if let Some(err) = semantic_err {
-        return Err(err);
-    }
-    if any_ok {
-        Ok(())
-    } else {
-        let detail = first_err
-            .map(|e| e.to_string())
-            .and_then(|msg| msg.split_once("SQL: ").map(|(_, rest)| rest.to_string()));
-        let reason = match detail {
-            Some(detail) => format!(
-                "the argument `query` of `{QUERY_IN_DATABASE}` could not be read as a read-only \
-                 SQL query in any supported dialect: {detail}"
-            ),
-            None => format!(
-                "the argument `query` of `{QUERY_IN_DATABASE}` could not be read as a read-only \
-                 SQL query in any supported dialect"
-            ),
-        };
-        Err(refused(reason))
+        ManifestMode::Offline => {
+            // Without a Protocol manifest (e.g. `operation_model`), the
+            // connection's dialect is unknown. Check with
+            // `extract_passthrough_select` across every dialect arc runs
+            // without short-circuiting: any non-parse, non-empty refusal
+            // (writes, CREATE TABLE, multi-statement scripts, SELECT ... INTO,
+            // or unplaceable version-hint cuts) fails immediately even if
+            // another dialect treats the syntax as a comment. A query passes
+            // offline only when at least one dialect accepts it and none raises
+            // such a refusal.
+            let mut any_ok = false;
+            let mut first_err = None;
+            let mut semantic_err = None;
+            for kind in ALL_PASSTHROUGH_DIALECTS {
+                match crate::connection::extract_passthrough_select(query, step_name, kind) {
+                    Ok(_) => any_ok = true,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let is_parse_or_empty = msg.contains("could not be read as")
+                            || msg.contains("holds no statement");
+                        if !is_parse_or_empty && semantic_err.is_none() {
+                            semantic_err = Some(err);
+                        } else if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = semantic_err {
+                return Err(err);
+            }
+            if any_ok {
+                Ok(())
+            } else {
+                let detail = first_err
+                    .map(|e| e.to_string())
+                    .and_then(|msg| msg.split_once("SQL: ").map(|(_, rest)| rest.to_string()));
+                let reason = match detail {
+                    Some(detail) => format!(
+                        "the argument `query` of `{QUERY_IN_DATABASE}` could not be read as a \
+                         read-only SQL query in any supported dialect: {detail}"
+                    ),
+                    None => format!(
+                        "the argument `query` of `{QUERY_IN_DATABASE}` could not be read as a \
+                         read-only SQL query in any supported dialect"
+                    ),
+                };
+                Err(refused(reason))
+            }
+        }
     }
 }
 

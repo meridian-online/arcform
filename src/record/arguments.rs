@@ -127,26 +127,27 @@ impl Operation {
         &self,
         arguments: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<()> {
-        self.admit_with_manifest(arguments, self.long_name, None)
+        self.admit_with_mode(
+            arguments,
+            self.long_name,
+            database_ops::ManifestMode::Offline,
+        )
     }
 
-    /// Like [`Operation::admit`], but when a Protocol `manifest` is present,
-    /// `read-table` and `query-in-database` verify the declared connection
-    /// against `manifest`, and `query-in-database` validates its `query`
-    /// strictly in that connection's own SQL dialect rather than running the
-    /// offline multi-dialect check.
-    pub(super) fn admit_with_manifest(
+    /// Like [`Operation::admit`], controlling how database-reading operations
+    /// validate their `connection` and `query` via `mode`.
+    pub(super) fn admit_with_mode(
         &self,
         arguments: &serde_json::Map<String, serde_json::Value>,
         step_name: &str,
-        manifest: Option<&Manifest>,
+        mode: database_ops::ManifestMode<'_>,
     ) -> Result<()> {
         let schema = (self.parameters)();
         self.admit_object(&schema, arguments, None)?;
         match self.long_name {
-            database_ops::READ_TABLE => database_ops::check_read_table(arguments, manifest),
+            database_ops::READ_TABLE => database_ops::check_read_table(arguments, mode),
             database_ops::QUERY_IN_DATABASE => {
-                database_ops::check_query_in_database(arguments, step_name, manifest)
+                database_ops::check_query_in_database(arguments, step_name, mode)
             }
             _ => self.checks.map_or(Ok(()), |checks| checks(arguments)),
         }

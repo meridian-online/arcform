@@ -715,6 +715,199 @@ fn query_in_database_refuses_a_write() {
         assert_eq!(updated_read["as_recorded"], true, "{updated_read}");
         assert_eq!(updated_read["arguments"]["query"], updated_query);
     }
+
+    // A hand-crafted model whose `-- operation:` header and body both hold a
+    // write statement is still `as_recorded: false`.
+    let crafted_yaml = format!(
+        "{}  - name: forged_write\n    sql: models/99_forged_write.sql\n    connection: pg_db\n",
+        p.read("arcform.yaml")
+    );
+    std::fs::write(p.dir.join("arcform.yaml"), crafted_yaml).unwrap();
+    std::fs::write(
+        p.dir.join("models/99_forged_write.sql"),
+        "-- generated: query-in-database\n\
+         -- operation: {\"arguments\":{\"connection\":\"pg_db\",\"query\":\"DELETE FROM orders\"},\"operation\":\"query-in-database\"}\n\
+         DELETE FROM orders\n",
+    )
+    .unwrap();
+    let forged_read: Value = serde_json::from_str(&ok(
+        &p.arc(&["operation", "read", "forged_write"]),
+        "operation read forged_write",
+    ))
+    .unwrap();
+    assert_eq!(forged_read["as_recorded"], false, "{forged_read}");
+}
+
+#[test]
+fn renaming_or_changing_a_connection_keeps_unmodified_models_updatable() {
+    // 1. Renaming a connection after recording `read-table` keeps `as_recorded: true`
+    //    and lets `arc operation update` repoint the step to the new connection name.
+    let rt = Protocol::new(MANIFEST_SQLITE);
+    ok(
+        &rt.arc(&[
+            "operation",
+            "record",
+            "read-table",
+            "--name",
+            "orders_tbl",
+            "--arg",
+            "connection=shop_db",
+            "--arg",
+            "table=main.orders",
+        ]),
+        "record read-table before rename",
+    );
+    let renamed_yaml = rt.read("arcform.yaml").replace("shop_db:", "warehouse:");
+    std::fs::write(rt.dir.join("arcform.yaml"), renamed_yaml).unwrap();
+
+    let rt_read: Value = serde_json::from_str(&ok(
+        &rt.arc(&["operation", "read", "orders_tbl"]),
+        "operation read after read-table connection rename",
+    ))
+    .unwrap();
+    assert_eq!(rt_read["as_recorded"], true, "{rt_read}");
+
+    ok(
+        &rt.arc(&[
+            "operation",
+            "update",
+            "--step",
+            "orders_tbl",
+            "--arg",
+            "connection=warehouse",
+        ]),
+        "update read-table after connection rename",
+    );
+    assert!(
+        rt.read("models/01_orders_tbl.sql")
+            .contains("FROM warehouse.main.orders;"),
+        "{}",
+        rt.read("models/01_orders_tbl.sql")
+    );
+
+    // 2. Renaming a connection after recording a Postgres-specific `query-in-database`
+    //    keeps `as_recorded: true` and lets `arc operation update` migrate it.
+    let pg = Protocol::new(MANIFEST_POSTGRES);
+    ok(
+        &pg.arc(&[
+            "operation",
+            "record",
+            "query-in-database",
+            "--name",
+            "pg_step",
+            "--arg",
+            "connection=pg_db",
+            "--arg",
+            "query=SELECT $$a; SELECT 1$$ AS s",
+        ]),
+        "record postgres query-in-database",
+    );
+    let pg_renamed = pg
+        .read("arcform.yaml")
+        .replace("pg_db:", "pg_v2:")
+        .replace("connection: pg_db", "connection: pg_v2");
+    std::fs::write(pg.dir.join("arcform.yaml"), pg_renamed).unwrap();
+
+    let pg_read: Value = serde_json::from_str(&ok(
+        &pg.arc(&["operation", "read", "pg_step"]),
+        "operation read after postgres connection rename",
+    ))
+    .unwrap();
+    assert_eq!(pg_read["as_recorded"], true, "{pg_read}");
+
+    ok(
+        &pg.arc(&[
+            "operation",
+            "update",
+            "--step",
+            "pg_step",
+            "--arg",
+            "connection=pg_v2",
+        ]),
+        "update query-in-database after connection rename",
+    );
+    assert_eq!(
+        Manifest::load(&pg.dir).unwrap().top_level_steps()[0]
+            .connection
+            .as_deref(),
+        Some("pg_v2")
+    );
+
+    // 3. Changing a connection's `type:` from `duckdb` to `postgres` after recording
+    //    a DuckDB-only query keeps `as_recorded: true` so `arc operation update`
+    //    can migrate the SQL to valid Postgres SQL (while still refusing to keep
+    //    the DuckDB-only SQL unchanged).
+    let mig = Protocol::new(MANIFEST_DUCKDB);
+    ok(
+        &mig.arc(&[
+            "operation",
+            "record",
+            "query-in-database",
+            "--name",
+            "orders_mig",
+            "--arg",
+            "connection=shop_db",
+            "--arg",
+            "query=SELECT * EXCLUDE (id) FROM orders",
+        ]),
+        "record duckdb query-in-database",
+    );
+    let mig_yaml = "\
+name: shop
+engine: duckdb
+db: shop.duckdb
+
+connections:
+  shop_db:
+    type: postgres
+    host: localhost
+    database: app
+
+steps:
+  - name: orders_mig
+    sql: models/01_orders_mig.sql
+    connection: shop_db
+";
+    std::fs::write(mig.dir.join("arcform.yaml"), mig_yaml).unwrap();
+
+    let mig_read: Value = serde_json::from_str(&ok(
+        &mig.arc(&["operation", "read", "orders_mig"]),
+        "operation read after connection type change",
+    ))
+    .unwrap();
+    assert_eq!(mig_read["as_recorded"], true, "{mig_read}");
+
+    // Keeping the DuckDB-only SQL is still refused against the new `postgres` type.
+    fail(
+        &mig.arc(&[
+            "operation",
+            "update",
+            "--step",
+            "orders_mig",
+            "--description",
+            "still duckdb syntax",
+        ]),
+        "update keeping duckdb syntax on postgres connection",
+    );
+
+    // Migrating the SQL to valid Postgres syntax succeeds.
+    ok(
+        &mig.arc(&[
+            "operation",
+            "update",
+            "--step",
+            "orders_mig",
+            "--arg",
+            "query=SELECT amount FROM orders",
+        ]),
+        "update query-in-database after connection type change",
+    );
+    assert!(
+        mig.read("models/01_orders_mig.sql")
+            .ends_with("SELECT amount FROM orders\n"),
+        "{}",
+        mig.read("models/01_orders_mig.sql")
+    );
 }
 
 #[test]

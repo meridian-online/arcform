@@ -2695,8 +2695,11 @@ impl Operation {
         } else {
             None
         };
-        let built =
-            self.model_with_manifest(on, reads, name, arguments, manifest_for_conn.as_ref())?;
+        let mode = match manifest_for_conn.as_ref() {
+            Some(manifest) => database_ops::ManifestMode::Target(manifest),
+            None => database_ops::ManifestMode::Offline,
+        };
+        let built = self.model_with_mode(on, reads, name, arguments, mode)?;
         let step_connection =
             resolve_step_connection(self.long_name, connection, built.connection)?;
         for table in built.reads.tables() {
@@ -2755,18 +2758,24 @@ impl Operation {
         name: &str,
         arguments: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<BuiltModel> {
-        self.model_with_manifest(on, reads, name, arguments, None)
+        self.model_with_mode(
+            on,
+            reads,
+            name,
+            arguments,
+            database_ops::ManifestMode::Offline,
+        )
     }
 
-    fn model_with_manifest(
+    fn model_with_mode(
         &self,
         on: Option<&str>,
         reads: &serde_json::Map<String, serde_json::Value>,
         name: &str,
         arguments: &serde_json::Map<String, serde_json::Value>,
-        manifest: Option<&Manifest>,
+        mode: database_ops::ManifestMode<'_>,
     ) -> Result<BuiltModel> {
-        self.admit_with_manifest(arguments, name, manifest)?;
+        self.admit_with_mode(arguments, name, mode)?;
         let reads = self.admit_reads(on, reads)?;
         if let Some(reads_checks) = self.reads_checks {
             reads_checks(&reads, arguments)?;
@@ -2911,16 +2920,6 @@ fn parse_operation_record(
     model: &str,
     catalogue: &[Operation],
 ) -> Result<Option<ParsedOperationRecord>> {
-    parse_operation_record_with_manifest(sql_abs, step_name, model, catalogue, None)
-}
-
-fn parse_operation_record_with_manifest(
-    sql_abs: &Path,
-    step_name: &str,
-    model: &str,
-    catalogue: &[Operation],
-    manifest: Option<&Manifest>,
-) -> Result<Option<ParsedOperationRecord>> {
     if !sql_is_generated(model) {
         return Ok(None);
     }
@@ -2963,8 +2962,14 @@ fn parse_operation_record_with_manifest(
         .iter()
         .find(|op| op.long_name == long_name)
         .is_some_and(|op| {
-            op.model_with_manifest(on.as_deref(), &reads, step_name, &arguments, manifest)
-                .is_ok_and(|built| built.contents == model)
+            op.model_with_mode(
+                on.as_deref(),
+                &reads,
+                step_name,
+                &arguments,
+                database_ops::ManifestMode::ReadBack,
+            )
+            .is_ok_and(|built| built.contents == model)
         });
     Ok(Some(ParsedOperationRecord {
         long_name: long_name.to_string(),
@@ -3051,14 +3056,7 @@ pub(crate) fn read_step(dir: &Path, step_name: &str) -> Result<serde_json::Value
         step: step_name.to_string(),
         path: sql_abs.clone(),
     })?;
-    let Some(parsed) = parse_operation_record_with_manifest(
-        &sql_abs,
-        step_name,
-        &model,
-        CATALOGUE,
-        Some(&manifest),
-    )?
-    else {
+    let Some(parsed) = parse_operation_record(&sql_abs, step_name, &model, CATALOGUE)? else {
         return Ok(none);
     };
 
@@ -3223,14 +3221,7 @@ pub(crate) fn recorded_operation_for_update(dir: &Path, step_name: &str) -> Resu
         )));
     };
     let (sql_abs, current) = read_step_sql_for_update(dir, step_name, sql_rel)?;
-    let Some(parsed) = parse_operation_record_with_manifest(
-        &sql_abs,
-        step_name,
-        &current,
-        CATALOGUE,
-        Some(&manifest),
-    )?
-    else {
+    let Some(parsed) = parse_operation_record(&sql_abs, step_name, &current, CATALOGUE)? else {
         return Err(refused(format!(
             "step `{step_name}` was not recorded as an operation; only a generated operation \
              step can be updated in place"
@@ -3321,14 +3312,7 @@ fn update_operation_with_catalogue(
         )));
     };
     let (sql_abs, current) = read_step_sql_for_update(dir, step_name, sql_rel)?;
-    let Some(parsed) = parse_operation_record_with_manifest(
-        &sql_abs,
-        step_name,
-        &current,
-        catalogue,
-        Some(&manifest_before),
-    )?
-    else {
+    let Some(parsed) = parse_operation_record(&sql_abs, step_name, &current, catalogue)? else {
         return Err(refused(format!(
             "step `{step_name}` was not recorded as an operation; only a generated operation \
              step can be updated in place"
@@ -3374,12 +3358,12 @@ fn update_operation_with_catalogue(
     let Some(op) = catalogue.iter().find(|op| op.long_name == target_long_name) else {
         return Err(not_held(target_long_name));
     };
-    let built = op.model_with_manifest(
+    let built = op.model_with_mode(
         target_on,
         target_reads,
         step_name,
         target_arguments,
-        Some(&manifest_before),
+        database_ops::ManifestMode::Target(&manifest_before),
     )?;
     for table in built.reads.tables() {
         made_by_a_step_before(dir, table, Some(step_name))?;
