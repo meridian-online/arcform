@@ -1003,7 +1003,8 @@ fn check_ranged_response(
 
 #[cfg(feature = "opendal")]
 fn parse_ascii_u64(s: &str) -> Option<u64> {
-    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    s.bytes()
+        .all(|b| b.is_ascii_digit())
         .then(|| s.parse::<u64>().ok())
         .flatten()
 }
@@ -2463,12 +2464,176 @@ mod tests {
 
     #[cfg(feature = "opendal")]
     #[test]
+    fn http_operator_follows_redirects_only_when_uncredentialed() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                while reader.read_line(&mut head).is_ok_and(|n| n > 2) {}
+                let reply = if head.starts_with("GET /start ") {
+                    "HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if head.starts_with("GET /target ") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let _ = &server;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let authority = addr.to_string();
+
+        // Uncredentialed HTTP operator follows the redirect.
+        let uncred = {
+            let _guard = rt.enter();
+            build_operator(
+                StoreAddress {
+                    context: "test",
+                    scheme: "http",
+                    authority: &authority,
+                    credential: None,
+                },
+                None,
+                Some(Duration::from_secs(5)),
+                |_| Err(Error::ManifestValidation("unexpected".into())),
+                |_| None,
+                Error::ManifestValidation,
+            )
+            .unwrap()
+        };
+        let bytes = rt.block_on(uncred.read("start")).unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"ok");
+
+        // Credentialed HTTP operator refuses the redirect.
+        let cred = {
+            let _guard = rt.enter();
+            build_operator(
+                StoreAddress {
+                    context: "test",
+                    scheme: "http",
+                    authority: &authority,
+                    credential: None,
+                },
+                Some(HttpOperatorOptions {
+                    headers: vec![("Authorization".into(), "Bearer secret".into())],
+                    credentialed: true,
+                }),
+                Some(Duration::from_secs(5)),
+                |_| Err(Error::ManifestValidation("unexpected".into())),
+                |_| None,
+                Error::ManifestValidation,
+            )
+            .unwrap()
+        };
+        assert!(
+            rt.block_on(cred.read("start")).is_err(),
+            "credentialed HTTP operator must refuse redirects"
+        );
+    }
+
+    #[cfg(feature = "opendal")]
+    #[test]
+    fn range_checked_transport_refuses_200_on_ranged_get_and_allows_matching_206() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                while reader.read_line(&mut head).is_ok_and(|n| n > 2) {}
+                let reply = if head.starts_with("HEAD ") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n"
+                } else if head.starts_with("GET /ignores ") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcdefghij"
+                } else if head.starts_with("GET /partial ") {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfghij"
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let _ = &server;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let authority = addr.to_string();
+        let op = {
+            let _guard = rt.enter();
+            build_operator(
+                StoreAddress {
+                    context: "test",
+                    scheme: "http",
+                    authority: &authority,
+                    credential: None,
+                },
+                None,
+                Some(Duration::from_secs(5)),
+                |_| Err(Error::ManifestValidation("unexpected".into())),
+                |_| None,
+                Error::ManifestValidation,
+            )
+            .unwrap()
+        };
+
+        // Full read without Range succeeds with 200 OK.
+        let full = rt.block_on(op.read("ignores")).unwrap().to_bytes();
+        assert_eq!(&full[..], b"abcdefghij");
+
+        // Ranged read answered with 200 OK is refused permanently.
+        let err = rt
+            .block_on(async { op.read_with("ignores").range(5..).await })
+            .expect_err("ranged GET answered 200 must fail");
+        assert!(!err.is_temporary(), "{err}");
+        assert!(err.to_string().contains("200 OK"), "{err}");
+
+        // Ranged read answered with matching 206 Content-Range succeeds.
+        let part = rt
+            .block_on(async { op.read_with("partial").range(5..).await })
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&part[..], b"fghij");
+
+        // Non-GET (HEAD) with a Range header is not refused on 200 OK.
+        let transport = RangeCheckedTransport(
+            opendal_http_transport_reqwest::ReqwestTransport::new(reqwest::Client::new()),
+        );
+        let head_req = http::Request::head(format!("http://{authority}/ignores"))
+            .header(http::header::RANGE, "bytes=5-")
+            .body(opendal::Buffer::new())
+            .unwrap();
+        let resp = rt
+            .block_on(opendal::HttpTransport::fetch(&transport, head_req))
+            .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+    }
+
+    #[cfg(feature = "opendal")]
+    #[test]
     fn check_ranged_response_refuses_200_and_mismatched_206_and_allows_matching_206() {
         use http::{HeaderMap, HeaderValue, StatusCode, header};
 
         assert_eq!(parse_range_bounds("bytes=5-"), Some((5, None)));
+        assert_eq!(parse_range_bounds("bytes=5-5"), Some((5, Some(5))));
         assert_eq!(parse_range_bounds("bytes=5-9"), Some((5, Some(9))));
         assert_eq!(parse_range_bounds("BYTES=0-99"), Some((0, Some(99))));
+        assert_eq!(parse_range_bounds("bytes"), None);
+        assert_eq!(parse_range_bounds("bytes=5"), None);
         assert_eq!(parse_range_bounds("bytes=9-5"), None);
         assert_eq!(parse_range_bounds("bytes=-10"), None);
         assert_eq!(parse_range_bounds("bytes=0-1, 4-5"), None);
@@ -2478,9 +2643,12 @@ mod tests {
         assert_eq!(parse_content_range_bounds("bytes 5-9/10"), Some((5, 9)));
         assert_eq!(parse_content_range_bounds("bytes 5-9/*"), Some((5, 9)));
         assert_eq!(parse_content_range_bounds("BYTES 0-0/1"), Some((0, 0)));
+        assert_eq!(parse_content_range_bounds("bytes5-9/10"), None);
+        assert_eq!(parse_content_range_bounds("bytes 5-9"), None);
         assert_eq!(parse_content_range_bounds("bytes */10"), None);
         assert_eq!(parse_content_range_bounds("bytes 5-4/10"), None);
         assert_eq!(parse_content_range_bounds("bytes 5-10/10"), None);
+        assert_eq!(parse_content_range_bounds("bytes 5-11/10"), None);
         assert_eq!(parse_content_range_bounds("bytes +5-9/10"), None);
         assert_eq!(parse_content_range_bounds("items 5-9/10"), None);
 
@@ -2490,11 +2658,12 @@ mod tests {
         // 200 OK to any ranged GET is refused permanently (not retried by RetryLayer).
         let err = check_ranged_response(&asked, StatusCode::OK, &empty).unwrap_err();
         assert!(!err.is_temporary(), "200 refusal must be permanent: {err}");
+        assert!(err.to_string().contains("bytes=5-"), "{err}");
         let suffix = HeaderValue::from_static("bytes=-10");
         let err = check_ranged_response(&suffix, StatusCode::OK, &empty).unwrap_err();
         assert!(!err.is_temporary(), "suffix 200 refusal must be permanent");
 
-        // 206 with matching Content-Range is accepted (including clamped end on a bounded range).
+        // 206 with matching Content-Range is accepted (exact or clamped end on a bounded range).
         for cr in ["bytes 5-9/10", "bytes 5-9/*", "BYTES 5-5/6"] {
             let mut h = HeaderMap::new();
             h.insert(header::CONTENT_RANGE, HeaderValue::from_static(cr));
@@ -2503,11 +2672,10 @@ mod tests {
         }
         let bounded = HeaderValue::from_static("bytes=5-9");
         let mut h = HeaderMap::new();
-        h.insert(
-            header::CONTENT_RANGE,
-            HeaderValue::from_static("bytes 5-7/8"),
-        );
-        check_ranged_response(&bounded, StatusCode::PARTIAL_CONTENT, &h).unwrap();
+        for cr in ["bytes 5-9/10", "bytes 5-7/8"] {
+            h.insert(header::CONTENT_RANGE, HeaderValue::from_static(cr));
+            check_ranged_response(&bounded, StatusCode::PARTIAL_CONTENT, &h).unwrap();
+        }
         h.insert(
             header::CONTENT_RANGE,
             HeaderValue::from_static("bytes 5-12/20"),
@@ -2517,6 +2685,7 @@ mod tests {
             !err.is_temporary(),
             "oversized 206 must be permanent: {err}"
         );
+        assert!(err.to_string().contains("bytes 5-12/20"), "{err}");
 
         // 206 with wrong start, malformed header, or missing Content-Range is refused permanently.
         for cr in [
@@ -2532,6 +2701,10 @@ mod tests {
             }
             let err = check_ranged_response(&asked, StatusCode::PARTIAL_CONTENT, &h).unwrap_err();
             assert!(!err.is_temporary(), "{cr:?}: must be permanent: {err}");
+            assert!(err.to_string().contains("bytes=5-"), "{err}");
+            if let Some(val) = cr {
+                assert!(err.to_string().contains(val), "{err}");
+            }
         }
 
         // Non-200/206 statuses pass through to OpenDAL's own error parser.
