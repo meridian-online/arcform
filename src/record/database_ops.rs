@@ -19,9 +19,6 @@ use crate::database::types::TableRef;
 pub(super) const READ_TABLE: &str = "read-table";
 pub(super) const QUERY_IN_DATABASE: &str = "query-in-database";
 
-/// Names DuckDB reserves for its own catalogues, matching `src/connection.rs`.
-const RESERVED_CONNECTIONS: [&str; 4] = ["memory", "temp", "system", "main"];
-
 pub(super) const READ_TABLE_OP: Operation = Operation {
     long_name: READ_TABLE,
     stage: Stage::Connect,
@@ -31,7 +28,7 @@ pub(super) const READ_TABLE_OP: Operation = Operation {
     parameters: read_table_parameters,
     sql: read_table_sql,
     recognised: None,
-    checks: Some(read_table_checks),
+    checks: None,
     reads_checks: None,
     notes: None,
     extensions: None,
@@ -49,7 +46,7 @@ pub(super) const QUERY_IN_DATABASE_OP: Operation = Operation {
     parameters: query_in_database_parameters,
     sql: query_in_database_sql,
     recognised: None,
-    checks: Some(query_in_database_checks),
+    checks: None,
     reads_checks: None,
     notes: None,
     extensions: None,
@@ -67,7 +64,7 @@ pub(super) fn valid_connection_name(name: &str) -> Result<()> {
              then lowercase letters, digits or underscores"
         )));
     }
-    if RESERVED_CONNECTIONS.contains(&name) {
+    if crate::connection::RESERVED_NAMES.contains(&name) {
         return Err(refused(format!(
             "the connection name `{name}` is a name DuckDB reserves for its own catalogue"
         )));
@@ -125,32 +122,6 @@ pub(super) fn referenced_connection<'a>(
     }
 }
 
-/// Validate a database operation against a loaded Protocol `manifest`: the
-/// referenced connection must be declared under `connections:`, and for
-/// `query-in-database` the query must pass `extract_passthrough_query` in that
-/// connection's own SQL dialect.
-pub(super) fn validate_against_manifest(
-    long_name: &str,
-    step_name: &str,
-    arguments: &serde_json::Map<String, serde_json::Value>,
-    manifest: &Manifest,
-) -> Result<()> {
-    let Some(conn_name) = referenced_connection(long_name, arguments) else {
-        return Ok(());
-    };
-    let Some(conn) = manifest.connections.get(conn_name) else {
-        return Err(undeclared_connection(conn_name, manifest));
-    };
-    if long_name == QUERY_IN_DATABASE {
-        let query = arguments
-            .get("query")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        crate::connection::extract_passthrough_select(query, step_name, conn.r#type)?;
-    }
-    Ok(())
-}
-
 // ------------------------------------------------------------------ read-table
 
 fn read_table_parameters() -> serde_json::Value {
@@ -182,7 +153,10 @@ fn read_table_parameters() -> serde_json::Value {
     })
 }
 
-fn read_table_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+pub(super) fn check_read_table(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+    manifest: Option<&Manifest>,
+) -> Result<()> {
     let connection = arguments
         .get("connection")
         .and_then(serde_json::Value::as_str)
@@ -217,6 +191,11 @@ fn read_table_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> 
                  as DuckDB folds a name; name each column once"
             )));
         }
+    }
+    if let Some(manifest) = manifest
+        && !manifest.connections.contains_key(connection)
+    {
+        return Err(undeclared_connection(connection, manifest));
     }
     Ok(())
 }
@@ -269,10 +248,6 @@ fn query_in_database_parameters() -> serde_json::Value {
             },
         },
     })
-}
-
-fn query_in_database_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
-    check_query_in_database(arguments, QUERY_IN_DATABASE, None)
 }
 
 /// Validate `query-in-database` arguments: checks the connection name syntax,

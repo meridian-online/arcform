@@ -121,7 +121,7 @@ fn extract_passthrough_inner(
 
     match statement {
         Statement::Query(query) => {
-            refuse_writes(step_name, query)?;
+            refuse_writes(step_name, holds, query)?;
             let Some(all_code) = placed.as_deref() else {
                 return Err(refuse_here(
                     "holds a query whose ends arc could not place in the file",
@@ -178,7 +178,7 @@ fn extract_passthrough_inner(
                     &format!("is a CREATE TABLE ... AS with {changed}"),
                 ));
             }
-            refuse_writes(step_name, query)?;
+            refuse_writes(step_name, HOLDS, query)?;
             let Some(target) = ct.name.0.last().and_then(|part| part.as_ident()) else {
                 return Err(refuse(
                     step_name,
@@ -206,10 +206,10 @@ fn extract_passthrough_inner(
                 remote_sql: slice.to_string(),
             })
         }
-        other => Err(refuse(
-            step_name,
-            &format!("is {} statement", with_article(&statement_kind(other))),
-        )),
+        other => Err(refuse_here(&format!(
+            "is {} statement",
+            with_article(&statement_kind(other))
+        ))),
     }
 }
 
@@ -289,10 +289,10 @@ pub(crate) fn query_writes(query: &Query) -> bool {
     query.visit(&mut FindWrite).is_break()
 }
 
-fn refuse_writes(step_name: &str, query: &Query) -> Result<()> {
+fn refuse_writes(step_name: &str, holds: &str, query: &Query) -> Result<()> {
     match query.visit(&mut FindWrite) {
         ControlFlow::Continue(()) => Ok(()),
-        ControlFlow::Break(found) => Err(refuse(step_name, &found)),
+        ControlFlow::Break(found) => Err(refuse_with_holds(step_name, holds, &found)),
     }
 }
 
@@ -1357,5 +1357,26 @@ mod tests {
             )
             .contains("could not be read")
         );
+    }
+
+    #[test]
+    fn passthrough_select_refusals_cite_select_only_rule() {
+        for sql in [
+            "CREATE TABLE t AS SELECT 1",
+            "DELETE FROM orders",
+            "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d",
+        ] {
+            let err = extract_passthrough_select(sql, "recent_orders", ConnectionType::Postgres)
+                .expect_err("must be refused")
+                .to_string();
+            assert!(
+                err.contains(HOLDS_SELECT),
+                "expected SELECT-only rule for {sql:?}, got: {err}"
+            );
+            assert!(
+                !err.contains("CREATE TABLE ... AS SELECT"),
+                "must not advertise CREATE TABLE ... AS SELECT for {sql:?}, got: {err}"
+            );
+        }
     }
 }

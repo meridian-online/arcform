@@ -89,7 +89,7 @@ pub struct Connection {
 }
 
 /// Names DuckDB uses for its own catalogues, which a connection cannot take.
-const RESERVED_NAMES: [&str; 4] = ["memory", "temp", "system", "main"];
+pub(crate) const RESERVED_NAMES: [&str; 4] = ["memory", "temp", "system", "main"];
 
 impl ConnectionType {
     /// The type an `engine:` name stands for, in any case, or `None` for a name that is
