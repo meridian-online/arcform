@@ -105,7 +105,7 @@ impl StepRun<'_> {
                         skip_reason = Some(*reason);
                     }
                     Ok(false) => {}
-                    Err(err) => return Err(self.fail_step_state(step, progress, 0, None, err)),
+                    Err(err) => return Err(self.fail_step_state(step, progress, None, err)),
                 }
             }
             (is_stale, skip_reason)
@@ -279,13 +279,16 @@ impl StepRun<'_> {
         // (preserved across any intervening failed attempt via `last_success_sql_hash`),
         // used to safely drop a previously created `manage-ddl` `rename_table`
         // destination on re-run without touching untracked tables or table comments.
-        let rerun_owned_rename = !sql_hash.is_empty()
-            && self
-                .state
-                .get_step_state(&step.name)
-                .ok()
-                .flatten()
-                .is_some_and(|prev| prev.last_success_sql_hash == sql_hash);
+        let prior_sql_state = if step.sql.is_some() {
+            match self.state.get_step_state(&step.name) {
+                Ok(prev) => prev,
+                Err(err) => return Err(self.fail_step_state(step, progress, None, err)),
+            }
+        } else {
+            None
+        };
+        let rerun_owned_rename =
+            prior_sql_state.is_some_and(|prev| prev.last_success_sql_hash == sql_hash);
 
         let capture_stdout = step.output.is_some();
 
@@ -780,8 +783,13 @@ impl StepRun<'_> {
                                 return Err(self.fail_step_state(
                                     step,
                                     progress,
-                                    attempt,
-                                    Some((start_sec, step_start.elapsed())),
+                                    Some(ExecutedState {
+                                        attempts: attempt,
+                                        start_sec,
+                                        elapsed: step_start.elapsed(),
+                                        check: None,
+                                        child_run: output.child_run,
+                                    }),
                                     err,
                                 ));
                             }
@@ -817,8 +825,13 @@ impl StepRun<'_> {
                         return Err(self.fail_step_state(
                             step,
                             progress,
-                            attempt,
-                            Some((start_sec, step_start.elapsed())),
+                            Some(ExecutedState {
+                                attempts: attempt,
+                                start_sec,
+                                elapsed: step_start.elapsed(),
+                                check: check_section.take(),
+                                child_run: output.child_run,
+                            }),
                             err,
                         ));
                     }
@@ -1131,20 +1144,26 @@ impl StepRun<'_> {
     }
 
     /// Record a step that failed while reading or writing its state row: print `Failed`,
-    /// emit its stream event and `StepOutcome`, and return the scrubbed error. `timing` is
-    /// `Some((start_sec, elapsed))` once the step has executed.
+    /// emit its stream event and `StepOutcome` (preserving any check or child-run results
+    /// already produced when the step executed), and return the scrubbed error.
     fn fail_step_state(
         &mut self,
         step: &crate::manifest::Step,
         progress: &mut Progress,
-        attempts: u32,
-        timing: Option<(f64, Duration)>,
+        executed: Option<ExecutedState>,
         err: Error,
     ) -> Error {
         let err = self.scrubber.scrub_error(err);
-        let (start_sec, duration_sec, elapsed) = match timing {
-            Some((start, dur)) => (Some(start), Some(dur.as_secs_f64()), Some(dur)),
-            None => (None, None, None),
+        let (attempts, start_sec, duration_sec, elapsed, check, child_run) = match executed {
+            Some(exec) => (
+                exec.attempts,
+                Some(exec.start_sec),
+                Some(exec.elapsed.as_secs_f64()),
+                Some(exec.elapsed),
+                exec.check,
+                exec.child_run,
+            ),
+            None => (0, None, None, None, None, None),
         };
         println!(
             "{}",
@@ -1168,14 +1187,23 @@ impl StepRun<'_> {
                 start_sec,
                 duration_sec,
                 report: None,
-                check: None,
+                check,
                 measure: None,
                 packs: Vec::new(),
-                child_run: None,
+                child_run,
             },
         );
         err
     }
+}
+
+/// What a step had already produced before a post-execution state read or write failed.
+struct ExecutedState {
+    attempts: u32,
+    start_sec: f64,
+    elapsed: Duration,
+    check: Option<contract::CheckSection>,
+    child_run: Option<contract::ChildRunInfo>,
 }
 
 /// Record a failed step's row in the state backend, warning on stderr if the write also

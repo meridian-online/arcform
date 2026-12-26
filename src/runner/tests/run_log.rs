@@ -1157,3 +1157,471 @@ steps:
         Some((0, "error".to_string()))
     );
 }
+
+// When a `check:` step or `run_protocol` step has already executed and `record_step` or
+// `upstream_inputs` then fails, `steps[i].check`, `steps[i].child_run`, and `run.checks`
+// preserve the check and child-run results rather than dropping them to zero.
+#[test]
+fn a_failed_post_step_state_op_preserves_check_and_child_run_results() {
+    use crate::contract::Contract;
+    use crate::duckdb_lineage::Refusal;
+    use crate::duckdb_tokens::FileTokens;
+    use crate::engine::{
+        Engine, EngineInfo, EngineReport, ExtensionCatalog, ReportedExtension, SqlExecutionExtra,
+        StepOutput,
+    };
+    use crate::extension_meta::ExtensionSource;
+    use std::collections::BTreeSet;
+
+    /// Engine wrapper that writes a warning `answer.json` beside a check's `wrapper.sql`.
+    struct WarnCheckEngine {
+        inner: MockEngine,
+    }
+
+    impl Engine for WarnCheckEngine {
+        fn preflight(&self) -> Result<EngineInfo> {
+            self.inner.preflight()
+        }
+
+        fn execute_sql(
+            &self,
+            db_path: &Path,
+            sql_path: &Path,
+            env: &HashMap<String, String>,
+            timeout: Option<Duration>,
+            loaded: &mut Option<Vec<(String, ReportedExtension)>>,
+            extra: SqlExecutionExtra<'_>,
+        ) -> Result<StepOutput> {
+            if let Some(dir) = sql_path.parent()
+                && sql_path.file_name().is_some_and(|n| n == "wrapper.sql")
+            {
+                std::fs::write(
+                    dir.join("answer.json"),
+                    r#"{"rows_returned":2,"columns":["id"],"sample":[["a"],["b"]]}"#,
+                )
+                .unwrap();
+            }
+            self.inner
+                .execute_sql(db_path, sql_path, env, timeout, loaded, extra)
+        }
+
+        fn execute_command(
+            &self,
+            command: &str,
+            env: &HashMap<String, String>,
+            strip_env: &BTreeSet<String>,
+            readonly_vars: &[String],
+            capture_stdout: bool,
+            scrubber: Option<&crate::secrets::SecretScrubber>,
+            timeout: Option<Duration>,
+        ) -> Result<StepOutput> {
+            self.inner.execute_command(
+                command,
+                env,
+                strip_env,
+                readonly_vars,
+                capture_stdout,
+                scrubber,
+                timeout,
+            )
+        }
+
+        fn extension_platform(&self) -> Result<String> {
+            self.inner.extension_platform()
+        }
+
+        fn install_vetted_extension(
+            &self,
+            name: &str,
+            source: ExtensionSource,
+        ) -> Result<Option<PathBuf>> {
+            self.inner.install_vetted_extension(name, source)
+        }
+
+        fn force_install_vetted_extension(
+            &self,
+            name: &str,
+            source: ExtensionSource,
+        ) -> Result<Option<PathBuf>> {
+            self.inner.force_install_vetted_extension(name, source)
+        }
+
+        fn report(&self, extensions: &[String]) -> EngineReport {
+            self.inner.report(extensions)
+        }
+
+        fn statically_linked_extensions(&self) -> BTreeSet<String> {
+            self.inner.statically_linked_extensions()
+        }
+
+        fn extension_catalog(&self) -> Result<ExtensionCatalog> {
+            self.inner.extension_catalog()
+        }
+
+        fn tokenize(&self, file: &[u8]) -> std::result::Result<FileTokens, Refusal> {
+            self.inner.tokenize(file)
+        }
+
+        fn tokenizer_failure(&self) -> Option<String> {
+            self.inner.tokenizer_failure()
+        }
+
+        fn which(&self, printed: &str) -> String {
+            self.inner.which(printed)
+        }
+    }
+
+    // 1. A `severity: warn` check step returns 2 rows, then `record_step` fails.
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "\
+name: test
+steps:
+  - name: orphan_check
+    check: checks/orphans.sql
+    risk: orphan rows
+    severity: warn
+",
+        &[("checks/orphans.sql", "SELECT 1;\n")],
+    );
+    let engine = WarnCheckEngine {
+        inner: MockEngine::new(),
+    };
+    let state = FailingWriteState::failing_record_step();
+    let err = run(dir.path(), &engine, &state, false).unwrap_err();
+    assert!(matches!(err, Error::StateBackend(_)), "{err:?}");
+    let contract: Contract = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("build/.arcform/runs/run-1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(contract.run.outcome, "error");
+    assert_eq!(contract.run.checks.warned, 1);
+    assert_eq!(contract.run.checks.passed, 0);
+    assert_eq!(contract.run.checks.failed, 0);
+    assert_eq!(contract.steps[0].status.state, "failed");
+    let check = contract.steps[0]
+        .check
+        .as_ref()
+        .expect("check section preserved");
+    assert!(!check.success);
+    assert_eq!(check.rows_returned, 2);
+    assert_eq!(check.risk, "orphan rows");
+
+    // 2. A `run_protocol` step completes with child checks, then `record_step` fails.
+    let tmp = tempfile::tempdir().unwrap();
+    let child = tmp.path().join("child");
+    fs::create_dir_all(&child).unwrap();
+    setup_project(
+        &child,
+        "name: child\nsteps:\n  - name: c\n    command: echo c\n",
+        &[],
+    );
+    let parent = tmp.path().join("parent");
+    fs::create_dir_all(&parent).unwrap();
+    setup_project(
+        &parent,
+        "\
+name: parent
+steps:
+  - name: sub
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      outputs:
+        build/child.txt: build/out.txt
+",
+        &[("build/out.txt", "1")],
+    );
+    let child_info = contract::ChildRunInfo {
+        protocol: "../child".to_string(),
+        protocol_name: "child".to_string(),
+        revision: None,
+        source_hash: "h".to_string(),
+        run_id: "child-1".to_string(),
+        log_path: "build/.arcform/subflows/sub/work/build/.arcform/runs/child-1.json".to_string(),
+        outcome: "success".to_string(),
+        checks: contract::ChecksSummary {
+            passed: 2,
+            warned: 1,
+            failed: 0,
+        },
+        flagged_checks: vec![contract::CheckSection {
+            name: "warn_rows".to_string(),
+            risk: "soft warning".to_string(),
+            severity: "warn".to_string(),
+            success: false,
+            rows_returned: 2,
+            sample: Vec::new(),
+            sample_columns: Vec::new(),
+            error: None,
+        }],
+        failed_step: None,
+    };
+    let info_clone = child_info.clone();
+    let state2 = FailingWriteState::failing_record_step();
+    let err2 = crate::operator::test_run_hook::with(
+        move |_with, _ctx| {
+            Ok(StepOutput {
+                stderr: String::new(),
+                stdout: None,
+                report: None,
+                child_run: Some(info_clone.clone()),
+            })
+        },
+        || run(&parent, &MockEngine::new(), &state2, false),
+    )
+    .unwrap_err();
+    assert!(matches!(err2, Error::StateBackend(_)), "{err2:?}");
+    let contract2: Contract = serde_json::from_str(
+        &std::fs::read_to_string(parent.join("build/.arcform/runs/run-1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(contract2.run.outcome, "error");
+    assert_eq!(contract2.run.checks.passed, 2);
+    assert_eq!(contract2.run.checks.warned, 1);
+    assert_eq!(contract2.steps[0].status.state, "failed");
+    let cr = contract2.steps[0]
+        .child_run
+        .as_ref()
+        .expect("child_run preserved");
+    assert_eq!(cr.run_id, "child-1");
+    assert_eq!(cr.flagged_checks.len(), 1);
+
+    // 3. A `run_protocol` step that depends on an upstream step completes with child checks,
+    //    then `upstream_inputs` fails reading the upstream step's state -> child_run preserved.
+    let parent3 = tmp.path().join("parent3");
+    fs::create_dir_all(&parent3).unwrap();
+    setup_project(
+        &parent3,
+        "\
+name: parent3
+steps:
+  - name: prep
+    command: echo prep
+    produces: [build/in.txt]
+  - name: sub
+    op: run_protocol@1
+    depends_on: [build/in.txt]
+    with:
+      protocol: ../child
+      outputs:
+        build/child.txt: build/out.txt
+",
+        &[("build/in.txt", "a"), ("build/out.txt", "1")],
+    );
+    struct FailsPrepReadAfterRecord {
+        inner: MockStateBackend,
+        prep_recorded: std::cell::Cell<bool>,
+    }
+    impl StateBackend for FailsPrepReadAfterRecord {
+        fn init(&self) -> Result<()> {
+            self.inner.init()
+        }
+        fn get_step_state(&self, step_name: &str) -> Result<Option<crate::state::StepState>> {
+            if self.prep_recorded.get() && step_name == "prep" {
+                return Err(Error::StateBackend(
+                    "upstream prep state unreadable".to_string(),
+                ));
+            }
+            self.inner.get_step_state(step_name)
+        }
+        fn record_step(
+            &self,
+            step_name: &str,
+            ran_with: RanWith<'_>,
+            status: StepStatus,
+        ) -> Result<()> {
+            if step_name == "prep" {
+                self.prep_recorded.set(true);
+            }
+            self.inner.record_step(step_name, ran_with, status)
+        }
+        fn start_run(&self) -> Result<String> {
+            self.inner.start_run()
+        }
+        fn finish_run(
+            &self,
+            run_id: &str,
+            steps_executed: usize,
+            outcome: &str,
+            total_retries: usize,
+        ) -> Result<()> {
+            self.inner
+                .finish_run(run_id, steps_executed, outcome, total_retries)
+        }
+    }
+    let state3 = FailsPrepReadAfterRecord {
+        inner: MockStateBackend::new(),
+        prep_recorded: std::cell::Cell::new(false),
+    };
+    let info_clone3 = child_info;
+    let err3 = crate::operator::test_run_hook::with(
+        move |_with, _ctx| {
+            Ok(StepOutput {
+                stderr: String::new(),
+                stdout: None,
+                report: None,
+                child_run: Some(info_clone3.clone()),
+            })
+        },
+        || run(&parent3, &MockEngine::new(), &state3, false),
+    )
+    .unwrap_err();
+    assert!(matches!(err3, Error::StateBackend(_)), "{err3:?}");
+    let contract3: Contract = serde_json::from_str(
+        &std::fs::read_to_string(parent3.join("build/.arcform/runs/run-1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(contract3.run.outcome, "partial");
+    assert_eq!(contract3.run.checks.passed, 2);
+    assert_eq!(contract3.run.checks.warned, 1);
+    assert_eq!(contract3.steps[1].status.state, "failed");
+    assert_eq!(
+        contract3.steps[1]
+            .child_run
+            .as_ref()
+            .map(|c| c.run_id.as_str()),
+        Some("child-1")
+    );
+}
+
+// A state read failure before a SQL step executes — either in `compute_staleness` Phase 2b
+// or in `StepRun::run`'s `rerun_owned_rename` check — fails closed with `StateBackend`
+// rather than swallowing the error and executing the SQL step without its prior state.
+#[test]
+fn a_failed_state_read_before_a_sql_step_fails_closed() {
+    use crate::contract::Contract;
+
+    struct FailsNthReadOfStep {
+        inner: MockStateBackend,
+        target: &'static str,
+        fail_on: usize,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl StateBackend for FailsNthReadOfStep {
+        fn init(&self) -> Result<()> {
+            self.inner.init()
+        }
+
+        fn get_step_state(&self, step_name: &str) -> Result<Option<crate::state::StepState>> {
+            if step_name == self.target {
+                let n = self.reads.get() + 1;
+                self.reads.set(n);
+                if n == self.fail_on {
+                    return Err(Error::StateBackend("state read locked".to_string()));
+                }
+            }
+            self.inner.get_step_state(step_name)
+        }
+
+        fn record_step(
+            &self,
+            step_name: &str,
+            ran_with: RanWith<'_>,
+            status: StepStatus,
+        ) -> Result<()> {
+            self.inner.record_step(step_name, ran_with, status)
+        }
+
+        fn start_run(&self) -> Result<String> {
+            self.inner.start_run()
+        }
+
+        fn finish_run(
+            &self,
+            run_id: &str,
+            steps_executed: usize,
+            outcome: &str,
+            total_retries: usize,
+        ) -> Result<()> {
+            self.inner
+                .finish_run(run_id, steps_executed, outcome, total_retries)
+        }
+    }
+
+    // 1. Phase 2b of `compute_staleness`: read #1 in Phase 1 returns `None` (directly stale),
+    //    read #2 in Phase 2b fails -> run is refused with `StateBackend`, 0 steps executed.
+    let dir1 = tempfile::tempdir().unwrap();
+    setup_project(
+        dir1.path(),
+        "name: test\nsteps:\n  - name: s1\n    sql: models/s1.sql\n",
+        &[("models/s1.sql", "SELECT 1;\n")],
+    );
+    let engine1 = MockEngine::new();
+    let state1 = FailsNthReadOfStep {
+        inner: MockStateBackend::new(),
+        target: "s1",
+        fail_on: 2,
+        reads: std::cell::Cell::new(0),
+    };
+    let err1 = run(dir1.path(), &engine1, &state1, false).unwrap_err();
+    assert!(matches!(err1, Error::StateBackend(_)), "{err1:?}");
+    assert_eq!(state1.reads.get(), 2);
+    assert!(
+        !engine1
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| matches!(c, MockCall::Sql { .. })),
+        "s1 must not execute when Phase 2b state read failed"
+    );
+    assert_eq!(
+        state1.inner.runs.borrow()[0].1,
+        Some((0, "error".to_string()))
+    );
+
+    // 2. `rerun_owned_rename` in `StepRun::run`: under `force = true` (`compute_staleness`
+    //    skips state reads), `s1` succeeds, then reading `s2`'s state before `s2` runs fails
+    //    -> `s2` never executes, fails closed with `StateBackend`, and records `failed` with
+    //    0 attempts.
+    let dir2 = tempfile::tempdir().unwrap();
+    setup_project(
+        dir2.path(),
+        "name: test\nsteps:\n  - name: s1\n    sql: models/s1.sql\n  - name: s2\n    sql: models/s2.sql\n",
+        &[
+            ("models/s1.sql", "SELECT 1;\n"),
+            ("models/s2.sql", "SELECT 2;\n"),
+        ],
+    );
+    let engine2 = MockEngine::new();
+    let state2 = FailsNthReadOfStep {
+        inner: MockStateBackend::new(),
+        target: "s2",
+        fail_on: 1,
+        reads: std::cell::Cell::new(0),
+    };
+    let err2 = run(dir2.path(), &engine2, &state2, true).unwrap_err();
+    assert!(matches!(err2, Error::StateBackend(_)), "{err2:?}");
+    assert_eq!(state2.reads.get(), 1);
+    let sql_calls: Vec<String> = engine2
+        .calls
+        .borrow()
+        .iter()
+        .filter_map(|c| match c {
+            MockCall::Sql { sql_content, .. } => Some(sql_content.trim().to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sql_calls, vec!["SELECT 1;"], "s2 must not execute");
+    assert_eq!(
+        state2.inner.runs.borrow()[0].1,
+        Some((1, "error".to_string()))
+    );
+    let contract2: Contract = serde_json::from_str(
+        &std::fs::read_to_string(dir2.path().join("build/.arcform/runs/run-1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(contract2.run.outcome, "partial");
+    assert_eq!(contract2.steps[0].status.state, "success");
+    assert_eq!(contract2.steps[1].status.state, "failed");
+    assert_eq!(contract2.steps[1].attempts, 0);
+    assert!(
+        contract2.steps[1]
+            .status
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("state read locked"))
+    );
+}

@@ -389,17 +389,15 @@ pub(super) fn compute_staleness(inputs: &StalenessInputs) -> Result<Staleness> {
             if !stale.contains(&step.name) || reasons.contains_key(&step.name) {
                 continue;
             }
+            let Some(sql_rel) = step.sql.as_deref() else {
+                continue;
+            };
             let has_prior_success = state
-                .get_step_state(&step.name)
-                .ok()
-                .flatten()
+                .get_step_state(&step.name)?
                 .is_some_and(|prev| !prev.last_success_sql_hash.is_empty());
             if !has_prior_success {
                 continue;
             }
-            let Some(sql_rel) = step.sql_file() else {
-                continue;
-            };
             let Ok(sql_text) = std::fs::read_to_string(dir.join(sql_rel)) else {
                 continue;
             };
