@@ -753,3 +753,407 @@ fn a_refusing_source_ends_the_run_as_failed() {
     };
     assert_eq!(run_status(&err), "failed");
 }
+
+/// A state backend wrapper that fails `finish_run` (from a chosen 1-based call onwards)
+/// and/or `record_step`, recording every attempted `finish_run` call.
+struct FailingWriteState {
+    inner: MockStateBackend,
+    fail_finish_from: Option<usize>,
+    finish_error: String,
+    fail_record_step: bool,
+    finish_attempts: std::cell::RefCell<Vec<(usize, String)>>,
+}
+
+impl FailingWriteState {
+    fn failing_finish(message: &str) -> Self {
+        Self {
+            inner: MockStateBackend::new(),
+            fail_finish_from: Some(1),
+            finish_error: message.to_string(),
+            fail_record_step: false,
+            finish_attempts: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn failing_finish_from(inner: MockStateBackend, from_call: usize, message: &str) -> Self {
+        Self {
+            inner,
+            fail_finish_from: Some(from_call),
+            finish_error: message.to_string(),
+            fail_record_step: false,
+            finish_attempts: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn failing_record_step() -> Self {
+        Self {
+            inner: MockStateBackend::new(),
+            fail_finish_from: None,
+            finish_error: String::new(),
+            fail_record_step: true,
+            finish_attempts: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl StateBackend for FailingWriteState {
+    fn init(&self) -> Result<()> {
+        self.inner.init()
+    }
+
+    fn get_step_state(&self, step_name: &str) -> Result<Option<crate::state::StepState>> {
+        self.inner.get_step_state(step_name)
+    }
+
+    fn record_step(
+        &self,
+        step_name: &str,
+        ran_with: RanWith<'_>,
+        status: StepStatus,
+    ) -> Result<()> {
+        if self.fail_record_step {
+            return Err(Error::StateBackend(format!(
+                "state write locked recording {step_name}"
+            )));
+        }
+        self.inner.record_step(step_name, ran_with, status)
+    }
+
+    fn start_run(&self) -> Result<String> {
+        self.inner.start_run()
+    }
+
+    fn finish_run(
+        &self,
+        run_id: &str,
+        steps_executed: usize,
+        outcome: &str,
+        total_retries: usize,
+    ) -> Result<()> {
+        let mut attempts = self.finish_attempts.borrow_mut();
+        attempts.push((steps_executed, outcome.to_string()));
+        let call = attempts.len();
+        drop(attempts);
+        if self.fail_finish_from.is_some_and(|from| call >= from) {
+            return Err(Error::StateBackend(self.finish_error.clone()));
+        }
+        self.inner
+            .finish_run(run_id, steps_executed, outcome, total_retries)
+    }
+}
+
+// A failed `finish_run` write must not silently exit green on a successful run: the run
+// fails with the scrubbed state error, runs `on_failure` instead of `on_success`, and writes
+// the failed outcome to the run log and status stream — both when steps ran and on an
+// unchanged re-run that skipped every step.
+#[test]
+fn a_failed_finish_run_fails_a_successful_run_and_records_the_error() {
+    use crate::contract::Contract;
+
+    // 1. A step runs and succeeds, then `finish_run` fails (carrying a secret value).
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = "\
+name: test
+dotenv: [.env]
+secrets:
+  api:
+    type: bearer
+    env:
+      token: ARC_TEST_FINISH_SECRET
+hooks:
+  on_success:
+    name: yay
+    command: \"echo yay\"
+  on_failure:
+    name: alert
+    command: \"echo alert\"
+steps:
+  - name: s1
+    sql: models/s1.sql
+";
+    setup_project(
+        dir.path(),
+        yaml,
+        &[
+            (".env", "ARC_TEST_FINISH_SECRET=super-secret-value-99\n"),
+            ("models/s1.sql", "SELECT 1;\n"),
+        ],
+    );
+    let engine = MockEngine::new();
+    let state = FailingWriteState::failing_finish("database locked token=super-secret-value-99");
+    let err = run(dir.path(), &engine, &state, false).unwrap_err();
+    assert!(
+        matches!(&err, Error::StateBackend(msg)
+            if msg.contains("database locked") && !msg.contains("super-secret-value-99")),
+        "{err:?}"
+    );
+    // `on_failure` ran, `on_success` did not.
+    let commands: Vec<String> = engine
+        .calls
+        .borrow()
+        .iter()
+        .filter_map(|c| match c {
+            MockCall::Command { command, .. } => Some(command.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(commands, vec!["echo alert"]);
+
+    let contract: Contract = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("build/.arcform/runs/run-1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(contract.run.outcome, "partial");
+    let run_err = contract.run.error.as_deref().unwrap();
+    assert!(run_err.contains("database locked"), "{run_err}");
+    assert!(!run_err.contains("super-secret-value-99"), "{run_err}");
+    let stream =
+        std::fs::read_to_string(dir.path().join("build/.arcform/runs/run-1.jsonl")).unwrap();
+    let last: serde_json::Value = serde_json::from_str(stream.lines().last().unwrap()).unwrap();
+    assert_eq!(last["event"], "run_complete");
+    assert_eq!(last["outcome"], "partial");
+
+    // 2. An unchanged re-run (all steps skipped, 0 executed, 0 succeeded) where `finish_run` fails.
+    let dir2 = tempfile::tempdir().unwrap();
+    setup_project(
+        dir2.path(),
+        "name: test\nsteps:\n  - name: s1\n    sql: models/s1.sql\n",
+        &[("models/s1.sql", "SELECT 1;\n")],
+    );
+    let inner = MockStateBackend::new();
+    run(dir2.path(), &MockEngine::new(), &inner, false).unwrap();
+
+    let state2 = FailingWriteState::failing_finish_from(inner, 1, "read-only database");
+    let err2 = run(dir2.path(), &MockEngine::new(), &state2, false).unwrap_err();
+    assert!(
+        matches!(&err2, Error::StateBackend(msg) if msg.contains("read-only database")),
+        "{err2:?}"
+    );
+    let contract2: Contract = serde_json::from_str(
+        &std::fs::read_to_string(dir2.path().join("build/.arcform/runs/run-2.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(contract2.run.outcome, "error");
+    assert!(
+        contract2
+            .run
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("read-only database")),
+        "{:?}",
+        contract2.run.error
+    );
+    let stream2 =
+        std::fs::read_to_string(dir2.path().join("build/.arcform/runs/run-2.jsonl")).unwrap();
+    let last2: serde_json::Value = serde_json::from_str(stream2.lines().last().unwrap()).unwrap();
+    assert_eq!(last2["event"], "run_complete");
+    assert_eq!(last2["outcome"], "error");
+}
+
+// When the run already has an error of its own (planning refusal, `on_init`, step failure,
+// or post-step output/hook failure), a failed `finish_run` must keep the run's own error.
+#[test]
+fn a_failed_finish_run_preserves_the_runs_own_error_on_every_failure_path() {
+    // 1. Planning refusal after `start_run` (missing required secret).
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "\
+name: test
+secrets:
+  api:
+    type: bearer
+    env:
+      token: ARC_TEST_MISSING_FINISH_SECRET
+steps:
+  - name: s1
+    command: echo hi
+    secrets: [api]
+",
+        &[],
+    );
+    let state = FailingWriteState::failing_finish("locked during refuse");
+    let err = run(dir.path(), &MockEngine::new(), &state, false).unwrap_err();
+    assert!(matches!(err, Error::MissingSecrets { .. }), "{err:?}");
+    assert_eq!(
+        *state.finish_attempts.borrow(),
+        vec![(0, "error".to_string())]
+    );
+
+    // 2. `on_init` hook failure.
+    let dir2 = tempfile::tempdir().unwrap();
+    setup_project(
+        dir2.path(),
+        "name: test\nhooks:\n  on_init:\n    name: boot\n    command: echo boot\nsteps:\n  - name: s1\n    command: echo hi\n",
+        &[],
+    );
+    let engine2 = MockEngine::new();
+    engine2.set_fail_on_call(0, 1, "init boom");
+    let state2 = FailingWriteState::failing_finish("locked during init_failed");
+    let err2 = run(dir2.path(), &engine2, &state2, false).unwrap_err();
+    assert!(
+        matches!(&err2, Error::StepFailed { stderr, .. } if stderr.contains("init boom")),
+        "{err2:?}"
+    );
+    assert_eq!(
+        *state2.finish_attempts.borrow(),
+        vec![(0, "init_failed".to_string())]
+    );
+
+    // 3. Step failure.
+    let dir3 = tempfile::tempdir().unwrap();
+    setup_project(
+        dir3.path(),
+        "name: test\nsteps:\n  - name: s1\n    sql: models/s1.sql\n",
+        &[("models/s1.sql", "SELECT 1;\n")],
+    );
+    let engine3 = MockEngine::new();
+    engine3.set_fail_on_call(0, 1, "step boom");
+    let state3 = FailingWriteState::failing_finish("locked during step failure");
+    let err3 = run(dir3.path(), &engine3, &state3, false).unwrap_err();
+    assert!(
+        matches!(&err3, Error::StepFailed { step, stderr, .. } if step == "s1" && stderr.contains("step boom")),
+        "{err3:?}"
+    );
+    assert_eq!(
+        *state3.finish_attempts.borrow(),
+        vec![(1, "failed".to_string())]
+    );
+
+    // 4. Declared output missing after step loop succeeded (1st `finish_run` succeeded with
+    //    `success`, 2nd `finish_run` fails while updating to `partial`).
+    let dir4 = tempfile::tempdir().unwrap();
+    setup_project(
+        dir4.path(),
+        "name: test\noutputs:\n  - build/missing.csv\nsteps:\n  - name: s1\n    command: echo hi\n",
+        &[],
+    );
+    let state4 = FailingWriteState::failing_finish_from(
+        MockStateBackend::new(),
+        2,
+        "locked on post-output update",
+    );
+    let err4 = run(dir4.path(), &MockEngine::new(), &state4, false).unwrap_err();
+    assert!(matches!(err4, Error::OutputMissing { .. }), "{err4:?}");
+    assert_eq!(
+        *state4.finish_attempts.borrow(),
+        vec![(1, "success".to_string()), (1, "partial".to_string())]
+    );
+}
+
+// A failed `record_step` on a succeeding step fails the step (preventing stale downstream
+// skips) and finishes the run as `error`; on a failing step it keeps the step's own error.
+#[test]
+fn a_failed_record_step_fails_a_succeeding_step_and_preserves_a_failing_steps_error() {
+    use crate::contract::Contract;
+
+    // 1. Succeeding step whose `record_step` fails: step 2 does not run, run fails with
+    //    `StateBackend`, and the state row, run log, and stream all agree.
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: test\nsteps:\n  - name: s1\n    sql: models/s1.sql\n  - name: s2\n    sql: models/s2.sql\n",
+        &[
+            ("models/s1.sql", "CREATE TABLE t AS SELECT 1;\n"),
+            ("models/s2.sql", "CREATE TABLE u AS SELECT * FROM t;\n"),
+        ],
+    );
+    let engine = MockEngine::new();
+    let state = FailingWriteState::failing_record_step();
+    let err = run(dir.path(), &engine, &state, false).unwrap_err();
+    assert!(
+        matches!(&err, Error::StateBackend(msg) if msg.contains("state write locked recording s1")),
+        "{err:?}"
+    );
+    let sql_calls = engine
+        .calls
+        .borrow()
+        .iter()
+        .filter(|c| matches!(c, MockCall::Sql { .. }))
+        .count();
+    assert_eq!(
+        sql_calls, 1,
+        "s2 must not run after s1's state write failed"
+    );
+    assert_eq!(
+        state.inner.runs.borrow()[0].1,
+        Some((1, "error".to_string()))
+    );
+    let contract: Contract = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("build/.arcform/runs/run-1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(contract.run.outcome, "error");
+    assert_eq!(contract.steps[0].status.state, "failed");
+    assert_eq!(contract.steps[0].attempts, 1);
+    assert!(contract.steps[0].start_sec.is_some());
+    assert!(contract.steps[0].duration_sec.is_some_and(|d| d > 0.0));
+    assert!(
+        contract.steps[0]
+            .status
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("state write locked recording s1"))
+    );
+    let stream =
+        std::fs::read_to_string(dir.path().join("build/.arcform/runs/run-1.jsonl")).unwrap();
+    let lines: Vec<serde_json::Value> = stream
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["step"] == "s1" && l["state"] == "failed")
+    );
+    assert_eq!(lines.last().unwrap()["outcome"], "error");
+
+    // 2. Failing step (retryable error exhausted) whose `record_step` also fails: keeps
+    //    the step's own `StepFailed` error.
+    let dir2 = tempfile::tempdir().unwrap();
+    setup_project(
+        dir2.path(),
+        "name: test\nsteps:\n  - name: s1\n    sql: models/s1.sql\n",
+        &[("models/s1.sql", "SELECT 1;\n")],
+    );
+    let engine2 = MockEngine::new();
+    engine2.set_fail_on_call(0, 1, "query failed");
+    let state2 = FailingWriteState::failing_record_step();
+    let err2 = run(dir2.path(), &engine2, &state2, false).unwrap_err();
+    assert!(
+        matches!(&err2, Error::StepFailed { step, stderr, .. } if step == "s1" && stderr.contains("query failed")),
+        "{err2:?}"
+    );
+    assert_eq!(
+        state2.inner.runs.borrow()[0].1,
+        Some((1, "failed".to_string()))
+    );
+
+    // 3. Failing step (non-retryable `StepExecution` when output parent is a file) whose
+    //    `record_step` also fails: keeps `StepExecution`, not `StateBackend`.
+    let dir3 = tempfile::tempdir().unwrap();
+    setup_project(
+        dir3.path(),
+        "\
+name: test
+steps:
+  - name: export
+    sql: models/export.sql
+    produces: [blocked/out.csv]
+",
+        &[
+            ("models/export.sql", "SELECT 1;\n"),
+            ("blocked", "not a directory"),
+        ],
+    );
+    let state3 = FailingWriteState::failing_record_step();
+    let err3 = run(dir3.path(), &MockEngine::new(), &state3, false).unwrap_err();
+    assert!(
+        matches!(err3, Error::StepExecution { .. }),
+        "must preserve StepExecution, got {err3:?}"
+    );
+    assert_eq!(
+        state3.inner.runs.borrow()[0].1,
+        Some((0, "error".to_string()))
+    );
+}
