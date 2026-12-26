@@ -2635,6 +2635,7 @@ mod tests {
         assert_eq!(parse_range_bounds("bytes"), None);
         assert_eq!(parse_range_bounds("bytes=5"), None);
         assert_eq!(parse_range_bounds("bytes=9-5"), None);
+        assert_eq!(parse_range_bounds("bytes=0-bad"), None);
         assert_eq!(parse_range_bounds("bytes=-10"), None);
         assert_eq!(parse_range_bounds("bytes=0-1, 4-5"), None);
         assert_eq!(parse_range_bounds("bytes=+5-"), None);
@@ -2647,6 +2648,8 @@ mod tests {
         assert_eq!(parse_content_range_bounds("bytes 5-9"), None);
         assert_eq!(parse_content_range_bounds("bytes */10"), None);
         assert_eq!(parse_content_range_bounds("bytes 5-4/10"), None);
+        assert_eq!(parse_content_range_bounds("bytes 0-bad/10"), None);
+        assert_eq!(parse_content_range_bounds("bytes 0-0/bad"), None);
         assert_eq!(parse_content_range_bounds("bytes 5-10/10"), None);
         assert_eq!(parse_content_range_bounds("bytes 5-11/10"), None);
         assert_eq!(parse_content_range_bounds("bytes +5-9/10"), None);
