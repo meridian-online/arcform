@@ -1894,14 +1894,18 @@ steps:
     assert!(err.contains("bad_check"), "{err}");
 
     // 2. Dynamic calls inside EXISTS and scalar subqueries, nested CTE scoping inside
-    // expression subqueries, and DROP INDEX non-destroy agree across both DuckDB and
-    // sqlparser-rs readers.
+    // expression subqueries, EXPLAIN (ANALYZE), DESCRIBE/DESC <query>, and DROP INDEX
+    // non-destroy agree across both DuckDB and sqlparser-rs readers.
     let parity_sql = "\
 SELECT 1 WHERE EXISTS (SELECT * FROM query_table('orders'));\n\
 SELECT (SELECT count(*) FROM query('SELECT 1'));\n\
 DROP INDEX IF EXISTS idx_orders;\n\
 SELECT (WITH c AS (SELECT * FROM b) SELECT (SELECT count(*) FROM c));\n\
-SELECT * FROM a WHERE EXISTS (WITH c AS (SELECT * FROM b) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM c));\n";
+SELECT * FROM a WHERE EXISTS (WITH c AS (SELECT * FROM b) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM c));\n\
+EXPLAIN (ANALYZE) COPY orders TO 'Build/Out.csv';\n\
+EXPLAIN (ANALYZE false) COPY orders TO 'Build/NoOp.csv';\n\
+DESCRIBE SELECT * FROM orders;\n\
+DESC SELECT * FROM orders;\n";
     for (label, opts) in [
         ("duckdb", default_options()),
         (
@@ -1912,7 +1916,7 @@ SELECT * FROM a WHERE EXISTS (WITH c AS (SELECT * FROM b) SELECT 1 FROM c WHERE 
         ),
     ] {
         let stmts = read_sql_statements(parity_sql, "duckdb", &opts).unwrap();
-        assert_eq!(stmts.len(), 5, "{label}");
+        assert_eq!(stmts.len(), 9, "{label}");
         assert!(
             stmts[0].dynamic_table_calls,
             "{label}: EXISTS query_table must flag dynamic_table_calls"
@@ -1937,7 +1941,62 @@ SELECT * FROM a WHERE EXISTS (WITH c AS (SELECT * FROM b) SELECT 1 FROM c WHERE 
             vec!["a", "b"],
             "{label}: nested CTE inside EXISTS subquery must not leak into reads"
         );
+        assert_eq!(stmts[5].form, StatementForm::CopyTo, "{label}");
+        assert_eq!(stmts[5].reads, vec!["orders"], "{label}");
+        assert_eq!(stmts[5].creates, vec!["Build/Out.csv"], "{label}");
+        assert_eq!(
+            stmts[5].file_destination.as_deref(),
+            Some("Build/Out.csv"),
+            "{label}"
+        );
+        assert_eq!(stmts[6].form, StatementForm::Session, "{label}");
+        assert!(stmts[6].creates.is_empty(), "{label}");
+        assert_eq!(stmts[6].file_destination, None, "{label}");
+        assert_eq!(stmts[7].form, StatementForm::Query, "{label}");
+        assert_eq!(stmts[7].reads, vec!["orders"], "{label}");
+        assert_eq!(stmts[8].form, StatementForm::Query, "{label}");
+        assert_eq!(stmts[8].reads, vec!["orders"], "{label}");
     }
+
+    // EXPLAIN (ANALYZE) COPY into a declared input path is refused under sqlparser fallback too.
+    let explain_input_dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        explain_input_dir.path(),
+        "\
+name: explain_input_write
+inputs:
+  raw:
+    path: raw/
+    kind: directory
+steps:
+  - name: make_orders
+    sql: models/make.sql
+  - name: bad_explain
+    sql: models/bad.sql
+",
+        &[
+            (
+                "models/make.sql",
+                "CREATE TABLE orders AS SELECT 1 AS id;\n",
+            ),
+            (
+                "models/bad.sql",
+                "EXPLAIN (ANALYZE) COPY orders TO 'raw/out.csv';\n",
+            ),
+        ],
+    );
+    let err = read_protocol(
+        explain_input_dir.path(),
+        &ReadOptions {
+            duckdb: Some(PathBuf::from("/nonexistent/duckdb")),
+        },
+    )
+    .expect_err("EXPLAIN (ANALYZE) COPY into inputs.raw must be refused under sqlparser fallback")
+    .to_string();
+    assert!(
+        err.contains("bad_explain") && err.contains("inputs.raw"),
+        "{err}"
+    );
 
     // 3. Per-verb qualified tables on one writable local SQLite connection stay distinct
     // in StatementReading while the step keeps file-level reads/changes.

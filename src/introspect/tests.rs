@@ -3241,15 +3241,59 @@ fn guarded_parse_expression_subqueries_and_statement_forms_hold_under_sqlparser(
             .merged();
     assert_eq!(siblings.inputs, set(&["a", "b"]));
 
-    // 3. EXPLAIN ANALYZE unwraps to the inner statement's form and outputs, while plain
-    // EXPLAIN stays session-only.
+    // 3. EXPLAIN ANALYZE and EXPLAIN (ANALYZE ...) unwrap to the inner statement's form
+    // and outputs, while plain EXPLAIN and disabled ANALYZE options stay session-only.
+    // DESCRIBE/DESC <query> stays Query and extracts query reads.
     let explain_analyze = sqlparser_step("EXPLAIN ANALYZE COPY orders TO 'out.csv';").merged();
     assert_eq!(explain_analyze.form, StatementForm::CopyTo);
     assert_eq!(explain_analyze.inputs, set(&["orders"]));
     assert_eq!(explain_analyze.creates, set(&["out.csv"]));
-    let explain_plain = sqlparser_step("EXPLAIN COPY orders TO 'out.csv';").merged();
-    assert_eq!(explain_plain.form, StatementForm::Session);
-    assert!(explain_plain.creates.is_empty());
+
+    for sql in [
+        "EXPLAIN (ANALYZE) COPY orders TO 'out.csv';",
+        "EXPLAIN (ANALYSE) COPY orders TO 'out.csv';",
+        "EXPLAIN (ANALYZE 1) COPY orders TO 'out.csv';",
+    ] {
+        let parsed = sqlparser_step(sql).merged();
+        assert_eq!(parsed.form, StatementForm::CopyTo, "{sql}");
+        assert_eq!(parsed.inputs, set(&["orders"]), "{sql}");
+        assert_eq!(parsed.creates, set(&["out.csv"]), "{sql}");
+        assert_eq!(parsed.file_destination.as_deref(), Some("out.csv"), "{sql}");
+    }
+
+    let pg_explain = sqlparser_step_with_dialect(
+        "EXPLAIN (ANALYZE true, FORMAT json) INSERT INTO t SELECT * FROM s;",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_explain.form, StatementForm::Mutate);
+    assert_eq!(pg_explain.changes, set(&["t"]));
+    assert_eq!(pg_explain.inputs, set(&["s"]));
+
+    for sql in [
+        "EXPLAIN COPY orders TO 'out.csv';",
+        "EXPLAIN (FORMAT json) COPY orders TO 'out.csv';",
+        "EXPLAIN (ANALYZE false) COPY orders TO 'out.csv';",
+        "EXPLAIN (ANALYZE 0) COPY orders TO 'out.csv';",
+        "EXPLAIN (ANALYZE 'false') COPY orders TO 'out.csv';",
+        "EXPLAIN (ANALYZE off) COPY orders TO 'out.csv';",
+    ] {
+        let parsed = sqlparser_step(sql).merged();
+        assert_eq!(parsed.form, StatementForm::Session, "{sql}");
+        assert!(parsed.creates.is_empty(), "{sql}");
+        assert_eq!(parsed.file_destination, None, "{sql}");
+    }
+
+    for sql in [
+        "DESCRIBE SELECT * FROM orders;",
+        "DESC SELECT * FROM orders;",
+    ] {
+        let parsed = sqlparser_step(sql).merged();
+        assert_eq!(parsed.form, StatementForm::Query, "{sql}");
+        assert_eq!(parsed.inputs, set(&["orders"]), "{sql}");
+    }
 
     // 4. PostgreSQL SELECT ... INTO records the created table and Create form.
     let pg_into = sqlparser_step_with_dialect(
