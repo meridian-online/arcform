@@ -1919,10 +1919,14 @@ mod tests {
                 "{sql}"
             );
         }
-        assert_eq!(
-            needed("CREATE SCHEMA local_s;", None, &names, &defs),
-            Needs::none()
-        );
+        for sql in [
+            "CREATE SCHEMA local_s;",
+            "CREATE INDEX ON local_t USING ART (id);",
+            "CREATE INDEX ON main.local_t USING ART (id);",
+            "CREATE INDEX ON up USING ART (id);",
+        ] {
+            assert_eq!(needed(sql, None, &names, &defs), Needs::none(), "{sql}");
+        }
         // `CREATE OR REPLACE TABLE v_tbl AS SELECT 1;` is DDL creating `v_tbl`, NOT a read
         // of the existing view `v_tbl`.
         assert_eq!(
