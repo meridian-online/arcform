@@ -4309,8 +4309,16 @@ mod tests {
             ("COPY ) TO", &["COPY", ")", "TO"][..]),
             ("COPY ) TO 'x.csv'", &["COPY", ")", "TO", "'x.csv'"][..]),
             ("COPY (SELECT 1", &["COPY", "(", "SELECT", "1"][..]),
+            (
+                "COPY a.b.c.d TO 'x.csv'",
+                &["COPY", "a", ".", "b", ".", "c", ".", "d", "TO", "'x.csv'"][..],
+            ),
             ("PIVOT", &["PIVOT"][..]),
             ("PIVOT )", &["PIVOT", ")"][..]),
+            (
+                "PIVOT a.b.c.d ON col",
+                &["PIVOT", "a", ".", "b", ".", "c", ".", "d", "ON", "col"][..],
+            ),
         ] {
             let piece = piece_of(sql, words);
             let framed = frame(&piece);
