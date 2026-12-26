@@ -1008,6 +1008,8 @@ mod tests {
             ("surprise", Stage::Model),
             ("umap_project", Stage::Model),
             ("image_embed", Stage::Model),
+            ("analyse_text", Stage::Model),
+            ("find_topics", Stage::Model),
             ("parquet_export", Stage::Publish),
             ("ducklake_publish", Stage::Publish),
             ("datapackage_describe", Stage::Publish),
@@ -1016,6 +1018,11 @@ mod tests {
             ("stata_write", Stage::Publish),
             ("google_sheets_write", Stage::Publish),
         ];
+        assert_eq!(
+            expected_operators.len(),
+            crate::operator::explorer_facing_names().len(),
+            "update expected_operators when adding an explorer-facing operator"
+        );
         for (name, expected_stage) in expected_operators {
             let entry = of(name).unwrap_or_else(|| panic!("{name} missing from operations.json"));
             assert_eq!(entry.kind, OperationKind::Operator);

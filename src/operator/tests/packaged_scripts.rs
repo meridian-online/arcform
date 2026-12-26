@@ -930,3 +930,129 @@ fn frictionless_validate_invocation_passes_descriptor_and_optional_rejections() 
         ]
     );
 }
+
+// ── find_topics ──────────────────────────────────────────────────────────
+
+fn find_topics_with(extra: &str) -> Value {
+    serde_yaml::from_str(&format!(
+        "input: build/docs.parquet\ncolumn: body\ntopics: 3\nout: build/topics.parquet\nweights: build/weights.parquet\n{extra}"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn find_topics_declares_input_and_both_outputs() {
+    let a = assets_for("find_topics@1", Some(&find_topics_with("id: doc_id"))).unwrap();
+    assert_eq!(a.reads, vec!["build/docs.parquet"]);
+    assert_eq!(
+        a.produces,
+        vec![
+            "build/topics.parquet".to_string(),
+            "build/weights.parquet".to_string(),
+        ]
+    );
+    assert!(resolve("find_topics").is_ok());
+    assert!(resolve("find_topics@1").is_ok());
+    assert!(resolve("find_topics@2").is_err());
+}
+
+#[test]
+fn find_topics_refuses_bad_settings_before_uv_starts() {
+    for (extra, says) in [
+        ("id: ''", "`id` is empty"),
+        ("id: body", "both name column"),
+        ("id: Topic", "written to `weights`"),
+        ("id: weight", "written to `weights`"),
+        ("top_words: 0", "`top_words: 0`"),
+        ("max_features: 0", "`max_features: 0`"),
+        ("min_df: 0", "`min_df: 0`"),
+        ("max_df: 0", "must be in (0, 1]"),
+        ("max_df: 1.5", "must be in (0, 1]"),
+        ("stop_words: french", "`stop_words: french`"),
+        ("max_iter: 0", "`max_iter: 0`"),
+        ("seed: 4294967296", "at most"),
+        ("extra: 1", "unknown field"),
+    ] {
+        let err = assets_for("find_topics", Some(&find_topics_with(extra)))
+            .expect_err(extra)
+            .to_string();
+        assert!(err.contains(says), "{extra}: {err}");
+    }
+    let one_topic: Value = serde_yaml::from_str(
+        "input: i.parquet\ncolumn: body\ntopics: 1\nout: t.parquet\nweights: w.parquet",
+    )
+    .unwrap();
+    assert!(assets_for("find_topics", Some(&one_topic)).is_err());
+    for bad_path in [
+        "input: i.parquet\ncolumn: body\ntopics: 2\nout: ../t.parquet\nweights: w.parquet",
+        "input: i.parquet\ncolumn: body\ntopics: 2\nout: t.parquet\nweights: ./i.parquet",
+        "input: i.parquet\ncolumn: body\ntopics: 2\nout: t.parquet\nweights: ./t.parquet",
+    ] {
+        let with: Value = serde_yaml::from_str(bad_path).unwrap();
+        assert!(
+            assets_for("find_topics", Some(&with)).is_err(),
+            "{bad_path}"
+        );
+    }
+    assert!(
+        assets_for("find_topics", Some(&find_topics_with("max_df: 1"))).is_ok(),
+        "max_df: 1 is the inclusive upper bound"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn find_topics_refuses_a_write_a_symbolic_link_carries_outside() {
+    let protocol = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), protocol.path().join("away")).unwrap();
+    let env = HashMap::new();
+    let ctx = test_ctx(protocol.path(), &env);
+    for (with, key) in [
+        (
+            "input: i.parquet\ncolumn: body\ntopics: 2\nout: away/t.parquet\nweights: w.parquet",
+            "`out: ",
+        ),
+        (
+            "input: i.parquet\ncolumn: body\ntopics: 2\nout: t.parquet\nweights: away/w.parquet",
+            "`weights: ",
+        ),
+    ] {
+        let with: Value = serde_yaml::from_str(with).unwrap();
+        let err = FindTopics.run(&with, &ctx).unwrap_err().to_string();
+        assert!(
+            err.contains(key) && err.contains("outside the Protocol"),
+            "{err}"
+        );
+    }
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn find_topics_argv_carries_only_the_keys_set() {
+    let dir = Path::new("proto");
+    let argv = |with: &Value| {
+        find_topics_invocation(&FindTopicsConfig::parse(with).unwrap(), dir).unwrap()[3..].to_vec()
+    };
+    assert_eq!(
+        argv(&find_topics_with(
+            "id: -doc\ntop_words: 5\nmax_features: 1000\nmin_df: 1\nmax_df: 0.8\nstop_words: none\nmax_iter: 10\nseed: 42"
+        )),
+        [
+            "--input=proto/build/docs.parquet",
+            "--column=body",
+            "--id=-doc",
+            "--topics=3",
+            "--top-words=5",
+            "--max-features=1000",
+            "--min-df=1",
+            "--max-df=0.8",
+            "--stop-words=none",
+            "--max-iter=10",
+            "--seed=42",
+            "--out=proto/build/topics.parquet",
+            "--weights=proto/build/weights.parquet",
+        ]
+    );
+    assert_eq!(argv(&find_topics_with("")).len(), 5);
+}

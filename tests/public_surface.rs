@@ -277,7 +277,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 215] = [
+const MODULE_FILES: [&str; 217] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -387,6 +387,9 @@ const MODULE_FILES: [&str; 215] = [
     // crate: it exports nothing.
     "object.rs",
     "operator.rs",
+    // `analyse_text`, VADER sentiment and whatlang language detection. Private to the
+    // crate: it exports nothing.
+    "operator/analyse_text.rs",
     // `archive_create`, over `zip`, `tar` and `flate2`. Private to the crate: it exports
     // nothing.
     "operator/archive_create.rs",
@@ -425,6 +428,9 @@ const MODULE_FILES: [&str; 215] = [
     "operator/encrypt_column.rs",
     // `evtx_read`, a Windows event log as a table. Private to the crate: it exports nothing.
     "operator/evtx_read.rs",
+    // `find_topics`, over an embedded Python script. Private to the crate: it exports
+    // nothing.
+    "operator/find_topics.rs",
     // `finetype_validate`, and how arc finds FineType's DuckDB extension. Private to the
     // crate: it exports nothing.
     "operator/finetype_validate.rs",

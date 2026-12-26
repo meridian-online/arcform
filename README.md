@@ -39,7 +39,7 @@ Both builds carry DuckDB v2.0.1 inside `arc`, with its parquet, json and ICU ext
 
 - **Ingress:** DuckDB's `read_*` functions, plus operators that fetch over HTTP, discover links on a page and unpack archives.
 - **Modelling:** SQL steps run on DuckDB, and arc reads each query for the tables it loads and makes, so it knows how the steps connect and which ones a change makes stale.
-- **Text:** SQL steps that turn text into vectors, classify it and search it, on this machine.
+- **Text:** SQL steps that turn text into vectors, classify it and search it, plus operators for [sentiment and language detection](operators/analyse_text/README.md) and [topic modelling](operators/find_topics/README.md), on this machine.
 - **Advanced analytics:** operators for image embeddings, UMAP projection, entity resolution with [Splink](operators/splink/README.md), [forecasting](operators/statsforecast/README.md) and [recommendations](operators/surprise/README.md), and any Python, JavaScript, TypeScript or R script of your own, pinned with its packages.
 - **Egress:** DuckDB's `COPY`, plus operators that export Parquet and publish to DuckLake.
 - **Data description:** semantic types and validation through FineType, and Frictionless Data Package descriptors.

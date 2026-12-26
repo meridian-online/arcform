@@ -5,6 +5,7 @@ use super::*;
 use crate::operator::archive_extract::*;
 use crate::operator::datapackage_describe::*;
 use crate::operator::dlt::*;
+use crate::operator::find_topics::*;
 use crate::operator::finetype_validate::*;
 use crate::operator::frictionless_validate::*;
 use crate::operator::html_link_discover::*;
