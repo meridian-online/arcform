@@ -1353,6 +1353,7 @@ fn operation_record_reports_a_failed_write() {
         group: None,
         tags: &[],
         secrets: &[],
+        connection: None,
     };
     let err = operation_record(&dir, &request, &history, false, &mut FailingWriter).unwrap_err();
     assert!(err.to_string().contains("stdout is closed"), "{err}");

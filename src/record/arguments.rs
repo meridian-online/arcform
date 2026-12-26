@@ -122,13 +122,35 @@ impl Operation {
     /// its type is checked, so a whole number too large for an integer is
     /// refused as too large and not as no integer; and the operation's own
     /// `checks`, when it has them, run last, on the arguments together.
+    #[cfg(test)]
     pub(super) fn admit(
         &self,
         arguments: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<()> {
+        self.admit_with_mode(
+            arguments,
+            self.long_name,
+            database_ops::ManifestMode::Offline,
+        )
+    }
+
+    /// Like [`Operation::admit`], controlling how database-reading operations
+    /// validate their `connection` and `query` via `mode`.
+    pub(super) fn admit_with_mode(
+        &self,
+        arguments: &serde_json::Map<String, serde_json::Value>,
+        step_name: &str,
+        mode: database_ops::ManifestMode<'_>,
+    ) -> Result<()> {
         let schema = (self.parameters)();
         self.admit_object(&schema, arguments, None)?;
-        self.checks.map_or(Ok(()), |checks| checks(arguments))
+        match self.long_name {
+            database_ops::READ_TABLE => database_ops::check_read_table(arguments, mode),
+            database_ops::QUERY_IN_DATABASE => {
+                database_ops::check_query_in_database(arguments, step_name, mode)
+            }
+            _ => self.checks.map_or(Ok(()), |checks| checks(arguments)),
+        }
     }
 
     /// Validates an object `arguments` against a JSON Schema `schema` object.

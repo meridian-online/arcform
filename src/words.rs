@@ -637,7 +637,8 @@ mod tests {
             let expected = match op.long_name {
                 "read-file" | "read-delimited" | "read-columnar" | "read-elements"
                 | "read-yaml" | "read-log" | "read-ods" | "read-google-sheet" | "read-xml"
-                | "read-html-table" | "list-files" | "generate-rows" => Stage::Connect,
+                | "read-html-table" | "read-table" | "query-in-database" | "list-files"
+                | "generate-rows" => Stage::Connect,
                 "write-file" | "write-delimited" | "write-json" | "write-columnar"
                 | "write-xlsx" | "write-xml" | "write-html-table" | "write-feed" | "write-map" => {
                     Stage::Publish

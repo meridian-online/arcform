@@ -52,6 +52,7 @@ fn a_models_that_is_a_file_is_refused_where_the_folder_is_made() {
         stage: None,
         group: None,
         tags: Vec::new(),
+        connection: None,
     };
     let error = record_step(dir, &step).expect_err("refused");
     assert!(
@@ -146,6 +147,7 @@ fn reads_back_refuses_a_manifest_that_differs_from_the_request_in_any_part() {
         stage: None,
         group: None,
         tags: Vec::new(),
+        connection: None,
     };
     let sql = "models/02_big.sql";
     let recorded =
@@ -272,6 +274,7 @@ fn past_the_gates_a_step_that_does_not_read_back_is_refused_with_the_directory_u
             stage: None,
             group: None,
             tags: Vec::new(),
+            connection: None,
         };
         match record_gated(dir.path(), &step) {
             Err(Error::EditTarget { path, .. }) => assert_eq!(path, expected, "{what}"),

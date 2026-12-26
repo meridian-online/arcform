@@ -279,6 +279,7 @@ fn a_recording_checks_each_table_it_reads_names_them_all_and_carries_its_notes()
         group: None,
         tags: &[],
         secrets: &[],
+        connection: None,
     };
     let op = operation_reading();
 
@@ -769,4 +770,39 @@ fn the_table_is_one_a_step_makes_in_any_case_and_not_a_file_it_writes() {
     assert!(made_by_a_step(dir.path(), "ORDERS").is_ok());
     let err = made_by_a_step(dir.path(), "build/orders.csv").unwrap_err();
     assert!(err.to_string().contains("`build/orders.csv`"), "{err}");
+}
+
+#[test]
+fn explicit_request_connection_must_be_declared_in_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(MANIFEST_FILENAME),
+        "name: shop\nconnections:\n  shop_db:\n    type: sqlite\n    path: data/shop.sqlite\nsteps: []\n",
+    )
+    .unwrap();
+    let history = crate::history::LocalHistory::at_root(dir.path().join("history"));
+    let mut args = serde_json::Map::new();
+    args.insert("path".to_string(), serde_json::json!("data/orders.csv"));
+    let empty_reads = serde_json::Map::new();
+    let err = record_operation(
+        dir.path(),
+        &OperationRequest {
+            long_name: "read-file",
+            on: None,
+            reads: &empty_reads,
+            name: "step_one",
+            arguments: &args,
+            description: None,
+            stage: None,
+            group: None,
+            tags: &[],
+            secrets: &[],
+            connection: Some("missing_db"),
+        },
+        &history,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("missing_db"), "{err}");
+    assert!(err.contains("shop_db"), "{err}");
 }

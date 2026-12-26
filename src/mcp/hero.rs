@@ -590,6 +590,7 @@ fn operation_record(args: &Value) -> ToolResult {
         group,
         tags: &tags,
         secrets: &secrets,
+        connection: None,
     };
     let recorded =
         crate::record::record_operation(&dir, &request, &history).map_err(|e| e.to_string())?;

@@ -146,6 +146,7 @@ fn sink_operation_model_exposes_preview_sql_and_typed_outputs() {
             group: None,
             tags: &[],
             secrets: &[],
+            connection: None,
         };
         operation_model_for(&op, &req).expect("operation_model_for")
     };
@@ -245,6 +246,7 @@ fn sink_operation_model_exposes_preview_sql_and_typed_outputs() {
         group: None,
         tags: &[],
         secrets: &[],
+        connection: None,
     })
     .expect("filter-rows model");
     assert_eq!(filter_model.preview_sql, None);

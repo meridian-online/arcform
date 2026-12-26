@@ -4478,6 +4478,7 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
                 group: group.as_deref(),
                 tags: &tags,
                 secrets: &secrets,
+                connection: None,
             };
             operation_record(&dir, &request, &history, json, out)
         }
