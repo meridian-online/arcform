@@ -735,8 +735,7 @@ fn create_type(w: &mut Words) -> Frame {
         let labels_are_written = w
             .word(1)
             .is_none_or(|first| first == ")" || first.starts_with('\''));
-        if !labels_are_written {
-            let inner = w.group();
+        if !labels_are_written && let Some(inner) = w.group() {
             return Frame {
                 queries: vec![w.text[inner].to_string()],
                 ..Frame::no_data()
@@ -874,10 +873,7 @@ fn with_pivot(w: &mut Words) -> Option<Frame> {
         } else {
             w.eat("materialized");
         }
-        if !w.is(0, "(") {
-            return None;
-        }
-        let inner = w.group();
+        let inner = w.group()?;
         let query = w.text[inner].trim();
         if query.is_empty() {
             return None;
@@ -1131,7 +1127,7 @@ fn copy(w: &mut Words) -> Option<Frame> {
         return None;
     }
     let Some(name) = w.name() else {
-        let inner = w.group();
+        let inner = w.group()?;
         if !w.eat("to") {
             return None;
         }
@@ -1409,7 +1405,7 @@ fn pivot(w: &mut Words) -> Option<Frame> {
     } else if let Some(file) = w.string() {
         (vec![Relation::File(file)], Vec::new())
     } else {
-        let inner = w.group();
+        let inner = w.group()?;
         (Vec::new(), vec![w.text[inner].to_string()])
     };
     if !w.eat("on") {
@@ -1511,7 +1507,10 @@ impl Words<'_> {
                 tokens: self.tokens,
                 at,
             };
-            let inner = group.group();
+            let Some(inner) = group.group() else {
+                at += 1;
+                continue;
+            };
             let mut source = Words {
                 text: self.text,
                 tokens: self.tokens,
@@ -1712,8 +1711,11 @@ impl Words<'_> {
     }
 
     /// Steps past the parenthesised group at the cursor and returns the text inside it.
-    /// A frame is used only for a statement DuckDB parsed, where the group closes.
-    fn group(&mut self) -> Range<usize> {
+    /// Returns `None` if the cursor is not on `(` or if the group never closes before EOF.
+    fn group(&mut self) -> Option<Range<usize>> {
+        if !self.is(0, "(") {
+            return None;
+        }
         let open = self.offset();
         let mut depth = 0usize;
         while let Some(token) = self.tokens.get(self.at) {
@@ -1723,13 +1725,13 @@ impl Words<'_> {
                 ")" => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        return open + 1..token.start;
+                        return Some(open + 1..token.start);
                     }
                 }
                 _ => {}
             }
         }
-        open + 1..self.text.len()
+        None
     }
 }
 
