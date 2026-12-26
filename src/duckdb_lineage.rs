@@ -4281,6 +4281,76 @@ mod tests {
         );
     }
 
+    /// Malformed COPY/PIVOT groups fail closed, and EXPORT DATABASE / EXPLAIN ANALYZE
+    /// preserve their targets and analysis flags at the frame layer.
+    #[test]
+    fn malformed_copy_pivot_and_export_frames_fail_closed() {
+        let piece_of = |sql: &str, words: &[&str]| {
+            let mut tokens = Vec::new();
+            let mut at = 0;
+            for word in words {
+                let start = sql[at..].find(word).unwrap() + at;
+                tokens.push(Token {
+                    start,
+                    token_type: String::new(),
+                    word: (*word).to_string(),
+                });
+                at = start + word.len();
+            }
+            Piece {
+                text: sql.to_string(),
+                tokens,
+                line: 1,
+                byte_range: Some((0, sql.len())),
+            }
+        };
+
+        for (sql, words) in [
+            ("COPY ) TO", &["COPY", ")", "TO"][..]),
+            ("COPY ) TO 'x.csv'", &["COPY", ")", "TO", "'x.csv'"][..]),
+            ("COPY (SELECT 1", &["COPY", "(", "SELECT", "1"][..]),
+            ("PIVOT", &["PIVOT"][..]),
+            ("PIVOT )", &["PIVOT", ")"][..]),
+        ] {
+            let piece = piece_of(sql, words);
+            let framed = frame(&piece);
+            assert!(
+                matches!(framed.form, Form::Unread(_)),
+                "{sql}: expected Unread, got {:?}",
+                framed.form
+            );
+        }
+
+        let export_named = piece_of(
+            "EXPORT DATABASE archive TO 'build/out'",
+            &["EXPORT", "DATABASE", "archive", "TO", "'build/out'"],
+        );
+        let framed_named = frame(&export_named);
+        assert_eq!(framed_named.form, Form::ExportDatabase);
+        assert_eq!(framed_named.export_database.as_deref(), Some("archive"));
+        assert_eq!(framed_named.file_destination.as_deref(), Some("build/out"));
+
+        let export_expr = piece_of(
+            "EXPORT DATABASE dir_var",
+            &["EXPORT", "DATABASE", "dir_var"],
+        );
+        let framed_expr = frame(&export_expr);
+        assert_eq!(framed_expr.form, Form::ExportDatabase);
+        assert!(framed_expr.writes_file);
+        assert_eq!(framed_expr.export_database, None);
+        assert_eq!(framed_expr.file_destination, None);
+
+        let explain_analyze = piece_of(
+            "EXPLAIN ANALYZE COPY orders TO 'out.csv'",
+            &["EXPLAIN", "ANALYZE", "COPY", "orders", "TO", "'out.csv'"],
+        );
+        let framed_explain = frame(&explain_analyze);
+        assert_eq!(framed_explain.form, Form::Copy);
+        assert!(framed_explain.explained);
+        assert!(framed_explain.writes_file);
+        assert_eq!(framed_explain.file_destination.as_deref(), Some("out.csv"));
+    }
+
     /// The reader takes nothing from the parser arc reads other steps with.
     #[test]
     fn the_reader_uses_nothing_of_the_other_parser() {

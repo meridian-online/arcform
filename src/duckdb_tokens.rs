@@ -1561,6 +1561,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn decode_string_literal_handles_special_dollar_and_continued_forms() {
+        let tok = |text: &str, word: &str, token_type: &str, from: usize| {
+            let start = text[from..].find(word).unwrap() + from;
+            Token {
+                start,
+                token_type: token_type.to_string(),
+                word: word.to_string(),
+            }
+        };
+
+        assert!(opens_string_literal("'a'"));
+        assert!(opens_string_literal("E'a'"));
+        assert!(opens_string_literal("$$a$$"));
+        assert!(!opens_string_literal("out_var"));
+
+        let dollar_sql = "$$out/File.csv$$";
+        let dollar_tokens = vec![tok(dollar_sql, dollar_sql, "string_constant", 0)];
+        assert_eq!(
+            decode_string_literal(dollar_sql.as_bytes(), &dollar_tokens, 0),
+            Some(("out/File.csv".to_string(), 1))
+        );
+        let unclosed_dollar = "$$unclosed";
+        let unclosed_tokens = vec![tok(unclosed_dollar, unclosed_dollar, "string_constant", 0)];
+        assert_eq!(
+            decode_string_literal(unclosed_dollar.as_bytes(), &unclosed_tokens, 0),
+            None
+        );
+
+        // Plain newline continuation joins `'a'\n'b'`, including across a `--` line comment,
+        // does not join `'a'\n123`, and does not join across a `/* */` block comment whether
+        // comment tokens are present or stripped.
+        let cont_sql = "'a' -- note\n'b'";
+        let cont_tokens = vec![
+            tok(cont_sql, "'a'", "string_constant", 0),
+            tok(cont_sql, "-- note\n", "comment", 3),
+            tok(cont_sql, "'b'", "string_constant", 12),
+        ];
+        assert_eq!(
+            decode_string_literal(cont_sql.as_bytes(), &cont_tokens, 0),
+            Some(("ab".to_string(), 3))
+        );
+
+        let non_str_sql = "'a'\n123";
+        let non_str_tokens = vec![
+            tok(non_str_sql, "'a'", "string_constant", 0),
+            tok(non_str_sql, "123", "numeric_constant", 4),
+        ];
+        assert_eq!(
+            decode_string_literal(non_str_sql.as_bytes(), &non_str_tokens, 0),
+            Some(("a".to_string(), 1))
+        );
+
+        let block_sql = "'a' /* c */\n'b'";
+        let block_with_comment = vec![
+            tok(block_sql, "'a'", "string_constant", 0),
+            tok(block_sql, "/* c */", "comment", 4),
+            tok(block_sql, "'b'", "string_constant", 12),
+        ];
+        assert_eq!(
+            decode_string_literal(block_sql.as_bytes(), &block_with_comment, 0),
+            Some(("a".to_string(), 1))
+        );
+        let block_stripped = vec![
+            tok(block_sql, "'a'", "string_constant", 0),
+            tok(block_sql, "'b'", "string_constant", 12),
+        ];
+        assert_eq!(
+            decode_string_literal(block_sql.as_bytes(), &block_stripped, 0),
+            Some(("a".to_string(), 1))
+        );
+    }
+
     /// Each text the recording holds is tokenised as DuckDB tokenises it now.
     #[test]
     #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build \
