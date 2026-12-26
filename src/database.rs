@@ -872,19 +872,51 @@ pub(super) fn query_duckdb_many(
         .map_err(|e| DatabaseError::new(DatabaseErrorCode::Refused, e.to_string()))?;
 
     let env = req.secrets.connection_env_map();
-    let timeout_ms = req.limits.seconds.max(1).saturating_mul(1_000);
     let mut all_secrets = Vec::new();
     for (name, connection) in req.connections {
         if clock.is_cancelled() {
             return Err(cancelled_error());
         }
+        let Some(left) = clock.left() else {
+            return Ok(Sample {
+                files: Vec::new(),
+                method: "duckdb".to_string(),
+                stopped_by: Some(Limit::Time),
+            });
+        };
+        let remaining_secs = left.as_secs().max(1);
+        let remaining_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1);
+        let kind = match connection.r#type {
+            ConnectionType::Postgres => Kind::Postgres,
+            ConnectionType::Mysql => Kind::Mysql,
+            ConnectionType::Sqlite => Kind::Sqlite,
+            ConnectionType::Duckdb => Kind::Duckdb,
+            other => {
+                return Err(DatabaseError::new(
+                    DatabaseErrorCode::Refused,
+                    format!("arc cannot browse a {} database", other.canonical_name()),
+                ));
+            }
+        };
+        if let Some(path) = connection.path.as_deref()
+            && connection.r#type.is_local_file(Some(path))
+        {
+            let file = req.dir.join(path);
+            if !file.is_file() {
+                return Err(DatabaseError::new(
+                    DatabaseErrorCode::Unreachable,
+                    format!("no database file at {}", file.display()),
+                ));
+            }
+        }
         let mut prepared = connection.clone();
-        if prepared.r#type == ConnectionType::Postgres {
+        if kind == Kind::Postgres {
             prepared
                 .options
                 .entry("connect_timeout".to_string())
-                .or_insert_with(|| req.limits.seconds.clamp(1, CONNECT_TIMEOUT).to_string());
+                .or_insert_with(|| remaining_secs.clamp(1, CONNECT_TIMEOUT).to_string());
         }
+        answers(kind, &prepared, remaining_secs)?;
         let attached_secrets = crate::inspect::attach_one_read_only(
             &conn,
             name,
@@ -892,7 +924,7 @@ pub(super) fn query_duckdb_many(
             req.dir,
             &env,
             PostgresSession {
-                statement_timeout_ms: Some(timeout_ms),
+                statement_timeout_ms: Some(remaining_ms),
                 application_name: req.application_name,
             },
         )
@@ -903,7 +935,7 @@ pub(super) fn query_duckdb_many(
             )
         })?;
         all_secrets.extend(attached_secrets);
-        if prepared.r#type == ConnectionType::Mysql {
+        if kind == Kind::Mysql {
             conn.execute_batch(read_as_held(Kind::Mysql))
                 .map_err(|e| failed(&e.to_string(), &all_secrets))?;
         }
@@ -1458,5 +1490,71 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    #[test]
+    fn query_duckdb_many_checks_missing_files_and_silent_mysql_within_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = SecretResolver::new(None, HashMap::new());
+        let out_dir = dir.path().join("out");
+
+        // A missing local file is reported unreachable without creating it.
+        let mut conns = BTreeMap::new();
+        conns.insert(
+            "gone".to_string(),
+            serde_json::from_str::<Connection>(r#"{"type": "sqlite", "path": "removed.db"}"#)
+                .unwrap(),
+        );
+        let err = query_duckdb_many(
+            MultiDuckDbQuery {
+                connections: &conns,
+                secrets: &secrets,
+                dir: dir.path(),
+                protocol: None,
+                sql: "SELECT 1",
+                into: &out_dir,
+                limits: &Limits::default(),
+                cancel: None,
+                application_name: None,
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, DatabaseErrorCode::Unreachable);
+        assert!(!dir.path().join("removed.db").exists());
+
+        // A MySQL port that accepts and sends no greeting fails within the request's limit.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let mut mysql_conns = BTreeMap::new();
+        mysql_conns.insert(
+            "my".to_string(),
+            serde_json::from_str::<Connection>(&format!(
+                r#"{{"type": "mysql", "host": "127.0.0.1", "port": {port}}}"#
+            ))
+            .unwrap(),
+        );
+        let started = Instant::now();
+        let err = query_duckdb_many(
+            MultiDuckDbQuery {
+                connections: &mysql_conns,
+                secrets: &secrets,
+                dir: dir.path(),
+                protocol: None,
+                sql: "SELECT 1",
+                into: &out_dir,
+                limits: &Limits {
+                    rows: 10,
+                    seconds: 1,
+                    bytes: 1_000,
+                },
+                cancel: None,
+                application_name: None,
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, DatabaseErrorCode::Unreachable);
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 }
