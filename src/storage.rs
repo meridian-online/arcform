@@ -583,29 +583,23 @@ where
                     builder = builder.password(&val);
                 }
             }
-            let mut dal = DalOperator::new(builder)
+            let dal = DalOperator::new(builder)
                 .map_err(|e| build_err(format!("{context}: http backend: {e}")))?;
 
-            let has_headers = http_opts
-                .as_ref()
-                .is_some_and(|opts| !opts.headers.is_empty());
             let credentialed =
                 credential.is_some() || http_opts.as_ref().is_some_and(|opts| opts.credentialed);
-            if has_headers || credentialed || timeout.is_some() {
-                dal = attach_http_transport(
-                    dal,
-                    context,
-                    http_opts.map(|o| o.headers).unwrap_or_default(),
-                    if credentialed {
-                        Redirects::Refuse
-                    } else {
-                        Redirects::Follow
-                    },
-                    timeout,
-                    &build_err,
-                )?;
-            }
-            Ok(dal)
+            attach_http_transport(
+                dal,
+                context,
+                http_opts.map(|o| o.headers).unwrap_or_default(),
+                if credentialed {
+                    Redirects::Refuse
+                } else {
+                    Redirects::Follow
+                },
+                timeout,
+                &build_err,
+            )
         }
         "s3" | "r2" => {
             let mut builder = services::S3::default().bucket(authority);
@@ -919,11 +913,146 @@ where
     let client = client_builder
         .build()
         .map_err(|e| make_err(format!("{context}: build http client: {e}")))?;
-    let transport = opendal_http_transport_reqwest::ReqwestTransport::new(client);
+    let transport = RangeCheckedTransport(opendal_http_transport_reqwest::ReqwestTransport::new(
+        client,
+    ));
     Ok(dal.with_context(
         opendal::OperationContext::new()
             .with_http_transport(opendal::HttpTransporter::new(transport)),
     ))
+}
+
+/// Wraps OpenDAL's reqwest transport so a ranged `GET` never accepts a `200 OK`
+/// response or a `206 Partial Content` whose `Content-Range` starts elsewhere.
+///
+/// OpenDAL's `RetryLayer` resumes a broken stream by asking for a `Range` from the
+/// byte already read, while OpenDAL's HTTP-backed readers accept `200` and `206`
+/// alike. A server that ignores `Range` therefore sends the object from byte 0 on
+/// every retry: once, that silently repeats the prefix in the output; repeatedly,
+/// each chunk resets `RetryReadStream`'s retry count and loops without end.
+/// Returning a permanent error stops the retry loop at once.
+#[cfg(feature = "opendal")]
+#[derive(Debug, Clone)]
+struct RangeCheckedTransport(opendal_http_transport_reqwest::ReqwestTransport);
+
+#[cfg(feature = "opendal")]
+impl opendal::HttpTransport for RangeCheckedTransport {
+    async fn fetch(
+        &self,
+        req: http::Request<opendal::Buffer>,
+    ) -> opendal::Result<http::Response<opendal::HttpBody>> {
+        let asked_range = (req.method() == http::Method::GET)
+            .then(|| req.headers().get(http::header::RANGE).cloned())
+            .flatten();
+        let resp = self.0.fetch(req).await?;
+        if let Some(asked) = asked_range {
+            check_ranged_response(&asked, resp.status(), resp.headers())?;
+        }
+        Ok(resp)
+    }
+}
+
+/// Validate the status and `Content-Range` of a response to a ranged `GET`.
+///
+/// Returns a permanent OpenDAL error (never retried by `RetryLayer`) when the
+/// server ignored `Range` (`200 OK`) or answered `206 Partial Content` whose
+/// `Content-Range` does not start at the requested byte offset. Other statuses
+/// are left to OpenDAL's service error parser.
+#[cfg(feature = "opendal")]
+fn check_ranged_response(
+    asked: &http::HeaderValue,
+    status: http::StatusCode,
+    headers: &http::HeaderMap,
+) -> opendal::Result<()> {
+    let asked_text = String::from_utf8_lossy(asked.as_bytes());
+    if status == http::StatusCode::OK {
+        return Err(opendal::Error::new(
+            opendal::ErrorKind::Unexpected,
+            "server ignored Range header and answered 200 OK",
+        )
+        .with_operation("http::fetch")
+        .with_context("range", asked_text.into_owned()));
+    }
+    if status == http::StatusCode::PARTIAL_CONTENT
+        && let Some((expected_start, expected_end)) =
+            asked.to_str().ok().and_then(parse_range_bounds)
+    {
+        let got = headers
+            .get(http::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok());
+        let matches = got
+            .and_then(parse_content_range_bounds)
+            .is_some_and(|(first, last)| {
+                first == expected_start && expected_end.is_none_or(|max_end| last <= max_end)
+            });
+        if !matches {
+            let mut err = opendal::Error::new(
+                opendal::ErrorKind::Unexpected,
+                "server answered 206 Partial Content without a matching Content-Range",
+            )
+            .with_operation("http::fetch")
+            .with_context("range", asked_text.into_owned());
+            if let Some(cr) = got {
+                err = err.with_context("content_range", cr.to_string());
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "opendal")]
+fn parse_ascii_u64(s: &str) -> Option<u64> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse::<u64>().ok())
+        .flatten()
+}
+
+/// `(start, optional_end)` of a single `Range: bytes=<start>-[<end>]` header.
+/// Returns `None` for suffix ranges (`bytes=-<n>`), multi-range headers, or other units.
+#[cfg(feature = "opendal")]
+fn parse_range_bounds(header: &str) -> Option<(u64, Option<u64>)> {
+    let (unit, spec) = header.trim().split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") || spec.contains(',') {
+        return None;
+    }
+    let (start, end) = spec.trim().split_once('-')?;
+    let start = parse_ascii_u64(start)?;
+    let end = if end.is_empty() {
+        None
+    } else {
+        let end = parse_ascii_u64(end)?;
+        if end < start {
+            return None;
+        }
+        Some(end)
+    };
+    Some((start, end))
+}
+
+/// `(first, last)` of a valid `Content-Range: bytes <first>-<last>/<total|*>` header.
+#[cfg(feature = "opendal")]
+fn parse_content_range_bounds(header: &str) -> Option<(u64, u64)> {
+    let (unit, rest) = header
+        .trim()
+        .split_once(|c: char| c.is_ascii_whitespace())?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (span, total) = rest.trim().split_once('/')?;
+    let (first, last) = span.split_once('-')?;
+    let first = parse_ascii_u64(first)?;
+    let last = parse_ascii_u64(last)?;
+    if last < first {
+        return None;
+    }
+    if total != "*" {
+        let total = parse_ascii_u64(total)?;
+        if total <= last {
+            return None;
+        }
+    }
+    Some((first, last))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2329,6 +2458,89 @@ mod tests {
             "{ type: webhdfs, env: { username: U, token: T } }",
         ] {
             assert!(check(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[cfg(feature = "opendal")]
+    #[test]
+    fn check_ranged_response_refuses_200_and_mismatched_206_and_allows_matching_206() {
+        use http::{HeaderMap, HeaderValue, StatusCode, header};
+
+        assert_eq!(parse_range_bounds("bytes=5-"), Some((5, None)));
+        assert_eq!(parse_range_bounds("bytes=5-9"), Some((5, Some(9))));
+        assert_eq!(parse_range_bounds("BYTES=0-99"), Some((0, Some(99))));
+        assert_eq!(parse_range_bounds("bytes=9-5"), None);
+        assert_eq!(parse_range_bounds("bytes=-10"), None);
+        assert_eq!(parse_range_bounds("bytes=0-1, 4-5"), None);
+        assert_eq!(parse_range_bounds("bytes=+5-"), None);
+        assert_eq!(parse_range_bounds("items=0-5"), None);
+
+        assert_eq!(parse_content_range_bounds("bytes 5-9/10"), Some((5, 9)));
+        assert_eq!(parse_content_range_bounds("bytes 5-9/*"), Some((5, 9)));
+        assert_eq!(parse_content_range_bounds("BYTES 0-0/1"), Some((0, 0)));
+        assert_eq!(parse_content_range_bounds("bytes */10"), None);
+        assert_eq!(parse_content_range_bounds("bytes 5-4/10"), None);
+        assert_eq!(parse_content_range_bounds("bytes 5-10/10"), None);
+        assert_eq!(parse_content_range_bounds("bytes +5-9/10"), None);
+        assert_eq!(parse_content_range_bounds("items 5-9/10"), None);
+
+        let asked = HeaderValue::from_static("bytes=5-");
+        let empty = HeaderMap::new();
+
+        // 200 OK to any ranged GET is refused permanently (not retried by RetryLayer).
+        let err = check_ranged_response(&asked, StatusCode::OK, &empty).unwrap_err();
+        assert!(!err.is_temporary(), "200 refusal must be permanent: {err}");
+        let suffix = HeaderValue::from_static("bytes=-10");
+        let err = check_ranged_response(&suffix, StatusCode::OK, &empty).unwrap_err();
+        assert!(!err.is_temporary(), "suffix 200 refusal must be permanent");
+
+        // 206 with matching Content-Range is accepted (including clamped end on a bounded range).
+        for cr in ["bytes 5-9/10", "bytes 5-9/*", "BYTES 5-5/6"] {
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_RANGE, HeaderValue::from_static(cr));
+            check_ranged_response(&asked, StatusCode::PARTIAL_CONTENT, &h)
+                .unwrap_or_else(|e| panic!("{cr}: {e}"));
+        }
+        let bounded = HeaderValue::from_static("bytes=5-9");
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 5-7/8"),
+        );
+        check_ranged_response(&bounded, StatusCode::PARTIAL_CONTENT, &h).unwrap();
+        h.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 5-12/20"),
+        );
+        let err = check_ranged_response(&bounded, StatusCode::PARTIAL_CONTENT, &h).unwrap_err();
+        assert!(
+            !err.is_temporary(),
+            "oversized 206 must be permanent: {err}"
+        );
+
+        // 206 with wrong start, malformed header, or missing Content-Range is refused permanently.
+        for cr in [
+            None,
+            Some("bytes 0-9/10"),
+            Some("bytes 6-9/10"),
+            Some("bytes */10"),
+            Some("not-a-range"),
+        ] {
+            let mut h = HeaderMap::new();
+            if let Some(val) = cr {
+                h.insert(header::CONTENT_RANGE, HeaderValue::from_static(val));
+            }
+            let err = check_ranged_response(&asked, StatusCode::PARTIAL_CONTENT, &h).unwrap_err();
+            assert!(!err.is_temporary(), "{cr:?}: must be permanent: {err}");
+        }
+
+        // Non-200/206 statuses pass through to OpenDAL's own error parser.
+        for status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            check_ranged_response(&asked, status, &empty).unwrap();
         }
     }
 }
