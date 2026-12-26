@@ -1854,47 +1854,6 @@ fn table_validate_schema() -> Value {
 // database_browse
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Owner-only (`0700` on Unix) temporary directory for `database_browse` Parquet output,
-/// removed when dropped.
-struct BrowseTempDir(PathBuf);
-
-impl BrowseTempDir {
-    fn new() -> std::result::Result<Self, String> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let parent = std::env::temp_dir();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for _ in 0..32 {
-            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let dir = parent.join(format!("arc-browse-{}-{n}-{nanos:x}", std::process::id()));
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(&dir) {
-                Ok(()) => return Ok(Self(dir)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("could not create temporary folder: {e}")),
-            }
-        }
-        Err("could not create a unique temporary folder for database_browse".to_string())
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for BrowseTempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Browse a connection declared under `connections:` in `arcform.yaml`: list its tables,
 /// describe one, sample a table with its parent rows, or run one read-only `SELECT` query
 /// in the database's SQL or DuckDB SQL. Reads credentials from the environment and
@@ -2002,7 +1961,7 @@ fn database_browse(args: &Value) -> ToolResult {
                     also.push(raw.parse::<TableRef>()?);
                 }
             }
-            let tmp = BrowseTempDir::new()?;
+            let tmp = crate::inspect::ScratchDir::new().map_err(|e| e.to_string())?;
             let sample = opened
                 .attached
                 .sample(&table, &also, tmp.path(), &limits)
@@ -2034,7 +1993,7 @@ fn database_browse(args: &Value) -> ToolResult {
                 Some(val) => serde_json::from_value::<QueryIn>(val.clone())
                     .map_err(|_| format!("`in` must be \"database\" or \"duckdb\", not {val}"))?,
             };
-            let tmp = BrowseTempDir::new()?;
+            let tmp = crate::inspect::ScratchDir::new().map_err(|e| e.to_string())?;
             let sample = match query_in {
                 QueryIn::Database => opened.attached.query(sql, tmp.path(), &limits),
                 QueryIn::DuckDb => opened.attached.query_duckdb(

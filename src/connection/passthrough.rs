@@ -252,6 +252,13 @@ impl Visitor for FindWrite {
                 "is a SELECT ... INTO, which creates a table on the connection".into(),
             );
         }
+        if !query.locks.is_empty() {
+            return ControlFlow::Break(
+                "carries a row-locking clause (FOR UPDATE / FOR SHARE), which locks rows on \
+                 the connection"
+                    .into(),
+            );
+        }
         ControlFlow::Continue(())
     }
 
@@ -1016,6 +1023,9 @@ mod tests {
                 "UPDATE orders SET amount = 0",
                 "CREATE TABLE copy_orders AS SELECT * FROM orders",
                 "SELECT * INTO new_orders FROM orders",
+                "SELECT * FROM orders FOR UPDATE",
+                "SELECT * FROM orders FOR SHARE",
+                "WITH locked AS (SELECT * FROM orders FOR UPDATE) SELECT * FROM locked",
                 "SELECT 1; SELECT 2",
                 "SELECT FROM",
             ] {

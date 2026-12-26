@@ -271,22 +271,25 @@ fn read_opening<R: BufRead>(
         connections.insert(name.clone(), conn);
     }
 
-    let protocol = match obj.get("protocol") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(path)) if !path.trim().is_empty() => Some(PathBuf::from(path)),
-        Some(_) => {
-            return Err(refused(
-                "opening \"protocol\" must be a file path string or null",
-            ));
-        }
-    };
-
     let dir = match obj.get("dir") {
         None | Some(Value::Null) => default_dir.unwrap_or(Path::new(".")).to_path_buf(),
         Some(Value::String(path)) if !path.trim().is_empty() => PathBuf::from(path),
         Some(_) => {
             return Err(refused(
                 "opening \"dir\" must be a folder path string or null",
+            ));
+        }
+    };
+
+    let protocol = match obj.get("protocol") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(path)) if !path.trim().is_empty() => {
+            let p = PathBuf::from(path);
+            Some(if p.is_relative() { dir.join(p) } else { p })
+        }
+        Some(_) => {
+            return Err(refused(
+                "opening \"protocol\" must be a file path string or null",
             ));
         }
     };
@@ -1074,5 +1077,50 @@ mod tests {
             left > Duration::from_secs(20),
             "expected fresh ~30s budget, got {left:?}"
         );
+    }
+
+    #[test]
+    fn relative_protocol_path_resolves_against_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let shop = dir.path().join("shop.duckdb");
+        crate::scratch_duckdb::open(&shop)
+            .unwrap()
+            .execute_batch("CREATE TABLE orders(id INT); INSERT INTO orders VALUES (1);")
+            .unwrap();
+        let proto = dir.path().join("proto.duckdb");
+        crate::scratch_duckdb::open(&proto)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE tags(id INT, label VARCHAR); INSERT INTO tags VALUES (1, 'ok');",
+            )
+            .unwrap();
+
+        let line = json!({
+            "connections": { "shop": { "type": "duckdb", "path": "shop.duckdb" } },
+            "protocol": "proto.duckdb",
+            "dir": dir.path().to_str().unwrap(),
+        })
+        .to_string();
+        let opening = read_opening(&mut BufReader::new(line.as_bytes()), None).unwrap();
+        assert_eq!(opening.protocol.as_deref(), Some(proto.as_path()));
+
+        let mut session = Session::open(opening).unwrap();
+        let out_dir = dir.path().join("out");
+        let cancel_state = Arc::new(Mutex::new(CancelState::default()));
+        let reply = session.handle_line(
+            IncomingLine::Text(
+                json!({
+                    "id": 1,
+                    "do": "query",
+                    "in": "duckdb",
+                    "sql": "SELECT o.id, t.label FROM shop.main.orders o JOIN tags t ON o.id = t.id",
+                    "into": out_dir.to_str().unwrap()
+                })
+                .to_string(),
+            ),
+            &cancel_state,
+        );
+        assert_eq!(reply["id"], 1, "{reply:#}");
+        assert_eq!(reply["ok"]["files"][0]["rows"], 1, "{reply:#}");
     }
 }
