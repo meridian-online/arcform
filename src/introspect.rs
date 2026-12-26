@@ -25,10 +25,10 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     AlterTable, AlterTableOperation, AlterView, AlterViewOperation, CopySource, CopyTarget,
-    CreateView, Expr, FromTable, FunctionArg, FunctionArgExpr, InTarget, Insert, Merge,
-    MergeAction, MergeInsertKind, MergeUpdateKind, ObjectName, RenameTableNameKind, Statement,
-    TableFactor, TableFunctionArgs, TableObject, TableWithJoins, Update, UpdateTableFromKind,
-    Value, visit_expressions,
+    CreateView, Expr, FromTable, FunctionArg, FunctionArgExpr, Insert, Merge, MergeAction,
+    MergeInsertKind, MergeUpdateKind, ObjectName, RenameTableNameKind, Statement, TableFactor,
+    TableFunctionArgs, TableObject, TableWithJoins, Update, UpdateTableFromKind, Value,
+    visit_expressions,
 };
 use sqlparser::dialect::{
     BigQueryDialect, Dialect, DuckDbDialect, GenericDialect, MySqlDialect, PostgreSqlDialect,
@@ -1435,6 +1435,24 @@ fn has_chained_explain(tokens: &[TokenWithSpan]) -> bool {
     false
 }
 
+/// Tokenises `sql` in `dialect`, rejects chained `EXPLAIN`/`DESCRIBE`/`DESC` prefixes
+/// before `sqlparser`'s `parse_explain` can recurse past the thread stack, and parses
+/// the statements.
+pub(crate) fn parse_sql_guarded(
+    dialect: &dyn Dialect,
+    sql: &str,
+) -> Result<Vec<Statement>, sqlparser::parser::ParserError> {
+    let tokens = Tokenizer::new(dialect, sql).tokenize_with_location()?;
+    if has_chained_explain(&tokens) {
+        return Err(sqlparser::parser::ParserError::ParserError(
+            "Explain must be root of the plan".to_string(),
+        ));
+    }
+    Parser::new(dialect)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+}
+
 /// Parses `sql` in `dialect`, retrying once with `SELECT` projection lists replaced by `1`
 /// when the full parse fails. Returns the original parser error if neither parse succeeds.
 fn parse_sql_with_projection_fallback(
@@ -2687,22 +2705,41 @@ fn extract_inputs_from_expr(expr: &Expr, assets: &mut SqlAssets, naming: Naming,
 fn extract_inputs_from_visit<T: sqlparser::ast::Visit>(
     node: &T,
     assets: &mut SqlAssets,
-    naming: Naming,
+    naming: Naming<'_>,
     scope: &[String],
 ) {
-    let _ = visit_expressions(node, |expr| {
-        match expr {
-            Expr::Subquery(query)
-            | Expr::In {
-                target: InTarget::Subquery(query),
-                ..
+    // Visit only top-level subqueries directly owned by `node` without descending into
+    // already-handled subqueries, keeping inner `WITH` CTEs scoped to their declaring
+    // subquery and avoiding exponential re-traversal of nested subqueries.
+    struct TopLevelSubqueryVisitor<'a, 'b> {
+        assets: &'a mut SqlAssets,
+        naming: Naming<'b>,
+        scope: &'a [String],
+        query_depth: usize,
+    }
+
+    impl sqlparser::ast::Visitor for TopLevelSubqueryVisitor<'_, '_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &sqlparser::ast::Query) -> ControlFlow<Self::Break> {
+            if self.query_depth == 0 {
+                extract_inputs_from_query(query, self.assets, self.naming, self.scope);
             }
-            | Expr::Exists {
-                subquery: query, ..
-            } => extract_inputs_from_query(query, assets, naming, scope),
-            _ => {}
+            self.query_depth += 1;
+            ControlFlow::Continue(())
         }
-        ControlFlow::<()>::Continue(())
+
+        fn post_visit_query(&mut self, _query: &sqlparser::ast::Query) -> ControlFlow<Self::Break> {
+            self.query_depth -= 1;
+            ControlFlow::Continue(())
+        }
+    }
+
+    let _ = node.visit(&mut TopLevelSubqueryVisitor {
+        assets,
+        naming,
+        scope,
+        query_depth: 0,
     });
 }
 

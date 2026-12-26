@@ -251,7 +251,7 @@ pub(crate) fn not_a_check_in_dir(dir: &Path, content: &str) -> Option<String> {
 /// write in a CTE, `SELECT ... INTO`) is refused, as a run would refuse it.
 fn is_single_query_in_dialect(content: &str, dialect: &str) -> bool {
     let dialect = crate::introspect::dialect_for_engine(dialect);
-    match sqlparser::parser::Parser::parse_sql(&*dialect, content).as_deref() {
+    match crate::introspect::parse_sql_guarded(&*dialect, content).as_deref() {
         Ok([sqlparser::ast::Statement::Query(query)]) => !crate::connection::query_writes(query),
         _ => false,
     }
