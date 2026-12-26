@@ -6,7 +6,7 @@ For a Frictionless Data Package descriptor, use [`datapackage_describe`](../data
 
 ## What each file holds
 
-- **`dictionary`**: each column's name, storage type, FineType label and description. The description is the step's own from `descriptions`, else the comment set on the column in the database, else FineType's description of the type.
+- **`dictionary`**: each column's name, storage type, FineType label and description. The description is the step's own from `descriptions`, else the comment set on the column in the database (using its `description` field when the comment is a JSON object, as `set-column-metadata` writes), else FineType's description of the type.
 - **`schema`**: a JSON Schema from FineType's profile, checked against every row before it is written. Where a column's values break the rules of the type FineType gave it, the step leaves those rules out, prints a warning with the count, and records the count on the column as `x-arc-rules-dropped`. The table therefore passes `arc table validate` on its own schema.
 - **`lineage`**: the tables and files each step reads, creates and changes, and the web addresses it fetches from, as `arc protocol read --json` reports them. `warnings` lists anything arc could not read.
 
