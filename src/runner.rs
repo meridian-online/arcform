@@ -1736,6 +1736,7 @@ pub(crate) fn run_with_request(
             all_produced: &all_produced,
         },
         force,
+        no_publish: overrides.no_publish,
         env: Some(&env_map),
         strip_env: &all_declared_secret_vars,
         secret_resolver: Some(&secret_resolver),
