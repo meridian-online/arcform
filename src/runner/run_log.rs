@@ -26,7 +26,7 @@ pub(super) fn step_error_text(err: &Error, scrubber: &crate::secrets::SecretScru
     strip_ansi(&scrubber.scrub(&raw)).trim_end().to_string()
 }
 
-/// Upload `record`, the run log as [`published_run_log`] gives it, to each key in
+/// Upload `record`, the run log as [`published_contract`] gives it, to each key in
 /// `uploads`, only where no object is there yet, or where the object already holds
 /// these bytes (two publish steps in one run queue the same key). Every upload is
 /// tried; the first failure is returned, and any other printed.
@@ -69,27 +69,12 @@ pub(super) fn upload_run_logs(
     first.map_or(Ok(()), Err)
 }
 
-/// `<runs_dir>/<run_id>.json` as it is published: read, then given by [`public_record`].
-#[cfg(feature = "http-fetch")]
-pub(super) fn published_run_log(
-    dir: &Path,
-    runs_dir: &Path,
-    run_id: &str,
-    secrets: &[String],
-    check_samples: bool,
-) -> std::result::Result<Vec<u8>, String> {
-    let path = runs_dir.join(format!("{run_id}.json"));
-    std::fs::read(&path)
-        .map_err(|e| format!("read {}: {e}", path.display()))
-        .and_then(|bytes| public_record(&bytes, dir, secrets, check_samples))
-}
-
 /// How often a published run log is tried before it is left as it is.
 #[cfg(feature = "http-fetch")]
 const CORRECTION_ATTEMPTS: u32 = 3;
 
-/// `record`, the run log in memory, as it is published: the bytes [`published_run_log`] would
-/// give once it is on disk.
+/// `record`, the run log in memory, as it is published: scrubbed as it is written to disk,
+/// then passed through [`public_record`].
 #[cfg(feature = "http-fetch")]
 pub(super) fn published_contract(
     record: &contract::Contract,

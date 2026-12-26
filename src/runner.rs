@@ -30,7 +30,7 @@ mod staleness;
 mod step_run;
 
 #[cfg(feature = "http-fetch")]
-use run_log::{correct_published_run_logs, published_contract, published_run_log, upload_run_logs};
+use run_log::{correct_published_run_logs, published_contract, upload_run_logs};
 use run_log::{public_notify_payload, step_error_text};
 use staleness::{
     ProtocolAssets, StalenessInputs, Unreadable, all_produced_assets, always_runs, captured_hash,
@@ -2248,16 +2248,12 @@ pub(crate) fn run_with_request(
         let uploads = crate::lake::take_run_log_uploads();
         let address = uploads.first().map(|upload| upload.url.clone());
         // What the uploads publish, and how this run's copies are known if one fails.
+        // Built from the record in memory, not read back from disk, so a record that
+        // could not be rewritten after `on_exit` is never published as it was before.
         let published = if uploads.is_empty() {
             Err("nothing was queued".to_string())
         } else {
-            published_run_log(
-                dir,
-                &runs_dir,
-                &run_id,
-                scrubber.values(),
-                manifest.check_samples,
-            )
+            published_contract(&run_contract, dir, &scrubber, manifest.check_samples)
         };
         // The record as it now stands comes from memory, not the disk, so a record that
         // could not be rewritten there is still corrected where it was published.
