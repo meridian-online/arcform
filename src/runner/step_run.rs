@@ -15,7 +15,6 @@ pub(super) struct StepRun<'a> {
     pub(super) local_catalog: &'a str,
     pub(super) engine: &'a dyn Engine,
     pub(super) state: &'a dyn StateBackend,
-    pub(super) base_asset_graph: &'a AssetGraph,
     pub(super) asset_graph: &'a AssetGraph,
     pub(super) all_produced: &'a std::collections::HashSet<String>,
     pub(super) staleness: &'a Staleness,
@@ -714,7 +713,7 @@ impl StepRun<'_> {
                         .as_ref()
                         .filter(|actual| self.step_needs.get(&step.name) != Some(*actual))
                         .map(|actual| {
-                            self.base_asset_graph.with_step_local_connection_reads(
+                            self.asset_graph.with_step_local_connection_reads(
                                 self.manifest,
                                 &step.name,
                                 actual,

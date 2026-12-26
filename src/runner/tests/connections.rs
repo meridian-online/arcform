@@ -2019,14 +2019,14 @@ fn generated_sql_step_and_provisionally_skipped_view_record_and_detect_live_need
         "step rewritten to pure local SQL must skip on unchanged next run"
     );
 
-    // Explicit `depends_on:` on a local connection file is preserved by
-    // `with_step_local_connection_reads` even when SQL needs drop that connection.
+    // Explicit `depends_on:` on a local connection file (even with `./` spelling) is
+    // preserved by `with_step_local_connection_reads` when SQL needs drop that connection.
     let dep_dir = tempfile::tempdir().unwrap();
     setup_project(
         dep_dir.path(),
         "name: explicit_dep\nconnections:\n  local_crm:\n    type: sqlite\n    \
-         path: data/local_crm.sqlite\n\
-         steps:\n  - name: s\n    sql: s.sql\n    depends_on: [data/local_crm.sqlite]\n",
+         path: ./data/local_crm.sqlite\n\
+         steps:\n  - name: s\n    sql: s.sql\n    depends_on: [./data/local_crm.sqlite]\n",
         &[("s.sql", gen_sql_body), ("data/local_crm.sqlite", "v1")],
     );
     let m_dep = Manifest::load(dep_dir.path()).unwrap();
@@ -2036,7 +2036,7 @@ fn generated_sql_step_and_provisionally_skipped_view_record_and_detect_live_need
     assert!(
         updated_dep.steps["s"]
             .reads
-            .contains("data/local_crm.sqlite"),
+            .contains("./data/local_crm.sqlite"),
         "explicit depends_on must be kept: {:?}",
         updated_dep.steps["s"].reads
     );

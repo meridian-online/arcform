@@ -296,12 +296,14 @@ impl AssetGraph {
                 .filter(|(alias, _)| !needs.includes(alias))
                 .collect();
             step_assets.reads.retain(|name| {
-                declared_depends.contains(name)
+                let norm_name = crate::manifest::normalize_declared_path(name).to_lowercase();
+                declared_depends.contains(&norm_name)
                     || !unused.iter().any(|(alias, target)| {
                         name.strip_prefix(alias.as_str())
                             .is_some_and(|rest| rest.starts_with('.') || rest.starts_with(':'))
                             || matches!(target, ConnectionAssetTarget::LocalFile(path)
-                                if path.to_lowercase() == *name)
+                                if crate::manifest::normalize_declared_path(path).to_lowercase()
+                                    == norm_name)
                     })
             });
         }

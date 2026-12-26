@@ -1002,13 +1002,19 @@ fn skip_balanced_parens(tokens: &[SqlTok], open: usize) -> Option<usize> {
     None
 }
 
-/// Collect CTE names defined by a `WITH [RECURSIVE] name [(cols)] AS [(...)] [, ...]` clause
-/// starting at `tokens[with_idx]` so unqualified references to those CTEs are not resolved
-/// against persistent views of the same name.
-fn collect_cte_names_at_with(tokens: &[SqlTok], with_idx: usize) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
+/// Collect CTE activations `(activate_at_idx, name)` for a
+/// `WITH [RECURSIVE] name [(cols)] AS [(...)] [, ...]` clause starting at `tokens[with_idx]`.
+///
+/// Non-recursive CTEs become visible only after their own body `(...)` closes (`after_body`),
+/// so a self-shadowing CTE (`WITH v AS (SELECT * FROM v)`) or forward reference (`WITH a AS
+/// (SELECT * FROM b), b AS (...)`) still resolves persistent views inside the earlier body.
+/// `WITH RECURSIVE` activates each CTE at the opening `(` of its own body so self-recursion
+/// stays local.
+fn collect_cte_activations_at_with(tokens: &[SqlTok], with_idx: usize) -> Vec<(usize, String)> {
+    let mut activations = Vec::new();
     let mut j = with_idx + 1;
-    if tokens.get(j).is_some_and(|t| t.is_kw("recursive")) {
+    let is_recursive = tokens.get(j).is_some_and(|t| t.is_kw("recursive"));
+    if is_recursive {
         j += 1;
     }
     loop {
@@ -1035,14 +1041,15 @@ fn collect_cte_names_at_with(tokens: &[SqlTok], with_idx: usize) -> BTreeSet<Str
         let Some(after_body) = skip_balanced_parens(tokens, k) else {
             break;
         };
-        names.insert(name.to_string());
+        let activate_at = if is_recursive { k } else { after_body };
+        activations.push((activate_at, name.to_string()));
         if matches!(tokens.get(after_body), Some(SqlTok::Punct(b','))) {
             j = after_body + 1;
         } else {
             break;
         }
     }
-    names
+    activations
 }
 
 /// Position and optional string prefix of the connection argument for a DuckDB extension
@@ -1094,11 +1101,16 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
     let mut in_from_list = false;
     let mut from_paren_depth: Vec<usize> = Vec::new();
     let mut expr_from_depths: Vec<usize> = Vec::new();
-    let mut cte_scopes: Vec<(usize, BTreeSet<String>)> = Vec::new();
+    let mut cte_scopes: Vec<(usize, String)> = Vec::new();
+    let mut pending_ctes: Vec<(usize, usize, String)> = Vec::new();
     let mut paren_depth: usize = 0;
 
     let mut i = 0;
     while i < tokens.len() {
+        while let Some(pos) = pending_ctes.iter().position(|(at, _, _)| *at == i) {
+            let (_, depth, name) = pending_ctes.remove(pos);
+            cte_scopes.push((depth, name));
+        }
         // Track parentheses so commas inside function calls or subqueries don't trigger
         // outer FROM-list relation scanning.
         if let SqlTok::Punct(b) = tokens[i] {
@@ -1132,6 +1144,7 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                     from_paren_depth.clear();
                     expr_from_depths.clear();
                     cte_scopes.clear();
+                    pending_ctes.clear();
                 }
                 _ => {}
             }
@@ -1330,9 +1343,8 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                         from_paren_depth.pop();
                         in_from_list = !from_paren_depth.is_empty();
                     }
-                    let ctes = collect_cte_names_at_with(tokens, i);
-                    if !ctes.is_empty() {
-                        cte_scopes.push((paren_depth, ctes));
+                    for (activate_at, name) in collect_cte_activations_at_with(tokens, i) {
+                        pending_ctes.push((activate_at, paren_depth, name));
                     }
                     i += 1;
                     continue;
@@ -1463,7 +1475,7 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                         schema: Some(parts[parts.len() - 2].to_string()),
                         name: parts[parts.len() - 1].to_string(),
                     });
-                } else if !cte_scopes.iter().any(|(_, set)| set.contains(parts[0])) {
+                } else if !cte_scopes.iter().any(|(_, name)| name == parts[0]) {
                     entry.refs.insert(ObjectRef {
                         kind: DefKind::View,
                         schema: None,
@@ -2430,12 +2442,39 @@ mod tests {
         );
         assert_eq!(
             needed(
-                "WITH RECURSIVE a AS (SELECT 1), v (id) AS NOT MATERIALIZED (SELECT 2) SELECT * FROM v;",
+                "WITH RECURSIVE a AS (SELECT 1), v (id) AS NOT MATERIALIZED (SELECT 2 UNION ALL SELECT id FROM v) SELECT * FROM v;",
                 None,
                 &names,
                 &defs
             ),
             Needs::none()
+        );
+        // Non-recursive CTE does NOT shadow persistent views inside its own body or earlier CTEs.
+        assert_eq!(
+            needed(
+                "WITH v AS (SELECT * FROM v WHERE id > 0) SELECT * FROM v;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["up"]))
+        );
+        defs.record_sql(
+            "CREATE VIEW v_filtered AS WITH v AS (SELECT * FROM v WHERE id > 0) SELECT * FROM v;",
+            &names,
+        );
+        assert_eq!(
+            needed("SELECT * FROM v_filtered;", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed(
+                "WITH a AS (SELECT * FROM v), v AS (SELECT 1) SELECT * FROM a;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["up"]))
         );
         assert_eq!(
             needed("WITH v AS broken SELECT * FROM v;", None, &names, &defs),

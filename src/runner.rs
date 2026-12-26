@@ -2366,7 +2366,6 @@ pub(crate) fn run_with_request(
                 local_catalog: &local_catalog,
                 engine,
                 state,
-                base_asset_graph: &base_asset_graph,
                 asset_graph: &asset_graph,
                 all_produced: &all_produced,
                 staleness: &staleness,
