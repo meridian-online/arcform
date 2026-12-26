@@ -937,6 +937,56 @@ mod tests {
         assert!(!q.query.sql.contains("--"), "{}", q.query.sql);
     }
 
+    // A check on a MySQL connection whose query opens or ends in a version hint, with or
+    // without a leading UTF-8 BOM, passes shape validation and reaches mysql_query whole.
+    #[test]
+    fn a_check_on_a_mysql_connection_keeps_version_hints_and_handles_bom() {
+        let manifest = Manifest::from_yaml_str(
+            "name: t\nconnections:\n  shop:\n    type: mysql\n    host: db.internal\n\
+             steps:\n  - name: c\n    check: c.sql\n    connection: shop\n    risk: bad rows\n",
+        )
+        .unwrap();
+        let step = &manifest.top_level_steps()[0];
+        for (sql, expected) in [
+            (
+                "/*!50000 SELECT id FROM orders */",
+                "/*!50000 SELECT id FROM orders */",
+            ),
+            (
+                "/*! SELECT */ id FROM orders",
+                "/*! SELECT */ id FROM orders",
+            ),
+            (
+                "SELECT id FROM orders /*! LIMIT 10 */",
+                "SELECT id FROM orders /*! LIMIT 10 */",
+            ),
+            (
+                "\u{feff}/*!50000 SELECT id FROM orders */",
+                "/*!50000 SELECT id FROM orders */",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("c.sql"), sql).unwrap();
+            let graph = AssetGraph::build(&manifest, dir.path());
+            assert!(
+                graph.passthrough_refusals.is_empty(),
+                "{sql:?}: {:?}",
+                graph.passthrough_refusals
+            );
+            refuse_check_shapes(&manifest, dir.path(), &graph).unwrap_or_else(|e| {
+                panic!("{sql:?} should pass refuse_check_shapes: {e}");
+            });
+            let q = check_query(dir.path(), &manifest, step, "t").unwrap_or_else(|e| {
+                panic!("{sql:?} should build check_query: {e}");
+            });
+            assert_eq!(
+                q.query.sql,
+                format!("SELECT * FROM mysql_query('shop', '{expected}')"),
+                "{sql:?}"
+            );
+        }
+    }
+
     // A check runs on the Protocol's own DuckDB database unless it names a connection,
     // whatever the engine: read as DuckDB SQL and kept as written by default, and on a
     // connection read in its dialect and sent there, its rows kept in `__arc_rows`.

@@ -41,6 +41,8 @@ Reviews of this repository fail on the same few defects again and again. Get the
 
 **Before modifying the runner, manifest parser, SQL introspection, or asset dependency graph:** Read `docs/ARCHITECTURE.md`.
 
+**Before writing code that reads SQL (parsing, tokenising, tracing column sources, classifying keywords, reading output schemas, profiling, or sniffing CSVs):** Check the DuckDB SQL-reading reference guide in the project's private planning repo (search for `duckdb sql reading`) and use DuckDB's own functions (`json_serialize_sql`, `json_deserialize_sql`, `json_serialize_plan`, `sql_tokenize`, `duckdb_keywords()`, `DESCRIBE`, `SUMMARIZE`, `sniff_csv`) where they fit; state in the pull request why any hand-written reading is needed.
+
 **Before changing `connections:`, the connection prelude, passthrough steps or how a connection is inspected or tested:** Read the "Connections to other databases" section of `docs/ARCHITECTURE.md`, including its design decisions.
 
 **Before changing blocks of steps (`for_each`, `only_if`, a block's `retry`), `wait:` steps, how a list's steps are checked before its items are known, or which steps a reader of the manifest sees:** Read the "Blocks of steps and waits" section of `docs/ARCHITECTURE.md`.

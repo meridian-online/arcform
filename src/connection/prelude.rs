@@ -1022,6 +1022,12 @@ fn attach(
         "ATTACH {} AS {alias}{attach_options};",
         sql_lit(&attach_target)
     ));
+    // Drop the temporary secret as soon as the database is attached so step SQL cannot
+    // reuse it to attach another host, keeping it only where the extension still looks it
+    // up after ATTACH (Snowflake's `snowflake_query` and DuckLake's scoped S3 reads).
+    if !secret.is_empty() && !matches!(kind, ConnectionType::Snowflake | ConnectionType::Ducklake) {
+        statements.push(format!("DROP TEMP SECRET {secret_name};"));
+    }
 
     Ok(Attached {
         extensions,
@@ -1194,6 +1200,7 @@ steps:
                 "CREATE TEMP SECRET __arc_conn_app_db (TYPE postgres, HOST 'db.internal', \
                  PORT 5432, DATABASE 'app', USER 'analyst', PASSWORD 's3cr''et');",
                 "ATTACH '' AS \"app_db\" (TYPE postgres, SECRET __arc_conn_app_db, READ_ONLY);",
+                "DROP TEMP SECRET __arc_conn_app_db;",
             ]
         );
         assert_eq!(p.secret_values, [password]);
@@ -1477,6 +1484,7 @@ steps:
                  SECRET 'awssecret', REGION 'us-east-1');",
                 "ATTACH '' AS \"ath\" (TYPE athena, SECRET __arc_conn_ath, \
                  WORKGROUP 'primary', READ_ONLY);",
+                "DROP TEMP SECRET __arc_conn_ath;",
             ]
         );
         assert_eq!(
@@ -1514,6 +1522,7 @@ steps:
                 "CREATE TEMP SECRET __arc_conn_rs (TYPE aws, PROVIDER credential_chain, \
                  REGION 'us-east-1');",
                 "ATTACH 'my-cluster/dev' AS \"rs\" (TYPE redshift, SECRET __arc_conn_rs);",
+                "DROP TEMP SECRET __arc_conn_rs;",
             ]
         );
         let forced = PreludeOptions {
@@ -2049,6 +2058,7 @@ steps:
                 "CREATE TEMP SECRET __arc_conn_m (TYPE mysql, HOST 'h', PORT 3306, \
                  DATABASE 'app', USER 'u', PASSWORD 'mypw', SSL_MODE 'required');",
                 "ATTACH '' AS \"m\" (TYPE mysql, SECRET __arc_conn_m, READ_ONLY);",
+                "DROP TEMP SECRET __arc_conn_m;",
             ]
         );
         assert_eq!(p.secret_values, ["mypw"]);

@@ -1208,7 +1208,7 @@ steps:
 
     let env = HashMap::new();
     let no_secrets = std::collections::BTreeSet::new();
-    let staleness = compute_staleness(&StalenessInputs {
+    let staleness = compute_staleness(&mut StalenessInputs {
         protocol: ProtocolAssets {
             manifest: &manifest,
             dir: &parent,
@@ -1224,6 +1224,8 @@ steps:
         secret_resolver: None,
         resolved_params: &env,
         packs: &PackPlan::default(),
+        step_needs: None,
+        external_cache: None,
     })
     .unwrap();
 
@@ -1266,7 +1268,9 @@ steps:
             },
             &[],
             producer,
+            None,
             true,
+            None,
             None
         )
         .unwrap(),
@@ -1288,7 +1292,9 @@ steps:
             },
             &[],
             producer,
+            None,
             true,
+            None,
             None
         )
         .unwrap(),

@@ -971,7 +971,13 @@ pub(crate) fn validate_step_secrets(
 /// When multiple consumers reference the same variable, `required` and `sensitive` are
 /// combined conservatively (`true` if any consumer sets `true`).
 pub fn required_secrets(manifest: &Manifest) -> Result<Vec<DeclaredSecret>> {
-    collect_secrets(manifest, None, false, crate::operator::required_secrets_for)
+    collect_secrets(
+        manifest,
+        None,
+        None,
+        false,
+        crate::operator::required_secrets_for,
+    )
 }
 
 /// Unified secret collector parameterised by an optional runnable-step filter, a `publish`
@@ -982,6 +988,7 @@ pub fn required_secrets(manifest: &Manifest) -> Result<Vec<DeclaredSecret>> {
 fn collect_secrets<F>(
     manifest: &Manifest,
     runnable_steps: Option<&HashSet<String>>,
+    active_connections: Option<&crate::connection::Needs>,
     publish: bool,
     op_secrets: F,
 ) -> Result<Vec<DeclaredSecret>>
@@ -1129,10 +1136,16 @@ where
     }
 
     // 3. Top-level `connections.<name>.credentials` declarations in manifest order
-    //    (attached whenever SQL steps exist, or unconditionally for full-manifest discovery).
+    //    (filtered by `active_connections` when provided, otherwise attached whenever SQL
+    //    steps exist or unconditionally for full-manifest discovery).
     let include_connections = runnable_steps.is_none() || manifest.has_sql_steps();
     if include_connections {
         for (conn_name, conn) in &manifest.connections {
+            if let Some(needs) = active_connections
+                && !needs.includes(conn_name)
+            {
+                continue;
+            }
             let group_hint = match conn.r#type {
                 crate::connection::ConnectionType::Postgres => "postgres",
                 crate::connection::ConnectionType::Mysql => "mysql",
@@ -2337,9 +2350,21 @@ pub(crate) fn collect_secrets_for_run(
     runnable_steps: Option<&HashSet<String>>,
     publish: bool,
 ) -> Result<Vec<DeclaredSecret>> {
+    collect_secrets_for_run_connections(manifest, runnable_steps, None, publish)
+}
+
+/// Like [`collect_secrets_for_run`], additionally filtering `connections.<name>.credentials`
+/// to the connections named by `active_connections` when provided.
+pub(crate) fn collect_secrets_for_run_connections(
+    manifest: &Manifest,
+    runnable_steps: Option<&HashSet<String>>,
+    active_connections: Option<&crate::connection::Needs>,
+    publish: bool,
+) -> Result<Vec<DeclaredSecret>> {
     collect_secrets(
         manifest,
         runnable_steps,
+        active_connections,
         publish,
         crate::operator::required_secrets_for,
     )
@@ -2350,10 +2375,16 @@ pub(crate) fn collect_secrets_for_run(
 pub(crate) fn check_missing_secrets(
     manifest: &Manifest,
     runnable_steps: &HashSet<String>,
+    active_connections: Option<&crate::connection::Needs>,
     publish: bool,
     resolver: &SecretResolver,
 ) -> Result<()> {
-    let declared = collect_secrets_for_run(manifest, Some(runnable_steps), publish)?;
+    let declared = collect_secrets_for_run_connections(
+        manifest,
+        Some(runnable_steps),
+        active_connections,
+        publish,
+    )?;
     let mut missing = Vec::new();
     for secret in declared {
         if !secret.required {
@@ -2387,11 +2418,13 @@ pub(crate) fn check_missing_secrets(
 pub(crate) fn build_secrets_check_report(
     manifest: &Manifest,
     runnable_steps: Option<&HashSet<String>>,
+    active_connections: Option<&crate::connection::Needs>,
     runnable_only: bool,
     publish: bool,
     resolver: &SecretResolver,
 ) -> Result<SecretsCheckReport> {
-    let declared = collect_secrets_for_run(manifest, runnable_steps, publish)?;
+    let declared =
+        collect_secrets_for_run_connections(manifest, runnable_steps, active_connections, publish)?;
     let mut entries = Vec::with_capacity(declared.len());
     let mut missing_required = Vec::new();
 
@@ -3463,7 +3496,7 @@ steps:
       dest: build/t.parquet
 "#;
         let manifest = Manifest::from_yaml_str(yaml).expect("valid manifest");
-        let discovered = collect_secrets(&manifest, None, false, |op_ref, _| {
+        let discovered = collect_secrets(&manifest, None, None, false, |op_ref, _| {
             assert_eq!(op_ref, "parquet_export@1");
             Ok(vec![
                 // Non-sensitive endpoint + shared key (marked non-required here, must stay required

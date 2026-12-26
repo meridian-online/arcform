@@ -595,7 +595,7 @@ fn a_check_or_measure_brings_the_skipped_command_whose_value_it_names() {
 
     let env = HashMap::new();
     let no_strip = std::collections::BTreeSet::new();
-    let staleness = compute_staleness(&StalenessInputs {
+    let staleness = compute_staleness(&mut StalenessInputs {
         protocol: ProtocolAssets {
             manifest: &manifest,
             dir: dir.path(),
@@ -611,6 +611,8 @@ fn a_check_or_measure_brings_the_skipped_command_whose_value_it_names() {
         secret_resolver: None,
         resolved_params: &env,
         packs: &PackPlan::default(),
+        step_needs: None,
+        external_cache: None,
     })
     .unwrap();
 
@@ -666,7 +668,7 @@ fn a_publishing_operator_pulls_its_capturer_unless_no_publish_skips_it() {
     assert!(plan.stale.contains("get_tag"), "stale={:?}", plan.stale);
     assert!(plan.stale.contains("get_other"), "stale={:?}", plan.stale);
 
-    let normal = compute_staleness(&StalenessInputs {
+    let normal = compute_staleness(&mut StalenessInputs {
         protocol: ProtocolAssets {
             manifest: &manifest,
             dir: dir.path(),
@@ -682,6 +684,8 @@ fn a_publishing_operator_pulls_its_capturer_unless_no_publish_skips_it() {
         secret_resolver: None,
         resolved_params: &env,
         packs: &PackPlan::default(),
+        step_needs: None,
+        external_cache: None,
     })
     .unwrap();
     assert!(normal.stale.contains("publish"));
@@ -690,7 +694,7 @@ fn a_publishing_operator_pulls_its_capturer_unless_no_publish_skips_it() {
 
     // With no_publish = true: publish is skipped so get_tag stays skipped, while the
     // non-publishing always-running step still pulls get_other in.
-    let skipped = compute_staleness(&StalenessInputs {
+    let skipped = compute_staleness(&mut StalenessInputs {
         protocol: ProtocolAssets {
             manifest: &manifest,
             dir: dir.path(),
@@ -706,6 +710,8 @@ fn a_publishing_operator_pulls_its_capturer_unless_no_publish_skips_it() {
         secret_resolver: None,
         resolved_params: &env,
         packs: &PackPlan::default(),
+        step_needs: None,
+        external_cache: None,
     })
     .unwrap();
     assert!(!skipped.stale.contains("get_tag"));
