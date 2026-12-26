@@ -102,9 +102,11 @@ impl Protocol {
             .env("ARCFORM_DB_DIR", self.root.path().join("arc-db"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if stdin_bytes.is_some() {
-            cmd.stdin(Stdio::piped());
-        }
+        cmd.stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
         for var in CLEARED {
             cmd.env_remove(var);
         }
