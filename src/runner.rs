@@ -1598,8 +1598,8 @@ pub(crate) fn run_with_request(
     if let Some(slot) = scrubber_out.as_mut() {
         **slot = Some(scrubber.clone());
     }
-    // Each connection's non-secret settings, for the steps' config hashes.
-    let descriptors = connection_descriptors(&manifest, dir);
+    // Each connection's non-secret settings, for the steps' config hashes and run log.
+    let descriptors = connection_descriptors(&manifest, dir, Some(&secret_resolver));
     // The connections' session prelude, checked before anything is initialised, so a run
     // that could not reach one leaves no run behind.
     asset_graph.validate_passthrough_refs(&manifest)?;
