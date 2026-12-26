@@ -122,12 +122,29 @@ impl Operation {
     /// its type is checked, so a whole number too large for an integer is
     /// refused as too large and not as no integer; and the operation's own
     /// `checks`, when it has them, run last, on the arguments together.
+    #[cfg(test)]
     pub(super) fn admit(
         &self,
         arguments: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<()> {
+        self.admit_with_manifest(arguments, self.long_name, None)
+    }
+
+    /// Like [`Operation::admit`], but when a Protocol `manifest` is present,
+    /// `query-in-database` validates its `query` strictly in the declared
+    /// connection's own SQL dialect rather than running the offline
+    /// multi-dialect check.
+    pub(super) fn admit_with_manifest(
+        &self,
+        arguments: &serde_json::Map<String, serde_json::Value>,
+        step_name: &str,
+        manifest: Option<&Manifest>,
+    ) -> Result<()> {
         let schema = (self.parameters)();
         self.admit_object(&schema, arguments, None)?;
+        if self.long_name == database_ops::QUERY_IN_DATABASE {
+            return database_ops::check_query_in_database(arguments, step_name, manifest);
+        }
         self.checks.map_or(Ok(()), |checks| checks(arguments))
     }
 

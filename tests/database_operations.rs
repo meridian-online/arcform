@@ -62,6 +62,10 @@ connections:
     type: postgres
     host: localhost
     database: app
+  mysql_db:
+    type: mysql
+    host: localhost
+    database: app
 
 steps: []
 ";
@@ -519,7 +523,6 @@ fn query_in_database_refuses_a_write() {
         "UPDATE orders SET amount = 0",
         "DROP TABLE orders",
         "SELECT 1; SELECT 2",
-        "SELECT 1 /*! ; DELETE FROM orders */",
         "SELECT * INTO new_orders FROM orders",
         "CREATE TABLE other_table AS SELECT 1 AS n",
         "\u{feff}SELECT 1",
@@ -568,6 +571,48 @@ fn query_in_database_refuses_a_write() {
 
     assert_eq!(p.snapshot(), before, "refused writes left files behind");
 
+    // MySQL version-hint multi-statement write is refused against a `type: mysql`
+    // connection AND offline in `operation_model` (where the dialect is unknown).
+    let mysql_hint_write = "SELECT 1 /*! ; DELETE FROM orders */";
+    let mysql_out = p.arc(&[
+        "operation",
+        "record",
+        "query-in-database",
+        "--name",
+        "bad_mysql_hint",
+        "--arg",
+        "connection=mysql_db",
+        "--arg",
+        &format!("query={mysql_hint_write}"),
+    ]);
+    fail(&mysql_out, "MySQL hint write on mysql connection");
+    let mut hint_args = Map::new();
+    hint_args.insert("connection".to_string(), json!("mysql_db"));
+    hint_args.insert("query".to_string(), json!(mysql_hint_write));
+    let empty_reads = Map::new();
+    assert!(
+        operation_model(&OperationRequest {
+            long_name: "query-in-database",
+            on: None,
+            reads: &empty_reads,
+            name: "bad_mysql_hint",
+            arguments: &hint_args,
+            description: None,
+            stage: None,
+            group: None,
+            tags: &[],
+            secrets: &[],
+            connection: None,
+        })
+        .is_err(),
+        "operation_model must refuse destructive MySQL version hints offline"
+    );
+    assert_eq!(
+        p.snapshot(),
+        before,
+        "refused MySQL hint write left files behind"
+    );
+
     // Dialect-specific check: a query valid in DuckDB (`SELECT * EXCLUDE (id)`)
     // passes offline `operation_model` but is refused when recorded against a
     // `type: postgres` connection.
@@ -611,6 +656,65 @@ fn query_in_database_refuses_a_write() {
         before,
         "refused dialect mismatch left files behind"
     );
+
+    // Dialect-specific valid queries whose syntax another dialect's lexer would
+    // misread as two statements record, read back with `as_recorded: true`, and
+    // update cleanly against their matching connection type.
+    for (step_name, conn, valid_query, updated_query) in [
+        (
+            "pg_dollar_quote",
+            "pg_db",
+            "SELECT $$a; SELECT 1$$ AS s",
+            "SELECT id FROM orders /*! note; */",
+        ),
+        (
+            "mysql_syntax",
+            "mysql_db",
+            "SELECT 'a\\'; SELECT 1 -- ' AS s",
+            "SELECT 1 # comment; SELECT 2",
+        ),
+    ] {
+        ok(
+            &p.arc(&[
+                "operation",
+                "record",
+                "query-in-database",
+                "--name",
+                step_name,
+                "--arg",
+                &format!("connection={conn}"),
+                "--arg",
+                &format!("query={valid_query}"),
+            ]),
+            &format!("record valid dialect-specific query on {conn}"),
+        );
+        let read_json: Value = serde_json::from_str(&ok(
+            &p.arc(&["operation", "read", step_name]),
+            &format!("operation read {step_name}"),
+        ))
+        .unwrap();
+        assert_eq!(read_json["as_recorded"], true, "{read_json}");
+        assert_eq!(read_json["arguments"]["query"], valid_query);
+
+        ok(
+            &p.arc(&[
+                "operation",
+                "update",
+                "--step",
+                step_name,
+                "--arg",
+                &format!("query={updated_query}"),
+            ]),
+            &format!("update valid dialect-specific query on {conn}"),
+        );
+        let updated_read: Value = serde_json::from_str(&ok(
+            &p.arc(&["operation", "read", step_name]),
+            &format!("operation read updated {step_name}"),
+        ))
+        .unwrap();
+        assert_eq!(updated_read["as_recorded"], true, "{updated_read}");
+        assert_eq!(updated_read["arguments"]["query"], updated_query);
+    }
 }
 
 #[test]

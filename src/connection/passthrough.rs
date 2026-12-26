@@ -36,13 +36,22 @@ const HOLDS: &str = "a step on a connection holds one SELECT or CREATE TABLE ...
                      query, which runs on the connection and lands as a table in the \
                      Protocol's own DuckDB database";
 
+/// What every refusal says a `query-in-database` step may hold (SELECT-only).
+const HOLDS_SELECT: &str = "a step on a connection holds one SELECT or WITH ... SELECT \
+                            query, which runs on the connection and lands as a table in the \
+                            Protocol's own DuckDB database";
+
 /// What every refusal says to do instead of writing to the remote database.
 const INSTEAD: &str = "to write to a remote database, use a publish step, or a DuckDB SQL \
                        step on a connection set read_only: false";
 
 fn refuse(step_name: &str, found: &str) -> Error {
+    refuse_with_holds(step_name, HOLDS, found)
+}
+
+fn refuse_with_holds(step_name: &str, holds: &str, found: &str) -> Error {
     Error::SqlReader(format!(
-        "step '{step_name}': {HOLDS}, and its SQL {found}; {INSTEAD}"
+        "step '{step_name}': {holds}, and its SQL {found}; {INSTEAD}"
     ))
 }
 
@@ -80,26 +89,26 @@ fn extract_passthrough_inner(
     conn_type: ConnectionType,
     allow_create_table: bool,
 ) -> Result<PassthroughQuery> {
+    let holds = if allow_create_table {
+        HOLDS
+    } else {
+        HOLDS_SELECT
+    };
+    let refuse_here = |found: &str| refuse_with_holds(step_name, holds, found);
     let sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
     let dialect = dialect_for_engine(conn_type.passthrough_dialect());
     let unreadable = |e: &dyn std::fmt::Display| {
-        refuse(
-            step_name,
-            &format!(
-                "could not be read as {} SQL: {e}",
-                conn_type.canonical_name()
-            ),
-        )
+        refuse_here(&format!(
+            "could not be read as {} SQL: {e}",
+            conn_type.canonical_name()
+        ))
     };
     let statements = Parser::parse_sql(dialect.as_ref(), sql).map_err(|e| unreadable(&e))?;
     let statement = match statements.as_slice() {
-        [] => return Err(refuse(step_name, "holds no statement")),
+        [] => return Err(refuse_here("holds no statement")),
         [one] => one,
         many => {
-            return Err(refuse(
-                step_name,
-                &format!("holds {} statements", many.len()),
-            ));
+            return Err(refuse_here(&format!("holds {} statements", many.len())));
         }
     };
     let placed = placed_tokens(sql, dialect.as_ref());
@@ -114,14 +123,13 @@ fn extract_passthrough_inner(
         Statement::Query(query) => {
             refuse_writes(step_name, query)?;
             let Some(all_code) = placed.as_deref() else {
-                return Err(refuse(
-                    step_name,
+                return Err(refuse_here(
                     "holds a query whose ends arc could not place in the file",
                 ));
             };
             let (code, leading_semi_end, trailing_semi_start) = trim_semicolons(all_code);
             let (Some(first), Some(last)) = (code.first(), code.last()) else {
-                return Err(refuse(step_name, "holds no statement"));
+                return Err(refuse_here("holds no statement"));
             };
             let start = first.start;
             let end = last.end;
@@ -132,8 +140,7 @@ fn extract_passthrough_inner(
                 .flatten()
                 .filter(|slice| cut_matches(slice, query));
             let Some(slice) = slice else {
-                return Err(refuse(
-                    step_name,
+                return Err(refuse_here(
                     "holds a query whose ends arc could not place in the file",
                 ));
             };
@@ -142,8 +149,7 @@ fn extract_passthrough_inner(
                 remote_sql: slice.to_string(),
             })
         }
-        Statement::CreateTable(_) if !allow_create_table => Err(refuse(
-            step_name,
+        Statement::CreateTable(_) if !allow_create_table => Err(refuse_here(
             "is a CREATE TABLE statement; give only the SELECT or WITH ... SELECT query, \
              and arc lands its result under the step's name",
         )),

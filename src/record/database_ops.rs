@@ -272,6 +272,19 @@ fn query_in_database_parameters() -> serde_json::Value {
 }
 
 fn query_in_database_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    check_query_in_database(arguments, QUERY_IN_DATABASE, None)
+}
+
+/// Validate `query-in-database` arguments: checks the connection name syntax,
+/// refuses leading UTF-8 BOM, empty text, and NUL bytes, and then either
+/// validates `query` strictly in the declared connection's dialect when
+/// `manifest` is available, or runs the conservative offline multi-dialect
+/// check when no manifest is present (such as `operation_model`).
+pub(super) fn check_query_in_database(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+    step_name: &str,
+    manifest: Option<&Manifest>,
+) -> Result<()> {
     let connection = arguments
         .get("connection")
         .and_then(serde_json::Value::as_str)
@@ -299,15 +312,21 @@ fn query_in_database_checks(arguments: &serde_json::Map<String, serde_json::Valu
         )));
     }
 
+    if let Some(manifest) = manifest {
+        let Some(conn) = manifest.connections.get(connection) else {
+            return Err(undeclared_connection(connection, manifest));
+        };
+        crate::connection::extract_passthrough_select(query, step_name, conn.r#type)?;
+        return Ok(());
+    }
+
     // Without a Protocol manifest (e.g. `operation_model`), the connection's
     // dialect is unknown. Check with `extract_passthrough_select` across every
     // dialect arc runs without short-circuiting: any non-parse, non-empty
     // refusal (writes, CREATE TABLE, multi-statement scripts, SELECT ... INTO,
     // or unplaceable version-hint cuts) fails immediately even if another
     // dialect treats the syntax as a comment. A query passes offline only when
-    // at least one dialect accepts it and none raises such a refusal, and
-    // `record_operation` / `update_operation` re-checks it in the declared
-    // connection's exact dialect.
+    // at least one dialect accepts it and none raises such a refusal.
     const DIALECTS: [ConnectionType; 7] = [
         ConnectionType::Athena,
         ConnectionType::Duckdb,
@@ -321,7 +340,7 @@ fn query_in_database_checks(arguments: &serde_json::Map<String, serde_json::Valu
     let mut first_err = None;
     let mut semantic_err = None;
     for kind in DIALECTS {
-        match crate::connection::extract_passthrough_select(query, QUERY_IN_DATABASE, kind) {
+        match crate::connection::extract_passthrough_select(query, step_name, kind) {
             Ok(_) => any_ok = true,
             Err(err) => {
                 let msg = err.to_string();
@@ -341,7 +360,20 @@ fn query_in_database_checks(arguments: &serde_json::Map<String, serde_json::Valu
     if any_ok {
         Ok(())
     } else {
-        Err(first_err.expect("DIALECTS is non-empty and every dialect returned Err"))
+        let detail = first_err
+            .map(|e| e.to_string())
+            .and_then(|msg| msg.split_once("SQL: ").map(|(_, rest)| rest.to_string()));
+        let reason = match detail {
+            Some(detail) => format!(
+                "the argument `query` of `{QUERY_IN_DATABASE}` could not be read as a read-only \
+                 SQL query in any supported dialect: {detail}"
+            ),
+            None => format!(
+                "the argument `query` of `{QUERY_IN_DATABASE}` could not be read as a read-only \
+                 SQL query in any supported dialect"
+            ),
+        };
+        Err(refused(reason))
     }
 }
 
