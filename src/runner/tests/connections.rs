@@ -1094,4 +1094,89 @@ fn record_local_connection_reads_adds_sqlite_file_to_asset_graph_and_staleness()
     std::fs::write(db_dir.path().join("data/up.sqlite"), "v2").unwrap();
     let w2 = would_run(&m, db_dir.path(), &built.graph).unwrap();
     assert!(w2.stale.contains("use_view"), "{:?}", w2.stale);
+
+    // When `on_init` replaces view `v` created by a fresh skipped step `mk_view` (`up` ->
+    // `other`), `would_run` reconciles `use_view` to `other` and marks it stale even without
+    // editing `use_view.sql` (pinning the fixed-point convergence loop).
+    let swap_dir = tempfile::tempdir().unwrap();
+    setup_project(
+        swap_dir.path(),
+        "name: swap\ndb: local.duckdb\nconnections:\n  up:\n    type: sqlite\n    \
+         path: data/up.sqlite\n  other:\n    type: sqlite\n    path: data/other.sqlite\n\
+         hooks:\n  on_init:\n    name: swap_v\n    sql: swap_v.sql\n\
+         steps:\n  - name: mk_view\n    sql: mk_view.sql\n  \
+         - name: use_view\n    sql: use_view.sql\n",
+        &[
+            (
+                "swap_v.sql",
+                "CREATE OR REPLACE VIEW v AS SELECT * FROM other.t;",
+            ),
+            (
+                "mk_view.sql",
+                "CREATE OR REPLACE VIEW v AS SELECT * FROM up.t;",
+            ),
+            ("use_view.sql", "SELECT * FROM v;"),
+            ("data/up.sqlite", "v1"),
+            ("data/other.sqlite", "v1"),
+        ],
+    );
+    let m_swap = Manifest::load(swap_dir.path()).unwrap();
+    let backend_swap =
+        crate::state::DuckDbStateBackend::for_protocol(&m_swap, swap_dir.path()).unwrap();
+    backend_swap.init().unwrap();
+    let built_swap = AssetGraph::build_with_sql(&m_swap, swap_dir.path(), None);
+    let desc_swap = connection_descriptors(&m_swap, swap_dir.path());
+    let mut needs_up = crate::connection::Needs::none();
+    needs_up.insert("up");
+    let map_up = HashMap::from([
+        ("mk_view".to_string(), needs_up.clone()),
+        ("use_view".to_string(), needs_up.clone()),
+    ]);
+    let enriched_up = built_swap
+        .graph
+        .with_local_connection_reads(&m_swap, &map_up);
+    let all_prod_up = all_produced_assets(&enriched_up);
+    for (step, sql_bytes) in [
+        (
+            &m_swap.top_level_steps()[0],
+            b"CREATE OR REPLACE VIEW v AS SELECT * FROM up.t;".as_slice(),
+        ),
+        (&m_swap.top_level_steps()[1], b"SELECT * FROM v;".as_slice()),
+    ] {
+        let sh = sql_config_hash_with_needs(
+            &m_swap,
+            step,
+            sql_bytes,
+            enriched_up.steps.get(&step.name),
+            &desc_swap,
+            Some(&needs_up),
+        );
+        let ah = produced_artifact_hash(
+            step,
+            swap_dir.path(),
+            &enriched_up,
+            &all_prod_up,
+            Unreadable::WithholdsTheHash,
+        )
+        .unwrap();
+        backend_swap
+            .record_step(
+                &step.name,
+                crate::state::RanWith {
+                    sql_hash: &sh,
+                    artifact_hash: &ah,
+                    pack_hash: "",
+                    param_hash: "",
+                    remote_state: "",
+                    input_hash: "",
+                },
+                crate::state::StepStatus::Success,
+            )
+            .unwrap();
+    }
+    drop(backend_swap);
+
+    let w_swap = would_run(&m_swap, swap_dir.path(), &built_swap.graph).unwrap();
+    assert!(!w_swap.stale.contains("mk_view"), "{:?}", w_swap.stale);
+    assert!(w_swap.stale.contains("use_view"), "{:?}", w_swap.stale);
 }

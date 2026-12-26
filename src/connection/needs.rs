@@ -985,6 +985,18 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                                 j += 1;
                             }
                         }
+                        // `CREATE [UNIQUE] INDEX [IF NOT EXISTS] ON <conn>.<table> (...)`
+                        // (anonymous index with no index name before `ON`).
+                        if text == "index"
+                            && tokens.get(j).is_some_and(|t| t.is_kw("on"))
+                            && let Some((tbl_parts, tbl_next)) = read_ident_chain(tokens, j + 1)
+                        {
+                            if tbl_parts.len() >= 2 && conn_names.contains(tbl_parts[0]) {
+                                entry.connections.insert(tbl_parts[0].to_string());
+                            }
+                            i = tbl_next;
+                            continue;
+                        }
                         if let Some((parts, mut next)) = read_ident_chain(tokens, j) {
                             if parts.len() >= 2 && conn_names.contains(parts[0]) {
                                 entry.connections.insert(parts[0].to_string());
@@ -1893,11 +1905,12 @@ mod tests {
         for sql in [
             "CREATE SCHEMA IF NOT EXISTS up.analytics;",
             "DROP SCHEMA up.analytics;",
-            "CREATE SEQUENCE up.seq;",
+            "CREATE TEMP SEQUENCE up.seq;",
             "CREATE TYPE up.e AS ENUM ('a');",
             "DROP MACRO up.m;",
             "DROP MACRO TABLE IF EXISTS up.m;",
-            "CREATE UNIQUE INDEX idx ON up.t (id);",
+            "CREATE UNIQUE INDEX idx ON up.t USING ART (id);",
+            "CREATE INDEX ON up.t USING ART (id);",
             "DROP INDEX up.idx;",
         ] {
             assert_eq!(
@@ -1908,6 +1921,17 @@ mod tests {
         }
         assert_eq!(
             needed("CREATE SCHEMA local_s;", None, &names, &defs),
+            Needs::none()
+        );
+        // `CREATE OR REPLACE TABLE v_tbl AS SELECT 1;` is DDL creating `v_tbl`, NOT a read
+        // of the existing view `v_tbl`.
+        assert_eq!(
+            needed(
+                "CREATE OR REPLACE TABLE v_tbl AS SELECT 1;",
+                None,
+                &names,
+                &defs
+            ),
             Needs::none()
         );
 

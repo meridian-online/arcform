@@ -542,97 +542,86 @@ pub(crate) fn would_run(
     asset_graph: &AssetGraph,
 ) -> Result<WouldRun> {
     let packs = PackPlan::build(manifest)?;
-    would_run_with(manifest, dir, asset_graph, &packs, &[], None)
+    would_run_with(manifest, dir, asset_graph, &packs, &[])
 }
 
-/// [`would_run`] with the packs already resolved, optional CLI `--param` overrides, and
-/// optional precomputed per-step connection needs. When `step_needs` is `None` and the
-/// manifest declares connections (or a non-DuckDB engine), per-step connection needs are
-/// planned read-only from the database file and SQL steps so SQL config hashes match
-/// `arc run`.
+/// [`would_run`] with the packs already resolved and optional CLI `--param` overrides.
 pub(super) fn would_run_with(
     manifest: &Manifest,
     dir: &Path,
     asset_graph: &AssetGraph,
     packs: &PackPlan,
     cli_params: &[(String, String)],
-    step_needs: Option<&HashMap<String, crate::connection::Needs>>,
 ) -> Result<WouldRun> {
+    let built = AssetGraph::build_with_sql(manifest, dir, None);
+    let (would, _) = would_run_with_plan(
+        manifest,
+        dir,
+        asset_graph,
+        &built.sql_steps,
+        packs,
+        cli_params,
+    )?;
+    Ok(would)
+}
+
+/// [`would_run_with`] returning both [`WouldRun`] and the reconciled per-step/hook
+/// connection plan so callers such as `check_secrets` reuse the exact same fixed-point plan.
+pub(super) fn would_run_with_plan(
+    manifest: &Manifest,
+    dir: &Path,
+    asset_graph: &AssetGraph,
+    step_sqls: &std::collections::BTreeMap<String, crate::introspect::StepSql>,
+    packs: &PackPlan,
+    cli_params: &[(String, String)],
+) -> Result<(WouldRun, super::PlannedConnectionNeeds)> {
     let snapshot = state::DuckDbStateBackend::for_protocol(manifest, dir)?.snapshot()?;
     let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
     let available_params = resolve_available_params(&manifest.params, &dotenv_vars, cli_params);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv_vars);
+    let db_path = manifest.db_path(dir).unwrap_or_default();
+    let session = super::ConnectionSession::new(manifest, dir, &db_path, &resolver, None);
+    let mut planned = session.plan_needs(manifest, dir, step_sqls)?;
     let no_strip = std::collections::BTreeSet::new();
-    if step_needs.is_none()
-        && manifest.has_sql_steps()
-        && !crate::connection::all_connection_names(manifest).is_empty()
-    {
-        let resolver = crate::secrets::SecretResolver::new(None, dotenv_vars);
-        let db_path = manifest.db_path(dir).unwrap_or_default();
-        let built = AssetGraph::build_with_sql(manifest, dir, None);
-        let session = super::ConnectionSession::new(manifest, dir, &db_path, &resolver, None);
-        let mut planned = session.plan_needs(manifest, dir, &built.sql_steps)?;
-        let max_passes = manifest.top_level_steps().len() + 2;
-        let mut pass = 0;
-        let staleness = loop {
-            let enriched = asset_graph.with_local_connection_reads(manifest, &planned.steps);
-            let all_produced = all_produced_assets(&enriched);
-            let st = compute_staleness(&StalenessInputs {
-                protocol: ProtocolAssets {
-                    manifest,
-                    dir,
-                    source_dir: dir,
-                    state: &snapshot,
-                    asset_graph: &enriched,
-                    all_produced: &all_produced,
-                },
-                force: false,
-                env: None,
-                strip_env: &no_strip,
-                secret_resolver: None,
-                resolved_params: &available_params,
-                packs,
-                step_needs: Some(&planned.steps),
-            })?;
-            let mut active = st.stale.clone();
-            active.extend(st.undecided.iter().cloned());
-            let reconciled =
-                session.plan_needs_for_runnable(manifest, dir, &built.sql_steps, &active)?;
-            pass += 1;
-            if reconciled.steps == planned.steps || pass >= max_passes {
-                break st;
-            }
+    let max_passes = manifest.top_level_steps().len() + 2;
+    let mut pass = 0;
+    let staleness = loop {
+        let enriched = asset_graph.with_local_connection_reads(manifest, &planned.steps);
+        let all_produced = all_produced_assets(&enriched);
+        let st = compute_staleness(&StalenessInputs {
+            protocol: ProtocolAssets {
+                manifest,
+                dir,
+                source_dir: dir,
+                state: &snapshot,
+                asset_graph: &enriched,
+                all_produced: &all_produced,
+            },
+            force: false,
+            env: None,
+            strip_env: &no_strip,
+            secret_resolver: None,
+            resolved_params: &available_params,
+            packs,
+            step_needs: Some(&planned.steps),
+        })?;
+        let mut active = st.stale.clone();
+        active.extend(st.undecided.iter().cloned());
+        let reconciled = session.plan_needs_for_runnable(manifest, dir, step_sqls, &active)?;
+        pass += 1;
+        if reconciled.steps == planned.steps || pass >= max_passes {
             planned = reconciled;
-        };
-        return Ok(WouldRun {
+            break st;
+        }
+        planned = reconciled;
+    };
+    Ok((
+        WouldRun {
             stale: staleness.stale,
             undecided: staleness.undecided,
-        });
-    }
-    let enriched_graph =
-        step_needs.map(|needs| asset_graph.with_local_connection_reads(manifest, needs));
-    let effective_graph = enriched_graph.as_ref().unwrap_or(asset_graph);
-    let all_produced = all_produced_assets(effective_graph);
-    let staleness = compute_staleness(&StalenessInputs {
-        protocol: ProtocolAssets {
-            manifest,
-            dir,
-            source_dir: dir,
-            state: &snapshot,
-            asset_graph: effective_graph,
-            all_produced: &all_produced,
         },
-        force: false,
-        env: None,
-        strip_env: &no_strip,
-        secret_resolver: None,
-        resolved_params: &available_params,
-        packs,
-        step_needs,
-    })?;
-    Ok(WouldRun {
-        stale: staleness.stale,
-        undecided: staleness.undecided,
-    })
+        planned,
+    ))
 }
 
 /// The text of a SQL file outside its comments, as DuckDB's command line reads the file, so a

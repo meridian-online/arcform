@@ -37,7 +37,7 @@ use staleness::{
     command_config_hash, compute_staleness, connection_descriptors, missing_declared_produces,
     op_config_hash, produced_artifact_hash, sql_config_hash_with_needs, step_can_skip,
     step_param_fingerprint, step_remote_assets, upstream_inputs, upstream_unchanged, with_captures,
-    would_run_with,
+    would_run_with, would_run_with_plan,
 };
 pub(crate) use staleness::{
     WouldRun, component_matches, drop_hidden_matches, expand_pattern, would_run,
@@ -3033,7 +3033,7 @@ pub(crate) fn preflight_assets(
         steps.extend(manifest.top_level_steps().iter().map(|s| s.name.clone()));
     } else if !packs.is_empty() {
         let asset_graph = AssetGraph::build(&manifest, dir);
-        let would = would_run_with(&manifest, dir, &asset_graph, &packs, cli_params, None)?;
+        let would = would_run_with(&manifest, dir, &asset_graph, &packs, cli_params)?;
         steps.extend(would.stale);
         steps.extend(would.undecided);
     }
@@ -3062,42 +3062,29 @@ pub(crate) fn check_secrets(
 
     let (runnable_steps, active_connections) = if runnable {
         let built = AssetGraph::build_with_sql(&manifest, dir, None);
-        let db_path = manifest.db_path(dir).unwrap_or_default();
-        let session = ConnectionSession::new(&manifest, dir, &db_path, &resolver, None);
-        let mut planned = session.plan_needs(&manifest, dir, &built.sql_steps)?;
-        let steps: std::collections::HashSet<String> = if force {
-            manifest
+        let (steps, planned) = if force {
+            let db_path = manifest.db_path(dir).unwrap_or_default();
+            let session = ConnectionSession::new(&manifest, dir, &db_path, &resolver, None);
+            let planned = session.plan_needs(&manifest, dir, &built.sql_steps)?;
+            let all_steps: std::collections::HashSet<String> = manifest
                 .top_level_steps()
                 .iter()
                 .map(|s| s.name.clone())
-                .collect()
+                .collect();
+            (all_steps, planned)
         } else {
             let packs = PackPlan::build(&manifest)?;
-            let max_passes = manifest.top_level_steps().len() + 2;
-            let mut pass = 0;
-            loop {
-                let enriched = built
-                    .graph
-                    .with_local_connection_reads(&manifest, &planned.steps);
-                let would = would_run_with(
-                    &manifest,
-                    dir,
-                    &enriched,
-                    &packs,
-                    cli_params,
-                    Some(&planned.steps),
-                )?;
-                let mut active = would.stale;
-                active.extend(would.undecided);
-                let reconciled =
-                    session.plan_needs_for_runnable(&manifest, dir, &built.sql_steps, &active)?;
-                pass += 1;
-                if reconciled.steps == planned.steps || pass >= max_passes {
-                    planned = reconciled;
-                    break active;
-                }
-                planned = reconciled;
-            }
+            let (would, planned) = would_run_with_plan(
+                &manifest,
+                dir,
+                &built.graph,
+                &built.sql_steps,
+                &packs,
+                cli_params,
+            )?;
+            let mut active = would.stale;
+            active.extend(would.undecided);
+            (active, planned)
         };
         let needs = planned.for_runnable(&steps);
         (Some(steps), Some(needs))
