@@ -11,6 +11,9 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **Two new text operators, `analyse_text@1` and `find_topics@1`, score sentiment, detect language and discover topics.**
+  - **`analyse_text@1`** runs inside arc with no download or Python: for each row of a table's text column it adds VADER sentiment scores (`sentiment_compound`, `sentiment_positive`, `sentiment_negative`, `sentiment_neutral` and `sentiment_label`, English lexicon) and detected language columns (`language_code` as ISO 639-3, `language_name`, `language_script`, `language_confidence` and `language_reliable`). Either group can be turned off, and `prefix` avoids column-name clashes.
+  - **`find_topics@1`** runs scikit-learn's latent Dirichlet allocation under `uv` over a Parquet file's text column, writing the top terms for each topic to `out` and each document's topic mixture weights to `weights`. Two runs with the same `seed` write the same bytes.
 - **A new operator, `describe_write@1`, writes a table's data dictionary and JSON Schema, and the Protocol's lineage.** Each is written only when the step names a file for it.
   - **`dictionary`** gives each column's name, storage type, FineType label and description, as CSV, JSON or a Markdown table by the file's ending. A description comes from the step's `descriptions`, else the column's comment in the database, else FineType's description of the type.
   - **`schema`** is the JSON Schema from FineType's profile, checked against every row before it is written, so the table passes `arc table validate` on it. Where a column's values break the rules of its type, those rules are left out, the step warns with the count, and the column carries it as `x-arc-rules-dropped`.

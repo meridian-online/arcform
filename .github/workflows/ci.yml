@@ -110,6 +110,10 @@ jobs:
       # are tested here with the standard library alone.
       - name: frictionless_validate tests
         run: python3 operators/frictionless_validate/test_frictionless_validate.py
+      # find_topics.py imports scikit-learn, numpy and pyarrow inside `run()`, so its
+      # option validation and ranking helpers are tested here with the standard library alone.
+      - name: find_topics tests
+        run: python3 operators/find_topics/test_find_topics.py
       # The checkers' own regression test runs FIRST, for the same reason the mutation
       # gate's self-test does: a checker is green over working prose and green over
       # broken prose, and the two runs look identical. Both defects it drives were
@@ -499,6 +503,10 @@ jobs:
         run: uv run operators/statsforecast/test_statsforecast_e2e.py
       - name: surprise end to end
         run: uv run operators/surprise/test_surprise_e2e.py
+      # `find_topics@1` end to end: real scikit-learn LDA under `uv`, pinning that a
+      # two-theme corpus separates cleanly and two runs write the same bytes.
+      - name: find_topics end to end
+        run: uv run operators/find_topics/test_find_topics_e2e.py
 
       # `dlt@1` end to end: the script pages a local three-page API through dlt under
       # `uv`, which the `operators` job has none of. It pins what the stdlib suite cannot
@@ -525,6 +533,11 @@ jobs:
       - name: statsforecast and surprise through arc
         run: |
           cargo test --workspace --test tools statsforecast_surprise:: -- --include-ignored
+
+      # `find_topics@1` driven through `arc run`, on a real corpus under `uv`.
+      - name: find_topics through arc
+        run: |
+          cargo test --workspace --test tools text_extract:: -- --include-ignored
 
       # `frictionless_validate@1` end to end: real Frictionless validation under `uv`
       # (both standalone and driven through `arc run`).
