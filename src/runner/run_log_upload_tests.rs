@@ -14,7 +14,7 @@ fn upload(store: &Arc<DirStore>, key: &str) -> RunLogUpload {
     }
 }
 
-/// Publish the run log on disk to `uploads`, as the end of a run does.
+/// Publish a fixture run log on disk to `uploads`, through [`public_record`].
 fn upload_run_logs(
     dir: &Path,
     runs_dir: &Path,
@@ -23,7 +23,10 @@ fn upload_run_logs(
     secrets: &[String],
     check_samples: bool,
 ) -> Result<()> {
-    let record = published_run_log(dir, runs_dir, run_id, secrets, check_samples);
+    let path = runs_dir.join(format!("{run_id}.json"));
+    let record = std::fs::read(&path)
+        .map_err(|e| format!("read {}: {e}", path.display()))
+        .and_then(|bytes| public_record(&bytes, dir, secrets, check_samples));
     super::upload_run_logs(&record, uploads)
 }
 
@@ -1159,4 +1162,353 @@ fn a_corrected_record_is_scrubbed_and_refused_as_the_first_upload_is() {
         let sample = v["steps"][0]["check"]["sample"].as_array().unwrap();
         assert_eq!(sample.len(), usize::from(check_samples));
     }
+}
+
+#[cfg(unix)]
+struct RestoreModes(Vec<(PathBuf, u32)>);
+
+#[cfg(unix)]
+impl Drop for RestoreModes {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        for (path, mode) in self.0.iter().rev() {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn run_with_on_exit_locking_run_log(
+    dir: &Path,
+    store: Arc<dyn ObjectStore>,
+    lock_runs_dir: bool,
+) -> (Left, serde_json::Value, RestoreModes) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let yaml = "\
+name: p
+db: p.duckdb
+outputs:
+  - build/out.txt
+steps:
+  - name: build
+    command: echo build
+  - name: publish0
+    command: echo publish 0
+hooks:
+  on_exit:
+    name: cleanup
+    command: echo cleanup
+";
+    std::fs::write(dir.join("arcform.yaml"), yaml).unwrap();
+    let runs = contract::runs_dir(dir);
+    let out_file = dir.join("build/out.txt");
+    let engine = crate::engine::mock::MockEngine::new();
+    let during_runs = runs.clone();
+    let during_out = out_file.clone();
+    let during_store = Arc::clone(&store);
+    let restore = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(PathBuf, u32)>::new()));
+    let during_restore = std::rc::Rc::clone(&restore);
+    *engine.on_command.borrow_mut() = Some(Box::new(move |command| match command {
+        "echo build" => {
+            std::fs::create_dir_all(during_out.parent().unwrap()).unwrap();
+            std::fs::write(&during_out, b"data\n").unwrap();
+        }
+        "echo publish 0" => {
+            let key = format!("lake0/{}.json", only_run_id(&during_runs));
+            let url = format!("https://lake.example/{key}");
+            crate::lake::queue_run_log_upload(Arc::clone(&during_store), key, url, 7);
+        }
+        "echo cleanup" => {
+            let run_id = only_run_id(&during_runs);
+            let record_path = during_runs.join(format!("{run_id}.json"));
+            let before: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+            assert_eq!(
+                before["run"]["outcome"], "success",
+                "pre-on_exit run log should report success"
+            );
+            std::fs::remove_file(&during_out).unwrap();
+            std::fs::set_permissions(&record_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            during_restore.borrow_mut().push((record_path, 0o644));
+            if lock_runs_dir {
+                std::fs::set_permissions(&during_runs, std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+                during_restore
+                    .borrow_mut()
+                    .push((during_runs.clone(), 0o755));
+            }
+        }
+        _ => {}
+    }));
+
+    let db = dir.join("p.duckdb");
+    let result = run(dir, &engine, &state::DuckDbStateBackend::new(&db), false);
+    let guard = RestoreModes(std::mem::take(&mut *restore.borrow_mut()));
+
+    let run_id = only_run_id(&runs);
+    let stream = std::fs::read_to_string(runs.join(format!("{run_id}.jsonl")))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|l| l["event"] == "run_complete")
+        .map(|l| l["outcome"].as_str().unwrap().to_string())
+        .collect();
+    let record =
+        serde_json::from_slice(&std::fs::read(runs.join(format!("{run_id}.json"))).unwrap())
+            .unwrap();
+    let state = duckdb::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT outcome FROM _arcform_runs WHERE run_id = ?1",
+            [&run_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let key = format!("lake0/{run_id}.json");
+    let (published_bytes, _) = store
+        .get(&key)
+        .unwrap()
+        .expect("published run log should be uploaded");
+    let published: serde_json::Value = serde_json::from_slice(&published_bytes).unwrap();
+    let left = Left {
+        result,
+        run_id,
+        stream,
+        record,
+        state,
+    };
+    (left, published, guard)
+}
+
+/// When `on_exit` removes a declared output and leaves the run log read-only, the published
+/// copy, the local record, the DuckDB state, the status stream and the exit code all agree
+/// that the run failed.
+#[cfg(unix)]
+#[test]
+fn on_exit_removing_an_output_and_leaving_the_run_log_read_only_fails_every_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(DirStore::new(dir.path().join("store")));
+    let (left, published, _guard) = run_with_on_exit_locking_run_log(dir.path(), store, false);
+
+    let err = left.result.expect_err("missing output must fail the run");
+    assert!(matches!(err, Error::OutputMissing { .. }), "{err:?}");
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(left.state, "partial");
+    assert_eq!(left.stream, ["partial"]);
+
+    assert_eq!(published["run"]["run_id"], left.run_id);
+    assert_eq!(published["run"]["outcome"], "partial");
+    assert_eq!(
+        published["run"]["error"],
+        "the run failed; the local run log holds the error message"
+    );
+    assert!(
+        published
+            .get("outputs")
+            .and_then(|v| v.as_array())
+            .is_none_or(Vec::is_empty),
+        "published copy must not list removed outputs: {published}"
+    );
+
+    assert_eq!(left.record["run"]["run_id"], left.run_id);
+    assert_eq!(left.record["run"]["outcome"], "partial");
+    assert!(
+        left.record["run"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("build/out.txt")),
+        "local record should name the missing output: {}",
+        left.record
+    );
+    assert!(
+        left.record
+            .get("outputs")
+            .and_then(|v| v.as_array())
+            .is_none_or(Vec::is_empty),
+        "local record must not list removed outputs: {}",
+        left.record
+    );
+}
+
+/// Even when the runs directory itself is unwritable after `on_exit` so the local file
+/// genuinely cannot be rewritten, the published copy comes from the final record in memory
+/// rather than the stale pre-`on_exit` file on disk.
+#[cfg(unix)]
+#[test]
+fn a_run_log_that_cannot_be_rewritten_after_on_exit_is_not_published_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(DirStore::new(dir.path().join("store")));
+    let (left, published, _guard) = run_with_on_exit_locking_run_log(dir.path(), store, true);
+
+    let err = left.result.expect_err("missing output must fail the run");
+    assert!(matches!(err, Error::OutputMissing { .. }), "{err:?}");
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(left.state, "partial");
+    assert_eq!(left.stream, ["partial"]);
+
+    assert_eq!(published["run"]["run_id"], left.run_id);
+    assert_eq!(published["run"]["outcome"], "partial");
+    assert_eq!(
+        published["run"]["error"],
+        "the run failed; the local run log holds the error message"
+    );
+    assert!(
+        published
+            .get("outputs")
+            .and_then(|v| v.as_array())
+            .is_none_or(Vec::is_empty),
+        "published copy must not list removed outputs: {published}"
+    );
+
+    // Under a non-root user, locking the runs directory keeps the stale pre-on_exit file
+    // on disk; the assertion above proves the published copy did not read it back.
+    let probe = contract::runs_dir(dir.path()).join(".write-probe");
+    if std::fs::write(&probe, b"").is_err() {
+        assert_eq!(
+            left.record["run"]["outcome"], "success",
+            "local file remained unwritable in the locked runs dir"
+        );
+    } else {
+        let _ = std::fs::remove_file(&probe);
+        assert_eq!(
+            left.record["run"]["outcome"], "partial",
+            "when the runs dir remained writable, the local file was rewritten"
+        );
+    }
+}
+
+/// An unchanged re-run that skips its steps commits nothing, leaves the earlier published
+/// run log untouched, and agrees across the new local record, state, stream and exit code.
+#[test]
+fn an_unchanged_rerun_publishes_nothing_and_agrees_across_all_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = "\
+name: p
+db: p.duckdb
+outputs:
+  - build/out.txt
+steps:
+  - name: build
+    command: echo build
+    preconditions:
+      - modified_after: { path: build/out.txt, period: 24h }
+  - name: publish0
+    command: echo publish 0
+    preconditions:
+      - modified_after: { path: build/out.txt, period: 24h }
+hooks:
+  on_exit:
+    name: cleanup
+    command: echo cleanup
+";
+    std::fs::write(dir.path().join("arcform.yaml"), yaml).unwrap();
+    let runs = contract::runs_dir(dir.path());
+    let out_file = dir.path().join("build/out.txt");
+    let store = Arc::new(DirStore::new(dir.path().join("store")));
+    let db = dir.path().join("p.duckdb");
+
+    let run_once = |known_ids: &[String]| {
+        let engine = crate::engine::mock::MockEngine::new();
+        let during_runs = runs.clone();
+        let during_out = out_file.clone();
+        let during_store = Arc::clone(&store) as Arc<dyn ObjectStore>;
+        let known = known_ids.to_vec();
+        *engine.on_command.borrow_mut() = Some(Box::new(move |command| match command {
+            "echo build" => {
+                std::fs::create_dir_all(during_out.parent().unwrap()).unwrap();
+                std::fs::write(&during_out, b"data\n").unwrap();
+            }
+            "echo publish 0" => {
+                let ids: Vec<String> = std::fs::read_dir(&during_runs)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+                    .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+                    .filter(|id| !known.contains(id))
+                    .collect();
+                assert_eq!(ids.len(), 1, "{ids:?}");
+                let key = format!("lake0/{}.json", ids[0]);
+                let url = format!("https://lake.example/{key}");
+                crate::lake::queue_run_log_upload(Arc::clone(&during_store), key, url, 7);
+            }
+            _ => {}
+        }));
+        run(
+            dir.path(),
+            &engine,
+            &state::DuckDbStateBackend::new(&db),
+            false,
+        )
+    };
+
+    run_once(&[]).expect("first run succeeds");
+    let first_id = only_run_id(&runs);
+    let first_key = format!("lake0/{first_id}.json");
+    let (first_published, _) = store
+        .get(&first_key)
+        .unwrap()
+        .expect("first run publishes its run log");
+    let first_pub_json: serde_json::Value = serde_json::from_slice(&first_published).unwrap();
+    assert_eq!(first_pub_json["run"]["outcome"], "success");
+
+    run_once(std::slice::from_ref(&first_id)).expect("unchanged re-run succeeds");
+    let second_ids: Vec<String> = std::fs::read_dir(&runs)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+        .filter(|id| id != &first_id)
+        .collect();
+    assert_eq!(second_ids.len(), 1, "{second_ids:?}");
+    let second_id = &second_ids[0];
+
+    // Nothing was published for the second run, and the first run's copy is unchanged.
+    assert!(
+        store
+            .get(&format!("lake0/{second_id}.json"))
+            .unwrap()
+            .is_none(),
+        "unchanged re-run must not publish a new run log"
+    );
+    assert_eq!(
+        store.get(&first_key).unwrap().unwrap().0,
+        first_published,
+        "earlier published run log must stay intact"
+    );
+
+    let second_record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(runs.join(format!("{second_id}.json"))).unwrap())
+            .unwrap();
+    assert_eq!(second_record["run"]["run_id"], second_id.as_str());
+    assert_eq!(second_record["run"]["outcome"], "success");
+    for step_name in ["build", "publish0"] {
+        let step = second_record["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == step_name)
+            .expect("step present in run log");
+        assert_eq!(
+            step["status"]["state"], "skipped",
+            "step '{step_name}' should be skipped on an unchanged re-run"
+        );
+    }
+    let second_stream: Vec<String> =
+        std::fs::read_to_string(runs.join(format!("{second_id}.jsonl")))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|l| l["event"] == "run_complete")
+            .map(|l| l["outcome"].as_str().unwrap().to_string())
+            .collect();
+    assert_eq!(second_stream, ["success"]);
+    let second_state: String = duckdb::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT outcome FROM _arcform_runs WHERE run_id = ?1",
+            [second_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(second_state, "success");
 }
