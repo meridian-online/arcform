@@ -35,9 +35,9 @@ use run_log::{public_notify_payload, step_error_text};
 use staleness::{
     ExternalStalenessCache, ProtocolAssets, StalenessInputs, Unreadable, all_produced_assets,
     always_runs, captured_hash, command_config_hash, compute_staleness, connection_descriptors,
-    missing_declared_produces, op_config_hash, produced_artifact_hash, sql_config_hash_with_needs,
-    step_can_skip, step_param_fingerprint, step_remote_assets, upstream_inputs, upstream_unchanged,
-    with_captures, would_run_with, would_run_with_plan,
+    downstream_for_step, missing_declared_produces, op_config_hash, produced_artifact_hash,
+    sql_config_hash_with_needs, step_can_skip, step_param_fingerprint, step_remote_assets,
+    upstream_inputs, upstream_unchanged, with_captures, would_run_with, would_run_with_plan,
 };
 pub(crate) use staleness::{
     WouldRun, component_matches, drop_hidden_matches, expand_pattern, would_run,
@@ -2349,6 +2349,7 @@ pub(crate) fn run_with_request(
         run_measures: IndexMap::new(),
         run_history,
         run_written: Vec::new(),
+        live_stale: std::collections::HashSet::new(),
         executed: 0,
         succeeded: 0,
         skipped: 0,

@@ -139,6 +139,17 @@ fn the_prelude_and_the_step_go_in_one_private_file_with_the_preludes_output_set_
     )
     .unwrap();
     assert_eq!(failing_prelude_connection(&answer).as_deref(), Some("down"));
+    let prefixed = prefix_failing_connection("down", "IO Error: could not connect to server");
+    assert!(prefixed.contains("down"), "{prefixed}");
+    assert!(
+        crate::manifest::duckdb_error_is(&prefixed, "IO"),
+        "prefixed ATTACH failure must still match RetryPolicy::retries: {prefixed}"
+    );
+    let conn_err = prefix_failing_connection("down", "Connection Error: refused");
+    assert!(
+        crate::manifest::duckdb_error_is(&conn_err, "Connection"),
+        "{conn_err}"
+    );
     std::fs::write(&printed, "__arc_attaching:up\n__arc_attached\n").unwrap();
     assert_eq!(failing_prelude_connection(&answer), None);
     #[cfg(unix)]

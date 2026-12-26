@@ -58,6 +58,8 @@ pub(super) struct Progress {
     /// Earlier runs' measures: what a check reads as `measure_history`.
     pub(super) run_history: Vec<check::HistoryRow>,
     pub(super) run_written: Vec<WrittenOutput>,
+    /// Downstream steps made stale at runtime after an upstream step executed.
+    pub(super) live_stale: std::collections::HashSet<String>,
     pub(super) executed: usize,
     pub(super) succeeded: usize,
     pub(super) skipped: usize,
@@ -105,12 +107,19 @@ impl StepRun<'_> {
         let (is_stale, skip_reason) = if self.overrides.no_publish && step_publishes(step) {
             (false, Some(SkipReason::ChildPublishDisabled))
         } else {
-            let mut is_stale = self.staleness.stale.contains(&step.name);
+            let mut is_stale = self.staleness.stale.contains(&step.name)
+                || progress.live_stale.contains(&step.name);
             let mut skip_reason = self.staleness.skip_reasons.get(&step.name).copied();
             // Stale only because a step upstream of it is: if the steps that ran left
             // everything this one reads as it last read it, it is fresh after all.
+            let propagated_reason = self
+                .staleness
+                .propagated
+                .get(&step.name)
+                .copied()
+                .or(skip_reason);
             if is_stale
-                && let Some(reason) = self.staleness.propagated.get(&step.name)
+                && let Some(reason) = propagated_reason
                 && upstream_unchanged(
                     step,
                     self.manifest.top_level_steps(),
@@ -121,7 +130,7 @@ impl StepRun<'_> {
                 )?
             {
                 is_stale = false;
-                skip_reason = Some(*reason);
+                skip_reason = Some(reason);
             }
             if is_stale || self.live_needs_stale(step)? {
                 (true, None)
@@ -888,6 +897,12 @@ impl StepRun<'_> {
                         },
                         StepStatus::Success,
                     );
+                    progress.live_stale.extend(downstream_for_step(
+                        &step.name,
+                        self.manifest.top_level_steps(),
+                        self.dir,
+                        record_graph,
+                    ));
                     // What the step's declared tools were at the moment it ran — the
                     // identity the next run compares against. Recorded here rather
                     // than at plan time so a step that was un-skipped and then never

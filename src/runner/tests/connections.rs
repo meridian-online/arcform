@@ -2043,8 +2043,12 @@ fn generated_sql_step_and_provisionally_skipped_view_record_and_detect_live_need
 
     // 2) Provisionally skipped `mk_view` leaves `on_init`'s replacement (`v -> b -> other.t`)
     // active at runtime: `use_view` must NOT skip as planned under `up`, must attach
-    // `other`, and must record `other`'s sql_hash + `data/other.sqlite`'s artifact_hash.
+    // `other`, must record `other`'s sql_hash + `data/other.sqlite`'s artifact_hash, AND
+    // must propagate runtime staleness so downstream `down_step` (reading `labels`) also reruns.
     let prov_dir = tempfile::tempdir().unwrap();
+    let use_view_sql =
+        "CREATE OR REPLACE TABLE labels AS SELECT x, getenv('ARC_PARAM_OTHER') AS tag FROM base;";
+    let down_step_sql = "CREATE OR REPLACE TABLE after AS SELECT * FROM labels;";
     setup_project(
         prov_dir.path(),
         "name: prov_skip\ndb: local.duckdb\nconnections:\n  up:\n    type: sqlite\n    \
@@ -2052,11 +2056,13 @@ fn generated_sql_step_and_provisionally_skipped_view_record_and_detect_live_need
          hooks:\n  on_init:\n    name: swap_v\n    sql: swap_v.sql\n\
          steps:\n  - name: emit\n    command: echo emit\n    produces: [flag.txt]\n  \
          - name: mk_view\n    sql: mk_view.sql\n    depends_on: [flag.txt]\n  \
-         - name: use_view\n    sql: use_view.sql\n",
+         - name: use_view\n    sql: use_view.sql\n  \
+         - name: down_step\n    sql: down_step.sql\n",
         &[
             ("swap_v.sql", "CREATE VIEW v (x) AS SELECT * FROM b;"),
             ("mk_view.sql", "CREATE VIEW v AS SELECT * FROM a;"),
-            ("use_view.sql", "SELECT * FROM customers;"),
+            ("use_view.sql", use_view_sql),
+            ("down_step.sql", down_step_sql),
             ("flag.txt", "same"),
             ("data/up.sqlite", "up_v1"),
             ("data/other.sqlite", "other_v1"),
@@ -2072,7 +2078,7 @@ fn generated_sql_step_and_provisionally_skipped_view_record_and_detect_live_need
              CREATE VIEW a AS SELECT * FROM up.t;\n\
              CREATE VIEW b AS SELECT * FROM other.t;\n\
              CREATE VIEW v AS SELECT * FROM a;\n\
-             CREATE VIEW customers AS SELECT * FROM v;",
+             CREATE VIEW base AS SELECT * FROM v;",
             up_duck.display(),
             other_duck.display()
         ))
@@ -2095,7 +2101,8 @@ fn generated_sql_step_and_provisionally_skipped_view_record_and_detect_live_need
     let all_prod_prov = all_produced_assets(&enriched_up);
     let prov_state = MockStateBackend::new();
 
-    // Seed `emit`, `mk_view` (recording `flag.txt` in `input_hash`), and `use_view` under `up`.
+    // Seed `emit`, `mk_view` (recording `flag.txt` in `input_hash`), `use_view`, and
+    // `down_step` (reading `labels` produced by `use_view`) as fresh under `up`.
     let emit_step = &m_prov.top_level_steps()[0];
     let emit_ah = produced_artifact_hash(
         emit_step,
@@ -2117,9 +2124,14 @@ fn generated_sql_step_and_provisionally_skipped_view_record_and_detect_live_need
         )
         .unwrap();
 
-    for (idx, bytes) in [
-        (1usize, b"CREATE VIEW v AS SELECT * FROM a;".as_slice()),
-        (2usize, b"SELECT * FROM customers;".as_slice()),
+    for (idx, bytes, step_needs_opt) in [
+        (
+            1usize,
+            b"CREATE VIEW v AS SELECT * FROM a;".as_slice(),
+            Some(&needs_up),
+        ),
+        (2usize, use_view_sql.as_bytes(), Some(&needs_up)),
+        (3usize, down_step_sql.as_bytes(), None),
     ] {
         let step = &m_prov.top_level_steps()[idx];
         let sh = sql_config_hash_with_needs(
@@ -2128,7 +2140,7 @@ fn generated_sql_step_and_provisionally_skipped_view_record_and_detect_live_need
             bytes,
             enriched_up.steps.get(&step.name),
             &desc_prov,
-            Some(&needs_up),
+            step_needs_opt,
         );
         let ah = produced_artifact_hash(
             step,
@@ -2166,7 +2178,8 @@ fn generated_sql_step_and_provisionally_skipped_view_record_and_detect_live_need
     let prov_engine = MockEngine::new();
     run(prov_dir.path(), &prov_engine, &prov_state, false).unwrap();
 
-    // `on_init` ran, `mk_view` skipped via `upstream_unchanged`, and `use_view` ran with `other`!
+    // `on_init` ran, `mk_view` skipped via `upstream_unchanged`, `use_view` ran with
+    // `other`, AND downstream `down_step` ran via runtime staleness propagation!
     let calls = prov_engine.calls.borrow();
     let sql_calls: Vec<(&str, Option<&str>)> = calls
         .iter()
@@ -2181,14 +2194,20 @@ fn generated_sql_step_and_provisionally_skipped_view_record_and_detect_live_need
         .collect();
     assert_eq!(
         sql_calls.len(),
-        2,
-        "expected on_init + use_view only: {sql_calls:?}"
+        3,
+        "expected on_init + use_view + down_step: {sql_calls:?}"
     );
     let use_prelude = sql_calls[1]
         .1
         .expect("use_view must attach on_init's `other` connection");
     assert!(use_prelude.contains("AS \"other\""), "{use_prelude}");
     assert!(!use_prelude.contains("AS \"up\""), "{use_prelude}");
+    assert!(
+        sql_calls[2].0.contains(down_step_sql),
+        "expected downstream step to rerun after live_needs_stale: {:?}",
+        sql_calls[2]
+    );
+    assert_eq!(sql_calls[2].1, None);
 
     // Verify `use_view` recorded `other`'s sql_hash and `data/other.sqlite`'s artifact_hash.
     let enriched_other =
@@ -2198,7 +2217,7 @@ fn generated_sql_step_and_provisionally_skipped_view_record_and_detect_live_need
     let expected_other_sh = sql_config_hash_with_needs(
         &m_prov,
         &m_prov.top_level_steps()[2],
-        b"SELECT * FROM customers;",
+        use_view_sql.as_bytes(),
         enriched_other.steps.get("use_view"),
         &desc_prov,
         Some(&needs_other),

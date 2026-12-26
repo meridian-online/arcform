@@ -973,6 +973,13 @@ fn failing_prelude_connection(answer: &AnswerDir) -> Option<String> {
     current
 }
 
+/// Prefix DuckDB's stderr with the failing prelude connection name without single quotes so
+/// [`crate::manifest::duckdb_error_is`] and [`crate::manifest::RetryPolicy::retries`] still
+/// classify DuckDB's error header (`IO Error:`, `Connection Error:`, `Network Error:`, …).
+fn prefix_failing_connection(conn: &str, stderr: &str) -> String {
+    format!("connection {conn}: {stderr}")
+}
+
 fn write_prelude_step(
     answer: &AnswerDir,
     prelude: &str,
@@ -1745,7 +1752,7 @@ impl Engine for DuckDbEngine {
                 out.wait(STDERR_GRACE);
             }
             let stderr = match answer.as_ref().and_then(failing_prelude_connection) {
-                Some(conn) => format!("connection '{conn}': {stderr}"),
+                Some(conn) => prefix_failing_connection(&conn, &stderr),
                 None => stderr,
             };
             let code = status.code().unwrap_or(1);

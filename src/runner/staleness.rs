@@ -901,6 +901,29 @@ pub(super) fn capture_staleness(
     Ok(None)
 }
 
+/// Every step downstream of `root` (via the asset graph or captured `output:` references),
+/// excluding `root` itself. Used by runtime staleness propagation when a step not in the
+/// initial `stale` set runs because its live connection needs changed.
+pub(super) fn downstream_for_step(
+    root: &str,
+    steps: &[crate::manifest::Step],
+    dir: &Path,
+    asset_graph: &AssetGraph,
+) -> std::collections::HashSet<String> {
+    let captures: HashMap<&str, std::collections::BTreeMap<String, &crate::manifest::Step>> = steps
+        .iter()
+        .filter(|s| step_can_skip(s))
+        .filter_map(|s| {
+            step_captures(s, steps, dir)
+                .filter(|named| !named.is_empty())
+                .map(|named| (s.name.as_str(), named))
+        })
+        .collect();
+    let mut found = downstream_steps(&[root.to_string()], asset_graph, &captures);
+    found.remove(root);
+    found
+}
+
 /// `roots` and every step downstream of one: through an asset, or by naming a value it
 /// captures.
 fn downstream_steps(

@@ -857,64 +857,123 @@ fn is_catalog_metadata_fn(name: &str) -> bool {
     )
 }
 
-/// Bounds `[start, end)` of the semicolon-delimited statement containing `tokens[idx]`.
-fn statement_bounds(tokens: &[SqlTok], idx: usize) -> (usize, usize) {
-    let start = tokens[..idx]
-        .iter()
-        .rposition(|t| *t == SqlTok::Punct(b';'))
-        .map_or(0, |p| p + 1);
-    let end = tokens[idx..]
-        .iter()
-        .position(|t| *t == SqlTok::Punct(b';'))
-        .map_or(tokens.len(), |off| idx + off);
-    (start, end)
-}
-
-/// Inspect a metadata-query statement (`duckdb_tables()`, `information_schema.*`, …) for a
-/// single unconditional `database_name = '<alias>'` or `table_catalog = '<alias>'` filter.
+/// Inspect the `WHERE` clause belonging to a metadata-query reference (`duckdb_tables()`,
+/// `information_schema.*`, …) ending at `tokens[ref_end]` for a top-level conjunctive
+/// `database_name = '<alias>'` or `table_catalog = '<alias>'` equality.
 ///
-/// Returns `Some(Some(alias))` when narrowed to one declared connection, `Some(None)` when
-/// narrowed to a non-connection catalogue (e.g. `'main'` or `'memory'`), and `None` when
-/// unrestricted, combined with `OR`, or dynamically filtered (requiring `Needs::All`).
+/// Only scans tokens after `ref_end` at the same parenthesis depth up to the end of that
+/// `SELECT` branch (`;`, `)`, `UNION`/`INTERSECT`/`EXCEPT`, `GROUP`, `ORDER`, `HAVING`,
+/// `LIMIT`, `OFFSET`, `QUALIFY`, `WINDOW`, `RETURNING`), so `OR` in `CREATE OR REPLACE`
+/// and `database_name` in a `SELECT` projection list are ignored, while `NOT (...)`,
+/// `IS FALSE`, top-level `OR`, conflicting equalities, or an unfiltered `UNION` branch
+/// return `None` (falling back to `Needs::All`).
 fn catalog_filter_connection(
-    stmt: &[SqlTok],
+    tokens: &[SqlTok],
+    ref_end: usize,
     conn_names: &BTreeSet<String>,
 ) -> Option<Option<String>> {
-    if stmt.iter().any(|t| t.is_kw("or")) {
-        return None;
+    let is_branch_end = |t: &SqlTok| {
+        matches!(t, SqlTok::Punct(b';'))
+            || matches!(
+                t,
+                SqlTok::Ident { text, quoted: false }
+                    if matches!(
+                        text.as_str(),
+                        "union"
+                            | "intersect"
+                            | "except"
+                            | "group"
+                            | "order"
+                            | "having"
+                            | "limit"
+                            | "offset"
+                            | "qualify"
+                            | "window"
+                            | "returning"
+                    )
+            )
+    };
+
+    // Locate the `WHERE` clause attached to this `FROM` item at relative paren depth 0.
+    let mut depth: usize = 0;
+    let mut j = ref_end;
+    let mut where_start = None;
+    while j < tokens.len() {
+        match tokens[j] {
+            SqlTok::Punct(b'(') => depth += 1,
+            SqlTok::Punct(b')') => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            _ if depth == 0 && tokens[j].is_kw("where") => {
+                where_start = Some(j + 1);
+                break;
+            }
+            _ if depth == 0 && is_branch_end(&tokens[j]) => break,
+            _ => {}
+        }
+        j += 1;
     }
+    let where_start = where_start?;
+
+    // Slice the `WHERE` predicate up to the next clause/branch boundary at depth 0.
+    depth = 0;
+    let mut where_end = where_start;
+    while where_end < tokens.len() {
+        match tokens[where_end] {
+            SqlTok::Punct(b'(') => depth += 1,
+            SqlTok::Punct(b')') => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            _ if depth == 0 && is_branch_end(&tokens[where_end]) => break,
+            _ => {}
+        }
+        where_end += 1;
+    }
+    let where_slice = &tokens[where_start..where_end];
+
+    // Split `where_slice` into top-level `AND`-separated conjuncts; any top-level `OR`
+    // prevents safe narrowing.
+    let mut conjuncts: Vec<&[SqlTok]> = Vec::new();
+    let mut seg_start = 0;
+    depth = 0;
+    for (idx, tok) in where_slice.iter().enumerate() {
+        match tok {
+            SqlTok::Punct(b'(') => depth += 1,
+            SqlTok::Punct(b')') => depth = depth.saturating_sub(1),
+            _ if depth == 0 && tok.is_kw("or") => return None,
+            _ if depth == 0 && tok.is_kw("and") => {
+                conjuncts.push(&where_slice[seg_start..idx]);
+                seg_start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    conjuncts.push(&where_slice[seg_start..]);
+
+    let is_cat_col = |t: &SqlTok| {
+        t.as_ident()
+            .is_some_and(|w| matches!(w, "database_name" | "table_catalog"))
+    };
     let mut matched: Option<String> = None;
-    let mut i = 0;
-    while i < stmt.len() {
-        let is_cat_col = stmt[i]
-            .as_ident()
-            .is_some_and(|w| matches!(w, "database_name" | "table_catalog"));
-        if is_cat_col {
-            let lit = if matches!(stmt.get(i + 1), Some(SqlTok::Punct(b'=')))
-                && let Some(SqlTok::Str(s)) = stmt.get(i + 2)
-            {
-                i += 3;
-                Some(s.to_lowercase())
-            } else if i >= 2
-                && matches!(stmt.get(i - 1), Some(SqlTok::Punct(b'=')))
-                && let Some(SqlTok::Str(s)) = stmt.get(i - 2)
-            {
-                i += 1;
-                Some(s.to_lowercase())
-            } else {
-                // Non-equality or non-literal filter (`IN`, `!=`, `LIKE`, variable, …) —
-                // cannot narrow safely.
-                return None;
-            };
-            let val = lit?;
+    for conj in conjuncts {
+        let lit = match conj {
+            [col, SqlTok::Punct(b'='), SqlTok::Str(s)] if is_cat_col(col) => Some(s.to_lowercase()),
+            [SqlTok::Str(s), SqlTok::Punct(b'='), col] if is_cat_col(col) => Some(s.to_lowercase()),
+            _ => None,
+        };
+        if let Some(val) = lit {
             match &matched {
                 Some(prev) if prev != &val => return None,
                 None => matched = Some(val),
                 _ => {}
             }
-            continue;
         }
-        i += 1;
     }
     matched.map(|val| conn_names.contains(&val).then_some(val))
 }
@@ -1357,8 +1416,8 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                     // `TRIM(' ' FROM x)` is not mistaken for a relation clause.
                     expr_from_depths.push(paren_depth + 1);
                 } else if is_catalog_metadata_fn(fn_name) {
-                    let (s, e) = statement_bounds(tokens, i);
-                    match catalog_filter_connection(&tokens[s..e], conn_names) {
+                    let call_end = skip_balanced_parens(tokens, next).unwrap_or(next);
+                    match catalog_filter_connection(tokens, call_end, conn_names) {
                         Some(Some(alias)) => {
                             entry.connections.insert(alias);
                         }
@@ -1388,8 +1447,7 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                 if parts.len() >= 2 && conn_names.contains(parts[0]) {
                     entry.connections.insert(parts[0].to_string());
                 } else if parts.len() >= 2 && parts[0] == "information_schema" {
-                    let (s, e) = statement_bounds(tokens, i);
-                    match catalog_filter_connection(&tokens[s..e], conn_names) {
+                    match catalog_filter_connection(tokens, next, conn_names) {
                         Some(Some(alias)) => {
                             entry.connections.insert(alias);
                         }
@@ -2435,7 +2493,9 @@ mod tests {
         // 3) Catalogue metadata queries (`duckdb_tables`, `information_schema`, `SHOW`).
         assert_eq!(
             needed(
-                "SELECT 1; SELECT count(*) FROM duckdb_tables() WHERE database_name = 'up'; SELECT 2;",
+                "CREATE OR REPLACE TABLE found AS \
+                 SELECT database_name, table_name FROM duckdb_tables() \
+                 WHERE database_name = 'up' AND table_name = 't' ORDER BY table_name;",
                 None,
                 &names,
                 &defs
@@ -2461,7 +2521,83 @@ mod tests {
             Needs::none()
         );
         assert_eq!(
+            needed(
+                "SELECT * FROM (SELECT * FROM duckdb_tables() WHERE database_name = 'up') sub WHERE a = 1 OR b = 2;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed(
+                "SELECT * FROM duckdb_tables() JOIN (SELECT 1 WHERE x = 1) j ON true \
+                 WHERE (schema_name = 'main' OR schema_name = 'public') AND database_name = 'up';",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed(
+                "SELECT * FROM duckdb_tables() WHERE database_name = 'up' \
+                 UNION ALL SELECT * FROM local_t WHERE a = 1 OR b = 2;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed(
+                "SELECT * FROM duckdb_tables() \
+                 UNION ALL SELECT * FROM local_t WHERE database_name = 'up';",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::All
+        );
+        assert_eq!(
             needed("SELECT count(*) FROM duckdb_tables();", None, &names, &defs),
+            Needs::All
+        );
+        assert_eq!(
+            needed(
+                "SELECT * FROM duckdb_tables() WHERE NOT (database_name = 'main');",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::All
+        );
+        assert_eq!(
+            needed(
+                "SELECT * FROM duckdb_tables() WHERE (database_name = 'main') IS FALSE;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::All
+        );
+        assert_eq!(
+            needed(
+                "SELECT database_name = 'main' FROM duckdb_tables();",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::All
+        );
+        assert_eq!(
+            needed(
+                "SELECT * FROM duckdb_tables() WHERE database_name = 'up' \
+                 UNION ALL SELECT * FROM duckdb_tables();",
+                None,
+                &names,
+                &defs
+            ),
             Needs::All
         );
         assert_eq!(
@@ -2485,6 +2621,15 @@ mod tests {
         assert_eq!(
             needed(
                 "SELECT count(*) FROM duckdb_tables() WHERE database_name LIKE 'u%';",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::All
+        );
+        assert_eq!(
+            needed(
+                "SELECT * FROM (SELECT * FROM duckdb_tables()) sub WHERE database_name = 'up';",
                 None,
                 &names,
                 &defs
