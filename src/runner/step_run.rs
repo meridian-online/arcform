@@ -81,18 +81,23 @@ pub(super) fn run_status(err: &Error) -> &'static str {
 impl StepRun<'_> {
     /// Whether `step`'s live connection needs (from its current SQL file and the
     /// session's live view/macro definitions after `on_init` and executed steps) differ
-    /// from the planned needs certified during pre-run staleness.
-    fn live_needs_stale(&self, step: &crate::manifest::Step) -> Result<bool> {
+    /// from the planned needs certified during pre-run staleness. Returns `true` if the
+    /// SQL file disappeared or became unreadable mid-run so execution reaches the standard
+    /// missing/unreadable SQL failure path and records the failure in every run artefact.
+    fn live_needs_stale(&self, step: &crate::manifest::Step) -> bool {
         let Some(sql_file) = step.sql_file() else {
-            return Ok(false);
+            return false;
         };
         let Some(planned_needs) = self.step_needs.get(&step.name) else {
-            return Ok(false);
+            return false;
         };
-        let live_needs =
-            self.session
-                .needs_for_step(self.manifest, step, &self.dir.join(sql_file))?;
-        Ok(live_needs != *planned_needs)
+        match self
+            .session
+            .needs_for_step(self.manifest, step, &self.dir.join(sql_file))
+        {
+            Ok(live_needs) => live_needs != *planned_needs,
+            Err(_) => true,
+        }
     }
 
     /// Runs `step`, or skips it when it is fresh, and records its state row, stream line,
@@ -134,7 +139,7 @@ impl StepRun<'_> {
                     Err(err) => return Err(self.fail_step_state(step, progress, None, err)),
                 }
             }
-            if is_stale || self.live_needs_stale(step)? {
+            if is_stale || self.live_needs_stale(step) {
                 (true, None)
             } else {
                 (false, skip_reason)

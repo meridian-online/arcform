@@ -291,13 +291,22 @@ impl AssetGraph {
                 .flat_map(|s| s.depends_on.iter())
                 .map(|d| crate::manifest::normalize_declared_path(d).to_lowercase())
                 .collect();
-            let unused: Vec<_> = connection_catalog(manifest)
-                .into_iter()
-                .filter(|(alias, _)| !needs.includes(alias))
-                .collect();
+            let mut used_local_files: BTreeSet<String> = BTreeSet::new();
+            let mut unused = Vec::new();
+            for (alias, target) in connection_catalog(manifest) {
+                if needs.includes(&alias) {
+                    if let ConnectionAssetTarget::LocalFile(path) = target {
+                        used_local_files
+                            .insert(crate::manifest::normalize_declared_path(&path).to_lowercase());
+                    }
+                } else {
+                    unused.push((alias, target));
+                }
+            }
             step_assets.reads.retain(|name| {
                 let norm_name = crate::manifest::normalize_declared_path(name).to_lowercase();
                 declared_depends.contains(&norm_name)
+                    || used_local_files.contains(&norm_name)
                     || !unused.iter().any(|(alias, target)| {
                         name.strip_prefix(alias.as_str())
                             .is_some_and(|rest| rest.starts_with('.') || rest.starts_with(':'))

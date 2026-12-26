@@ -2041,6 +2041,82 @@ fn generated_sql_step_and_provisionally_skipped_view_record_and_detect_live_need
         updated_dep.steps["s"].reads
     );
 
+    // Two connections sharing one local SQLite file (`crm_ro`, `crm_rw`): selecting only
+    // `crm_ro` in `with_step_local_connection_reads` must keep the shared file in `reads`.
+    let shared_dir = tempfile::tempdir().unwrap();
+    setup_project(
+        shared_dir.path(),
+        "name: shared_local\nconnections:\n  crm_ro:\n    type: sqlite\n    \
+         path: data/crm.sqlite\n    read_only: true\n  crm_rw:\n    type: sqlite\n    \
+         path: data/crm.sqlite\n    read_only: false\n\
+         steps:\n  - name: s\n    sql: s.sql\n",
+        &[("s.sql", "SELECT 1;"), ("data/crm.sqlite", "v1")],
+    );
+    let m_shared = Manifest::load(shared_dir.path()).unwrap();
+    let g_shared = AssetGraph::build(&m_shared, shared_dir.path());
+    let mut needs_ro = crate::connection::Needs::none();
+    needs_ro.insert("crm_ro");
+    let updated_shared = g_shared.with_step_local_connection_reads(&m_shared, "s", &needs_ro);
+    assert!(
+        updated_shared.steps["s"].reads.contains("data/crm.sqlite"),
+        "shared local file must be preserved when one alias is used: {:?}",
+        updated_shared.steps["s"].reads
+    );
+
+    // Deleting a planned-fresh SQL step's file mid-run on a Protocol with connections
+    // must still record the step failure in the run contract and stream.
+    let del_dir = tempfile::tempdir().unwrap();
+    let del_sql_path = del_dir.path().join("fresh.sql");
+    setup_project(
+        del_dir.path(),
+        "name: del_fresh\nconnections:\n  up:\n    type: sqlite\n    path: data/up.sqlite\n\
+         steps:\n  - name: rm_step\n    command: echo rm\n  \
+         - name: fresh_step\n    sql: fresh.sql\n",
+        &[("fresh.sql", "SELECT 1;"), ("data/up.sqlite", "v1")],
+    );
+    let m_del = Manifest::load(del_dir.path()).unwrap();
+    let g_del = AssetGraph::build(&m_del, del_dir.path());
+    let all_prod_del = all_produced_assets(&g_del);
+    let del_state = MockStateBackend::new();
+    let fresh_step = &m_del.top_level_steps()[1];
+    let fresh_sh = crate::state::content_hash(b"SELECT 1;");
+    let fresh_ah = produced_artifact_hash(
+        fresh_step,
+        del_dir.path(),
+        &g_del,
+        &all_prod_del,
+        Unreadable::WithholdsTheHash,
+    )
+    .unwrap();
+    del_state
+        .record_step(
+            "fresh_step",
+            crate::state::RanWith {
+                sql_hash: &fresh_sh,
+                artifact_hash: &fresh_ah,
+                ..Default::default()
+            },
+            crate::state::StepStatus::Success,
+        )
+        .unwrap();
+    let del_engine = MockEngine::new();
+    let path_for_del = del_sql_path.clone();
+    *del_engine.on_command.borrow_mut() = Some(Box::new(move |_| {
+        let _ = fs::remove_file(&path_for_del);
+    }));
+    let del_err = run(del_dir.path(), &del_engine, &del_state, false).unwrap_err();
+    assert!(
+        matches!(del_err, Error::SqlFileNotFound { ref step, .. } if step == "fresh_step"),
+        "expected SqlFileNotFound for fresh_step, got: {del_err:?}"
+    );
+    let del_contract = only_contract(del_dir.path());
+    let recorded_fresh = del_contract
+        .steps
+        .iter()
+        .find(|s| s.name == "fresh_step")
+        .expect("fresh_step recorded in run contract");
+    assert_eq!(recorded_fresh.status.state, "failed");
+
     // 2) Provisionally skipped `mk_view` leaves `on_init`'s replacement (`v -> b -> other.t`)
     // active at runtime: `use_view` must NOT skip as planned under `up`, must attach
     // `other`, must record `other`'s sql_hash + `data/other.sqlite`'s artifact_hash, AND

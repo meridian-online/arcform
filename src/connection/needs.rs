@@ -1217,6 +1217,17 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                     entry.dynamic = true;
                     return entry;
                 }
+            } else {
+                // `SHOW <conn>.<table>` / `SHOW <view>` is DuckDB's `DESCRIBE` shorthand
+                // when it starts a statement/subquery or follows `AS`.
+                let at_stmt_start = i == 0
+                    || matches!(tokens[i - 1], SqlTok::Punct(b';' | b'('))
+                    || tokens[i - 1].is_kw("as");
+                if at_stmt_start {
+                    expect_relation = true;
+                    i += 1;
+                    continue;
+                }
             }
         }
 
@@ -1382,6 +1393,7 @@ fn extract_refs_from_tokens(tokens: &[SqlTok], conn_names: &BTreeSet<String>) ->
                                 && !t.is_kw("describe")
                                 && !t.is_kw("desc")
                                 && !t.is_kw("summarize")
+                                && !t.is_kw("show")
                         })
                     {
                         i += 2;
@@ -1527,6 +1539,9 @@ fn parse_definition_stmt<'a>(stmt: &'a str, conn_names: &BTreeSet<String>) -> Op
         if word.is_kw("temp") || word.is_kw("temporary") {
             return None;
         }
+        if word.is_kw("persistent") {
+            word = cur.next_word()?;
+        }
         let kind = if word.is_kw("view") {
             DefKind::View
         } else if word.is_kw("macro") || word.is_kw("function") {
@@ -1558,7 +1573,10 @@ fn parse_definition_stmt<'a>(stmt: &'a str, conn_names: &BTreeSet<String>) -> Op
         });
     }
     if first.is_kw("drop") {
-        let word = cur.next_word()?;
+        let mut word = cur.next_word()?;
+        if word.is_kw("persistent") {
+            word = cur.next_word()?;
+        }
         let kind = if word.is_kw("view") {
             DefKind::View
         } else if word.is_kw("macro") || word.is_kw("function") {
@@ -2498,6 +2516,16 @@ mod tests {
             ),
             Needs::Only(set(&["up"]))
         );
+        // A CTE ends at `;`, so a following statement still resolves persistent view `v`.
+        assert_eq!(
+            needed(
+                "WITH v AS (SELECT 1 AS id) SELECT * FROM v; SELECT * FROM v;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["up"]))
+        );
         // Nested CTE pops when subquery closes so outer `FROM v` still resolves `v`.
         assert_eq!(
             needed(
@@ -2695,6 +2723,48 @@ mod tests {
         );
         assert_eq!(needed("SHOW ALL TABLES;", None, &names, &defs), Needs::All);
         assert_eq!(needed("SHOW DATABASES;", None, &names, &defs), Needs::All);
+        assert_eq!(
+            needed(
+                "CREATE TABLE t AS SHOW TABLES FROM up;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed("CREATE TABLE t AS SHOW DATABASES;", None, &names, &defs),
+            Needs::All
+        );
+        assert_eq!(
+            needed("CREATE VIEW sv AS SHOW ALL TABLES;", None, &names, &defs),
+            Needs::All
+        );
+        assert_eq!(
+            needed("SHOW up.orders;", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed("SELECT 1; SHOW up.orders;", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed(
+                "SELECT 1; CREATE TABLE t AS SHOW up.orders;",
+                None,
+                &names,
+                &defs
+            ),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed("SELECT * FROM (SHOW up.orders);", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
+        assert_eq!(
+            needed("SELECT show v FROM local_t;", None, &names, &defs),
+            Needs::none()
+        );
 
         // 4) Quoted keyword view names (`"table"`, `"if"`).
         assert_eq!(
@@ -2711,7 +2781,8 @@ mod tests {
             Needs::none()
         );
 
-        // 5) `ALTER VIEW v RENAME TO w` moves the definition from `v` to `w`.
+        // 5) `ALTER VIEW v RENAME TO w` moves the definition from `v` to `w`, and
+        // `PERSISTENT` DDL modifiers are tracked cleanly.
         defs.record_sql("ALTER VIEW v RENAME TO w;", &names);
         assert_eq!(
             needed("SELECT * FROM v;", None, &names, &defs),
@@ -2720,6 +2791,19 @@ mod tests {
         assert_eq!(
             needed("SELECT * FROM w;", None, &names, &defs),
             Needs::Only(set(&["up"]))
+        );
+        defs.record_sql(
+            "CREATE OR REPLACE PERSISTENT VIEW pv AS SELECT * FROM up.t;",
+            &names,
+        );
+        assert_eq!(
+            needed("SELECT * FROM pv;", None, &names, &defs),
+            Needs::Only(set(&["up"]))
+        );
+        defs.record_sql("DROP PERSISTENT VIEW pv;", &names);
+        assert_eq!(
+            needed("SELECT * FROM pv;", None, &names, &defs),
+            Needs::none()
         );
 
         // 6) DuckDB-executed `connection: up` step resolves bare `customers` in `up`, NOT
