@@ -454,6 +454,7 @@ fn join_tables_fixture_matches_operation_model_and_reads_under_fallback() {
         group: None,
         tags: &[],
         secrets: &[],
+        connection: None,
     })
     .expect("generate join-tables model");
     assert_eq!(

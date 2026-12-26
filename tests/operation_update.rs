@@ -297,6 +297,7 @@ fn record_operation_with_secret_validates_manifest_and_writes_step_secrets() {
         group: None,
         tags: &[],
         secrets: &["prod_s3".to_string()],
+        connection: None,
     });
     assert!(ok_model.is_ok(), "{ok_model:?}");
 
@@ -311,6 +312,7 @@ fn record_operation_with_secret_validates_manifest_and_writes_step_secrets() {
         group: None,
         tags: &[],
         secrets: &["BAD_LITERAL".to_string()],
+        connection: None,
     });
     assert!(bad_model.is_err());
     assert!(!bad_model.unwrap_err().to_string().contains("BAD_LITERAL"));

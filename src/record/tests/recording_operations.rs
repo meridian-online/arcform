@@ -279,6 +279,7 @@ fn a_recording_checks_each_table_it_reads_names_them_all_and_carries_its_notes()
         group: None,
         tags: &[],
         secrets: &[],
+        connection: None,
     };
     let op = operation_reading();
 

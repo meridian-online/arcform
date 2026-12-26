@@ -1723,6 +1723,7 @@ mod tests {
             group: None,
             tags: &[],
             secrets: &[],
+            connection: None,
         })?;
         // Strip the two header lines (`-- generated:` and `-- operation:`) so
         // assertions inspect the SQL body directly.
@@ -1850,6 +1851,7 @@ mod tests {
                 group: None,
                 tags: &[],
                 secrets: &[],
+                connection: None,
             })
             .unwrap()
             .notes

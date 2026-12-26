@@ -119,6 +119,7 @@ impl Case {
             group: None,
             tags: &[],
             secrets: &[],
+            connection: None,
         })
     }
 

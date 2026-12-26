@@ -74,6 +74,7 @@ use crate::words::Stage;
 mod acquire_ddl_ops;
 mod arguments;
 mod column_ops;
+mod database_ops;
 mod extension_ops;
 mod format_ops;
 mod join_ops;
@@ -158,6 +159,12 @@ pub struct RecordedStep {
     /// given twice is written once, in the order first given. Spliced as a YAML
     /// sequence when non-empty, and omitted otherwise.
     pub tags: Vec<String>,
+
+    /// The step's `connection:`, naming a database declared under
+    /// `connections:` in `arcform.yaml`, or `None` for a step that runs on the
+    /// Protocol's own DuckDB database. Spliced onto the step when set, and
+    /// omitted otherwise so DuckDB steps splice byte-identically to before.
+    pub connection: Option<String>,
 }
 
 /// Promote an exploration into the protocol at `dir`: write its SQL as a new
@@ -201,6 +208,9 @@ pub fn record_step(dir: &Path, step: &RecordedStep) -> Result<(PathBuf, Validate
         valid_description(description)?;
     }
     valid_labels(step.stage.as_deref(), step.group.as_deref(), &step.tags)?;
+    if let Some(connection) = step.connection.as_deref() {
+        database_ops::valid_connection_name(connection)?;
+    }
     crate::manifest::validate_step_extensions(
         &format!("step '{}'", step.name),
         true,
@@ -240,6 +250,14 @@ fn write_recorded(
     // A manifest that does not load is refused for that first, before the
     // model's path is looked at; `spliced` loads it again to count its steps.
     let manifest_before = Manifest::from_yaml_str(&original)?;
+    if let Some(connection) = step.connection.as_deref()
+        && !manifest_before.connections.contains_key(connection)
+    {
+        return Err(database_ops::undeclared_connection(
+            connection,
+            &manifest_before,
+        ));
+    }
     if !secrets.is_empty() {
         crate::secrets::validate_sql_step_secrets(
             &format!("step '{}'", step.name),
@@ -307,6 +325,12 @@ fn spliced(
             "{indent}- name: {}\n{indent}  sql: {sql_cited}\n",
             step.name
         );
+        if let Some(connection) = &step.connection {
+            item.push_str(&format!(
+                "{indent}  connection: {}\n",
+                description_scalar(connection)
+            ));
+        }
         if let Some(description) = &step.description {
             item.push_str(&format!(
                 "{indent}  description: {}\n",
@@ -568,6 +592,16 @@ fn reads_back(
                 "the step name {:?} does not record faithfully — spliced into the manifest \
                  it reads back as something other than itself; use a plain single-line name",
                 step.name
+            ),
+        });
+    }
+    if last.and_then(|last| last.connection.as_deref()) != step.connection.as_deref() {
+        return Err(Error::EditTarget {
+            path: "(connection)".to_string(),
+            detail: format!(
+                "the connection {:?} does not record faithfully: spliced into the manifest \
+                 it reads back as something other than itself",
+                step.connection.as_deref().unwrap_or_default()
             ),
         });
     }
@@ -1197,6 +1231,8 @@ const CATALOGUE: &[Operation] = &[
     spatial_ops::GRID_CELL_OP,
     spatial_ops::ROUTE_NETWORK_OP,
     spatial_ops::JOIN_SPATIAL_OP,
+    database_ops::READ_TABLE_OP,
+    database_ops::QUERY_IN_DATABASE_OP,
 ];
 
 /// The [`DIRECTIONS`] an order offers, as an `x-directions` annotation lists them:
@@ -2274,6 +2310,10 @@ pub struct OperationRequest<'a> {
     pub tags: &'a [String],
     /// Top-level `secrets:` names declared on the step, or empty when none are needed.
     pub secrets: &'a [String],
+    /// The step's `connection:` (naming a database under `connections:`), or
+    /// `None` to leave it unset (or let an operation such as `query-in-database`
+    /// set it from its own `connection` argument).
+    pub connection: Option<&'a str>,
 }
 
 /// What [`record_operation`] recorded.
@@ -2288,11 +2328,15 @@ pub(crate) struct Recorded {
     pub(crate) extensions: Vec<String>,
     /// Top-level secrets declared on the recorded step, or empty when none are needed.
     pub(crate) secrets: Vec<String>,
+    /// Declared connection written as `connection:` on the recorded step, or
+    /// `None` for a DuckDB SQL step.
+    pub(crate) connection: Option<String>,
 }
 
 impl Recorded {
     /// Structured JSON representation shared by `arc operation record --json`
-    /// and `arc mcp`'s `operation_record`. Omits `extensions` and `secrets` when empty.
+    /// and `arc mcp`'s `operation_record`. Omits `extensions`, `secrets` and
+    /// `connection` when absent or empty.
     pub(crate) fn to_json(&self, step: &str) -> serde_json::Value {
         let mut out = serde_json::json!({
             "step": step,
@@ -2304,6 +2348,9 @@ impl Recorded {
         }
         if !self.secrets.is_empty() {
             out["secrets"] = serde_json::json!(self.secrets);
+        }
+        if let Some(connection) = &self.connection {
+            out["connection"] = serde_json::json!(connection);
         }
         out
     }
@@ -2394,6 +2441,10 @@ pub struct OperationModel {
     /// Concrete non-table outputs declared by a sink operation, or empty for
     /// table-producing operations.
     pub outputs: Vec<DeclaredOutput>,
+    /// Declared connection written as `connection:` on the step in
+    /// `arcform.yaml` (set for `query-in-database`), or `None` for a step that
+    /// runs on the Protocol's own DuckDB database.
+    pub connection: Option<String>,
 }
 
 /// **The model arc would write for `request`, writing nothing**: the bytes
@@ -2426,6 +2477,34 @@ pub fn operation_model(request: &OperationRequest) -> Result<OperationModel> {
     operation_model_for(op, request)
 }
 
+/// Resolve the effective step `connection:` from an operation's own step
+/// connection (`query-in-database`) and an explicit `OperationRequest::connection`.
+fn resolve_step_connection(
+    long_name: &str,
+    request_connection: Option<&str>,
+    op_connection: Option<String>,
+) -> Result<Option<String>> {
+    if long_name == database_ops::READ_TABLE && request_connection.is_some() {
+        return Err(refused(
+            "`read-table` runs as DuckDB SQL against the attached connection; pass the \
+             connection name in the `connection` argument rather than as a step `connection:`"
+                .to_string(),
+        ));
+    }
+    match (op_connection, request_connection) {
+        (Some(op_conn), Some(req_conn)) if op_conn != req_conn => Err(refused(format!(
+            "`connection` on the request (`{req_conn}`) disagrees with the `connection` \
+             argument (`{op_conn}`) of `{long_name}`"
+        ))),
+        (Some(op_conn), _) => Ok(Some(op_conn)),
+        (None, Some(req_conn)) => {
+            database_ops::valid_connection_name(req_conn)?;
+            Ok(Some(req_conn.to_string()))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
 fn operation_model_for(op: &Operation, request: &OperationRequest) -> Result<OperationModel> {
     let OperationRequest {
         long_name: _,
@@ -2438,8 +2517,10 @@ fn operation_model_for(op: &Operation, request: &OperationRequest) -> Result<Ope
         group,
         tags,
         secrets,
+        connection,
     } = *request;
     let built = op.model(on, reads, name, arguments)?;
+    let step_connection = resolve_step_connection(op.long_name, connection, built.connection)?;
     valid_step_name(name)?;
     if let Some(description) = description {
         valid_description(description)?;
@@ -2449,9 +2530,9 @@ fn operation_model_for(op: &Operation, request: &OperationRequest) -> Result<Ope
     crate::secrets::validate_sql_step_secret_names(&format!("step '{name}'"), secrets)?;
     // The splice the record path makes, onto a Protocol of no steps, so a name,
     // description, or extension list that would not read back as itself is
-    // refused here too. Top-level `secrets:` declarations belong to a Protocol
-    // manifest, so `secrets` syntax/uniqueness is validated above and omitted
-    // from this synthetic empty-manifest splice.
+    // refused here too. Top-level `secrets:` and `connections:` declarations
+    // belong to a Protocol manifest, so their syntax is validated above and
+    // omitted from this synthetic empty-manifest splice.
     let recorded = RecordedStep {
         name: name.to_string(),
         sql: String::new(),
@@ -2461,6 +2542,7 @@ fn operation_model_for(op: &Operation, request: &OperationRequest) -> Result<Ope
         stage: stage.map(str::to_string),
         group: group.map(str::to_string),
         tags: tags.to_vec(),
+        connection: None,
     };
     spliced(
         "name: model\nsteps: []\n",
@@ -2475,6 +2557,7 @@ fn operation_model_for(op: &Operation, request: &OperationRequest) -> Result<Ope
         extensions: built.extensions,
         preview_sql: built.preview_sql,
         outputs: built.outputs,
+        connection: step_connection,
     })
 }
 
@@ -2520,6 +2603,7 @@ struct BuiltModel {
     extensions: Vec<String>,
     preview_sql: Option<String>,
     outputs: Vec<DeclaredOutput>,
+    connection: Option<String>,
 }
 
 /// The query nodes a read-only `SELECT` statement is made of, as DuckDB's
@@ -2601,10 +2685,24 @@ impl Operation {
             group,
             tags,
             secrets,
+            connection,
         } = *request;
         let built = self.model(on, reads, name, arguments)?;
+        let step_connection =
+            resolve_step_connection(self.long_name, connection, built.connection)?;
         for table in built.reads.tables() {
             made_by_a_step(dir, table)?;
+        }
+        if database_ops::referenced_connection(self.long_name, arguments).is_some()
+            || step_connection.is_some()
+        {
+            let manifest = Manifest::load(dir)?;
+            database_ops::validate_against_manifest(self.long_name, name, arguments, &manifest)?;
+            if let Some(conn) = step_connection.as_deref()
+                && !manifest.connections.contains_key(conn)
+            {
+                return Err(database_ops::undeclared_connection(conn, &manifest));
+            }
         }
         if self.long_name == acquire_ddl_ops::MANAGE_DDL {
             for table in acquire_ddl_ops::manage_ddl_referenced_tables(arguments) {
@@ -2624,6 +2722,7 @@ impl Operation {
             contents: &built.contents,
             extensions: &built.extensions,
             secrets,
+            connection: step_connection.as_deref(),
         };
         let (model, _) = crate::history::record_sql_step_with_history(dir, &step, history)?;
         let notes = self.notes.map(|notes| notes(arguments)).unwrap_or_default();
@@ -2632,6 +2731,7 @@ impl Operation {
             notes,
             extensions: built.extensions,
             secrets: secrets.to_vec(),
+            connection: step_connection,
         })
     }
 
@@ -2684,12 +2784,14 @@ impl Operation {
         if !contents.ends_with('\n') {
             contents.push('\n');
         }
+        let connection = database_ops::step_connection(self.long_name, arguments);
         Ok(BuiltModel {
             reads,
             contents,
             extensions,
             preview_sql,
             outputs,
+            connection,
         })
     }
 
@@ -3221,6 +3323,12 @@ fn update_operation_with_catalogue(
         return Err(not_held(target_long_name));
     };
     let built = op.model(target_on, target_reads, step_name, target_arguments)?;
+    database_ops::validate_against_manifest(
+        op.long_name,
+        step_name,
+        target_arguments,
+        &manifest_before,
+    )?;
     for table in built.reads.tables() {
         made_by_a_step_before(dir, table, Some(step_name))?;
     }
@@ -3295,12 +3403,48 @@ fn update_operation_with_catalogue(
         DescriptionUpdate::Clear => crate::edit::StepDescriptionEdit::Clear,
     };
 
+    let prev_op_conn = database_ops::step_connection(&parsed.long_name, &parsed.arguments);
+    let conn_scalars = built
+        .connection
+        .as_deref()
+        .map(|conn| {
+            let flow = serde_json::to_string(conn)
+                .map_err(|e| refused(format!("connection cannot be quoted as YAML: {e}")))?;
+            Ok::<_, Error>((description_scalar(conn), flow))
+        })
+        .transpose()?;
+    let (expected_connection, conn_edit) = match built.connection.as_deref() {
+        Some(conn) if existing.connection.as_deref() == Some(conn) => {
+            (Some(conn), crate::edit::StepDescriptionEdit::Keep)
+        }
+        Some(conn) => {
+            let (block, flow) = conn_scalars
+                .as_ref()
+                .expect("validated connection scalars present");
+            (
+                Some(conn),
+                crate::edit::StepDescriptionEdit::Set {
+                    block: block.as_str(),
+                    flow: flow.as_str(),
+                },
+            )
+        }
+        None if prev_op_conn.is_some() && existing.connection.is_some() => {
+            (None, crate::edit::StepDescriptionEdit::Clear)
+        }
+        None => (
+            existing.connection.as_deref(),
+            crate::edit::StepDescriptionEdit::Keep,
+        ),
+    };
+
     let manifest_edits = crate::edit::step_operation_update_edits(
         &original,
         step_name,
         ext_edit,
         secrets_edit,
         desc_edit,
+        conn_edit,
     )?;
     if !manifest_edits.is_empty() {
         let preview = apply_edits(&original, &manifest_edits)?;
@@ -3315,6 +3459,7 @@ fn update_operation_with_catalogue(
                         && updated.extensions == synced_extensions
                         && updated.secrets == synced_secrets
                         && updated.description.as_deref() == expected_description
+                        && updated.connection.as_deref() == expected_connection
                 });
         if !faithful {
             return Err(Error::EditTarget {
@@ -3804,6 +3949,9 @@ pub(crate) struct SqlStep<'a> {
     pub(crate) extensions: &'a [String],
     /// Top-level `secrets:` names declared on the step, or empty when none are needed.
     pub(crate) secrets: &'a [String],
+    /// Declared connection written as `connection:` on the step, or `None` for
+    /// a DuckDB SQL step.
+    pub(crate) connection: Option<&'a str>,
 }
 
 /// Record the SQL statement `request.sql` as a new step named `request.name` at
@@ -3850,6 +3998,7 @@ pub(crate) fn record_sql(
             group,
             tags,
             secrets: &[],
+            connection: None,
         };
         let Recorded { model, .. } = record_operation(dir, &operation, history)?;
         return Ok(SqlRecorded {
@@ -3867,6 +4016,7 @@ pub(crate) fn record_sql(
         contents: &contents,
         extensions: &[],
         secrets: &[],
+        connection: None,
     };
     let (model, _) = crate::history::record_sql_step_with_history(dir, &step, history)?;
     Ok(SqlRecorded {
@@ -3883,6 +4033,9 @@ pub(crate) fn record_sql_step(dir: &Path, step: &SqlStep) -> Result<(PathBuf, Va
         valid_description(description)?;
     }
     valid_labels(step.stage, step.group, step.tags)?;
+    if let Some(connection) = step.connection {
+        database_ops::valid_connection_name(connection)?;
+    }
     crate::manifest::validate_step_extensions(
         &format!("step '{}'", step.name),
         true,
@@ -3898,6 +4051,7 @@ pub(crate) fn record_sql_step(dir: &Path, step: &SqlStep) -> Result<(PathBuf, Va
         stage: step.stage.map(str::to_string),
         group: step.group.map(str::to_string),
         tags: step.tags.to_vec(),
+        connection: step.connection.map(str::to_string),
     };
     write_recorded(dir, &recorded, step.contents, step.secrets)
 }

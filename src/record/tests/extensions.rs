@@ -42,6 +42,7 @@ steps:
         stage: None,
         group: None,
         tags: Vec::new(),
+        connection: None,
     };
     let (_, validated) = record_step(dir, &step).expect("record_step with extensions");
     let expected = "\
@@ -79,6 +80,7 @@ steps:
         stage: None,
         group: None,
         tags: Vec::new(),
+        connection: None,
     };
     record_step(plain_root.path(), &plain).expect("record_step without extensions");
     let plain_disk = std::fs::read_to_string(plain_root.path().join(MANIFEST_FILENAME)).unwrap();
@@ -101,6 +103,7 @@ steps:
             stage: None,
             group: None,
             tags: Vec::new(),
+            connection: None,
         };
         assert!(record_step(bad_root.path(), &bad_step).is_err());
         assert_eq!(
@@ -197,6 +200,7 @@ fn extensions_operation_model_populates_argument_dependent_extensions() {
             group: None,
             tags: &[],
             secrets: &[],
+            connection: None,
         };
         let built = operation_model_for(&op, &req).expect("operation_model_for");
         assert_eq!(built.extensions, expected_exts, "format {fmt}");
@@ -261,6 +265,7 @@ fn extensions_operation_model_populates_argument_dependent_extensions() {
         group: None,
         tags: &[],
         secrets: &[],
+        connection: None,
     };
     let rec_b = op.record(&dir, &req_b, &history).expect("record with ext");
     assert_eq!(rec_b.extensions, vec!["webbed"]);
@@ -290,6 +295,7 @@ fn extensions_operation_model_populates_argument_dependent_extensions() {
         group: None,
         tags: &[],
         secrets: &[],
+        connection: None,
     };
     let rec_a = op
         .record(&dir, &req_a, &history)
@@ -616,6 +622,7 @@ fn extensions_amend_step_sql_leaves_manifest_byte_identical() {
         stage: None,
         group: None,
         tags: Vec::new(),
+        connection: None,
     };
     record_step(dir, &step).expect("record");
     let manifest_before = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
