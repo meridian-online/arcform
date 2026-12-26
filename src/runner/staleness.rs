@@ -98,6 +98,8 @@ pub(super) struct StalenessInputs<'a> {
     pub(super) protocol: ProtocolAssets<'a>,
     /// Every step runs, whatever its hashes say.
     pub(super) force: bool,
+    /// Publishing steps are skipped in this run (`--no-publish`).
+    pub(super) no_publish: bool,
     pub(super) env: Option<&'a HashMap<String, String>>,
     pub(super) strip_env: &'a std::collections::BTreeSet<String>,
     pub(super) secret_resolver: Option<&'a crate::secrets::SecretResolver>,
@@ -134,8 +136,9 @@ pub(super) struct StalenessInputs<'a> {
 ///   not recorded at its last run, or was removed from the manifest (see [`param_staleness`])
 /// - A value it names that an earlier step captured with `output:` is not the one it last
 ///   read (see [`capture_staleness`])
-/// - It captures a value that a skippable step which may run names: the value is not kept
-///   between runs, so that step would otherwise find it unset
+/// - It captures a value that a step which may run names (skippable or always-running,
+///   excluding a publishing step skipped by `no_publish`): the value is not kept between
+///   runs, so that step would otherwise find it unset
 /// - An upstream step (via the asset graph, or by capturing a value this step names) is
 ///   stale (downstream propagation). Such a step
 ///   that is otherwise fresh is also kept in `propagated`, and the run skips it after
@@ -158,6 +161,7 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
     let StalenessInputs {
         protocol,
         force,
+        no_publish,
         env,
         strip_env,
         secret_resolver,
@@ -168,6 +172,7 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
     } = inputs;
     let protocol = *protocol;
     let force = *force;
+    let no_publish = *no_publish;
     let env = *env;
     let strip_env = *strip_env;
     let secret_resolver = *secret_resolver;
@@ -391,13 +396,14 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
         }
     }
 
-    // Which earlier steps capture a value each skippable step names. A source that cannot
-    // be read has already made its step stale.
+    // Which earlier steps capture a value each step that can run in this run names. A
+    // publishing step skipped by `no_publish` will not run, so it does not pull its
+    // capturers in. A source that cannot be read has already made a skippable step stale.
     let captures: HashMap<&str, std::collections::BTreeMap<String, &crate::manifest::Step>> =
         manifest
             .top_level_steps()
             .iter()
-            .filter(|s| step_can_skip(s))
+            .filter(|s| !(no_publish && super::step_publishes(s)))
             .filter_map(|s| {
                 let named = step_captures(s, manifest.top_level_steps(), dir)?;
                 (!named.is_empty()).then_some((s.name.as_str(), named))
@@ -427,17 +433,15 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
             if !stale.contains(&step.name) || reasons.contains_key(&step.name) {
                 continue;
             }
+            let Some(sql_rel) = step.sql.as_deref() else {
+                continue;
+            };
             let has_prior_success = state
-                .get_step_state(&step.name)
-                .ok()
-                .flatten()
+                .get_step_state(&step.name)?
                 .is_some_and(|prev| !prev.last_success_sql_hash.is_empty());
             if !has_prior_success {
                 continue;
             }
-            let Some(sql_rel) = step.sql_file() else {
-                continue;
-            };
             let Ok(sql_text) = std::fs::read_to_string(dir.join(sql_rel)) else {
                 continue;
             };
@@ -487,11 +491,13 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
         }
     }
 
-    // Phase 2c: A captured value lives only as long as the run, so a skippable step that may
-    // run needs the steps whose values it names to run too. That includes a step stale only
-    // because of its upstream: whether it runs is settled at its turn, after the commands
-    // before it have been skipped or run. Each step brought in can make more steps stale,
-    // which may name other values, so this repeats until nothing is added.
+    // Phase 2c: A captured value lives only as long as the run, so any step that may run
+    // (skippable or always-running, such as a check, measure, ungated command or publishing
+    // operator when publishing is enabled) needs the steps whose values it names to run too.
+    // That includes a step stale only because of its upstream: whether it runs is settled at
+    // its turn, after the commands before it have been skipped or run. Each step brought in
+    // can make more steps stale, which may name other values, so this repeats until nothing
+    // is added.
     loop {
         let mut pulled: Vec<String> = Vec::new();
         for reader in manifest.top_level_steps() {
@@ -631,6 +637,7 @@ pub(super) fn would_run_with_plan(
                 all_produced: &all_produced,
             },
             force: false,
+            no_publish: false,
             env: None,
             strip_env: &no_strip,
             secret_resolver: None,

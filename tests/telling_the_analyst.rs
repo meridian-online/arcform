@@ -888,3 +888,79 @@ fn a_webhook_never_carries_the_home_directory_path() {
     );
     assert_never_names(&url, &[&stdout, &stderr, &text]);
 }
+
+/// When the state database stops being writable part-way through a run:
+/// - if the step itself failed, `arc run` keeps the step's exit code (2) and warns on
+///   stderr that the state could not be recorded;
+/// - if the step succeeded, `arc run` fails with exit code 1 (state backend error), warns
+///   that `finish_run` could not record the outcome, and writes a failed run log and stream.
+#[test]
+fn a_run_whose_state_database_cannot_be_written_warns_and_keeps_the_runs_error() {
+    // 1. Failing step replaces the state database file with a directory and exits 1.
+    let failing = tempfile::tempdir().unwrap();
+    std::fs::write(
+        failing.path().join("arcform.yaml"),
+        "\
+name: broken_state
+db: build/state.duckdb
+steps:
+  - name: break_and_fail
+    command: \"rm -f build/state.duckdb && mkdir build/state.duckdb && exit 1\"
+",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = arc(failing.path(), &["run"], &[]);
+    assert_eq!(
+        code,
+        Some(2),
+        "step's own exit code must stand\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("could not record step 'break_and_fail' failure in run state:"),
+        "stderr must warn when record_step fails:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("could not record outcome 'failed' for run "),
+        "stderr must warn when finish_run fails:\n{stderr}"
+    );
+    let (record, _) = read_record(failing.path());
+    assert_eq!(record["run"]["outcome"], "error");
+    assert_eq!(record["steps"][0]["status"]["state"], "failed");
+
+    // 2. Succeeding step replaces the state database file with a directory and exits 0.
+    let succeeding = tempfile::tempdir().unwrap();
+    std::fs::write(
+        succeeding.path().join("arcform.yaml"),
+        "\
+name: broken_state_ok
+db: build/state.duckdb
+steps:
+  - name: break_state
+    command: \"rm -f build/state.duckdb && mkdir build/state.duckdb\"
+",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = arc(succeeding.path(), &["run"], &[]);
+    assert_eq!(
+        code,
+        Some(1),
+        "failed state write on a succeeding step must exit 1\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("could not record outcome 'error' for run "),
+        "stderr must warn when finish_run also fails:\n{stderr}"
+    );
+    let (record, _) = read_record(succeeding.path());
+    assert_eq!(record["run"]["outcome"], "error");
+    assert_eq!(record["steps"][0]["status"]["state"], "failed");
+    let run_id = record["run"]["run_id"].as_str().unwrap();
+    let stream = std::fs::read_to_string(
+        succeeding
+            .path()
+            .join(format!("build/.arcform/runs/{run_id}.jsonl")),
+    )
+    .unwrap();
+    let last: serde_json::Value = serde_json::from_str(stream.lines().last().unwrap()).unwrap();
+    assert_eq!(last["event"], "run_complete");
+    assert_eq!(last["outcome"], "error");
+}

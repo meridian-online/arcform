@@ -2142,8 +2142,8 @@ pub(crate) fn run_with_request(
     // From here a refusal has a stored run to finish: every error before the first step
     // goes through this, so none leaves a run with no outcome.
     let refuse = |e: Error| {
-        let _ = state.finish_run(&run_id, 0, "error", 0);
-        scrubber.scrub_error(e)
+        let e = scrubber.scrub_error(e);
+        settle_finish_run(state, &run_id, 0, "error", 0, Err(e), &scrubber).unwrap_err()
     };
     env_map.insert(RUN_ID_ENV.to_string(), run_id.clone());
     if publish {
@@ -2180,6 +2180,7 @@ pub(crate) fn run_with_request(
                 all_produced: &all_produced,
             },
             force,
+            no_publish: overrides.no_publish,
             env: Some(&env_map),
             strip_env: &all_declared_secret_vars,
             secret_resolver: Some(&secret_resolver),
@@ -2324,8 +2325,8 @@ pub(crate) fn run_with_request(
                 format!("on_init hook '{}' failed: {e}", init_hook.name),
                 &scrubber,
             );
-            let _ = state.finish_run(&run_id, 0, "init_failed", 0);
-            init_error = Some(e);
+            init_error =
+                settle_finish_run(state, &run_id, 0, "init_failed", 0, Err(e), &scrubber).err();
         } else {
             print_hook_result(
                 stdout_style,
@@ -2396,8 +2397,15 @@ pub(crate) fn run_with_request(
                 .iter()
                 .try_for_each(|step| step_run.run(step, &mut progress));
             let status = result.as_ref().err().map_or("success", run_status);
-            let _ = state.finish_run(&run_id, progress.executed, status, progress.total_retries);
-            result
+            settle_finish_run(
+                state,
+                &run_id,
+                progress.executed,
+                status,
+                progress.total_retries,
+                result,
+                &scrubber,
+            )
         }
     };
     let Progress {
@@ -2729,7 +2737,15 @@ pub(crate) fn run_with_request(
     // so a run the recheck or a refused hook failed records the outcome its contract gives in
     // its place.
     if changed_after_success || refused_after_success || outputs_failed {
-        let _ = state.finish_run(&run_id, executed, &outcome, total_retries);
+        step_loop_result = settle_finish_run(
+            state,
+            &run_id,
+            executed,
+            &outcome,
+            total_retries,
+            step_loop_result,
+            &scrubber,
+        );
     }
     print!("{}", contract::render_dag(&run_contract));
 
@@ -2769,13 +2785,21 @@ pub(crate) fn run_with_request(
             (Ok(()), Err(e)) => {
                 let e = scrubber.scrub_error(e);
                 // The run recorded `success` before the upload; the exit code is an error.
-                let _ = state.finish_run(&run_id, executed, "error", total_retries);
                 // The record on disk says the same, so history, the record and the exit
                 // code agree.
                 run_contract.run.outcome = "error".to_string();
                 run_contract.run.error = Some(step_error_text(&e, &scrubber));
+                let result = settle_finish_run(
+                    state,
+                    &run_id,
+                    executed,
+                    "error",
+                    total_retries,
+                    Err(e),
+                    &scrubber,
+                );
                 write_record(&run_contract, true);
-                (Err(e), correct(&run_contract))
+                (result, correct(&run_contract))
             }
             (Err(e), Err(upload)) => {
                 let upload = scrubber.scrub_error(upload);
@@ -2908,6 +2932,36 @@ fn inject_failure_env(env: &mut HashMap<String, String>, err: &Error) {
             env.insert("ARC_EXIT_CODE".to_string(), "refused".to_string());
         }
         _ => {}
+    }
+}
+
+/// The run's result after recording its outcome in the state backend. When the run
+/// succeeded so far, a failed state write fails the run; when the run already has an
+/// error, that error stands and the state write failure is warned on stderr.
+fn settle_finish_run(
+    state: &dyn StateBackend,
+    run_id: &str,
+    executed: usize,
+    outcome: &str,
+    total_retries: usize,
+    run_result: Result<()>,
+    scrubber: &crate::secrets::SecretScrubber,
+) -> Result<()> {
+    match (
+        run_result,
+        state.finish_run(run_id, executed, outcome, total_retries),
+    ) {
+        (result, Ok(())) => result,
+        (Ok(()), Err(err)) => Err(scrubber.scrub_error(err)),
+        (Err(run_err), Err(state_err)) => {
+            terminal::eprintln_warning_scrubbed(
+                format!(
+                    "could not record outcome '{outcome}' for run {run_id} in run state: {state_err}"
+                ),
+                scrubber,
+            );
+            Err(run_err)
+        }
     }
 }
 

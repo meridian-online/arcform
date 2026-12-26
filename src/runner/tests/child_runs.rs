@@ -1218,6 +1218,7 @@ steps:
             all_produced: &all_produced,
         },
         force: false,
+        no_publish: false,
         env: Some(&env),
         strip_env: &no_secrets,
         secret_resolver: None,

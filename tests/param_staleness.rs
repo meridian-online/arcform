@@ -178,3 +178,66 @@ fn changing_a_captured_value_reruns_the_step_that_reads_it() {
     assert_eq!(step_outcome(&changed, "rank"), "ran");
     assert_eq!(ranked_names(dir.path()), vec!["c"]);
 }
+
+/// A step that runs on every run (a check and an ungated command) brings the
+/// precondition-gated command whose `output:` value it names, so the value is set on
+/// subsequent runs while skippable steps stay skipped until the captured value changes.
+#[test]
+fn an_always_running_step_runs_the_skipped_command_whose_captured_value_it_names() {
+    let dir = project();
+    std::fs::create_dir_all(dir.path().join("checks")).unwrap();
+    std::fs::write(
+        dir.path().join("checks/threshold_set.sql"),
+        "SELECT 1 WHERE getenv('ARC_PARAM_THRESHOLD') = '';\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("fresh.txt"), "ok").unwrap();
+    let base = MANIFEST
+        .replace("params:\n  threshold:\n    default: \"10\"\n", "")
+        .replace(
+            "steps:\n",
+            "steps:\n  - name: read_threshold\n    command: \"cat threshold.txt\"\n    output: threshold\n    preconditions:\n      - modified_after:\n          path: fresh.txt\n          period: 24h\n",
+        );
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        format!(
+            "{base}  - name: verify_threshold\n    check: checks/threshold_set.sql\n    risk: threshold captured output must be set\n  - name: record_threshold\n    command: \"printf '%s' \\\"$ARC_PARAM_THRESHOLD\\\" > build/seen.txt\"\n"
+        ),
+    )
+    .unwrap();
+
+    let threshold = dir.path().join("threshold.txt");
+    let seen = dir.path().join("build/seen.txt");
+    std::fs::write(&threshold, "10").unwrap();
+
+    // Run 1: fresh.txt is already fresh, yet read_threshold runs so check and ungated command see "10".
+    let r1 = arc_run_with(dir.path(), &[]);
+    assert_eq!(step_outcome(&r1, "read_threshold"), "ran");
+    assert_eq!(step_outcome(&r1, "verify_threshold"), "ran");
+    assert_eq!(step_outcome(&r1, "record_threshold"), "ran");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), "10");
+    assert_eq!(ranked_names(dir.path()), vec!["c", "b"]);
+
+    // Run 2 (same value): read_threshold still runs for the check and ungated command,
+    // while load, trending and rank stay skipped.
+    let r2 = arc_run_with(dir.path(), &[]);
+    assert_eq!(step_outcome(&r2, "read_threshold"), "ran");
+    for step in ["load", "trending", "rank"] {
+        assert_eq!(step_outcome(&r2, step), "skip: hash_clean");
+    }
+    assert_eq!(step_outcome(&r2, "verify_threshold"), "ran");
+    assert_eq!(step_outcome(&r2, "record_threshold"), "ran");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), "10");
+
+    // Run 3 (value changes while fresh.txt is still fresh): trending and rank rerun too.
+    std::fs::write(&threshold, "50").unwrap();
+    let r3 = arc_run_with(dir.path(), &[]);
+    assert_eq!(step_outcome(&r3, "read_threshold"), "ran");
+    assert_eq!(step_outcome(&r3, "load"), "skip: hash_clean");
+    assert_eq!(step_outcome(&r3, "trending"), "ran");
+    assert_eq!(step_outcome(&r3, "rank"), "ran");
+    assert_eq!(step_outcome(&r3, "verify_threshold"), "ran");
+    assert_eq!(step_outcome(&r3, "record_threshold"), "ran");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), "50");
+    assert_eq!(ranked_names(dir.path()), vec!["c"]);
+}
