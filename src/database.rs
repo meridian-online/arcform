@@ -590,9 +590,9 @@ impl Attached {
                 ident(&self.alias),
                 ident(&format!("__arc_conn_{}", self.alias))
             ))
-            .map_err(|e| self.failure(&e.to_string()))?;
+            .map_err(|e| map_cancel(clock, self.failure(&e.to_string())))?;
         self.statement_timeout_ms.set(wanted);
-        self.attach()
+        self.attach().map_err(|e| map_cancel(clock, e))
     }
 
     /// Run `work` on the connection, interrupting DuckDB when `clock` runs out. A
@@ -730,17 +730,19 @@ impl Attached {
     ) -> Result<Sample, DatabaseError> {
         let clock = self.clock(limits.seconds);
         let stmt = crate::inspect::gate_single_select(&self.conn, sql, true).map_err(|e| {
-            DatabaseError::new(
-                DatabaseErrorCode::Refused,
-                crate::engine::scrub_secrets(e.to_string().trim(), &self.secrets.borrow()),
+            map_cancel(
+                &clock,
+                DatabaseError::new(
+                    DatabaseErrorCode::Refused,
+                    crate::engine::scrub_secrets(e.to_string().trim(), &self.secrets.borrow()),
+                ),
             )
         })?;
         let _proto_guard = match protocol {
-            Some(path) => Some(ProtocolAttachGuard::attach(
-                &self.conn,
-                path,
-                &self.secrets.borrow(),
-            )?),
+            Some(path) => Some(
+                ProtocolAttachGuard::attach(&self.conn, path, &self.secrets.borrow())
+                    .map_err(|e| map_cancel(&clock, e))?,
+            ),
             None => None,
         };
         let into = sample::prepare(into)?;
@@ -868,8 +870,12 @@ pub(super) fn query_duckdb_many(
         .map_err(|e| failed(&e.to_string(), &[]))?;
     on_open(conn.interrupt_handle());
 
-    let stmt = crate::inspect::gate_single_select(&conn, req.sql, true)
-        .map_err(|e| DatabaseError::new(DatabaseErrorCode::Refused, e.to_string()))?;
+    let stmt = crate::inspect::gate_single_select(&conn, req.sql, true).map_err(|e| {
+        map_cancel(
+            &clock,
+            DatabaseError::new(DatabaseErrorCode::Refused, e.to_string()),
+        )
+    })?;
 
     let env = req.secrets.connection_env_map();
     let mut all_secrets = Vec::new();
@@ -916,7 +922,7 @@ pub(super) fn query_duckdb_many(
                 .entry("connect_timeout".to_string())
                 .or_insert_with(|| remaining_secs.clamp(1, CONNECT_TIMEOUT).to_string());
         }
-        answers(kind, &prepared, remaining_secs)?;
+        answers(kind, &prepared, remaining_secs).map_err(|e| map_cancel(&clock, e))?;
         let attached_secrets = crate::inspect::attach_one_read_only(
             &conn,
             name,
@@ -929,19 +935,25 @@ pub(super) fn query_duckdb_many(
             },
         )
         .map_err(|reason| {
-            DatabaseError::new(
-                classify(&reason),
-                format!("arc could not open connection '{name}': {reason}"),
+            map_cancel(
+                &clock,
+                DatabaseError::new(
+                    classify(&reason),
+                    format!("arc could not open connection '{name}': {reason}"),
+                ),
             )
         })?;
         all_secrets.extend(attached_secrets);
         if kind == Kind::Mysql {
             conn.execute_batch(read_as_held(Kind::Mysql))
-                .map_err(|e| failed(&e.to_string(), &all_secrets))?;
+                .map_err(|e| map_cancel(&clock, failed(&e.to_string(), &all_secrets)))?;
         }
     }
     let _proto_guard = match req.protocol {
-        Some(path) => Some(ProtocolAttachGuard::attach(&conn, path, &all_secrets)?),
+        Some(path) => Some(
+            ProtocolAttachGuard::attach(&conn, path, &all_secrets)
+                .map_err(|e| map_cancel(&clock, e))?,
+        ),
         None => None,
     };
 
@@ -1092,7 +1104,9 @@ impl Remote for Attached {
 
     fn query(&self, sql: &str, into: &Path, limits: &Limits) -> Result<Sample, DatabaseError> {
         let clock = self.clock(limits.seconds);
-        let validated = self.validate_database_select(sql)?;
+        let validated = self
+            .validate_database_select(sql)
+            .map_err(|e| map_cancel(&clock, e))?;
         let into = sample::prepare(into)?;
         let path = into.join("query.parquet");
         let rows_limit = limits.rows.max(1);
@@ -1100,7 +1114,8 @@ impl Remote for Attached {
         let result = match self.kind {
             Kind::Sqlite | Kind::Duckdb => {
                 let _guard =
-                    UseDatabaseGuard::enter(&self.conn, &self.alias, &self.secrets.borrow())?;
+                    UseDatabaseGuard::enter(&self.conn, &self.alias, &self.secrets.borrow())
+                        .map_err(|e| map_cancel(&clock, e))?;
                 self.copy(&clock, &wrapped, &path)
             }
             Kind::Postgres | Kind::Mysql => self
@@ -1131,13 +1146,26 @@ impl Remote for Attached {
     }
 
     fn estimate(&self, sql: &str) -> Result<Option<u64>, DatabaseError> {
-        self.validate_database_select(sql)?;
+        let clock = self.clock(Limits::default().seconds);
+        self.validate_database_select(sql)
+            .map_err(|e| map_cancel(&clock, e))?;
         Ok(None)
     }
 }
 
 pub(super) fn cancelled_error() -> DatabaseError {
     DatabaseError::new(DatabaseErrorCode::Cancelled, "the request was cancelled")
+}
+
+/// If `clock` was cancelled when a DuckDB setup or attach statement failed (for instance
+/// with `"INTERRUPT Error: Interrupted!"`), report `cancelled` rather than `time_limit`
+/// or `refused`.
+fn map_cancel(clock: &Clock, err: DatabaseError) -> DatabaseError {
+    if clock.is_cancelled() {
+        cancelled_error()
+    } else {
+        err
+    }
 }
 
 /// Give a clearer hint when a passthrough query returned two columns with the same name.
@@ -1556,5 +1584,30 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, DatabaseErrorCode::Unreachable);
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn map_cancel_maps_errors_to_cancelled_only_when_cancelled() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let clock = Clock::with_cancel(10, Some(Arc::clone(&flag)));
+        assert_eq!(
+            map_cancel(&clock, time_limit()).code,
+            DatabaseErrorCode::TimeLimit
+        );
+        let refused = DatabaseError::new(DatabaseErrorCode::Refused, "bad sql");
+        assert_eq!(
+            map_cancel(&clock, refused.clone()).code,
+            DatabaseErrorCode::Refused
+        );
+
+        flag.store(true, Ordering::SeqCst);
+        assert_eq!(
+            map_cancel(&clock, time_limit()).code,
+            DatabaseErrorCode::Cancelled
+        );
+        assert_eq!(
+            map_cancel(&clock, refused).code,
+            DatabaseErrorCode::Cancelled
+        );
     }
 }
