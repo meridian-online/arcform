@@ -215,6 +215,9 @@ pub(crate) fn extract_single_select(
             if let ControlFlow::Break(found) = query.visit(&mut FindWrite) {
                 return Err(format!("query {found}; only a read-only SELECT is allowed"));
             }
+            if let ControlFlow::Break(found) = query.visit(&mut FindLock) {
+                return Err(format!("query {found}; only a read-only SELECT is allowed"));
+            }
             Ok(sql[byte_offset(sql, first.span.start)..end].to_string())
         }
         other => Err(format!(
@@ -252,13 +255,6 @@ impl Visitor for FindWrite {
                 "is a SELECT ... INTO, which creates a table on the connection".into(),
             );
         }
-        if !query.locks.is_empty() {
-            return ControlFlow::Break(
-                "carries a row-locking clause (FOR UPDATE / FOR SHARE), which locks rows on \
-                 the connection"
-                    .into(),
-            );
-        }
         ControlFlow::Continue(())
     }
 
@@ -269,6 +265,25 @@ impl Visitor for FindWrite {
             "holds a query that writes, with {}, on the connection",
             with_article(&statement_kind(statement))
         ))
+    }
+}
+
+/// Visits every query inside a browsing `SELECT` and stops at the first row-locking
+/// clause (`FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`), at top level or nested.
+struct FindLock;
+
+impl Visitor for FindLock {
+    type Break = String;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
+        if !query.locks.is_empty() {
+            return ControlFlow::Break(
+                "carries a row-locking clause (FOR UPDATE / FOR SHARE), which locks rows on \
+                 the connection"
+                    .into(),
+            );
+        }
+        ControlFlow::Continue(())
     }
 }
 
