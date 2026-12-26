@@ -181,6 +181,73 @@ pub(crate) fn extract_passthrough_query(
     }
 }
 
+/// Read a browsing query in `conn_type`'s own SQL dialect and return the single read-only
+/// `SELECT` (or `WITH ... SELECT`) query, cut verbatim from `sql` without leading/trailing
+/// whitespace, comments or semicolons. Refuses empty text, multiple statements, any DDL or
+/// DML (`CREATE TABLE ... AS`, `DELETE`, `INSERT`, `UPDATE`, `COPY`, etc.), `SELECT ... INTO`,
+/// and data-modifying CTEs.
+pub(crate) fn extract_single_select(
+    sql: &str,
+    conn_type: ConnectionType,
+) -> std::result::Result<String, String> {
+    let sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
+    let dialect = dialect_for_engine(conn_type.dialect_name());
+    let statements = Parser::parse_sql(dialect.as_ref(), sql).map_err(|e| {
+        format!(
+            "query could not be read as {} SQL: {e}",
+            conn_type.canonical_name()
+        )
+    })?;
+    let statement = match statements.as_slice() {
+        [] => return Err("query holds no SQL statement".to_string()),
+        [one] => one,
+        many => {
+            return Err(format!(
+                "expected one SELECT statement, found {} statements",
+                many.len()
+            ));
+        }
+    };
+    match statement {
+        Statement::Query(query) => {
+            if let ControlFlow::Break(found) = query.visit(&mut FindWrite) {
+                return Err(format!("query {found}; only a read-only SELECT is allowed"));
+            }
+            if let ControlFlow::Break(found) = query.visit(&mut FindLock) {
+                return Err(format!("query {found}; only a read-only SELECT is allowed"));
+            }
+            let Some(all_code) = placed_tokens(sql, dialect.as_ref()) else {
+                return Err("query ends could not be placed in the SQL text".to_string());
+            };
+            let (code, leading_semi_end, trailing_semi_start) = trim_semicolons(&all_code);
+            let (Some(first), Some(last)) = (code.first(), code.last()) else {
+                return Err("query holds no SQL statement".to_string());
+            };
+            let start = first.start;
+            let end = last.end;
+            let ends_clear = leading_semi_end.is_none_or(|semi| semi <= start)
+                && trailing_semi_start.is_none_or(|semi| end <= semi);
+            let slice = ends_clear
+                .then(|| sql.get(start..end))
+                .flatten()
+                .filter(|slice| {
+                    matches!(
+                        Parser::parse_sql(dialect.as_ref(), slice).as_deref(),
+                        Ok([Statement::Query(cut)]) if cut.to_string() == query.to_string()
+                    )
+                });
+            let Some(slice) = slice else {
+                return Err("query ends could not be placed in the SQL text".to_string());
+            };
+            Ok(slice.to_string())
+        }
+        other => Err(format!(
+            "query is {} statement; only one SELECT is allowed",
+            with_article(&statement_kind(other))
+        )),
+    }
+}
+
 /// Refuse `query` when it writes anywhere inside it: an `INSERT`, `UPDATE`, `DELETE` or
 /// `MERGE` as its body (`WITH x AS (...) DELETE FROM t` parses as a query), the same in
 /// any CTE or subquery at any depth (`WITH d AS (DELETE ... RETURNING *) SELECT ...`), or
@@ -219,6 +286,25 @@ impl Visitor for FindWrite {
             "holds a query that writes, with {}, on the connection",
             with_article(&statement_kind(statement))
         ))
+    }
+}
+
+/// Visits every query inside a browsing `SELECT` and stops at the first row-locking
+/// clause (`FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`), at top level or nested.
+struct FindLock;
+
+impl Visitor for FindLock {
+    type Break = String;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
+        if !query.locks.is_empty() {
+            return ControlFlow::Break(
+                "carries a row-locking clause (FOR UPDATE / FOR SHARE), which locks rows on \
+                 the connection"
+                    .into(),
+            );
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -1033,6 +1119,59 @@ mod tests {
         assert_eq!(query.remote_sql, "SELECT id FROM orders\nWHERE id > 0");
         let sql = render_passthrough_sql("crm", ConnectionType::Sqlite, &query, Some("t")).unwrap();
         assert!(sql.ends_with("WHERE id > 0; USE \"t\";"), "{sql}");
+    }
+
+    #[test]
+    fn extract_single_select_accepts_one_read_query_and_refuses_writes() {
+        for kind in [ConnectionType::Postgres, ConnectionType::Mysql] {
+            // Plain SELECT, CTE, comments and trailing semicolons are cut verbatim.
+            assert_eq!(
+                extract_single_select("  -- lead\nSELECT id, amount FROM orders;  -- tail\n", kind)
+                    .unwrap(),
+                "SELECT id, amount FROM orders",
+                "{kind:?}"
+            );
+            assert_eq!(
+                extract_single_select(
+                    "WITH recent AS (SELECT id FROM orders) SELECT * FROM recent;;",
+                    kind
+                )
+                .unwrap(),
+                "WITH recent AS (SELECT id FROM orders) SELECT * FROM recent",
+                "{kind:?}"
+            );
+
+            // Every non-SELECT, write, multi-statement, empty or broken query is refused.
+            for bad in [
+                "",
+                "   -- comment only",
+                "DELETE FROM orders",
+                "INSERT INTO orders VALUES (1)",
+                "UPDATE orders SET amount = 0",
+                "CREATE TABLE copy_orders AS SELECT * FROM orders",
+                "SELECT * INTO new_orders FROM orders",
+                "SELECT * FROM orders FOR UPDATE",
+                "SELECT * FROM orders FOR SHARE",
+                "WITH locked AS (SELECT * FROM orders FOR UPDATE) SELECT * FROM locked",
+                "SELECT 1; SELECT 2",
+                "SELECT FROM",
+            ] {
+                let err = extract_single_select(bad, kind)
+                    .expect_err(&format!("{kind:?} must refuse {bad:?}"));
+                assert!(!err.is_empty(), "{kind:?}: {bad:?}");
+            }
+        }
+
+        // PostgreSQL data-modifying CTEs and COPY are refused too.
+        for bad in [
+            "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d",
+            "WITH u AS (UPDATE orders SET amount = 0 RETURNING *) SELECT * FROM u",
+            "COPY orders TO '/tmp/out.csv'",
+        ] {
+            let err = extract_single_select(bad, ConnectionType::Postgres)
+                .expect_err(&format!("postgres must refuse {bad:?}"));
+            assert!(!err.is_empty(), "{bad:?}");
+        }
     }
 
     #[test]

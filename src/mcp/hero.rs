@@ -1851,6 +1851,196 @@ fn table_validate_schema() -> Value {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// database_browse
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Browse a connection declared under `connections:` in `arcform.yaml`: list its tables,
+/// describe one, sample a table with its parent rows, or run one read-only `SELECT` query
+/// in the database's SQL or DuckDB SQL. Reads credentials from the environment and
+/// `dotenv:` only; takes no secrets.
+fn database_browse(args: &Value) -> ToolResult {
+    use crate::database::{Limits, QueryIn, Remote, TableRef};
+
+    let connection = required_string(args, "connection")?;
+    let action = required_string(args, "do")?;
+    let dir = dir_arg(args)?;
+
+    let defaults = Limits::default();
+    let rows_limit = match args.get("rows") {
+        None | Some(Value::Null) => defaults.rows,
+        Some(value) => value
+            .as_u64()
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| format!("`rows` must be a positive whole number, not {value}"))?,
+    };
+    let seconds = match args.get("seconds") {
+        None | Some(Value::Null) => defaults.seconds,
+        Some(value) => value
+            .as_u64()
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| format!("`seconds` must be a positive whole number, not {value}"))?,
+    };
+    let limits = Limits {
+        rows: rows_limit,
+        seconds,
+        bytes: defaults.bytes,
+    };
+
+    let parse_table = |key: &str| -> std::result::Result<TableRef, String> {
+        let raw = required_string(args, key)?;
+        raw.parse::<TableRef>()
+    };
+
+    // Validate arguments before opening any connection.
+    match action {
+        "tables" => {}
+        "describe" => {
+            let _ = parse_table("table")?;
+        }
+        "sample" => {
+            let _ = parse_table("table")?;
+            if let Some(with_val) = args.get("with")
+                && !with_val.is_null()
+            {
+                let items = with_val.as_array().ok_or_else(|| {
+                    format!("`with` must be an array of table names, not {with_val}")
+                })?;
+                for item in items {
+                    let raw = item.as_str().ok_or_else(|| {
+                        format!("each entry in `with` must be a string, not {item}")
+                    })?;
+                    let _ = raw.parse::<TableRef>()?;
+                }
+            }
+        }
+        "query" => {
+            let _ = required_string(args, "sql")?;
+            if let Some(in_val) = args.get("in")
+                && !in_val.is_null()
+            {
+                let _ = serde_json::from_value::<QueryIn>(in_val.clone()).map_err(|_| {
+                    format!("`in` must be \"database\" or \"duckdb\", not {in_val}")
+                })?;
+            }
+        }
+        other => {
+            return Err(format!(
+                "`do` must be \"tables\", \"describe\", \"sample\" or \"query\", not \"{other}\""
+            ));
+        }
+    }
+
+    let opened = crate::database::open_target(Some(connection), None, Some(&dir), None, seconds)
+        .map_err(|e| format!("database_browse ({}): {}", e.code.as_str(), e.message))?;
+
+    match action {
+        "tables" => {
+            let tables = opened
+                .attached
+                .tables()
+                .map_err(|e| format!("database_browse ({}): {}", e.code.as_str(), e.message))?;
+            Ok(ToolOutput::json(json!({ "tables": tables })))
+        }
+        "describe" => {
+            let table = parse_table("table")?;
+            let described = opened
+                .attached
+                .describe(&table)
+                .map_err(|e| format!("database_browse ({}): {}", e.code.as_str(), e.message))?;
+            let value = serde_json::to_value(&described).map_err(|e| e.to_string())?;
+            Ok(ToolOutput::json(value))
+        }
+        "sample" => {
+            let table = parse_table("table")?;
+            let mut also = Vec::new();
+            if let Some(items) = args.get("with").and_then(Value::as_array) {
+                for item in items {
+                    let raw = item.as_str().ok_or_else(|| {
+                        format!("each entry in `with` must be a string, not {item}")
+                    })?;
+                    also.push(raw.parse::<TableRef>()?);
+                }
+            }
+            let tmp = crate::inspect::ScratchDir::new().map_err(|e| e.to_string())?;
+            let sample = opened
+                .attached
+                .sample(&table, &also, tmp.path(), &limits)
+                .map_err(|e| format!("database_browse ({}): {}", e.code.as_str(), e.message))?;
+            let mut tables = Vec::with_capacity(sample.files.len());
+            for file in &sample.files {
+                let (columns, rows) =
+                    crate::inspect::read_parquet_json(&file.path).map_err(|e| e.to_string())?;
+                tables.push(json!({
+                    "table": file.table,
+                    "parents_of": file.parents_of,
+                    "key_columns": file.columns,
+                    "references": file.references,
+                    "columns": columns,
+                    "row_count": rows.len(),
+                    "rows": rows,
+                }));
+            }
+            Ok(ToolOutput::json(json!({
+                "method": sample.method,
+                "stopped_by": sample.stopped_by,
+                "tables": tables,
+            })))
+        }
+        "query" => {
+            let sql = required_string(args, "sql")?;
+            let query_in = match args.get("in") {
+                None | Some(Value::Null) => QueryIn::Database,
+                Some(val) => serde_json::from_value::<QueryIn>(val.clone())
+                    .map_err(|_| format!("`in` must be \"database\" or \"duckdb\", not {val}"))?,
+            };
+            let tmp = crate::inspect::ScratchDir::new().map_err(|e| e.to_string())?;
+            let sample = match query_in {
+                QueryIn::Database => opened.attached.query(sql, tmp.path(), &limits),
+                QueryIn::DuckDb => opened.attached.query_duckdb(
+                    sql,
+                    opened.protocol_db.as_deref(),
+                    tmp.path(),
+                    &limits,
+                ),
+            }
+            .map_err(|e| format!("database_browse ({}): {}", e.code.as_str(), e.message))?;
+            let (columns, rows) = match sample.files.first() {
+                Some(file) => {
+                    crate::inspect::read_parquet_json(&file.path).map_err(|e| e.to_string())?
+                }
+                None => (Vec::new(), Vec::new()),
+            };
+            Ok(ToolOutput::json(json!({
+                "in": query_in,
+                "columns": columns,
+                "row_count": rows.len(),
+                "rows": rows,
+                "stopped_by": sample.stopped_by,
+            })))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn database_browse_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "connection": { "type": "string", "description": "The connection to browse, by its name under `connections:` in arcform.yaml." },
+            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." },
+            "do": { "type": "string", "enum": ["tables", "describe", "sample", "query"], "description": "What to do: `tables` lists tables and views, `describe` shows columns, keys, triggers and kept statistics, `sample` returns sampled rows and parent rows as JSON, and `query` runs one read-only SELECT and returns its rows as JSON." },
+            "table": { "type": "string", "description": "The table (`name` or `schema.name`) for `describe` or `sample`." },
+            "sql": { "type": "string", "description": "One read-only SELECT statement for `query`." },
+            "with": { "type": "array", "items": { "type": "string" }, "description": "Extra tables to follow candidate links for when `do` is `sample`." },
+            "in": { "type": "string", "enum": ["database", "duckdb"], "description": "Where `query` runs: `database` (default, in the database's SQL) or `duckdb` (DuckDB SQL naming the connection and the Protocol's own tables)." },
+            "rows": { "type": "integer", "minimum": 1, "description": "The most rows `sample` or `query` returns. Defaults to 1000." },
+            "seconds": { "type": "integer", "minimum": 1, "description": "Time limit in seconds. Defaults to 10." }
+        },
+        "required": ["connection", "do"]
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // sql_query
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -2111,6 +2301,13 @@ pub(super) fn tools() -> Vec<ToolDef> {
             description: "Run SELECT statements against a Protocol's database and return, for each, its columns and types and up to `limit` rows (100 by default, at most 100000) as arrays of values in the order of the columns, with `capped`, `rows_held_back` and `rows_held_back_exact` saying when more rows were there. Each statement runs once in a bounded pass, counting up to 100000 rows past `limit`; `rows_held_back_exact` is false when the count stops at that bound (making `rows_held_back` a lower bound) or when counting fails after the returned rows are fetched (leaving `rows_held_back` null with `rows_held_back_error` explaining why while keeping the rows). Before anything runs, DuckDB reads the whole text, and a text holding anything but SELECTs is refused whole. A statement that fails while fetching its rows gives `{statement, error}` in its place and the others are kept. The SQL may read files and URLs it names; the database is opened read-only and never written. `keep` says how to record a query as a step: the `arc sql record` command, or the sql_record tool.",
             input_schema: sql_query_schema,
             handler: sql_query,
+            annotations: Annotations::READS_OPEN,
+        },
+        ToolDef {
+            name: "database_browse",
+            description: "Browse a database connection declared under `connections:` in arcform.yaml without a run, mirroring `arc database tables`, `describe`, `sample` and `query`. Always attaches read-only and reads credentials from the process environment and the Protocol's `dotenv:` files only (takes no secrets). `tables` lists tables and views with columns and estimates; `describe` shows columns, keys, triggers and kept statistics without reading rows; `sample` returns sampled rows and matching parent rows as JSON; `query` runs one read-only SELECT either inside the database (`in`: `database`) or in DuckDB SQL over the connection and the Protocol's own tables (`in`: `duckdb`) and returns its rows as JSON.",
+            input_schema: database_browse_schema,
+            handler: database_browse,
             annotations: Annotations::READS_OPEN,
         },
     ]
@@ -2618,5 +2815,111 @@ mod tests {
         assert!(err.contains("`file` must be a string, not 7"), "{err}");
         let err = history_show(&json!({ "id": "abc", "dir": 7 })).unwrap_err();
         assert!(err.contains("`dir` must be a string, not 7"), "{err}");
+    }
+
+    #[test]
+    fn database_browse_lists_and_queries_a_declared_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_db = dir.path().join("shop.duckdb");
+        crate::scratch_duckdb::open(&source_db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE customers(id BIGINT PRIMARY KEY, name VARCHAR);
+                 INSERT INTO customers VALUES (1, 'Ada'), (2, 'Grace');
+                 CREATE TABLE orders(id BIGINT PRIMARY KEY, customer_id BIGINT REFERENCES customers(id), amount DOUBLE);
+                 INSERT INTO orders VALUES (10, 1, 25.5), (11, 2, 40.0);",
+            )
+            .unwrap();
+        let proto_db = dir.path().join("proto.duckdb");
+        crate::scratch_duckdb::open(&proto_db)
+            .unwrap()
+            .execute_batch("CREATE TABLE targets(customer_id BIGINT, tier VARCHAR); INSERT INTO targets VALUES (1, 'vip');")
+            .unwrap();
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            "name: browse_demo\ndb: proto.duckdb\nconnections:\n  shop:\n    type: duckdb\n    path: shop.duckdb\nsteps: []\n",
+        )
+        .unwrap();
+        let d = dir.path().display().to_string();
+
+        // tables
+        let tables = database_browse(&json!({ "connection": "shop", "dir": d, "do": "tables" }))
+            .unwrap()
+            .structured
+            .unwrap();
+        let names: Vec<&str> = tables["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["customers", "orders"]);
+
+        // describe
+        let described = database_browse(&json!({
+            "connection": "shop", "dir": d, "do": "describe", "table": "orders"
+        }))
+        .unwrap()
+        .structured
+        .unwrap();
+        assert_eq!(described["primary_key"], json!(["id"]));
+        assert_eq!(described["foreign_keys"][0]["to"], "main.customers");
+
+        // sample
+        let sampled = database_browse(&json!({
+            "connection": "shop", "dir": d, "do": "sample", "table": "orders", "rows": 2
+        }))
+        .unwrap()
+        .structured
+        .unwrap();
+        assert_eq!(sampled["tables"].as_array().unwrap().len(), 2);
+        assert_eq!(sampled["tables"][0]["row_count"], 2);
+        assert_eq!(sampled["tables"][1]["parents_of"], "main.orders");
+
+        // query in database
+        let queried = database_browse(&json!({
+            "connection": "shop",
+            "dir": d,
+            "do": "query",
+            "sql": "SELECT id, amount FROM orders ORDER BY id",
+            "in": "database"
+        }))
+        .unwrap()
+        .structured
+        .unwrap();
+        assert_eq!(queried["in"], "database");
+        assert_eq!(queried["row_count"], 2);
+        assert_eq!(queried["rows"], json!([[10, 25.5], [11, 40.0]]));
+
+        // query in duckdb joining the connection to the Protocol's own table
+        let joined = database_browse(&json!({
+            "connection": "shop",
+            "dir": d,
+            "do": "query",
+            "sql": "SELECT o.id, t.tier FROM shop.main.orders o JOIN targets t ON o.customer_id = t.customer_id",
+            "in": "duckdb"
+        }))
+        .unwrap()
+        .structured
+        .unwrap();
+        assert_eq!(joined["in"], "duckdb");
+        assert_eq!(joined["rows"], json!([[10, "vip"]]));
+
+        // non-SELECT refused
+        let err = database_browse(&json!({
+            "connection": "shop",
+            "dir": d,
+            "do": "query",
+            "sql": "DELETE FROM orders"
+        }))
+        .unwrap_err();
+        assert!(err.contains("refused"), "{err}");
+
+        // schema carries no secrets argument
+        assert!(
+            database_browse_schema()["properties"]
+                .get("secrets")
+                .is_none()
+        );
     }
 }

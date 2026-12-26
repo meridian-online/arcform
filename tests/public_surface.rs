@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 179] = [
+const EXPORTED: [(&str, &str); 180] = [
     ("Answer", "error.rs"),
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
@@ -111,6 +111,7 @@ const EXPORTED: [(&str, &str); 179] = [
     ("SampleFile", "database/types.rs"),
     ("Limit", "database/types.rs"),
     ("Limits", "database/types.rs"),
+    ("QueryIn", "database/types.rs"),
     ("DatabaseError", "database/types.rs"),
     ("DatabaseErrorCode", "database/types.rs"),
     ("Precondition", "precondition.rs"),
@@ -277,7 +278,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 217] = [
+const MODULE_FILES: [&str; 218] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -317,6 +318,9 @@ const MODULE_FILES: [&str; 217] = [
     // A sample of one table to Parquet, with the parent rows its keys name. Private to
     // the crate.
     "database/sample.rs",
+    // `arc database serve`: one long-lived JSON-lines browsing session. Private to the
+    // crate.
+    "database/serve.rs",
     // The answers `arc database` gives, as plain values.
     "database/types.rs",
     // Reads a DuckDB SQL step from DuckDB 2.0's own parse of it. Private to the crate.
@@ -671,7 +675,7 @@ const MODULE_FILES: [&str; 217] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 128] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 129] = [
     (
         "block.rs",
         "ForEach",
@@ -1100,6 +1104,19 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 128] = [
     (
         "database/types.rs",
         "Limit",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "QueryIn",
         &[
             "Debug",
             "Clone",
@@ -2459,6 +2476,7 @@ fn exported_modules_declare_only_contracted_items() {
             "SampleFile",
             "Limit",
             "Limits",
+            "QueryIn",
             "DatabaseError",
             "DatabaseErrorCode",
             // A table's name from its two parts, and an error's code as it is written.

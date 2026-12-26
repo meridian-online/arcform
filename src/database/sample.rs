@@ -406,7 +406,12 @@ impl Attached {
     }
 
     /// Write the rows of `sql`, run in the database, to `path`.
-    fn copy_remote(&self, clock: &Clock, sql: &str, path: &Path) -> Result<u64, DatabaseError> {
+    pub(super) fn copy_remote(
+        &self,
+        clock: &Clock,
+        sql: &str,
+        path: &Path,
+    ) -> Result<u64, DatabaseError> {
         let sql = self.stoppable(clock, sql);
         self.copy(
             clock,
@@ -418,7 +423,12 @@ impl Attached {
     /// Write the rows of the DuckDB query `select` to `path` as Parquet, and count them.
     /// A file already at `path` is replaced; a symbolic link there is removed first, so
     /// that nothing is written through it. A write that fails leaves no file.
-    fn copy(&self, clock: &Clock, select: &str, path: &Path) -> Result<u64, DatabaseError> {
+    pub(super) fn copy(
+        &self,
+        clock: &Clock,
+        select: &str,
+        path: &Path,
+    ) -> Result<u64, DatabaseError> {
         let file = literal(path_text(path)?);
         if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
             std::fs::remove_file(path).map_err(|e| {
@@ -531,7 +541,7 @@ fn forms(name: &str) -> Vec<String> {
 
 /// The folder a sample is written to, made if it is not there, with every link in its
 /// path followed.
-fn prepare(into: &Path) -> Result<PathBuf, DatabaseError> {
+pub(super) fn prepare(into: &Path) -> Result<PathBuf, DatabaseError> {
     std::fs::create_dir_all(into)
         .and_then(|()| into.canonicalize())
         .map_err(|e| {
@@ -559,7 +569,7 @@ fn without_parent(error: DatabaseError) -> Result<(), DatabaseError> {
 }
 
 /// `path` as the text DuckDB is given it as.
-fn path_text(path: &Path) -> Result<&str, DatabaseError> {
+pub(super) fn path_text(path: &Path) -> Result<&str, DatabaseError> {
     path.to_str().ok_or_else(|| {
         DatabaseError::new(
             DatabaseErrorCode::Refused,

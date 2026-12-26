@@ -20,7 +20,7 @@ use base64::Engine as _;
 use super::types::{ColumnEntry, ColumnStats, ForeignKey};
 use super::{
     Attached, Clock, DatabaseError, DatabaseErrorCode, Kind, Row, TableDescription, TableEntry,
-    TableKind, TableRef, literal,
+    TableKind, TableRef, cancelled_error, literal,
 };
 
 /// How many of a column's most common values are kept.
@@ -211,17 +211,18 @@ impl Attached {
             .collect();
         entries.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
         if matches!(self.kind, Kind::Sqlite | Kind::Duckdb) {
-            self.count_rows(clock, &mut entries);
+            self.count_rows(clock, &mut entries)?;
         }
         Ok(entries)
     }
 
     /// Count each table of a file, which keeps no estimate, until `clock` runs out. A
-    /// table that is not counted in time, or cannot be counted, keeps no count.
-    fn count_rows(&self, clock: &Clock, entries: &mut [TableEntry]) {
-        let _ = self.guarded(clock, |conn| {
+    /// table that is not counted in time, or cannot be counted, keeps no count; a caller
+    /// cancellation propagates as `cancelled`.
+    fn count_rows(&self, clock: &Clock, entries: &mut [TableEntry]) -> Result<(), DatabaseError> {
+        let res = self.guarded(clock, |conn| {
             for entry in entries.iter_mut().filter(|e| e.kind == TableKind::Table) {
-                if clock.left().is_none() {
+                if clock.is_cancelled() || clock.left().is_none() {
                     break;
                 }
                 let schema = entry.schema.as_deref().unwrap_or("main");
@@ -231,13 +232,22 @@ impl Attached {
                     "SELECT count(*) FROM {}",
                     self.local_name(schema, &entry.name)
                 );
-                entry.estimated_rows = conn
-                    .query_row(&sql, [], |row| row.get::<_, i64>(0))
-                    .ok()
-                    .and_then(|n| u64::try_from(n).ok());
+                match conn.query_row(&sql, [], |row| row.get::<_, i64>(0)) {
+                    Ok(n) => entry.estimated_rows = u64::try_from(n).ok(),
+                    Err(_) if clock.is_cancelled() => break,
+                    Err(_) => entry.estimated_rows = None,
+                }
             }
             Ok(())
         });
+        if clock.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) if e.code == DatabaseErrorCode::Cancelled => Err(e),
+            Err(_) => Ok(()),
+        }
     }
 
     /// One table's description, and what sampling it needs to know. A table that is not
@@ -268,7 +278,14 @@ impl Attached {
             ),
         ) {
             Ok(rows) => rows,
-            Err(e) if e.code == DatabaseErrorCode::TimeLimit => return Err(e),
+            Err(e)
+                if matches!(
+                    e.code,
+                    DatabaseErrorCode::TimeLimit | DatabaseErrorCode::Cancelled
+                ) =>
+            {
+                return Err(e);
+            }
             // A view DuckDB cannot bind still has its columns described.
             Err(_) => return Ok(()),
         };
@@ -690,7 +707,14 @@ impl Attached {
             ),
         ) {
             Ok(rows) => rows,
-            Err(e) if e.code == DatabaseErrorCode::TimeLimit => return Err(e),
+            Err(e)
+                if matches!(
+                    e.code,
+                    DatabaseErrorCode::TimeLimit | DatabaseErrorCode::Cancelled
+                ) =>
+            {
+                return Err(e);
+            }
             Err(_) => Vec::new(),
         };
         for row in &histograms {
@@ -746,7 +770,14 @@ impl Attached {
         // no columns. Where none can be read the failure is the file's own, and is returned.
         let whole = match self.remote_rows(clock, &columns_where("1 = 1")) {
             Ok(rows) => return Ok((tables, rows)),
-            Err(e) if e.code == DatabaseErrorCode::TimeLimit => return Err(e),
+            Err(e)
+                if matches!(
+                    e.code,
+                    DatabaseErrorCode::TimeLimit | DatabaseErrorCode::Cancelled
+                ) =>
+            {
+                return Err(e);
+            }
             Err(e) => e,
         };
         let mut columns = Vec::new();
@@ -758,7 +789,14 @@ impl Attached {
                     read += 1;
                     columns.extend(rows);
                 }
-                Err(e) if e.code == DatabaseErrorCode::TimeLimit => return Err(e),
+                Err(e)
+                    if matches!(
+                        e.code,
+                        DatabaseErrorCode::TimeLimit | DatabaseErrorCode::Cancelled
+                    ) =>
+                {
+                    return Err(e);
+                }
                 Err(_) => {}
             }
         }
@@ -1486,5 +1524,37 @@ mod tests {
         );
         assert_eq!(out, vec![link("s.t", "s.p"), link("s.t", "s.t")]);
         assert_eq!(back, vec![link("s.c", "s.t"), link("s.t", "s.t")]);
+    }
+
+    #[test]
+    fn count_rows_propagates_cancellation() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("shop.duckdb");
+        crate::scratch_duckdb::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE t(id INT); INSERT INTO t VALUES (1);")
+            .unwrap();
+        let connection: crate::connection::Connection =
+            serde_json::from_str(r#"{"type": "duckdb", "path": "shop.duckdb"}"#).unwrap();
+        let secrets = crate::secrets::SecretResolver::new(None, std::collections::HashMap::new());
+        let attached =
+            super::super::open_attached("shop", &connection, &secrets, dir.path(), 10, None)
+                .unwrap();
+        let flag = Arc::new(AtomicBool::new(true));
+        attached.set_cancel(Some(flag));
+        let clock = attached.clock(10);
+        let mut entries = vec![TableEntry {
+            schema: Some("main".into()),
+            name: "t".into(),
+            kind: TableKind::Table,
+            columns: vec!["id".into()],
+            estimated_rows: None,
+            estimated_bytes: None,
+        }];
+        let err = attached.count_rows(&clock, &mut entries).unwrap_err();
+        assert_eq!(err.code, DatabaseErrorCode::Cancelled);
     }
 }

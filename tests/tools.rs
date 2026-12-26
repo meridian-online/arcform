@@ -12,6 +12,7 @@ mod arc_test;
 mod chart_render;
 mod connections;
 mod database;
+mod database_serve;
 mod extension_operations;
 mod file_readers;
 mod finetype_validate;

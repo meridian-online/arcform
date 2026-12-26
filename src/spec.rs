@@ -111,9 +111,11 @@
 //!   names and the row count and size the database keeps for it
 //! - [`TableDescription`], [`ColumnEntry`], [`ColumnStats`], [`ForeignKey`]: one table's
 //!   columns, keys in both directions, triggers and kept statistics
-//! - [`Sample`], [`SampleFile`]: the Parquet files a sample was written to, and the limit
-//!   that stopped it, if one did
+//! - [`Sample`], [`SampleFile`]: the Parquet files a sample or query was written to, and
+//!   the limit that stopped it, if one did
 //! - [`Limits`], [`Limit`]: how much one request may read and for how long
+//! - [`QueryIn`]: whether a browsing query runs inside the database itself or in DuckDB
+//!   SQL over the attached connections and Protocol tables
 //! - [`DatabaseError`], [`DatabaseErrorCode`]: why a request failed, its message already
 //!   scrubbed of every credential
 //!
@@ -407,8 +409,8 @@ pub use crate::connection::{
     connection_prelude,
 };
 pub use crate::database::types::{
-    ColumnEntry, ColumnStats, DatabaseError, DatabaseErrorCode, ForeignKey, Limit, Limits, Sample,
-    SampleFile, TableDescription, TableEntry, TableKind, TableRef,
+    ColumnEntry, ColumnStats, DatabaseError, DatabaseErrorCode, ForeignKey, Limit, Limits, QueryIn,
+    Sample, SampleFile, TableDescription, TableEntry, TableKind, TableRef,
 };
 pub use crate::edit::{
     Landing, PathPart, SpecEdit, ValidatedSpec, apply_edits, apply_yaml_edits, create_spec,
