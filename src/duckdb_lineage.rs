@@ -1255,7 +1255,14 @@ fn explain(w: &mut Words) -> Option<Frame> {
     if w.is(0, "(") {
         let from = w.at + 1;
         w.group();
-        let inside = &w.tokens[from..w.at.saturating_sub(1)];
+        if w.tokens
+            .get(w.at.saturating_sub(1))
+            .is_none_or(|t| t.word != ")")
+            || w.at.saturating_sub(1) < from
+        {
+            return None;
+        }
+        let inside = &w.tokens[from..w.at - 1];
         for item in items(inside) {
             if let Some(first) = item.first()
                 && (first.word.eq_ignore_ascii_case("analyze")
@@ -1314,7 +1321,11 @@ fn copy_options(w: &mut Words) -> Vec<CopyOption> {
         } else if w.is(0, "(") {
             let from = w.at + 1;
             w.group();
-            let inside = &w.tokens[from..w.at.saturating_sub(1)];
+            let end = w.at.saturating_sub(1);
+            if end < from {
+                break;
+            }
+            let inside = &w.tokens[from..end];
             Some(ArgValue::List(
                 items(inside)
                     .into_iter()

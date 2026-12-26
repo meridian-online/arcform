@@ -564,15 +564,7 @@ pub(crate) fn read_protocol_spec(dir: &Path, include_models: bool) -> Result<Pro
                 let mut models = BTreeMap::new();
                 let mut errors = BTreeMap::new();
                 for rel in paths {
-                    let rel_path = Path::new(&rel);
-                    let full = dir.join(rel_path);
-                    if !crate::protocol_files::stays_inside_by_name(rel_path)
-                        || !crate::protocol_files::resolves_inside(dir, &full)?
-                    {
-                        return Err(Error::ManifestValidation(format!(
-                            "SQL path '{rel}' resolves outside the Protocol directory"
-                        )));
-                    }
+                    let full = crate::protocol_files::checked_sql_path(dir, &rel)?;
                     match std::fs::read_to_string(&full) {
                         Ok(content) => {
                             models.insert(rel, content);
@@ -631,15 +623,7 @@ fn hook_reading(
 ) -> Result<StepReading> {
     let (stage, stage_authored) = hook.resolved_stage();
     let (statements, reads, creates, changes) = if let Some(sql_path) = hook.sql.as_deref() {
-        let rel_path = Path::new(sql_path);
-        let full = dir.join(rel_path);
-        if !crate::protocol_files::stays_inside_by_name(rel_path)
-            || !crate::protocol_files::resolves_inside(dir, &full)?
-        {
-            return Err(Error::ManifestValidation(format!(
-                "SQL path '{sql_path}' resolves outside the Protocol directory"
-            )));
-        }
+        let full = crate::protocol_files::checked_sql_path(dir, sql_path)?;
         match std::fs::read_to_string(&full) {
             Ok(sql_content) => {
                 // Lifecycle hooks run on the Protocol's own DuckDB database even when `engine:`

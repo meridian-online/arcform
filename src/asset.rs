@@ -1068,7 +1068,8 @@ fn validate_hook_input_writes(
         let Some(sql_path) = hook.sql.as_deref() else {
             continue;
         };
-        let Ok(sql_content) = std::fs::read_to_string(dir.join(sql_path)) else {
+        let full = crate::protocol_files::checked_sql_path(dir, sql_path)?;
+        let Ok(sql_content) = std::fs::read_to_string(&full) else {
             continue;
         };
         let catalog = connections.get_or_insert_with(|| connection_catalog(manifest));
