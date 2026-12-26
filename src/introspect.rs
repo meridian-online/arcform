@@ -39,7 +39,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 
 use crate::asset_kind::AssetKind;
-use crate::connection::{ByteOffsets, ConnectionAssetTarget, ConnectionCatalog};
+use crate::connection::{ConnectionAssetTarget, ConnectionCatalog, placed_tokens};
 use crate::duckdb_lineage::{self, ArgValue, Relation, TableCall};
 
 /// Assets discovered from parsing a SQL file.
@@ -1041,37 +1041,40 @@ fn cut_statements(sql: &str, dialect: &dyn Dialect) -> Vec<(usize, usize)> {
 
 /// The byte range of each statement of `sql` by sqlparser-rs's tokens in `dialect`: from its
 /// first token that is no space or comment to its `;`, or to the end of the code or comment
-/// `sql` ends with. A byte-order mark at the start is in no statement.
+/// `sql` ends with. One leading byte-order mark is in no statement. MySQL-style version
+/// hints (`/*!40101 … */`) are placed whole through [`placed_tokens`].
 ///
-/// `None` when sqlparser-rs cannot tokenise `sql`, and when `sql` may hold a MySQL version
-/// hint (`/*!40101 … */`): sqlparser-rs reads the SQL inside one, and gives its tokens places
-/// they are not at.
+/// `None` when sqlparser-rs cannot tokenise `sql`, when a version hint cannot be closed and
+/// placed cleanly, or when two statements share one version hint and cannot be split by
+/// bytes.
 fn token_byte_ranges(sql: &str, dialect: &dyn Dialect) -> Option<Vec<(usize, usize)>> {
-    if dialect.supports_multiline_comment_hints() && sql.contains("/*!") {
-        return None;
-    }
     let text = sql.strip_prefix('\u{feff}').unwrap_or(sql);
     let mark = sql.len() - text.len();
-    let tokens = Tokenizer::new(dialect, text)
-        .tokenize_with_location()
-        .ok()?;
-    let offsets = ByteOffsets::new(text);
+    let tokens = placed_tokens(text, dialect).ok()??;
     let mut ranges = Vec::new();
     let mut start = None;
     for token in &tokens {
         match token.token {
-            Token::Whitespace(_) => {}
             Token::SemiColon => {
-                if let Some(start) = start.take() {
-                    ranges.push((start, mark + offsets.of(token.span.end)));
+                if let Some(stmt_start) = start.take() {
+                    ranges.push((stmt_start, mark + token.end));
                 }
             }
-            _ if start.is_none() => start = Some(mark + offsets.of(token.span.start)),
+            _ if start.is_none() => {
+                let stmt_start = mark + token.start;
+                if ranges
+                    .last()
+                    .is_some_and(|&(_, prev_end)| stmt_start < prev_end)
+                {
+                    return None;
+                }
+                start = Some(stmt_start);
+            }
             _ => {}
         }
     }
-    if let Some(start) = start {
-        ranges.push((start, sql.trim_ascii_end().len()));
+    if let Some(stmt_start) = start {
+        ranges.push((stmt_start, sql.trim_ascii_end().len()));
     }
     Some(ranges)
 }
@@ -1128,7 +1131,8 @@ fn sqlparser_step_with_dialect(
     cli_batches: bool,
     naming: Naming,
 ) -> StepSql {
-    if let Ok(read) = sqlparser_read_with_dialect(sql, dialect, naming) {
+    let parse_sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
+    if let Ok(read) = sqlparser_read_with_dialect(parse_sql, dialect, naming) {
         let (statements, is_query): (Vec<_>, Vec<_>) = read.into_iter().unzip();
         let byte_ranges = lexical_ranges(sql, statements.len(), cli_batches, dialect);
         let fallback_ranges = if byte_ranges.iter().any(Option::is_none) {

@@ -247,10 +247,10 @@ fn with_article(kind: &str) -> String {
 /// file that carry it. For a token inside a MySQL-style version hint (`/*! … */`), those
 /// bytes are the whole hint comment, because sqlparser-rs misplaces tokens inside one and
 /// slicing into the comment would send broken SQL.
-struct PlacedToken {
-    token: Token,
-    start: usize,
-    end: usize,
+pub(crate) struct PlacedToken {
+    pub(crate) token: Token,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
 /// The non-whitespace tokens of `sql` in `dialect`, each carrying its `[start, end)` bytes
@@ -259,7 +259,7 @@ struct PlacedToken {
 /// every line, column and byte offset stays aligned with `sql`), and its inner tokens all
 /// take the whole comment's span. Returns `Ok(None)` if a hint comment cannot be closed and
 /// placed cleanly.
-fn placed_tokens(
+pub(crate) fn placed_tokens(
     sql: &str,
     dialect: &dyn Dialect,
 ) -> std::result::Result<Option<Vec<PlacedToken>>, TokenizerError> {
@@ -375,14 +375,14 @@ fn query_start(code: &[PlacedToken]) -> Option<usize> {
 /// 1, starting one after each `\n`, and columns from 1 in characters, a `\r` among them, so
 /// an offset is found by walking its line's characters, never by adding the column to a byte
 /// count.
-pub(crate) struct ByteOffsets<'a> {
+struct ByteOffsets<'a> {
     sql: &'a str,
     /// The byte each line starts at.
     lines: Vec<usize>,
 }
 
 impl<'a> ByteOffsets<'a> {
-    pub(crate) fn new(sql: &'a str) -> Self {
+    fn new(sql: &'a str) -> Self {
         let after_each_newline = sql.match_indices('\n').map(|(at, _)| at + 1);
         Self {
             sql,
@@ -391,7 +391,7 @@ impl<'a> ByteOffsets<'a> {
     }
 
     /// The byte `at` is, or the end of the text for a location past it.
-    pub(crate) fn of(&self, at: Location) -> usize {
+    fn of(&self, at: Location) -> usize {
         let index = |from_one: u64| (from_one as usize).saturating_sub(1);
         let end = self.sql.len();
         let start = self.lines.get(index(at.line)).map_or(end, |start| *start);
