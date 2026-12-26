@@ -1292,6 +1292,30 @@ impl SecretInput {
         })
     }
 
+    /// Build a [`SecretInput`] from an already-parsed JSON object (`{ "ENV_VAR": "value", ... }`),
+    /// such as the `secrets` map carried on the opening line of `arc database serve`.
+    /// Validates every variable name and value type without echoing any secret value in errors.
+    pub(crate) fn from_json_object(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        label: &str,
+    ) -> Result<Self> {
+        let values = parse_secrets_object(obj, label)?;
+        Ok(Self {
+            source: SecretSourceKind::SecretsStdin,
+            values,
+        })
+    }
+
+    /// Every non-empty value held in this input, regardless of key name, for scrubbing
+    /// messages produced before or while opening a connection.
+    pub(crate) fn all_values(&self) -> Vec<String> {
+        self.values
+            .values()
+            .filter(|v| !v.trim().is_empty())
+            .cloned()
+            .collect()
+    }
+
     /// Read a JSON object or dotenv `KEY=VALUE` file from `path`.
     ///
     /// On Unix, verifies both via `symlink_metadata` and via `fstat` on the open descriptor
@@ -1433,6 +1457,13 @@ fn parse_secrets_json(text: &str, label: &str) -> Result<BTreeMap<String, String
             "{label} must be a JSON object mapping environment-variable names to string values"
         )));
     };
+    parse_secrets_object(obj, label)
+}
+
+fn parse_secrets_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    label: &str,
+) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for (key, value) in obj {
         if !is_env_var_name(key) {

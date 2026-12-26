@@ -22,15 +22,15 @@ mod passthrough;
 mod prelude;
 
 pub(crate) use passthrough::{
-    ByteOffsets, extract_passthrough_query, query_writes, render_check_passthrough_expr,
-    render_passthrough_sql,
+    ByteOffsets, extract_passthrough_query, extract_single_select, query_writes,
+    render_check_passthrough_expr, render_passthrough_sql,
 };
 pub use prelude::{
     ConnectionDescriptor, ConnectionPrelude, IMPLICIT_ENGINE_ALIAS, PreludeMode, PreludeOptions,
     PreludeTempFile, RequiredExtension, SkippedConnection, connection_prelude,
 };
+pub(crate) use prelude::{PostgresSession, connection_prelude_within, resolved_step_connection};
 pub(crate) use prelude::{ambient_secret_env_vars, ambient_secret_slot};
-pub(crate) use prelude::{connection_prelude_within, resolved_step_connection};
 
 /// The kind of database a connection reaches, which decides the DuckDB extension that
 /// runs it, the credential slots it takes and the dialect its own SQL is written in.

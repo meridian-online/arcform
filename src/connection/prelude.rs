@@ -337,26 +337,44 @@ pub(crate) fn resolved_step_connection<'a>(
 /// joined to `protocol_dir` without touching the filesystem. Secret values go into
 /// `CREATE TEMP SECRET`, `env_vars` or `temp_files`, never into an `ATTACH` string or a
 /// descriptor, and each is listed in `secret_values`.
+/// Per-session PostgreSQL connection-string settings applied by `arc database`:
+/// `statement_timeout` (so the server stops a slow statement) and `application_name`
+/// (so a browsing session can cancel its running backends via `pg_cancel_backend`).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct PostgresSession<'a> {
+    pub(crate) statement_timeout_ms: Option<u64>,
+    pub(crate) application_name: Option<&'a str>,
+}
+
 pub fn connection_prelude(
     manifest: &Manifest,
     protocol_dir: &Path,
     env: &HashMap<String, String>,
     options: &PreludeOptions,
 ) -> Result<ConnectionPrelude> {
-    connection_prelude_within(manifest, protocol_dir, env, options, None)
+    connection_prelude_within(
+        manifest,
+        protocol_dir,
+        env,
+        options,
+        PostgresSession::default(),
+    )
 }
 
 /// [`connection_prelude`], with each Postgres connection told to stop any one statement
-/// after `statement_timeout_ms`, where that is given: the server's own
+/// after `pg.statement_timeout_ms`, where that is given: the server's own
 /// `statement_timeout`, set through the connection string, so the statement is stopped in
 /// the database and not only abandoned by arc. `arc database` reads under it. DuckDB's
 /// `pg_statement_timeout_millis` setting was tried first and stopped nothing on 2.0.1.
+/// When `pg.application_name` is set, Postgres connections also carry it in their
+/// connection string so a browsing session can cancel its own running backends via
+/// `pg_cancel_backend`.
 pub(crate) fn connection_prelude_within(
     manifest: &Manifest,
     protocol_dir: &Path,
     env: &HashMap<String, String>,
     options: &PreludeOptions,
-    statement_timeout_ms: Option<u64>,
+    pg: PostgresSession<'_>,
 ) -> Result<ConnectionPrelude> {
     let mut out = ConnectionPrelude {
         install_statements: Vec::new(),
@@ -392,15 +410,7 @@ pub(crate) fn connection_prelude_within(
         out.descriptors.push(descriptor(name, &conn, options));
         let attached = match missing {
             Some(reason) => Err(reason),
-            None => attach(
-                name,
-                &conn,
-                protocol_dir,
-                env,
-                options,
-                &out,
-                statement_timeout_ms,
-            ),
+            None => attach(name, &conn, protocol_dir, env, options, &out, pg),
         };
         match attached {
             Ok(attached) => out.absorb(attached),
@@ -600,7 +610,7 @@ fn attach(
     env: &HashMap<String, String>,
     options: &PreludeOptions,
     so_far: &ConnectionPrelude,
-    statement_timeout_ms: Option<u64>,
+    pg: PostgresSession<'_>,
 ) -> std::result::Result<Attached, String> {
     // The connection a top-level `engine:` implies, which reads more from the environment.
     let implicit = name == IMPLICIT_ENGINE_ALIAS;
@@ -707,7 +717,8 @@ fn attach(
                 {
                     pairs.push(("connect_timeout", timeout.clone()));
                 }
-                pairs.extend(statement_timeout(postgres, statement_timeout_ms));
+                pairs.extend(statement_timeout(postgres, pg.statement_timeout_ms));
+                pairs.extend(pg_application_name(postgres, pg.application_name));
                 attach_target = conninfo(&pairs);
             } else {
                 secret.push(format!("TYPE {type_name}"));
@@ -724,7 +735,8 @@ fn attach(
                     let pairs: Vec<(&str, String)> = option_keys
                         .iter()
                         .filter_map(|(key, _)| option(key).map(|v| (*key, v.to_string())))
-                        .chain(statement_timeout(postgres, statement_timeout_ms))
+                        .chain(statement_timeout(postgres, pg.statement_timeout_ms))
+                        .chain(pg_application_name(postgres, pg.application_name))
                         .collect();
                     attach_target = conninfo(&pairs);
                 } else {
@@ -1054,6 +1066,13 @@ fn local_path(protocol_dir: &Path, path: &str, local: bool) -> String {
 fn statement_timeout(postgres: bool, ms: Option<u64>) -> Option<(&'static str, String)> {
     ms.filter(|_| postgres)
         .map(|ms| ("options", format!("-c statement_timeout={ms}")))
+}
+
+/// libpq's `application_name` for a PostgreSQL browsing session, so a second connection
+/// can find and cancel its running backends without affecting any other client.
+fn pg_application_name(postgres: bool, name: Option<&str>) -> Option<(&'static str, String)> {
+    name.filter(|_| postgres)
+        .map(|name| ("application_name", name.to_string()))
 }
 
 /// A `key=value key=value` connection string, each value quoted libpq's way when it is
@@ -2305,7 +2324,10 @@ steps:
                 Path::new(PROTOCOL_DIR),
                 &env(vars),
                 &strict(),
-                ms,
+                PostgresSession {
+                    statement_timeout_ms: ms,
+                    application_name: None,
+                },
             )
             .expect("builds")
         };

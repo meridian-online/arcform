@@ -164,6 +164,66 @@ pub(crate) fn extract_passthrough_query(
     }
 }
 
+/// Read a browsing query in `conn_type`'s own SQL dialect and return the single read-only
+/// `SELECT` (or `WITH ... SELECT`) query, cut verbatim from `sql` without leading/trailing
+/// whitespace, comments or semicolons. Refuses empty text, multiple statements, any DDL or
+/// DML (`CREATE TABLE ... AS`, `DELETE`, `INSERT`, `UPDATE`, `COPY`, etc.), `SELECT ... INTO`,
+/// and data-modifying CTEs.
+pub(crate) fn extract_single_select(
+    sql: &str,
+    conn_type: ConnectionType,
+) -> std::result::Result<String, String> {
+    let dialect = dialect_for_engine(conn_type.dialect_name());
+    let statements = Parser::parse_sql(dialect.as_ref(), sql).map_err(|e| {
+        format!(
+            "query could not be read as {} SQL: {e}",
+            conn_type.canonical_name()
+        )
+    })?;
+    let tokens = Tokenizer::new(dialect.as_ref(), sql)
+        .tokenize_with_location()
+        .map_err(|e| {
+            format!(
+                "query could not be read as {} SQL: {e}",
+                conn_type.canonical_name()
+            )
+        })?;
+    let mut code: Vec<&TokenWithSpan> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF))
+        .skip_while(|t| t.token == Token::SemiColon)
+        .collect();
+    while code.last().is_some_and(|t| t.token == Token::SemiColon) {
+        code.pop();
+    }
+    let statement = match statements.as_slice() {
+        [] => return Err("query holds no SQL statement".to_string()),
+        [one] => one,
+        many => {
+            return Err(format!(
+                "expected one SELECT statement, found {} statements",
+                many.len()
+            ));
+        }
+    };
+    let (Some(first), Some(last)) = (code.first(), code.last()) else {
+        return Err("query holds no SQL statement".to_string());
+    };
+    let end = byte_offset(sql, last.span.end);
+    match statement {
+        Statement::Query(query) => {
+            if let ControlFlow::Break(found) = query.visit(&mut FindWrite) {
+                return Err(format!("query {found}; only a read-only SELECT is allowed"));
+            }
+            Ok(sql[byte_offset(sql, first.span.start)..end].to_string())
+        }
+        other => Err(format!(
+            "query is {} statement; only one SELECT is allowed",
+            with_article(&statement_kind(other))
+        )),
+    }
+}
+
 /// Refuse `query` when it writes anywhere inside it: an `INSERT`, `UPDATE`, `DELETE` or
 /// `MERGE` as its body (`WITH x AS (...) DELETE FROM t` parses as a query), the same in
 /// any CTE or subquery at any depth (`WITH d AS (DELETE ... RETURNING *) SELECT ...`), or
