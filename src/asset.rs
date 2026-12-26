@@ -253,6 +253,111 @@ fn tables_on(alias: &str, assets: &introspect::SqlAssets) -> BTreeSet<String> {
 }
 
 impl AssetGraph {
+    /// Return a clone of this graph with local file-backed connections discovered through
+    /// connection planning added to each consumer step's `reads`.
+    pub(crate) fn with_local_connection_reads(
+        &self,
+        manifest: &Manifest,
+        step_needs: &HashMap<String, crate::connection::Needs>,
+    ) -> Self {
+        let mut graph = AssetGraph {
+            steps: self.steps.clone(),
+            step_order: self.step_order.clone(),
+            warnings: self.warnings.clone(),
+            unreadable: self.unreadable.clone(),
+            passthrough_refusals: self.passthrough_refusals.clone(),
+        };
+        graph.record_local_connection_reads(manifest, step_needs);
+        graph
+    }
+
+    /// Return a clone of this graph with connection reads for `step_name` updated to match
+    /// its runtime `needs` (adding newly needed local database files and dropping stale
+    /// connection reads from a rewritten SQL file unless explicitly declared in `depends_on:`).
+    pub(crate) fn with_step_local_connection_reads(
+        &self,
+        manifest: &Manifest,
+        step_name: &str,
+        needs: &crate::connection::Needs,
+    ) -> Self {
+        let single = HashMap::from([(step_name.to_string(), needs.clone())]);
+        let mut graph = self.with_local_connection_reads(manifest, &single);
+        if let Some(step_assets) = graph.steps.get_mut(step_name) {
+            let declared_depends: BTreeSet<String> = manifest
+                .top_level_steps()
+                .iter()
+                .find(|s| s.name == step_name)
+                .into_iter()
+                .flat_map(|s| s.depends_on.iter())
+                .map(|d| crate::manifest::normalize_declared_path(d).to_lowercase())
+                .collect();
+            let mut used_local_files: BTreeSet<String> = BTreeSet::new();
+            let mut unused = Vec::new();
+            for (alias, target) in connection_catalog(manifest) {
+                if needs.includes(&alias) {
+                    if let ConnectionAssetTarget::LocalFile(path) = target {
+                        used_local_files
+                            .insert(crate::manifest::normalize_declared_path(&path).to_lowercase());
+                    }
+                } else {
+                    unused.push((alias, target));
+                }
+            }
+            step_assets.reads.retain(|name| {
+                let norm_name = crate::manifest::normalize_declared_path(name).to_lowercase();
+                declared_depends.contains(&norm_name)
+                    || used_local_files.contains(&norm_name)
+                    || !unused.iter().any(|(alias, target)| {
+                        name.strip_prefix(alias.as_str())
+                            .is_some_and(|rest| rest.starts_with('.') || rest.starts_with(':'))
+                            || matches!(target, ConnectionAssetTarget::LocalFile(path)
+                                if crate::manifest::normalize_declared_path(path).to_lowercase()
+                                    == norm_name)
+                    })
+            });
+        }
+        graph
+    }
+
+    /// Add local file-backed connections discovered through connection planning (for example
+    /// via a stored view or macro) to each step's `reads` so artifact hashing, upstream
+    /// input tracking, and downstream staleness treat them identically to direct table reads.
+    /// Steps that already produce the database file are skipped so write-only steps do not
+    /// gain spurious read edges.
+    pub(crate) fn record_local_connection_reads(
+        &mut self,
+        manifest: &Manifest,
+        step_needs: &HashMap<String, crate::connection::Needs>,
+    ) {
+        let catalog = connection_catalog(manifest);
+        let local_files: Vec<(&str, &str)> = catalog
+            .iter()
+            .filter_map(|(alias, target)| match target {
+                ConnectionAssetTarget::LocalFile(path) => Some((alias.as_str(), path.as_str())),
+                ConnectionAssetTarget::Remote => None,
+            })
+            .collect();
+        if local_files.is_empty() {
+            return;
+        }
+        for (step_name, needs) in step_needs {
+            let Some(step_assets) = self.steps.get_mut(step_name) else {
+                continue;
+            };
+            for &(alias, path) in &local_files {
+                if needs.includes(alias) && !step_assets.produces.contains(&path.to_lowercase()) {
+                    StepAssets::record(
+                        &mut step_assets.reads,
+                        &mut step_assets.declared_case,
+                        &mut step_assets.declared_kind,
+                        path,
+                        AssetKind::File,
+                    );
+                }
+            }
+        }
+    }
+
     /// Build the asset graph from a manifest.
     ///
     /// For each step:

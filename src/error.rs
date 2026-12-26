@@ -257,6 +257,20 @@ pub enum Error {
         refusals: Vec<String>,
     },
 
+    // A step's or hook's SQL file, read again just before it ran, names an internal
+    // `__arc_conn_` connection secret outside `snowflake_query(...)`: refused before
+    // execution just as `ExtensionRefusedBeforeItRan` is. `step` is `None` for a hook.
+    #[error(
+        "{place} was refused and did not run: its SQL file, read again just before it ran, \
+         names an internal connection secret:\n{}",
+        indented(refusals)
+    )]
+    ConnectionSecretRefusedBeforeItRan {
+        place: String,
+        step: Option<String>,
+        refusals: Vec<String>,
+    },
+
     // The DuckDB the steps run on gave no tokens for a step's or hook's SQL file, or tokens
     // arc cannot read, before the run or just before the step or hook ran. The refusals read
     // a file from those tokens alone, so the file is refused rather than read some other
@@ -697,6 +711,7 @@ impl Error {
             | Error::PipelineTimeout { .. }
             | Error::ExtensionChanged { .. }
             | Error::ExtensionRefusedBeforeItRan { .. }
+            | Error::ConnectionSecretRefusedBeforeItRan { .. }
             | Error::ExtensionPinRefusedBeforeItRan { .. }
             | Error::SqlNotRead { .. }
             | Error::NoTokenizer { .. }
@@ -714,6 +729,7 @@ impl Error {
         matches!(
             self,
             Error::ExtensionRefusedBeforeItRan { .. }
+                | Error::ConnectionSecretRefusedBeforeItRan { .. }
                 | Error::ExtensionPinRefusedBeforeItRan { .. }
                 | Error::SqlNotRead { .. }
         )
@@ -917,6 +933,12 @@ impl Error {
                 "A step or hook may install a vetted extension from its listed repository (FROM community, or FROM query_farm with pinned public keys). The list, and what this check does not read, are at {}",
                 crate::engine::VETTED_EXTENSIONS_DOC
             )),
+            Error::ConnectionSecretRefusedBeforeItRan {
+                place, refusals, ..
+            } => Diagnostic::new(format!(
+                "{place} was refused and did not run: its SQL file, read again just before it ran, names an internal connection secret"
+            ))
+            .with_causes(refusals.iter().cloned()),
             Error::ExtensionPinRefusedBeforeItRan {
                 place, refusals, ..
             } => Diagnostic::new(format!(
@@ -1626,6 +1648,11 @@ mod exit_code_tests {
                 place: "step 's'".into(),
                 step: Some("s".into()),
                 refusals: vec!["anofox_forecast".into()],
+            },
+            Error::ConnectionSecretRefusedBeforeItRan {
+                place: "hook on_success 'h'".into(),
+                step: None,
+                refusals: vec!["__arc_conn_down".into()],
             },
             Error::SqlNotRead {
                 place: "step 's'".into(),
