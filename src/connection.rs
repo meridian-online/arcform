@@ -24,7 +24,7 @@ mod prelude;
 
 pub(crate) use needs::{Definitions, Needs, all_connection_names, needed, prelude_for, step_needs};
 pub(crate) use passthrough::{
-    ByteOffsets, extract_passthrough_query, query_writes, render_check_passthrough_expr,
+    extract_passthrough_query, placed_tokens, query_writes, render_check_passthrough_expr,
     render_passthrough_sql,
 };
 pub use prelude::{

@@ -11,9 +11,10 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{Query, SetExpr, Statement, Visit, Visitor};
+use sqlparser::dialect::Dialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
 
 use super::ConnectionType;
 use crate::error::{Error, Result};
@@ -58,6 +59,7 @@ pub(crate) fn extract_passthrough_query(
     step_name: &str,
     conn_type: ConnectionType,
 ) -> Result<PassthroughQuery> {
+    let sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
     let dialect = dialect_for_engine(conn_type.passthrough_dialect());
     let unreadable = |e: &dyn std::fmt::Display| {
         refuse(
@@ -69,19 +71,6 @@ pub(crate) fn extract_passthrough_query(
         )
     };
     let statements = Parser::parse_sql(dialect.as_ref(), sql).map_err(|e| unreadable(&e))?;
-    let tokens = Tokenizer::new(dialect.as_ref(), sql)
-        .tokenize_with_location()
-        .map_err(|e| unreadable(&e))?;
-    // The statement's own tokens: no whitespace or comments, and no `;` before or after it.
-    let mut code: Vec<&TokenWithSpan> = tokens
-        .iter()
-        .filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF))
-        .skip_while(|t| t.token == Token::SemiColon)
-        .collect();
-    while code.last().is_some_and(|t| t.token == Token::SemiColon) {
-        code.pop();
-    }
-
     let statement = match statements.as_slice() {
         [] => return Err(refuse(step_name, "holds no statement")),
         [one] => one,
@@ -92,17 +81,44 @@ pub(crate) fn extract_passthrough_query(
             ));
         }
     };
-    let (Some(first), Some(last)) = (code.first(), code.last()) else {
-        return Err(refuse(step_name, "holds no statement"));
+    let placed = placed_tokens(sql, dialect.as_ref());
+    let cut_matches = |slice: &str, expected: &Query| {
+        matches!(
+            Parser::parse_sql(dialect.as_ref(), slice).as_deref(),
+            Ok([Statement::Query(cut)]) if cut.to_string() == expected.to_string()
+        )
     };
-    let end = byte_offset(sql, last.span.end);
 
     match statement {
         Statement::Query(query) => {
             refuse_writes(step_name, query)?;
+            let Some(all_code) = placed.as_deref() else {
+                return Err(refuse(
+                    step_name,
+                    "holds a query whose ends arc could not place in the file",
+                ));
+            };
+            let (code, leading_semi_end, trailing_semi_start) = trim_semicolons(all_code);
+            let (Some(first), Some(last)) = (code.first(), code.last()) else {
+                return Err(refuse(step_name, "holds no statement"));
+            };
+            let start = first.start;
+            let end = last.end;
+            let ends_clear = leading_semi_end.is_none_or(|semi| semi <= start)
+                && trailing_semi_start.is_none_or(|semi| end <= semi);
+            let slice = ends_clear
+                .then(|| sql.get(start..end))
+                .flatten()
+                .filter(|slice| cut_matches(slice, query));
+            let Some(slice) = slice else {
+                return Err(refuse(
+                    step_name,
+                    "holds a query whose ends arc could not place in the file",
+                ));
+            };
             Ok(PassthroughQuery {
                 target_table: step_name.to_string(),
-                remote_sql: sql[byte_offset(sql, first.span.start)..end].to_string(),
+                remote_sql: slice.to_string(),
             })
         }
         Statement::CreateTable(ct) => {
@@ -137,16 +153,17 @@ pub(crate) fn extract_passthrough_query(
                     "is a CREATE TABLE ... AS whose table name arc cannot read",
                 ));
             };
-            let start = query_start(sql, &code).filter(|&start| {
-                // The cut must read back as the very query the parser found.
-                Parser::parse_sql(dialect.as_ref(), &sql[start..end])
-                    .ok()
-                    .is_some_and(|parsed| match parsed.as_slice() {
-                        [Statement::Query(cut)] => cut.to_string() == query.to_string(),
-                        _ => false,
-                    })
+            let slice = placed.as_deref().and_then(|all_code| {
+                let (code, _, trailing_semi_start) = trim_semicolons(all_code);
+                let end = code.last()?.end;
+                if trailing_semi_start.is_some_and(|semi| end > semi) {
+                    return None;
+                }
+                let start = query_start(code)?;
+                sql.get(start..end)
+                    .filter(|slice| cut_matches(slice, query))
             });
-            let Some(start) = start else {
+            let Some(slice) = slice else {
                 return Err(refuse(
                     step_name,
                     "is a CREATE TABLE ... AS whose query arc could not find in the file",
@@ -154,7 +171,7 @@ pub(crate) fn extract_passthrough_query(
             };
             Ok(PassthroughQuery {
                 target_table: target.value.clone(),
-                remote_sql: sql[start..end].to_string(),
+                remote_sql: slice.to_string(),
             })
         }
         other => Err(refuse(
@@ -224,10 +241,105 @@ fn with_article(kind: &str) -> String {
     format!("{article} {kind}")
 }
 
+/// One non-whitespace token of a passthrough file and the `[start, end)` bytes in the
+/// file that carry it. For a token inside a MySQL-style version hint (`/*! … */`), those
+/// bytes are the whole hint comment, because sqlparser-rs misplaces tokens inside one and
+/// slicing into the comment would send broken SQL.
+pub(crate) struct PlacedToken {
+    pub(crate) token: Token,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+/// The non-whitespace tokens of `sql` in `dialect`, each carrying its `[start, end)` bytes
+/// in `sql`. When `dialect` expands `/*! … */` version hints and `sql` may hold one, each
+/// hint comment is located whole by masking `/*!` to `/* ` (the same three ASCII bytes, so
+/// every line, column and byte offset stays aligned with `sql`), and its inner tokens all
+/// take the whole comment's span. Returns `None` if `sql` cannot be tokenised or a hint
+/// comment cannot be closed and placed cleanly.
+pub(crate) fn placed_tokens(sql: &str, dialect: &dyn Dialect) -> Option<Vec<PlacedToken>> {
+    let offsets = ByteOffsets::new(sql);
+    if !dialect.supports_multiline_comment_hints() || !sql.contains("/*!") {
+        let tokens = Tokenizer::new(dialect, sql).tokenize_with_location().ok()?;
+        return Some(
+            tokens
+                .into_iter()
+                .filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF))
+                .map(|t| PlacedToken {
+                    token: t.token,
+                    start: offsets.of(t.span.start),
+                    end: offsets.of(t.span.end),
+                })
+                .collect(),
+        );
+    }
+
+    let masked = sql.replace("/*!", "/* ");
+    let tokens = Tokenizer::new(dialect, &masked)
+        .tokenize_with_location()
+        .ok()?;
+    let mut placed = Vec::with_capacity(tokens.len());
+    for t in tokens {
+        match t.token {
+            Token::Whitespace(Whitespace::MultiLineComment(_)) => {
+                let c_start = offsets.of(t.span.start);
+                let c_end = offsets.of(t.span.end);
+                let Some(comment) = sql
+                    .get(c_start..c_end)
+                    .and_then(|raw| raw.strip_prefix("/*!"))
+                    .and_then(|rest| rest.strip_suffix("*/"))
+                else {
+                    continue;
+                };
+                let hint_content = comment.trim_start_matches(|c: char| c.is_ascii_digit());
+                // sqlparser-rs's hint expander does not recursively expand nested `/*!`
+                // comments; mask any nested opener so the inner tokens match its parse.
+                let inner_masked = hint_content.replace("/*!", "/* ");
+                for inner in Tokenizer::new(dialect, &inner_masked).tokenize().ok()? {
+                    if !matches!(inner, Token::Whitespace(_) | Token::EOF) {
+                        placed.push(PlacedToken {
+                            token: inner,
+                            start: c_start,
+                            end: c_end,
+                        });
+                    }
+                }
+            }
+            Token::Whitespace(_) | Token::EOF => {}
+            token => placed.push(PlacedToken {
+                token,
+                start: offsets.of(t.span.start),
+                end: offsets.of(t.span.end),
+            }),
+        }
+    }
+    Some(placed)
+}
+
+/// Drops leading and trailing `;` tokens from `code`, returning the inner slice along with
+/// the end byte of the last dropped leading `;` and the start byte of the first dropped
+/// trailing `;`, so callers can refuse a cut that would share a hint comment with one.
+fn trim_semicolons(code: &[PlacedToken]) -> (&[PlacedToken], Option<usize>, Option<usize>) {
+    let mut start = 0;
+    let mut leading_semi_end = None;
+    while code.get(start).is_some_and(|t| t.token == Token::SemiColon) {
+        leading_semi_end = Some(code[start].end);
+        start += 1;
+    }
+    let mut end = code.len();
+    let mut trailing_semi_start = None;
+    while end > start && code[end - 1].token == Token::SemiColon {
+        trailing_semi_start = Some(code[end - 1].start);
+        end -= 1;
+    }
+    (&code[start..end], leading_semi_end, trailing_semi_start)
+}
+
 /// The byte offset in `sql` where the query of a `CREATE TABLE ... AS <query>` starts: the
 /// first token after the first unquoted `AS` outside any parentheses, which is the one
-/// before the query whatever column list or options precede it.
-fn query_start(sql: &str, code: &[&TokenWithSpan]) -> Option<usize> {
+/// before the query whatever column list or options precede it. Returns `None` when `AS`
+/// and the token after it share a hint comment and cannot be split.
+fn query_start(code: &[PlacedToken]) -> Option<usize> {
     let mut depth = 0usize;
     for (i, t) in code.iter().enumerate() {
         match &t.token {
@@ -236,7 +348,8 @@ fn query_start(sql: &str, code: &[&TokenWithSpan]) -> Option<usize> {
             Token::Word(w) if depth == 0 && w.quote_style.is_none() && w.keyword == Keyword::AS => {
                 return code
                     .get(i + 1)
-                    .map(|next| byte_offset(sql, next.span.start));
+                    .filter(|next| next.start >= t.end)
+                    .map(|next| next.start);
             }
             _ => {}
         }
@@ -244,23 +357,18 @@ fn query_start(sql: &str, code: &[&TokenWithSpan]) -> Option<usize> {
     None
 }
 
-/// The byte offset in `sql` of a tokenizer location, for one location alone.
-fn byte_offset(sql: &str, at: Location) -> usize {
-    ByteOffsets::new(sql).of(at)
-}
-
 /// Where the tokenizer's locations are in a text, in bytes. The tokenizer counts lines from
 /// 1, starting one after each `\n`, and columns from 1 in characters, a `\r` among them, so
 /// an offset is found by walking its line's characters, never by adding the column to a byte
 /// count.
-pub(crate) struct ByteOffsets<'a> {
+struct ByteOffsets<'a> {
     sql: &'a str,
     /// The byte each line starts at.
     lines: Vec<usize>,
 }
 
 impl<'a> ByteOffsets<'a> {
-    pub(crate) fn new(sql: &'a str) -> Self {
+    fn new(sql: &'a str) -> Self {
         let after_each_newline = sql.match_indices('\n').map(|(at, _)| at + 1);
         Self {
             sql,
@@ -269,7 +377,7 @@ impl<'a> ByteOffsets<'a> {
     }
 
     /// The byte `at` is, or the end of the text for a location past it.
-    pub(crate) fn of(&self, at: Location) -> usize {
+    fn of(&self, at: Location) -> usize {
         let index = |from_one: u64| (from_one as usize).saturating_sub(1);
         let end = self.sql.len();
         let start = self.lines.get(index(at.line)).map_or(end, |start| *start);
@@ -925,5 +1033,158 @@ mod tests {
         assert_eq!(query.remote_sql, "SELECT id FROM orders\nWHERE id > 0");
         let sql = render_passthrough_sql("crm", ConnectionType::Sqlite, &query, Some("t")).unwrap();
         assert!(sql.ends_with("WHERE id > 0; USE \"t\";"), "{sql}");
+    }
+
+    #[test]
+    fn passthrough_keeps_mysql_version_hints_whole() {
+        for (sql, expected) in [
+            (
+                "SELECT id FROM orders /*! LIMIT 10 */",
+                "SELECT id FROM orders /*! LIMIT 10 */",
+            ),
+            (
+                "SELECT id FROM orders /*!50000 LIMIT 10 */; -- note\n",
+                "SELECT id FROM orders /*!50000 LIMIT 10 */",
+            ),
+            (
+                "SELECT id FROM orders /*! LIMIT 10 */ /* note */",
+                "SELECT id FROM orders /*! LIMIT 10 */",
+            ),
+            (
+                "/*! SELECT */ id FROM orders",
+                "/*! SELECT */ id FROM orders",
+            ),
+            (
+                "/*!50000 SELECT */ id FROM orders",
+                "/*!50000 SELECT */ id FROM orders",
+            ),
+            (
+                "/*!50000 SELECT id FROM orders */",
+                "/*!50000 SELECT id FROM orders */",
+            ),
+            (
+                "-- note\n/*!50000 SELECT */ id FROM orders /*!50000 LIMIT 10 */;",
+                "/*!50000 SELECT */ id FROM orders /*!50000 LIMIT 10 */",
+            ),
+            (
+                "-- café ☕\r\n/*!50000 SELECT */ '/*!' AS s, 'ñ☕' FROM orders /*! LIMIT 10 */;\r\n",
+                "/*!50000 SELECT */ '/*!' AS s, 'ñ☕' FROM orders /*! LIMIT 10 */",
+            ),
+            (
+                "/*!40101 */ SELECT id FROM orders /*!40101 */",
+                "SELECT id FROM orders",
+            ),
+            ("SELECT id FROM orders /*! ; */", "SELECT id FROM orders"),
+            ("/*! ; */ SELECT id FROM orders", "SELECT id FROM orders"),
+        ] {
+            let query = extract(sql, ConnectionType::Mysql);
+            assert_eq!(query.target_table, "recent_orders", "{sql:?}");
+            assert_eq!(query.remote_sql, expected, "{sql:?}");
+        }
+
+        // CTAS with version hints at the start, end, or around AS.
+        for (sql, expected) in [
+            (
+                "CREATE TABLE t AS SELECT id FROM orders /*! LIMIT 10 */",
+                "SELECT id FROM orders /*! LIMIT 10 */",
+            ),
+            (
+                "CREATE TABLE t AS /*!50000 SELECT id FROM orders */",
+                "/*!50000 SELECT id FROM orders */",
+            ),
+            (
+                "CREATE TABLE t AS/*!50000 SELECT id FROM orders */",
+                "/*!50000 SELECT id FROM orders */",
+            ),
+            (
+                "CREATE TABLE t /*!50000 AS */ SELECT id FROM orders",
+                "SELECT id FROM orders",
+            ),
+        ] {
+            let query = extract(sql, ConnectionType::Mysql);
+            assert_eq!(query.target_table, "t", "{sql:?}");
+            assert_eq!(query.remote_sql, expected, "{sql:?}");
+        }
+
+        // Athena uses the generic dialect, which also expands `/*! ... */` hints but does
+        // not recursively expand a nested `/*! ... */` inside one.
+        let athena = extract(
+            "SELECT id FROM orders /*! LIMIT 10 */",
+            ConnectionType::Athena,
+        );
+        assert_eq!(athena.remote_sql, "SELECT id FROM orders /*! LIMIT 10 */");
+        let athena_nested = extract(
+            "SELECT id FROM orders /*! /*! LIMIT 10 */ */",
+            ConnectionType::Athena,
+        );
+        assert_eq!(athena_nested.remote_sql, "SELECT id FROM orders");
+
+        // Tokenisation errors in either path (plain, masked outer, or inner hint body)
+        // return None from placed_tokens rather than an empty token list.
+        let pg_dialect = dialect_for_engine("postgres");
+        let mysql_dialect = dialect_for_engine("mysql");
+        assert!(placed_tokens("SELECT 'a", pg_dialect.as_ref()).is_none());
+        assert!(
+            placed_tokens(
+                "SELECT 1 /*! LIMIT 10 */; SELECT 'a",
+                mysql_dialect.as_ref()
+            )
+            .is_none()
+        );
+        assert!(placed_tokens("SELECT 1 /*! 'unclosed */", mysql_dialect.as_ref()).is_none());
+
+        // On PostgreSQL, `/*! ... */` is an ordinary block comment, not a hint.
+        let pg = extract(
+            "SELECT id FROM orders /*! LIMIT 10 */",
+            ConnectionType::Postgres,
+        );
+        assert_eq!(pg.remote_sql, "SELECT id FROM orders");
+
+        // Hints whose cut would split a comment or leave a boundary semicolon inside it are
+        // refused with a clear message instead of sending mangled SQL.
+        for sql in [
+            "CREATE TABLE t /*! AS SELECT id FROM orders */",
+            "SELECT id FROM orders /*! LIMIT 10; */",
+            "/*! ; SELECT id FROM orders */",
+            "CREATE TABLE t AS SELECT id FROM orders /*! LIMIT 10; */",
+        ] {
+            let message = refusal(sql, ConnectionType::Mysql);
+            assert!(
+                message.contains("step 'recent_orders'")
+                    && (message.contains("could not place") || message.contains("could not find")),
+                "{sql:?}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn passthrough_strips_one_leading_utf8_bom() {
+        for kind in [ConnectionType::Mysql, ConnectionType::Postgres] {
+            let query = extract("\u{feff}SELECT id FROM orders;", kind);
+            assert_eq!(query.target_table, "recent_orders", "{kind:?}");
+            assert_eq!(query.remote_sql, "SELECT id FROM orders", "{kind:?}");
+        }
+
+        let ctas = extract(
+            "\u{feff}-- pull\nCREATE TABLE t AS SELECT id FROM orders;",
+            ConnectionType::Mysql,
+        );
+        assert_eq!(ctas.target_table, "t");
+        assert_eq!(ctas.remote_sql, "SELECT id FROM orders");
+
+        let hint = extract(
+            "\u{feff}SELECT id FROM orders /*! LIMIT 10 */",
+            ConnectionType::Mysql,
+        );
+        assert_eq!(hint.remote_sql, "SELECT id FROM orders /*! LIMIT 10 */");
+
+        assert!(refusal("\u{feff}", ConnectionType::Mysql).contains("holds no statement"));
+        assert!(
+            refusal(
+                "\u{feff}\u{feff}SELECT id FROM orders",
+                ConnectionType::Mysql
+            )
+            .contains("could not be read")
+        );
     }
 }

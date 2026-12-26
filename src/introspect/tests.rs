@@ -2174,9 +2174,19 @@ fn byte_ranges_follow_the_engine_the_sql_is_for() {
     for engine in ["postgres", "mysql"] {
         assert_eq!(texts(engine, marked), ["SELECT 1;", "SELECT 'é'"]);
     }
-    // sqlparser-rs misplaces the tokens inside a version hint, so its file is cut by bytes.
+    // A MySQL version hint is placed whole, matching the statements sqlparser-rs reads.
     let hint = "/*!40101 SET NAMES utf8 */; SELECT 1";
-    assert_eq!(texts("mysql", hint), ["SELECT 1"]);
+    assert_eq!(
+        texts("mysql", hint),
+        ["/*!40101 SET NAMES utf8 */;", "SELECT 1"]
+    );
+    // Adjacent statements with no space after `;` still place cleanly.
+    assert_eq!(
+        token_byte_ranges("SELECT 1;SELECT 2", &MySqlDialect {}),
+        Some(vec![(0, 9), (9, 17)])
+    );
+    // Two statements inside one hint cannot be split by bytes, so token_byte_ranges returns None.
+    assert!(token_byte_ranges("/*! SELECT 1; SELECT 2 */", &MySqlDialect {}).is_none());
     // Only DuckDB reads U+200B as a space, so another engine's name keeps it.
     let name = "SELECT * FROM orders\u{200b}";
     assert_eq!(texts("postgres", name), [name]);
@@ -2184,6 +2194,10 @@ fn byte_ranges_follow_the_engine_the_sql_is_for() {
     assert_eq!(
         texts("postgres", "SELECT 1; SELECT 'a"),
         ["SELECT 1;", "SELECT 'a"]
+    );
+    assert_eq!(
+        texts("mysql", "SELECT 1 /*! LIMIT 10 */; SELECT 'a"),
+        ["SELECT 1 /*! LIMIT 10 */;", "SELECT 'a"]
     );
 }
 
@@ -3028,6 +3042,62 @@ fn a_query_on_a_connection_is_placed_after_a_comment_holding_an_opener() {
         assert_eq!(step.is_query, [true], "{engine}");
         assert!(step.unread.is_empty(), "{engine}");
     }
+}
+
+// A MySQL query opening in a version hint, with or without a leading UTF-8 BOM, keeps its
+// whole range, its landed table and its remote table read. A double BOM stays unread, and
+// PostgreSQL still treats `/*! ... */` as an ordinary block comment.
+#[test]
+fn a_mysql_query_with_version_hint_and_bom_keeps_lineage_and_byte_range() {
+    for (sql, start) in [
+        ("/*!50000 SELECT id FROM orders */", 0),
+        ("/*! SELECT */ id FROM orders", 0),
+        ("\u{feff}/*!50000 SELECT id FROM orders */", 3),
+        ("\u{feff}/*! SELECT */ id FROM orders", 3),
+    ] {
+        let step = read_sql_on_connection(
+            sql,
+            "mysql",
+            "shop",
+            &ConnectionAssetTarget::Remote,
+            Some("recent_orders"),
+        );
+        assert_eq!(step.statements.len(), 1, "{sql:?}");
+        assert_eq!(step.byte_ranges, [Some((start, sql.len()))], "{sql:?}");
+        assert_eq!(step.is_query, [true], "{sql:?}");
+        assert!(step.unread.is_empty(), "{sql:?}");
+        let merged = step.merged();
+        assert_eq!(merged.creates, set(&["recent_orders"]), "{sql:?}");
+        assert_eq!(merged.inputs, set(&["shop.orders"]), "{sql:?}");
+        assert_eq!(
+            merged.kinds.get("shop.orders"),
+            Some(&AssetKind::Remote),
+            "{sql:?}"
+        );
+    }
+
+    // A second leading BOM is not stripped.
+    let double_bom = read_sql_on_connection(
+        "\u{feff}\u{feff}SELECT id FROM orders",
+        "mysql",
+        "shop",
+        &ConnectionAssetTarget::Remote,
+        Some("recent_orders"),
+    );
+    assert_eq!(double_bom.unread.len(), 1);
+    assert_eq!(double_bom.read_by, [ReadBy::Nothing]);
+
+    // On PostgreSQL, `/*! ... */` is an ordinary block comment, not an executable hint.
+    let pg_sql = "/*! note */ SELECT id FROM orders";
+    let pg = read_sql_on_connection(
+        pg_sql,
+        "postgres",
+        "app_db",
+        &ConnectionAssetTarget::Remote,
+        None,
+    );
+    assert_eq!(pg.byte_ranges, [Some((12, pg_sql.len()))]);
+    assert_eq!(pg.is_query, [true]);
 }
 
 // A passthrough function's connection is named by its position: the first argument,

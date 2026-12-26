@@ -2674,6 +2674,42 @@ steps:
         );
     }
 
+    // A MySQL passthrough step whose file combines a leading UTF-8 BOM and an opening
+    // version hint still lands its table and records its remote table read.
+    #[test]
+    fn mysql_passthrough_step_with_bom_and_version_hint_keeps_lineage() {
+        let yaml = "name: orders_pipeline\nconnections:\n  shop:\n    type: mysql\n    host: db.internal\n\
+                    steps:\n  \
+                    - name: whole_hint\n    sql: whole.sql\n    connection: shop\n  \
+                    - name: open_hint\n    sql: open.sql\n    connection: shop\n";
+        let (_dir, _, built) = introspect::test_reading::with(
+            |_| panic!("a passthrough step must not be read by DuckDB"),
+            || {
+                built_graph(
+                    yaml,
+                    &[
+                        ("whole.sql", "\u{feff}/*!50000 SELECT id FROM orders */"),
+                        ("open.sql", "\u{feff}/*! SELECT */ id FROM orders"),
+                    ],
+                )
+            },
+        );
+        assert!(built.graph.passthrough_refusals.is_empty());
+        assert!(built.graph.warnings.is_empty());
+        for step in ["whole_hint", "open_hint"] {
+            let assets = &built.graph.steps[step];
+            assert_eq!(assets.produces, names(&[step]), "{step}");
+            assert_eq!(assets.reads, names(&["shop.orders"]), "{step}");
+            assert_eq!(
+                assets.declared_kind.get("shop.orders"),
+                Some(&AssetKind::Remote),
+                "{step}"
+            );
+            assert_eq!(built.sql_steps[step].statements.len(), 1, "{step}");
+            assert!(built.sql_steps[step].unread.is_empty(), "{step}");
+        }
+    }
+
     // A step on a connection whose SQL is not one query arc can send there is refused by
     // name when the graph is built, not graphed as reading nothing.
     #[test]
