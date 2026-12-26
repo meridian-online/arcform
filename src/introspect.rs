@@ -1011,11 +1011,13 @@ fn duckdb_step_named(reading: &duckdb_lineage::StepReading, naming: Naming) -> S
     for (n, statement) in reading.statements.iter().enumerate() {
         let mut assets = duckdb_statement_named(statement, naming);
         let mut read_by = ReadBy::DuckDb;
-        // A statement-level `PIVOT` returns rows, so it is a query here too.
-        let mut is_query = matches!(
-            statement.form,
-            duckdb_lineage::Form::Query | duckdb_lineage::Form::Pivot
-        );
+        // A statement-level `PIVOT` returns rows, so it is a query here too. `EXPLAIN`
+        // (with or without `ANALYZE`) cannot be wrapped inside `CREATE TEMP TABLE … AS`.
+        let mut is_query = !statement.explained
+            && matches!(
+                statement.form,
+                duckdb_lineage::Form::Query | duckdb_lineage::Form::Pivot
+            );
         if matches!(
             statement.form,
             duckdb_lineage::Form::Unread(_) | duckdb_lineage::Form::NotParsed(_)
@@ -1269,7 +1271,8 @@ fn sqlparser_read_with_dialect(
     for stmt in &statements {
         let mut assets = SqlAssets::default();
         extract_from_statement(stmt, &mut assets, naming);
-        let is_query = assets.form == StatementForm::Query;
+        let is_query = matches!(stmt, sqlparser::ast::Statement::Query(_))
+            && assets.form == StatementForm::Query;
         per_statement.push((assets, is_query));
     }
     Ok(per_statement)

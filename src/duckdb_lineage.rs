@@ -176,6 +176,8 @@ pub(crate) struct Statement {
     pub(crate) with: Vec<String>,
     /// The options of a `COPY … TO`, in order. Empty for any other statement.
     pub(crate) options: Vec<CopyOption>,
+    /// Whether this statement was wrapped in `EXPLAIN [ANALYZE]`.
+    pub(crate) explained: bool,
     /// Whether this statement is a `CREATE` (other than `CREATE INDEX`).
     pub(crate) is_create: bool,
     /// Whether this `CREATE` statement carried `OR REPLACE`.
@@ -487,6 +489,7 @@ struct Frame {
     /// Whether the frame's `WITH` clause carried `RECURSIVE`.
     recursive: bool,
     options: Vec<CopyOption>,
+    explained: bool,
     is_create: bool,
     or_replace: bool,
     session_only: bool,
@@ -588,6 +591,7 @@ impl Frame {
             with: Vec::new(),
             recursive: false,
             options: Vec::new(),
+            explained: false,
             is_create: false,
             or_replace: false,
             session_only: false,
@@ -1273,11 +1277,15 @@ fn explain(w: &mut Words) -> Option<Frame> {
         analyze = true;
     }
     if !analyze {
-        return Some(Frame::session());
+        return Some(Frame {
+            explained: true,
+            ..Frame::session()
+        });
     }
     w.word(0)?;
     let inner_at = w.at;
-    if let Some(inner) = frame_from(w) {
+    if let Some(mut inner) = frame_from(w) {
+        inner.explained = true;
         return Some(inner);
     }
     w.at = inner_at;
@@ -1286,6 +1294,7 @@ fn explain(w: &mut Words) -> Option<Frame> {
         .unwrap_or_else(|| w.rest().to_string());
     Some(Frame {
         queries: vec![query],
+        explained: true,
         session_only: true,
         ..Frame::empty(Form::Query)
     })
@@ -1732,6 +1741,7 @@ fn read_statement(
         calls: Vec::new(),
         with: Vec::new(),
         options: frame.options,
+        explained: frame.explained,
         is_create: frame.is_create,
         or_replace: frame.or_replace,
         session_only: frame.session_only,

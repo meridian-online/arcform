@@ -1462,3 +1462,165 @@ COPY a TO 'Build/Out.csv' (HEADER);\n";
     assert_eq!(pg[0].form, StatementForm::Query);
     assert_eq!(pg[0].reads, vec!["orders"]);
 }
+
+#[test]
+fn hook_sql_path_containment_and_missing_file_warning_are_enforced() {
+    // 1. Hook SQL path with `..` traversal is refused.
+    let escape_dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        escape_dir.path(),
+        "\
+name: hook_escape
+hooks:
+  on_init:
+    name: init_hook
+    sql: ../outside.sql
+steps:
+  - name: ok
+    command: echo ok
+",
+        &[],
+    );
+    let err = read_protocol(escape_dir.path(), &default_options())
+        .expect_err("hook SQL path escaping dir must be refused")
+        .to_string();
+    assert!(err.contains("outside"), "{err}");
+
+    // 2. Hook SQL symlink pointing outside the Protocol directory is refused.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("outside.sql");
+        std::fs::write(&secret, "SELECT 1;\n").unwrap();
+
+        let link_dir = tempfile::tempdir().unwrap();
+        write_protocol(
+            link_dir.path(),
+            "\
+name: hook_symlink_escape
+hooks:
+  on_init:
+    name: init_hook
+    sql: hooks/link.sql
+steps:
+  - name: ok
+    command: echo ok
+",
+            &[],
+        );
+        std::fs::create_dir_all(link_dir.path().join("hooks")).unwrap();
+        symlink(&secret, link_dir.path().join("hooks/link.sql")).unwrap();
+        let err = read_protocol(link_dir.path(), &default_options())
+            .expect_err("hook SQL symlink escaping dir must be refused")
+            .to_string();
+        assert!(err.contains("outside"), "{err}");
+    }
+
+    // 3. Missing hook SQL file inside the directory records a warning rather than silently
+    // pretending the hook was empty.
+    let missing_dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        missing_dir.path(),
+        "\
+name: hook_missing
+hooks:
+  on_init:
+    name: init_hook
+    sql: hooks/missing.sql
+steps:
+  - name: ok
+    command: echo ok
+",
+        &[],
+    );
+    let reading = read_protocol(missing_dir.path(), &default_options()).unwrap();
+    assert!(
+        reading
+            .warnings
+            .iter()
+            .any(|w| w.contains("hooks/missing.sql")),
+        "missing hook SQL must emit a warning: {:?}",
+        reading.warnings
+    );
+}
+
+#[test]
+fn producer_case_wins_for_as_written_when_reader_uses_different_case() {
+    let dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        dir.path(),
+        "\
+name: producer_case_wins
+steps:
+  - name: export
+    sql: models/export.sql
+  - name: read_back
+    sql: models/read_back.sql
+",
+        &[
+            (
+                "models/export.sql",
+                "CREATE OR REPLACE TABLE orders AS SELECT 1 AS id;\n\
+                 COPY orders TO 'Build/OrdersOut.csv' (HEADER);\n",
+            ),
+            (
+                "models/read_back.sql",
+                "CREATE OR REPLACE TABLE copy_back AS SELECT * FROM read_csv('build/ordersout.csv');\n",
+            ),
+        ],
+    );
+    let reading = read_protocol(dir.path(), &default_options()).unwrap();
+    let csv = asset(&reading, "build/ordersout.csv");
+    assert_eq!(csv.as_written.as_deref(), Some("Build/OrdersOut.csv"));
+}
+
+#[test]
+fn explain_analyze_and_show_tables_stay_refused_as_check_queries() {
+    for (label, sql, opts) in [
+        (
+            "explain_analyze_duckdb",
+            "EXPLAIN ANALYZE SELECT * FROM orders;\n",
+            default_options(),
+        ),
+        (
+            "explain_analyze_sqlparser",
+            "EXPLAIN ANALYZE SELECT * FROM orders;\n",
+            ReadOptions {
+                duckdb: Some(PathBuf::from("/nonexistent/duckdb")),
+            },
+        ),
+        (
+            "show_tables_sqlparser",
+            "SHOW TABLES;\n",
+            ReadOptions {
+                duckdb: Some(PathBuf::from("/nonexistent/duckdb")),
+            },
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write_protocol(
+            dir.path(),
+            "\
+name: bad_check_form
+steps:
+  - name: load
+    sql: models/load.sql
+  - name: bad_check
+    check: checks/bad.sql
+    risk: bad rows
+",
+            &[
+                (
+                    "models/load.sql",
+                    "CREATE TABLE orders AS SELECT 1 AS id;\n",
+                ),
+                ("checks/bad.sql", sql),
+            ],
+        );
+        let err = read_protocol(dir.path(), &opts)
+            .expect_err(&format!("{label}: must be refused as check query"))
+            .to_string();
+        assert!(err.contains("bad_check"), "{label}: {err}");
+    }
+}
