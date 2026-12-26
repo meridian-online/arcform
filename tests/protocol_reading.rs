@@ -1873,12 +1873,15 @@ steps:
         .to_string();
     assert!(err.contains("bad_check"), "{err}");
 
-    // 2. Dynamic calls inside EXISTS and scalar subqueries, and DROP INDEX non-destroy,
-    // agree across both DuckDB and sqlparser-rs readers.
+    // 2. Dynamic calls inside EXISTS and scalar subqueries, nested CTE scoping inside
+    // expression subqueries, and DROP INDEX non-destroy agree across both DuckDB and
+    // sqlparser-rs readers.
     let parity_sql = "\
 SELECT 1 WHERE EXISTS (SELECT * FROM query_table('orders'));\n\
 SELECT (SELECT count(*) FROM query('SELECT 1'));\n\
-DROP INDEX IF EXISTS idx_orders;\n";
+DROP INDEX IF EXISTS idx_orders;\n\
+SELECT (WITH c AS (SELECT * FROM b) SELECT (SELECT count(*) FROM c));\n\
+SELECT * FROM a WHERE EXISTS (WITH c AS (SELECT * FROM b) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM c));\n";
     for (label, opts) in [
         ("duckdb", default_options()),
         (
@@ -1889,7 +1892,7 @@ DROP INDEX IF EXISTS idx_orders;\n";
         ),
     ] {
         let stmts = read_sql_statements(parity_sql, "duckdb", &opts).unwrap();
-        assert_eq!(stmts.len(), 3, "{label}");
+        assert_eq!(stmts.len(), 5, "{label}");
         assert!(
             stmts[0].dynamic_table_calls,
             "{label}: EXISTS query_table must flag dynamic_table_calls"
@@ -1903,6 +1906,16 @@ DROP INDEX IF EXISTS idx_orders;\n";
             stmts[2].destroys.is_empty(),
             "{label}: DROP INDEX must not populate destroys: {:?}",
             stmts[2].destroys
+        );
+        assert_eq!(
+            stmts[3].reads,
+            vec!["b"],
+            "{label}: nested CTE inside scalar subquery must not leak into reads"
+        );
+        assert_eq!(
+            stmts[4].reads,
+            vec!["a", "b"],
+            "{label}: nested CTE inside EXISTS subquery must not leak into reads"
         );
     }
 

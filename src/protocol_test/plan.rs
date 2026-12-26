@@ -952,9 +952,8 @@ impl<'a> Reach<'a> {
 fn qualified_target(dir: &Path, step: &Step, table: &str) -> Option<Vec<String>> {
     use sqlparser::ast::Statement;
     use sqlparser::dialect::DuckDbDialect;
-    use sqlparser::parser::Parser;
     let sql = std::fs::read_to_string(dir.join(step.sql.as_deref()?)).ok()?;
-    let statements = Parser::parse_sql(&DuckDbDialect {}, &sql).ok()?;
+    let statements = crate::introspect::parse_sql_guarded(&DuckDbDialect {}, &sql).ok()?;
     statements.iter().find_map(|statement| {
         let Statement::CreateTable(create) = statement else {
             return None;
