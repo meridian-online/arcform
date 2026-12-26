@@ -2195,6 +2195,10 @@ fn byte_ranges_follow_the_engine_the_sql_is_for() {
         texts("postgres", "SELECT 1; SELECT 'a"),
         ["SELECT 1;", "SELECT 'a"]
     );
+    assert_eq!(
+        texts("mysql", "SELECT 1 /*! LIMIT 10 */; SELECT 'a"),
+        ["SELECT 1 /*! LIMIT 10 */;", "SELECT 'a"]
+    );
 }
 
 // Byte ranges: a `;` with no code before it is no statement.

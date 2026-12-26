@@ -284,20 +284,14 @@ pub(crate) fn placed_tokens(sql: &str, dialect: &dyn Dialect) -> Option<Vec<Plac
             Token::Whitespace(Whitespace::MultiLineComment(_)) => {
                 let c_start = offsets.of(t.span.start);
                 let c_end = offsets.of(t.span.end);
-                let raw = sql.get(c_start..c_end)?;
-                if !raw.starts_with("/*!") {
+                let Some(comment) = sql
+                    .get(c_start..c_end)
+                    .and_then(|raw| raw.strip_prefix("/*!"))
+                    .and_then(|rest| rest.strip_suffix("*/"))
+                else {
                     continue;
-                }
-                let comment = raw
-                    .strip_prefix("/*")
-                    .and_then(|rest| rest.strip_suffix("*/"))?;
-                let hint_content = comment
-                    .strip_prefix('!')
-                    .unwrap_or(comment)
-                    .trim_start_matches(|c: char| c.is_ascii_digit());
-                if hint_content.is_empty() {
-                    continue;
-                }
+                };
+                let hint_content = comment.trim_start_matches(|c: char| c.is_ascii_digit());
                 // sqlparser-rs's hint expander does not recursively expand nested `/*!`
                 // comments; mask any nested opener so the inner tokens match its parse.
                 let inner_masked = hint_content.replace("/*!", "/* ");
@@ -1112,12 +1106,32 @@ mod tests {
             assert_eq!(query.remote_sql, expected, "{sql:?}");
         }
 
-        // Athena uses the generic dialect, which also expands `/*! ... */` hints.
+        // Athena uses the generic dialect, which also expands `/*! ... */` hints but does
+        // not recursively expand a nested `/*! ... */` inside one.
         let athena = extract(
             "SELECT id FROM orders /*! LIMIT 10 */",
             ConnectionType::Athena,
         );
         assert_eq!(athena.remote_sql, "SELECT id FROM orders /*! LIMIT 10 */");
+        let athena_nested = extract(
+            "SELECT id FROM orders /*! /*! LIMIT 10 */ */",
+            ConnectionType::Athena,
+        );
+        assert_eq!(athena_nested.remote_sql, "SELECT id FROM orders");
+
+        // Tokenisation errors in either path (plain, masked outer, or inner hint body)
+        // return None from placed_tokens rather than an empty token list.
+        let pg_dialect = dialect_for_engine("postgres");
+        let mysql_dialect = dialect_for_engine("mysql");
+        assert!(placed_tokens("SELECT 'a", pg_dialect.as_ref()).is_none());
+        assert!(
+            placed_tokens(
+                "SELECT 1 /*! LIMIT 10 */; SELECT 'a",
+                mysql_dialect.as_ref()
+            )
+            .is_none()
+        );
+        assert!(placed_tokens("SELECT 1 /*! 'unclosed */", mysql_dialect.as_ref()).is_none());
 
         // On PostgreSQL, `/*! ... */` is an ordinary block comment, not a hint.
         let pg = extract(
