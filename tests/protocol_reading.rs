@@ -1740,6 +1740,26 @@ fn deep_explain_analyze_chain_does_not_overflow_stack() {
 }
 
 #[test]
+fn malformed_copy_and_pivot_groups_fail_closed_without_panicking() {
+    for sql in [
+        "COPY ) TO",
+        "COPY ) TO 'x.csv'",
+        "COPY ) TO STDOUT",
+        "COPY ) TO expr",
+        "COPY (SELECT 1",
+        "PIVOT",
+        "UNPIVOT",
+        "PIVOT )",
+        "PIVOT (SELECT 1",
+    ] {
+        let stmts = read_sql_statements(sql, "duckdb", &default_options()).unwrap();
+        assert_eq!(stmts.len(), 1, "{sql}");
+        assert_eq!(stmts[0].form, StatementForm::Other, "{sql}");
+        assert_eq!(stmts[0].read_by, "nothing", "{sql}");
+    }
+}
+
+#[test]
 fn export_database_named_connection_tracks_dependency_and_local_export_reruns() {
     // 1. `EXPORT DATABASE archive TO 'build/export'` records the named connection as a read
     // without pulling in unrelated connections.
