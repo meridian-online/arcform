@@ -397,6 +397,7 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "model_store",
         "statsforecast",
         "surprise",
+        "hmmlearn",
         "dlt",
         "umap_project",
         "uv",

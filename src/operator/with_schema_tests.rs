@@ -481,6 +481,7 @@ fn configuration_fields_of(op: &str) -> BTreeMap<String, BTreeSet<String>> {
         "model_store" => configuration_fields::<model_store::ModelStoreConfig>(),
         "statsforecast" => configuration_fields::<StatsforecastConfig>(),
         "surprise" => configuration_fields::<SurpriseConfig>(),
+        "hmmlearn" => configuration_fields::<hmmlearn::HmmlearnConfig>(),
         "dlt" => configuration_fields::<DltConfig>(),
         "umap_project" => configuration_fields::<UmapProjectConfig>(),
         "uv" => configuration_fields::<UvConfig>(),
@@ -1536,13 +1537,14 @@ fn every_operators_schema_types_agree_with_what_its_configuration_admits() {
 }
 
 /// The operators that run a frozen Python script.
-const SCRIPT_OPERATORS: [&str; 9] = [
+const SCRIPT_OPERATORS: [&str; 10] = [
     "frictionless_validate",
     "splink",
     "ydf",
     "ydf_apply",
     "statsforecast",
     "surprise",
+    "hmmlearn",
     "dlt",
     "umap_project",
     "find_topics",
@@ -1580,6 +1582,11 @@ fn script_invocation(op: &str, with: &Value, dir: &Path) -> Result<Vec<String>> 
             let cfg = SurpriseConfig::parse(with)?;
             cfg.validate()?;
             surprise_invocation(&cfg, dir)
+        }
+        "hmmlearn" => {
+            let cfg = hmmlearn::HmmlearnConfig::parse(with)?;
+            cfg.validate()?;
+            hmmlearn::invocation(&cfg, dir)
         }
         "dlt" => {
             let cfg = DltConfig::parse(with)?;
@@ -3095,6 +3102,7 @@ fn configured(op: &str, with: &Json) -> std::result::Result<String, String> {
         "model_store" => read_as::<model_store::ModelStoreConfig>(with),
         "statsforecast" => read_as::<StatsforecastConfig>(with),
         "surprise" => read_as::<SurpriseConfig>(with),
+        "hmmlearn" => read_as::<hmmlearn::HmmlearnConfig>(with),
         "dlt" => read_as::<DltConfig>(with),
         "umap_project" => read_as::<UmapProjectConfig>(with),
         "uv" => read_as::<UvConfig>(with),
