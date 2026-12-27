@@ -593,6 +593,17 @@ impl AssetGraph {
                 }
             }
 
+            // An operator that writes through a connection to a database file writes
+            // that file, as a SQL step that writes there does: a step that reads the
+            // file comes after it, and the file is held to what a run may write.
+            if let Some(uses) = crate::operator::step_connection(step)
+                && uses.writes
+                && let Some(ConnectionAssetTarget::LocalFile(path)) =
+                    connections.get(&uses.name.to_ascii_lowercase())
+            {
+                step_assets.record_created(path, AssetKind::File);
+            }
+
             // Phase 2: Explicit declarations (primarily for command steps). Both
             // sides take the same default — see `default_kind_for_declared_name`
             // for what a separator-free `produces:` token costs and why that cost

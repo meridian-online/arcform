@@ -662,6 +662,144 @@ fn a_connection_that_is_not_declared_is_refused_when_the_protocol_is_read() {
     );
 }
 
+/// A key the table would store as another value is compared as that other: a
+/// fraction written to a whole-number column is the whole number there, so a second
+/// run finds it and adds nothing, and two fractions that would be one number are
+/// refused as one key twice.
+#[test]
+fn a_key_is_compared_as_the_table_holds_it() {
+    let send = "      mode: add_new\n      key: [amount]\n      existing: true\n";
+    let shop = Shop::new(Kind::Duckdb, send);
+    shop.app("CREATE TABLE app_db.main.region_summary (region VARCHAR, amount INTEGER);");
+    shop.model("SELECT * FROM (VALUES ('north', 1.2)) AS t(region, amount)");
+    let (report, _) = shop.run();
+    assert_eq!(report["inserted"], 1, "{report}");
+    let (report, _) = shop.run();
+    assert_eq!(report["inserted"], 0, "{report}");
+    assert_eq!(report["already_present"], 1, "{report}");
+    assert_eq!(shop.summary(), rows(&[("north", 1)]));
+
+    shop.model("SELECT * FROM (VALUES ('south', 2.2), ('west', 2.4)) AS t(region, amount)");
+    let said = shop.run_fails();
+    assert!(
+        said.contains("1 values of amount appear more than once in send"),
+        "{said}"
+    );
+    assert_eq!(shop.summary(), rows(&[("north", 1)]));
+}
+
+/// A column the step put in a table it made, which the table has since lost, is not
+/// put back: the rows there would hold nothing in it, and as a key every row would be
+/// new.
+#[test]
+fn a_column_the_made_table_has_lost_is_refused() {
+    let shop = Shop::new(Kind::Duckdb, ADD_NEW);
+    shop.run();
+    shop.app("ALTER TABLE app_db.main.region_summary DROP COLUMN region;");
+    let said = shop.run_fails();
+    assert!(
+        said.contains(
+            "main.region_summary does not match send: main.region_summary no longer has \
+             region, which send put there"
+        ),
+        "{said}"
+    );
+    assert_eq!(
+        shop.read("SELECT amount FROM app_db.main.region_summary"),
+        ["{'amount': 10}", "{'amount': 20}"]
+    );
+}
+
+/// The step writes the database file, so a step that reads the file runs again when
+/// the write has changed it, though its own SQL has not.
+#[test]
+fn a_step_that_reads_the_file_runs_again_after_the_write() {
+    let after = "  - name: after\n    sql: models/after.sql\n";
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        &(manifest(Kind::Duckdb, "read_only: false", REPLACE, "") + after),
+    );
+    std::fs::write(
+        shop.dir.join("models/after.sql"),
+        "CREATE OR REPLACE TABLE sent AS SELECT count(*) AS n FROM app_db.main.region_summary;\n",
+    )
+    .unwrap();
+    let sent = || {
+        let (code, stdout, stderr) = shop.arc(&["sql", "query", "SELECT n FROM sent"]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let answer: Value = serde_json::from_str(&stdout).unwrap();
+        answer["results"][0]["rows"][0][0].clone()
+    };
+    shop.run();
+    assert_eq!(sent(), 2);
+    shop.rows(THREE);
+    shop.run();
+    assert_eq!(sent(), 3);
+}
+
+/// A Protocol whose only use of a connection is this step still has the connection's
+/// credentials checked before its first step, counted by `arc secrets check
+/// --runnable`, and left alone by a run that does not publish.
+#[test]
+fn a_missing_credential_is_found_before_the_first_step() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("shop");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("arcform.yaml"),
+        "name: shop\n\
+         connections:\n  app_db:\n    type: postgres\n    host: db.invalid\n    \
+         database: app\n    read_only: false\n    credentials:\n      \
+         user: ARC_TEST_DATABASE_WRITE_NO_USER\n      \
+         password: ARC_TEST_DATABASE_WRITE_NO_PASSWORD\n\
+         steps:\n  - name: mark\n    command: echo ran > marked.txt\n    \
+         produces: [marked.txt]\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: region_summary\n      \
+         connection: app_db\n      into: region_summary\n      mode: replace\n",
+    )
+    .unwrap();
+    let arc = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(&dir)
+            .env("ARCFORM_HISTORY_DIR", dir.join("../history"))
+            .env("ARCFORM_DB_DIR", dir.join("../arc-db"))
+            .env_remove("ARC_PUBLISH")
+            .env_remove("ARC_TARGET")
+            .env_remove("ARC_TEST_DATABASE_WRITE_NO_USER")
+            .env_remove("ARC_TEST_DATABASE_WRITE_NO_PASSWORD")
+            .args(args)
+            .output()
+            .expect("spawn arc");
+        (
+            out.status.code(),
+            common::strip_ansi(&String::from_utf8_lossy(&out.stdout))
+                + &common::strip_ansi(&String::from_utf8_lossy(&out.stderr)),
+        )
+    };
+
+    let (code, said) = arc(&["run"]);
+    assert_ne!(code, Some(0), "{said}");
+    assert!(
+        said.contains("ARC_TEST_DATABASE_WRITE_NO_PASSWORD"),
+        "{said}"
+    );
+    assert!(
+        !dir.join("marked.txt").exists(),
+        "the first step ran before the credential was missed"
+    );
+
+    let (code, said) = arc(&["secrets", "check", "--runnable"]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        said.contains("ARC_TEST_DATABASE_WRITE_NO_PASSWORD"),
+        "{said}"
+    );
+
+    let (code, said) = arc(&["run", "--no-publish"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(dir.join("marked.txt").exists(), "{said}");
+}
+
 /// The same step against a SQLite file.
 mod sqlite {
     use super::*;

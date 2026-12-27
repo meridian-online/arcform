@@ -9,7 +9,7 @@ Writes a table of the Protocol to a table in a database: a PostgreSQL or MySQL s
 ## What it does to the table
 
 - **`mode: replace`** makes the table hold exactly the step's rows. Its rows are deleted and the step's inserted in one transaction. The table itself is never dropped, so its indexes, permissions and views stay.
-- **`mode: add_new`** inserts the rows whose `key` is not in the table yet and leaves every row already there as it was, a value someone edited by hand included. Running it again adds nothing. There is no plain append: a repeated append would add every row twice.
+- **`mode: add_new`** reads the step's rows once, then inserts the rows whose `key` is not in the table yet and leaves every row already there as it was, a value someone edited by hand included. Running it again adds nothing. There is no plain append: a repeated append would add every row twice.
 - **A table that is not there is created** from the step's columns, and filled.
 - **A failure leaves the old rows.** The write is one transaction, so a row the database refuses, a dropped connection or the step's `timeout_sec:` running out undoes all of it. The limit covers the whole step, reading its own table included. If the connection is lost at the very moment the database is asked to keep the write, the step says it cannot tell whether it was kept, and to look before running again.
 - **Columns are matched by name.** A column the table fills by itself (one with a default, a serial or identity column) may be left out of the step, and so may one that may be empty.
@@ -28,14 +28,17 @@ Each is checked before anything is written, and the step fails naming the cause:
 
 ## A table the step made
 
-arc remembers the table a step created, beside the step's run state in the Protocol's own database. In such a table a new column of the step is added to the end with `ALTER TABLE ... ADD COLUMN`. A column that has gone, or changed its type, is refused with the difference named: pick a new table name, or change the table yourself. arc never drops a table to change its shape.
+arc remembers the table a step created, beside the step's run state in the Protocol's own database. In such a table a new column of the step is added to the end with `ALTER TABLE ... ADD COLUMN`. A column that has gone from the step or from the table, or changed its type, is refused with the difference named: pick a new table name, or change the table yourself. arc never drops a table to change its shape.
 
-The record is kept on the computer that ran the step, and counts only for the same table at the same address: a connection pointed at another host, port, database or file names another table. So the run that creates a table prints the line to add, `existing: true`, which lets a run on another computer, or a scheduled one, write to it.
+The record is kept on the computer that ran the step, and counts only for the same table at the same address: a connection pointed at another host, port, database or file names another table. A PostgreSQL or MySQL connection has an address only when it names its `host` and `database` itself; one that leaves them to the environment (`PGHOST`, `PGDATABASE`) is never taken to hold a table the step made, and needs `existing: true`. So the run that creates a table prints the line to add, `existing: true`, which lets a run on another computer, or a scheduled one, write to it.
 
 ## What to know
 
+- **A key is compared as the table holds it.** A key value the table would store as another, such as 1.2 in a whole-number column, is compared as the value stored. Two rows of the step whose keys would be stored as one value are refused as one key twice.
+- **Someone changing the table at the same moment.** The table is checked just before the write. A foreign key another session adds between that check and the write is not seen.
+- **A write the database did not confirm** (the connection lost as the write was being kept) is never tried again by a `retry:`: look at the table first.
 - **Two runs at once.** Two runs on different computers that add rows to one table at the same moment can add a row twice, unless the table has a unique index on the key.
-- **MySQL creates and changes tables outside a transaction.** A column added to a MySQL table stays if the rows then fail to write; a table the failed run created is removed again.
+- **MySQL creates and changes tables outside a transaction.** A column added to a MySQL table stays if the rows then fail to write. A table the failed run created stays too, empty, and arc remembers it as this step's, so the next run fills it.
 - **MySQL's `TINYINT(1)` columns** are written and compared as the numbers they hold, not as true and false. A `BIT(1)` column takes true and false, or 1 and 0.
 - **Times with a zone** are written as the same moment whichever computer runs the step. MySQL holds a time on a clock, and is given the UTC one.
 - **A large table.** The rows already in the table are deleted, and the keys of an `add_new` compared, through DuckDB, which reads the table's keys to do it.
