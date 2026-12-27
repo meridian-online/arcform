@@ -1,4 +1,4 @@
-"""hmmlearn_states.py's refusals, with the standard library alone: `python3 operators/hmmlearn/test_hmmlearnlearn_states.py`."""
+"""hmmlearn_states.py's refusals, with the standard library alone: `python3 operators/hmmlearn/test_hmmlearn.py`."""
 from __future__ import annotations
 
 import contextlib
