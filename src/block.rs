@@ -1012,7 +1012,8 @@ pub(crate) fn list_table_query(table: &str) -> Option<String> {
     let name: Vec<String> = parts
         .into_iter()
         .map(|part| {
-            if part.len() > 1 && part.starts_with('"') && part.ends_with('"') {
+            // Quotes are balanced by here, so a part that opens with one is a quoted name.
+            if part.starts_with('"') && part.ends_with('"') {
                 part
             } else {
                 format!("\"{}\"", part.replace('"', "\"\""))
@@ -1110,7 +1111,7 @@ mod tests {
                 "{table}"
             );
         }
-        for nothing in ["", "a..b", ".a", r#""open"#] {
+        for nothing in ["", "a..b", ".a", r#""open"#, r#"""#, r#"a.""#] {
             assert_eq!(query(nothing), None, "{nothing}");
         }
     }
