@@ -1307,6 +1307,24 @@ mod tests {
         );
         assert!(err.contains("a test cannot reach"), "{err}");
 
+        // A wait's query on that connection is refused too, and told nothing stands in for it.
+        let waits = Manifest::from_yaml_str(
+            "name: t\nconnections:\n  app_db:\n    type: postgres\n    host: db.internal\nsteps:\n  - name: w\n    wait:\n      for:\n        query: \"SELECT count(*) > 0 FROM app_db.public.orders\"\n      at_most_sec: 60\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&waits, dir.path());
+        let err = plan_test(&waits, &graph, dir.path(), &test_with(&[], &[]))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            err.contains("step 'w' reads app_db.public.orders on connection 'app_db'"),
+            "{err}"
+        );
+        assert!(
+            err.ends_with("a fixture cannot stand in for a wait"),
+            "{err}"
+        );
+
         // A list over a table of the Protocol's own is not the network.
         let local = Manifest::from_yaml_str(
             "name: t\nsteps:\n  - name: b\n    for_each: { table: listed, key: id }\n    steps:\n      - name: s\n        command: \"true\"\n",

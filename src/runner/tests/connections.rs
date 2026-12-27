@@ -939,7 +939,7 @@ fn mid_run_rewrite_to_unset_connection_fails_step_and_hook() {
     );
 }
 
-// A connection only a block's condition or a wait's query reads is still asked for: its
+// A connection only a block's condition, a list's table or a wait's query reads is still asked for: its
 // secrets are checked for a run, with an unrelated SQL step beside it and without, forced
 // and not.
 #[test]
@@ -950,8 +950,12 @@ fn a_connection_only_a_condition_or_a_wait_reads_is_asked_for() {
          steps:\n      - name: inner\n        command: echo run\n";
     let wait = "  - name: ready\n    wait:\n      for:\n        query: \"SELECT count(*) > 0 FROM app_db.public.orders\"\n      \
          at_most_sec: 60\n";
+    let list = "  - name: each\n    for_each: { table: app_db.public.orders, key: id }\n    \
+         steps:\n      - name: inner\n        command: echo run\n";
+    let list_and_condition = "  - name: each\n    for_each: { table: app_db.public.orders, key: id }\n    \
+         only_if: \"SELECT true\"\n    steps:\n      - name: inner\n        command: echo run\n";
     let local = "  - name: local\n    sql: local.sql\n";
-    for asks in [condition, wait] {
+    for asks in [condition, wait, list, list_and_condition] {
         for beside in ["", local] {
             for force in [false, true] {
                 let dir = tempfile::tempdir().unwrap();

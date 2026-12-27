@@ -809,4 +809,12 @@ fn a_file_that_was_there_before_a_list_isnt_one_of_its_files() {
     .expect("the Protocol reads");
     let between = read.steps.iter().find(|s| s.name == "between").unwrap();
     assert_eq!(between.reads, ["build/lists/*.csv"]);
+    // A list over another list's items table reads it by the name written, though SQL
+    // would need the name quoted.
+    let chained = protocol(
+        "  - name: load-prices\n    for_each: { values: [a, b], key: k }\n    steps:\n      - name: first\n        command: \"true\"\n  - name: again\n    for_each: { table: load-prices_items, key: k }\n    steps:\n      - name: second\n        command: \"true\"\n",
+    );
+    let read = reading(&chained, &[]).expect("the Protocol reads");
+    let again = read.steps.iter().find(|s| s.name == "again").unwrap();
+    assert_eq!(again.reads, ["load-prices_items"]);
 }

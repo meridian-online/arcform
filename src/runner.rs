@@ -771,18 +771,30 @@ impl ConnectionSession {
         // A block is walked too: its condition is SQL the engine runs, as a wait's query
         // is, and each connects to the databases it names.
         for step in manifest.in_run_order() {
-            let asks = step.only_if.as_deref().or_else(|| {
-                step.wait
-                    .as_ref()
-                    .and_then(|wait| wait.r#for.query.as_deref())
-            });
-            if let Some(query) = asks {
-                let parsed =
-                    crate::introspect::read_sql_with_connections(query, "duckdb", None, &catalog);
-                steps.insert(
-                    step.name.clone(),
-                    crate::connection::needed(query, Some(&parsed), &self.names, &defs),
-                );
+            let list = step
+                .for_each
+                .as_ref()
+                .and_then(|list| list.table.as_deref())
+                .and_then(crate::block::list_table_query);
+            let wait = step.wait.as_ref().and_then(|wait| wait.r#for.query.clone());
+            let asks: Vec<String> = [list, step.only_if.clone(), wait]
+                .into_iter()
+                .flatten()
+                .collect();
+            if !asks.is_empty() {
+                let mut needs = crate::connection::Needs::none();
+                for query in &asks {
+                    let parsed = crate::introspect::read_sql_with_connections(
+                        query, "duckdb", None, &catalog,
+                    );
+                    needs.merge(crate::connection::needed(
+                        query,
+                        Some(&parsed),
+                        &self.names,
+                        &defs,
+                    ));
+                }
+                steps.insert(step.name.clone(), needs);
                 continue;
             }
             let Some(sql_file) = step.sql_file() else {

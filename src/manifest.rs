@@ -2292,10 +2292,14 @@ impl Manifest {
     }
 
     /// Whether the engine has SQL of this Protocol's to run: a step's or a hook's file, a
-    /// block's condition or a wait's query. A connection is planned for any of them.
+    /// block's condition, the table a list is read from, or a wait's query. A connection is
+    /// planned for any of them.
     pub(crate) fn has_sql_to_run(&self) -> bool {
         self.has_sql_steps()
-            || self.blocks().any(|block| block.only_if.is_some())
+            || self.blocks().any(|block| {
+                block.only_if.is_some()
+                    || block.for_each.as_ref().is_some_and(|l| l.table.is_some())
+            })
             || self
                 .leaves()
                 .iter()

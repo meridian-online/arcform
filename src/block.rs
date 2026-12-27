@@ -988,6 +988,16 @@ pub(crate) fn validate_wait(step: &Step) -> Result<()> {
 }
 
 /// The table a list keeps one row for each item in: `<block>_items`.
+/// The query that reads a list's `table`, for the readers that ask which database it is
+/// on. `None` for a name SQL would need quoted (`load-prices_items`), which is a table of
+/// the Protocol's own by the name written: no connection has one.
+pub(crate) fn list_table_query(table: &str) -> Option<String> {
+    let plain = table
+        .split('.')
+        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    plain.then(|| format!("SELECT * FROM {table}"))
+}
+
 pub(crate) fn items_table(block: &str) -> String {
     format!("{block}_items")
 }
@@ -1050,6 +1060,22 @@ pub(crate) fn refuse_unbuilt(manifest: &Manifest) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lists_table_is_read_as_a_query_when_sql_can_name_it() {
+        assert_eq!(
+            list_table_query("app_db.public.orders").as_deref(),
+            Some("SELECT * FROM app_db.public.orders")
+        );
+        assert_eq!(
+            list_table_query("listed").as_deref(),
+            Some("SELECT * FROM listed")
+        );
+        // A name SQL would need quoted is a table of the Protocol's own, as written.
+        assert_eq!(list_table_query("load-prices_items"), None);
+        assert_eq!(list_table_query("a..b"), None);
+        assert_eq!(list_table_query(""), None);
+    }
 
     #[test]
     fn a_read_meets_the_files_a_list_makes() {

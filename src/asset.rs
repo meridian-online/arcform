@@ -495,16 +495,25 @@ impl AssetGraph {
                     // The list's table is read as a query on it is, so one on a
                     // connection is that connection's and not a table of the Protocol's.
                     if let Some(table) = &list.table {
-                        read_inline_query(
-                            manifest,
-                            written,
-                            "for_each",
-                            &format!("SELECT * FROM {table}"),
-                            duckdb,
-                            &connections,
-                            &mut graph,
-                            &mut step_assets,
-                        );
+                        match crate::block::list_table_query(table) {
+                            Some(query) => read_inline_query(
+                                manifest,
+                                written,
+                                "for_each",
+                                &query,
+                                duckdb,
+                                &connections,
+                                &mut graph,
+                                &mut step_assets,
+                            ),
+                            None => StepAssets::record(
+                                &mut step_assets.reads,
+                                &mut step_assets.declared_case,
+                                &mut step_assets.declared_kind,
+                                table,
+                                AssetKind::Table,
+                            ),
+                        }
                     }
                     if let Some(file) = &list.file {
                         StepAssets::record(
