@@ -626,6 +626,7 @@ mod tests {
             group: None,
             tags: &[],
             secrets: &[],
+            connection: None,
         })?;
         Ok((
             model.model.lines().skip(2).collect::<Vec<_>>().join("\n"),

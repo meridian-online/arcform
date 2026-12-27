@@ -572,6 +572,7 @@ fn a_recorded_step_whose_checkpoint_cannot_land_is_refused() {
         stage: None,
         group: None,
         tags: Vec::new(),
+        connection: None,
     };
 
     let result = record_step_with_history(&dir, &step, &history);
@@ -596,6 +597,7 @@ fn a_recorded_step_checkpoints_the_manifest_first() {
         stage: None,
         group: None,
         tags: Vec::new(),
+        connection: None,
     };
     let (sql_rel, validated) = record_step_with_history(&dir, &step, &history).unwrap();
     assert!(dir.join(&sql_rel).exists());
@@ -685,6 +687,7 @@ fn a_way_a_caller_names_is_on_every_entry_its_calls_record() {
         stage: None,
         group: None,
         tags: Vec::new(),
+        connection: None,
     };
     record_step_with_history(&dir, &step, &history).unwrap();
     // A restore checkpoints what it replaces, through the same handle; the

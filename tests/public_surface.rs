@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 179] = [
+const EXPORTED: [(&str, &str); 182] = [
     ("Answer", "error.rs"),
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
@@ -111,6 +111,7 @@ const EXPORTED: [(&str, &str); 179] = [
     ("SampleFile", "database/types.rs"),
     ("Limit", "database/types.rs"),
     ("Limits", "database/types.rs"),
+    ("QueryIn", "database/types.rs"),
     ("DatabaseError", "database/types.rs"),
     ("DatabaseErrorCode", "database/types.rs"),
     ("Precondition", "precondition.rs"),
@@ -193,6 +194,7 @@ const EXPORTED: [(&str, &str); 179] = [
     // Reading a Protocol without running it: steps, statements, declarations, and assets.
     ("ReadOptions", "protocol_reading.rs"),
     ("read_protocol", "protocol_reading.rs"),
+    ("read_sql_statements", "protocol_reading.rs"),
     ("ProtocolReading", "protocol_reading.rs"),
     ("StepReading", "protocol_reading.rs"),
     ("StepKind", "protocol_reading.rs"),
@@ -208,6 +210,7 @@ const EXPORTED: [(&str, &str); 179] = [
     ("operator_catalog_names", "protocol_reading.rs"),
     ("operator_preview_sql", "protocol_reading.rs"),
     ("default_stage_for_operator", "protocol_reading.rs"),
+    ("StatementForm", "protocol_reading.rs"),
     ("StatementReading", "protocol_reading.rs"),
     ("Declared", "protocol_reading.rs"),
     ("AssetReading", "protocol_reading.rs"),
@@ -277,7 +280,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 215] = [
+const MODULE_FILES: [&str; 220] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -301,6 +304,9 @@ const MODULE_FILES: [&str; 215] = [
     // The `connections:` schema and its validation: named databases a Protocol reads
     // from, holding the names of credential variables and never their values.
     "connection.rs",
+    // Which connections a SQL step, check, measure, or hook actually uses, and the
+    // filtered prelude that attaches only those. Private to the crate.
+    "connection/needs.rs",
     // Reads a passthrough step's query in its connection's dialect and writes the DuckDB
     // SQL that runs it there. Private to the crate.
     "connection/passthrough.rs",
@@ -316,6 +322,9 @@ const MODULE_FILES: [&str; 215] = [
     // A sample of one table to Parquet, with the parent rows its keys name. Private to
     // the crate.
     "database/sample.rs",
+    // `arc database serve`: one long-lived JSON-lines browsing session. Private to the
+    // crate.
+    "database/serve.rs",
     // The answers `arc database` gives, as plain values.
     "database/types.rs",
     // Reads a DuckDB SQL step from DuckDB 2.0's own parse of it. Private to the crate.
@@ -386,6 +395,9 @@ const MODULE_FILES: [&str; 215] = [
     // crate: it exports nothing.
     "object.rs",
     "operator.rs",
+    // `analyse_text`, VADER sentiment and whatlang language detection. Private to the
+    // crate: it exports nothing.
+    "operator/analyse_text.rs",
     // `archive_create`, over `zip`, `tar` and `flate2`. Private to the crate: it exports
     // nothing.
     "operator/archive_create.rs",
@@ -424,6 +436,9 @@ const MODULE_FILES: [&str; 215] = [
     "operator/encrypt_column.rs",
     // `evtx_read`, a Windows event log as a table. Private to the crate: it exports nothing.
     "operator/evtx_read.rs",
+    // `find_topics`, over an embedded Python script. Private to the crate: it exports
+    // nothing.
+    "operator/find_topics.rs",
     // `finetype_validate`, and how arc finds FineType's DuckDB extension. Private to the
     // crate: it exports nothing.
     "operator/finetype_validate.rs",
@@ -544,6 +559,7 @@ const MODULE_FILES: [&str; 215] = [
     "record/acquire_ddl_ops.rs",
     "record/arguments.rs",
     "record/column_ops.rs",
+    "record/database_ops.rs",
     "record/extension_ops.rs",
     "record/format_ops.rs",
     "record/join_ops.rs",
@@ -664,7 +680,7 @@ const MODULE_FILES: [&str; 215] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 128] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 130] = [
     (
         "block.rs",
         "ForEach",
@@ -1105,6 +1121,19 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 128] = [
     ),
     (
         "database/types.rs",
+        "QueryIn",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
         "Limits",
         &[
             "Debug",
@@ -1303,6 +1332,11 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 128] = [
         "protocol_reading.rs",
         "CheckWithResult",
         &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "StatementForm",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq", "Serialize"],
     ),
     (
         "protocol_reading.rs",
@@ -2452,6 +2486,7 @@ fn exported_modules_declare_only_contracted_items() {
             "SampleFile",
             "Limit",
             "Limits",
+            "QueryIn",
             "DatabaseError",
             "DatabaseErrorCode",
             // A table's name from its two parts, and an error's code as it is written.
@@ -2650,6 +2685,7 @@ fn exported_modules_declare_only_contracted_items() {
         frozen(&[
             "ReadOptions",
             "read_protocol",
+            "read_sql_statements",
             "ProtocolReading",
             "StepReading",
             "StepKind",
@@ -2665,6 +2701,7 @@ fn exported_modules_declare_only_contracted_items() {
             "operator_catalog_names",
             "operator_preview_sql",
             "default_stage_for_operator",
+            "StatementForm",
             "StatementReading",
             "Declared",
             "AssetReading",

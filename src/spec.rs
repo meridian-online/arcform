@@ -111,9 +111,11 @@
 //!   names and the row count and size the database keeps for it
 //! - [`TableDescription`], [`ColumnEntry`], [`ColumnStats`], [`ForeignKey`]: one table's
 //!   columns, keys in both directions, triggers and kept statistics
-//! - [`Sample`], [`SampleFile`]: the Parquet files a sample was written to, and the limit
-//!   that stopped it, if one did
+//! - [`Sample`], [`SampleFile`]: the Parquet files a sample or query was written to, and
+//!   the limit that stopped it, if one did
 //! - [`Limits`], [`Limit`]: how much one request may read and for how long
+//! - [`QueryIn`]: whether a browsing query runs inside the database itself or in DuckDB
+//!   SQL over the attached connections and Protocol tables
 //! - [`DatabaseError`], [`DatabaseErrorCode`]: why a request failed, its message already
 //!   scrubbed of every credential
 //!
@@ -207,11 +209,12 @@
 //! Reading a Protocol without running it (the `protocol_reading` module's docs
 //! carry the detail; reads the folder and writes nothing):
 //!
-//! - [`read_protocol`], [`ReadOptions`]: read a Protocol's steps, statements,
-//!   declarations, and assets without running anything
+//! - [`read_protocol`], [`read_sql_statements`], [`ReadOptions`]: read a Protocol's
+//!   steps, lifecycle hooks, statements, declarations, and assets (or a single SQL text
+//!   in memory) without running anything
 //! - [`ProtocolReading`], [`StepReading`], [`StepKind`], [`OperatorRef`],
-//!   [`StatementReading`], [`Declared`], [`AssetReading`]: the read step and
-//!   asset shapes
+//!   [`StatementReading`], [`StatementForm`], [`Declared`], [`AssetReading`]: the read
+//!   step, statement, and asset shapes
 //! - [`operator_roles`], [`OperatorRoles`], [`OperatorRole`]: what each
 //!   described operator reads, writes, and fetches from by `with:` role,
 //!   including operators gated behind optional runtime features
@@ -407,8 +410,8 @@ pub use crate::connection::{
     connection_prelude,
 };
 pub use crate::database::types::{
-    ColumnEntry, ColumnStats, DatabaseError, DatabaseErrorCode, ForeignKey, Limit, Limits, Sample,
-    SampleFile, TableDescription, TableEntry, TableKind, TableRef,
+    ColumnEntry, ColumnStats, DatabaseError, DatabaseErrorCode, ForeignKey, Limit, Limits, QueryIn,
+    Sample, SampleFile, TableDescription, TableEntry, TableKind, TableRef,
 };
 pub use crate::edit::{
     Landing, PathPart, SpecEdit, ValidatedSpec, apply_edits, apply_yaml_edits, create_spec,
@@ -436,9 +439,10 @@ pub use crate::protocol_read::{
 };
 pub use crate::protocol_reading::{
     AssetReading, CheckWithResult, Declared, OperatorRef, OperatorRole, OperatorRoles,
-    OperatorStepAsset, OperatorStepAssets, ProtocolReading, ReadOptions, StatementReading,
-    StepKind, StepReading, WithFault, check_operator_with, default_stage_for_operator,
-    operator_catalog_names, operator_preview_sql, operator_roles, read_protocol,
+    OperatorStepAsset, OperatorStepAssets, ProtocolReading, ReadOptions, StatementForm,
+    StatementReading, StepKind, StepReading, WithFault, check_operator_with,
+    default_stage_for_operator, operator_catalog_names, operator_preview_sql, operator_roles,
+    read_protocol, read_sql_statements,
 };
 pub use crate::record::{
     DeclaredOutput, GENERATED_MARKER, OperationModel, OperationRequest, OutputKind,

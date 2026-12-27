@@ -26,6 +26,7 @@ use serde_yaml::Value;
 use crate::engine::StepOutput;
 use crate::error::{Answer, Error, Result};
 
+mod analyse_text;
 mod archive_create;
 mod archive_extract;
 mod archive_stream;
@@ -40,6 +41,7 @@ mod ducklake_publish;
 mod ducklake_write;
 mod encrypt_column;
 mod evtx_read;
+mod find_topics;
 mod finetype_validate;
 mod frictionless_validate;
 mod google_sheets_write;
@@ -80,6 +82,7 @@ mod ydf;
 use archive_extract::ArchiveExtract;
 use datapackage_describe::DatapackageDescribe;
 use dlt::Dlt;
+use find_topics::{FIND_TOPICS_STOP_WORDS, FindTopics};
 use finetype_validate::FinetypeValidate;
 pub(crate) use finetype_validate::{open_finetype_connection, resolve_finetype_ext};
 use frictionless_validate::FrictionlessValidate;
@@ -461,6 +464,8 @@ static STATA_WRITE: stata_write::StataWrite = stata_write::StataWrite;
 static GOOGLE_SHEETS_WRITE: google_sheets_write::GoogleSheetsWrite =
     google_sheets_write::GoogleSheetsWrite;
 static IMAGE_EMBED: image_embed::ImageEmbed = image_embed::ImageEmbed;
+static ANALYSE_TEXT: analyse_text::AnalyseText = analyse_text::AnalyseText;
+static FIND_TOPICS: FindTopics = FindTopics;
 
 /// The built-in operator catalog: every operator, in every build.
 ///
@@ -508,6 +513,8 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &STATA_WRITE,
         &GOOGLE_SHEETS_WRITE,
         &IMAGE_EMBED,
+        &ANALYSE_TEXT,
+        &FIND_TOPICS,
     ];
     // A test-only operator that requires the packs its `with:` names, so the run's pack
     // handling can be tested end to end with small packs a test makes. Present only in a debug build, and only when the tests ask for it.
@@ -751,7 +758,7 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         | "standardise_contact"
         | "parse_international_address" => Some("shape"),
         "splink" | "ydf" | "statsforecast" | "surprise" | "umap_project" | "reconcile"
-        | "image_embed" => Some("model"),
+        | "image_embed" | "analyse_text" | "find_topics" => Some("model"),
         "parquet_export"
         | "datapackage_describe"
         | "describe_write"
@@ -1400,6 +1407,112 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             }),
             &["input", "output", "column"],
         ),
+        "analyse_text" => object(
+            json!({
+                "input": {
+                    "type": "string",
+                    "description": "Source table or view in the pipeline database (`table` or `schema.table`)."
+                },
+                "output": {
+                    "type": "string",
+                    "description": "Destination table created or replaced in the pipeline database (`table` or `schema.table`; must name a different table from `input`)."
+                },
+                "column": {
+                    "type": "string",
+                    "description": "Column of `input` holding text to score or detect the language of. NULL and blank cells produce NULL across the added columns."
+                },
+                "sentiment": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Add VADER sentiment columns (`sentiment_compound`, `sentiment_positive`, `sentiment_negative`, `sentiment_neutral` and `sentiment_label`). Scored against VADER's English lexicon."
+                },
+                "language": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Add detected language columns (`language_code` as ISO 639-3, `language_name`, `language_script`, `language_confidence` and `language_reliable`)."
+                },
+                "prefix": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional text prepended to every added column name, for avoiding a clash with an existing column or analysing two text columns in separate steps."
+                }
+            }),
+            &["input", "output", "column"],
+        ),
+        "find_topics" => object(
+            json!({
+                "input": {
+                    "type": "string",
+                    "description": "Parquet file holding the texts to group into topics, relative to the protocol directory."
+                },
+                "column": {
+                    "type": "string",
+                    "description": "Text column of `input` to model. Rows with a NULL value are refused: filter or fill them in a SQL step first."
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Optional document identifier column carried into `weights`. Must be non-NULL, unique and not floating-point; when set, rows are sorted by `id` before fitting so input order does not move the output. Omitted, `weights` carries a 0-based `row_index` in input file order."
+                },
+                "topics": {
+                    "type": "integer",
+                    "minimum": 2,
+                    "description": "Number of topics to discover across the corpus."
+                },
+                "top_words": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 10,
+                    "description": "Number of top-weighted terms written for each topic in `out`."
+                },
+                "max_features": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 5000,
+                    "description": "Maximum vocabulary size kept by term frequency."
+                },
+                "min_df": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 2,
+                    "description": "Minimum number of documents a term must appear in to enter the vocabulary."
+                },
+                "max_df": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 1,
+                    "default": 0.95,
+                    "description": "Ignore terms that appear in more than this fraction of documents, in (0, 1]."
+                },
+                "stop_words": {
+                    "type": "string",
+                    "enum": FIND_TOPICS_STOP_WORDS,
+                    "default": "english",
+                    "description": "Stop-word list removed before fitting: `english` uses scikit-learn's English list, `none` keeps all tokens (for non-English corpora)."
+                },
+                "max_iter": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 20,
+                    "description": "Maximum number of passes latent Dirichlet allocation makes over the corpus."
+                },
+                "seed": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "exclusiveMaximum": 4294967296u64,
+                    "default": 123456,
+                    "description": "Random seed for latent Dirichlet allocation so repeated runs on the same input write the same bytes."
+                },
+                "out": {
+                    "type": "string",
+                    "description": "Parquet file for the discovered topics, relative to the protocol directory: one row per (topic, rank), with `topic` (1 to `topics`, most prevalent first), `rank`, `term` and `weight`."
+                },
+                "weights": {
+                    "type": "string",
+                    "description": "Parquet file for each document's topic weights, relative to the protocol directory: one row per (document, topic), with the `id` column (or `row_index`), `topic` and `weight` summing to 1 per document."
+                }
+            }),
+            &["input", "column", "topics", "out", "weights"],
+        ),
         "encrypt_column" => object(
             json!({
                 "input": {
@@ -1745,6 +1858,8 @@ const READ_KEYWORDS: &[&str] = &[
     "minItems",
     "minProperties",
     "minimum",
+    "exclusiveMinimum",
+    "maximum",
     "exclusiveMaximum",
     "pattern",
     "oneOf",
@@ -1826,6 +1941,24 @@ fn check_against(
                 faults,
                 at.to_string(),
                 format!("`{at}` is {value}, below the least, {least}"),
+            );
+        }
+        if let Some(bound) = schema.get("exclusiveMinimum").and_then(Json::as_f64)
+            && number <= bound
+        {
+            push_fault(
+                faults,
+                at.to_string(),
+                format!("`{at}` is {value}, which must be above {bound}"),
+            );
+        }
+        if let Some(most) = schema.get("maximum").and_then(Json::as_f64)
+            && number > most
+        {
+            push_fault(
+                faults,
+                at.to_string(),
+                format!("`{at}` is {value}, above the most, {most}"),
             );
         }
         if let Some(bound) = schema.get("exclusiveMaximum").and_then(Json::as_f64)
@@ -3536,6 +3669,119 @@ const DESCRIBED: &[Described] = &[
             "table",
             "The table written in the pipeline's database: every input column and the vector column.",
         )],
+        sources: &[],
+    },
+    Described {
+        name: "analyse_text",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Adds VADER sentiment scores and detected language columns for each row of a text column.",
+        wraps: &[
+            Wraps {
+                id: "vader-sentimental",
+                name: "vader-sentimental",
+                url: "https://github.com/bosun-ai/vader-sentimental",
+                use_: "Scores English text sentiment with the VADER lexicon and intensity rules.",
+            },
+            Wraps {
+                id: "whatlang",
+                name: "whatlang",
+                url: "https://github.com/greyblake/whatlang-rs",
+                use_: "Detects each row's natural language, writing script and confidence from trigram profiles.",
+            },
+            Wraps {
+                id: "duckdb",
+                name: "DuckDB",
+                url: "https://duckdb.org",
+                use_: "Reads the source table and writes it with the new columns inside a single transaction.",
+            },
+        ],
+        example: r#"- name: score_reviews
+  op: analyse_text@1
+  with:
+    input: reviews
+    output: reviews_analysed
+    column: body
+"#,
+        reads: &[
+            role(
+                "input",
+                "table",
+                "The table or view in the pipeline's database holding the text column.",
+            ),
+            column_of(
+                "column",
+                "input",
+                "The column of `input` holding text to score or detect the language of.",
+            ),
+        ],
+        writes: &[role(
+            "output",
+            "table",
+            "The table written in the pipeline's database: every input column followed by the sentiment and language columns.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "find_topics",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Discovers topics across a Parquet file's text column with latent Dirichlet allocation, writing the topics and each document's topic weights.",
+        wraps: &[
+            Wraps {
+                id: "scikit-learn",
+                name: "scikit-learn",
+                url: "https://scikit-learn.org",
+                use_: "Builds the term-document matrix and fits latent Dirichlet allocation.",
+            },
+            Wraps {
+                id: "pyarrow",
+                name: "PyArrow",
+                url: "https://arrow.apache.org/docs/python/",
+                use_: "Reads the input Parquet file and writes both output Parquet files.",
+            },
+            Wraps {
+                id: "uv",
+                name: "uv",
+                url: "https://docs.astral.sh/uv/",
+                use_: "Runs the frozen script in an isolated Python environment with its pinned packages.",
+            },
+        ],
+        example: r#"- name: document_topics
+  op: find_topics@1
+  with:
+    input: build/articles.parquet
+    column: body
+    id: article_id
+    topics: 5
+    out: build/topics.parquet
+    weights: build/article_topics.parquet
+"#,
+        reads: &[
+            role("input", "file", "The Parquet file holding the documents."),
+            column_of(
+                "column",
+                "input",
+                "The text column of `input` to discover topics in.",
+            ),
+            column_of(
+                "id",
+                "input",
+                "Optional document identifier column carried into `weights`.",
+            ),
+        ],
+        writes: &[
+            role(
+                "out",
+                "file",
+                "The Parquet file of topics and their top-weighted terms (`topic`, `rank`, `term`, `weight`).",
+            ),
+            role(
+                "weights",
+                "file",
+                "The Parquet file of each document's topic mixture weights (`id` or `row_index`, `topic`, `weight`).",
+            ),
+        ],
         sources: &[],
     },
 ];

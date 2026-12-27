@@ -475,3 +475,337 @@ fn a_reader_an_interrupted_run_never_reached_runs_with_the_value_it_names() {
     run_printing(dir.path(), &state, "one");
     assert_eq!(executed(dir.path()), ["stop"]);
 }
+
+/// An ungated command (runs on every run) brings the precondition-gated command whose
+/// captured value it names, so the value is set on every run rather than silently unset.
+#[test]
+fn an_ungated_command_brings_the_skipped_command_whose_value_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: get_tag\n    command: \"echo tag\"\n    output: tag\n\
+         \x20   preconditions:\n      - modified_after: { path: fresh.txt, period: 24h }\n\
+         \x20 - name: use_tag\n    command: \"echo $ARC_PARAM_TAG\"\n",
+        &[],
+    );
+    let state = MockStateBackend::new();
+
+    // Run 1: fresh.txt is absent so get_tag runs and writes fresh.txt.
+    let run1 = MockEngine::new();
+    run1.set_simulated_stdout("one");
+    run1.set_command_writes("echo tag", &dir.path().join("fresh.txt"), b"ok");
+    run(dir.path(), &run1, &state, false).unwrap();
+    assert_eq!(executed(dir.path()), ["get_tag", "use_tag"]);
+    let tag_seen = |engine: &MockEngine| {
+        engine.calls.borrow().iter().find_map(|c| match c {
+            MockCall::Command { command, env, .. } if command == "echo $ARC_PARAM_TAG" => {
+                env.get("ARC_PARAM_TAG").cloned()
+            }
+            _ => None,
+        })
+    };
+    assert_eq!(tag_seen(&run1).as_deref(), Some("one"));
+
+    // Run 2: fresh.txt is now fresh, yet get_tag runs so use_tag still receives ARC_PARAM_TAG.
+    let run2 = MockEngine::new();
+    run2.set_simulated_stdout("one");
+    run(dir.path(), &run2, &state, false).unwrap();
+    assert_eq!(executed(dir.path()), ["get_tag", "use_tag"]);
+    assert_eq!(tag_seen(&run2).as_deref(), Some("one"));
+
+    // Read-only would_run agrees: get_tag is stale (not undecided), because use_tag will run.
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let graph = AssetGraph::build(&manifest, dir.path());
+    let plan = would_run(&manifest, dir.path(), &graph).unwrap();
+    assert!(plan.stale.contains("get_tag"), "stale={:?}", plan.stale);
+    assert!(
+        !plan.undecided.contains("get_tag"),
+        "undecided={:?}",
+        plan.undecided
+    );
+}
+
+/// A check or measure that names a captured value brings its precondition-gated command,
+/// keeps a skippable reader provisional (so it skips if the value holds), and ignores comments.
+#[test]
+fn a_check_or_measure_brings_the_skipped_command_whose_value_it_names() {
+    let check_sql =
+        "-- ARC_PARAM_UNUSED is only a comment\nSELECT 1 WHERE getenv('ARC_PARAM_TAG') = '';";
+    let measure_sql = "SELECT length(getenv('ARC_PARAM_MEASURE_TAG')) AS tag_len;";
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: get_tag\n    command: \"echo tag\"\n    output: tag\n\
+         \x20   preconditions:\n      - modified_after: { path: fresh.txt, period: 24h }\n\
+         \x20 - name: get_measure_tag\n    command: \"echo mtag\"\n    output: measure_tag\n\
+         \x20   preconditions:\n      - modified_after: { path: fresh.txt, period: 24h }\n\
+         \x20 - name: get_unused\n    command: \"echo unused\"\n    output: unused\n\
+         \x20   preconditions:\n      - modified_after: { path: fresh.txt, period: 24h }\n\
+         \x20 - name: label\n    sql: label.sql\n\
+         \x20 - name: check_tag\n    check: check_tag.sql\n    risk: tag must be set\n\
+         \x20 - name: measure_tag\n    measure: measure_tag.sql\n",
+        &[
+            ("fresh.txt", "ok"),
+            ("label.sql", LABEL),
+            ("check_tag.sql", check_sql),
+            ("measure_tag.sql", measure_sql),
+        ],
+    );
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let graph = AssetGraph::build(&manifest, dir.path());
+    let all_produced = all_produced_assets(&graph);
+    let state = MockStateBackend::new();
+
+    // Seed prior success for label so it would skip on its own.
+    let label_step = manifest
+        .top_level_steps()
+        .iter()
+        .find(|s| s.name == "label")
+        .unwrap();
+    let label_hash = sql_config_hash(
+        &manifest,
+        label_step,
+        LABEL.as_bytes(),
+        graph.steps.get("label"),
+        &[],
+    );
+    state
+        .record_step(
+            "label",
+            RanWith {
+                sql_hash: &label_hash,
+                artifact_hash: &produced_artifact_hash(
+                    label_step,
+                    dir.path(),
+                    &graph,
+                    &all_produced,
+                    Unreadable::for_step(label_step),
+                )
+                .unwrap(),
+                pack_hash: "",
+                param_hash: "",
+                remote_state: "",
+                input_hash: "",
+            },
+            StepStatus::Success,
+        )
+        .unwrap();
+
+    let env = HashMap::new();
+    let no_strip = std::collections::BTreeSet::new();
+    let staleness = compute_staleness(&mut StalenessInputs {
+        protocol: ProtocolAssets {
+            manifest: &manifest,
+            dir: dir.path(),
+            source_dir: dir.path(),
+            state: &state,
+            asset_graph: &graph,
+            all_produced: &all_produced,
+        },
+        force: false,
+        no_publish: false,
+        env: Some(&env),
+        strip_env: &no_strip,
+        secret_resolver: None,
+        resolved_params: &env,
+        packs: &PackPlan::default(),
+        step_needs: None,
+        external_cache: None,
+    })
+    .unwrap();
+
+    // Both capturing commands named by the check and measure are pulled into stale and not
+    // provisional (they must run); get_unused (comment only) stays skipped.
+    assert!(staleness.stale.contains("get_tag"));
+    assert!(staleness.stale.contains("get_measure_tag"));
+    assert!(!staleness.propagated.contains_key("get_tag"));
+    assert!(!staleness.propagated.contains_key("get_measure_tag"));
+    assert!(!staleness.stale.contains("get_unused"));
+    assert_eq!(
+        staleness.skip_reasons.get("get_unused"),
+        Some(&SkipReason::PreconditionModifiedAfter)
+    );
+    // `label` is only provisionally stale via `get_tag`, so it skips if the value holds.
+    assert!(staleness.stale.contains("label"));
+    assert_eq!(
+        staleness.propagated.get("label"),
+        Some(&SkipReason::HashClean)
+    );
+}
+
+/// A publishing operator that always runs pulls its capturer in on a normal run, and leaves
+/// it skipped when `--no-publish` skips the publishing step (while non-publishing steps
+/// still pull their own capturers under `--no-publish`).
+#[test]
+fn a_publishing_operator_pulls_its_capturer_unless_no_publish_skips_it() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: get_tag\n    command: \"echo tag\"\n    output: tag\n\
+         \x20   preconditions:\n      - modified_after: { path: fresh.txt, period: 24h }\n\
+         \x20 - name: get_other\n    command: \"echo other\"\n    output: other\n\
+         \x20   preconditions:\n      - modified_after: { path: fresh.txt, period: 24h }\n\
+         \x20 - name: use_other\n    command: \"echo $ARC_PARAM_OTHER\"\n\
+         \x20 - name: publish\n    op: opendal_put@1\n    with:\n\
+         \x20     from: data.txt\n\
+         \x20     to: s3://bucket/ARC_PARAM_TAG/data.txt\n",
+        &[("fresh.txt", "ok"), ("data.txt", "payload\n")],
+    );
+
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let graph = AssetGraph::build(&manifest, dir.path());
+    let all_produced = all_produced_assets(&graph);
+    let state = MockStateBackend::new();
+    let env = HashMap::new();
+    let no_strip = std::collections::BTreeSet::new();
+
+    // Normal plan (no_publish = false): publish will run, so get_tag is stale too.
+    let plan = would_run(&manifest, dir.path(), &graph).unwrap();
+    assert!(plan.stale.contains("publish"), "stale={:?}", plan.stale);
+    assert!(plan.stale.contains("get_tag"), "stale={:?}", plan.stale);
+    assert!(plan.stale.contains("get_other"), "stale={:?}", plan.stale);
+
+    let normal = compute_staleness(&mut StalenessInputs {
+        protocol: ProtocolAssets {
+            manifest: &manifest,
+            dir: dir.path(),
+            source_dir: dir.path(),
+            state: &state,
+            asset_graph: &graph,
+            all_produced: &all_produced,
+        },
+        force: false,
+        no_publish: false,
+        env: Some(&env),
+        strip_env: &no_strip,
+        secret_resolver: None,
+        resolved_params: &env,
+        packs: &PackPlan::default(),
+        step_needs: None,
+        external_cache: None,
+    })
+    .unwrap();
+    assert!(normal.stale.contains("publish"));
+    assert!(normal.stale.contains("get_tag"));
+    assert!(normal.stale.contains("get_other"));
+
+    // With no_publish = true: publish is skipped so get_tag stays skipped, while the
+    // non-publishing always-running step still pulls get_other in.
+    let skipped = compute_staleness(&mut StalenessInputs {
+        protocol: ProtocolAssets {
+            manifest: &manifest,
+            dir: dir.path(),
+            source_dir: dir.path(),
+            state: &state,
+            asset_graph: &graph,
+            all_produced: &all_produced,
+        },
+        force: false,
+        no_publish: true,
+        env: Some(&env),
+        strip_env: &no_strip,
+        secret_resolver: None,
+        resolved_params: &env,
+        packs: &PackPlan::default(),
+        step_needs: None,
+        external_cache: None,
+    })
+    .unwrap();
+    assert!(!skipped.stale.contains("get_tag"));
+    assert_eq!(
+        skipped.skip_reasons.get("get_tag"),
+        Some(&SkipReason::PreconditionModifiedAfter)
+    );
+    assert!(skipped.stale.contains("get_other"));
+
+    // Full runner path under --no-publish with ducklake_write@1 (default http-fetch feature).
+    #[cfg(feature = "http-fetch")]
+    {
+        let pub_dir = tempfile::tempdir().unwrap();
+        setup_project(
+            pub_dir.path(),
+            "\
+name: pub_capture
+engine: duckdb
+steps:
+  - name: get_tag
+    command: \"echo tag\"
+    output: tag
+    preconditions:
+      - modified_after: { path: fresh.txt, period: 24h }
+  - name: publish
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/ARC_PARAM_TAG/
+      catalog: catalog/t.ducklake
+      data_path: lake/
+      local_catalog: build/lake/t.ducklake
+      tables:
+        - table: demo.t
+          from: build/t.parquet
+          descriptor: t.datapackage.json
+      credential:
+        type: r2
+        bucket: test-bucket
+        env:
+          key_id: KID
+          secret: SEC
+          account_id: ACC
+",
+            &[("fresh.txt", "ok")],
+        );
+        let pub_state = MockStateBackend::new();
+        let engine = MockEngine::new();
+        engine.set_simulated_stdout("one");
+        run_with_request(
+            pub_dir.path(),
+            &engine,
+            &pub_state,
+            RunRequest {
+                overrides: RunOverrides {
+                    no_publish: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(executed(pub_dir.path()).is_empty());
+    }
+}
+
+/// Chained precondition-gated commands all run when an always-running step names the tail.
+#[test]
+fn chained_precondition_gated_captures_run_for_an_always_running_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: get_a\n    command: \"echo a\"\n    output: a\n\
+         \x20   preconditions:\n      - modified_after: { path: fresh.txt, period: 24h }\n\
+         \x20 - name: get_b\n    command: \"echo $ARC_PARAM_A\"\n    output: b\n\
+         \x20   preconditions:\n      - modified_after: { path: fresh.txt, period: 24h }\n\
+         \x20 - name: use_b\n    command: \"echo $ARC_PARAM_B\"\n",
+        &[("fresh.txt", "ok")],
+    );
+    let state = MockStateBackend::new();
+    let engine = MockEngine::new();
+    engine.set_simulated_stdout("val");
+    run(dir.path(), &engine, &state, false).unwrap();
+    assert_eq!(executed(dir.path()), ["get_a", "get_b", "use_b"]);
+    assert!(engine.calls.borrow().iter().any(|c| matches!(
+        c,
+        MockCall::Command { command, env, .. }
+            if command == "echo $ARC_PARAM_A"
+                && env.get("ARC_PARAM_A").map(String::as_str) == Some("val")
+    )));
+    assert!(engine.calls.borrow().iter().any(|c| matches!(
+        c,
+        MockCall::Command { command, env, .. }
+            if command == "echo $ARC_PARAM_B"
+                && env.get("ARC_PARAM_B").map(String::as_str) == Some("val")
+    )));
+}

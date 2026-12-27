@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 #[cfg(test)]
 use crate::connection::connection_prelude;
 use crate::connection::{
-    IMPLICIT_ENGINE_ALIAS, PreludeMode, PreludeOptions, SkippedConnection,
+    IMPLICIT_ENGINE_ALIAS, PostgresSession, PreludeMode, PreludeOptions, SkippedConnection,
     connection_prelude_within,
 };
 use crate::error::{Error, Result};
@@ -308,7 +308,7 @@ fn attach_connections(
     env: &HashMap<String, String>,
     process_env: &dyn Fn(&str) -> Option<String>,
     on_hand: &ExtensionsOnHand,
-    statement_timeout_ms: Option<u64>,
+    pg: PostgresSession<'_>,
 ) -> Attachments {
     let options = |installed: Option<BTreeSet<String>>| PreludeOptions {
         mode: PreludeMode::BestEffort,
@@ -329,9 +329,7 @@ fn attach_connections(
     for (name, one) in one_connection_each(manifest) {
         // Built first as though every extension were installed, so an extension `arc run`
         // would refuse is named as `arc run` names it, installed or not.
-        let build = |installed| {
-            connection_prelude_within(&one, dir, &env, &options(installed), statement_timeout_ms)
-        };
+        let build = |installed| connection_prelude_within(&one, dir, &env, &options(installed), pg);
         let prelude = build(None).and_then(|probe| {
             match refused_extensions(&probe.required_extensions, &manifest.extensions, on_hand) {
                 Some(reason) if probe.skipped.is_empty() => Ok(Err(reason)),
@@ -426,20 +424,12 @@ pub(crate) fn attach_one_read_only(
     connection: &crate::connection::Connection,
     dir: &Path,
     env: &HashMap<String, String>,
-    statement_timeout_ms: Option<u64>,
+    pg: PostgresSession<'_>,
 ) -> std::result::Result<Vec<String>, String> {
     let manifest = one_connection_manifest(name, connection);
     let on_hand = ExtensionsOnHand::read(conn);
     let process_env = |var: &str| std::env::var(var).ok();
-    let attached = attach_connections(
-        conn,
-        &manifest,
-        dir,
-        env,
-        &process_env,
-        &on_hand,
-        statement_timeout_ms,
-    );
+    let attached = attach_connections(conn, &manifest, dir, env, &process_env, &on_hand, pg);
     match attached.skipped.into_iter().next() {
         Some(skipped) => Err(skipped.reason),
         None => Ok(attached.secrets),
@@ -493,7 +483,9 @@ fn install_missing(
         statically_linked: on_hand.linked.clone(),
         installed_extensions: None,
     };
-    let Ok(probe) = connection_prelude_within(manifest, dir, env, &options, None) else {
+    let Ok(probe) =
+        connection_prelude_within(manifest, dir, env, &options, PostgresSession::default())
+    else {
         return Ok(());
     };
     let missing: Vec<&str> = probe
@@ -552,7 +544,7 @@ impl Inspection {
             &lookup,
             &|var| std::env::var(var).ok(),
             &on_hand,
-            None,
+            PostgresSession::default(),
         );
         self.skipped = attached.skipped;
         self.secrets = attached.secrets;
@@ -1137,8 +1129,8 @@ pub(crate) fn failed_statements(answer: &Value) -> Vec<u64> {
 /// SQL to the connection's database, reach it outside the read-only catalogue, or write
 /// to it (`postgres_query`, `postgres_execute`, `mysql_query`, `sqlite_scan`,
 /// `sqlite_attach`, `bigquery_execute`, `snowflake_query`, `ducklake_expire_snapshots`,
-/// `ducklake_cleanup_old_files`, and their kin).
-const CONNECTION_FUNCTION_PREFIXES: [&str; 9] = [
+/// `ducklake_cleanup_old_files`, `mssql_exec`, `databricks_query`, and their kin).
+const CONNECTION_FUNCTION_PREFIXES: [&str; 11] = [
     "postgres_",
     "mysql_",
     "sqlite_",
@@ -1148,6 +1140,8 @@ const CONNECTION_FUNCTION_PREFIXES: [&str; 9] = [
     "redshift_",
     "ducklake_",
     "md_",
+    "mssql_",
+    "databricks_",
 ];
 
 /// Words in a function's name that mark one which may run SQL or a plan handed to it
@@ -1246,6 +1240,85 @@ fn gate(conn: &Connection, sql: &str, connections: bool) -> Result<Vec<String>> 
             .map_err(db_error)
         })
         .collect()
+}
+
+/// Gate `sql` as a single read-only DuckDB `SELECT` statement: refuses anything that is
+/// not one `SELECT`, and when `connections` is true refuses any call that could send SQL
+/// to a connection outside its read-only catalogue.
+pub(crate) fn gate_single_select(
+    conn: &Connection,
+    sql: &str,
+    connections: bool,
+) -> Result<String> {
+    let mut statements = gate(conn, sql, connections)?;
+    if statements.len() != 1 {
+        return Err(refusal(format!(
+            "{GATE_REFUSAL}: expected one SELECT statement, found {}",
+            statements.len()
+        )));
+    }
+    Ok(statements.remove(0))
+}
+
+/// Read every column and row of a Parquet file into the same JSON shapes [`query`]
+/// returns: `(columns, rows)` where each column is `{"name": ..., "type": ...}` and each
+/// row is an array of JSON values in column order.
+#[cfg(feature = "mcp")]
+pub(crate) fn read_parquet_json(path: &Path) -> Result<(Vec<Value>, Vec<Value>)> {
+    let conn = crate::scratch_duckdb::open_in_memory().map_err(db_error)?;
+    let path_str = path.to_str().ok_or_else(|| {
+        refusal(format!(
+            "cannot read parquet path {}: not valid UTF-8",
+            path.display()
+        ))
+    })?;
+    let lit = format!("'{}'", path_str.replace('\'', "''"));
+    let select = format!("SELECT * FROM read_parquet({lit})");
+    let mut desc_stmt = conn
+        .prepare(&format!(
+            "SELECT column_name, column_type FROM (DESCRIBE ({select}))"
+        ))
+        .map_err(db_error)?;
+    let described: Vec<(String, String)> = desc_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(db_error)?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(db_error)?;
+
+    let columns: Vec<Value> = described
+        .iter()
+        .map(|(name, ty)| json!({ "name": name, "type": ty }))
+        .collect();
+    if described.is_empty() {
+        return Ok((columns, Vec::new()));
+    }
+
+    let renamed: Vec<String> = (0..described.len()).map(|i| format!("c{i}")).collect();
+    let values: Vec<String> = described
+        .iter()
+        .zip(&renamed)
+        .map(|((_, ty), col)| json_value_sql(&format!("q.{col}"), ty))
+        .collect();
+    let sql = format!(
+        "SELECT {} FROM ({select}) AS q({})",
+        values.join(", "),
+        renamed.join(", ")
+    );
+    let mut rows = Vec::new();
+    let mut stmt = conn.prepare(&sql).map_err(db_error)?;
+    let stream = stmt.stream_arrow([]).map_err(db_error)?;
+    for batch_result in stream {
+        let batch = batch_result.map_err(db_error)?;
+        for r in 0..batch.num_rows() {
+            let mut row_vals = Vec::with_capacity(described.len());
+            for c in 0..described.len() {
+                let cell = arrow_string_cell(batch.column(c), c, r).map_err(db_error)?;
+                row_vals.push(cell_value(cell));
+            }
+            rows.push(Value::Array(row_vals));
+        }
+    }
+    Ok((columns, rows))
 }
 
 /// One statement's result: see [`query`].
@@ -1865,7 +1938,7 @@ mod tests {
             &env,
             &|_| None,
             &installed(&["postgres"]),
-            None,
+            PostgresSession::default(),
         );
         assert_eq!(attached.skipped.len(), 1);
         assert_eq!(attached.skipped[0].name, IMPLICIT_ENGINE_ALIAS);
@@ -1900,7 +1973,7 @@ mod tests {
             &env,
             &|_| None,
             &installed(&["bigquery"]),
-            None,
+            PostgresSession::default(),
         );
         assert_eq!(attached.skipped.len(), 1);
         let reason = &attached.skipped[0].reason;
@@ -1933,7 +2006,7 @@ mod tests {
             &HashMap::new(),
             &|_| None,
             &installed(&["athena", "redshift", "aws"]),
-            None,
+            PostgresSession::default(),
         );
         let names: Vec<&str> = attached.skipped.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["lake", "wh"]);
@@ -2126,6 +2199,14 @@ mod tests {
             (
                 "SELECT * FROM bigquery_execute('wh', 'DROP TABLE d.t')",
                 "bigquery_execute",
+            ),
+            (
+                "SELECT * FROM mssql_exec('wh', 'DELETE FROM t')",
+                "mssql_exec",
+            ),
+            (
+                "SELECT * FROM databricks_query('wh', 'SELECT 1')",
+                "databricks_query",
             ),
             (
                 "SELECT * FROM snowflake_query('wh', 'SELECT 1')",

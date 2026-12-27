@@ -246,6 +246,16 @@ pub enum Limit {
     Bytes,
 }
 
+/// Where a browsing query runs: inside the database itself in its own SQL, or in DuckDB
+/// SQL over the session's attached connections and, where given, the Protocol's own
+/// tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QueryIn {
+    Database,
+    DuckDb,
+}
+
 /// How much one request may read, and for how long.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
@@ -439,6 +449,22 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Limit::Time).unwrap(),
             serde_json::json!("time")
+        );
+        assert_eq!(
+            serde_json::to_value(QueryIn::Database).unwrap(),
+            serde_json::json!("database")
+        );
+        assert_eq!(
+            serde_json::to_value(QueryIn::DuckDb).unwrap(),
+            serde_json::json!("duckdb")
+        );
+        assert_eq!(
+            serde_json::from_str::<QueryIn>("\"database\"").unwrap(),
+            QueryIn::Database
+        );
+        assert_eq!(
+            serde_json::from_str::<QueryIn>("\"duckdb\"").unwrap(),
+            QueryIn::DuckDb
         );
         let error = DatabaseError::new(DatabaseErrorCode::NotFound, "no table");
         assert_eq!(

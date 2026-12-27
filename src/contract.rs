@@ -1244,10 +1244,10 @@ pub fn newest_contract_with_engine(runs_dir: &Path) -> Option<Contract> {
     })
 }
 
-/// Write the contract to `<runs_dir>/<run_id>.json` (pretty-printed) after scrubbing
-/// sensitive values held by `scrubber` from free-text and user-value fields only, leaving
-/// enum-typed fields, identifiers, paths, hashes, and object keys intact so the written
-/// record still deserialises as [`Contract`].
+/// Write the contract atomically to `<runs_dir>/<run_id>.json` (pretty-printed) after
+/// scrubbing sensitive values held by `scrubber` from free-text and user-value fields only,
+/// leaving enum-typed fields, identifiers, paths, hashes, and object keys intact so the
+/// written record still deserialises as [`Contract`].
 pub(crate) fn write_contract_scrubbed(
     runs_dir: &Path,
     run_id: &str,
@@ -1260,7 +1260,7 @@ pub(crate) fn write_contract_scrubbed(
             serde_json::from_str::<Contract>(&json).is_ok(),
             "written run contract must deserialise as Contract"
         );
-        std::fs::write(path, json)
+        crate::edit::write_atomic(&path, json.as_bytes()).map_err(std::io::Error::other)
     })
 }
 

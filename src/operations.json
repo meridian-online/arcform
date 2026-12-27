@@ -1,5 +1,5 @@
 {
- "landscape_commit": "153fd41",
+ "landscape_commit": "5681216",
  "operations": [
   {
    "aliases": [
@@ -6363,6 +6363,212 @@
   {
    "aliases": [
     {
+     "source": "Apache Hop",
+     "word": "(Experimental) Beam Hive catalog input"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Beam BigQuery Input"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Beam Bigtable input"
+    },
+    {
+     "word": "BigQuery"
+    },
+    {
+     "word": "Calgary Input"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Cassandra Input"
+    },
+    {
+     "word": "Connect"
+    },
+    {
+     "word": "CouchDB Input"
+    },
+    {
+     "word": "Custom connectors"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Database (SQL)"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Query Reader"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Reader"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Table Selector"
+    },
+    {
+     "word": "DuckDB Quack"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ExecuteSQL"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ExecuteSQLRecord"
+    },
+    {
+     "word": "HBase Input"
+    },
+    {
+     "word": "Import from database"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "LDAP Input"
+    },
+    {
+     "word": "Lookup Activity"
+    },
+    {
+     "word": "Microsoft Access Input"
+    },
+    {
+     "word": "Mondrian Input"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "MongoDB Input"
+    },
+    {
+     "word": "MotherDuck"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Neo4j Cypher"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Neo4j Cypher builder"
+    },
+    {
+     "word": "OLAP Input"
+    },
+    {
+     "word": "Palo cell input"
+    },
+    {
+     "word": "Palo dim input"
+    },
+    {
+     "word": "pgvector (Postgres)"
+    },
+    {
+     "word": "Read Access"
+    },
+    {
+     "word": "Read Cassandra"
+    },
+    {
+     "word": "Read Database"
+    },
+    {
+     "word": "Read MongoDB"
+    },
+    {
+     "source": "Polars",
+     "word": "read_database"
+    },
+    {
+     "source": "Polars",
+     "word": "read_database_uri"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Redis Input"
+    },
+    {
+     "word": "Redshift"
+    },
+    {
+     "word": "Retrieve"
+    },
+    {
+     "word": "Search Solr (Data)"
+    },
+    {
+     "word": "Search Solr (Documents)"
+    },
+    {
+     "word": "Search Splunk"
+    },
+    {
+     "word": "Source"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Splunk input"
+    },
+    {
+     "word": "SQLite"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Table Input"
+    },
+    {
+     "word": "Virtual Connections"
+    }
+   ],
+   "long_name": "read-table",
+   "sentence": "Read a table from a database connection, taking all columns or only the ones you choose.",
+   "title": "Read a table"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "DB Looper"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Parameterized Query Reader"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Query"
+    },
+    {
+     "source": "VisiData",
+     "word": "edit-sql"
+    },
+    {
+     "source": "VisiData",
+     "word": "exec-sql"
+    },
+    {
+     "word": "Execute in Source"
+    },
+    {
+     "word": "fabric.spark_sql"
+    },
+    {
+     "word": "Select matching database rows"
+    },
+    {
+     "word": "Value.NativeQuery"
+    }
+   ],
+   "long_name": "query-in-database",
+   "sentence": "Run a query inside a database and bring its result back as a table.",
+   "title": "Query a database"
+  },
+  {
+   "aliases": [
+    {
      "source": "curl",
      "word": "curl"
     },
@@ -7277,6 +7483,55 @@
    "long_name": "google_sheets_write",
    "sentence": "Replace what a sheet of a Google Sheets spreadsheet holds with a table.",
    "title": "Write to Google Sheets"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Detect language"
+    },
+    {
+     "word": "Language detection"
+    },
+    {
+     "word": "Sentiment analysis"
+    },
+    {
+     "word": "Score sentiment"
+    },
+    {
+     "word": "VADER sentiment"
+    },
+    {
+     "word": "whatlang"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "analyse_text",
+   "sentence": "Add VADER sentiment scores and detected language columns for each row of a text column.",
+   "title": "Score sentiment and detect language"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Latent Dirichlet allocation"
+    },
+    {
+     "word": "LatentDirichletAllocation"
+    },
+    {
+     "word": "LDA"
+    },
+    {
+     "word": "Topic modelling"
+    },
+    {
+     "word": "Topic modeling"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "find_topics",
+   "sentence": "Discover topics across a Parquet file's text column with latent Dirichlet allocation, writing the topics and each document's topic weights.",
+   "title": "Find topics in text"
   }
  ],
  "version": 1

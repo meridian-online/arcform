@@ -644,6 +644,7 @@ fn model(operation: &str, arguments: Value) -> OperationModel {
         group: None,
         tags: &[],
         secrets: &[],
+        connection: None,
     })
     .unwrap_or_else(|e| panic!("{operation} {arguments}: {e}"))
 }

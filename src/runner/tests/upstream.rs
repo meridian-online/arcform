@@ -448,10 +448,227 @@ fn a_run_that_cannot_read_what_a_step_last_read_ends_in_error() {
     assert_eq!(record["run"]["outcome"], "partial");
     let error = record["run"]["error"].as_str().unwrap();
     assert!(error.contains("the state cannot be read"), "{error}");
+    let load_step = record["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "load")
+        .unwrap();
+    assert_eq!(load_step["status"]["state"], "failed");
+    assert_eq!(load_step["attempts"], 0);
+    assert!(
+        load_step["status"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("the state cannot be read")),
+        "{load_step:?}"
+    );
     let stream = fs::read_to_string(log.join("run-2.jsonl")).unwrap();
-    let last: serde_json::Value = serde_json::from_str(stream.lines().last().unwrap()).unwrap();
+    let lines: Vec<serde_json::Value> = stream
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["step"] == "load" && l["state"] == "failed"),
+        "{lines:?}"
+    );
+    let last = lines.last().unwrap();
     assert_eq!(last["event"], "run_complete");
     assert_eq!(last["outcome"], "partial");
+}
+
+/// A backend whose `get_step_state` for `target` fails once, on the first read after
+/// `engine` has executed at least `after_sql_calls` SQL steps.
+struct FailsReadAfterSqlRun<'a> {
+    inner: MockStateBackend,
+    engine: &'a MockEngine,
+    target: &'static str,
+    after_sql_calls: usize,
+    failed: std::cell::Cell<bool>,
+}
+
+impl StateBackend for FailsReadAfterSqlRun<'_> {
+    fn init(&self) -> Result<()> {
+        self.inner.init()
+    }
+
+    fn get_step_state(&self, step_name: &str) -> Result<Option<crate::state::StepState>> {
+        if !self.failed.get()
+            && step_name == self.target
+            && sql_run(self.engine).len() >= self.after_sql_calls
+        {
+            self.failed.set(true);
+            return Err(Error::StateBackend(
+                "the upstream state cannot be read".to_string(),
+            ));
+        }
+        self.inner.get_step_state(step_name)
+    }
+
+    fn record_step(
+        &self,
+        step_name: &str,
+        ran_with: RanWith<'_>,
+        status: StepStatus,
+    ) -> Result<()> {
+        self.inner.record_step(step_name, ran_with, status)
+    }
+
+    fn start_run(&self) -> Result<String> {
+        self.inner.start_run()
+    }
+
+    fn finish_run(
+        &self,
+        run_id: &str,
+        steps_executed: usize,
+        outcome: &str,
+        total_retries: usize,
+    ) -> Result<()> {
+        self.inner
+            .finish_run(run_id, steps_executed, outcome, total_retries)
+    }
+}
+
+/// A state read failure inside `upstream_inputs` right after a step executes still finishes
+/// the run row as `error`, marks that step `failed` in the run log and stream (rather than
+/// leaving it `skipped`), and does not count it as succeeded.
+#[test]
+fn a_state_read_failure_while_recording_upstream_inputs_marks_the_step_failed() {
+    let manifest = "\
+name: t
+engine: duckdb
+steps:
+  - name: load
+    sql: models/load.sql
+  - name: copy
+    sql: models/copy.sql
+    depends_on: [data/in.txt]
+";
+    // Case 1: `load` is skipped, `copy` runs, and reading `load` for `copy`'s `input_hash` fails.
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        manifest,
+        &[
+            ("data/in.txt", "v1\n"),
+            ("models/load.sql", "CREATE TABLE a AS SELECT 1 AS n;\n"),
+            ("models/copy.sql", "CREATE TABLE t AS SELECT * FROM a;\n"),
+        ],
+    );
+    let inner = MockStateBackend::new();
+    run(dir.path(), &MockEngine::new(), &inner, false).unwrap();
+
+    // Change `data/in.txt` so `load` stays fresh and `copy` runs; fail the read of `load`
+    // inside `upstream_inputs` right after `copy` has executed.
+    fs::write(dir.path().join("data/in.txt"), "v2\n").unwrap();
+    let engine = MockEngine::new();
+    let state = FailsReadAfterSqlRun {
+        inner,
+        engine: &engine,
+        target: "load",
+        after_sql_calls: 1,
+        failed: std::cell::Cell::new(false),
+    };
+    let err = run(dir.path(), &engine, &state, false).unwrap_err();
+    assert!(matches!(err, Error::StateBackend(_)), "{err:?}");
+    assert!(state.failed.get(), "failed on the post-step upstream read");
+    assert_eq!(sql_run(&engine).len(), 1, "copy executed before failing");
+
+    assert_eq!(
+        state.inner.runs.borrow()[1].1,
+        Some((1, "error".to_string())),
+        "state row finished as error with 1 executed step"
+    );
+    let log = dir.path().join("build/.arcform/runs");
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(log.join("run-2.json")).unwrap()).unwrap();
+    assert_eq!(
+        record["run"]["outcome"], "error",
+        "no step succeeded in this run"
+    );
+    assert!(
+        record["run"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("the upstream state cannot be read")),
+        "{record:?}"
+    );
+    let steps = record["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["status"]["state"], "skipped");
+    assert_eq!(steps[1]["status"]["state"], "failed");
+    assert_eq!(steps[1]["attempts"], 1);
+    assert!(
+        steps[1]["duration_sec"].as_f64().is_some_and(|d| d > 0.0),
+        "{steps:?}"
+    );
+    assert!(
+        steps[1]["status"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("the upstream state cannot be read")),
+        "{steps:?}"
+    );
+    let stream_lines: Vec<serde_json::Value> = fs::read_to_string(log.join("run-2.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        stream_lines
+            .iter()
+            .any(|l| l["step"] == "copy" && l["state"] == "failed"),
+        "{stream_lines:?}"
+    );
+    let last = stream_lines.last().unwrap();
+    assert_eq!(last["event"], "run_complete");
+    assert_eq!(last["outcome"], "error");
+
+    // Case 2: both `load` and `copy` run (`--force`), `load` succeeds, and reading `load`
+    // inside `copy`'s `upstream_inputs` fails -> run log and stream say `partial`.
+    let dir2 = tempfile::tempdir().unwrap();
+    setup_project(
+        dir2.path(),
+        manifest,
+        &[
+            ("data/in.txt", "v1\n"),
+            ("models/load.sql", "CREATE TABLE a AS SELECT 1 AS n;\n"),
+            ("models/copy.sql", "CREATE TABLE t AS SELECT * FROM a;\n"),
+        ],
+    );
+    let engine2 = MockEngine::new();
+    let state2 = FailsReadAfterSqlRun {
+        inner: MockStateBackend::new(),
+        engine: &engine2,
+        target: "load",
+        after_sql_calls: 2,
+        failed: std::cell::Cell::new(false),
+    };
+    let err2 = run(dir2.path(), &engine2, &state2, true).unwrap_err();
+    assert!(matches!(err2, Error::StateBackend(_)), "{err2:?}");
+    assert!(state2.failed.get());
+    assert_eq!(
+        state2.inner.runs.borrow()[0].1,
+        Some((2, "error".to_string()))
+    );
+    let log2 = dir2.path().join("build/.arcform/runs");
+    let record2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(log2.join("run-1.json")).unwrap()).unwrap();
+    assert_eq!(record2["run"]["outcome"], "partial");
+    assert_eq!(record2["steps"][0]["status"]["state"], "success");
+    assert_eq!(record2["steps"][1]["status"]["state"], "failed");
+    assert_eq!(record2["steps"][1]["attempts"], 1);
+    let stream2: Vec<serde_json::Value> = fs::read_to_string(log2.join("run-1.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        stream2
+            .iter()
+            .any(|l| l["step"] == "copy" && l["state"] == "failed"),
+        "{stream2:?}"
+    );
+    assert_eq!(stream2.last().unwrap()["outcome"], "partial");
 }
 
 // ---- An upstream asset rebuilt in a run that stopped before its reader ----

@@ -260,7 +260,7 @@ fn every_column_argument_says_whether_it_names_a_column_of_a_read_or_a_new_one()
         }
     }
     assert_eq!(
-        seen, 183,
+        seen, 184,
         "the column arguments the catalogue holds changed"
     );
     let new_ones = |op: &str| -> Vec<String> {

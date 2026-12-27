@@ -74,6 +74,7 @@ fn tide_capture() -> RecordedStep {
         stage: None,
         group: None,
         tags: Vec::new(),
+        connection: None,
     }
 }
 
@@ -143,6 +144,7 @@ fn a_second_recording_takes_the_next_number() {
         stage: None,
         group: None,
         tags: Vec::new(),
+        connection: None,
     };
     let (sql_rel, validated) = record_step(dir.path(), &second).expect("second records");
     assert_eq!(sql_rel, Path::new("models").join("02_spring_tides.sql"));
@@ -184,6 +186,7 @@ fn a_refused_promotion_leaves_manifest_and_models_untouched() {
         stage: None,
         group: None,
         tags: Vec::new(),
+        connection: None,
     };
     match record_step(dir.path(), &duplicate) {
         Err(Error::ManifestValidation(msg)) => {
@@ -678,6 +681,7 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
             stage: None,
             group: None,
             tags: Vec::new(),
+            connection: None,
         },
     )
     .expect("first promotion records");
@@ -698,6 +702,7 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
             stage: None,
             group: None,
             tags: Vec::new(),
+            connection: None,
         },
     )
     .expect("second promotion records");
@@ -731,6 +736,7 @@ fn recording_with_extensions_splices_sequence_and_preserves_every_other_byte() {
         stage: None,
         group: None,
         tags: Vec::new(),
+        connection: None,
     };
 
     let (sql_rel, validated) = record_step(dir.path(), &step).expect("records with extensions");

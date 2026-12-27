@@ -484,6 +484,12 @@ pub(crate) fn plan_test(
             with_kinds(&assets, assets.inputs.iter()),
             with_kinds(&assets, assets.outputs.iter()),
         )?;
+        if assets.has_unresolved_file_write {
+            return Err(format!(
+                "{who} writes a file whose destination cannot be determined statically, \
+                 so a test cannot guarantee it stays inside the Protocol's folder"
+            ));
+        }
         for path in assets
             .outputs
             .iter()
@@ -661,6 +667,12 @@ pub(super) fn inspect_protocol(
         // A path a step arc runs writes must stay in the copy. A `command:` step's writes
         // are its own: arc cannot see them, so what it declares is not held to this.
         if step.sql.is_some() || step.is_check() || step.is_measure() || step.op.is_some() {
+            if a.has_unresolved_file_write {
+                return Err(format!(
+                    "{who} writes a file whose destination cannot be determined statically, \
+                     so a test cannot guarantee it stays inside the Protocol's folder"
+                ));
+            }
             for path in a
                 .produces
                 .iter()
@@ -694,8 +706,10 @@ pub(super) fn inspect_protocol(
         let Some(path) = hook.as_ref().and_then(|h| h.sql.as_deref()) else {
             continue;
         };
+        let full = crate::protocol_files::checked_sql_path(dir, path)
+            .map_err(|e| format!("hook '{slot}': {e}"))?;
         // A file that cannot be read is the run's to report, not the plan's.
-        let Ok(sql) = std::fs::read_to_string(dir.join(path)) else {
+        let Ok(sql) = std::fs::read_to_string(&full) else {
             continue;
         };
         let assets = read_unfixturable_sql(manifest, catalog, &sql).merged();
@@ -707,6 +721,12 @@ pub(super) fn inspect_protocol(
             with_kinds(&assets, assets.inputs.iter()),
             with_kinds(&assets, assets.outputs.iter()),
         )?;
+        if assets.has_unresolved_file_write {
+            return Err(format!(
+                "{who} writes a file whose destination cannot be determined statically, \
+                 so a test cannot guarantee it stays inside the Protocol's folder"
+            ));
+        }
         for path in assets
             .outputs
             .iter()
@@ -952,9 +972,8 @@ impl<'a> Reach<'a> {
 fn qualified_target(dir: &Path, step: &Step, table: &str) -> Option<Vec<String>> {
     use sqlparser::ast::Statement;
     use sqlparser::dialect::DuckDbDialect;
-    use sqlparser::parser::Parser;
     let sql = std::fs::read_to_string(dir.join(step.sql.as_deref()?)).ok()?;
-    let statements = Parser::parse_sql(&DuckDbDialect {}, &sql).ok()?;
+    let statements = crate::introspect::parse_sql_guarded(&DuckDbDialect {}, &sql).ok()?;
     statements.iter().find_map(|statement| {
         let Statement::CreateTable(create) = statement else {
             return None;
@@ -2721,5 +2740,80 @@ steps:
         );
         assert!(plan.placements[0].table_schema.is_empty());
         assert_eq!(plan.placements[0].dest, ".arc-test/fixtures/orders.v2.csv");
+    }
+
+    #[test]
+    fn plan_refuses_unresolved_file_writes_in_break_and_hook_and_escaping_hook_paths() {
+        let break_yaml = "\
+name: t
+steps:
+  - name: fetch
+    op: http_fetch@1
+    with:
+      url: https://example.org/a.csv
+      out: data/a.csv
+  - name: load
+    sql: load.sql
+";
+        let load_sql = "CREATE TABLE orders AS SELECT * FROM read_csv('data/a.csv');\n";
+
+        let break_err = plan_manifest(
+            break_yaml,
+            &[("load.sql", load_sql)],
+            &test_with(
+                &[("fetch", "t.csv")],
+                &[("fetch", "COPY orders TO PROGRAM 'cat';")],
+            ),
+        )
+        .expect_err("break with unresolved file write must be refused");
+        assert!(
+            break_err.contains("the break of fetch") && break_err.contains("statically"),
+            "{break_err}"
+        );
+
+        let hook_write_yaml = "\
+name: t
+hooks:
+  on_success:
+    name: after
+    sql: hooks/after.sql
+steps:
+  - name: load
+    sql: load.sql
+";
+        let hook_write_err = plan_manifest(
+            hook_write_yaml,
+            &[
+                ("load.sql", load_sql),
+                ("hooks/after.sql", "COPY orders TO PROGRAM 'cat';\n"),
+            ],
+            &test_with(&[], &[]),
+        )
+        .expect_err("hook with unresolved file write must be refused");
+        assert!(
+            hook_write_err.contains("hook 'on_success'") && hook_write_err.contains("statically"),
+            "{hook_write_err}"
+        );
+
+        let hook_escape_yaml = "\
+name: t
+hooks:
+  on_init:
+    name: init
+    sql: ../outside.sql
+steps:
+  - name: load
+    sql: load.sql
+";
+        let hook_escape_err = plan_manifest(
+            hook_escape_yaml,
+            &[("load.sql", load_sql)],
+            &test_with(&[], &[]),
+        )
+        .expect_err("hook with escaping SQL path must be refused");
+        assert!(
+            hook_escape_err.contains("hook 'on_init'") && hook_escape_err.contains("outside"),
+            "{hook_escape_err}"
+        );
     }
 }

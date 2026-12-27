@@ -61,6 +61,7 @@ fn an_operation_records_its_stage_group_and_tags_and_a_step_without_them_splices
         group: Some("cities_join"),
         tags: &tags,
         secrets: &[],
+        connection: None,
     };
     record_operation(&dir, &request, &history).unwrap();
     let plain = OperationRequest {
@@ -221,6 +222,7 @@ fn reads_back_refuses_a_step_whose_stage_group_or_tags_differ() {
         stage: Some("acquire".to_string()),
         group: Some("g".to_string()),
         tags: vec!["t".to_string(), "t".to_string()],
+        connection: None,
     };
     let sql = "models/01_big.sql";
     let exact = "    stage: acquire\n    group: g\n    tags: [t]\n";

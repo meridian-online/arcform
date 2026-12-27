@@ -127,13 +127,15 @@ const GEOCODE_ADDRESS: &str = "geocode-address";
 const GRID_CELL: &str = "grid-cell";
 const ROUTE_NETWORK: &str = "route-network";
 const JOIN_SPATIAL: &str = "join-spatial";
+const READ_TABLE: &str = "read-table";
+const QUERY_IN_DATABASE: &str = "query-in-database";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
 /// `lake_descriptor`, `reconcile`, `google_sheets_write`, `stata_write`, `statistics_read`, `pdf_read`,
 /// `evtx_read` and the `opendal_*` operators,
 /// and `libpostal` only running `parse_international_address`.
-const OPERATORS: [&str; 36] = [
+const OPERATORS: [&str; 38] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -170,6 +172,8 @@ const OPERATORS: [&str; 36] = [
     "stata_write",
     "google_sheets_write",
     "image_embed",
+    "analyse_text",
+    "find_topics",
 ];
 
 /// Internal publishing/discovery operators that remain resolvable by exact name
@@ -178,7 +182,7 @@ const OPERATORS: [&str; 36] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 33] = [
+const EXPLORER_OPERATORS: [&str; 35] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
@@ -212,6 +216,8 @@ const EXPLORER_OPERATORS: [&str; 33] = [
     "stata_write",
     "google_sheets_write",
     "image_embed",
+    "analyse_text",
+    "find_topics",
 ];
 
 /// Every operator this build holds: [`OPERATORS`].
@@ -529,6 +535,8 @@ fn list_prints_each_operation_with_a_sentence() {
         GRID_CELL,
         ROUTE_NETWORK,
         JOIN_SPATIAL,
+        READ_TABLE,
+        QUERY_IN_DATABASE,
     ] {
         let line = line_opening_with(&text, op);
         assert!(
@@ -629,6 +637,8 @@ fn list_prints_each_operation_with_a_sentence() {
         GRID_CELL,
         ROUTE_NETWORK,
         JOIN_SPATIAL,
+        READ_TABLE,
+        QUERY_IN_DATABASE,
     ] {
         let entry = entries
             .iter()
@@ -908,6 +918,8 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         GRID_CELL,
         ROUTE_NETWORK,
         JOIN_SPATIAL,
+        READ_TABLE,
+        QUERY_IN_DATABASE,
     ]) {
         let out = arc(&["operation", "describe", op]);
         assert_eq!(
@@ -1397,6 +1409,8 @@ fn list_prints_operations_and_explorer_facing_operators_only() {
         GRID_CELL,
         ROUTE_NETWORK,
         JOIN_SPATIAL,
+        READ_TABLE,
+        QUERY_IN_DATABASE,
     ]
     .into_iter()
     .chain(EXPLORER_OPERATORS)

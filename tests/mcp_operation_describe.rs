@@ -341,6 +341,8 @@ fn called_with_each_operator_and_operation_it_returns_what_arc_operation_describ
                 "grid-cell",
                 "route-network",
                 "join-spatial",
+                "read-table",
+                "query-in-database",
             ]
             .map(String::from),
         )
@@ -407,6 +409,8 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "stata_write",
         "google_sheets_write",
         "image_embed",
+        "analyse_text",
+        "find_topics",
     ];
     let expected: Vec<&str> = [
         "filter-rows",
@@ -498,6 +502,8 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "grid-cell",
         "route-network",
         "join-spatial",
+        "read-table",
+        "query-in-database",
     ]
     .into_iter()
     .chain(expected_operators)

@@ -337,26 +337,44 @@ pub(crate) fn resolved_step_connection<'a>(
 /// joined to `protocol_dir` without touching the filesystem. Secret values go into
 /// `CREATE TEMP SECRET`, `env_vars` or `temp_files`, never into an `ATTACH` string or a
 /// descriptor, and each is listed in `secret_values`.
+/// Per-session PostgreSQL connection-string settings applied by `arc database`:
+/// `statement_timeout` (so the server stops a slow statement) and `application_name`
+/// (so a browsing session can cancel its running backends via `pg_cancel_backend`).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct PostgresSession<'a> {
+    pub(crate) statement_timeout_ms: Option<u64>,
+    pub(crate) application_name: Option<&'a str>,
+}
+
 pub fn connection_prelude(
     manifest: &Manifest,
     protocol_dir: &Path,
     env: &HashMap<String, String>,
     options: &PreludeOptions,
 ) -> Result<ConnectionPrelude> {
-    connection_prelude_within(manifest, protocol_dir, env, options, None)
+    connection_prelude_within(
+        manifest,
+        protocol_dir,
+        env,
+        options,
+        PostgresSession::default(),
+    )
 }
 
 /// [`connection_prelude`], with each Postgres connection told to stop any one statement
-/// after `statement_timeout_ms`, where that is given: the server's own
+/// after `pg.statement_timeout_ms`, where that is given: the server's own
 /// `statement_timeout`, set through the connection string, so the statement is stopped in
 /// the database and not only abandoned by arc. `arc database` reads under it. DuckDB's
 /// `pg_statement_timeout_millis` setting was tried first and stopped nothing on 2.0.1.
+/// When `pg.application_name` is set, Postgres connections also carry it in their
+/// connection string so a browsing session can cancel its own running backends via
+/// `pg_cancel_backend`.
 pub(crate) fn connection_prelude_within(
     manifest: &Manifest,
     protocol_dir: &Path,
     env: &HashMap<String, String>,
     options: &PreludeOptions,
-    statement_timeout_ms: Option<u64>,
+    pg: PostgresSession<'_>,
 ) -> Result<ConnectionPrelude> {
     let mut out = ConnectionPrelude {
         install_statements: Vec::new(),
@@ -392,15 +410,7 @@ pub(crate) fn connection_prelude_within(
         out.descriptors.push(descriptor(name, &conn, options));
         let attached = match missing {
             Some(reason) => Err(reason),
-            None => attach(
-                name,
-                &conn,
-                protocol_dir,
-                env,
-                options,
-                &out,
-                statement_timeout_ms,
-            ),
+            None => attach(name, &conn, protocol_dir, env, options, &out, pg),
         };
         match attached {
             Ok(attached) => out.absorb(attached),
@@ -600,7 +610,7 @@ fn attach(
     env: &HashMap<String, String>,
     options: &PreludeOptions,
     so_far: &ConnectionPrelude,
-    statement_timeout_ms: Option<u64>,
+    pg: PostgresSession<'_>,
 ) -> std::result::Result<Attached, String> {
     // The connection a top-level `engine:` implies, which reads more from the environment.
     let implicit = name == IMPLICIT_ENGINE_ALIAS;
@@ -707,7 +717,8 @@ fn attach(
                 {
                     pairs.push(("connect_timeout", timeout.clone()));
                 }
-                pairs.extend(statement_timeout(postgres, statement_timeout_ms));
+                pairs.extend(statement_timeout(postgres, pg.statement_timeout_ms));
+                pairs.extend(pg_application_name(postgres, pg.application_name));
                 attach_target = conninfo(&pairs);
             } else {
                 secret.push(format!("TYPE {type_name}"));
@@ -724,7 +735,8 @@ fn attach(
                     let pairs: Vec<(&str, String)> = option_keys
                         .iter()
                         .filter_map(|(key, _)| option(key).map(|v| (*key, v.to_string())))
-                        .chain(statement_timeout(postgres, statement_timeout_ms))
+                        .chain(statement_timeout(postgres, pg.statement_timeout_ms))
+                        .chain(pg_application_name(postgres, pg.application_name))
                         .collect();
                     attach_target = conninfo(&pairs);
                 } else {
@@ -1010,6 +1022,12 @@ fn attach(
         "ATTACH {} AS {alias}{attach_options};",
         sql_lit(&attach_target)
     ));
+    // Drop the temporary secret as soon as the database is attached so step SQL cannot
+    // reuse it to attach another host, keeping it only where the extension still looks it
+    // up after ATTACH (Snowflake's `snowflake_query` and DuckLake's scoped S3 reads).
+    if !secret.is_empty() && !matches!(kind, ConnectionType::Snowflake | ConnectionType::Ducklake) {
+        statements.push(format!("DROP TEMP SECRET {secret_name};"));
+    }
 
     Ok(Attached {
         extensions,
@@ -1054,6 +1072,13 @@ fn local_path(protocol_dir: &Path, path: &str, local: bool) -> String {
 fn statement_timeout(postgres: bool, ms: Option<u64>) -> Option<(&'static str, String)> {
     ms.filter(|_| postgres)
         .map(|ms| ("options", format!("-c statement_timeout={ms}")))
+}
+
+/// libpq's `application_name` for a PostgreSQL browsing session, so a second connection
+/// can find and cancel its running backends without affecting any other client.
+fn pg_application_name(postgres: bool, name: Option<&str>) -> Option<(&'static str, String)> {
+    name.filter(|_| postgres)
+        .map(|name| ("application_name", name.to_string()))
 }
 
 /// A `key=value key=value` connection string, each value quoted libpq's way when it is
@@ -1175,6 +1200,7 @@ steps:
                 "CREATE TEMP SECRET __arc_conn_app_db (TYPE postgres, HOST 'db.internal', \
                  PORT 5432, DATABASE 'app', USER 'analyst', PASSWORD 's3cr''et');",
                 "ATTACH '' AS \"app_db\" (TYPE postgres, SECRET __arc_conn_app_db, READ_ONLY);",
+                "DROP TEMP SECRET __arc_conn_app_db;",
             ]
         );
         assert_eq!(p.secret_values, [password]);
@@ -1458,6 +1484,7 @@ steps:
                  SECRET 'awssecret', REGION 'us-east-1');",
                 "ATTACH '' AS \"ath\" (TYPE athena, SECRET __arc_conn_ath, \
                  WORKGROUP 'primary', READ_ONLY);",
+                "DROP TEMP SECRET __arc_conn_ath;",
             ]
         );
         assert_eq!(
@@ -1495,6 +1522,7 @@ steps:
                 "CREATE TEMP SECRET __arc_conn_rs (TYPE aws, PROVIDER credential_chain, \
                  REGION 'us-east-1');",
                 "ATTACH 'my-cluster/dev' AS \"rs\" (TYPE redshift, SECRET __arc_conn_rs);",
+                "DROP TEMP SECRET __arc_conn_rs;",
             ]
         );
         let forced = PreludeOptions {
@@ -2030,6 +2058,7 @@ steps:
                 "CREATE TEMP SECRET __arc_conn_m (TYPE mysql, HOST 'h', PORT 3306, \
                  DATABASE 'app', USER 'u', PASSWORD 'mypw', SSL_MODE 'required');",
                 "ATTACH '' AS \"m\" (TYPE mysql, SECRET __arc_conn_m, READ_ONLY);",
+                "DROP TEMP SECRET __arc_conn_m;",
             ]
         );
         assert_eq!(p.secret_values, ["mypw"]);
@@ -2294,6 +2323,85 @@ steps:
                 )]
             );
         }
+    }
+
+    #[test]
+    fn statement_timeout_reaches_postgres_connection_strings_and_not_mysql() {
+        let within = |yaml: &str, vars: &[(&str, &str)], ms: Option<u64>| {
+            let manifest = load(yaml).expect("manifest loads");
+            connection_prelude_within(
+                &manifest,
+                Path::new(PROTOCOL_DIR),
+                &env(vars),
+                &strict(),
+                PostgresSession {
+                    statement_timeout_ms: ms,
+                    application_name: None,
+                },
+            )
+            .expect("builds")
+        };
+
+        // Postgres with ambient auth: carries the limit when asked, and not when none is given.
+        let pg_ambient = with_connection(
+            "  app_db:\n    type: postgres\n    host: db.internal\n    port: 5432\n    \
+             database: app\n    options:\n      sslmode: require\n",
+        );
+        let p = within(&pg_ambient, &[], Some(3_000));
+        assert_eq!(
+            attaches(&p),
+            [
+                "ATTACH 'host=db.internal port=5432 dbname=app sslmode=require \
+                 options=''-c statement_timeout=3000''' AS \"app_db\" (TYPE postgres, READ_ONLY);"
+            ]
+        );
+        let p = within(&pg_ambient, &[], None);
+        assert_eq!(
+            attaches(&p),
+            [
+                "ATTACH 'host=db.internal port=5432 dbname=app sslmode=require' \
+                 AS \"app_db\" (TYPE postgres, READ_ONLY);"
+            ]
+        );
+
+        // Postgres with credentials: credentials stay in the secret while the limit rides in ATTACH.
+        let pg_creds_vars = [("PG_USER", "analyst"), ("PG_PASSWORD", "pw")];
+        let p = within(POSTGRES_WITH_CREDENTIALS, &pg_creds_vars, Some(3_000));
+        assert_eq!(
+            attaches(&p),
+            [
+                "ATTACH 'options=''-c statement_timeout=3000''' AS \"app_db\" \
+                 (TYPE postgres, SECRET __arc_conn_app_db, READ_ONLY);"
+            ]
+        );
+        let p = within(POSTGRES_WITH_CREDENTIALS, &pg_creds_vars, None);
+        assert_eq!(
+            attaches(&p),
+            ["ATTACH '' AS \"app_db\" (TYPE postgres, SECRET __arc_conn_app_db, READ_ONLY);"]
+        );
+
+        // MySQL never receives PostgreSQL's statement_timeout option, with or without credentials.
+        let mysql_ambient = with_connection(
+            "  m:\n    type: mysql\n    host: h\n    port: 3306\n    database: app\n",
+        );
+        let p = within(&mysql_ambient, &[], Some(3_000));
+        assert_eq!(
+            attaches(&p),
+            ["ATTACH 'host=h port=3306 database=app' AS \"m\" (TYPE mysql, READ_ONLY);"]
+        );
+        let mysql_creds = with_connection(
+            "  m:\n    type: mysql\n    host: h\n    port: 3306\n    database: app\n    \
+             credentials:\n      user: MY_USER\n      password: MY_PWD\n",
+        );
+        let p = within(
+            &mysql_creds,
+            &[("MY_USER", "u"), ("MY_PWD", "mypw")],
+            Some(3_000),
+        );
+        assert_eq!(
+            attaches(&p),
+            ["ATTACH '' AS \"m\" (TYPE mysql, SECRET __arc_conn_m, READ_ONLY);"]
+        );
     }
 
     #[test]

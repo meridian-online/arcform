@@ -87,7 +87,8 @@ pub(super) fn resolve_run_overrides_at(
         source_dir: source_dir.map(absolutise),
         db_override: db.map(absolutise),
         forwarded_secret_names,
-        // Not a path to resolve: the caller keeps the one it was given.
+        // Not paths to resolve: the caller keeps the ones it was given.
+        read_only_connections: Vec::new(),
         reference: None,
     })
 }
