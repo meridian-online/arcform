@@ -477,6 +477,8 @@ fn configuration_fields_of(op: &str) -> BTreeMap<String, BTreeSet<String>> {
         "frictionless_validate" => configuration_fields::<FrictionlessValidateConfig>(),
         "splink" => configuration_fields::<SplinkConfig>(),
         "ydf" => configuration_fields::<YdfConfig>(),
+        "ydf_apply" => configuration_fields::<ydf_apply::YdfApplyConfig>(),
+        "model_store" => configuration_fields::<model_store::ModelStoreConfig>(),
         "statsforecast" => configuration_fields::<StatsforecastConfig>(),
         "surprise" => configuration_fields::<SurpriseConfig>(),
         "dlt" => configuration_fields::<DltConfig>(),
@@ -1534,10 +1536,11 @@ fn every_operators_schema_types_agree_with_what_its_configuration_admits() {
 }
 
 /// The operators that run a frozen Python script.
-const SCRIPT_OPERATORS: [&str; 8] = [
+const SCRIPT_OPERATORS: [&str; 9] = [
     "frictionless_validate",
     "splink",
     "ydf",
+    "ydf_apply",
     "statsforecast",
     "surprise",
     "dlt",
@@ -1572,6 +1575,7 @@ fn script_invocation(op: &str, with: &Value, dir: &Path) -> Result<Vec<String>> 
             cfg.validate()?;
             statsforecast_invocation(&cfg, dir)
         }
+        "ydf_apply" => ydf_apply::invocation(&ydf_apply::YdfApplyConfig::parse(with)?, dir),
         "surprise" => {
             let cfg = SurpriseConfig::parse(with)?;
             cfg.validate()?;
@@ -3087,6 +3091,8 @@ fn configured(op: &str, with: &Json) -> std::result::Result<String, String> {
         "frictionless_validate" => read_as::<FrictionlessValidateConfig>(with),
         "splink" => read_as::<SplinkConfig>(with),
         "ydf" => read_as::<YdfConfig>(with),
+        "ydf_apply" => read_as::<ydf_apply::YdfApplyConfig>(with),
+        "model_store" => read_as::<model_store::ModelStoreConfig>(with),
         "statsforecast" => read_as::<StatsforecastConfig>(with),
         "surprise" => read_as::<SurpriseConfig>(with),
         "dlt" => read_as::<DltConfig>(with),
@@ -3359,6 +3365,7 @@ fn plan_of(op: &str, with: &Json, dir: &Path) -> std::result::Result<Json, Strin
         "run_protocol" => run_protocol::plan(&with, dir).map_err(refused)?,
         "convert_charset" => convert_charset::plan(&with).map_err(refused)?,
         "encrypt_column" => encrypt_column::plan(&with).map_err(refused)?,
+        "model_store" => model_store::plan(&with).map_err(refused)?,
         "describe_write" => describe_write::plan(&with).map_err(refused)?,
         "statistics_read" => statistics_read::plan(&with).map_err(refused)?,
         "pdf_read" => pdf_read::plan(&with).map_err(refused)?,

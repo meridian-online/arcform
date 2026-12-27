@@ -2979,15 +2979,16 @@ fn is_file_reader(fn_name: &str) -> bool {
 
 /// Whether a table-valued function name produces rows with no backing table to
 /// record — a row-generator (`range`, `generate_series`) or a catalog/introspection
-/// function (`duckdb_columns`, `duckdb_functions`, `duckdb_tables`,
+/// function (`duckdb_columns`, `duckdb_extensions`, `duckdb_functions`, `duckdb_tables`,
 /// `duckdb_secrets`). Matched case-insensitively against the fn name that [`object_name_to_string`] already
 /// lowercased. `glob` is not here: it reads a path pattern, handled alongside
 /// [`is_file_reader`] instead.
 fn reads_no_table(fn_name: &str) -> bool {
-    const NO_TABLE: [&str; 6] = [
+    const NO_TABLE: [&str; 7] = [
         "range",
         "generate_series",
         "duckdb_columns",
+        "duckdb_extensions",
         "duckdb_functions",
         "duckdb_tables",
         "duckdb_secrets",

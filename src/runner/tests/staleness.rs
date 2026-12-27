@@ -979,3 +979,31 @@ fn test_v03_first_run_all_stale() {
         .collect();
     assert_eq!(sql_calls.len(), 2, "first run should execute all steps");
 }
+
+// A block's list and its condition are read when the run reaches the block, so asked
+// without running, a block and the steps inside it are undecided, not stale: nothing says
+// yet whether they would run. A wait asks on every run.
+#[test]
+fn a_block_and_its_steps_are_undecided_before_a_run() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_project(
+        dir.path(),
+        "name: test\ndb: state.duckdb\nsteps:\n  - name: gate\n    only_if: \"SELECT true\"\n    \
+         steps:\n      - name: inner\n        sql: models/inner.sql\n  \
+         - name: ready\n    wait:\n      for: { sec: 1 }\n",
+        &[("models/inner.sql", "CREATE TABLE t AS SELECT 1 AS n;")],
+    );
+    let manifest = Manifest::load(dir.path()).unwrap();
+    let graph = AssetGraph::build(&manifest, dir.path());
+    let would = would_run(&manifest, dir.path(), &graph).unwrap();
+    for name in ["gate", "inner"] {
+        assert!(
+            would.undecided.contains(name),
+            "{name}: {:?}",
+            would.undecided
+        );
+        assert!(!would.stale.contains(name), "{name}: {:?}", would.stale);
+    }
+    assert!(would.stale.contains("ready"), "{:?}", would.stale);
+    assert!(!would.undecided.contains("ready"), "{:?}", would.undecided);
+}

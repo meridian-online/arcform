@@ -93,6 +93,10 @@ jobs:
       # here with the standard library alone.
       - name: ydf tests
         run: python3 operators/ydf/test_ydf.py
+      # ydf_apply.py is the same shape: its refusals and its reading of a raw prediction
+      # are tested here with the standard library alone.
+      - name: ydf_apply tests
+        run: python3 operators/ydf_apply/test_ydf_apply.py
       # statsforecast_series.py and surprise_ratings.py import their libraries inside
       # `run()`, so their refusals, and how a forecast's future dates are worked out, are
       # tested here with the standard library alone.
@@ -416,6 +420,7 @@ jobs:
           cargo test --workspace --test tools -- --include-ignored arc_test::a_table_fixture_in_an_xlsx_file
           cargo test --workspace --test tools extension_operations:: -- --include-ignored
           cargo test --workspace --test tools sink_operations:: -- --include-ignored
+          cargo test --workspace --test tools ml_operations:: -- --include-ignored
           cargo test --workspace --test tools file_readers:: -- --include-ignored
           cargo test --workspace --test tools spatial_operations:: -- --include-ignored
           cargo test --workspace --lib inspect::tests -- --include-ignored
@@ -496,6 +501,11 @@ jobs:
       - name: ydf end to end
         run: uv run operators/ydf/test_ydf_e2e.py
 
+      # `ydf_apply@1` end to end: a model `ydf@1` saved, loaded in another process,
+      # gives the predictions the step that trained it gave.
+      - name: ydf_apply end to end
+        run: uv run operators/ydf_apply/test_ydf_apply_e2e.py
+
       # `statsforecast@1` and `surprise@1` end to end, on public data that needs no download
       # (statsforecast ships the airline passengers; the restaurant ratings are in
       # operators/surprise/testdata). They pin what the stdlib suites cannot reach: that
@@ -525,7 +535,7 @@ jobs:
         run: |
           cargo test --workspace --test tools splink:: -- --include-ignored
 
-      # `ydf@1` driven through `arc run`, from the script materialised in the temp
+      # `ydf@1`, then `ydf_apply@1` on the model it saved, driven through `arc run`, from the script materialised in the temp
       # directory, where a script named for its package would import itself.
       - name: ydf through arc
         run: |

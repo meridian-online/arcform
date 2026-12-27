@@ -19,6 +19,7 @@ mod file_readers;
 mod finetype_validate;
 mod frictionless_validate;
 mod image_embed;
+mod ml_operations;
 mod names_and_addresses;
 mod reader_parity;
 mod script_operators;

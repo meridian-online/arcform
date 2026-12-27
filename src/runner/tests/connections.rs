@@ -939,6 +939,46 @@ fn mid_run_rewrite_to_unset_connection_fails_step_and_hook() {
     );
 }
 
+// A connection only a block's condition, a list's table or a wait's query reads is still asked for: its
+// secrets are checked for a run, with an unrelated SQL step beside it and without, forced
+// and not.
+#[test]
+fn a_connection_only_a_condition_or_a_wait_reads_is_asked_for() {
+    let connection = "name: t\nconnections:\n  app_db:\n    type: postgres\n    host: db.internal\n    \
+         credentials:\n      password: ARC_TEST_BLOCK_PW\nsteps:\n";
+    let condition = "  - name: gate\n    only_if: \"SELECT count(*) > 0 FROM app_db.public.orders\"\n    \
+         steps:\n      - name: inner\n        command: echo run\n";
+    let wait = "  - name: ready\n    wait:\n      for:\n        query: \"SELECT count(*) > 0 FROM app_db.public.orders\"\n      \
+         at_most_sec: 60\n";
+    let list = "  - name: each\n    for_each: { table: app_db.public.orders, key: id }\n    \
+         steps:\n      - name: inner\n        command: echo run\n";
+    let list_and_condition = "  - name: each\n    for_each: { table: app_db.public.orders, key: id }\n    \
+         only_if: \"SELECT true\"\n    steps:\n      - name: inner\n        command: echo run\n";
+    let local = "  - name: local\n    sql: local.sql\n";
+    let quoted_list = "  - name: each\n    for_each: { table: 'app_db.public.\"order-lines\"', key: id }\n    \
+         steps:\n      - name: inner\n        command: echo run\n";
+    for asks in [condition, wait, list, list_and_condition, quoted_list] {
+        for beside in ["", local] {
+            for force in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                setup_project(
+                    dir.path(),
+                    &format!("{connection}{asks}{beside}"),
+                    &[("local.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS n;")],
+                );
+                let report = check_secrets(dir.path(), None, &[], false, true, force).unwrap();
+                assert!(
+                    report
+                        .missing_required
+                        .iter()
+                        .any(|v| v == "ARC_TEST_BLOCK_PW"),
+                    "force {force}, with {asks}{beside}: {report:?}"
+                );
+            }
+        }
+    }
+}
+
 // A missing SQL file on a step with `connection:` still retains its explicit connection
 // during preflight and `check_secrets --runnable`, refusing missing credentials before any
 // generator step runs.
@@ -2228,7 +2268,7 @@ fn generated_sql_step_and_provisionally_skipped_view_record_and_detect_live_need
         .unwrap();
         let ih = upstream_inputs(
             step,
-            m_prov.top_level_steps(),
+            &m_prov.leaves(),
             prov_dir.path(),
             &prov_state,
             &enriched_up,

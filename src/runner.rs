@@ -635,7 +635,7 @@ impl PlannedConnectionNeeds {
                 unique.push(needs.clone());
             }
         };
-        for step in manifest.top_level_steps() {
+        for step in manifest.in_run_order() {
             if will_run.contains(&step.name)
                 && let Some(needs) = self.steps.get(&step.name)
             {
@@ -695,7 +695,7 @@ impl ConnectionSession {
         resolver: &crate::secrets::SecretResolver,
         engine_version: Option<&semver::Version>,
     ) -> Self {
-        let names = if manifest.has_sql_steps() {
+        let names = if manifest.has_sql_to_run() {
             crate::connection::all_connection_names(manifest)
         } else {
             std::collections::BTreeSet::new()
@@ -768,7 +768,35 @@ impl ConnectionSession {
         }
 
         let mut steps = HashMap::new();
-        for step in manifest.top_level_steps() {
+        // A block is walked too: its condition is SQL the engine runs, as a wait's query
+        // is, and each connects to the databases it names.
+        for step in manifest.in_run_order() {
+            let list = step
+                .for_each
+                .as_ref()
+                .and_then(|list| list.table.as_deref())
+                .and_then(crate::block::list_table_query);
+            let wait = step.wait.as_ref().and_then(|wait| wait.r#for.query.clone());
+            let asks: Vec<String> = [list, step.only_if.clone(), wait]
+                .into_iter()
+                .flatten()
+                .collect();
+            if !asks.is_empty() {
+                let mut needs = crate::connection::Needs::none();
+                for query in &asks {
+                    let parsed = crate::introspect::read_sql_with_connections(
+                        query, "duckdb", None, &catalog,
+                    );
+                    needs.merge(crate::connection::needed(
+                        query,
+                        Some(&parsed),
+                        &self.names,
+                        &defs,
+                    ));
+                }
+                steps.insert(step.name.clone(), needs);
+                continue;
+            }
             let Some(sql_file) = step.sql_file() else {
                 continue;
             };
@@ -1588,7 +1616,7 @@ struct CommandLine<'a> {
 /// hook's `command:`, and each precondition's `command:` and tool `version:`.
 fn command_lines(manifest: &Manifest) -> Vec<CommandLine<'_>> {
     let mut lines = Vec::new();
-    for step in manifest.top_level_steps() {
+    for step in manifest.leaves() {
         let place = format!("step '{}'", step.name);
         let step_tools = step.preconditions.iter().filter_map(|p| match p {
             crate::precondition::Precondition::Tool { tool } => Some(tool),
@@ -1984,6 +2012,7 @@ pub(crate) fn run_with_request(
         extensions.refuse_connection_secret_refs(&sql, engine)?;
     }
     let stdout_style = terminal::Style::stdout();
+    // top level: a Protocol with no entry has nothing to run.
     if manifest.top_level_steps().is_empty() {
         println!("{}", stdout_style.dimmed("No steps defined."));
         return Ok(());
@@ -2094,8 +2123,8 @@ pub(crate) fn run_with_request(
 
     // Each step comes after the steps that make what it reads.
     let step_order: Vec<String> = manifest
-        .top_level_steps()
-        .iter()
+        .in_run_order()
+        .into_iter()
         .map(|s| s.name.clone())
         .collect();
     base_asset_graph.validate_order(&step_order)?;
@@ -2105,8 +2134,8 @@ pub(crate) fn run_with_request(
     // stands in for them; it is read here, before anything is initialised, so a CSV
     // that cannot be read leaves no run behind.
     let reads_history = manifest
-        .top_level_steps()
-        .iter()
+        .leaves()
+        .into_iter()
         .any(|s| s.is_check() || s.is_measure());
     let history_csv = match std::env::var_os(check::MEASURE_HISTORY_ENV) {
         Some(csv) if reads_history => Some(check::history_from_csv(Path::new(&csv))?),
@@ -2171,7 +2200,7 @@ pub(crate) fn run_with_request(
     let mut staleness;
     let mut will_run;
     let mut external_cache = ExternalStalenessCache::default();
-    let max_passes = manifest.top_level_steps().len() + 2;
+    let max_passes = manifest.in_run_order().len() + 2;
     let mut pass = 0;
     loop {
         asset_graph =
@@ -2199,8 +2228,8 @@ pub(crate) fn run_with_request(
         .map_err(refuse)?;
         will_run = if overrides.no_publish {
             manifest
-                .top_level_steps()
-                .iter()
+                .in_run_order()
+                .into_iter()
                 .filter(|s| staleness.stale.contains(&s.name) && !step_publishes(s))
                 .map(|s| s.name.clone())
                 .collect()
@@ -2399,6 +2428,8 @@ pub(crate) fn run_with_request(
                 pipeline_timeout,
                 stdout_style,
             };
+            // top level: each entry is run as one. No run reaches here with a block, whose
+            // steps are run by the change that runs a block.
             let result = manifest
                 .top_level_steps()
                 .iter()
@@ -2565,6 +2596,7 @@ pub(crate) fn run_with_request(
     // fails a run that had succeeded, as before), then uploads the published copy, then
     // sends the webhook, so the webhook always reports the final outcome.
     // on_exit runs if on_init was attempted OR if any steps ran (even without on_init).
+    // top level: a Protocol with no entry ran no step.
     let should_run_exit = init_attempted || !manifest.top_level_steps().is_empty();
     let exit_hook = manifest.hooks.on_exit.as_ref().filter(|_| should_run_exit);
 
@@ -3148,7 +3180,7 @@ pub(crate) fn preflight_assets(
     let packs = PackPlan::build(&manifest)?;
     let mut steps: std::collections::HashSet<String> = std::collections::HashSet::new();
     if force {
-        steps.extend(manifest.top_level_steps().iter().map(|s| s.name.clone()));
+        steps.extend(manifest.leaves().into_iter().map(|s| s.name.clone()));
     } else if !packs.is_empty() {
         let asset_graph = AssetGraph::build(&manifest, dir);
         let would = would_run_with(&manifest, dir, &asset_graph, &packs, cli_params)?;
@@ -3185,8 +3217,8 @@ pub(crate) fn check_secrets(
             let session = ConnectionSession::new(&manifest, dir, &db_path, &resolver, None);
             let planned = session.plan_needs(&manifest, dir, &built.sql_steps)?;
             let all_steps: std::collections::HashSet<String> = manifest
-                .top_level_steps()
-                .iter()
+                .in_run_order()
+                .into_iter()
                 .map(|s| s.name.clone())
                 .collect();
             (all_steps, planned)

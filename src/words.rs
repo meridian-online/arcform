@@ -663,6 +663,12 @@ mod tests {
                 | "classify-neighbours"
                 | "resample-series"
                 | "tokenise-text"
+                | "train-linear-model"
+                | "apply-model"
+                | "cluster-rows"
+                | "test-means"
+                | "test-groups"
+                | "test-counts"
                 | "embed-text"
                 | "train-text-classifier"
                 | "classify-text"
@@ -1005,6 +1011,8 @@ mod tests {
             ("reconcile", Stage::Model),
             ("splink", Stage::Model),
             ("ydf", Stage::Model),
+            ("ydf_apply", Stage::Model),
+            ("model_store", Stage::Model),
             ("statsforecast", Stage::Model),
             ("surprise", Stage::Model),
             ("umap_project", Stage::Model),
@@ -1077,6 +1085,7 @@ mod tests {
             "dbt",
             "dlt",
             "mlpack",
+            "scikit-learn",
             "statsforecast",
             "subtoken",
             "umap-learn",
