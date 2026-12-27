@@ -266,6 +266,11 @@ fn no_packaged_script_writes_over_the_spec() {
             "inputs: [{role: a, path: a.parquet}]\nmodel: m.json\nout: arcform.yaml",
         ),
         (
+            "ydf_apply",
+            "out",
+            "model: m\nscore: t.parquet\nout: arcform.yaml",
+        ),
+        (
             "umap_project",
             "out",
             "input: t.parquet\ncolumns: [a, b]\nout: arcform.yaml",
