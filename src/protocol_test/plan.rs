@@ -2741,4 +2741,79 @@ steps:
         assert!(plan.placements[0].table_schema.is_empty());
         assert_eq!(plan.placements[0].dest, ".arc-test/fixtures/orders.v2.csv");
     }
+
+    #[test]
+    fn plan_refuses_unresolved_file_writes_in_break_and_hook_and_escaping_hook_paths() {
+        let break_yaml = "\
+name: t
+steps:
+  - name: fetch
+    op: http_fetch@1
+    with:
+      url: https://example.org/a.csv
+      out: data/a.csv
+  - name: load
+    sql: load.sql
+";
+        let load_sql = "CREATE TABLE orders AS SELECT * FROM read_csv('data/a.csv');\n";
+
+        let break_err = plan_manifest(
+            break_yaml,
+            &[("load.sql", load_sql)],
+            &test_with(
+                &[("fetch", "t.csv")],
+                &[("fetch", "COPY orders TO PROGRAM 'cat';")],
+            ),
+        )
+        .expect_err("break with unresolved file write must be refused");
+        assert!(
+            break_err.contains("the break of fetch") && break_err.contains("statically"),
+            "{break_err}"
+        );
+
+        let hook_write_yaml = "\
+name: t
+hooks:
+  on_success:
+    name: after
+    sql: hooks/after.sql
+steps:
+  - name: load
+    sql: load.sql
+";
+        let hook_write_err = plan_manifest(
+            hook_write_yaml,
+            &[
+                ("load.sql", load_sql),
+                ("hooks/after.sql", "COPY orders TO PROGRAM 'cat';\n"),
+            ],
+            &test_with(&[], &[]),
+        )
+        .expect_err("hook with unresolved file write must be refused");
+        assert!(
+            hook_write_err.contains("hook 'on_success'") && hook_write_err.contains("statically"),
+            "{hook_write_err}"
+        );
+
+        let hook_escape_yaml = "\
+name: t
+hooks:
+  on_init:
+    name: init
+    sql: ../outside.sql
+steps:
+  - name: load
+    sql: load.sql
+";
+        let hook_escape_err = plan_manifest(
+            hook_escape_yaml,
+            &[("load.sql", load_sql)],
+            &test_with(&[], &[]),
+        )
+        .expect_err("hook with escaping SQL path must be refused");
+        assert!(
+            hook_escape_err.contains("hook 'on_init'") && hook_escape_err.contains("outside"),
+            "{hook_escape_err}"
+        );
+    }
 }

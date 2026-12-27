@@ -372,3 +372,157 @@ steps:
         "upstream_inputs must use op_writer's literal policy, not sql_reader's tilde policy"
     );
 }
+
+#[test]
+fn upstream_inputs_tracks_earlier_db_mutators_only_for_whole_database_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = Manifest::from_yaml_str(
+        r#"name: whole_db_upstream
+steps:
+  - name: make_t
+    sql: models/make_t.sql
+  - name: independent
+    sql: models/independent.sql
+  - name: export_db
+    sql: models/export_db.sql
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("models")).unwrap();
+    std::fs::write(
+        dir.path().join("models/make_t.sql"),
+        "CREATE OR REPLACE TABLE t AS SELECT 1 AS v;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("models/independent.sql"),
+        "CREATE OR REPLACE TABLE other AS SELECT 2 AS v;\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("models/export_db.sql"), "SELECT 1;\n").unwrap();
+
+    let mut graph = AssetGraph::build(&manifest, dir.path());
+    graph
+        .steps
+        .get_mut("export_db")
+        .unwrap()
+        .reads_whole_database = true;
+    let all_produced = all_produced_assets(&graph);
+    let state = crate::state::mock::MockStateBackend::new();
+
+    let indep_before = upstream_inputs(
+        &manifest.top_level_steps()[1],
+        manifest.top_level_steps(),
+        dir.path(),
+        &state,
+        &graph,
+        &all_produced,
+    )
+    .unwrap()
+    .unwrap();
+    let export_before = upstream_inputs(
+        &manifest.top_level_steps()[2],
+        manifest.top_level_steps(),
+        dir.path(),
+        &state,
+        &graph,
+        &all_produced,
+    )
+    .unwrap()
+    .unwrap();
+
+    state
+        .record_step(
+            "make_t",
+            RanWith {
+                sql_hash: "h1",
+                artifact_hash: "a1",
+                pack_hash: "",
+                param_hash: "",
+                remote_state: "",
+                input_hash: "",
+            },
+            StepStatus::Success,
+        )
+        .unwrap();
+
+    let indep_after = upstream_inputs(
+        &manifest.top_level_steps()[1],
+        manifest.top_level_steps(),
+        dir.path(),
+        &state,
+        &graph,
+        &all_produced,
+    )
+    .unwrap()
+    .unwrap();
+    let export_after = upstream_inputs(
+        &manifest.top_level_steps()[2],
+        manifest.top_level_steps(),
+        dir.path(),
+        &state,
+        &graph,
+        &all_produced,
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(
+        indep_before.all, indep_after.all,
+        "independent non-export step must not depend on unrelated earlier DB mutators"
+    );
+    assert_ne!(
+        export_before.all, export_after.all,
+        "whole-database export step must depend on earlier DB mutators"
+    );
+}
+
+#[test]
+fn execute_hook_refuses_escaping_sql_path_at_execution_time() {
+    let outer = tempfile::tempdir().unwrap();
+    let proj = outer.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(outer.path().join("outside.sql"), "SELECT 1;\n").unwrap();
+
+    let manifest = Manifest::from_yaml_str(
+        r#"name: hook_exec_escape
+hooks:
+  on_success:
+    name: after_hook
+    sql: ../outside.sql
+steps:
+  - name: ok
+    command: echo ok
+"#,
+    )
+    .unwrap();
+    let hook = manifest.hooks.on_success.as_ref().unwrap();
+    let engine = MockEngine::new();
+    let resolver = crate::secrets::SecretResolver::new(None, HashMap::new());
+    let strip_env = std::collections::BTreeSet::new();
+    let scrubber = crate::secrets::SecretScrubber::new(Vec::new());
+    let db_path = proj.join("db.duckdb");
+    let env = HashMap::new();
+    let hook_run = HookRun {
+        context: StepContext {
+            manifest: &manifest,
+            engine: &engine,
+            resolver: &resolver,
+            strip_env: &strip_env,
+            scrubber: &scrubber,
+        },
+        db_path: &db_path,
+        dir: &proj,
+        env: &env,
+    };
+    let mut session = ConnectionSession::new(&manifest, &proj, &db_path, &resolver, None);
+    let mut extensions = ExtensionRecheck::default();
+    let err = execute_hook("on_success", hook, &hook_run, &mut session, &mut extensions)
+        .expect_err("execute_hook must refuse escaping SQL hook path")
+        .to_string();
+    assert!(err.contains("outside"), "{err}");
+    assert!(
+        engine.calls.borrow().is_empty(),
+        "escaping hook SQL must never reach the engine"
+    );
+}
