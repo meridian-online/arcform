@@ -955,7 +955,9 @@ fn a_connection_only_a_condition_or_a_wait_reads_is_asked_for() {
     let list_and_condition = "  - name: each\n    for_each: { table: app_db.public.orders, key: id }\n    \
          only_if: \"SELECT true\"\n    steps:\n      - name: inner\n        command: echo run\n";
     let local = "  - name: local\n    sql: local.sql\n";
-    for asks in [condition, wait, list, list_and_condition] {
+    let quoted_list = "  - name: each\n    for_each: { table: 'app_db.public.\"order-lines\"', key: id }\n    \
+         steps:\n      - name: inner\n        command: echo run\n";
+    for asks in [condition, wait, list, list_and_condition, quoted_list] {
         for beside in ["", local] {
             for force in [false, true] {
                 let dir = tempfile::tempdir().unwrap();

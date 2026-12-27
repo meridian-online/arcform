@@ -987,17 +987,42 @@ pub(crate) fn validate_wait(step: &Step) -> Result<()> {
     Ok(())
 }
 
-/// The table a list keeps one row for each item in: `<block>_items`.
 /// The query that reads a list's `table`, for the readers that ask which database it is
-/// on. `None` for a name SQL would need quoted (`load-prices_items`), which is a table of
-/// the Protocol's own by the name written: no connection has one.
+/// on. Each part of the name between dots is quoted unless it already is, so a name SQL
+/// would need quoted (`load-prices_items`, `2024_items`, `order`) reads as the table it
+/// names. `None` for an empty name or one with an empty part (`a..b`).
 pub(crate) fn list_table_query(table: &str) -> Option<String> {
-    let plain = table
-        .split('.')
-        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_'));
-    plain.then(|| format!("SELECT * FROM {table}"))
+    let mut parts: Vec<String> = Vec::new();
+    let mut part = String::new();
+    let mut quoted = false;
+    for c in table.trim().chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                part.push(c);
+            }
+            '.' if !quoted => parts.push(std::mem::take(&mut part)),
+            _ => part.push(c),
+        }
+    }
+    parts.push(part);
+    if quoted || parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    let name: Vec<String> = parts
+        .into_iter()
+        .map(|part| {
+            if part.len() > 1 && part.starts_with('"') && part.ends_with('"') {
+                part
+            } else {
+                format!("\"{}\"", part.replace('"', "\"\""))
+            }
+        })
+        .collect();
+    Some(format!("SELECT * FROM {}", name.join(".")))
 }
 
+/// The table a list keeps one row for each item in: `<block>_items`.
 pub(crate) fn items_table(block: &str) -> String {
     format!("{block}_items")
 }
@@ -1062,19 +1087,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_lists_table_is_read_as_a_query_when_sql_can_name_it() {
+    fn a_lists_table_is_read_as_a_query_with_each_part_quoted() {
+        let query = |table: &str| list_table_query(table);
         assert_eq!(
-            list_table_query("app_db.public.orders").as_deref(),
-            Some("SELECT * FROM app_db.public.orders")
+            query("app_db.public.orders").as_deref(),
+            Some(r#"SELECT * FROM "app_db"."public"."orders""#)
         );
-        assert_eq!(
-            list_table_query("listed").as_deref(),
-            Some("SELECT * FROM listed")
-        );
-        // A name SQL would need quoted is a table of the Protocol's own, as written.
-        assert_eq!(list_table_query("load-prices_items"), None);
-        assert_eq!(list_table_query("a..b"), None);
-        assert_eq!(list_table_query(""), None);
+        // A name SQL would need quoted reads as the table it names.
+        for (table, read) in [
+            ("load-prices_items", r#""load-prices_items""#),
+            ("2024_items", r#""2024_items""#),
+            ("order", r#""order""#),
+            (
+                r#"app_db.public."order-lines""#,
+                r#""app_db"."public"."order-lines""#,
+            ),
+            (r#""a.b".c"#, r#""a.b"."c""#),
+        ] {
+            assert_eq!(
+                query(table),
+                Some(format!("SELECT * FROM {read}")),
+                "{table}"
+            );
+        }
+        for nothing in ["", "a..b", ".a", r#""open"#] {
+            assert_eq!(query(nothing), None, "{nothing}");
+        }
     }
 
     #[test]

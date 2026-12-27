@@ -817,4 +817,12 @@ fn a_file_that_was_there_before_a_list_isnt_one_of_its_files() {
     let read = reading(&chained, &[]).expect("the Protocol reads");
     let again = read.steps.iter().find(|s| s.name == "again").unwrap();
     assert_eq!(again.reads, ["load-prices_items"]);
+    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+
+    // So does one whose name starts with a digit.
+    let read =
+        reading(&chained.replace("load-prices", "2024_load"), &[]).expect("the Protocol reads");
+    let again = read.steps.iter().find(|s| s.name == "again").unwrap();
+    assert_eq!(again.reads, ["2024_load_items"]);
+    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
 }
