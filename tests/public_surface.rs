@@ -280,7 +280,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 219] = [
+const MODULE_FILES: [&str; 222] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -458,6 +458,9 @@ const MODULE_FILES: [&str; 219] = [
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
     // Private to the crate: it exports nothing.
     "operator/lake_descriptor.rs",
+    // `model_store`, a trained model table kept as a folder of files. Private to the
+    // crate: it exports nothing.
+    "operator/model_store.rs",
     // `opendal_fetch`, over OpenDAL. Private to the crate: it exports nothing.
     "operator/opendal_fetch.rs",
     "operator/opendal_list.rs",
@@ -536,6 +539,9 @@ const MODULE_FILES: [&str; 219] = [
     "operator/with_schema_tests.rs",
     // `ydf`, over an embedded Python script. Private to the crate: it exports nothing.
     "operator/ydf.rs",
+    // `ydf_apply`, scoring with a forest `ydf` saved. Private to the crate: it exports
+    // nothing.
+    "operator/ydf_apply.rs",
     "owned_folder.rs",
     "precondition.rs",
     "protocol_files.rs",
@@ -561,6 +567,7 @@ const MODULE_FILES: [&str; 219] = [
     "record/extension_ops.rs",
     "record/format_ops.rs",
     "record/join_ops.rs",
+    "record/ml_ops.rs",
     "record/model_ops.rs",
     "record/reader_ops.rs",
     "record/row_ops.rs",

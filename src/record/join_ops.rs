@@ -1860,7 +1860,7 @@ fn fuzzy_metric_spec(metric: &str) -> (&'static str, bool) {
 }
 
 /// Formats a numeric JSON value cleanly for SQL output.
-fn format_sql_number(v: &serde_json::Value) -> String {
+pub(super) fn format_sql_number(v: &serde_json::Value) -> String {
     if let Some(i) = v.as_i64() {
         i.to_string()
     } else if let Some(u) = v.as_u64() {
@@ -2321,7 +2321,7 @@ fn merge_tables_parameters() -> serde_json::Value {
 }
 
 /// Escapes a string literal for SQL single-quoted contexts.
-fn sql_literal(text: &str) -> String {
+pub(super) fn sql_literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 

@@ -4977,6 +4977,12 @@ fn a_table_holding_a_column_a_step_adds_and_drops_fails_the_run_and_names_it() {
             &["src:__arc_rn"],
         ),
         (
+            "cluster-rows",
+            "",
+            &["features=id", "clusters=2"],
+            &["src:__arc_rn"],
+        ),
+        (
             "encode-column",
             "",
             &["column=tags", "method=one_hot", "include_null=true"],

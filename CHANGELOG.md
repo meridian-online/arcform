@@ -11,6 +11,13 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **Six modelling and statistics operations join arc's operation catalogue (`train-linear-model`, `apply-model`, `cluster-rows`, `test-means`, `test-groups` and `test-counts`).** Each is checked against scikit-learn's or SciPy's answer on the same data.
+  - **`train-linear-model`** trains a linear regression, a logistic regression or a naive Bayes classifier, and writes the model as a table of its parameters.
+  - **`apply-model`** scores a table of any size with such a model, without its training data or any extension, and adds the predicted class's probability when asked.
+  - **`cluster-rows`** groups similar rows with k-means, hierarchical clustering or DBSCAN.
+  - **`test-means`**, **`test-groups`** and **`test-counts`** run t-tests, one-way analysis of variance and chi-square tests.
+- **Two new operators keep and reuse models: `ydf_apply@1` and `model_store@1`.** `ydf_apply@1` scores a Parquet file with a decision forest `ydf@1` saved, without training. `model_store@1` saves a model table to a folder and loads it back, refusing one that another library or version trained, or whose files have changed.
+- **`stats_duck` joins the vetted extensions**, for DuckDB v2.0.1.
 - **Two new database-reading SQL operations, `read-table` and `query-in-database`, join arc's operation catalogue (`connect` stage).** Both check that the named `connection` is declared under `connections:` in `arcform.yaml` and name the declared connections on refusal.
   - **`read-table`** takes `connection`, `table` (`name` or `schema.name`) and optional `columns`, quoting table, schema and column names that DuckDB does not read bare (such as spaces or SQL reserved words), and writes a DuckDB SQL step `CREATE OR REPLACE TABLE "<step>" AS SELECT ... FROM <connection>.<schema>.<table>;`.
   - **`query-in-database`** takes `connection` and one read-only SQL `query` (checked with the passthrough query validator so writes and multi-statement queries are refused), writes the query as given and sets `connection: <name>` on the step in `arcform.yaml`. `RecordedStep`, `OperationRequest` and `OperationModel` on `arcform::spec` gain a `connection` field, and `arc operation update` / MCP `operation_update` keep `connection:` in sync when updating a recorded step.

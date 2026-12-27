@@ -78,6 +78,7 @@ mod database_ops;
 mod extension_ops;
 mod format_ops;
 mod join_ops;
+mod ml_ops;
 mod model_ops;
 mod reader_ops;
 mod row_ops;
@@ -1201,6 +1202,12 @@ const CATALOGUE: &[Operation] = &[
     extension_ops::READ_ELEMENTS_OP,
     extension_ops::PARSE_XML_OP,
     extension_ops::TOKENISE_TEXT_OP,
+    ml_ops::TRAIN_LINEAR_MODEL_OP,
+    ml_ops::APPLY_MODEL_OP,
+    ml_ops::CLUSTER_ROWS_OP,
+    ml_ops::TEST_MEANS_OP,
+    ml_ops::TEST_GROUPS_OP,
+    ml_ops::TEST_COUNTS_OP,
     extension_ops::PARSE_ADDRESS_OP,
     text_ops::EMBED_TEXT_OP,
     text_ops::TRAIN_TEXT_CLASSIFIER_OP,
