@@ -88,7 +88,7 @@ use find_topics::{FIND_TOPICS_STOP_WORDS, FindTopics};
 use finetype_validate::FinetypeValidate;
 pub(crate) use finetype_validate::{open_finetype_connection, resolve_finetype_ext};
 use frictionless_validate::FrictionlessValidate;
-pub(crate) use headers_env::validate_wait_headers_env;
+pub(crate) use headers_env::{validate_wait_headers_env, wait_headers_env_requirements};
 use html_link_discover::HtmlLinkDiscover;
 use http_fetch::HttpFetch;
 use opendal_fetch::OpendalFetch;
@@ -659,7 +659,7 @@ pub(crate) fn transport_missing(step: &str, op: &str, feature: &str) -> Error {
 /// operator; it now loads, validates and is described, and only running it is
 /// refused.
 pub(crate) fn refuse_unrunnable(manifest: &crate::manifest::Manifest) -> Result<()> {
-    for step in manifest.top_level_steps() {
+    for step in manifest.leaves() {
         let Some(op) = step.op.as_deref().and_then(|op| resolve(op).ok()) else {
             continue;
         };

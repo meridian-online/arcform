@@ -152,6 +152,21 @@ pub(crate) fn validate_wait_headers_env(
     validate_headers_and_env(label, &BTreeMap::new(), &read)
 }
 
+/// The secrets a wait's `headers_env:` names, as `http_fetch`'s are: each required and
+/// sensitive. A value that isn't one is left to [`validate_wait_headers_env`] to refuse.
+pub(crate) fn wait_headers_env_requirements(
+    headers_env: &indexmap::IndexMap<String, serde_yaml::Value>,
+) -> Vec<crate::secrets::SecretRequirement> {
+    let read: BTreeMap<String, HeaderSecret> = headers_env
+        .iter()
+        .filter_map(|(name, value)| {
+            let secret = serde_yaml::from_value::<HeaderSecret>(value.clone()).ok()?;
+            Some((name.clone(), secret))
+        })
+        .collect();
+    headers_env_requirements(&read)
+}
+
 pub(super) fn headers_env_requirements(
     headers_env: &BTreeMap<String, HeaderSecret>,
 ) -> Vec<crate::secrets::SecretRequirement> {

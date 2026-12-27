@@ -479,10 +479,10 @@ pub(crate) fn all_connection_names(manifest: &Manifest) -> BTreeSet<String> {
     names
 }
 
-/// Whether any top-level step of `manifest` resolves to the implicit [`IMPLICIT_ENGINE_ALIAS`]
+/// Whether any step of `manifest`, inside a block or out, resolves to the implicit [`IMPLICIT_ENGINE_ALIAS`]
 /// connection.
 fn implies_engine_connection(manifest: &Manifest) -> bool {
-    manifest.top_level_steps().iter().any(|step| {
+    manifest.leaves().into_iter().any(|step| {
         matches!(
             resolved_step_connection(manifest, step),
             Some((IMPLICIT_ENGINE_ALIAS, _))
@@ -523,6 +523,7 @@ pub(crate) fn prelude_for(
             let want_implicit =
                 set.contains(IMPLICIT_ENGINE_ALIAS) && implies_engine_connection(manifest);
             if !want_implicit {
+                // top level: every entry is cleared, a block with the steps inside it.
                 filtered.top_level_steps_mut().clear();
             }
             connection_prelude(&filtered, protocol_dir, env, options)

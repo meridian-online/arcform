@@ -652,10 +652,10 @@ pub(crate) fn refuse_check_shapes_with_sql(
 ) -> Result<()> {
     // A Protocol with no check or measure may keep any table it likes, `measures` included.
     let has_checks = manifest
-        .top_level_steps()
-        .iter()
+        .leaves()
+        .into_iter()
         .any(|s| s.is_check() || s.is_measure());
-    for step in manifest.top_level_steps() {
+    for step in manifest.leaves() {
         if has_checks
             && let Some(assets) = graph.steps.get(&step.name)
             && let Some(reserved) = assets.produces.iter().find(|t| is_reserved_table(t))
@@ -803,11 +803,23 @@ pub(crate) fn creates_remote_url(assets: &crate::asset::StepAssets) -> bool {
 /// A step counts as publishing when it runs an operator whose `publishes()` is true, or
 /// when it is a SQL step creating a remote URL output (`s3://`, `r2://`, `gs://`,
 /// `azblob://`, etc.). Local file and directory SQL sinks stay unguarded.
+///
+/// The steps inside a block are read in run order with the rest. A check inside a block
+/// with a condition isn't late for a publish outside that block of what the block itself
+/// makes: two blocks with opposite conditions may make one table, and the check in one
+/// says nothing of the other's. It is still late for a table made outside its block.
 pub(crate) fn refuse_publish_before_error_check(
     manifest: &Manifest,
     graph: &AssetGraph,
 ) -> Result<()> {
-    for (at, publish) in manifest.top_level_steps().iter().enumerate() {
+    let steps = manifest.leaves();
+    let conditional_block = |step: &Step| {
+        manifest
+            .block_of(&step.name)
+            .filter(|block| block.only_if.is_some())
+            .map(|block| block.name.as_str())
+    };
+    for (at, publish) in steps.iter().enumerate() {
         let step_assets = graph.steps.get(&publish.name);
         let publishes_op = publish
             .op
@@ -820,14 +832,36 @@ pub(crate) fn refuse_publish_before_error_check(
             continue;
         };
         let guarded: BTreeSet<String> = graph.upstream_assets(&published.reads);
-        for check in manifest.top_level_steps()[at + 1..]
+        for check in steps[at + 1..]
             .iter()
             .filter(|s| s.is_check() && s.severity_or_default() == crate::manifest::Severity::Error)
         {
             let Some(reads) = graph.steps.get(&check.name).map(|a| &a.reads) else {
                 continue;
             };
-            if let Some(asset) = reads.iter().find(|a| guarded.contains(*a)) {
+            // A check inside another block with a condition isn't late for what that
+            // block itself makes: two blocks with opposite conditions may make one
+            // table, and the check in one says nothing of the other's. It is still late
+            // for a table made outside its block.
+            let own_block =
+                conditional_block(check).filter(|block| conditional_block(publish) != Some(*block));
+            // Made means created by a step of the block that runs before the check: a
+            // step that adds rows to an outer table, or rebuilds it after the check, leaves
+            // the check testing what was published.
+            let made_in_own_block = |asset: &String| {
+                own_block.is_some_and(|block| {
+                    steps
+                        .iter()
+                        .take_while(|s| s.name != check.name)
+                        .filter(|s| conditional_block(s) == Some(block))
+                        .filter_map(|s| graph.steps.get(&s.name))
+                        .any(|made| made.creates.contains(asset))
+                })
+            };
+            if let Some(asset) = reads
+                .iter()
+                .find(|a| guarded.contains(*a) && !made_in_own_block(a))
+            {
                 return Err(Error::ManifestValidation(format!(
                     "step '{}' publishes before the error check '{}' that reads {asset}, so a \
                      failing check would come too late: move the check before it, or make it \

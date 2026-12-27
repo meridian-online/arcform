@@ -258,7 +258,6 @@ pub(crate) fn restore_error(error: Error) -> Error {
 }
 
 /// Whether `text` holds a `{{column}}` or a token standing in for one.
-#[cfg(test)]
 pub(crate) fn holds_item_value(text: &str) -> bool {
     !placeholders(text).is_empty() || !tokens(text).is_empty()
 }
@@ -266,8 +265,6 @@ pub(crate) fn holds_item_value(text: &str) -> bool {
 /// The path `path` as a pattern over every item: each `{{column}}`, and each token standing
 /// in for one, becomes `*`. A folder's path gains `/**`, since a pattern matches files and
 /// never a folder: `build/files/{{ticker}}/` is `build/files/*/**`.
-// The asset graph reads a list's paths through this once it sees inside a block.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn as_pattern(path: &str, kind: AssetKind) -> String {
     let tokened = with_tokens(path);
     let mut out = String::with_capacity(tokened.len());
@@ -284,6 +281,56 @@ pub(crate) fn as_pattern(path: &str, kind: AssetKind) -> String {
         out.push_str("/**");
     }
     out
+}
+
+/// Whether a file could be both one a list writes, by `made` (a path [`as_pattern`] gave),
+/// and one `read` names: a file's path, a folder's (`folder` set) or a pattern. Each is
+/// compared part by part between `/`, lower-cased as the asset graph holds names. A `*`
+/// stands for any run of characters in one part and a `**` for any parts that follow; a
+/// part with `?` or `[` is taken to meet anything, since saying two patterns can't meet
+/// would leave a reader unlinked from the list that writes its file.
+pub(crate) fn may_meet(made: &str, read: &str, folder: bool) -> bool {
+    fn parts(path: &str) -> Vec<Vec<char>> {
+        crate::manifest::normalize_declared_path(path)
+            .to_lowercase()
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(|part| part.chars().collect())
+            .collect()
+    }
+    fn meet(a: &[char], b: &[char]) -> bool {
+        match (a.first(), b.first()) {
+            (None, None) => true,
+            (Some('*'), _) => meet(&a[1..], b) || (!b.is_empty() && meet(a, &b[1..])),
+            (_, Some('*')) => meet(a, &b[1..]) || (!a.is_empty() && meet(&a[1..], b)),
+            (Some(x), Some(y)) => x == y && meet(&a[1..], &b[1..]),
+            _ => false,
+        }
+    }
+    let any = |part: &[char]| *part == ['*', '*'];
+    let loose = |part: &[char]| part.iter().any(|c| matches!(c, '?' | '['));
+    let made = parts(made);
+    let mut read = parts(read);
+    if folder {
+        read.push(vec!['*', '*']);
+    }
+    let mut at = 0;
+    loop {
+        match (made.get(at), read.get(at)) {
+            (None, None) => return true,
+            (Some(part), _) | (_, Some(part)) if any(part) => {
+                // Everything from here on, as long as the other side has a part left.
+                return made.len() > at && read.len() > at;
+            }
+            (Some(a), Some(b)) => {
+                if !(loose(a) || loose(b) || meet(a, b)) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        at += 1;
+    }
 }
 
 // ------------------------------------------------------------------ stand-ins
@@ -940,6 +987,47 @@ pub(crate) fn validate_wait(step: &Step) -> Result<()> {
     Ok(())
 }
 
+/// The query that reads a list's `table`, for the readers that ask which database it is
+/// on. Each part of the name between dots is quoted unless it already is, so a name SQL
+/// would need quoted (`load-prices_items`, `2024_items`, `order`) reads as the table it
+/// names. `None` for an empty name or one with an empty part (`a..b`).
+pub(crate) fn list_table_query(table: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut part = String::new();
+    let mut quoted = false;
+    for c in table.trim().chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                part.push(c);
+            }
+            '.' if !quoted => parts.push(std::mem::take(&mut part)),
+            _ => part.push(c),
+        }
+    }
+    parts.push(part);
+    if quoted || parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    let name: Vec<String> = parts
+        .into_iter()
+        .map(|part| {
+            // Quotes are balanced by here, so a part that opens with one is a quoted name.
+            if part.starts_with('"') && part.ends_with('"') {
+                part
+            } else {
+                format!("\"{}\"", part.replace('"', "\"\""))
+            }
+        })
+        .collect();
+    Some(format!("SELECT * FROM {}", name.join(".")))
+}
+
+/// The table a list keeps one row for each item in: `<block>_items`.
+pub(crate) fn items_table(block: &str) -> String {
+    format!("{block}_items")
+}
+
 /// Refuse a SQL step that writes to a remote address from inside a list or a block with a
 /// retry, as [`validate_block`] refuses an operator that publishes. It is asked once the
 /// Protocol's SQL has been read, since only the SQL says where a step writes.
@@ -998,6 +1086,70 @@ pub(crate) fn refuse_unbuilt(manifest: &Manifest) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lists_table_is_read_as_a_query_with_each_part_quoted() {
+        let query = |table: &str| list_table_query(table);
+        assert_eq!(
+            query("app_db.public.orders").as_deref(),
+            Some(r#"SELECT * FROM "app_db"."public"."orders""#)
+        );
+        // A name SQL would need quoted reads as the table it names.
+        for (table, read) in [
+            ("load-prices_items", r#""load-prices_items""#),
+            ("2024_items", r#""2024_items""#),
+            ("order", r#""order""#),
+            (
+                r#"app_db.public."order-lines""#,
+                r#""app_db"."public"."order-lines""#,
+            ),
+            (r#""a.b".c"#, r#""a.b"."c""#),
+            // A quote at one end only is part of the name, not a quoted name.
+            (r#""a"b"#, r#""""a""b""#),
+            (r#"a"b""#, r#""a""b""""#),
+            (" listed ", r#""listed""#),
+        ] {
+            assert_eq!(
+                query(table),
+                Some(format!("SELECT * FROM {read}")),
+                "{table}"
+            );
+        }
+        for nothing in ["", "a..b", ".a", r#""open"#, r#"""#, r#"a.""#] {
+            assert_eq!(query(nothing), None, "{nothing}");
+        }
+    }
+
+    #[test]
+    fn a_read_meets_the_files_a_list_makes() {
+        let made = "build/companies/*.csv";
+        // One item's file by name, in any case, and the folder they are written to.
+        assert!(may_meet(made, "build/companies/ACME.csv", false));
+        assert!(may_meet(made, "./build/companies/acme.csv", false));
+        assert!(may_meet(made, "build/companies/", true));
+        assert!(may_meet(made, "build", true));
+        // Another pattern that could match one of them.
+        assert!(may_meet(made, "build/companies/A*.csv", false));
+        assert!(may_meet(made, "build/*/*.csv", false));
+        assert!(may_meet(made, "build/**", false));
+        assert!(may_meet(made, "build/companies/[ab]*.csv", false));
+        // A file of another kind, in another folder or deeper is not one of them.
+        assert!(!may_meet(made, "build/companies/acme.parquet", false));
+        assert!(!may_meet(made, "build/prices/acme.csv", false));
+        assert!(!may_meet(made, "build/companies/2026/acme.csv", false));
+        assert!(!may_meet(made, "build/companies/acme.csv/", true));
+        assert!(!may_meet(made, "build/prices/", true));
+        assert!(!may_meet(made, "build/companies/*.parquet", false));
+
+        // A list that writes a folder for each item makes everything beneath it.
+        let folders = as_pattern("build/files/{{ticker}}/", AssetKind::Directory);
+        assert_eq!(folders, "build/files/*/**");
+        assert!(may_meet(&folders, "build/files/acme/2026/a.csv", false));
+        assert!(may_meet(&folders, "build/files/acme/", true));
+        assert!(may_meet(&folders, "build/files/", true));
+        assert!(!may_meet(&folders, "build/files/acme", false));
+        assert!(!may_meet(&folders, "build/other/a.csv", false));
+    }
 
     fn list_step(yaml: &str) -> Step {
         serde_yaml::from_str(yaml).expect("a step")
