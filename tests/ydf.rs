@@ -1,7 +1,7 @@
 //! End to end for the `ydf` and `ydf_apply` operators: a real `arc run` of a Protocol that trains a forest with `ydf` and scores with
 //! `ydf_apply`, so the
 //! whole route is exercised, arc to `uv` to the frozen script to YDF. The unit tests in
-//! `src/operator.rs` read the argv; this is the test that would catch a script that
+//! `src/operator/tests/packaged_scripts.rs` read the argv; this is the test that would catch a script that
 //! cannot import `ydf` once arc has put it in the temp directory.
 //!
 //! It needs `uv` (YDF and pyarrow resolve on first use), so the test is

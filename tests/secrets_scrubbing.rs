@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 use common::strip_ansi;
 
 /// Environment variables used by tests here, cleared before every spawn so ambient shell

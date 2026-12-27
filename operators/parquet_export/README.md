@@ -1,6 +1,6 @@
 # parquet_export
 
-Writes a table or view from a Protocol's DuckDB database to a Parquet file, the usual last step before a dataset is published. Its code lives in arc itself (`src/operator.rs`).
+Writes a table or view from a Protocol's DuckDB database to a Parquet file, the usual last step before a dataset is published. Its code lives in arc itself (`src/operator/parquet_export.rs`).
 
 ## A file that describes itself
 

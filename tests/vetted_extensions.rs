@@ -272,11 +272,11 @@ fn an_extension_the_registry_serves_and_the_list_leaves_out_is_refused_by_name()
 
 #[test]
 fn an_extension_the_list_dropped_for_duckdb_2_is_refused_by_name() {
-    let run = Protocol::steps(&[("s", "INSTALL onager FROM community;\n")]).run(VETTED_ON);
-    run.assert_refused("onager");
+    let run = Protocol::steps(&[("s", "INSTALL mlpack FROM community;\n")]).run(VETTED_ON);
+    run.assert_refused("mlpack");
     assert!(
-        run.stderr.contains("onager is not on the vetted list"),
-        "the refusal should name onager:\n{}",
+        run.stderr.contains("mlpack is not on the vetted list"),
+        "the refusal should name mlpack:\n{}",
         run.stderr
     );
 }
@@ -514,6 +514,9 @@ fn each_extension_the_proofs_added_starts_its_step() {
         "orc",
         "nanoarrow",
         "stats_duck",
+        "rusty_sheet",
+        "yaml",
+        "onager",
     ] {
         let sql = format!("INSTALL {name} FROM community; LOAD {name};\n");
         Protocol::steps(&[("s", &sql)])
@@ -2605,8 +2608,8 @@ fn held_entries() -> Vec<Entry> {
 fn the_page_and_the_list_arc_holds_are_the_same_list() {
     let page = page_entries();
     let held = held_entries();
-    assert_eq!(page.len(), 15, "fifteen rows on the page: {page:?}");
-    assert_eq!(held.len(), 15, "fifteen entries arc holds: {held:?}");
+    assert_eq!(page.len(), 18, "eighteen rows on the page: {page:?}");
+    assert_eq!(held.len(), 18, "eighteen entries arc holds: {held:?}");
     let page: BTreeSet<Entry> = page.into_iter().collect();
     let held: BTreeSet<Entry> = held.into_iter().collect();
     assert_eq!(

@@ -11,7 +11,7 @@
 //! map; what is described is the step's input, which the SQL step writes for real.
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -687,6 +687,7 @@ fn every_line_is_one_json_object_with_the_readme_keys_and_odd_names_read_back_as
         stage: None,
         group: None,
         tags: Vec::new(),
+        connection: None,
     };
     record_step_with_history(&protocol.dir, &step, &history).unwrap();
 

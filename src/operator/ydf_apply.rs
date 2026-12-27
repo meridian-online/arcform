@@ -10,7 +10,9 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_yaml::Value;
 
-use super::{OpAssets, OpContext, Operator, OutputMode};
+use super::packaged_script::{materialize_frozen_script, uv_run_args};
+use super::process::{OutputMode, run_process};
+use super::{OpAssets, OpContext, Operator};
 use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
@@ -101,7 +103,7 @@ impl Operator for YdfApply {
         if let Some(parent) = out.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        super::run_process(
+        run_process(
             "uv",
             &invocation(&cfg, ctx.dir)?,
             ctx,
@@ -113,7 +115,7 @@ impl Operator for YdfApply {
 
 /// The full argv `run` hands `uv`: the frozen script and its arguments.
 pub(super) fn invocation(cfg: &YdfApplyConfig, dir: &Path) -> Result<Vec<String>> {
-    let script = super::materialize_frozen_script(NAME, "1.0.0", SCRIPT)?;
+    let script = materialize_frozen_script(NAME, "1.0.0", SCRIPT)?;
     let mut extra = Vec::new();
     for (flag, path) in [
         ("--model", &cfg.model),
@@ -131,7 +133,7 @@ pub(super) fn invocation(cfg: &YdfApplyConfig, dir: &Path) -> Result<Vec<String>
         extra.push("--prediction-column".to_string());
         extra.push(column.clone());
     }
-    Ok(super::uv_run_args(&script.to_string_lossy(), &extra))
+    Ok(uv_run_args(&script.to_string_lossy(), &extra))
 }
 
 #[cfg(test)]

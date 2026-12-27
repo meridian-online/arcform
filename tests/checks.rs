@@ -3,7 +3,7 @@
 //! a DuckDB 2 `duckdb` CLI on PATH, as any `arc run` with a SQL step does.
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::path::Path;
 
@@ -240,7 +240,9 @@ fn a_passing_check_records_success_and_no_rows() {
         WITH_CHECK,
         &[MAKES_T, ("checks/c.sql", "SELECT * FROM t WHERE n < 0;\n")],
     );
-    common::arc_run(dir.path());
+    let (code, stdout, stderr) = common::arc_run_raw(dir.path());
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(!stderr.contains("check 'c' found"), "{stderr}");
     let record = &records(dir.path())[0];
     assert_eq!(record["contract_version"], "b5/1");
     let check = &step(record, "c")["check"];
@@ -973,4 +975,11 @@ fn an_unreadable_measure_history_csv_fails_the_run_before_it_starts() {
         .map(|d| d.flatten().map(|e| e.file_name()).collect())
         .unwrap_or_default();
     assert!(left.is_empty(), "the run left {left:?}");
+    // The run state lives in the Protocol's database, so no database means no stored run. A
+    // run that is not refused makes it, which shows this looks in the right place.
+    let database = dir.path().join("build/c.duckdb");
+    assert!(!database.exists(), "the refused run set up its state");
+    let (code, _, stderr) = common::arc_run_raw(dir.path());
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(database.exists(), "a run made no {}", database.display());
 }

@@ -7,6 +7,7 @@
 //! tests.
 
 use super::extension_ops::{arg_bool, arg_str, forbid_args, require_arg};
+use super::join_ops::{format_sql_number, sql_literal};
 use super::table_ops::{check_disjoint_columns, check_no_duplicate_columns};
 use super::*;
 

@@ -579,7 +579,11 @@ fn each_operation_declares_the_extension_its_sql_loads() {
     ] {
         p.record(op, "iris", name, &args);
         let manifest = arcform::spec::Manifest::load(&p.dir).unwrap();
-        let step = manifest.steps.iter().find(|s| s.name == name).unwrap();
+        let step = manifest
+            .top_level_steps()
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap();
         assert_eq!(
             step.extensions,
             Vec::from_iter(extension.map(String::from)),
