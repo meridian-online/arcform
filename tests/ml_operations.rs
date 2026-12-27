@@ -417,6 +417,28 @@ fn naive_bayes_trains_and_applies_as_scikit_learn_does() {
     );
 }
 
+/// `apply-model` numbers rows in a column of its own, which a column of that name in the
+/// table scored would stand in for.
+#[test]
+fn apply_model_refuses_a_table_holding_its_working_column() {
+    let p = Protocol::new(
+        "CREATE OR REPLACE TABLE train AS SELECT i::DOUBLE AS a, i > 20 AS late FROM range(41) r(i);
+         CREATE OR REPLACE TABLE fresh AS SELECT 2.0 AS a, 'kept' AS __arc_rn;\n",
+    );
+    p.record(
+        "train-linear-model",
+        "train",
+        "m",
+        &["target_column=late", "features=a", "algorithm=naive_bayes"],
+    );
+    p.record("apply-model", "fresh", "scored", &["read:model=m"]);
+    let said = p.fails(&["run"]);
+    assert!(
+        said.contains("apply-model: the table fresh already has a column called __arc_rn,"),
+        "{said}"
+    );
+}
+
 /// A model scores rows of a table that never held its target, matches features
 /// whatever their case or place, keeps a row it cannot score, and predicts in the
 /// target's own type.

@@ -10,15 +10,16 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_yaml::Value;
 
-use super::packaged_script::{materialize_frozen_script, uv_run_args};
+use super::packaged_script::{
+    materialize_frozen_script, path_in, refuse_file_writes_outside, refuse_unsafe_writes,
+    uv_run_args,
+};
 use super::process::{OutputMode, run_process};
 use super::{OpAssets, OpContext, Operator};
 use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
-use crate::manifest::{
-    normalize_declared_path, normalized_paths_overlap, validate_relative_output_paths,
-};
+use crate::manifest::normalize_declared_path;
 
 const NAME: &str = "ydf_apply";
 
@@ -57,16 +58,7 @@ impl YdfApplyConfig {
         if cfg.prediction_column.as_deref() == Some("") {
             return refuse("`prediction_column` is empty".to_string());
         }
-        validate_relative_output_paths(std::slice::from_ref(&cfg.out), "ydf_apply: with")?;
-        let out = normalize_declared_path(&cfg.out);
-        for read in [&cfg.model, &cfg.score] {
-            if normalized_paths_overlap(&normalize_declared_path(read), &out) {
-                return refuse(format!(
-                    "{:?} is written over {read:?}, which the step reads",
-                    cfg.out
-                ));
-            }
-        }
+        refuse_unsafe_writes(NAME, &[&cfg.model, &cfg.score], &[&cfg.out])?;
         Ok(cfg)
     }
 }
@@ -91,15 +83,8 @@ impl Operator for YdfApply {
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = YdfApplyConfig::parse(with)?;
-        // A symbolic link inside the folder could still carry the write out of it.
+        refuse_file_writes_outside(NAME, &[("out", &cfg.out)], ctx.dir)?;
         let out = ctx.dir.join(normalize_declared_path(&cfg.out));
-        if !crate::protocol_files::resolves_inside_for_replace(ctx.dir, &out)? {
-            return Err(Error::ManifestValidation(format!(
-                "{NAME}: `out: {}` resolves outside the Protocol's folder through a symbolic \
-                 link, and the step writes only inside it",
-                cfg.out
-            )));
-        }
         if let Some(parent) = out.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -123,11 +108,7 @@ pub(super) fn invocation(cfg: &YdfApplyConfig, dir: &Path) -> Result<Vec<String>
         ("--out", &cfg.out),
     ] {
         extra.push(flag.to_string());
-        extra.push(
-            dir.join(normalize_declared_path(path))
-                .display()
-                .to_string(),
-        );
+        extra.push(path_in(dir, path));
     }
     if let Some(column) = &cfg.prediction_column {
         extra.push("--prediction-column".to_string());
