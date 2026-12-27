@@ -141,7 +141,7 @@ const QUERY_IN_DATABASE: &str = "query-in-database";
 /// `lake_descriptor`, `reconcile`, `google_sheets_write`, `stata_write`, `statistics_read`, `pdf_read`,
 /// `evtx_read` and the `opendal_*` operators,
 /// and `libpostal` only running `parse_international_address`.
-const OPERATORS: [&str; 41] = [
+const OPERATORS: [&str; 42] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -154,6 +154,7 @@ const OPERATORS: [&str; 41] = [
     "model_store",
     "statsforecast",
     "surprise",
+    "hmmlearn",
     "dlt",
     "umap_project",
     "uv",
@@ -191,7 +192,7 @@ const OPERATORS: [&str; 41] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 38] = [
+const EXPLORER_OPERATORS: [&str; 39] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
@@ -208,6 +209,7 @@ const EXPLORER_OPERATORS: [&str; 38] = [
     "model_store",
     "statsforecast",
     "surprise",
+    "hmmlearn",
     "dlt",
     "umap_project",
     "uv",

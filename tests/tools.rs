@@ -18,6 +18,7 @@ mod extension_operations;
 mod file_readers;
 mod finetype_validate;
 mod frictionless_validate;
+mod hmmlearn;
 mod image_embed;
 mod ml_operations;
 mod names_and_addresses;

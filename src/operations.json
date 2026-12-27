@@ -7543,6 +7543,36 @@
   {
    "aliases": [
     {
+     "word": "Baum-Welch"
+    },
+    {
+     "word": "HMM"
+    },
+    {
+     "source": "hmmlearn",
+     "word": "hmmlearn"
+    },
+    {
+     "word": "Regime detection"
+    },
+    {
+     "word": "Sequence labelling"
+    },
+    {
+     "word": "State decoding"
+    },
+    {
+     "word": "Viterbi"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "hmmlearn",
+   "sentence": "Fit a hidden Markov model to the sequences in a Parquet file and write the most likely state of each row, and the model and each sequence's log-likelihood when asked.",
+   "title": "Find hidden states in sequences with hmmlearn"
+  },
+  {
+   "aliases": [
+    {
      "word": "2D projection"
     },
     {
