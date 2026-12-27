@@ -104,6 +104,9 @@ jobs:
         run: python3 operators/statsforecast/test_statsforecast.py
       - name: surprise tests
         run: python3 operators/surprise/test_surprise.py
+      # hmmlearn_states.py imports hmmlearn inside `run()`, so its refusals are tested here too.
+      - name: hmmlearn tests
+        run: python3 operators/hmmlearn/test_hmmlearn.py
       # rest_fetch.py, the dlt operator's script, likewise imports dlt inside `fetch()`,
       # so its refusals and its canonical, atomic write are tested here with the
       # standard library alone.
@@ -515,6 +518,13 @@ jobs:
         run: uv run operators/statsforecast/test_statsforecast_e2e.py
       - name: surprise end to end
         run: uv run operators/surprise/test_surprise_e2e.py
+
+      # `hmmlearn@1` end to end. It pins that the fit matches a published one and hmmlearn's
+      # own, that the written parameters alone give each sequence's log-likelihood, and
+      # that two runs write the same bytes whatever order the rows are in.
+      - name: hmmlearn end to end
+        run: uv run operators/hmmlearn/test_hmmlearn_e2e.py
+
       # `find_topics@1` end to end: real scikit-learn LDA under `uv`, pinning that a
       # two-theme corpus separates cleanly and two runs write the same bytes.
       - name: find_topics end to end
@@ -545,6 +555,11 @@ jobs:
       - name: statsforecast and surprise through arc
         run: |
           cargo test --workspace --test tools statsforecast_surprise:: -- --include-ignored
+
+      # `hmmlearn@1` driven through `arc run`, for the same reason.
+      - name: hmmlearn through arc
+        run: |
+          cargo test --workspace --test tools hmmlearn:: -- --include-ignored
 
       # `find_topics@1` driven through `arc run`, on a real corpus under `uv`.
       - name: find_topics through arc
