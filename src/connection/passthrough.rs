@@ -13,12 +13,11 @@ use std::ops::ControlFlow;
 use sqlparser::ast::{Query, SetExpr, Statement, Visit, Visitor};
 use sqlparser::dialect::Dialect;
 use sqlparser::keywords::Keyword;
-use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
 
 use super::ConnectionType;
 use crate::error::{Error, Result};
-use crate::introspect::dialect_for_engine;
+use crate::introspect::{dialect_for_engine, parse_sql_guarded};
 
 /// What a passthrough step runs remotely, and the local table its result lands in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +102,7 @@ fn extract_passthrough_inner(
             conn_type.canonical_name()
         ))
     };
-    let statements = Parser::parse_sql(dialect.as_ref(), sql).map_err(|e| unreadable(&e))?;
+    let statements = parse_sql_guarded(dialect.as_ref(), sql).map_err(|e| unreadable(&e))?;
     let statement = match statements.as_slice() {
         [] => return Err(refuse_here("holds no statement")),
         [one] => one,
@@ -114,7 +113,7 @@ fn extract_passthrough_inner(
     let placed = placed_tokens(sql, dialect.as_ref());
     let cut_matches = |slice: &str, expected: &Query| {
         matches!(
-            Parser::parse_sql(dialect.as_ref(), slice).as_deref(),
+            parse_sql_guarded(dialect.as_ref(), slice).as_deref(),
             Ok([Statement::Query(cut)]) if cut.to_string() == expected.to_string()
         )
     };
@@ -224,7 +223,7 @@ pub(crate) fn extract_single_select(
 ) -> std::result::Result<String, String> {
     let sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
     let dialect = dialect_for_engine(conn_type.dialect_name());
-    let statements = Parser::parse_sql(dialect.as_ref(), sql).map_err(|e| {
+    let statements = parse_sql_guarded(dialect.as_ref(), sql).map_err(|e| {
         format!(
             "query could not be read as {} SQL: {e}",
             conn_type.canonical_name()
@@ -264,7 +263,7 @@ pub(crate) fn extract_single_select(
                 .flatten()
                 .filter(|slice| {
                     matches!(
-                        Parser::parse_sql(dialect.as_ref(), slice).as_deref(),
+                        parse_sql_guarded(dialect.as_ref(), slice).as_deref(),
                         Ok([Statement::Query(cut)]) if cut.to_string() == query.to_string()
                     )
                 });
@@ -679,7 +678,7 @@ mod tests {
     /// `sql` calls, read back by a SQL parser in DuckDB's dialect: what DuckDB hands the
     /// remote engine.
     fn call_strings(sql: &str) -> Vec<String> {
-        let statements = Parser::parse_sql(&DuckDbDialect {}, sql)
+        let statements = parse_sql_guarded(&DuckDbDialect {}, sql)
             .unwrap_or_else(|e| panic!("{sql:?} should parse as DuckDB SQL: {e}"));
         let query = statements
             .iter()
@@ -1376,6 +1375,30 @@ mod tests {
             assert!(
                 !err.contains("CREATE TABLE ... AS SELECT"),
                 "must not advertise CREATE TABLE ... AS SELECT for {sql:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn deep_explain_chain_is_refused_without_stack_overflow() {
+        let deep = format!("{}SELECT 1;", "EXPLAIN ANALYZE ".repeat(500));
+        for kind in [
+            ConnectionType::Postgres,
+            ConnectionType::Mysql,
+            ConnectionType::Duckdb,
+        ] {
+            let passthrough_err = extract_passthrough_query(&deep, "step_a", kind)
+                .expect_err("deep EXPLAIN chain must be refused in passthrough")
+                .to_string();
+            assert!(
+                passthrough_err.contains("could not be read"),
+                "{kind:?}: {passthrough_err}"
+            );
+            let single_err = extract_single_select(&deep, kind)
+                .expect_err("deep EXPLAIN chain must be refused in single select");
+            assert!(
+                single_err.contains("could not be read"),
+                "{kind:?}: {single_err}"
             );
         }
     }

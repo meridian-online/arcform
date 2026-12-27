@@ -424,6 +424,9 @@ fn execute_hook(
         scrubber,
         ..
     } = context;
+    if let Some(sql_path) = hook.sql.as_deref() {
+        crate::protocol_files::checked_sql_path(dir, sql_path)?;
+    }
     if let Some(source) = ProtocolSql::hook(slot, hook, dir) {
         let prepared = check_and_prepare(extensions, engine, &source)?;
         let step_session =
@@ -744,6 +747,7 @@ impl ConnectionSession {
                 hooks: Vec::new(),
             });
         }
+        crate::asset::validate_hook_sql_paths(manifest, dir)?;
         let catalog = crate::connection::connection_catalog(manifest);
         let mut defs = self.definitions.clone();
         let mut hooks = Vec::new();
@@ -1852,6 +1856,9 @@ pub(crate) fn run_with_request(
     let mut extensions = ExtensionRecheck::default();
     // The engine this run's SQL steps use, when it has any and arc could read its version.
     let mut engine_version: Option<semver::Version> = None;
+
+    // Validate SQL hook path containment before any SQL file is read, tokenised, or run.
+    crate::asset::validate_hook_sql_paths(&manifest, dir)?;
 
     // If there are SQL steps, verify the engine is available and check its version.
     if manifest.has_sql_steps() {
