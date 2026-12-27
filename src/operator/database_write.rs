@@ -224,9 +224,9 @@ impl Operator for DatabaseWrite {
         }
         if report.created && step.address().is_none() {
             stderr.push_str(&format!(
-                "{NAME}: connection '{}' takes its host, database or port from the \
-                 environment, so arc cannot tell which database it made {into} in and \
-                 has not recorded making it: add existing: true to step '{}' before its \
+                "{NAME}: arc cannot tell from connection '{}' alone which database it \
+                 made {into} in (it names no one host and database of its own), and has \
+                 not recorded making it: add existing: true to step '{}' before its \
                  next run\n",
                 cfg.connection, ctx.step_name
             ));
@@ -313,6 +313,24 @@ pub(crate) fn canonical(path: &Path) -> std::path::PathBuf {
             canonical(parent).join(name)
         }
         _ => path.to_path_buf(),
+    }
+}
+
+/// Whether two paths that are both there name one file, as two hard links to it do.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(a), Ok(b)) => {
+                a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino()
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        a == b
     }
 }
 
@@ -448,11 +466,15 @@ impl Write<'_> {
         }
         // The client tries a list of hosts in turn, so the server whose table is
         // checked need not be the one then written to.
-        if connection
+        let ambient = (connection.r#type == ConnectionType::Postgres)
+            .then(|| std::env::var("PGHOST").ok())
+            .flatten();
+        let host = connection
             .host
             .as_deref()
-            .is_some_and(|host| host.contains(','))
-        {
+            .filter(|host| !host.trim().is_empty())
+            .or(ambient.as_deref());
+        if host.is_some_and(|host| host.contains(',')) {
             return Err(Stop::Failed(format!(
                 "connection '{name}' lists several hosts, and {NAME} cannot tell which \
                  one it would write to: name one host"

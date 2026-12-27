@@ -674,7 +674,9 @@ impl StepRun<'_> {
                                     for (input, spec) in &self.manifest.inputs {
                                         let theirs =
                                             operator::canonical_path(&self.dir.join(&spec.path));
-                                        if file.starts_with(&theirs) {
+                                        if file.starts_with(&theirs)
+                                            || operator::same_file(&file, &theirs)
+                                        {
                                             return Err(Error::ManifestValidation(format!(
                                                 "step '{}': connection '{}' writes to \
                                                  '{path}', which is the declared input \

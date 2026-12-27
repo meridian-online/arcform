@@ -710,31 +710,19 @@ fn a_column_the_made_table_has_lost_is_refused() {
     );
 }
 
-/// The step writes the database file, so a step that reads the file runs again when
-/// the write has changed it, though its own SQL has not.
+/// A Protocol may read one table of a database file and write another table of the
+/// same file.
 #[test]
-fn a_step_that_reads_the_file_runs_again_after_the_write() {
-    let after = "  - name: after\n    sql: models/after.sql\n";
-    let shop = Shop::with_manifest(
-        Kind::Duckdb,
-        &(manifest(Kind::Duckdb, "read_only: false", REPLACE, "") + after),
+fn a_file_is_read_and_then_written() {
+    let shop = Shop::new(Kind::Duckdb, REPLACE);
+    shop.app(
+        "CREATE TABLE app_db.main.orders AS \
+         SELECT * FROM (VALUES ('north', 4), ('north', 6), ('south', 20)) AS t(region, amount);",
     );
-    std::fs::write(
-        shop.dir.join("models/after.sql"),
-        "CREATE OR REPLACE TABLE sent AS SELECT count(*) AS n FROM app_db.main.region_summary;\n",
-    )
-    .unwrap();
-    let sent = || {
-        let (code, stdout, stderr) = shop.arc(&["sql", "query", "SELECT n FROM sent"]);
-        assert_eq!(code, Some(0), "{stderr}");
-        let answer: Value = serde_json::from_str(&stdout).unwrap();
-        answer["results"][0]["rows"][0][0].clone()
-    };
-    shop.run();
-    assert_eq!(sent(), 2);
-    shop.rows(THREE);
-    shop.run();
-    assert_eq!(sent(), 3);
+    shop.model("SELECT region, sum(amount)::INTEGER AS amount FROM app_db.main.orders GROUP BY 1");
+    let (report, _) = shop.run();
+    assert_eq!(report["inserted"], 2, "{report}");
+    assert_eq!(shop.summary(), rows(&[("north", 10), ("south", 20)]));
 }
 
 /// A Protocol whose only use of a connection is this step still has the connection's
@@ -848,7 +836,10 @@ fn an_input_file_is_not_written_to() {
         .execute_batch("CREATE TABLE app_db.main.kept (x INTEGER);")
         .unwrap();
     let said = shop.run_fails();
-    assert!(said.contains("conflicts with declared input"), "{said}");
+    assert!(
+        said.contains("which is the declared input inputs.theirs"),
+        "{said}"
+    );
     let tables = shop.read_at(
         &file,
         "SELECT table_name FROM duckdb_tables() WHERE database_name = 'app_db'",
@@ -876,6 +867,37 @@ fn an_input_file_is_not_written_to_through_a_link() {
     shop.open(&file)
         .execute_batch("CREATE TABLE app_db.main.kept (x INTEGER);")
         .unwrap();
+    let said = shop.run_fails();
+    assert!(
+        said.contains("which is the declared input inputs.theirs"),
+        "{said}"
+    );
+    let tables = shop.read_at(
+        &file,
+        "SELECT table_name FROM duckdb_tables() WHERE database_name = 'app_db'",
+    );
+    assert_eq!(tables, ["{'table_name': kept}"], "{said}");
+}
+
+/// Nor through a second name for the input's own file.
+#[cfg(unix)]
+#[test]
+fn an_input_file_is_not_written_to_through_a_hard_link() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         inputs:\n  theirs:\n    path: given.duckdb\n\n\
+         connections:\n  app:\n    type: duckdb\n    path: other.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: region_summary\n      \
+         connection: app\n      into: region_summary\n      mode: replace\n",
+    );
+    let file = shop.dir.join("given.duckdb");
+    shop.open(&file)
+        .execute_batch("CREATE TABLE app_db.main.kept (x INTEGER);")
+        .unwrap();
+    std::fs::hard_link(&file, shop.dir.join("other.duckdb")).unwrap();
     let said = shop.run_fails();
     assert!(
         said.contains("which is the declared input inputs.theirs"),

@@ -972,10 +972,15 @@ impl ConnectionSession {
         let mut own = crate::connection::Needs::none();
         own.insert(uses.name);
         // The other connections the step's table is made from: read, never written.
+        // Where arc could not read what the table is made from, none is attached: a
+        // plain table needs none, and attaching every connection could fail the step
+        // for one it never reads.
         let mut others = crate::connection::Needs::none();
-        for name in manifest.connections.keys() {
-            if needs.includes(name) && !name.eq_ignore_ascii_case(uses.name) {
-                others.insert(name);
+        if needs != crate::connection::Needs::All {
+            for name in manifest.connections.keys() {
+                if needs.includes(name) && !name.eq_ignore_ascii_case(uses.name) {
+                    others.insert(name);
+                }
             }
         }
         let statically_linked = extensions.statically_linked(engine).clone();
@@ -3542,7 +3547,6 @@ fn stage_inputs_inner(
     Ok(())
 }
 
-/// Whether `step` is a publishing operator (`Operator::publishes`).
 /// What attaches an operator step's connections, and what to scrub from what DuckDB
 /// says of them.
 struct OperatorPreludes {
@@ -3572,6 +3576,7 @@ fn operator_needs(
     needs
 }
 
+/// Whether `step` is a publishing operator (`Operator::publishes`).
 fn step_publishes(step: &crate::manifest::Step) -> bool {
     step.op
         .as_deref()

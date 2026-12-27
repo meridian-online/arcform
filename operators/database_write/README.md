@@ -26,15 +26,15 @@ Each is checked before anything is written, and the step fails naming the cause:
 - `add_new`, where a row of the step holds NULL in a key column, or two rows share a key. An empty text is a value like any other.
 - `replace`, where `into` is one partition of a PostgreSQL table. Replace the whole table, or use `add_new`.
 - `replace`, where another table points at the rows of one of the table's partitions.
-- A PostgreSQL connection that lists several hosts.
-- The connection's file is one of the Protocol's `inputs:`.
+- A PostgreSQL connection that lists several hosts, in `host:` or in `PGHOST`.
+- The connection's file is one of the Protocol's `inputs:`, under any name or link.
 - `into` names a view.
 
 ## A table the step made
 
-arc remembers the table a step created, beside the step's run state in the Protocol's own database. In such a table a new column of the step is added to the end with `ALTER TABLE ... ADD COLUMN`. A column that has gone from the step or from the table, or changed its type, is refused with the difference named: pick a new table name, or change the table yourself. arc never drops a table to change its shape.
+arc remembers the table a step created, beside the step's run state in the Protocol's own database. In such a table a new column of the step is added to the end with `ALTER TABLE ... ADD COLUMN`. A column that has gone from the step or from the table, or whose type in the step has changed, is refused with the difference named (a column someone has retyped in the table itself takes the value or refuses the row, which undoes the write): pick a new table name, or change the table yourself. arc never drops a table to change its shape.
 
-The record is kept on the computer that ran the step, and counts only for the same table at the same address: a connection pointed at another host, port, database or file names another table. A PostgreSQL or MySQL connection has an address only when it names its `host` and `database` itself; one that leaves them to the environment (`PGHOST`, `PGDATABASE`), lists several hosts, or names a socket's folder is never taken to hold a table the step made, and needs `existing: true`. So the run that creates a table prints the line to add, `existing: true`, which lets a run on another computer, or a scheduled one, write to it.
+The record is kept on the computer that ran the step, and counts only for the same table at the same address: a connection pointed at another host, port, database or file names another table. A PostgreSQL or MySQL connection has an address only when it names its `host` and `database` itself; one that leaves them to the environment (`PGHOST`, `PGDATABASE`) or names a socket's folder is never taken to hold a table the step made, and needs `existing: true`. So the run that creates a table prints the line to add, `existing: true`, which lets a run on another computer, or a scheduled one, write to it.
 
 ## What to know
 
