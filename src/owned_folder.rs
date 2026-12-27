@@ -477,6 +477,7 @@ mod tests {
             group: None,
             tags: &[],
             secrets: &[],
+            connection: None,
         })
         .unwrap();
         let yaml = "name: p\nsteps:\n  - name: export\n    sql: models/export.sql\n";

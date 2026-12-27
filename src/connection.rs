@@ -24,8 +24,8 @@ mod prelude;
 
 pub(crate) use needs::{Definitions, Needs, all_connection_names, needed, prelude_for, step_needs};
 pub(crate) use passthrough::{
-    extract_passthrough_query, extract_single_select, placed_tokens, query_writes,
-    render_check_passthrough_expr, render_passthrough_sql,
+    extract_passthrough_query, extract_passthrough_select, extract_single_select, placed_tokens,
+    query_writes, render_check_passthrough_expr, render_passthrough_sql,
 };
 pub use prelude::{
     ConnectionDescriptor, ConnectionPrelude, IMPLICIT_ENGINE_ALIAS, PreludeMode, PreludeOptions,
@@ -89,7 +89,7 @@ pub struct Connection {
 }
 
 /// Names DuckDB uses for its own catalogues, which a connection cannot take.
-const RESERVED_NAMES: [&str; 4] = ["memory", "temp", "system", "main"];
+pub(crate) const RESERVED_NAMES: [&str; 4] = ["memory", "temp", "system", "main"];
 
 impl ConnectionType {
     /// The type an `engine:` name stands for, in any case, or `None` for a name that is

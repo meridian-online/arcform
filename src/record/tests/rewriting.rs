@@ -131,6 +131,7 @@ fn an_unchanged_model_of_an_operation_arc_reads_no_statement_as_keeps_its_header
         group: None,
         tags: &[],
         secrets: &[],
+        connection: None,
     };
     let recorded = record_operation(&dir, &request, &history).unwrap();
     let file = dir.join(&recorded.model);

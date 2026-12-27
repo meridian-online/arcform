@@ -421,6 +421,7 @@ jobs:
           cargo test --workspace --lib inspect::tests -- --include-ignored
           cargo test --workspace --test tools connections:: -- --include-ignored
           cargo test --workspace --test tools database:: -- --include-ignored
+          cargo test --workspace --test tools database_operations:: -- --include-ignored
           cargo test --workspace --test tools database_serve:: -- --include-ignored
 
       # `tests/uv_operator.rs` proves three of the `uv` operator's four properties with
