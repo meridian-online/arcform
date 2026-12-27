@@ -51,6 +51,7 @@ mod html_link_discover;
 mod http_fetch;
 mod image_embed;
 mod lake_descriptor;
+mod model_store;
 mod opendal_fetch;
 mod opendal_list;
 mod opendal_put;
@@ -81,6 +82,7 @@ mod table_load;
 mod umap_project;
 mod uv;
 mod ydf;
+mod ydf_apply;
 
 use archive_extract::ArchiveExtract;
 use datapackage_describe::DatapackageDescribe;
@@ -89,7 +91,7 @@ use find_topics::{FIND_TOPICS_STOP_WORDS, FindTopics};
 use finetype_validate::FinetypeValidate;
 pub(crate) use finetype_validate::{open_finetype_connection, resolve_finetype_ext};
 use frictionless_validate::FrictionlessValidate;
-pub(crate) use headers_env::validate_wait_headers_env;
+pub(crate) use headers_env::{validate_wait_headers_env, wait_headers_env_requirements};
 use html_link_discover::HtmlLinkDiscover;
 use http_fetch::HttpFetch;
 use opendal_fetch::OpendalFetch;
@@ -493,6 +495,8 @@ static SPLINK: Splink = Splink;
 static YDF: Ydf = Ydf;
 static STATSFORECAST: Statsforecast = Statsforecast;
 static SURPRISE: Surprise = Surprise;
+static YDF_APPLY: ydf_apply::YdfApply = ydf_apply::YdfApply;
+static MODEL_STORE: model_store::ModelStore = model_store::ModelStore;
 static DLT: Dlt = Dlt;
 static UMAP_PROJECT: UmapProject = UmapProject;
 static UV: Uv = Uv;
@@ -542,6 +546,8 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &FRICTIONLESS_VALIDATE,
         &SPLINK,
         &YDF,
+        &YDF_APPLY,
+        &MODEL_STORE,
         &STATSFORECAST,
         &SURPRISE,
         &DLT,
@@ -712,7 +718,7 @@ pub(crate) fn transport_missing(step: &str, op: &str, feature: &str) -> Error {
 /// operator; it now loads, validates and is described, and only running it is
 /// refused.
 pub(crate) fn refuse_unrunnable(manifest: &crate::manifest::Manifest) -> Result<()> {
-    for step in manifest.top_level_steps() {
+    for step in manifest.leaves() {
         let Some(op) = step.op.as_deref().and_then(|op| resolve(op).ok()) else {
             continue;
         };
@@ -816,8 +822,10 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         | "encrypt_column"
         | "standardise_contact"
         | "parse_international_address" => Some("shape"),
-        "splink" | "ydf" | "statsforecast" | "surprise" | "umap_project" | "reconcile"
-        | "image_embed" | "analyse_text" | "find_topics" => Some("model"),
+        "splink" | "ydf" | "ydf_apply" | "model_store" | "statsforecast" | "surprise"
+        | "umap_project" | "reconcile" | "image_embed" | "analyse_text" | "find_topics" => {
+            Some("model")
+        }
         "parquet_export"
         | "datapackage_describe"
         | "describe_write"
@@ -1071,6 +1079,26 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "model": { "type": "string", "description": "A directory the trained model is saved to, in YDF's own format, which YDF's tools read. Replaced on every run, so it must be absent, empty or a YDF model already; the step refuses to replace any other directory. YDF's saved files differ in their bytes from run to run even when the model is the same, so a step reading the directory re-runs after every training." }
             }),
             &["train", "label", "out"],
+        ),
+        "ydf_apply" => object(
+            json!({
+                "model": { "type": "string", "description": "The directory holding the saved model, as the `model` of a `ydf@1` step names it, relative to the protocol directory." },
+                "score": { "type": "string", "description": "The Parquet file the model is applied to, relative to the protocol directory. It needs every feature the model learned from, with a type the model can read, and need not hold the label." },
+                "out": { "type": "string", "description": "The Parquet file predictions are written to: every row and column of `score`, in the file's order, plus the prediction column, and for a classification model `<prediction column>_probability`, the probability of the predicted class." },
+                "prediction_column": { "type": "string", "default": "prediction", "description": "The name of the prediction column in `out`. A class comes back as text, because a YDF model does not keep its label's type; a regression model's prediction is DOUBLE. Refused when the scored table already has the column." }
+            }),
+            &["model", "score", "out"],
+        ),
+        "model_store" => object(
+            json!({
+                "table": { "type": "string", "description": "The model table to save, as `train-linear-model` made it. Set it with `store`." },
+                "store": { "type": "string", "description": "The folder the model is saved to, relative to the protocol directory. It is replaced on every run, so it must be absent, empty or a saved model already; the step refuses to replace any other folder." },
+                "from": { "type": "string", "description": "The folder of a saved model to load. Set it with `into`, `library` and `library_version`." },
+                "into": { "type": "string", "description": "The table the saved model is loaded into, which `apply-model` reads." },
+                "library": { "type": "string", "description": "The library the loaded model must have been trained with, as the model table's `library` column names it: `duckdb` or `stats_duck`. The step refuses a model of another." },
+                "library_version": { "type": "string", "description": "The version of `library` the loaded model must have been trained with, as the model table's `library_version` column holds it. The step refuses a model of another version." }
+            }),
+            &[],
         ),
         "statsforecast" => object(
             json!({
@@ -2680,6 +2708,76 @@ const DESCRIBED: &[Described] = &[
                 "directory",
                 "The trained model, in YDF's own format.",
             ),
+        ],
+        sources: &[],
+    },
+    Described {
+        name: "ydf_apply",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Scores a Parquet file with a decision forest that `ydf` saved, without its training data.",
+        wraps: &[
+            Wraps {
+                id: "ydf",
+                name: "YDF (Yggdrasil Decision Forests)",
+                url: "https://ydf.readthedocs.io",
+                use_: "Loads the saved model and applies it.",
+            },
+            Wraps {
+                id: "pyarrow",
+                name: "Apache Arrow (pyarrow)",
+                url: "https://arrow.apache.org/docs/python/",
+                use_: "Reads the Parquet input and writes the predictions.",
+            },
+        ],
+        example: r#"- name: score_new_customers
+  op: ydf_apply@1
+  with:
+    model: build/churn_model
+    score: build/customers_new.parquet
+    out: build/churn_new.parquet
+"#,
+        reads: &[
+            role(
+                "model",
+                "directory",
+                "The directory holding the saved model.",
+            ),
+            role("score", "file", "The Parquet file the model is applied to."),
+        ],
+        writes: &[role(
+            "out",
+            "file",
+            "The Parquet file of predictions: the scored rows plus the prediction column.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "model_store",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Saves a trained model table to a folder, or loads one back, refusing a model of another library or version.",
+        wraps: &[Wraps {
+            id: "duckdb",
+            name: "DuckDB",
+            url: "https://duckdb.org",
+            use_: "Writes the model table to a Parquet file and reads it back.",
+        }],
+        example: r#"- name: load_churn_model
+  op: model_store@1
+  with:
+    from: models/churn
+    into: churn_model
+    library: stats_duck
+    library_version: v0.9.1
+"#,
+        reads: &[
+            role("table", "table", "The model table to save."),
+            role("from", "directory", "The folder of a saved model to load."),
+        ],
+        writes: &[
+            role("store", "directory", "The folder the model is saved to."),
+            role("into", "table", "The table the saved model is loaded into."),
         ],
         sources: &[],
     },

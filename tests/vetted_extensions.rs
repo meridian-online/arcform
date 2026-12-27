@@ -513,6 +513,7 @@ fn each_extension_the_proofs_added_starts_its_step() {
         "splink_udfs",
         "orc",
         "nanoarrow",
+        "stats_duck",
         "rusty_sheet",
         "yaml",
         "onager",
@@ -2607,8 +2608,8 @@ fn held_entries() -> Vec<Entry> {
 fn the_page_and_the_list_arc_holds_are_the_same_list() {
     let page = page_entries();
     let held = held_entries();
-    assert_eq!(page.len(), 17, "seventeen rows on the page: {page:?}");
-    assert_eq!(held.len(), 17, "seventeen entries arc holds: {held:?}");
+    assert_eq!(page.len(), 18, "eighteen rows on the page: {page:?}");
+    assert_eq!(held.len(), 18, "eighteen entries arc holds: {held:?}");
     let page: BTreeSet<Entry> = page.into_iter().collect();
     let held: BTreeSet<Entry> = held.into_iter().collect();
     assert_eq!(

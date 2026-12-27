@@ -1620,6 +1620,7 @@ fn test_row_generators_and_catalog_functions_read_no_table() {
         "range(3)",
         "generate_series(1, 5)",
         "duckdb_columns()",
+        "duckdb_extensions()",
         "duckdb_functions()",
         "duckdb_tables()",
         "duckdb_secrets()",

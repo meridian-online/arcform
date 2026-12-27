@@ -125,7 +125,7 @@ impl StepRun<'_> {
             if is_stale && let Some(reason) = propagated_reason {
                 match upstream_unchanged(
                     step,
-                    self.manifest.top_level_steps(),
+                    &self.manifest.leaves(),
                     self.dir,
                     self.state,
                     self.asset_graph,
@@ -942,7 +942,7 @@ impl StepRun<'_> {
                             self.resolved_params,
                         ),
                         step,
-                        self.manifest.top_level_steps(),
+                        &self.manifest.leaves(),
                         self.dir,
                         &progress.captured_hashes,
                     );
@@ -951,7 +951,7 @@ impl StepRun<'_> {
                     let input_hash = if step_can_skip(step) {
                         match upstream_inputs(
                             step,
-                            self.manifest.top_level_steps(),
+                            &self.manifest.leaves(),
                             self.dir,
                             self.state,
                             record_graph,
@@ -1017,7 +1017,7 @@ impl StepRun<'_> {
                     progress.succeeded += 1;
                     progress.live_stale.extend(downstream_for_step(
                         &step.name,
-                        self.manifest.top_level_steps(),
+                        &self.manifest.leaves(),
                         self.dir,
                         record_graph,
                     ));

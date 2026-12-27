@@ -218,8 +218,10 @@ fn generate(name: &str, descriptor: &Descriptor, descriptor_dir: &Path) -> Resul
     }
 
     // Load steps first (in resource order), then the foreign-key checks.
-    *manifest.top_level_steps_mut() = load_steps;
-    manifest.top_level_steps_mut().extend(fk_steps);
+    // top level: a generated Protocol is a plain list of steps, with no block.
+    let entries = manifest.top_level_steps_mut();
+    *entries = load_steps;
+    entries.extend(fk_steps);
 
     Ok(Generated {
         manifest,
@@ -343,20 +345,20 @@ pub fn init_from_descriptor_at(name: &str, descriptor_path: &Path, base: &Path) 
     crate::edit::write_merge_rule(&project_dir)?;
 
     // Summary.
-    let n_load = generated
-        .manifest
-        .top_level_steps()
+    // top level: a generated Protocol is a plain list of steps, with no block.
+    let entries = generated.manifest.top_level_steps();
+    let n_load = entries
         .iter()
         .filter(|s| s.name.starts_with("load_"))
         .count();
-    let n_fk = generated.manifest.top_level_steps().len() - n_load;
+    let n_fk = entries.len() - n_load;
     println!(
         "Generated Protocol '{name}' from {}:",
         descriptor_path.display()
     );
     println!(
         "  arcform.yaml   ({} steps: {n_load} load, {n_fk} foreign-key check(s))",
-        generated.manifest.top_level_steps().len()
+        entries.len()
     );
     println!("  models/        ({} SQL file(s))", generated.models.len());
     for (_, dest) in &generated.db_sources {

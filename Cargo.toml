@@ -30,6 +30,7 @@ include = [
     "/operators/splink/splink.py",
     "/operators/umap_project/umap_project.py",
     "/operators/ydf/ydf_forest.py",
+    "/operators/ydf_apply/ydf_apply.py",
     "/Cargo.toml",
     "/README.md",
     "/CHANGELOG.md",

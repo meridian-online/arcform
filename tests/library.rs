@@ -7,5 +7,6 @@ mod plugin_manifests;
 mod public_surface;
 mod report_parse;
 mod spec_contract;
+mod step_list_reads;
 mod transport_free_reading;
 mod yaml_splice;

@@ -1458,6 +1458,7 @@ fn protocol_reading_summary_names_connections() {
         steps: vec![StepReading {
             name: "recent".to_string(),
             kind: StepKind::Sql,
+            block: None,
             operator: None,
             statements: Vec::new(),
             reads: vec!["app_db.orders".to_string()],
@@ -1527,6 +1528,7 @@ fn write_protocol_reading_summary_renders_all_step_kinds_assets_and_warnings() {
             StepReading {
                 name: "init".to_string(),
                 kind: StepKind::Hook,
+                block: None,
                 operator: None,
                 statements: Vec::new(),
                 reads: Vec::new(),
@@ -1544,6 +1546,7 @@ fn write_protocol_reading_summary_renders_all_step_kinds_assets_and_warnings() {
             StepReading {
                 name: "load".to_string(),
                 kind: StepKind::Sql,
+                block: None,
                 operator: None,
                 statements: vec![stmt(1), stmt(2)],
                 reads: vec!["raw_orders".to_string()],
@@ -1561,6 +1564,7 @@ fn write_protocol_reading_summary_renders_all_step_kinds_assets_and_warnings() {
             StepReading {
                 name: "patch".to_string(),
                 kind: StepKind::Sql,
+                block: None,
                 operator: None,
                 statements: vec![stmt(1)],
                 reads: Vec::new(),
@@ -1578,6 +1582,7 @@ fn write_protocol_reading_summary_renders_all_step_kinds_assets_and_warnings() {
             StepReading {
                 name: "export".to_string(),
                 kind: StepKind::Op,
+                block: None,
                 operator: Some(OperatorRef {
                     name: "parquet_export".to_string(),
                     version: "1.0.0".to_string(),
@@ -1599,6 +1604,7 @@ fn write_protocol_reading_summary_renders_all_step_kinds_assets_and_warnings() {
             StepReading {
                 name: "note".to_string(),
                 kind: StepKind::Command,
+                block: None,
                 operator: None,
                 statements: Vec::new(),
                 reads: Vec::new(),
@@ -1616,6 +1622,7 @@ fn write_protocol_reading_summary_renders_all_step_kinds_assets_and_warnings() {
             StepReading {
                 name: "verify".to_string(),
                 kind: StepKind::Check,
+                block: None,
                 operator: None,
                 statements: vec![stmt(1)],
                 reads: vec!["orders".to_string()],
@@ -1633,6 +1640,7 @@ fn write_protocol_reading_summary_renders_all_step_kinds_assets_and_warnings() {
             StepReading {
                 name: "count".to_string(),
                 kind: StepKind::Measure,
+                block: None,
                 operator: None,
                 statements: vec![stmt(1)],
                 reads: vec!["orders".to_string()],

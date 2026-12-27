@@ -129,7 +129,9 @@ enum FixtureTarget<'a> {
 /// fixture at that slot's declared path without removing any step. A fixture stands in for
 /// a file, so a step that makes a table, a directory input, and a publishing step (which
 /// never runs in a test) cannot have one. What is left must not reach the network: a fetch
-/// step with no fixture, a SQL step reading or writing a URL, or an unfixtured
+/// step with no fixture, a SQL step reading or writing a URL, a wait for an address, a
+/// block's list or condition or a wait's query that reads a URL or a remote connection
+/// (nothing can stand in for those), or an unfixtured
 /// `run_protocol` step whose local child (recursively) fails those invariants or is a
 /// registry reference refuses the test.
 ///
@@ -242,8 +244,7 @@ pub(crate) fn plan_test(
     let mut keyed_inputs: BTreeSet<&str> = BTreeSet::new();
     let mut placements = Vec::new();
     for (key, fixture) in &test.fixtures {
-        let target = if let Some(step) = manifest.top_level_steps().iter().find(|s| s.name == *key)
-        {
+        let target = if let Some(step) = manifest.leaves().into_iter().find(|s| s.name == *key) {
             if let StandsIn::Tables(tables) = refuse_unfixturable(key, step)? {
                 // A step is often named after one of the tables it makes.
                 let lowered = key.to_lowercase();
@@ -291,7 +292,7 @@ pub(crate) fn plan_test(
             }
         } else {
             let lowered = key.to_lowercase();
-            let non_table_step = manifest.top_level_steps().iter().find(|s| {
+            let non_table_step = manifest.leaves().into_iter().find(|s| {
                 let a = assets(s);
                 a.produces.contains(&lowered)
                     && a.declared_kind.get(&lowered) != Some(&AssetKind::Table)
@@ -330,8 +331,8 @@ pub(crate) fn plan_test(
                     dest: normalize_declared_path(&spec.path),
                 }
             } else if let Some(step) = manifest
-                .top_level_steps()
-                .iter()
+                .leaves()
+                .into_iter()
                 .find(|s| assets(s).produces.contains(&lowered))
             {
                 // The key is one of this step's tables, so a step that passes is one whose
@@ -428,7 +429,7 @@ pub(crate) fn plan_test(
 
     // A fixtured step does not run, so every file it writes, or every table a table fixture
     // stands in for one of, has to come from a fixture.
-    for step in manifest.top_level_steps() {
+    for step in manifest.leaves() {
         let Some(outputs) = keyed.get(step.name.as_str()) else {
             continue;
         };
@@ -506,7 +507,7 @@ pub(crate) fn plan_test(
     // fixture's step would run on that engine too, which is refused.
     let mut engine_to_duckdb = false;
     if engine_is_runnable(&manifest.engine) && !engine_is_duckdb(&manifest.engine) {
-        let on_engine = manifest.top_level_steps().iter().find(|step| {
+        let on_engine = manifest.leaves().into_iter().find(|step| {
             !tabled.contains(step.name.as_str())
                 && !removed_steps.contains(&step.name)
                 && step.connection.is_none()
@@ -611,7 +612,7 @@ pub(super) fn inspect_protocol(
     let catalog = &reach.catalog;
     let empty_assets = StepAssets::default();
     let is_root = root.is_some();
-    for step in manifest.top_level_steps() {
+    for step in manifest.leaves() {
         let op = operator(step);
         if root
             .as_ref()
@@ -641,6 +642,8 @@ pub(super) fn inspect_protocol(
         let a = step_assets(graph, step, &empty_assets);
         let instead = if step.is_check() || step.is_measure() {
             "a fixture cannot stand in for a check or a measure"
+        } else if step.wait.is_some() {
+            "a fixture cannot stand in for a wait"
         } else {
             "give the step a table fixture under fixtures:"
         };
@@ -652,9 +655,16 @@ pub(super) fn inspect_protocol(
                 reach.describe(alias)
             ));
         }
-        // A step DuckDB runs reads and writes what its SQL names; a URL or a table on a
-        // remote connection there is the network.
-        if step.sql.is_some() || step.is_check() || step.is_measure() {
+        // A wait for an address asks the network, and nothing can stand in for it.
+        if let Some(url) = step.wait.as_ref().and_then(|w| w.r#for.url.as_deref()) {
+            return Err(format!(
+                "{who} waits for {url}, which a test cannot reach; a fixture cannot stand in \
+                 for a wait"
+            ));
+        }
+        // A step DuckDB runs reads and writes what its SQL names, and so does a wait's
+        // query; a URL or a table on a remote connection there is the network.
+        if step.sql.is_some() || step.is_check() || step.is_measure() || step.wait.is_some() {
             let kind = |name: &String| a.declared_kind.get(name).copied();
             refuse_remote(
                 &reach,
@@ -684,6 +694,27 @@ pub(super) fn inspect_protocol(
         if op.is_some_and(|op| op.name() == "run_protocol") {
             inspect_live_child_step(step, dir, active_path, depth)?;
         }
+    }
+
+    // A block's node holds what its list and its condition read, which the engine asks
+    // for as it does a step's SQL. A block whose steps are all left out of the copy is
+    // left out with them.
+    for block in manifest.blocks() {
+        let kept = block.steps.iter().flatten().any(|inner| {
+            root.as_ref()
+                .is_none_or(|r| !r.removed_steps.contains(&inner.name))
+        });
+        let Some(a) = graph.steps.get(&block.name).filter(|_| kept) else {
+            continue;
+        };
+        let kind = |name: &String| a.declared_kind.get(name).copied();
+        refuse_remote(
+            &reach,
+            &format!("block '{}'", block.name),
+            "a fixture cannot stand in for a block's list or condition",
+            a.reads.iter().map(|r| (declared_case(a, r), kind(r))),
+            a.produces.iter().map(|p| (declared_case(a, p), kind(p))),
+        )?;
     }
 
     // Hooks are not in the graph, so a `sql:` hook's file is read here the same way.
@@ -1228,6 +1259,79 @@ mod tests {
         assert!(err.contains("step 'fetch'"), "{err}");
         assert!(err.contains("fetches data"), "{err}");
         assert!(err.contains("http_fetch"), "{err}");
+    }
+
+    #[test]
+    fn a_wait_for_an_address_refuses_the_test() {
+        let err = plan(
+            "  - name: w\n    wait:\n      for: { url: \"https://example.com/ready\" }\n      at_most_sec: 60\n",
+            &[],
+            &test_with(&[], &[]),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("step 'w' waits for https://example.com/ready, which a test cannot reach"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_condition_reading_a_url_refuses_the_test() {
+        let err = plan(
+            "  - name: gate\n    only_if: \"SELECT count(*) > 0 FROM read_csv('https://x.org/a.csv')\"\n    steps:\n      - name: s\n        command: \"true\"\n",
+            &[],
+            &test_with(&[], &[]),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("block 'gate' reads https://x.org/a.csv"),
+            "{err}"
+        );
+        assert!(err.contains("a test cannot reach"), "{err}");
+    }
+
+    #[test]
+    fn a_list_over_a_table_on_a_remote_connection_refuses_the_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: t\nconnections:\n  app_db:\n    type: postgres\n    host: db.internal\nsteps:\n  - name: b\n    for_each: { table: app_db.public.orders, key: id }\n    steps:\n      - name: s\n        command: \"true\"\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let err = plan_test(&manifest, &graph, dir.path(), &test_with(&[], &[]))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            err.contains("block 'b' reads app_db.public.orders on connection 'app_db'"),
+            "{err}"
+        );
+        assert!(err.contains("a test cannot reach"), "{err}");
+
+        // A wait's query on that connection is refused too, and told nothing stands in for it.
+        let waits = Manifest::from_yaml_str(
+            "name: t\nconnections:\n  app_db:\n    type: postgres\n    host: db.internal\nsteps:\n  - name: w\n    wait:\n      for:\n        query: \"SELECT count(*) > 0 FROM app_db.public.orders\"\n      at_most_sec: 60\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&waits, dir.path());
+        let err = plan_test(&waits, &graph, dir.path(), &test_with(&[], &[]))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            err.contains("step 'w' reads app_db.public.orders on connection 'app_db'"),
+            "{err}"
+        );
+        assert!(
+            err.ends_with("a fixture cannot stand in for a wait"),
+            "{err}"
+        );
+
+        // A list over a table of the Protocol's own is not the network.
+        let local = Manifest::from_yaml_str(
+            "name: t\nsteps:\n  - name: b\n    for_each: { table: listed, key: id }\n    steps:\n      - name: s\n        command: \"true\"\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&local, dir.path());
+        plan_test(&local, &graph, dir.path(), &test_with(&[], &[])).expect("a local list");
     }
 
     #[test]

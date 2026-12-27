@@ -215,8 +215,20 @@ fn protocols(dirs: &[PathBuf], root: &Path) -> Result<BTreeMap<String, Published
             .get("engine_version")
             .and_then(serde_yaml::Value::as_str)
             .map(str::to_string);
-        let steps = doc.get("steps").and_then(serde_yaml::Value::as_sequence);
-        let steps = Arc::new(steps.cloned().unwrap_or_default());
+        // Each step that runs something: a block's own steps stand where the block is.
+        let steps: Vec<serde_yaml::Value> = doc
+            .get("steps")
+            .and_then(serde_yaml::Value::as_sequence)
+            .into_iter()
+            .flatten()
+            .flat_map(
+                |entry| match entry.get("steps").and_then(serde_yaml::Value::as_sequence) {
+                    Some(inner) => inner.clone(),
+                    None => vec![entry.clone()],
+                },
+            )
+            .collect();
+        let steps = Arc::new(steps);
         for step in steps.iter() {
             let op = step
                 .get("op")

@@ -97,6 +97,12 @@ const READ_COLUMNAR: &str = "read-columnar";
 const READ_ELEMENTS: &str = "read-elements";
 const PARSE_XML: &str = "parse-xml";
 const TOKENISE_TEXT: &str = "tokenise-text";
+const TRAIN_LINEAR_MODEL: &str = "train-linear-model";
+const APPLY_MODEL: &str = "apply-model";
+const CLUSTER_ROWS: &str = "cluster-rows";
+const TEST_MEANS: &str = "test-means";
+const TEST_GROUPS: &str = "test-groups";
+const TEST_COUNTS: &str = "test-counts";
 const PARSE_ADDRESS: &str = "parse-address";
 const EMBED_TEXT: &str = "embed-text";
 const TRAIN_TEXT_CLASSIFIER: &str = "train-text-classifier";
@@ -135,7 +141,7 @@ const QUERY_IN_DATABASE: &str = "query-in-database";
 /// `lake_descriptor`, `reconcile`, `google_sheets_write`, `stata_write`, `statistics_read`, `pdf_read`,
 /// `evtx_read` and the `opendal_*` operators,
 /// and `libpostal` only running `parse_international_address`.
-const OPERATORS: [&str; 39] = [
+const OPERATORS: [&str; 41] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -143,6 +149,8 @@ const OPERATORS: [&str; 39] = [
     "frictionless_validate",
     "splink",
     "ydf",
+    "ydf_apply",
+    "model_store",
     "statsforecast",
     "surprise",
     "dlt",
@@ -183,7 +191,7 @@ const OPERATORS: [&str; 39] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 36] = [
+const EXPLORER_OPERATORS: [&str; 38] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
@@ -195,6 +203,8 @@ const EXPLORER_OPERATORS: [&str; 36] = [
     "frictionless_validate",
     "splink",
     "ydf",
+    "ydf_apply",
+    "model_store",
     "statsforecast",
     "surprise",
     "dlt",
@@ -507,6 +517,12 @@ fn list_prints_each_operation_with_a_sentence() {
         READ_ELEMENTS,
         PARSE_XML,
         TOKENISE_TEXT,
+        TRAIN_LINEAR_MODEL,
+        APPLY_MODEL,
+        CLUSTER_ROWS,
+        TEST_MEANS,
+        TEST_GROUPS,
+        TEST_COUNTS,
         PARSE_ADDRESS,
         EMBED_TEXT,
         TRAIN_TEXT_CLASSIFIER,
@@ -609,6 +625,12 @@ fn list_prints_each_operation_with_a_sentence() {
         READ_ELEMENTS,
         PARSE_XML,
         TOKENISE_TEXT,
+        TRAIN_LINEAR_MODEL,
+        APPLY_MODEL,
+        CLUSTER_ROWS,
+        TEST_MEANS,
+        TEST_GROUPS,
+        TEST_COUNTS,
         PARSE_ADDRESS,
         EMBED_TEXT,
         TRAIN_TEXT_CLASSIFIER,
@@ -890,6 +912,12 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         READ_ELEMENTS,
         PARSE_XML,
         TOKENISE_TEXT,
+        TRAIN_LINEAR_MODEL,
+        APPLY_MODEL,
+        CLUSTER_ROWS,
+        TEST_MEANS,
+        TEST_GROUPS,
+        TEST_COUNTS,
         PARSE_ADDRESS,
         EMBED_TEXT,
         TRAIN_TEXT_CLASSIFIER,
@@ -950,6 +978,10 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
                 | READ_ELEMENTS
                 | PARSE_XML
                 | TOKENISE_TEXT
+                | TRAIN_LINEAR_MODEL
+                | TEST_MEANS
+                | TEST_GROUPS
+                | TEST_COUNTS
                 | PARSE_ADDRESS
                 | EMBED_TEXT
                 | TRAIN_TEXT_CLASSIFIER
@@ -1381,6 +1413,12 @@ fn list_prints_operations_and_explorer_facing_operators_only() {
         READ_ELEMENTS,
         PARSE_XML,
         TOKENISE_TEXT,
+        TRAIN_LINEAR_MODEL,
+        APPLY_MODEL,
+        CLUSTER_ROWS,
+        TEST_MEANS,
+        TEST_GROUPS,
+        TEST_COUNTS,
         PARSE_ADDRESS,
         EMBED_TEXT,
         TRAIN_TEXT_CLASSIFIER,
