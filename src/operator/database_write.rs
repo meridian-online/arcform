@@ -342,12 +342,17 @@ pub(crate) fn same_file_within(file: &Path, input: &Path) -> bool {
     if same_file(file, input) {
         return true;
     }
-    let Ok(entries) = std::fs::read_dir(input) else {
+    if !input.is_dir() {
         return false;
+    }
+    // A folder that cannot be read may hold the file: it is taken to.
+    let Ok(entries) = std::fs::read_dir(input) else {
+        return true;
     };
-    entries
-        .flatten()
-        .any(|entry| same_file_within(file, &entry.path()))
+    entries.into_iter().any(|entry| match entry {
+        Ok(entry) => same_file_within(file, &entry.path()),
+        Err(_) => true,
+    })
 }
 
 /// Whether two paths that are both there name one file, as two hard links to it do.
@@ -1536,6 +1541,32 @@ mod tests {
         // Nor a table the failed write left behind.
         let left = || Stop::Left("an empty table is left there".to_string());
         assert_eq!(left().once(true), left());
+    }
+
+    /// A folder of an input that cannot be read is taken to hold the file.
+    #[cfg(unix)]
+    #[test]
+    fn an_input_folder_that_cannot_be_read_is_taken_to_hold_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        std::fs::create_dir_all(dir.join("given/closed")).unwrap();
+        std::fs::write(dir.join("given/closed/app.db"), b"x").unwrap();
+        std::fs::write(dir.join("other.db"), b"y").unwrap();
+        std::fs::hard_link(dir.join("given/closed/app.db"), dir.join("linked.db")).unwrap();
+        assert!(same_file_within(&dir.join("linked.db"), &dir.join("given")));
+        assert!(!same_file_within(&dir.join("other.db"), &dir.join("given")));
+        assert!(!same_file_within(
+            &dir.join("other.db"),
+            &dir.join("missing")
+        ));
+        let closed = dir.join("given/closed");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&closed).is_err();
+        let taken = same_file_within(&dir.join("other.db"), &dir.join("given"));
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Root reads any folder, so there is nothing to refuse there.
+        assert_eq!(taken, unreadable);
     }
 
     #[test]
