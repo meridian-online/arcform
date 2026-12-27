@@ -1,4 +1,4 @@
-//! `linear_train@1` (model): train a softmax regression or a linear SVM on a table with
+//! `sklearn_linear@1` (model): train a softmax regression or a linear SVM on a table with
 //! scikit-learn, and write the model as the table `train-linear-model` writes, so
 //! `apply-model` scores it and `model_store@1` keeps it.
 //!
@@ -22,24 +22,24 @@ use crate::contract::quote_ident;
 use crate::engine::{AnswerDir, StepOutput};
 use crate::error::{Error, Result};
 
-const NAME: &str = "linear_train";
+const NAME: &str = "sklearn_linear";
 const LIBRARY: &str = "scikit-learn";
 
 pub(super) const ALGORITHMS: [&str; 2] = ["softmax_regression", "linear_svm"];
 
 /// The script, pinned into the binary. `@1` == these exact bytes.
-const SCRIPT: &str = include_str!("../../operators/linear_train/linear_train.py");
+const SCRIPT: &str = include_str!("../../operators/sklearn_linear/sklearn_linear.py");
 
 /// The script cache directory `materialize_frozen_script` builds for this operator.
 #[cfg(test)]
-pub(super) const CACHE_DIR: &str = "arcform-op-linear_train-1.0.0";
+pub(super) const CACHE_DIR: &str = "arcform-op-sklearn_linear-1.0.0";
 
-pub(super) struct LinearTrain;
+pub(super) struct SklearnLinear;
 
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Debug))]
 #[serde(deny_unknown_fields)]
-pub(super) struct LinearTrainConfig {
+pub(super) struct SklearnLinearConfig {
     /// The table learned from (a `reads` asset).
     table: String,
     target_column: String,
@@ -63,7 +63,7 @@ fn failed(why: impl std::fmt::Display) -> Error {
     }
 }
 
-impl LinearTrainConfig {
+impl SklearnLinearConfig {
     pub(super) fn parse(with: &Value) -> Result<Self> {
         let refuse = |why: String| Err(Error::ManifestValidation(format!("{NAME}: {why}")));
         let cfg: Self = match serde_yaml::from_value(with.clone()) {
@@ -227,7 +227,7 @@ fn path_literal(path: &Path) -> String {
 
 /// The argv `run` hands `uv`: the frozen script, the rows it reads and the parameters it
 /// writes.
-fn invocation(cfg: &LinearTrainConfig, rows: &Path, params: &Path) -> Result<Vec<String>> {
+fn invocation(cfg: &SklearnLinearConfig, rows: &Path, params: &Path) -> Result<Vec<String>> {
     super::materialize_frozen_script(NAME, "1.0.0", SCRIPT).map(|script| {
         super::uv_run_args(
             &script.to_string_lossy(),
@@ -245,7 +245,7 @@ fn invocation(cfg: &LinearTrainConfig, rows: &Path, params: &Path) -> Result<Vec
     })
 }
 
-impl Operator for LinearTrain {
+impl Operator for SklearnLinear {
     fn name(&self) -> &'static str {
         NAME
     }
@@ -255,7 +255,7 @@ impl Operator for LinearTrain {
     }
 
     fn assets(&self, with: &Value) -> Result<OpAssets> {
-        let cfg = LinearTrainConfig::parse(with)?;
+        let cfg = SklearnLinearConfig::parse(with)?;
         let mut assets = OpAssets::default();
         assets.record_reads(cfg.table, AssetKind::Table);
         assets.record_produces(cfg.model, AssetKind::Table);
@@ -263,7 +263,7 @@ impl Operator for LinearTrain {
     }
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
-        let cfg = LinearTrainConfig::parse(with)?;
+        let cfg = SklearnLinearConfig::parse(with)?;
         let work = private_folder()?;
         let rows = work.path().join("rows.parquet");
         let params = work.path().join("params.parquet");
@@ -289,7 +289,7 @@ impl Operator for LinearTrain {
 /// What a step from `with` acts on for each of its keys, for the catalogue's tests.
 #[cfg(test)]
 pub(super) fn plan(with: &Value) -> Result<serde_json::Value> {
-    let cfg = LinearTrainConfig::parse(with)?;
+    let cfg = SklearnLinearConfig::parse(with)?;
     let (rows, params) = (Path::new("rows.parquet"), Path::new("params.parquet"));
     Ok(serde_json::json!({
         "rows": cfg.rows_sql(rows),
@@ -304,8 +304,8 @@ mod tests {
 
     const WITH: &str = "table: t\ntarget_column: y\nfeatures: [a, b]\nalgorithm: linear_svm\n";
 
-    fn parse(yaml: &str) -> Result<LinearTrainConfig> {
-        LinearTrainConfig::parse(&serde_yaml::from_str(yaml).unwrap())
+    fn parse(yaml: &str) -> Result<SklearnLinearConfig> {
+        SklearnLinearConfig::parse(&serde_yaml::from_str(yaml).unwrap())
     }
 
     #[test]
@@ -441,7 +441,7 @@ mod tests {
                 ))
                 .unwrap();
             let with = serde_yaml::from_str(&format!("{WITH}model: m")).unwrap();
-            let err = LinearTrain.run(&with, &ctx).err().unwrap().to_string();
+            let err = SklearnLinear.run(&with, &ctx).err().unwrap().to_string();
             assert!(err.contains(says), "{rows}: {err}");
             let was: String = crate::scratch_duckdb::open(&db)
                 .unwrap()
@@ -451,7 +451,7 @@ mod tests {
         }
         // A feature the table lacks is not read from the rows file's own column names.
         let with = serde_yaml::from_str(&format!("{WITH}model: m").replace("[a, b]", "[a, x1]"));
-        let err = LinearTrain
+        let err = SklearnLinear
             .run(&with.unwrap(), &ctx)
             .err()
             .unwrap()

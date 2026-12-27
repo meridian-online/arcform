@@ -27,7 +27,7 @@ include = [
     "/operators/frictionless_validate/frictionless_validate.py",
     "/operators/statsforecast/statsforecast_series.py",
     "/operators/surprise/surprise_ratings.py",
-    "/operators/linear_train/linear_train.py",
+    "/operators/sklearn_linear/sklearn_linear.py",
     "/operators/splink/splink.py",
     "/operators/umap_project/umap_project.py",
     "/operators/ydf/ydf_forest.py",

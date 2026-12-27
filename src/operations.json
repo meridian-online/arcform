@@ -7448,9 +7448,9 @@
     }
    ],
    "kind": "operator",
-   "long_name": "linear_train",
+   "long_name": "sklearn_linear",
    "sentence": "Train a softmax regression or a linear SVM with scikit-learn, and keep the model as a table to read or apply later.",
-   "title": "Train a softmax regression or linear SVM"
+   "title": "Train a softmax regression or linear SVM with scikit-learn"
   },
   {
    "aliases": [

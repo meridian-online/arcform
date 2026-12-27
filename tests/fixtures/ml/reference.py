@@ -1,4 +1,4 @@
-"""Writes the tables and reference answers tests/ml_operations.rs and tests/linear_train.rs
+"""Writes the tables and reference answers tests/ml_operations.rs and tests/sklearn_linear.rs
 compare arc with.
 
     uv run --no-project --with scikit-learn==1.7.2 --with scipy==1.16.3 python tests/fixtures/ml/reference.py

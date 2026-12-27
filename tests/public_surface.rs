@@ -458,9 +458,9 @@ const MODULE_FILES: [&str; 223] = [
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
     // Private to the crate: it exports nothing.
     "operator/lake_descriptor.rs",
-    // `linear_train`, a softmax regression or linear SVM trained with scikit-learn. Private
+    // `sklearn_linear`, a softmax regression or linear SVM trained with scikit-learn. Private
     // to the crate: it exports nothing.
-    "operator/linear_train.rs",
+    "operator/sklearn_linear.rs",
     // `model_store`, a trained model table kept as a folder of files. Private to the
     // crate: it exports nothing.
     "operator/model_store.rs",

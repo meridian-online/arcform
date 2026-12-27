@@ -1,6 +1,6 @@
 # model_store
 
-Keeps a trained model as files and loads it back. `op: model_store@1` saves a model table that `train-linear-model` or [`linear_train@1`](../linear_train/README.md) made to a folder, or loads one from a folder into a table for `apply-model` to read.
+Keeps a trained model as files and loads it back. `op: model_store@1` saves a model table that `train-linear-model` or [`sklearn_linear@1`](../sklearn_linear/README.md) made to a folder, or loads one from a folder into a table for `apply-model` to read.
 
 To save, set `table` and `store`. To load, set `from`, `into`, `library` and `library_version`:
 

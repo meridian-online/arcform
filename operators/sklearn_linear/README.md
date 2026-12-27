@@ -1,6 +1,6 @@
-# linear_train
+# sklearn_linear
 
-Trains a softmax regression or a linear SVM to predict a class. `op: linear_train@1` learns from the rows of a table and writes the model as another table, one row per parameter, in the layout the `train-linear-model` operation writes. Score rows with the `apply-model` operation, and keep the model as files with [`model_store@1`](../model_store/README.md).
+Trains a softmax regression or a linear SVM to predict a class. `op: sklearn_linear@1` learns from the rows of a table and writes the model as another table, one row per parameter, in the layout the `train-linear-model` operation writes. Score rows with the `apply-model` operation, and keep the model as files with [`model_store@1`](../model_store/README.md).
 
 A softmax regression gives each class a probability, which `apply-model` adds when its `probability_column` is set. A linear SVM gives none, and `apply-model` refuses `probability_column` for one.
 
@@ -46,7 +46,7 @@ Trains a softmax regression or a linear SVM on a table with scikit-learn, and ke
 
 ```yaml
 - name: train_species_model
-  op: linear_train@1
+  op: sklearn_linear@1
   with:
     table: iris
     target_column: species

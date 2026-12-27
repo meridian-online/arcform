@@ -1,4 +1,4 @@
-//! End to end for the `linear_train` operator: a real `arc run` that trains a softmax
+//! End to end for the `sklearn_linear` operator: a real `arc run` that trains a softmax
 //! regression and a linear SVM with scikit-learn, scores with `apply-model` and compares
 //! the answers with scikit-learn's own, which `tests/fixtures/ml/reference.py` writes.
 //!
@@ -81,7 +81,7 @@ fn fixture(name: &str) -> PathBuf {
 
 fn train(name: &str, table: &str, target: &str, features: &str, algorithm: &str) -> String {
     format!(
-        "  - name: {name}\n    op: linear_train@1\n    with:\n      table: {table}\n      target_column: {target}\n      features: [{features}]\n      algorithm: {algorithm}\n      model: {name}\n"
+        "  - name: {name}\n    op: sklearn_linear@1\n    with:\n      table: {table}\n      target_column: {target}\n      features: [{features}]\n      algorithm: {algorithm}\n      model: {name}\n"
     )
 }
 

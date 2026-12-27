@@ -544,16 +544,16 @@ fn a_script_cache_that_cannot_be_written_stops_the_step() {
                     ydf_apply::CACHE_DIR,
                 )
             }
-            "linear_train" => {
+            "sklearn_linear" => {
                 let with: Value = serde_yaml::from_str(
                     "table: t\ntarget_column: y\nfeatures: [x]\nalgorithm: linear_svm\nmodel: m",
                 )
                 .unwrap();
                 (
-                    linear_train::LinearTrain
+                    sklearn_linear::SklearnLinear
                         .run(&with, &ctx)
                         .expect_err("a script cache that cannot be written must stop the step"),
-                    linear_train::CACHE_DIR,
+                    sklearn_linear::CACHE_DIR,
                 )
             }
             "surprise" => (
@@ -611,7 +611,11 @@ fn a_script_cache_that_cannot_be_written_stops_the_step() {
         ("splink", SPLINK_CACHE_DIR, "splink.py"),
         ("ydf", YDF_CACHE_DIR, YDF_SCRIPT_FILE),
         ("ydf_apply", ydf_apply::CACHE_DIR, "ydf_apply.py"),
-        ("linear_train", linear_train::CACHE_DIR, "linear_train.py"),
+        (
+            "sklearn_linear",
+            sklearn_linear::CACHE_DIR,
+            "sklearn_linear.py",
+        ),
         (
             "statsforecast",
             STATSFORECAST_CACHE_DIR,

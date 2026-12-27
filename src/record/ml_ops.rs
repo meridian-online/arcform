@@ -21,7 +21,7 @@ pub(super) const TEST_COUNTS: &str = "test-counts";
 const LINEAR_ALGORITHMS: [&str; 3] = ["linear_regression", "logistic_regression", "naive_bayes"];
 
 /// The algorithms of the models `apply-model` scores: `train-linear-model`'s, then those
-/// the operator `linear_train` trains into the same table.
+/// the operator `sklearn_linear` trains into the same table.
 const SCORED_ALGORITHMS: [&str; 5] = [
     LINEAR_ALGORITHMS[0],
     LINEAR_ALGORITHMS[1],
@@ -102,7 +102,7 @@ pub(super) const APPLY_MODEL_OP: Operation = Operation {
         column_role("A feature column of the table; the model names the columns it reads."),
         named_table_role(
             "model",
-            "The model table `train-linear-model` or `linear_train` made.",
+            "The model table `train-linear-model` or `sklearn_linear` made.",
         ),
     ],
     writes: &[STEP_TABLE],
@@ -268,7 +268,7 @@ fn train_linear_model_parameters() -> serde_json::Value {
                 "default": LINEAR_ALGORITHMS[0],
                 "description": "`linear_regression` predicts a number by least squares; `logistic_regression` \
                     separates exactly two classes; `naive_bayes` (Gaussian) separates two or more. For a softmax \
-                    regression or a linear SVM, use the operator `linear_train`.",
+                    regression or a linear SVM, use the operator `sklearn_linear`.",
             },
         }),
         &["target_column", "features"],
@@ -401,7 +401,7 @@ fn logistic_regression_sql(recording: &Recording) -> String {
          WITH __arc_rows AS MATERIALIZED (\n  {}\n),\n\
          __arc_classes AS MATERIALIZED (\n  \
            SELECT CASE WHEN count(DISTINCT __arc_y) <> 2\n              \
-             THEN error('train-linear-model: logistic_regression needs exactly two classes and the target holds ' || count(DISTINCT __arc_y) || '; use naive_bayes, or softmax_regression in linear_train@1')\n              \
+             THEN error('train-linear-model: logistic_regression needs exactly two classes and the target holds ' || count(DISTINCT __arc_y) || '; use naive_bayes, or softmax_regression in sklearn_linear@1')\n              \
              ELSE min(__arc_y) END AS __arc_base,\n         \
              max(__arc_y) AS __arc_other\n  \
            FROM __arc_rows\n\
@@ -415,7 +415,7 @@ fn logistic_regression_sql(recording: &Recording) -> String {
              WHEN __arc_model IS NULL\n      \
              THEN error('train-linear-model: too few complete rows to fit logistic_regression; it needs more rows than features')\n    \
              WHEN __arc_model.separation OR NOT __arc_model.converged\n      \
-             THEN error('train-linear-model: logistic_regression did not settle, because the features separate the two classes completely; use naive_bayes, or linear_train@1')\n    \
+             THEN error('train-linear-model: logistic_regression did not settle, because the features separate the two classes completely; use naive_bayes, or sklearn_linear@1')\n    \
              ELSE __arc_model END AS __arc_model\n  \
            FROM __arc_fit\n\
          ),\n\
@@ -551,7 +551,7 @@ fn apply_model_sql(recording: &Recording) -> String {
     format!(
         "SET VARIABLE __arc_features = (\n  \
            SELECT CASE\n    \
-             WHEN count(DISTINCT algorithm) <> 1 OR min(algorithm) NOT IN ({}) THEN error('apply-model: the model table does not hold one model train-linear-model or linear_train made'){probability_check}\n    \
+             WHEN count(DISTINCT algorithm) <> 1 OR min(algorithm) NOT IN ({}) THEN error('apply-model: the model table does not hold one model train-linear-model or sklearn_linear made'){probability_check}\n    \
              ELSE list(DISTINCT lower(feature)) FILTER (feature IS NOT NULL) END\n  \
            FROM {model}\n\
          );\n\

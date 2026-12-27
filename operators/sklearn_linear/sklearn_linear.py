@@ -8,10 +8,10 @@
 #   "threadpoolctl==3.8.0",
 # ]
 # ///
-"""linear_train -- arcform operator `linear_train@1`: train a linear classifier.
+"""sklearn_linear -- arcform operator `sklearn_linear@1`: train a linear classifier.
 
-    linear_train.py --rows PATH --algorithm {softmax_regression,linear_svm}
-                    --regularisation R --out PATH
+    sklearn_linear.py --rows PATH --algorithm {softmax_regression,linear_svm}
+                      --regularisation R --out PATH
 
 arc writes `--rows` and reads `--out`, both Parquet files of its own. `--rows` holds the
 column `class` as text and the features as the doubles `x1`, `x2` and so on, with no value
@@ -43,12 +43,12 @@ MAX_ITER = 10_000
 
 
 def refuse(why: str) -> int:
-    print(f"linear_train: {why}", file=sys.stderr)
+    print(f"sklearn_linear: {why}", file=sys.stderr)
     return 2
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(prog="linear_train.py")
+    p = argparse.ArgumentParser(prog="sklearn_linear.py")
     p.add_argument("--rows", required=True)
     p.add_argument("--algorithm", required=True, choices=("softmax_regression", "linear_svm"))
     p.add_argument("--regularisation", required=True, type=float)
@@ -79,7 +79,7 @@ def main() -> int:
         except ValueError as e:
             return refuse(f"scikit-learn could not train the model: {' '.join(str(e).split())}")
     if any(issubclass(w.category, ConvergenceWarning) for w in raised):
-        print("linear_train: training stopped before it settled; raise regularisation if the "
+        print("sklearn_linear: training stopped before it settled; raise regularisation if the "
               "predictions are poor", file=sys.stderr)
 
     coefficients = model.coef_ / scaler.scale_
