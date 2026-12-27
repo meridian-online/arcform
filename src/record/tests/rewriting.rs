@@ -775,3 +775,32 @@ fn a_spec_that_cannot_be_written_puts_the_updated_model_back() {
     assert!(update().unwrap().changed);
     assert_ne!(model_of(&dir), before);
 }
+
+/// Amending a step reads its file only once the file is known to be one arc may replace,
+/// so the refusal is about its place and not what it holds.
+#[test]
+fn an_amend_checks_a_file_before_reading_it() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("p");
+    std::fs::create_dir_all(dir.join("models/a_folder")).unwrap();
+    std::fs::write(root.path().join("away.sql"), "SELECT 1;\n").unwrap();
+    std::fs::write(dir.join(crate::history::VERSIONS_FILENAME), "{}\n").unwrap();
+    for (cited, says) in [
+        ("../away.sql", "outside the Protocol folder"),
+        ("../p/models/x.sql", "outside the Protocol folder"),
+        (
+            "protocol-versions.jsonl",
+            "is a Protocol's protocol-versions.jsonl",
+        ),
+        ("models/a_folder", "is not a regular file"),
+    ] {
+        let spec = format!("name: p\nsteps:\n  - name: x\n    sql: {cited}\n");
+        std::fs::write(dir.join(MANIFEST_FILENAME), spec).unwrap();
+        let err = amend_step_sql(&dir, "x", "SELECT 2;", "a test")
+            .expect_err(cited)
+            .to_string();
+        assert!(err.contains(says), "{cited}: {err}");
+    }
+    let away = std::fs::read_to_string(root.path().join("away.sql")).unwrap();
+    assert_eq!(away, "SELECT 1;\n");
+}

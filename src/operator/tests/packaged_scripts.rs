@@ -250,6 +250,31 @@ fn a_packaged_script_does_not_write_over_a_file_the_spec_links_to() {
     assert!(!protocol.path().join("new").exists());
 }
 
+/// A saved model is a folder, and one made where a spec or a version log goes, or where
+/// one links to, would stand in the way of it.
+#[cfg(unix)]
+#[test]
+fn ydf_saves_no_model_where_a_spec_or_a_version_log_goes() {
+    let protocol = tempfile::tempdir().unwrap();
+    std::fs::write(protocol.path().join("arcform.yaml"), "name: p\n").unwrap();
+    std::fs::create_dir(protocol.path().join("child")).unwrap();
+    let spec = protocol.path().join("child/arcform.yaml");
+    std::os::unix::fs::symlink("../saved", &spec).unwrap();
+    for (model, own) in [
+        ("arcform.yaml", "arcform.yaml"),
+        ("protocol-versions.jsonl", "protocol-versions.jsonl"),
+        ("saved", "arcform.yaml"),
+    ] {
+        let with = format!("train: t.parquet\nlabel: kind\nout: new/out.parquet\nmodel: {model}");
+        let cfg = YdfConfig::parse(&serde_yaml::from_str(&with).unwrap()).unwrap();
+        let err = ydf_refuse_writes_outside(&cfg, protocol.path())
+            .expect_err(model)
+            .to_string();
+        let says = format!("ydf: `model: {model}` is a Protocol's {own}");
+        assert!(err.contains(&says), "{err}");
+    }
+}
+
 /// The operators that may write outside the folder still leave the spec alone, and
 /// refuse before a folder is made or `uv` starts.
 #[test]

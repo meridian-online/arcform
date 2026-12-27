@@ -401,7 +401,9 @@ fn spliced(
 /// instead), or when the provenance note spans lines;
 /// [`Error::SqlFileNotFound`] when the manifest cites a file that is not
 /// there; [`Error::HandAuthoredSql`] when the file lacks the marker — the
-/// ownership refusal, with the downstream-step remedy in its message.
+/// ownership refusal, with the downstream-step remedy in its message. A file
+/// outside `dir`, a spec, a version log or anything but a regular file is
+/// refused before it is read.
 pub fn amend_step_sql(dir: &Path, step_name: &str, sql: &str, provenance: &str) -> Result<PathBuf> {
     one_line(provenance)?;
 
@@ -422,11 +424,7 @@ pub fn amend_step_sql(dir: &Path, step_name: &str, sql: &str, provenance: &str) 
         });
     };
 
-    let sql_abs = dir.join(sql_rel);
-    let current = std::fs::read_to_string(&sql_abs).map_err(|_| Error::SqlFileNotFound {
-        step: step_name.to_string(),
-        path: sql_abs.clone(),
-    })?;
+    let (sql_abs, current) = read_step_sql_for_update(dir, step_name, sql_rel)?;
     if !sql_is_generated(&current) {
         return Err(Error::HandAuthoredSql {
             step: step_name.to_string(),
