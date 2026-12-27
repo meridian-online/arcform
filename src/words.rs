@@ -662,6 +662,10 @@ mod tests {
                 | "classify-neighbours"
                 | "resample-series"
                 | "tokenise-text"
+                | "embed-text"
+                | "train-text-classifier"
+                | "classify-text"
+                | "search-text"
                 | "make-geometry"
                 | "measure-geometry"
                 | "buffer-geometry"
@@ -1003,7 +1007,7 @@ mod tests {
             ("statsforecast", Stage::Model),
             ("surprise", Stage::Model),
             ("umap_project", Stage::Model),
-            ("text_embed", Stage::Model),
+            ("image_embed", Stage::Model),
             ("parquet_export", Stage::Publish),
             ("ducklake_publish", Stage::Publish),
             ("datapackage_describe", Stage::Publish),

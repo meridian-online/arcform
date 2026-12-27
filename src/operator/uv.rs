@@ -1,7 +1,7 @@
 //! uv (activate) — a Protocol's OWN Python step, inside the asset graph.
 //!
 //! The generic counterpart to the frozen-script operators (`splink`,
-//! `umap_project`, `text_embed`): the same `uv run --script`
+//! `umap_project`): the same `uv run --script`
 //! substrate, but the script is the Protocol's rather than one compiled into this
 //! binary. Without it, a Python step has to be `command:` — which addresses no exact
 //! bytes, declares no assets, and runs under whatever `python3` the machine has.
@@ -14,7 +14,7 @@
 //!     downstream knows its output went stale, and the step beside it skips
 //!     `hash_clean` against inputs that moved weeks ago.
 //!   * `sha256:` pins the script's bytes, so `op: uv@1` addresses an EXACT script the
-//!     way `op: text_embed@1` addresses an exact frozen one.
+//!     way `op: umap_project@1` addresses an exact frozen one.
 //!
 //! THE COST, ACCEPTED WHEN THIS WAS CUT: an ordinary edit to a `.py` file becomes a
 //! manifest edit too. That is the trade the frozen-bytes operators already make, and
@@ -293,8 +293,8 @@ impl UvConfig {
 
 /// `uv run --with <dep>… --script <path> <arg>…` — every `--with` before `--script`,
 /// in the order the manifest wrote them, so the argv is a function of the config and
-/// nothing else. Factored out for the same reason [`text_embed_args`] is: a machine
-/// without `uv` can still drive this half.
+/// nothing else. Factored out so a machine without `uv` can still drive this
+/// half.
 pub(super) fn uv_op_args(script: &str, deps: &[String], args: &[String]) -> Vec<String> {
     let mut extra: Vec<String> = Vec::with_capacity(deps.len() * 2);
     for dep in deps {

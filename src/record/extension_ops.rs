@@ -52,7 +52,7 @@ const TOKENISE_MODES: [&str; 4] = ["tokens", "stem", "ngrams", "tfidf"];
 const TEXT_TOKENIZERS: [&str; 3] = ["standard", "whitespace", "regex"];
 const TFIDF_METRIC_COLUMNS: [&str; 5] = ["term_count", "tf", "df", "idf", "tfidf"];
 
-const TEXT_STEMMERS: [&str; 37] = [
+pub(super) const TEXT_STEMMERS: [&str; 37] = [
     "none",
     "arabic",
     "armenian",

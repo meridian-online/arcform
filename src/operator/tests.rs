@@ -16,7 +16,6 @@ use crate::operator::process::*;
 use crate::operator::splink::*;
 use crate::operator::statsforecast::*;
 use crate::operator::surprise::*;
-use crate::operator::text_embed::*;
 use crate::operator::umap_project::*;
 use crate::operator::uv::*;
 use crate::operator::ydf::*;
@@ -30,7 +29,7 @@ mod parquet_export;
 mod processes;
 mod step_secrets;
 mod transport;
-mod umap_and_text_embed;
+mod umap_project;
 mod uv_scripts;
 
 pub(super) fn test_ctx<'a>(dir: &'a Path, env: &'a HashMap<String, String>) -> OpContext<'a> {

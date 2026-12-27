@@ -39,7 +39,8 @@ Both builds carry DuckDB v2.0.1 inside `arc`, with its parquet, json and ICU ext
 
 - **Ingress:** DuckDB's `read_*` functions, plus operators that fetch over HTTP, discover links on a page and unpack archives.
 - **Modelling:** SQL steps run on DuckDB, and arc reads each query for the tables it loads and makes, so it knows how the steps connect and which ones a change makes stale.
-- **Advanced analytics:** operators for text embeddings, UMAP projection, entity resolution with [Splink](operators/splink/README.md), [forecasting](operators/statsforecast/README.md) and [recommendations](operators/surprise/README.md), and any Python, JavaScript, TypeScript or R script of your own, pinned with its packages.
+- **Text:** SQL steps that turn text into vectors, classify it and search it, on this machine.
+- **Advanced analytics:** operators for image embeddings, UMAP projection, entity resolution with [Splink](operators/splink/README.md), [forecasting](operators/statsforecast/README.md) and [recommendations](operators/surprise/README.md), and any Python, JavaScript, TypeScript or R script of your own, pinned with its packages.
 - **Egress:** DuckDB's `COPY`, plus operators that export Parquet and publish to DuckLake.
 - **Data description:** semantic types and validation through FineType, and Frictionless Data Package descriptors.
 - **Local history:** every change arc makes to `arcform.yaml` is a version `arc history` can list and restore, with a log in the folder that travels with it through git, and a tool that writes files beside it, such as chart specs, can keep their history there too.

@@ -949,6 +949,33 @@ fn test_except_inputs() {
     assert!(assets.inputs.contains("blocklist"));
 }
 
+// The scratch table a recorded step makes and drops is its own, in both readers.
+#[test]
+fn arcs_scratch_table_is_no_asset() {
+    let sql = "CREATE OR REPLACE TEMP TABLE __arc_search_hits AS SELECT * FROM notes;\n\
+               CREATE TABLE hits AS SELECT * FROM __arc_search_hits;\n\
+               DROP TABLE __arc_search_hits;";
+    let merged = read_sql(sql).merged();
+    assert_eq!(merged.inputs, set(&["notes"]));
+    assert_eq!(merged.outputs, set(&["hits"]));
+    assert_eq!(merged.destroys, set(&[]));
+    assert_eq!(merged.internal, set(&["__arc_search_hits"]));
+    assert!(!merged.kinds.contains_key("__arc_search_hits"));
+
+    let table = |name: &str| duckdb_lineage::TableName {
+        catalog: None,
+        schema: None,
+        name: name.to_string(),
+    };
+    let naming = Naming::plain();
+    let mut assets = SqlAssets::default();
+    assets.record_table_input(naming.duckdb_table(&table("__arc_search_hits")));
+    assets.record_table_destroyed(naming.duckdb_table(&table("__arc_search_hits")));
+    assets.record_table_input(naming.duckdb_table(&table("arc_search")));
+    assert_eq!(assets.inputs, set(&["arc_search"]));
+    assert_eq!(assets.destroys, set(&[]));
+}
+
 // CTE names go to internal, not inputs.
 #[test]
 fn test_cte_internal_not_inputs() {
@@ -2794,6 +2821,32 @@ fn table(catalog: Option<&str>, schema: Option<&str>, name: &str) -> Relation {
         schema: schema.map(str::to_string),
         name: name.to_string(),
     })
+}
+
+// A table dropped inside an attached database file leaves the file there, changed. One
+// dropped on a remote connection, or in the Protocol's own database, is gone.
+#[test]
+fn dropping_a_table_in_a_local_connections_file_changes_the_file() {
+    let connections = shop_connections();
+    let naming = Naming {
+        connections: &connections,
+        whole_names: false,
+    };
+    let mut assets = SqlAssets::default();
+    for parts in [
+        vec!["local_crm", "customers"],
+        vec!["app_db", "public", "orders"],
+        vec!["orders"],
+    ] {
+        assets.record_table_destroyed(naming.table(&parts));
+    }
+    assert_eq!(assets.changes, set(&["data/crm.sqlite"]));
+    assert_eq!(assets.outputs, set(&["data/crm.sqlite"]));
+    assert_eq!(assets.destroys, set(&["app_db.public.orders", "orders"]));
+    assert_eq!(
+        assets.through_connections["data/crm.sqlite"],
+        set(&["local_crm.customers"])
+    );
 }
 
 // DuckDB's reading names a three-part table by catalogue and schema and a two-part one

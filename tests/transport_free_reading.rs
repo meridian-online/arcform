@@ -1,5 +1,6 @@
-//! A Protocol naming the operators a transport feature carries, read through the
-//! published surface in a build that may leave every transport out.
+//! A Protocol naming the operators a feature carries (the transports, and the image
+//! model's runtime), read through the published surface in a build that may leave
+//! every one out.
 //!
 //! A tool that reads Protocols without running them links arc with
 //! `default-features = false`. Each fetch and lake operator is in its catalogue all
@@ -11,6 +12,10 @@ use arcform::spec::{Manifest, ReadOptions, StepKind, read_protocol};
 
 const MANIFEST: &str = "\
 name: transports
+packs:
+  clip-vit-b32:
+    rev: '2024-10'
+    sha256: bd47c04fd099228725cc6de90e40f0a1a9e574cd1917f98eb6181eb19fa1ae02
 steps:
   - name: fetch
     op: http_fetch@1
@@ -48,12 +53,18 @@ steps:
         type: r2
         bucket: b
         env: { key_id: K, secret: S, account_id: A }
+  - name: pictures
+    op: image_embed@1
+    with:
+      input: photos
+      output: photo_vectors
+      column: path
 ";
 
 #[test]
 fn a_manifest_naming_every_transport_operator_loads() {
     let manifest = Manifest::from_yaml_str(MANIFEST).expect("the manifest loads in any build");
-    assert_eq!(manifest.top_level_steps().len(), 5);
+    assert_eq!(manifest.top_level_steps().len(), 6);
 }
 
 #[test]
@@ -75,6 +86,7 @@ fn a_protocol_naming_every_transport_operator_is_read() {
         ("descriptors", "lake_descriptor"),
         ("mirror", "opendal_fetch"),
         ("publish", "ducklake_write"),
+        ("pictures", "image_embed"),
     ] {
         let s = step(name);
         assert_eq!(s.kind, StepKind::Op, "{name}");
@@ -90,4 +102,6 @@ fn a_protocol_naming_every_transport_operator_is_read() {
         step("publish").reads,
         ["build/c.parquet", "build/codes.json"]
     );
+    assert_eq!(step("pictures").reads, ["photos"]);
+    assert_eq!(step("pictures").creates, ["photo_vectors"]);
 }

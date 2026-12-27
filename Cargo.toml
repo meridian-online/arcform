@@ -27,7 +27,6 @@ include = [
     "/operators/statsforecast/statsforecast_series.py",
     "/operators/surprise/surprise_ratings.py",
     "/operators/splink/splink.py",
-    "/operators/text_embed/text_embed.py",
     "/operators/umap_project/umap_project.py",
     "/operators/ydf/ydf_forest.py",
     "/Cargo.toml",
@@ -148,6 +147,11 @@ tar = "0.4"
 base64 = "0.22"
 flate2 = "1"
 dirs = "5"
+# image_embed: runs the CLIP image encoder in-process. Pure Rust, so it builds the same
+# on every release target; ONNX Runtime ships no library for Intel Macs, and its Linux
+# one needs a newer glibc than arc's binaries do.
+tract-onnx = { version = "0.23", optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"], optional = true }
 # html_link_discover href-plucking + archive_extract member selection.
 regex = "1"
 # archive_extract: unzip the DEFLATE-compressed SEC N-CEN quarter zips. MUST be
@@ -233,7 +237,7 @@ default = ["cli"]
 # crate that only wants the spec loader. Pulls in `http-fetch`: the engine only ever
 # runs a pipeline via the CLI, so the ingress operators ride with it and the shipped
 # binary is always whole.
-cli = ["dep:clap", "http-fetch", "file-readers", "file-writers", "dep:brush-core", "dep:brush-builtins", "dep:tokio"]
+cli = ["dep:clap", "http-fetch", "file-readers", "file-writers", "image-embed", "dep:brush-core", "dep:brush-builtins", "dep:tokio"]
 # The ureq-backed HTTP ingress path — the `http_fetch` + `html_link_discover`
 # operators and the `fresh` precondition's HEAD probe — and the lake publish step,
 # `ducklake_write`, whose object store sends its requests with ureq. Enabled via `cli` (never
@@ -251,6 +255,10 @@ file-readers = ["dep:polars-readstat-rs", "dep:polars-core", "dep:pdf-extract", 
 # Running `stata_write`, whose data-frame crates are the heaviest here. Without it the
 # operator is still validated and described, as above.
 file-writers = ["dep:polars-readstat-rs", "dep:polars-core"]
+# Running `image_embed`: the ONNX runtime its model runs on and the image decoders.
+# Rides with `cli` as `http-fetch` does, so the shipped binary can always run it, and a
+# library consumer that only reads specs builds without either.
+image-embed = ["dep:tract-onnx", "dep:image"]
 # Running the opendal_fetch, opendal_list and opendal_put operators (s3://, r2://, gcs://,
 # azblob://, ftp://, sftp://, webhdfs://) and the `arc storage ls` bridge.
 # Without it the operators are still validated and described, as above, and

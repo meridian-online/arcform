@@ -98,6 +98,10 @@ const READ_ELEMENTS: &str = "read-elements";
 const PARSE_XML: &str = "parse-xml";
 const TOKENISE_TEXT: &str = "tokenise-text";
 const PARSE_ADDRESS: &str = "parse-address";
+const EMBED_TEXT: &str = "embed-text";
+const TRAIN_TEXT_CLASSIFIER: &str = "train-text-classifier";
+const CLASSIFY_TEXT: &str = "classify-text";
+const SEARCH_TEXT: &str = "search-text";
 const WRITE_FILE: &str = "write-file";
 const WRITE_DELIMITED: &str = "write-delimited";
 const WRITE_JSON: &str = "write-json";
@@ -141,7 +145,6 @@ const OPERATORS: [&str; 36] = [
     "surprise",
     "dlt",
     "umap_project",
-    "text_embed",
     "uv",
     "bun",
     "uvr",
@@ -166,6 +169,7 @@ const OPERATORS: [&str; 36] = [
     "archive_create",
     "stata_write",
     "google_sheets_write",
+    "image_embed",
 ];
 
 /// Internal publishing/discovery operators that remain resolvable by exact name
@@ -190,7 +194,6 @@ const EXPLORER_OPERATORS: [&str; 33] = [
     "surprise",
     "dlt",
     "umap_project",
-    "text_embed",
     "uv",
     "bun",
     "uvr",
@@ -208,6 +211,7 @@ const EXPLORER_OPERATORS: [&str; 33] = [
     "archive_create",
     "stata_write",
     "google_sheets_write",
+    "image_embed",
 ];
 
 /// Every operator this build holds: [`OPERATORS`].
@@ -496,6 +500,10 @@ fn list_prints_each_operation_with_a_sentence() {
         PARSE_XML,
         TOKENISE_TEXT,
         PARSE_ADDRESS,
+        EMBED_TEXT,
+        TRAIN_TEXT_CLASSIFIER,
+        CLASSIFY_TEXT,
+        SEARCH_TEXT,
         WRITE_FILE,
         WRITE_DELIMITED,
         WRITE_JSON,
@@ -592,6 +600,10 @@ fn list_prints_each_operation_with_a_sentence() {
         PARSE_XML,
         TOKENISE_TEXT,
         PARSE_ADDRESS,
+        EMBED_TEXT,
+        TRAIN_TEXT_CLASSIFIER,
+        CLASSIFY_TEXT,
+        SEARCH_TEXT,
         WRITE_FILE,
         WRITE_DELIMITED,
         WRITE_JSON,
@@ -867,6 +879,10 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         PARSE_XML,
         TOKENISE_TEXT,
         PARSE_ADDRESS,
+        EMBED_TEXT,
+        TRAIN_TEXT_CLASSIFIER,
+        CLASSIFY_TEXT,
+        SEARCH_TEXT,
         WRITE_FILE,
         WRITE_DELIMITED,
         WRITE_JSON,
@@ -921,6 +937,10 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
                 | PARSE_XML
                 | TOKENISE_TEXT
                 | PARSE_ADDRESS
+                | EMBED_TEXT
+                | TRAIN_TEXT_CLASSIFIER
+                | CLASSIFY_TEXT
+                | SEARCH_TEXT
                 | WRITE_COLUMNAR
                 | WRITE_XLSX
                 | WRITE_XML
@@ -1082,22 +1102,20 @@ fn describe_names_what_each_operators_step_reads_and_writes_by_role() {
         "{export}"
     );
 
-    let embed = arc_json(&["operation", "describe", "text_embed"]);
-    let text_column = role(&embed, "reads", "text_column");
+    let embed = arc_json(&["operation", "describe", "image_embed"]);
+    let path_column = role(&embed, "reads", "column");
     assert_eq!(
         (
-            &text_column["kind"],
-            &text_column["of"],
-            &text_column["list"]
+            &path_column["kind"],
+            &path_column["of"],
+            &path_column["list"]
         ),
         (&json!("column"), &json!("input"), &json!(false)),
-        "text_embed reads `text_column`, one column of `input`:\n{text_column}"
+        "image_embed reads `column`, one column of `input`:\n{path_column}"
     );
     assert!(
-        embed["parameters"]["properties"]
-            .get("text_column")
-            .is_none(),
-        "`text_column` is a role and stays in text_embed's `parameters`:\n{embed}"
+        embed["parameters"]["properties"].get("column").is_none(),
+        "`column` is a role and stays in image_embed's `parameters`:\n{embed}"
     );
 
     let subflow = arc_json(&["operation", "describe", "run_protocol"]);
@@ -1350,6 +1368,10 @@ fn list_prints_operations_and_explorer_facing_operators_only() {
         PARSE_XML,
         TOKENISE_TEXT,
         PARSE_ADDRESS,
+        EMBED_TEXT,
+        TRAIN_TEXT_CLASSIFIER,
+        CLASSIFY_TEXT,
+        SEARCH_TEXT,
         WRITE_FILE,
         WRITE_DELIMITED,
         WRITE_JSON,

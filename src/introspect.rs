@@ -188,6 +188,10 @@ impl<'a> Naming<'a> {
     }
 }
 
+/// How the name of a scratch table starts, in SQL arc writes: one that a recorded
+/// operation makes and drops again inside its own step, as `search-text` does.
+pub(crate) const SCRATCH_PREFIX: &str = "__arc_";
+
 /// A table a statement names, as the asset graph records it.
 struct TableAsset {
     name: String,
@@ -198,6 +202,11 @@ struct TableAsset {
 }
 
 impl TableAsset {
+    /// Whether this is arc's own scratch table, which is the step's own and no asset.
+    fn is_scratch(&self) -> bool {
+        self.kind == AssetKind::Table && self.name.starts_with(SCRATCH_PREFIX)
+    }
+
     /// The table `qualified` (`<alias>.<name>`, lowercased) on a connection that is
     /// `target`: itself, a remote asset, on a remote connection; the database file, with
     /// the table kept beside it, on a local one.
@@ -254,6 +263,10 @@ impl SqlAssets {
 
     /// Record a table the statement reads.
     fn record_table_input(&mut self, table: TableAsset) {
+        if table.is_scratch() {
+            self.internal.insert(table.name);
+            return;
+        }
         self.note_through(&table);
         self.record_input(table.name, table.kind);
     }
@@ -261,6 +274,10 @@ impl SqlAssets {
     /// Record a table the statement writes. A write into a local connection's database
     /// file changes that file, whatever the statement does to the table in it.
     fn record_table_output(&mut self, table: TableAsset, verb: OutputVerb) {
+        if table.is_scratch() {
+            self.internal.insert(table.name);
+            return;
+        }
         self.note_through(&table);
         let verb = if table.kind == AssetKind::File {
             OutputVerb::Change
@@ -273,7 +290,9 @@ impl SqlAssets {
     /// Record a table the statement drops. A drop inside a local connection's database
     /// file changes that file.
     fn record_table_destroyed(&mut self, table: TableAsset) {
-        if table.kind == AssetKind::File {
+        if table.is_scratch() {
+            self.internal.insert(table.name);
+        } else if table.kind == AssetKind::File {
             self.record_table_output(table, OutputVerb::Change);
         } else {
             self.destroys.insert(table.name);

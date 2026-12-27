@@ -1,6 +1,6 @@
 //! Shared DuckDB table-column helpers for local Rust column operators:
 //! [`rewrite_column`] replaces or adds one column (`convert_charset@1`,
-//! `encrypt_column@1`), and [`derive_columns`] adds several read from others
+//! `encrypt_column@1`, `image_embed@1`), and [`derive_columns`] adds several read from others
 //! (`standardise_contact@1`, `parse_international_address@1`, `reconcile@1`).
 //!
 //! Keeps untouched columns inside DuckDB so complex types (`STRUCT`, `LIST`, `MAP`,
@@ -27,13 +27,25 @@ pub(crate) enum SourceColumnType {
 pub(crate) enum TargetColumnType {
     Varchar,
     Blob,
+    /// A `FLOAT[]` holding one vector.
+    FloatList,
 }
 
 impl TargetColumnType {
-    fn sql_name(self) -> &'static str {
+    /// The type a value is staged as. A list has no appender binding, so a vector is
+    /// staged as the text of one, whose shortest-form numbers read back exactly.
+    fn staged_as(self) -> &'static str {
         match self {
-            Self::Varchar => "VARCHAR",
+            Self::Varchar | Self::FloatList => "VARCHAR",
             Self::Blob => "BLOB",
+        }
+    }
+
+    /// The staged value `c.__arc_val`, as the type the output column has.
+    fn projected(self) -> &'static str {
+        match self {
+            Self::Varchar | Self::Blob => "c.__arc_val",
+            Self::FloatList => "CAST(c.__arc_val AS FLOAT[])",
         }
     }
 }
@@ -46,10 +58,11 @@ pub(crate) enum SourceValue {
 }
 
 /// One cell written to the output column.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TargetValue {
     Varchar(Option<String>),
     Blob(Option<Vec<u8>>),
+    FloatList(Option<Vec<f32>>),
 }
 
 /// The table an operator reads and the one it writes, in the database at `db_path`.
@@ -273,7 +286,7 @@ where
              DROP TABLE IF EXISTS temp.{src_tmp};\n\
              CREATE TEMP TABLE {src_tmp} AS SELECT row_number() OVER () AS {quoted_rowid}, * FROM {quoted_in};\n\
              CREATE TEMP TABLE {out_tmp} ({quoted_rowid} BIGINT, __arc_val {sql_type});",
-            sql_type = target_type.sql_name(),
+            sql_type = target_type.staged_as(),
         ))
         .map_err(|e| format!("prepare staging tables for '{input}': {e}"))?;
 
@@ -338,6 +351,12 @@ where
                                 .append_row(duckdb::params![*rowid, v.as_deref()])
                                 .map_err(|e| format!("append transformed row {rowid}: {e}"))?;
                         }
+                        (TargetColumnType::FloatList, TargetValue::FloatList(v)) => {
+                            let text = v.as_deref().map(|numbers| format!("{numbers:?}"));
+                            appender
+                                .append_row(duckdb::params![*rowid, text])
+                                .map_err(|e| format!("append transformed row {rowid}: {e}"))?;
+                        }
                         _ => {
                             return Err(format!(
                                 "internal type mismatch writing transformed row {rowid}"
@@ -362,16 +381,17 @@ where
             .map_err(|e| format!("create schema '{schema}': {e}"))?;
         }
 
+        let value = target_type.projected();
         let mut select_items: Vec<String> = Vec::with_capacity(columns.len() + 1);
         for (idx, (col_name, _)) in columns.iter().enumerate() {
             if idx == matched_idx && replace_in_place {
-                select_items.push(format!("c.__arc_val AS {}", quote_ident(target_col_name)));
+                select_items.push(format!("{value} AS {}", quote_ident(target_col_name)));
             } else {
                 select_items.push(format!("s.{}", quote_ident(col_name)));
             }
         }
         if !replace_in_place {
-            select_items.push(format!("c.__arc_val AS {}", quote_ident(target_col_name)));
+            select_items.push(format!("{value} AS {}", quote_ident(target_col_name)));
         }
 
         conn.execute_batch(&format!(

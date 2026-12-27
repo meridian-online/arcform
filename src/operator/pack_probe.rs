@@ -1,9 +1,8 @@
 //! `pack_probe`: a test-only operator that requires the local asset packs its `with:`
 //! names and writes, for each, the revision and `data/` directory the run resolved.
 //!
-//! The shipped operator that needs a pack, `parse_international_address@1`, needs a large
-//! download and a build feature, so the run's pack handling (preflight, download policy,
-//! staleness, the run log) is tested end to end through this one.
+//! The run's pack handling (preflight, download policy, staleness, the run log) is
+//! tested end to end through this one, with packs of a few bytes.
 //! It is compiled into debug builds only, and is in the operator catalogue only when
 //! [`PACK_PROBE_ENV`] is `1`.
 //!
