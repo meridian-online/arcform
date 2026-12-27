@@ -5341,10 +5341,6 @@
      "word": "GaussianNB"
     },
     {
-     "source": "scikit-learn",
-     "word": "LinearSVC"
-    },
-    {
      "word": "Logistic regression"
     },
     {
@@ -5395,7 +5391,7 @@
     }
    ],
    "long_name": "apply-model",
-   "sentence": "Score each row of a table with a model an earlier step trained, adding its prediction and, for most classifiers, how probable it is.",
+   "sentence": "Score each row of a table with a model an earlier step trained, adding its prediction and, for a classifier, how probable it is.",
    "title": "Apply a model"
   },
   {
