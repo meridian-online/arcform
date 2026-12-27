@@ -2459,21 +2459,14 @@ pub(crate) fn history_restore_files(
     id: &str,
     history: &LocalHistory,
 ) -> Result<Restored> {
-    // The library checkpoints the target only when it exists: a restore onto
-    // a missing file (an unsaved entry makes that ordinary) replaces nothing.
-    let (target, replaced, text) = match file {
-        None => {
-            let path = dir.join(crate::spec::MANIFEST_FILENAME);
-            let replaced = path.exists();
-            (path, replaced, history.restore(dir, id)?)
-        }
-        Some(file) => {
-            let path = history_file(dir, file)?;
-            let (text, replaced) =
-                crate::protocol_files::restore_file_with_history(dir, &path, id, history)?;
-            (path, replaced, text)
-        }
+    let target = match file {
+        None => dir.join(crate::spec::MANIFEST_FILENAME),
+        Some(file) => history_file(dir, file)?,
     };
+    // What the target holds is checkpointed only when it exists: a restore onto
+    // a missing file (an unsaved entry makes that ordinary) replaces nothing.
+    let (text, replaced) =
+        crate::protocol_files::restore_file_with_history(dir, &target, id, history)?;
     let is_spec = target.file_name() == Some(crate::spec::MANIFEST_FILENAME.as_ref());
     let load_fault = if is_spec {
         Manifest::from_yaml_str(&text).err()

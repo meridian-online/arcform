@@ -123,19 +123,29 @@ pub(super) fn refuse_file_writes_outside(
     files: &[(&str, &str)],
     dir: &Path,
 ) -> Result<()> {
+    for (key, path) in files {
+        let at = dir.join(crate::manifest::normalize_declared_path(path));
+        if !crate::protocol_files::resolves_inside_for_replace(dir, &at)? {
+            return Err(write_resolves_outside(op, key, path));
+        }
+    }
+    refuse_protected_writes(op, files, dir)
+}
+
+/// Refuse a file (as `(key, path)`) that is a spec or a version log of the Protocol or
+/// of one nested in it, or that one links to, before anything is created. A path outside
+/// the Protocol's folder passes: an operator that keeps its writes inside asks
+/// [`refuse_file_writes_outside`].
+pub(super) fn refuse_protected_writes(op: &str, files: &[(&str, &str)], dir: &Path) -> Result<()> {
     use crate::protocol_files::{ReplaceFault, replace_fault};
 
     for (key, path) in files {
         let at = dir.join(crate::manifest::normalize_declared_path(path));
-        match replace_fault(dir, &at) {
-            None => {}
-            Some(ReplaceFault::Outside) => return Err(write_resolves_outside(op, key, path)),
-            Some(ReplaceFault::Protected(own)) => {
-                return Err(Error::ManifestValidation(format!(
-                    "{op}: `{key}: {path}` is a Protocol's {own}, and the step does not write \
-                     over a spec or a version log"
-                )));
-            }
+        if let Some(ReplaceFault::Protected(own)) = replace_fault(dir, &at) {
+            return Err(Error::ManifestValidation(format!(
+                "{op}: `{key}: {path}` is a Protocol's {own}, and the step does not write over \
+                 a spec or a version log"
+            )));
         }
     }
     Ok(())

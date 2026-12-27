@@ -1090,6 +1090,42 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("inside.sql")).unwrap(), "kept");
     }
 
+    /// With no file named, a restore writes the spec, under the same guard.
+    #[cfg(all(unix, feature = "cli"))]
+    #[test]
+    fn a_restore_of_the_spec_reads_and_replaces_only_what_is_inside() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = spec_behind(root.path(), "kept/spec.yaml");
+        let spec = dir.join(MANIFEST_FILENAME);
+        let then = "name: then\nsteps: []\n";
+        let id = history.record_save(&dir, then).unwrap().unwrap().id;
+
+        // A link inside is replaced, and what it led to is kept in history.
+        let restored = crate::cli::history_restore_files(&dir, None, &id, &history).unwrap();
+        assert!(restored.replaced);
+        assert_eq!(restored.target, spec);
+        assert!(!spec.is_symlink());
+        assert_eq!(fs::read_to_string(&spec).unwrap(), then);
+        assert_eq!(
+            fs::read_to_string(dir.join("kept/spec.yaml")).unwrap(),
+            SPEC
+        );
+        assert_eq!(history.entries(&dir).unwrap().len(), 2);
+
+        // A link outside is refused, and what it leads to stays out of history.
+        let outside = root.path().join("outside.yaml");
+        fs::write(&outside, "secret").unwrap();
+        fs::remove_file(&spec).unwrap();
+        std::os::unix::fs::symlink(&outside, &spec).unwrap();
+        let err = crate::cli::history_restore_files(&dir, None, &id, &history)
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(err.contains("outside the Protocol folder"), "{err}");
+        assert!(spec.is_symlink());
+        assert_eq!(history.entries(&dir).unwrap().len(), 2);
+    }
+
     #[test]
     fn a_restore_by_name_writes_a_nested_spec_and_a_file_that_is_gone() {
         let root = tempfile::tempdir().unwrap();

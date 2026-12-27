@@ -67,7 +67,7 @@ use serde_yaml::Value;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 
-use super::packaged_script::{materialize_frozen_script, uv_run_args};
+use super::packaged_script::{materialize_frozen_script, refuse_protected_writes, uv_run_args};
 use super::process::{OutputMode, run_process};
 use super::{OpAssets, OpContext, Operator, bound, with_schema};
 
@@ -335,6 +335,9 @@ impl Operator for UmapProject {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = UmapProjectConfig::parse(with)?;
         cfg.validate()?;
+        let mut writes = vec![("out", cfg.out.as_str())];
+        writes.extend(cfg.fit.as_deref().map(|fit| ("fit", fit)));
+        refuse_protected_writes("umap_project", &writes, ctx.dir)?;
         cfg.refuse_neighbors_past_the_input(ctx.dir)?;
         let args = umap_project_invocation(&cfg, ctx.dir)?;
         run_process("uv", &args, ctx, OutputMode::Capture, "umap_project")

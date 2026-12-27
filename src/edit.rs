@@ -767,6 +767,10 @@ pub(crate) fn write_merge_rule(dir: &Path) -> Result<MergeRule> {
             format!("{}: {e}", path.display()),
         ))
     };
+    // Asked before the file is made, since a spec that is a dangling link would gain it.
+    if crate::history::same_file(&dir.join(MANIFEST_FILENAME), &path) {
+        return Ok(MergeRule::Kept);
+    }
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -785,9 +789,6 @@ pub(crate) fn write_merge_rule(dir: &Path) -> Result<MergeRule> {
     }
 
     if !std::fs::symlink_metadata(&path).map_err(named)?.is_file() {
-        return Ok(MergeRule::Kept);
-    }
-    if crate::history::same_file(&dir.join(MANIFEST_FILENAME), &path) {
         return Ok(MergeRule::Kept);
     }
     let mut existing = Vec::new();
@@ -3729,6 +3730,16 @@ steps:
             assert_eq!(write_merge_rule(dir.path()).unwrap(), MergeRule::Kept);
             assert_eq!(std::fs::read_to_string(&manifest).unwrap(), spec);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_attributes_file_is_made_where_a_dangling_spec_link_leads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(ATTRIBUTES_FILENAME, dir.path().join(MANIFEST_FILENAME))
+            .unwrap();
+        assert_eq!(write_merge_rule(dir.path()).unwrap(), MergeRule::Kept);
+        assert!(!dir.path().join(ATTRIBUTES_FILENAME).exists());
     }
 
     /// The temp file is made in the target's own directory, so the rename

@@ -250,6 +250,49 @@ fn a_packaged_script_does_not_write_over_a_file_the_spec_links_to() {
     assert!(!protocol.path().join("new").exists());
 }
 
+/// The operators that may write outside the folder still leave the spec alone, and
+/// refuse before a folder is made or `uv` starts.
+#[test]
+fn no_packaged_script_writes_over_the_spec() {
+    let protocol = tempfile::tempdir().unwrap();
+    let spec = protocol.path().join("arcform.yaml");
+    std::fs::write(&spec, "name: p\n").unwrap();
+    let env = HashMap::new();
+    let ctx = test_ctx(protocol.path(), &env);
+    for (op, key, with) in [
+        (
+            "splink",
+            "out",
+            "inputs: [{role: a, path: a.parquet}]\nmodel: m.json\nout: arcform.yaml",
+        ),
+        (
+            "umap_project",
+            "out",
+            "input: t.parquet\ncolumns: [a, b]\nout: arcform.yaml",
+        ),
+        (
+            "umap_project",
+            "fit",
+            "input: t.parquet\ncolumns: [a, b]\nout: new/o.parquet\nfit: ./arcform.yaml",
+        ),
+        (
+            "dlt",
+            "out",
+            "source: {client: {base_url: 'https://api.example.org/'}, resources: [items]}\nout: arcform.yaml",
+        ),
+    ] {
+        let with: Value = serde_yaml::from_str(with).unwrap();
+        let err = resolve(op).unwrap().run(&with, &ctx).unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains(&format!("{op}: `{key}: ")), "{err}");
+        assert!(err.contains("is a Protocol's arcform.yaml"), "{err}");
+        assert_eq!(std::fs::read_to_string(&spec).unwrap(), "name: p\n");
+        assert_eq!(std::fs::read_dir(protocol.path()).unwrap().count(), 1);
+    }
+    let away = [("out", "../elsewhere.parquet")];
+    refuse_protected_writes("splink", &away, protocol.path()).unwrap();
+}
+
 #[test]
 fn ydf_resolves_by_semver() {
     assert!(resolve("ydf").is_ok());
