@@ -379,6 +379,11 @@ fn upstream_inputs_tracks_earlier_db_mutators_only_for_whole_database_readers() 
     let manifest = Manifest::from_yaml_str(
         r#"name: whole_db_upstream
 steps:
+  - name: fetch_file
+    op: http_fetch@1
+    with:
+      url: https://example.org/a.csv
+      out: build/a.csv
   - name: make_t
     sql: models/make_t.sql
   - name: independent
@@ -411,16 +416,6 @@ steps:
     let state = crate::state::mock::MockStateBackend::new();
 
     let indep_before = upstream_inputs(
-        &manifest.top_level_steps()[1],
-        manifest.top_level_steps(),
-        dir.path(),
-        &state,
-        &graph,
-        &all_produced,
-    )
-    .unwrap()
-    .unwrap();
-    let export_before = upstream_inputs(
         &manifest.top_level_steps()[2],
         manifest.top_level_steps(),
         dir.path(),
@@ -430,6 +425,47 @@ steps:
     )
     .unwrap()
     .unwrap();
+    let export_before = upstream_inputs(
+        &manifest.top_level_steps()[3],
+        manifest.top_level_steps(),
+        dir.path(),
+        &state,
+        &graph,
+        &all_produced,
+    )
+    .unwrap()
+    .unwrap();
+
+    // Recording a non-DB-mutating earlier step (`http_fetch@1`) must NOT change `export_db`'s
+    // upstream fingerprint.
+    state
+        .record_step(
+            "fetch_file",
+            RanWith {
+                sql_hash: "h0",
+                artifact_hash: "a0",
+                pack_hash: "",
+                param_hash: "",
+                remote_state: "",
+                input_hash: "",
+            },
+            StepStatus::Success,
+        )
+        .unwrap();
+    let export_after_fetch = upstream_inputs(
+        &manifest.top_level_steps()[3],
+        manifest.top_level_steps(),
+        dir.path(),
+        &state,
+        &graph,
+        &all_produced,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        export_before.all, export_after_fetch.all,
+        "whole-database export must not depend on non-DB-mutating earlier steps"
+    );
 
     state
         .record_step(
@@ -447,7 +483,7 @@ steps:
         .unwrap();
 
     let indep_after = upstream_inputs(
-        &manifest.top_level_steps()[1],
+        &manifest.top_level_steps()[2],
         manifest.top_level_steps(),
         dir.path(),
         &state,
@@ -457,7 +493,7 @@ steps:
     .unwrap()
     .unwrap();
     let export_after = upstream_inputs(
-        &manifest.top_level_steps()[2],
+        &manifest.top_level_steps()[3],
         manifest.top_level_steps(),
         dir.path(),
         &state,
