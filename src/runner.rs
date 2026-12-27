@@ -747,26 +747,24 @@ impl ConnectionSession {
                 hooks: Vec::new(),
             });
         }
+        crate::asset::validate_hook_sql_paths(manifest, dir)?;
         let catalog = crate::connection::connection_catalog(manifest);
         let mut defs = self.definitions.clone();
         let mut hooks = Vec::new();
 
         if let Some(ref init_hook) = manifest.hooks.on_init
             && let Some(sql_file) = init_hook.sql_file()
+            && let Some(sql_text) = read_optional_sql_file(&dir.join(sql_file))?
         {
-            let full = crate::protocol_files::checked_sql_path(dir, sql_file)?;
-            if let Some(sql_text) = read_optional_sql_file(&full)? {
-                let parsed = crate::introspect::read_sql_with_connections(
-                    &sql_text, "duckdb", None, &catalog,
-                );
-                hooks.push(crate::connection::needed(
-                    &sql_text,
-                    Some(&parsed),
-                    &self.names,
-                    &defs,
-                ));
-                defs.record_sql(&sql_text, &self.names);
-            }
+            let parsed =
+                crate::introspect::read_sql_with_connections(&sql_text, "duckdb", None, &catalog);
+            hooks.push(crate::connection::needed(
+                &sql_text,
+                Some(&parsed),
+                &self.names,
+                &defs,
+            ));
+            defs.record_sql(&sql_text, &self.names);
         }
 
         let mut steps = HashMap::new();
@@ -813,19 +811,18 @@ impl ConnectionSession {
         .into_iter()
         .flatten()
         {
-            if let Some(sql_file) = hook.sql_file() {
-                let full = crate::protocol_files::checked_sql_path(dir, sql_file)?;
-                if let Some(sql_text) = read_optional_sql_file(&full)? {
-                    let parsed = crate::introspect::read_sql_with_connections(
-                        &sql_text, "duckdb", None, &catalog,
-                    );
-                    hooks.push(crate::connection::needed(
-                        &sql_text,
-                        Some(&parsed),
-                        &self.names,
-                        &defs,
-                    ));
-                }
+            if let Some(sql_file) = hook.sql_file()
+                && let Some(sql_text) = read_optional_sql_file(&dir.join(sql_file))?
+            {
+                let parsed = crate::introspect::read_sql_with_connections(
+                    &sql_text, "duckdb", None, &catalog,
+                );
+                hooks.push(crate::connection::needed(
+                    &sql_text,
+                    Some(&parsed),
+                    &self.names,
+                    &defs,
+                ));
             }
         }
 

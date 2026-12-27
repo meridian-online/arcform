@@ -2232,37 +2232,6 @@ pub(super) fn upstream_inputs(
                     None => return Ok(None),
                 }
             }
-            [(producer_name, _)]
-                if is_hashable_kind(assets, read) && !assets.produces.contains(read) =>
-            {
-                let raw = match assets.declared_case.get(read) {
-                    Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
-                    Some(raws) if raws.len() > 1 => return Ok(None),
-                    _ => read,
-                };
-                let digest = hash_asset_for_step(
-                    step,
-                    read,
-                    dir,
-                    raw,
-                    read_kind,
-                    home.as_deref(),
-                    step_expands_tilde(step),
-                );
-                match digest {
-                    Some(digest) => {
-                        let key = format!("read\u{1f}{read}");
-                        runs.insert(key.clone(), last_run(producer_name)?);
-                        entries.insert(key, digest);
-                    }
-                    None => {
-                        entries.insert(
-                            format!("ran\u{1f}{producer_name}"),
-                            last_run(producer_name)?,
-                        );
-                    }
-                }
-            }
             _ => {
                 for (name, _) in &producers {
                     entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);

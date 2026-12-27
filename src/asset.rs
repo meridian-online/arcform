@@ -1051,14 +1051,16 @@ impl AssetGraph {
         read_asset: &str,
         read_kind: AssetKind,
     ) -> bool {
-        let Some(step_pos) = self.step_order.iter().position(|s| s == step_name) else {
-            return false;
-        };
-        self.step_order[..step_pos].iter().any(|earlier| {
-            self.steps
-                .get(earlier)
-                .is_some_and(|sa| sa.produces_or_contains(read_asset, read_kind))
-        })
+        self.step_order
+            .iter()
+            .position(|s| s == step_name)
+            .is_some_and(|step_pos| {
+                self.step_order[..step_pos].iter().any(|earlier| {
+                    self.steps
+                        .get(earlier)
+                        .is_some_and(|sa| sa.produces_or_contains(read_asset, read_kind))
+                })
+            })
     }
 
     /// The given assets plus every asset any producer of one of them reads, to a fixed
