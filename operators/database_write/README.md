@@ -36,7 +36,7 @@ The record is kept on the computer that ran the step, and counts only for the sa
 
 - **Two runs at once.** Two runs on different computers that add rows to one table at the same moment can add a row twice, unless the table has a unique index on the key.
 - **MySQL creates and changes tables outside a transaction.** A column added to a MySQL table stays if the rows then fail to write; a table the failed run created is removed again.
-- **MySQL's `TINYINT(1)` and `BIT(1)` columns** are written and compared as the numbers they hold, not as true and false.
+- **MySQL's `TINYINT(1)` columns** are written and compared as the numbers they hold, not as true and false. A `BIT(1)` column takes true and false, or 1 and 0.
 - **Times with a zone** are written as the same moment whichever computer runs the step. MySQL holds a time on a clock, and is given the UTC one.
 - **A large table.** The rows already in the table are deleted, and the keys of an `add_new` compared, through DuckDB, which reads the table's keys to do it.
 - **The report** in the run log holds the connection, the table, whether it was created, how many rows were deleted, inserted and already there, the columns added and how long it took. It holds no values.

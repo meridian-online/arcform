@@ -15,7 +15,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use serde::Deserialize;
@@ -181,12 +182,13 @@ impl Operator for DatabaseWrite {
             handed,
             ctx,
             deadline: ctx.timeout.map(|limit| started + limit),
+            settling: Arc::new(AtomicBool::new(false)),
         };
         let report = step.run().map_err(|stop| match stop {
             Stop::TimedOut => Error::StepTimeout {
                 step: ctx.step_name.to_string(),
             },
-            Stop::Failed(message) => failed(
+            Stop::Failed(message) | Stop::Unsure(message) => failed(
                 NAME,
                 ctx.scrubber
                     .scrub(&crate::engine::scrub_secrets(&message, &handed.scrub)),
@@ -297,12 +299,37 @@ fn list<S: AsRef<str>>(names: &[S]) -> String {
 }
 
 /// Why a write stopped.
+#[derive(Debug, PartialEq)]
 enum Stop {
-    /// It was refused or it failed, for this reason.
+    /// It was refused or it failed, for this reason, and nothing was written.
     Failed(String),
-    /// The step's time limit ran out.
+    /// It failed and what it left is not what was there before, or is not known: a
+    /// write the database did not confirm, or a table it could not take away again.
+    /// The reason says which, and is never set aside for the time limit.
+    Unsure(String),
+    /// The step's time limit ran out, and nothing was written.
     TimedOut,
 }
+
+impl From<String> for Stop {
+    fn from(message: String) -> Self {
+        Stop::Failed(message)
+    }
+}
+
+impl Stop {
+    /// A plain failure once the step's time limit has run out is the limit running
+    /// out, whatever DuckDB or the database called it.
+    fn once(self, expired: bool) -> Self {
+        match self {
+            Stop::Failed(_) if expired => Stop::TimedOut,
+            other => other,
+        }
+    }
+}
+
+/// What a statement that was not started says, its step's time limit having run out.
+const OUT_OF_TIME: &str = "the step's time limit ran out";
 
 /// What one write did.
 struct Report {
@@ -336,6 +363,8 @@ struct Write<'a> {
     ctx: &'a OpContext<'a>,
     /// When the step's time limit runs out, which bounds every part of it.
     deadline: Option<Instant>,
+    /// The write has failed and is being undone, which the time limit must not stop.
+    settling: Arc<AtomicBool>,
 }
 
 impl Write<'_> {
@@ -347,48 +376,54 @@ impl Write<'_> {
     /// The whole step, inside its time limit: a failure once the limit has passed is the
     /// limit running out, whatever DuckDB or the database called it.
     fn run(&self) -> std::result::Result<Report, Stop> {
-        self.run_inside().map_err(|message| {
-            if self
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-            {
-                Stop::TimedOut
-            } else {
-                Stop::Failed(message)
-            }
-        })
+        self.run_inside()
+            .map_err(|stop| stop.once(self.in_time().is_err()))
     }
 
-    fn run_inside(&self) -> std::result::Result<Report, String> {
+    /// Refuse to start anything more once the step's time limit has run out.
+    fn in_time(&self) -> std::result::Result<(), String> {
+        match self.deadline {
+            Some(deadline) if Instant::now() >= deadline => Err(OUT_OF_TIME.to_string()),
+            _ => Ok(()),
+        }
+    }
+
+    fn run_inside(&self) -> std::result::Result<Report, Stop> {
         let connection = &self.handed.connection;
         let name = &self.handed.name;
         if connection.read_only != Some(false) {
-            return Err(format!(
+            return Err(Stop::Failed(format!(
                 "connection '{name}' is read-only. Set read_only: false on it to let this \
                  Protocol write there"
-            ));
+            )));
         }
         let asked = self.cfg.destination()?;
         let Some(resolved) = crate::database::resolved_name(connection, &asked) else {
-            return Err(format!(
+            return Err(Stop::Failed(format!(
                 "connection '{name}' is a {} database, which {NAME} cannot write to: it \
                  writes to postgres, mysql, sqlite and duckdb connections",
                 connection.r#type.canonical_name()
-            ));
+            )));
         };
         let resolved = resolved.map_err(|e| e.message)?;
+        self.in_time()?;
         let destination = self.destination(&resolved)?;
 
+        self.in_time()?;
         let conn = self.session()?;
         // One limit over all that follows: reading the step's table, which may be a
-        // view that takes long to work out, as much as the write.
-        let (plan, report) = within(&conn, self.deadline, || {
+        // view that takes long to work out, as much as the write. The limit is looked
+        // at before each part starts, and the watcher stops the one it runs out in.
+        let (plan, report) = within(&conn, self.deadline, &self.settling, || {
+            self.in_time()?;
             let source = self.source_columns(&conn)?;
             let plan = self.plan(resolved, destination, source)?;
+            self.in_time()?;
             self.check_key(&conn)?;
+            self.in_time()?;
             self.attach(&conn)?;
             let report = self.write(&conn, &plan)?;
-            Ok((plan, report))
+            Ok::<_, Stop>((plan, report))
         })?;
         if plan.made_here {
             let made = MadeTable {
@@ -689,7 +724,7 @@ impl Write<'_> {
     }
 
     /// The write itself: one transaction, rolled back whole on any failure.
-    fn write(&self, conn: &duckdb::Connection, plan: &Plan) -> std::result::Result<Report, String> {
+    fn write(&self, conn: &duckdb::Connection, plan: &Plan) -> std::result::Result<Report, Stop> {
         let mysql = self.handed.connection.r#type == ConnectionType::Mysql;
         let schema = plan.into.schema.as_deref().unwrap_or_default();
         let target = format!(
@@ -711,8 +746,18 @@ impl Write<'_> {
             .map(|column| ident(column))
             .collect::<Vec<_>>()
             .join(", ");
-        let run = |sql: &str| conn.execute(sql, []).map_err(|e| e.to_string());
-        let batch = |sql: &str| conn.execute_batch(sql).map_err(|e| e.to_string());
+        // No statement starts once the step's time limit has run out.
+        let run = |sql: &str| {
+            self.in_time()?;
+            conn.execute(sql, []).map_err(|e| e.to_string())
+        };
+        let batch = |sql: &str| {
+            self.in_time()?;
+            conn.execute_batch(sql).map_err(|e| e.to_string())
+        };
+        // Undoing a failed write is never refused or stopped for the time limit.
+        let settle = |sql: &str| conn.execute_batch(sql).map_err(|e| e.to_string());
+        self.in_time()?;
         let rows: usize = conn
             .query_row(&format!("SELECT count(*) FROM ({from})"), [], |row| {
                 row.get(0)
@@ -811,32 +856,33 @@ impl Write<'_> {
             Ok(counts) => counts,
             Err(message) => {
                 let into = &plan.into;
-                let _ = batch("ROLLBACK;");
+                self.settling.store(true, Ordering::SeqCst);
+                let _ = settle("ROLLBACK;");
                 // The database was asked to keep the write and did not say it had: the
                 // rows may be there or may not, and saying either would be a guess.
                 if committing {
-                    return Err(format!(
+                    return Err(Stop::Unsure(format!(
                         "the write to {into} was sent, and the database did not confirm \
                          it kept it, so look at {into} before running this again: {message}"
-                    ));
+                    )));
                 }
                 // MySQL keeps a table it was told to create, whatever follows. It was
                 // not there before this step, and holds nothing, so it is taken away.
                 if created
                     && mysql
-                    && let Err(left) = batch(&format!("DROP TABLE IF EXISTS {target};"))
+                    && let Err(left) = settle(&format!("DROP TABLE IF EXISTS {target};"))
                 {
-                    return Err(format!(
+                    return Err(Stop::Unsure(format!(
                         "the write to {into} failed: {message}. The step had created \
                          {into} and could not remove it again ({left}), so it is there \
                          and empty: drop it, or add existing: true to step '{}'",
                         self.step()
-                    ));
+                    )));
                 }
-                return Err(format!(
+                return Err(Stop::Failed(format!(
                     "the write to {into} failed and was undone, so it holds what it held \
                      before: {message}"
-                ));
+                )));
             }
         };
         Ok(Report {
@@ -851,21 +897,28 @@ impl Write<'_> {
 }
 
 /// Run `work` on `conn`, interrupting DuckDB at `deadline`, which rolls back what the
-/// work had begun.
-fn within<T>(
+/// work had begun. An interrupt stops only a statement that is running, so it is sent
+/// again until the work ends, and no more once the work says it is `settling`: undoing
+/// a failed write must finish.
+fn within<T, E>(
     conn: &duckdb::Connection,
     deadline: Option<Instant>,
-    work: impl FnOnce() -> std::result::Result<T, String>,
-) -> std::result::Result<T, String> {
+    settling: &Arc<AtomicBool>,
+    work: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
     let Some(deadline) = deadline else {
         return work();
     };
     let handle = conn.interrupt_handle();
+    let settling = Arc::clone(settling);
     let (done, wait) = mpsc::channel::<()>();
-    let left = deadline.saturating_duration_since(Instant::now());
+    let mut pause = deadline.saturating_duration_since(Instant::now());
     let watcher = std::thread::spawn(move || {
-        if wait.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
+        while wait.recv_timeout(pause) == Err(mpsc::RecvTimeoutError::Timeout)
+            && !settling.load(Ordering::SeqCst)
+        {
             handle.interrupt();
+            pause = AGAIN;
         }
     });
     let result = work();
@@ -873,6 +926,9 @@ fn within<T>(
     let _ = watcher.join();
     result
 }
+
+/// How long the watcher waits before interrupting a step past its limit again.
+const AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What a step with this `with:` acts on, for the tests that hold the schema to it.
 #[cfg(test)]
@@ -1083,6 +1139,12 @@ mod tests {
         );
         assert_eq!(tables(), 0, "no table was made");
 
+        // A limit that has already run out starts nothing, however quick the step.
+        let none = std::time::Duration::ZERO;
+        let stopped = run_step(&dir, &with("two_regions"), Some(none)).unwrap_err();
+        assert!(matches!(&stopped, Error::StepTimeout { .. }), "{stopped}");
+        assert_eq!(tables(), 0, "no table was made");
+
         // The same step inside its limit writes, so the limit is what stopped the first.
         let long = std::time::Duration::from_secs(300);
         let report = run_step(&dir, &with("two_regions"), Some(long))
@@ -1091,6 +1153,18 @@ mod tests {
             .unwrap();
         assert_eq!(report["inserted"], 2, "{report}");
         assert_eq!(tables(), 1);
+    }
+
+    /// Once the limit has run out a plain failure is the limit running out. A write
+    /// that may have landed, or a table left behind, is still said in its own words.
+    #[test]
+    fn the_time_limit_never_hides_a_write_that_may_have_landed() {
+        let failed = || Stop::Failed("the row was refused".to_string());
+        let unsure = || Stop::Unsure("the database did not confirm".to_string());
+        assert_eq!(failed().once(false), failed());
+        assert_eq!(failed().once(true), Stop::TimedOut);
+        assert_eq!(unsure().once(false), unsure());
+        assert_eq!(unsure().once(true), unsure());
     }
 
     #[test]

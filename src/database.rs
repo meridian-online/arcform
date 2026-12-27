@@ -90,11 +90,14 @@ fn read_as_held(kind: Kind) -> &'static str {
     }
 }
 
-/// [`read_as_held`] for a step that writes to `connection`: a value it sends, and a key
-/// it compares, must reach the server as the number it is.
+/// The settings a step that writes to `connection` gives its extension. MySQL's
+/// `TINYINT(1)` is held as the number it is, as in [`read_as_held`], so a value sent and
+/// a key compared reach the server whole. Its `BIT(1)` stays true or false: read as held
+/// it is a blob, which neither a number nor a boolean can be written to, and it holds
+/// nothing but 0 and 1 to lose.
 pub(crate) fn settings_before_write(connection: &Connection) -> &'static str {
     match connection.r#type {
-        ConnectionType::Mysql => read_as_held(Kind::Mysql),
+        ConnectionType::Mysql => "SET mysql_tinyint1_as_boolean = false;",
         _ => "",
     }
 }

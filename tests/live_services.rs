@@ -1574,23 +1574,34 @@ fn mysql_is_replaced_added_to_and_refused() {
     );
 
     // A TINYINT(1) column holds small numbers, not only 0 and 1: each arrives as the
-    // number it is, and as a key it matches the row that holds that number.
+    // number it is, and as a key it matches the row that holds that number. A BIT(1)
+    // column takes true and false, and a 1, as the 1 and 0 it holds.
     let rated = unique("rated");
     server.execute(&[
-        &format!("CREATE TABLE {database}.{rated} (region VARCHAR(50), stars TINYINT(1))"),
-        &format!("INSERT INTO {database}.{rated} VALUES ('north', 5)"),
+        &format!(
+            "CREATE TABLE {database}.{rated} (region VARCHAR(50), stars TINYINT(1), open BIT(1))"
+        ),
+        &format!("INSERT INTO {database}.{rated} VALUES ('north', 5, 1)"),
     ]);
-    let stars = "SELECT * FROM (VALUES ('north', 5::TINYINT), ('south', 2::TINYINT)) \
-                 AS t(region, stars)";
-    let add = "      mode: add_new\n      key: [region, stars]\n      existing: true\n";
-    let p = sender(&server, &rated, add, stars);
+    let held = || {
+        server.query(&format!(
+            "SELECT region, CAST(stars AS SIGNED) AS stars, CAST(open AS UNSIGNED) AS open \
+             FROM {database}.{rated} ORDER BY region"
+        ))
+    };
+    let add = "      mode: add_new\n      key: [region, stars, open]\n      existing: true\n";
+    let p = sender(
+        &server,
+        &rated,
+        add,
+        "SELECT * FROM (VALUES ('north', 5::TINYINT, true), ('south', 2::TINYINT, false)) \
+         AS t(region, stars, open)",
+    );
     for _ in 0..2 {
         p.arc(&["run"]);
         assert_eq!(
-            server.query(&format!(
-                "SELECT region, CAST(stars AS SIGNED) AS stars FROM {database}.{rated} ORDER BY region"
-            )),
-            "north,5\nsouth,2",
+            held(),
+            "north,5,1\nsouth,2,0",
             "a row whose key is there is not added again"
         );
     }
@@ -1598,15 +1609,11 @@ fn mysql_is_replaced_added_to_and_refused() {
         &server,
         &rated,
         "      mode: replace\n      existing: true\n",
-        "SELECT * FROM (VALUES ('east', 4::TINYINT), ('west', 0::TINYINT)) AS t(region, stars)",
+        "SELECT * FROM (VALUES ('east', 4::TINYINT, 1), ('west', 0::TINYINT, 0)) \
+         AS t(region, stars, open)",
     );
     p.arc(&["run"]);
-    assert_eq!(
-        server.query(&format!(
-            "SELECT region, CAST(stars AS SIGNED) AS stars FROM {database}.{rated} ORDER BY region"
-        )),
-        "east,4\nwest,0"
-    );
+    assert_eq!(held(), "east,4,1\nwest,0,0");
 
     // Enough rows that the insert is still under way when its session is ended.
     let table = unique("held");
