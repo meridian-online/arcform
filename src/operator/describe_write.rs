@@ -972,6 +972,32 @@ mod tests {
         );
     }
 
+    /// Asked of every file before the step does any work, so one that leaves the folder
+    /// keeps the others from being written.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_outside_the_folder_is_refused_before_any_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(root.path().join("away")).unwrap();
+        std::fs::write(
+            dir.join("arcform.yaml"),
+            "name: p\nengine: duckdb\nsteps: []\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../away", dir.join("docs")).unwrap();
+        let env = std::collections::HashMap::new();
+        let ctx = crate::operator::tests::test_ctx(&dir, &env);
+        let with = "{input: t, lineage: l.json, dictionary: docs/d.csv}";
+        let with = serde_yaml::from_str(with).unwrap();
+        let said = DescribeWrite.run(&with, &ctx).unwrap_err().to_string();
+        let why = "`dictionary` docs/d.csv resolves outside the Protocol folder";
+        assert!(said.contains(why), "{said}");
+        assert!(!dir.join("l.json").exists());
+        assert!(!root.path().join("away/d.csv").exists());
+    }
+
     /// A spec kept as a link to a `.json` file is read through it, so a step that
     /// wrote its lineage there would replace the Protocol's own spec.
     #[cfg(unix)]
