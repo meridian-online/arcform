@@ -2023,7 +2023,11 @@ pub(super) fn produced_artifact_hash(
         names.extend(assets.reads.iter().filter(|n| {
             is_hashable_kind(assets, n)
                 && !all_produced.contains(n.as_str())
-                && !asset_graph.is_produced_or_under_directory(n, declared_kind_of(assets, n))
+                && !asset_graph.is_under_earlier_produced_directory(
+                    &step.name,
+                    n,
+                    declared_kind_of(assets, n),
+                )
         }));
     }
     names.sort();
@@ -2158,7 +2162,7 @@ pub(super) fn upstream_inputs(
     dir: &Path,
     state: &dyn StateBackend,
     asset_graph: &AssetGraph,
-    all_produced: &std::collections::HashSet<String>,
+    _all_produced: &std::collections::HashSet<String>,
 ) -> Result<Option<UpstreamInputs>> {
     let Some(assets) = asset_graph.steps.get(&step.name) else {
         return Ok(None);
@@ -2174,10 +2178,6 @@ pub(super) fn upstream_inputs(
     let step_pos = steps.iter().position(|s| s.name == step.name);
     for read in &assets.reads {
         let read_kind = declared_kind_of(assets, read);
-        let direct = all_produced.contains(read.as_str());
-        if !direct && !asset_graph.is_produced_or_under_directory(read, read_kind) {
-            continue;
-        }
         let producers: Vec<(&String, &StepAssets)> = asset_graph
             .steps
             .iter()
@@ -2240,8 +2240,6 @@ pub(super) fn upstream_inputs(
                     Some(raws) if raws.len() > 1 => return Ok(None),
                     _ => read,
                 };
-                let producer_step = steps.iter().find(|s| &s.name == *producer_name);
-                let producer_expands_tilde = producer_step.is_some_and(step_expands_tilde);
                 let digest = hash_asset_for_step(
                     step,
                     read,
@@ -2249,7 +2247,7 @@ pub(super) fn upstream_inputs(
                     raw,
                     read_kind,
                     home.as_deref(),
-                    producer_expands_tilde,
+                    step_expands_tilde(step),
                 );
                 match digest {
                     Some(digest) => {
@@ -2305,7 +2303,7 @@ pub(super) fn upstream_inputs(
                 if asset_graph
                     .steps
                     .get(&earlier.name)
-                    .is_some_and(StepAssets::touches_database_table)
+                    .is_some_and(StepAssets::mutates_local_database)
                 {
                     entries.insert(
                         format!("ran\u{1f}{}", earlier.name),

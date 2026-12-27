@@ -1583,23 +1583,31 @@ steps:
         }
     }
 
-    // `arc run` must also refuse traversal hook SQL paths (`../outside.sql`) without `inputs:`.
+    // `arc run` must refuse traversal hook SQL paths (`../outside.sql`) BEFORE reading or
+    // tokenising the outside file, even when `steps: []` or the file contains an unvetted
+    // `INSTALL` statement, and `arc secrets check --runnable` must also refuse it.
     {
         let outer = tempfile::tempdir().unwrap();
         let proj = outer.path().join("proj");
         std::fs::create_dir_all(&proj).unwrap();
-        std::fs::write(outer.path().join("outside.sql"), "SELECT 1;\n").unwrap();
+        std::fs::write(
+            outer.path().join("outside.sql"),
+            "INSTALL unvetted_ext FROM community;\n",
+        )
+        .unwrap();
         write_protocol(
             &proj,
             "\
 name: hook_run_traversal
+connections:
+  db:
+    type: sqlite
+    path: data/app.sqlite
 hooks:
   on_init:
     name: init_hook
     sql: ../outside.sql
-steps:
-  - name: ok
-    command: echo ok
+steps: []
 ",
             &[],
         );
@@ -1612,12 +1620,27 @@ steps:
             .expect("spawn arc run on traversal hook");
         assert!(
             !run_out.status.success(),
-            "arc run must refuse traversal hook path"
+            "arc run must refuse traversal hook path even with empty steps"
         );
         let run_stderr = String::from_utf8_lossy(&run_out.stderr);
         assert!(
-            run_stderr.contains("outside"),
-            "arc run traversal stderr: {run_stderr}"
+            run_stderr.contains("outside") && !run_stderr.contains("unvetted_ext"),
+            "arc run must refuse path before reading outside file: {run_stderr}"
+        );
+
+        let secrets_out = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(&proj)
+            .args(["secrets", "check", "--runnable"])
+            .output()
+            .expect("spawn arc secrets check on traversal hook");
+        assert!(
+            !secrets_out.status.success(),
+            "arc secrets check --runnable must refuse traversal hook path"
+        );
+        let secrets_stderr = String::from_utf8_lossy(&secrets_out.stderr);
+        assert!(
+            secrets_stderr.contains("outside"),
+            "arc secrets check stderr: {secrets_stderr}"
         );
     }
 
@@ -1957,6 +1980,90 @@ steps:
             .unwrap()
             .contains("42"),
         "downstream reader of a file inside an exported directory must refresh in the same run"
+    );
+
+    // Edit a macro-only step (`CREATE OR REPLACE MACRO`); `export_db` must still refresh
+    // `schema.sql` with the updated macro definition, AND an earlier step reading a file
+    // under a later-produced directory still re-runs when that file is edited.
+    let macro_root = tempfile::tempdir().unwrap();
+    let macro_proj = macro_root.path().join("project");
+    let macro_db = macro_root.path().join("db");
+    std::fs::create_dir_all(macro_proj.join("data")).unwrap();
+    std::fs::write(macro_proj.join("data/seed.csv"), "v\n10\n").unwrap();
+    write_protocol(
+        &macro_proj,
+        "\
+name: export_macro_and_later_dir
+steps:
+  - name: read_seed
+    sql: models/read_seed.sql
+  - name: define_macro
+    sql: models/define_macro.sql
+  - name: export_db
+    sql: models/export_db.sql
+",
+        &[
+            (
+                "models/read_seed.sql",
+                "CREATE OR REPLACE TABLE seeded AS SELECT * FROM read_csv('data/seed.csv');\n\
+                 COPY seeded TO 'build/seeded.csv' (HEADER);\n",
+            ),
+            (
+                "models/define_macro.sql",
+                "CREATE OR REPLACE MACRO scale_v(x) AS x * 2;\n",
+            ),
+            (
+                "models/export_db.sql",
+                "EXPORT DATABASE 'data' (FORMAT csv);\n",
+            ),
+        ],
+    );
+    let run_macro = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(&macro_proj)
+            .env("ARCFORM_DB_DIR", &macro_db)
+            .arg("run")
+            .output()
+            .expect("spawn arc run on macro export");
+        assert!(
+            out.status.success(),
+            "arc run failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    };
+    run_macro();
+    let schema_path = macro_proj.join("data/schema.sql");
+    assert!(
+        std::fs::read_to_string(&schema_path)
+            .unwrap()
+            .contains("* 2"),
+        "initial schema.sql must contain initial macro body"
+    );
+
+    // Editing the macro-only step must refresh `data/schema.sql`.
+    std::fs::write(
+        macro_proj.join("models/define_macro.sql"),
+        "CREATE OR REPLACE MACRO scale_v(x) AS x * 9;\n",
+    )
+    .unwrap();
+    run_macro();
+    assert!(
+        std::fs::read_to_string(&schema_path)
+            .unwrap()
+            .contains("* 9"),
+        "editing an earlier macro step must refresh EXPORT DATABASE schema.sql"
+    );
+
+    // Editing `data/seed.csv` (read by `read_seed` BEFORE `export_db` writes `data/`) must
+    // still re-run `read_seed` and refresh `build/seeded.csv`.
+    std::fs::write(macro_proj.join("data/seed.csv"), "v\n77\n").unwrap();
+    run_macro();
+    assert!(
+        std::fs::read_to_string(macro_proj.join("build/seeded.csv"))
+            .unwrap()
+            .contains("77"),
+        "editing a file read before a later directory producer must invalidate the earlier step"
     );
 }
 

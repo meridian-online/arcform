@@ -74,8 +74,12 @@ pub struct StepAssets {
     pub(crate) connection_reads: Option<(String, BTreeSet<String>)>,
     /// Whether this step reads the whole local Protocol database without naming
     /// individual tables (such as `EXPORT DATABASE 'dir'`), so it depends on earlier
-    /// steps that create, change, or destroy local database tables.
+    /// steps that can mutate the local database.
     pub(crate) reads_whole_database: bool,
+    /// Whether this step can mutate the local Protocol database (tables, macros,
+    /// indexes, types, sequences, schemas, `CALL`, unread SQL, or `command:` steps
+    /// receiving `ARC_DB_PATH`).
+    pub(crate) mutates_local_database: bool,
     /// Whether this step writes to a filesystem destination that could not be resolved
     /// to a literal path (for example `COPY t TO (getvariable('p'))` or
     /// `EXPORT DATABASE dir_var`).
@@ -513,6 +517,17 @@ impl AssetGraph {
                         step_assets.reads_whole_database |= sql_assets.reads_whole_database;
                         step_assets.has_unresolved_file_write |=
                             sql_assets.has_unresolved_file_write;
+                        step_assets.mutates_local_database |= !step_sql.unread.is_empty()
+                            || step_sql.statements.iter().any(|stmt| {
+                                stmt.dynamic_table_calls
+                                    || matches!(
+                                        stmt.form,
+                                        crate::protocol_reading::StatementForm::Create
+                                            | crate::protocol_reading::StatementForm::CreateOrReplace
+                                            | crate::protocol_reading::StatementForm::Mutate
+                                            | crate::protocol_reading::StatementForm::Other
+                                    )
+                            });
                         if let Some(target) =
                             crate::record::manage_ddl_drop_index_target(&sql_content)
                         {
@@ -582,6 +597,9 @@ impl AssetGraph {
             // sides take the same default — see `default_kind_for_declared_name`
             // for what a separator-free `produces:` token costs and why that cost
             // is the one taken.
+            if step.command.is_some() {
+                step_assets.mutates_local_database = true;
+            }
             for asset in &step.produces {
                 step_assets.record_created(asset, default_kind_for_declared_name(asset));
             }
@@ -972,7 +990,7 @@ impl AssetGraph {
                     })
                 });
                 // Or if it exports the whole local database and an earlier affected step
-                // creates, changes, or destroys any database table.
+                // can mutate the local database (tables, macros, indexes, CALL, commands).
                 let whole_db_affected = step_assets.reads_whole_database
                     && index_of.get(step_name.as_str()).is_some_and(|&step_pos| {
                         affected.iter().any(|s| {
@@ -980,7 +998,7 @@ impl AssetGraph {
                                 && self
                                     .steps
                                     .get(s)
-                                    .is_some_and(StepAssets::touches_database_table)
+                                    .is_some_and(StepAssets::mutates_local_database)
                         })
                     });
                 // Or if it runs later and mutates, destroys, or tracks an asset created/rebuilt by an earlier affected step.
@@ -1016,17 +1034,24 @@ impl AssetGraph {
         affected.into_iter().collect()
     }
 
-    /// Whether any step in `self` produces `read_asset` directly, or produces a
-    /// `Directory` asset that contains `read_asset` (for example `EXPORT DATABASE 'dir'`
-    /// producing `dir` while a later step reads `dir/t.csv`).
-    pub(crate) fn is_produced_or_under_directory(
+    /// Whether a strictly earlier step in `self.step_order` produces a `Directory` asset
+    /// containing `read_asset` (for example `EXPORT DATABASE 'dir'` producing `dir` while
+    /// a later step reads `dir/t.csv`). Scoped to earlier steps so a file read before a
+    /// later step overwrites its directory still hashes as an external input.
+    pub(crate) fn is_under_earlier_produced_directory(
         &self,
+        step_name: &str,
         read_asset: &str,
         read_kind: AssetKind,
     ) -> bool {
-        self.steps
-            .values()
-            .any(|sa| sa.produces_or_contains(read_asset, read_kind))
+        let Some(step_pos) = self.step_order.iter().position(|s| s == step_name) else {
+            return false;
+        };
+        self.step_order[..step_pos].iter().any(|earlier| {
+            self.steps
+                .get(earlier)
+                .is_some_and(|sa| sa.produces_or_contains(read_asset, read_kind))
+        })
     }
 
     /// The given assets plus every asset any producer of one of them reads, to a fixed
@@ -1120,19 +1145,23 @@ impl StepAssets {
         })
     }
 
-    /// Whether this step creates, changes, or destroys any local database table asset.
-    pub(crate) fn touches_database_table(&self) -> bool {
-        self.creates
-            .iter()
-            .chain(&self.changes)
-            .chain(&self.destroys)
-            .any(|asset| {
-                self.declared_kind
-                    .get(asset)
-                    .copied()
-                    .unwrap_or(AssetKind::Table)
-                    == AssetKind::Table
-            })
+    /// Whether this step can mutate the local Protocol database (tables, macros,
+    /// indexes, types, sequences, schemas, `CALL`, unread SQL, or `command:` steps).
+    pub(crate) fn mutates_local_database(&self) -> bool {
+        self.mutates_local_database
+            || !self.tracks_creates.is_empty()
+            || self
+                .creates
+                .iter()
+                .chain(&self.changes)
+                .chain(&self.destroys)
+                .any(|asset| {
+                    self.declared_kind
+                        .get(asset)
+                        .copied()
+                        .unwrap_or(AssetKind::Table)
+                        == AssetKind::Table
+                })
     }
 }
 
@@ -1150,7 +1179,7 @@ fn asset_under_directory(read_asset: &str, dir_asset: &str) -> bool {
 }
 
 /// Refuse any `sql:` lifecycle hook whose SQL path escapes the Protocol folder.
-fn validate_hook_sql_paths(manifest: &Manifest, dir: &Path) -> Result<()> {
+pub(crate) fn validate_hook_sql_paths(manifest: &Manifest, dir: &Path) -> Result<()> {
     for hook in [
         &manifest.hooks.on_init,
         &manifest.hooks.on_success,
@@ -3298,8 +3327,21 @@ steps:
         );
         graph.steps.insert("consume_csv".to_string(), consume_csv);
 
-        assert!(graph.is_produced_or_under_directory("build/exported/t.csv", AssetKind::File));
-        assert!(!graph.is_produced_or_under_directory("build/other/t.csv", AssetKind::File));
+        assert!(graph.is_under_earlier_produced_directory(
+            "consume_csv",
+            "build/exported/t.csv",
+            AssetKind::File
+        ));
+        assert!(!graph.is_under_earlier_produced_directory(
+            "make_t",
+            "build/exported/t.csv",
+            AssetKind::File
+        ));
+        assert!(!graph.is_under_earlier_produced_directory(
+            "consume_csv",
+            "build/other/t.csv",
+            AssetKind::File
+        ));
 
         let ds: BTreeSet<String> = graph
             .downstream_steps(&["make_t".to_string()])
