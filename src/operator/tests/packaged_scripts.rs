@@ -293,6 +293,41 @@ fn no_packaged_script_writes_over_the_spec() {
     refuse_protected_writes("splink", &away, protocol.path()).unwrap();
 }
 
+/// A spec may be kept behind a link that leads outside the folder, or in a nested
+/// Protocol a path reaches by stepping back out of a linked folder.
+#[cfg(unix)]
+#[test]
+fn a_packaged_script_does_not_write_over_a_spec_reached_through_a_link() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("p");
+    let shared = root.path().join("shared");
+    std::fs::create_dir_all(dir.join("nested/child")).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("spec.yaml"), "name: p\n").unwrap();
+    symlink("../shared/spec.yaml", dir.join("arcform.yaml")).unwrap();
+    symlink("../shared", dir.join("linked")).unwrap();
+    std::fs::write(dir.join("nested/target.parquet"), "name: n\n").unwrap();
+    symlink("target.parquet", dir.join("nested/arcform.yaml")).unwrap();
+    symlink("nested/child", dir.join("sub")).unwrap();
+    for path in [
+        "arcform.yaml",
+        "../shared/spec.yaml",
+        "linked/spec.yaml",
+        "linked/arcform.yaml",
+        "sub/../target.parquet",
+    ] {
+        let err = refuse_protected_writes("splink", &[("out", path)], &dir)
+            .expect_err(path)
+            .to_string();
+        assert!(err.contains("is a Protocol's arcform.yaml"), "{err}");
+    }
+    for path in ["linked/other.parquet", "target.parquet"] {
+        refuse_protected_writes("splink", &[("out", path)], &dir).expect(path);
+    }
+}
+
 #[test]
 fn ydf_resolves_by_semver() {
     assert!(resolve("ydf").is_ok());

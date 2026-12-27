@@ -3757,11 +3757,15 @@ steps:
     #[cfg(unix)]
     #[test]
     fn no_attributes_file_is_made_where_a_dangling_spec_link_leads() {
-        let dir = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(ATTRIBUTES_FILENAME, dir.path().join(MANIFEST_FILENAME))
-            .unwrap();
-        assert_eq!(write_merge_rule(dir.path()).unwrap(), MergeRule::Kept);
-        assert!(!dir.path().join(ATTRIBUTES_FILENAME).exists());
+        for target in [
+            ATTRIBUTES_FILENAME.to_string(),
+            format!("./{ATTRIBUTES_FILENAME}"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(&target, dir.path().join(MANIFEST_FILENAME)).unwrap();
+            assert_eq!(write_merge_rule(dir.path()).unwrap(), MergeRule::Kept);
+            assert!(!dir.path().join(ATTRIBUTES_FILENAME).exists(), "{target}");
+        }
     }
 
     /// The temp file is made in the target's own directory, so the rename

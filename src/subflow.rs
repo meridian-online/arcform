@@ -338,6 +338,10 @@ pub(crate) fn follow(path: &Path) -> Trail {
     };
     walk(&mut left, path);
     while let Some(part) = left.pop() {
+        // A link's target may start with `./`, which names no folder of its own.
+        if part == "." {
+            continue;
+        }
         if part == ".." {
             place.pop();
             continue;
@@ -1710,6 +1714,29 @@ mod tests {
         let here = std::fs::canonicalize(".").unwrap();
         let trail = follow(Path::new("no-such-folder/../src/lib.rs"));
         assert_eq!(trail.end, Some(here.join("src").join("lib.rs")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_target_that_starts_with_a_dot_leads_where_it_does_without_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let link = dir.join("link");
+        for (target, end) in [
+            ("./q.sql", "q.sql"),
+            ("./fresh/q.sql", "fresh/q.sql"),
+            ("./../q.sql", "../q.sql"),
+        ] {
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let end = match end.strip_prefix("../") {
+                Some(name) => dir.parent().unwrap().join(name),
+                None => dir.join(end),
+            };
+            let trail = follow(&link);
+            assert_eq!(trail.end.unwrap().as_os_str(), end.as_os_str(), "{target}");
+            assert_eq!(trail.links, vec![link.clone()], "{target}");
+            std::fs::remove_file(&link).unwrap();
+        }
     }
 
     #[cfg(unix)]

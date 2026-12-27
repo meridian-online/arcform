@@ -172,7 +172,10 @@ const PROTECTED: [&str; 3] = [
 /// under `dir` links to or through. A file not yet there counts, since writing it would
 /// give a dangling link its file, and so does a link that leads nowhere, since the write
 /// replaces it with a file. Names are compared without regard to case.
-fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
+///
+/// `path` may be outside `dir`, where a spec or log kept behind a link can be; a writer
+/// that stays inside asks [`replace_fault`].
+pub(crate) fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
     use crate::subflow::{follow, same_place};
 
     let named = |p: &Path| {
@@ -681,6 +684,25 @@ mod tests {
 
     #[cfg(unix)]
     const SPEC: &str = "name: p\nsteps: []\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_a_dangling_spec_link_names_from_here_is_not_created() {
+        for target in ["./q.sql", "./fresh/q.sql"] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("p");
+            fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(target, dir.join(MANIFEST_FILENAME)).unwrap();
+            let path = dir.join(target.trim_start_matches("./"));
+            assert_eq!(
+                replace_fault(&dir, &path),
+                Some(ReplaceFault::Protected(MANIFEST_FILENAME)),
+                "{target}"
+            );
+            assert!(replace_file(&dir, &path, b"x").is_err());
+            assert!(!path.exists());
+        }
+    }
 
     #[cfg(unix)]
     #[test]
