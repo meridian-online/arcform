@@ -338,10 +338,8 @@ pub(crate) fn follow(path: &Path) -> Trail {
     };
     walk(&mut left, path);
     while let Some(part) = left.pop() {
-        // A link's target may start with `./`, which names no folder of its own.
-        if part == "." {
-            continue;
-        }
+        // A target's leading `.` needs no case: it is pushed after a folder that exists,
+        // where `Path` drops it.
         if part == ".." {
             place.pop();
             continue;
