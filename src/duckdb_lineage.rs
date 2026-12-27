@@ -1264,14 +1264,7 @@ fn explain(w: &mut Words) -> Option<Frame> {
         let mut analyze = false;
         if w.is(0, "(") {
             let from = w.at + 1;
-            w.group();
-            if w.tokens
-                .get(w.at.saturating_sub(1))
-                .is_none_or(|t| t.word != ")")
-                || w.at.saturating_sub(1) < from
-            {
-                return None;
-            }
+            w.group()?;
             let inside = &w.tokens[from..w.at - 1];
             for item in items(inside) {
                 if let Some(first) = item.first()
@@ -1281,7 +1274,18 @@ fn explain(w: &mut Words) -> Option<Frame> {
                     let off = item.get(1).is_some_and(|v| {
                         matches!(
                             v.word.to_ascii_lowercase().as_str(),
-                            "false" | "0" | "'false'" | "'0'" | "'f'" | "'no'" | "'n'"
+                            "false"
+                                | "0"
+                                | "f"
+                                | "no"
+                                | "n"
+                                | "off"
+                                | "'false'"
+                                | "'0'"
+                                | "'f'"
+                                | "'no'"
+                                | "'n'"
+                                | "'off'"
                         )
                     });
                     if !off {
@@ -1335,12 +1339,10 @@ fn copy_options(w: &mut Words) -> Vec<CopyOption> {
             None
         } else if w.is(0, "(") {
             let from = w.at + 1;
-            w.group();
-            let end = w.at.saturating_sub(1);
-            if end < from {
+            if w.group().is_none() {
                 break;
             }
-            let inside = &w.tokens[from..end];
+            let inside = &w.tokens[from..w.at - 1];
             Some(ArgValue::List(
                 items(inside)
                     .into_iter()
@@ -4319,6 +4321,10 @@ mod tests {
                 "PIVOT a.b.c.d ON col",
                 &["PIVOT", "a", ".", "b", ".", "c", ".", "d", "ON", "col"][..],
             ),
+            (
+                "EXPLAIN (FORMAT ()",
+                &["EXPLAIN", "(", "FORMAT", "(", ")"][..],
+            ),
         ] {
             let piece = piece_of(sql, words);
             let framed = frame(&piece);
@@ -4328,6 +4334,48 @@ mod tests {
                 framed.form
             );
         }
+
+        let unclosed_copy_opt = piece_of(
+            "COPY t TO 'x.csv' (PARTITION_BY (a, b",
+            &[
+                "COPY",
+                "t",
+                "TO",
+                "'x.csv'",
+                "(",
+                "PARTITION_BY",
+                "(",
+                "a",
+                ",",
+                "b",
+            ],
+        );
+        let framed_unclosed_opt = frame(&unclosed_copy_opt);
+        assert_eq!(framed_unclosed_opt.form, Form::Copy);
+        assert!(
+            framed_unclosed_opt.options.is_empty(),
+            "unclosed nested COPY option list must not record a truncated option: {:?}",
+            framed_unclosed_opt.options
+        );
+
+        let explain_off = piece_of(
+            "EXPLAIN (ANALYZE off) COPY orders TO 'out.csv'",
+            &[
+                "EXPLAIN",
+                "(",
+                "ANALYZE",
+                "off",
+                ")",
+                "COPY",
+                "orders",
+                "TO",
+                "'out.csv'",
+            ],
+        );
+        let framed_off = frame(&explain_off);
+        assert_eq!(framed_off.form, Form::NoData);
+        assert!(framed_off.session_only);
+        assert!(!framed_off.writes_file);
 
         let export_named = piece_of(
             "EXPORT DATABASE archive TO 'build/out'",

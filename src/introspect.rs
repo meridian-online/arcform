@@ -2676,7 +2676,9 @@ fn extract_inputs_from_set_expr(
     match set_expr {
         sqlparser::ast::SetExpr::Select(select) => {
             if let Some(into) = &select.into {
-                assets.form = StatementForm::Create;
+                if matches!(assets.form, StatementForm::Other | StatementForm::Query) {
+                    assets.form = StatementForm::Create;
+                }
                 for target in &into.targets {
                     match target {
                         Expr::Identifier(ident) => {
@@ -2724,7 +2726,11 @@ fn extract_inputs_from_set_expr(
         | sqlparser::ast::SetExpr::Update(stmt)
         | sqlparser::ast::SetExpr::Delete(stmt)
         | sqlparser::ast::SetExpr::Merge(stmt) => {
+            let enclosing = assets.form;
             extract_from_statement_in_scope(stmt, assets, naming, scope);
+            if !matches!(enclosing, StatementForm::Other | StatementForm::Query) {
+                assets.form = enclosing;
+            }
         }
         // Values, Table — no table references to extract.
         _ => {}

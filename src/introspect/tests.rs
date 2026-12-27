@@ -3295,7 +3295,9 @@ fn guarded_parse_expression_subqueries_and_statement_forms_hold_under_sqlparser(
         assert_eq!(parsed.inputs, set(&["orders"]), "{sql}");
     }
 
-    // 4. PostgreSQL SELECT ... INTO records the created table and Create form.
+    // 4. PostgreSQL SELECT ... INTO records the created table and Create form, while
+    // enclosing CopyTo and CreateOrReplace statements keep their form when a nested
+    // CTE or subquery mutates or selects into a table.
     let pg_into = sqlparser_step_with_dialect(
         "SELECT id INTO new_orders FROM orders;",
         &PostgreSqlDialect {},
@@ -3306,6 +3308,52 @@ fn guarded_parse_expression_subqueries_and_statement_forms_hold_under_sqlparser(
     assert_eq!(pg_into.form, StatementForm::Create);
     assert_eq!(pg_into.creates, set(&["new_orders"]));
     assert_eq!(pg_into.inputs, set(&["orders"]));
+
+    let pg_wcte_only = sqlparser_step_with_dialect(
+        "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d;",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_wcte_only.form, StatementForm::Mutate);
+    assert_eq!(pg_wcte_only.changes, set(&["orders"]));
+
+    let pg_copy_wcte = sqlparser_step_with_dialect(
+        "COPY (WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d) TO 'Build/Out.csv';",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_copy_wcte.form, StatementForm::CopyTo);
+    assert_eq!(
+        pg_copy_wcte.file_destination.as_deref(),
+        Some("Build/Out.csv")
+    );
+    assert_eq!(pg_copy_wcte.creates, set(&["Build/Out.csv"]));
+    assert_eq!(pg_copy_wcte.changes, set(&["orders"]));
+
+    let pg_ctas_wcte = sqlparser_step_with_dialect(
+        "CREATE OR REPLACE TABLE archive AS WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d;",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_ctas_wcte.form, StatementForm::CreateOrReplace);
+    assert_eq!(pg_ctas_wcte.creates, set(&["archive"]));
+    assert_eq!(pg_ctas_wcte.changes, set(&["orders"]));
+
+    let pg_ctas_into = sqlparser_step_with_dialect(
+        "CREATE OR REPLACE TABLE archive AS (SELECT id INTO tmp_copy FROM orders);",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_ctas_into.form, StatementForm::CreateOrReplace);
+    assert_eq!(pg_ctas_into.creates, set(&["archive", "tmp_copy"]));
 
     // 5. Default SqlAssets does not set reads_whole_database; ExportDatabase without a
     // declared connection does.
