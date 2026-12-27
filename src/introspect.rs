@@ -25,9 +25,9 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     AlterTable, AlterTableOperation, AlterView, AlterViewOperation, CopySource, CopyTarget,
-    CreateView, DescribeAlias, Expr, FromTable, FunctionArg, FunctionArgExpr, Insert, Merge,
-    MergeAction, MergeInsertKind, MergeUpdateKind, ObjectName, RenameTableNameKind, Statement,
-    TableFactor, TableFunctionArgs, TableObject, TableWithJoins, Update, UpdateTableFromKind,
+    CreateView, DescribeAlias, Expr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments,
+    Insert, Merge, MergeAction, MergeInsertKind, MergeUpdateKind, ObjectName, RenameTableNameKind,
+    Statement, TableFactor, TableObject, TableWithJoins, Update, UpdateTableFromKind,
     UtilityOption, Value, visit_expressions,
 };
 use sqlparser::dialect::{
@@ -103,6 +103,11 @@ pub struct SqlAssets {
     /// individual tables (for example `EXPORT DATABASE 'dir'`), preventing incremental
     /// staleness checks from skipping it when earlier tables change.
     pub(crate) reads_whole_database: bool,
+    /// Whether this statement writes to a filesystem destination that could not be
+    /// resolved to a literal path (for example `COPY t TO (getvariable('p'))` or
+    /// `EXPORT DATABASE dir_var`), so input-write and test-copy containment checks
+    /// cannot verify where it writes.
+    pub(crate) has_unresolved_file_write: bool,
 }
 
 impl Default for SqlAssets {
@@ -126,6 +131,7 @@ impl Default for SqlAssets {
             file_destination: None,
             dynamic_table_calls: false,
             reads_whole_database: false,
+            has_unresolved_file_write: false,
         }
     }
 }
@@ -651,6 +657,7 @@ fn merge(into: &mut SqlAssets, from: SqlAssets) {
     }
     into.dynamic_table_calls |= from.dynamic_table_calls;
     into.reads_whole_database |= from.reads_whole_database;
+    into.has_unresolved_file_write |= from.has_unresolved_file_write;
 }
 
 /// The warning for a statement of `step`, in `file`, that no reader could read. Both
@@ -1776,6 +1783,7 @@ fn duckdb_statement_named(statement: &duckdb_lineage::Statement, naming: Naming)
     let mut assets = SqlAssets {
         form: duckdb_statement_form(statement),
         file_destination: statement.file_destination.clone(),
+        has_unresolved_file_write: statement.writes_file && statement.file_destination.is_none(),
         ..SqlAssets::default()
     };
     if statement.form == duckdb_lineage::Form::ExportDatabase {
@@ -2468,6 +2476,7 @@ fn extract_from_statement_in_scope(
                         _ => {
                             if *to {
                                 assets.record_table_input(naming.object(table_name));
+                                assets.has_unresolved_file_write = true;
                             }
                         }
                     }
@@ -2486,6 +2495,8 @@ fn extract_from_statement_in_scope(
                             copy_to_target_kind(filename, &[]),
                             OutputVerb::Create,
                         );
+                    } else if *to && !matches!(target, CopyTarget::Stdout) {
+                        assets.has_unresolved_file_write = true;
                     }
                 }
             }
@@ -2594,7 +2605,14 @@ fn extract_from_statement_in_scope(
         // SELECT ... FROM — standalone select (or WITH ... INSERT/UPDATE/DELETE/MERGE,
         // or SELECT ... INTO)
         Statement::Query(query) => {
-            assets.form = StatementForm::Query;
+            assets.form = if matches!(
+                query.body.as_ref(),
+                sqlparser::ast::SetExpr::Select(select) if select.into.is_some()
+            ) {
+                StatementForm::Create
+            } else {
+                StatementForm::Query
+            };
             extract_inputs_from_query(query, assets, naming, scope);
             if assets.form == StatementForm::Query && crate::connection::query_writes(query) {
                 assets.form = StatementForm::Mutate;
@@ -2628,9 +2646,25 @@ fn extract_from_statement_in_scope(
             assets.form = StatementForm::Query;
         }
 
-        // Other mutating DDL/DML statements.
-        Statement::Comment { .. } | Statement::Call(_) => {
+        // Other mutating DDL/DML statements. `CALL f(...)` runs a table/procedure
+        // function whose arguments can read files or invoke dynamic SQL, while the
+        // procedure name itself is never recorded as a table.
+        Statement::Comment { .. } => {
             assets.form = StatementForm::Mutate;
+        }
+        Statement::Call(func) => {
+            assets.form = StatementForm::Mutate;
+            match &func.args {
+                FunctionArguments::List(list) => {
+                    record_sqlparser_function_call(
+                        &func.name, &list.args, false, assets, naming, scope,
+                    );
+                }
+                FunctionArguments::Subquery(query) => {
+                    extract_inputs_from_query(query, assets, naming, scope);
+                }
+                FunctionArguments::None => {}
+            }
         }
 
         // All other statements — unclassified (`StatementForm::Other`).
@@ -2663,10 +2697,19 @@ fn extract_inputs_from_query(
     }
 
     extract_inputs_from_set_expr(&query.body, assets, naming, &inner);
+    if let Some(order_by) = &query.order_by {
+        extract_inputs_from_visit(order_by, assets, naming, &inner);
+    }
+    if let Some(limit_clause) = &query.limit_clause {
+        extract_inputs_from_visit(limit_clause, assets, naming, &inner);
+    }
+    if let Some(fetch) = &query.fetch {
+        extract_inputs_from_visit(fetch, assets, naming, &inner);
+    }
 }
 
 /// Recursively extract input table names from a set expression.
-/// Handles SELECT, UNION/EXCEPT/INTERSECT, nested queries, and WITH-prefixed DML.
+/// Handles SELECT, UNION/EXCEPT/INTERSECT, nested queries, VALUES, and WITH-prefixed DML.
 fn extract_inputs_from_set_expr(
     set_expr: &sqlparser::ast::SetExpr,
     assets: &mut SqlAssets,
@@ -2676,7 +2719,10 @@ fn extract_inputs_from_set_expr(
     match set_expr {
         sqlparser::ast::SetExpr::Select(select) => {
             if let Some(into) = &select.into {
-                if matches!(assets.form, StatementForm::Other | StatementForm::Query) {
+                if matches!(
+                    assets.form,
+                    StatementForm::Other | StatementForm::Query | StatementForm::Session
+                ) {
                     assets.form = StatementForm::Create;
                 }
                 for target in &into.targets {
@@ -2728,11 +2774,17 @@ fn extract_inputs_from_set_expr(
         | sqlparser::ast::SetExpr::Merge(stmt) => {
             let enclosing = assets.form;
             extract_from_statement_in_scope(stmt, assets, naming, scope);
-            if !matches!(enclosing, StatementForm::Other | StatementForm::Query) {
+            if !matches!(
+                enclosing,
+                StatementForm::Other | StatementForm::Query | StatementForm::Session
+            ) {
                 assets.form = enclosing;
             }
         }
-        // Values, Table — no table references to extract.
+        sqlparser::ast::SetExpr::Values(values) => {
+            extract_inputs_from_visit(values, assets, naming, scope);
+        }
+        // Table — no nested query references to extract.
         _ => {}
     }
 }
@@ -2795,6 +2847,46 @@ fn extract_inputs_from_visit<T: sqlparser::ast::Visit>(
     });
 }
 
+fn record_sqlparser_function_call(
+    name: &ObjectName,
+    args: &[FunctionArg],
+    name_is_a_table: bool,
+    assets: &mut SqlAssets,
+    naming: Naming,
+    scope: &[String],
+) {
+    let mut paths = Vec::new();
+    let mut reads_a_query = false;
+    for arg in args {
+        if let Some(query) = query_argument(arg) {
+            extract_inputs_from_query(query, assets, naming, scope);
+            reads_a_query = true;
+        } else if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
+            path_literals(expr, &mut paths);
+        }
+    }
+    let positional = args
+        .iter()
+        .filter_map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v))) => Some(match &v.value {
+                Value::SingleQuotedString(text) => Some(text.clone()),
+                _ => None,
+            }),
+            FunctionArg::Unnamed(_) => Some(None),
+            _ => None,
+        })
+        .collect();
+    let call = FunctionCall {
+        function: object_name_to_string(name),
+        paths,
+        positional,
+        names_something: args_name_something(args),
+        reads_a_query,
+        name_is_a_table,
+    };
+    record_table_call(&call, assets, naming);
+}
+
 /// Extract a table name from a table factor (FROM clause item).
 fn extract_inputs_from_table_factor(
     factor: &TableFactor,
@@ -2807,39 +2899,7 @@ fn extract_inputs_from_table_factor(
         // call (`args: Some`).
         TableFactor::Table { name, args, .. } => match args {
             Some(table_args) => {
-                let mut paths = Vec::new();
-                let mut reads_a_query = false;
-                for arg in &table_args.args {
-                    if let Some(query) = query_argument(arg) {
-                        extract_inputs_from_query(query, assets, naming, scope);
-                        reads_a_query = true;
-                    } else if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
-                        path_literals(expr, &mut paths);
-                    }
-                }
-                let positional = table_args
-                    .args
-                    .iter()
-                    .filter_map(|arg| match arg {
-                        FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v))) => {
-                            Some(match &v.value {
-                                Value::SingleQuotedString(text) => Some(text.clone()),
-                                _ => None,
-                            })
-                        }
-                        FunctionArg::Unnamed(_) => Some(None),
-                        _ => None,
-                    })
-                    .collect();
-                let call = FunctionCall {
-                    function: object_name_to_string(name),
-                    paths,
-                    positional,
-                    names_something: args_name_something(table_args),
-                    reads_a_query,
-                    name_is_a_table: true,
-                };
-                record_table_call(&call, assets, naming);
+                record_sqlparser_function_call(name, &table_args.args, true, assets, naming, scope);
             }
             None => match name.0.last().and_then(|part| part.as_ident()) {
                 // `FROM 'data.csv'` names a file DuckDB scans; `FROM "data.csv"` names a table.
@@ -2942,10 +3002,8 @@ fn reads_no_table(fn_name: &str) -> bool {
 ///
 /// A query among the arguments (see [`query_argument`]) is not walked: its strings are
 /// its own (`WHERE kind = 'road'`), and its tables are read, not named.
-fn args_name_something(table_args: &TableFunctionArgs) -> bool {
-    table_args
-        .args
-        .iter()
+fn args_name_something(args: &[FunctionArg]) -> bool {
+    args.iter()
         .filter(|arg| query_argument(arg).is_none())
         .any(arg_names_something)
 }

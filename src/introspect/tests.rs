@@ -3355,6 +3355,86 @@ fn guarded_parse_expression_subqueries_and_statement_forms_hold_under_sqlparser(
     assert_eq!(pg_ctas_into.form, StatementForm::CreateOrReplace);
     assert_eq!(pg_ctas_into.creates, set(&["archive", "tmp_copy"]));
 
+    let pg_wcte_into = sqlparser_step_with_dialect(
+        "WITH d AS (DELETE FROM orders RETURNING *) SELECT * INTO archive FROM d;",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_wcte_into.form, StatementForm::Create);
+    assert_eq!(pg_wcte_into.creates, set(&["archive"]));
+    assert_eq!(pg_wcte_into.changes, set(&["orders"]));
+
+    let pg_copy_stdout_wcte = sqlparser_step_with_dialect(
+        "COPY (WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d) TO STDOUT;",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_copy_stdout_wcte.form, StatementForm::Mutate);
+    assert_eq!(pg_copy_stdout_wcte.changes, set(&["orders"]));
+
+    let pg_copy_stdout_into = sqlparser_step_with_dialect(
+        "COPY (SELECT id INTO tmp_out FROM orders) TO STDOUT;",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_copy_stdout_into.form, StatementForm::Create);
+    assert_eq!(pg_copy_stdout_into.creates, set(&["tmp_out"]));
+
+    // 4b. VALUES and query-level ORDER BY / LIMIT subqueries are extracted with CTE scope,
+    // and CALL passes through table-function classification with name_is_a_table = false.
+    let values_sub = sqlparser_step("VALUES ((SELECT count(*) FROM orders));").merged();
+    assert_eq!(values_sub.inputs, set(&["orders"]));
+
+    let order_limit_sub = sqlparser_step(
+        "SELECT id FROM a ORDER BY (SELECT count(*) FROM query_table('orders')) \
+         LIMIT (SELECT count(*) FROM lim_tbl);",
+    )
+    .merged();
+    assert_eq!(order_limit_sub.inputs, set(&["a", "lim_tbl"]));
+    assert!(order_limit_sub.dynamic_table_calls);
+
+    let call_dyn = sqlparser_step("CALL query_table('orders');").merged();
+    assert_eq!(call_dyn.form, StatementForm::Mutate);
+    assert!(call_dyn.dynamic_table_calls);
+    assert!(call_dyn.inputs.is_empty());
+
+    let call_file = sqlparser_step("CALL read_csv('data.csv');").merged();
+    assert_eq!(call_file.inputs, set(&["data.csv"]));
+    assert_eq!(call_file.kinds.get("data.csv"), Some(&AssetKind::File));
+
+    let call_proc = sqlparser_step("CALL dbgen(sf = 1);").merged();
+    assert_eq!(call_proc.form, StatementForm::Mutate);
+    assert!(call_proc.inputs.is_empty());
+    assert!(!call_proc.dynamic_table_calls);
+
+    let copy_program_tbl = sqlparser_step_with_dialect(
+        "COPY orders TO PROGRAM 'cat';",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(copy_program_tbl.form, StatementForm::CopyTo);
+    assert!(copy_program_tbl.has_unresolved_file_write);
+    assert_eq!(copy_program_tbl.inputs, set(&["orders"]));
+
+    let copy_program_q = sqlparser_step_with_dialect(
+        "COPY (SELECT * FROM orders) TO PROGRAM 'cat';",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(copy_program_q.form, StatementForm::CopyTo);
+    assert!(copy_program_q.has_unresolved_file_write);
+    assert_eq!(copy_program_q.inputs, set(&["orders"]));
+
     // 5. Default SqlAssets does not set reads_whole_database; ExportDatabase without a
     // declared connection does.
     assert!(!SqlAssets::default().reads_whole_database);

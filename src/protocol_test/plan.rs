@@ -484,6 +484,12 @@ pub(crate) fn plan_test(
             with_kinds(&assets, assets.inputs.iter()),
             with_kinds(&assets, assets.outputs.iter()),
         )?;
+        if assets.has_unresolved_file_write {
+            return Err(format!(
+                "{who} writes a file whose destination cannot be determined statically, \
+                 so a test cannot guarantee it stays inside the Protocol's folder"
+            ));
+        }
         for path in assets
             .outputs
             .iter()
@@ -661,6 +667,12 @@ pub(super) fn inspect_protocol(
         // A path a step arc runs writes must stay in the copy. A `command:` step's writes
         // are its own: arc cannot see them, so what it declares is not held to this.
         if step.sql.is_some() || step.is_check() || step.is_measure() || step.op.is_some() {
+            if a.has_unresolved_file_write {
+                return Err(format!(
+                    "{who} writes a file whose destination cannot be determined statically, \
+                     so a test cannot guarantee it stays inside the Protocol's folder"
+                ));
+            }
             for path in a
                 .produces
                 .iter()
@@ -694,8 +706,10 @@ pub(super) fn inspect_protocol(
         let Some(path) = hook.as_ref().and_then(|h| h.sql.as_deref()) else {
             continue;
         };
+        let full = crate::protocol_files::checked_sql_path(dir, path)
+            .map_err(|e| format!("hook '{slot}': {e}"))?;
         // A file that cannot be read is the run's to report, not the plan's.
-        let Ok(sql) = std::fs::read_to_string(dir.join(path)) else {
+        let Ok(sql) = std::fs::read_to_string(&full) else {
             continue;
         };
         let assets = read_unfixturable_sql(manifest, catalog, &sql).merged();
@@ -707,6 +721,12 @@ pub(super) fn inspect_protocol(
             with_kinds(&assets, assets.inputs.iter()),
             with_kinds(&assets, assets.outputs.iter()),
         )?;
+        if assets.has_unresolved_file_write {
+            return Err(format!(
+                "{who} writes a file whose destination cannot be determined statically, \
+                 so a test cannot guarantee it stays inside the Protocol's folder"
+            ));
+        }
         for path in assets
             .outputs
             .iter()

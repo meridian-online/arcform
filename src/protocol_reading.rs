@@ -359,13 +359,14 @@ pub struct AssetReading {
     pub changed_by: Vec<String>,
 }
 
-/// Read the SQL statements of `sql` in memory without touching disk, opening a database,
-/// or running anything.
+/// Parse the SQL statements of `sql` without executing them or opening the Protocol
+/// database.
 ///
-/// `engine` selects the SQL dialect: `"duckdb"` reads through the DuckDB CLI named by
-/// `options.duckdb` (or `ARC_DUCKDB_BIN`/`duckdb` on `PATH`), falling back to
+/// `engine` selects the SQL dialect: `"duckdb"` resolves and launches the configured
+/// DuckDB CLI (`options.duckdb`, or `ARC_DUCKDB_BIN`/`duckdb` on `PATH`) against an
+/// in-memory database to tokenise and serialise the statements, falling back to
 /// sqlparser-rs when no DuckDB 2 executable answers; any other engine name reads through
-/// sqlparser-rs in that engine's dialect.
+/// sqlparser-rs in that engine's dialect without launching DuckDB.
 ///
 /// Returns an error only when a DuckDB 2 executable answered for `sql` with an answer
 /// arc could not read.

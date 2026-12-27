@@ -73,9 +73,13 @@ pub struct StepAssets {
     /// (`orders`, `public.orders`): what [`AssetGraph::validate_passthrough_refs`] checks.
     pub(crate) connection_reads: Option<(String, BTreeSet<String>)>,
     /// Whether this step reads the whole local Protocol database without naming
-    /// individual tables (such as `EXPORT DATABASE 'dir'`), preventing incremental
-    /// staleness checks from skipping it when earlier tables change.
+    /// individual tables (such as `EXPORT DATABASE 'dir'`), so it depends on earlier
+    /// steps that create, change, or destroy local database tables.
     pub(crate) reads_whole_database: bool,
+    /// Whether this step writes to a filesystem destination that could not be resolved
+    /// to a literal path (for example `COPY t TO (getvariable('p'))` or
+    /// `EXPORT DATABASE dir_var`).
+    pub(crate) has_unresolved_file_write: bool,
 }
 
 impl StepAssets {
@@ -507,6 +511,8 @@ impl AssetGraph {
                         step_assets.destroys.extend(sql_assets.destroys);
                         step_assets.tracks_creates.extend(sql_assets.tracks_creates);
                         step_assets.reads_whole_database |= sql_assets.reads_whole_database;
+                        step_assets.has_unresolved_file_write |=
+                            sql_assets.has_unresolved_file_write;
                         if let Some(target) =
                             crate::record::manage_ddl_drop_index_target(&sql_content)
                         {
@@ -695,14 +701,17 @@ impl AssetGraph {
         Ok(())
     }
 
-    /// Refuse any step or SQL lifecycle hook whose written file, directory, or pattern
-    /// overlaps a declared top-level `inputs:` path (reads under an input remain allowed).
+    /// Refuse any step or SQL lifecycle hook whose SQL path escapes the Protocol root,
+    /// or whose written file, directory, pattern, or unresolved dynamic file write
+    /// overlaps (or cannot be verified outside) a declared top-level `inputs:` path
+    /// (reads under an input remain allowed).
     pub(crate) fn validate_no_input_writes(
         &self,
         manifest: &Manifest,
         dir: &Path,
         duckdb: Option<&Path>,
     ) -> Result<()> {
+        validate_hook_sql_paths(manifest, dir)?;
         if manifest.inputs.is_empty() {
             return Ok(());
         }
@@ -722,6 +731,12 @@ impl AssetGraph {
                 continue;
             };
             let who = format!("step '{}'", step.name);
+            if step_assets.has_unresolved_file_write {
+                return Err(Error::ManifestValidation(format!(
+                    "{who}: writes a file whose destination cannot be determined statically, \
+                     so arc cannot verify it stays outside declared inputs"
+                )));
+            }
             for asset in &step_assets.produces {
                 let Some(kind) = step_assets.declared_kind.get(asset).copied() else {
                     continue;
@@ -937,14 +952,37 @@ impl AssetGraph {
                 if affected.contains(step_name) {
                     continue;
                 }
-                // Check if this step reads any asset produced by an affected step.
+                // Check if this step reads any asset produced by an affected step (directly
+                // or as a file/path inside an earlier affected step's produced directory).
                 let reads_affected = step_assets.reads.iter().any(|read_asset| {
+                    let read_kind = step_assets
+                        .declared_kind
+                        .get(read_asset)
+                        .copied()
+                        .unwrap_or(AssetKind::Table);
                     affected.iter().any(|s| {
-                        self.steps
-                            .get(s)
-                            .is_some_and(|sa| sa.produces.contains(read_asset))
+                        self.steps.get(s).is_some_and(|sa| {
+                            sa.produces.contains(read_asset)
+                                || (index_of
+                                    .get(step_name.as_str())
+                                    .zip(index_of.get(s.as_str()))
+                                    .is_some_and(|(&step_pos, &p)| p < step_pos)
+                                    && sa.produces_or_contains(read_asset, read_kind))
+                        })
                     })
                 });
+                // Or if it exports the whole local database and an earlier affected step
+                // creates, changes, or destroys any database table.
+                let whole_db_affected = step_assets.reads_whole_database
+                    && index_of.get(step_name.as_str()).is_some_and(|&step_pos| {
+                        affected.iter().any(|s| {
+                            index_of.get(s.as_str()).is_some_and(|&p| p < step_pos)
+                                && self
+                                    .steps
+                                    .get(s)
+                                    .is_some_and(StepAssets::touches_database_table)
+                        })
+                    });
                 // Or if it runs later and mutates, destroys, or tracks an asset created/rebuilt by an earlier affected step.
                 let mutates_earlier_affected =
                     index_of.get(step_name.as_str()).is_some_and(|&step_pos| {
@@ -963,7 +1001,7 @@ impl AssetGraph {
                                 })
                             })
                     });
-                if reads_affected || mutates_earlier_affected {
+                if reads_affected || whole_db_affected || mutates_earlier_affected {
                     affected.insert(step_name.clone());
                     changed = true;
                 }
@@ -976,6 +1014,19 @@ impl AssetGraph {
         }
 
         affected.into_iter().collect()
+    }
+
+    /// Whether any step in `self` produces `read_asset` directly, or produces a
+    /// `Directory` asset that contains `read_asset` (for example `EXPORT DATABASE 'dir'`
+    /// producing `dir` while a later step reads `dir/t.csv`).
+    pub(crate) fn is_produced_or_under_directory(
+        &self,
+        read_asset: &str,
+        read_kind: AssetKind,
+    ) -> bool {
+        self.steps
+            .values()
+            .any(|sa| sa.produces_or_contains(read_asset, read_kind))
     }
 
     /// The given assets plus every asset any producer of one of them reads, to a fixed
@@ -1050,8 +1101,75 @@ fn check_written_path_against_inputs(
     Ok(())
 }
 
+impl StepAssets {
+    /// Whether this step produces `read_asset` directly, or produces a `Directory` asset
+    /// containing `read_asset`.
+    pub(crate) fn produces_or_contains(&self, read_asset: &str, read_kind: AssetKind) -> bool {
+        if self.produces.contains(read_asset) {
+            return true;
+        }
+        if !matches!(
+            read_kind,
+            AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+        ) {
+            return false;
+        }
+        self.produces.iter().any(|produced| {
+            self.declared_kind.get(produced) == Some(&AssetKind::Directory)
+                && asset_under_directory(read_asset, produced)
+        })
+    }
+
+    /// Whether this step creates, changes, or destroys any local database table asset.
+    pub(crate) fn touches_database_table(&self) -> bool {
+        self.creates
+            .iter()
+            .chain(&self.changes)
+            .chain(&self.destroys)
+            .any(|asset| {
+                self.declared_kind
+                    .get(asset)
+                    .copied()
+                    .unwrap_or(AssetKind::Table)
+                    == AssetKind::Table
+            })
+    }
+}
+
+/// Whether `read_asset` is located inside directory `dir_asset` (for example
+/// `build/exported/t.csv` inside `build/exported`).
+fn asset_under_directory(read_asset: &str, dir_asset: &str) -> bool {
+    let read_norm = crate::manifest::normalize_declared_path(read_asset);
+    let dir_norm = crate::manifest::normalize_declared_path(dir_asset);
+    let dir_prefix = dir_norm.trim_end_matches('/');
+    !dir_prefix.is_empty()
+        && (read_norm == dir_prefix
+            || read_norm
+                .strip_prefix(dir_prefix)
+                .is_some_and(|rest| rest.starts_with('/')))
+}
+
+/// Refuse any `sql:` lifecycle hook whose SQL path escapes the Protocol folder.
+fn validate_hook_sql_paths(manifest: &Manifest, dir: &Path) -> Result<()> {
+    for hook in [
+        &manifest.hooks.on_init,
+        &manifest.hooks.on_success,
+        &manifest.hooks.on_failure,
+        &manifest.hooks.on_exit,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(sql_path) = hook.sql.as_deref() {
+            crate::protocol_files::checked_sql_path(dir, sql_path)?;
+        }
+    }
+    Ok(())
+}
+
 /// Refuse any `sql:` lifecycle hook (`on_init`, `on_success`, `on_failure`, `on_exit`) whose
-/// written file, directory, or pattern overlaps a declared top-level `inputs:` path.
+/// written file, directory, pattern, or unresolved dynamic file write overlaps a declared
+/// top-level `inputs:` path.
 fn validate_hook_input_writes(
     manifest: &Manifest,
     dir: &Path,
@@ -1100,6 +1218,12 @@ fn validate_hook_input_writes(
             .map(String::as_str)
             .collect();
         let who = format!("hook {slot} '{}'", hook.name);
+        if assets.has_unresolved_file_write {
+            return Err(Error::ManifestValidation(format!(
+                "{who}: writes a file whose destination cannot be determined statically, \
+                 so arc cannot verify it stays outside declared inputs"
+            )));
+        }
         for raw in written {
             let kind = assets.kinds.get(raw).copied().unwrap_or(AssetKind::Table);
             check_written_path_against_inputs(&who, raw, kind, normalized_inputs)?;
@@ -3088,5 +3212,100 @@ steps:
             .graph
             .validate_no_input_writes(&manifest, dir.path(), None)
             .expect("SQL hook reading under an input and writing elsewhere must be allowed");
+
+        // Escaping hook SQL path is refused even when `inputs:` is empty.
+        let (dir, manifest, built) = built_graph(
+            "\
+name: hook_escape_no_inputs
+hooks:
+  on_init:
+    name: init_hook
+    sql: ../outside.sql
+steps:
+  - name: ok
+    command: echo ok
+",
+            &[],
+        );
+        let err = built
+            .graph
+            .validate_no_input_writes(&manifest, dir.path(), None)
+            .expect_err("escaping hook SQL path must be refused even without inputs:")
+            .to_string();
+        assert!(err.contains("outside"), "{err}");
+
+        // Unresolved dynamic file write inside a SQL hook is refused when `inputs:` is set.
+        let (dir, manifest, built) = built_graph(
+            "\
+name: hook_unresolved_write
+inputs:
+  raw:
+    path: raw/
+    kind: directory
+hooks:
+  on_success:
+    name: bad_hook
+    sql: hooks/bad.sql
+steps:
+  - name: ok
+    command: echo ok
+",
+            &[("hooks/bad.sql", "COPY orders TO PROGRAM 'cat';\n")],
+        );
+        let err = built
+            .graph
+            .validate_no_input_writes(&manifest, dir.path(), None)
+            .expect_err("unresolved file write in SQL hook must be refused with inputs:")
+            .to_string();
+        assert!(
+            err.contains("bad_hook") && err.contains("statically"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn downstream_steps_propagates_through_whole_database_and_produced_directory() {
+        let mut graph = AssetGraph {
+            steps: BTreeMap::new(),
+            step_order: vec![
+                "make_t".to_string(),
+                "export_db".to_string(),
+                "consume_csv".to_string(),
+            ],
+            warnings: Vec::new(),
+            unreadable: Vec::new(),
+            passthrough_refusals: Vec::new(),
+        };
+
+        let mut make_t = StepAssets::default();
+        make_t.record_created("t", AssetKind::Table);
+        graph.steps.insert("make_t".to_string(), make_t);
+
+        let mut export_db = StepAssets {
+            reads_whole_database: true,
+            ..StepAssets::default()
+        };
+        export_db.record_created("build/exported", AssetKind::Directory);
+        graph.steps.insert("export_db".to_string(), export_db);
+
+        let mut consume_csv = StepAssets::default();
+        StepAssets::record(
+            &mut consume_csv.reads,
+            &mut consume_csv.declared_case,
+            &mut consume_csv.declared_kind,
+            "build/exported/t.csv",
+            AssetKind::File,
+        );
+        graph.steps.insert("consume_csv".to_string(), consume_csv);
+
+        assert!(graph.is_produced_or_under_directory("build/exported/t.csv", AssetKind::File));
+        assert!(!graph.is_produced_or_under_directory("build/other/t.csv", AssetKind::File));
+
+        let ds: BTreeSet<String> = graph
+            .downstream_steps(&["make_t".to_string()])
+            .into_iter()
+            .collect();
+        assert!(ds.contains("export_db"), "{ds:?}");
+        assert!(ds.contains("consume_csv"), "{ds:?}");
     }
 }

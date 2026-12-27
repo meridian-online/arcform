@@ -1562,7 +1562,63 @@ steps:
                 err.contains("outside") && !err.contains("inputs.parts"),
                 "{label}: {err}"
             );
+
+            // `arc run` must also refuse the escaping hook SQL symlink even without `inputs:`.
+            let run_db = tempfile::tempdir().unwrap();
+            let run_out = Command::new(env!("CARGO_BIN_EXE_arc"))
+                .current_dir(link_dir.path())
+                .env("ARCFORM_DB_DIR", run_db.path())
+                .arg("run")
+                .output()
+                .expect("spawn arc run on escaping hook symlink");
+            assert!(
+                !run_out.status.success(),
+                "{label}: arc run must refuse escaping hook symlink"
+            );
+            let run_stderr = String::from_utf8_lossy(&run_out.stderr);
+            assert!(
+                run_stderr.contains("outside"),
+                "{label}: arc run stderr: {run_stderr}"
+            );
         }
+    }
+
+    // `arc run` must also refuse traversal hook SQL paths (`../outside.sql`) without `inputs:`.
+    {
+        let outer = tempfile::tempdir().unwrap();
+        let proj = outer.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(outer.path().join("outside.sql"), "SELECT 1;\n").unwrap();
+        write_protocol(
+            &proj,
+            "\
+name: hook_run_traversal
+hooks:
+  on_init:
+    name: init_hook
+    sql: ../outside.sql
+steps:
+  - name: ok
+    command: echo ok
+",
+            &[],
+        );
+        let run_db = tempfile::tempdir().unwrap();
+        let run_out = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(&proj)
+            .env("ARCFORM_DB_DIR", run_db.path())
+            .arg("run")
+            .output()
+            .expect("spawn arc run on traversal hook");
+        assert!(
+            !run_out.status.success(),
+            "arc run must refuse traversal hook path"
+        );
+        let run_stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            run_stderr.contains("outside"),
+            "arc run traversal stderr: {run_stderr}"
+        );
     }
 
     // 3. Missing hook SQL file inside the directory records a warning rather than silently
@@ -1794,8 +1850,9 @@ steps:
         Some("Build/ArchiveDump")
     );
 
-    // 2. A standalone `EXPORT DATABASE 'build/export'` re-runs when an earlier table step
-    // changes, refreshing the exported directory.
+    // 2. A mixed `INSERT` + `EXPORT DATABASE 'build/exported'` step skips on an unchanged
+    // second run (no duplicate insert), refreshes when an earlier table rebuilds, and
+    // propagates staleness to a downstream step reading `build/exported/t.csv` in the same run.
     let run_root = tempfile::tempdir().unwrap();
     let project = run_root.path().join("project");
     let db_dir = run_root.path().join("db");
@@ -1807,8 +1864,12 @@ name: export_staleness
 steps:
   - name: make_t
     sql: models/make_t.sql
+  - name: make_log
+    sql: models/make_log.sql
   - name: export_db
     sql: models/export_db.sql
+  - name: consume_export
+    sql: models/consume_export.sql
 ",
         &[
             (
@@ -1816,8 +1877,18 @@ steps:
                 "CREATE OR REPLACE TABLE t AS SELECT 1 AS v;\n",
             ),
             (
+                "models/make_log.sql",
+                "CREATE OR REPLACE TABLE run_log (n INTEGER);\n",
+            ),
+            (
                 "models/export_db.sql",
-                "EXPORT DATABASE 'build/exported' (FORMAT csv);\n",
+                "INSERT INTO run_log VALUES (1);\n\
+                 EXPORT DATABASE 'build/exported' (FORMAT csv);\n",
+            ),
+            (
+                "models/consume_export.sql",
+                "CREATE OR REPLACE TABLE summary AS SELECT * FROM read_csv('build/exported/t.csv');\n\
+                 COPY summary TO 'build/summary.csv' (HEADER);\n",
             ),
         ],
     );
@@ -1837,12 +1908,40 @@ steps:
     };
     run_arc();
     let csv_path = project.join("build/exported/t.csv");
+    let log_csv_path = project.join("build/exported/run_log.csv");
+    let summary_csv_path = project.join("build/summary.csv");
     assert!(
         std::fs::read_to_string(&csv_path).unwrap().contains('1'),
         "initial export must contain row 1"
     );
+    assert_eq!(
+        std::fs::read_to_string(&log_csv_path)
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "initial run_log must have header + 1 row"
+    );
+    assert!(
+        std::fs::read_to_string(&summary_csv_path)
+            .unwrap()
+            .contains('1'),
+        "initial downstream summary must contain 1"
+    );
 
-    // Edit the earlier table step; `export_db` must re-run and export the new value `42`.
+    // Unchanged second run: `export_db` must skip, leaving `run_log` with 1 row (not 2).
+    run_arc();
+    assert_eq!(
+        std::fs::read_to_string(&log_csv_path)
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "unchanged second run must skip mixed INSERT + EXPORT DATABASE step"
+    );
+
+    // Edit the earlier table step; `export_db` must re-run and export `42`, AND
+    // `consume_export` (reading `build/exported/t.csv`) must re-run in the same run.
     std::fs::write(
         project.join("models/make_t.sql"),
         "CREATE OR REPLACE TABLE t AS SELECT 42 AS v;\n",
@@ -1852,6 +1951,110 @@ steps:
     assert!(
         std::fs::read_to_string(&csv_path).unwrap().contains("42"),
         "rebuilding an earlier table must refresh EXPORT DATABASE output"
+    );
+    assert!(
+        std::fs::read_to_string(&summary_csv_path)
+            .unwrap()
+            .contains("42"),
+        "downstream reader of a file inside an exported directory must refresh in the same run"
+    );
+}
+
+#[test]
+fn unresolved_dynamic_file_writes_refused_with_inputs_and_in_protocol_tests() {
+    // 1. A dynamic COPY destination is refused when the Protocol declares `inputs:`, while
+    // `COPY ... TO STDOUT` remains allowed.
+    let dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        dir.path(),
+        "\
+name: dynamic_copy_with_inputs
+inputs:
+  raw:
+    path: raw/
+    kind: directory
+steps:
+  - name: make_orders
+    sql: models/make.sql
+  - name: dyn_copy
+    sql: models/dyn_copy.sql
+",
+        &[
+            (
+                "models/make.sql",
+                "CREATE TABLE orders AS SELECT 1 AS id;\n",
+            ),
+            (
+                "models/dyn_copy.sql",
+                "SET VARIABLE out_path = 'raw/out.csv';\n\
+                 COPY orders TO (getvariable('out_path'));\n",
+            ),
+        ],
+    );
+    let err = read_protocol(dir.path(), &default_options())
+        .expect_err("dynamic COPY must be refused when inputs: is declared")
+        .to_string();
+    assert!(
+        err.contains("dyn_copy") && err.contains("statically"),
+        "{err}"
+    );
+
+    std::fs::write(
+        dir.path().join("models/dyn_copy.sql"),
+        "COPY orders TO STDOUT;\n",
+    )
+    .unwrap();
+    read_protocol(dir.path(), &default_options())
+        .expect("COPY TO STDOUT must stay allowed under declared inputs:");
+
+    // 2. `arc test` refuses a kept step whose dynamic COPY target cannot be guaranteed
+    // inside the Protocol folder.
+    let test_dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        test_dir.path(),
+        "\
+name: dynamic_copy_test
+steps:
+  - name: make_orders
+    sql: models/make.sql
+  - name: dyn_copy
+    sql: models/dyn_copy.sql
+",
+        &[
+            (
+                "models/make.sql",
+                "CREATE TABLE orders AS SELECT 1 AS id;\n",
+            ),
+            (
+                "models/dyn_copy.sql",
+                "SET VARIABLE out_path = '../escaped.csv';\n\
+                 COPY orders TO (getvariable('out_path'));\n",
+            ),
+            (
+                "tests.yaml",
+                "- name: smoke\n  risk: writes outside folder\n",
+            ),
+        ],
+    );
+    let test_db = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(test_dir.path())
+        .env("ARCFORM_DB_DIR", test_db.path())
+        .arg("test")
+        .output()
+        .expect("spawn arc test on dynamic COPY");
+    assert!(
+        !out.status.success(),
+        "arc test must refuse unresolved dynamic COPY write"
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        combined.contains("dyn_copy") && combined.contains("statically"),
+        "{combined}"
     );
 }
 

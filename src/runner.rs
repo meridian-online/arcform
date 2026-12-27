@@ -424,6 +424,9 @@ fn execute_hook(
         scrubber,
         ..
     } = context;
+    if let Some(sql_path) = hook.sql.as_deref() {
+        crate::protocol_files::checked_sql_path(dir, sql_path)?;
+    }
     if let Some(source) = ProtocolSql::hook(slot, hook, dir) {
         let prepared = check_and_prepare(extensions, engine, &source)?;
         let step_session =

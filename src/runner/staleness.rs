@@ -241,17 +241,6 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
             stale.insert(step.name.clone());
             continue;
         }
-        // A SQL step that exports the whole local database (`EXPORT DATABASE 'dir'`)
-        // reads every table without naming them individually, so incremental staleness
-        // cannot certify a skip when earlier tables may have changed.
-        if asset_graph
-            .steps
-            .get(&step.name)
-            .is_some_and(|sa| sa.reads_whole_database)
-        {
-            stale.insert(step.name.clone());
-            continue;
-        }
 
         // Config staleness (a `sql:` file's bytes, an `op:` step's `with:` block, a
         // `command:` step's own command line), local artifact staleness (do the bytes
@@ -2031,12 +2020,11 @@ pub(super) fn produced_artifact_hash(
                 .iter()
                 .filter(|n| is_hashable_kind(assets, n)),
         );
-        names.extend(
-            assets
-                .reads
-                .iter()
-                .filter(|n| is_hashable_kind(assets, n) && !all_produced.contains(n.as_str())),
-        );
+        names.extend(assets.reads.iter().filter(|n| {
+            is_hashable_kind(assets, n)
+                && !all_produced.contains(n.as_str())
+                && !asset_graph.is_produced_or_under_directory(n, declared_kind_of(assets, n))
+        }));
     }
     names.sort();
     names.dedup();
@@ -2183,20 +2171,35 @@ pub(super) fn upstream_inputs(
     let home = process_home_dir();
     let mut entries: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     let mut runs: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let step_pos = steps.iter().position(|s| s.name == step.name);
     for read in &assets.reads {
-        if !all_produced.contains(read.as_str()) {
+        let read_kind = declared_kind_of(assets, read);
+        let direct = all_produced.contains(read.as_str());
+        if !direct && !asset_graph.is_produced_or_under_directory(read, read_kind) {
             continue;
         }
         let producers: Vec<(&String, &StepAssets)> = asset_graph
             .steps
             .iter()
-            .filter(|(name, sa)| *name != &step.name && sa.produces.contains(read))
+            .filter(|(name, sa)| {
+                if *name == &step.name {
+                    return false;
+                }
+                if sa.produces.contains(read) {
+                    return true;
+                }
+                let earlier =
+                    step_pos.is_some_and(|pos| steps[..pos].iter().any(|s| &s.name == *name));
+                earlier && sa.produces_or_contains(read, read_kind)
+            })
             .collect();
         match producers.as_slice() {
             // Only this step produces it: its own artifact hash covers it.
             [] => {}
             [(producer_name, producer)]
-                if is_hashable_kind(producer, read) && !assets.produces.contains(read) =>
+                if producer.produces.contains(read)
+                    && is_hashable_kind(producer, read)
+                    && !assets.produces.contains(read) =>
             {
                 let raw = match producer.declared_case.get(read) {
                     Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
@@ -2229,6 +2232,39 @@ pub(super) fn upstream_inputs(
                     None => return Ok(None),
                 }
             }
+            [(producer_name, _)]
+                if is_hashable_kind(assets, read) && !assets.produces.contains(read) =>
+            {
+                let raw = match assets.declared_case.get(read) {
+                    Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
+                    Some(raws) if raws.len() > 1 => return Ok(None),
+                    _ => read,
+                };
+                let producer_step = steps.iter().find(|s| &s.name == *producer_name);
+                let producer_expands_tilde = producer_step.is_some_and(step_expands_tilde);
+                let digest = hash_asset_for_step(
+                    step,
+                    read,
+                    dir,
+                    raw,
+                    read_kind,
+                    home.as_deref(),
+                    producer_expands_tilde,
+                );
+                match digest {
+                    Some(digest) => {
+                        let key = format!("read\u{1f}{read}");
+                        runs.insert(key.clone(), last_run(producer_name)?);
+                        entries.insert(key, digest);
+                    }
+                    None => {
+                        entries.insert(
+                            format!("ran\u{1f}{producer_name}"),
+                            last_run(producer_name)?,
+                        );
+                    }
+                }
+            }
             _ => {
                 for (name, _) in &producers {
                     entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
@@ -2240,8 +2276,10 @@ pub(super) fn upstream_inputs(
     // earlier step (such as ALTER TABLE, TRUNCATE, DROP, CREATE INDEX or a target-linked
     // drop_index) depend on that earlier creator's execution so rebuilding the table
     // re-runs them, while an earlier in-place mutator (such as UPDATE) does not force
-    // later non-idempotent mutators or index steps to repeat.
-    let step_pos = steps.iter().position(|s| s.name == step.name);
+    // later non-idempotent mutators or index steps to repeat. A step that exports the
+    // whole local database (`EXPORT DATABASE 'dir'`) depends on every earlier step that
+    // creates, changes, or destroys a local database table so it refreshes when any of
+    // them runs and skips when all of them are fresh.
     if let Some(step_pos) = step_pos {
         for mutated in assets
             .changes
@@ -2254,6 +2292,20 @@ pub(super) fn upstream_inputs(
                     .steps
                     .get(&earlier.name)
                     .is_some_and(|sa| sa.creates.contains(mutated))
+                {
+                    entries.insert(
+                        format!("ran\u{1f}{}", earlier.name),
+                        last_run(&earlier.name)?,
+                    );
+                }
+            }
+        }
+        if assets.reads_whole_database {
+            for earlier in &steps[..step_pos] {
+                if asset_graph
+                    .steps
+                    .get(&earlier.name)
+                    .is_some_and(StepAssets::touches_database_table)
                 {
                     entries.insert(
                         format!("ran\u{1f}{}", earlier.name),
