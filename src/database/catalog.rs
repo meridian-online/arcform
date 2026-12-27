@@ -70,6 +70,9 @@ pub(crate) struct Destination {
     pub(crate) fills_itself: BTreeSet<String>,
     /// MySQL's storage engine for the table, where it has one.
     pub(crate) engine: Option<String>,
+    /// It is one partition of a PostgreSQL table. A foreign key to the whole table
+    /// reaches its rows, and is not among the keys read for the partition itself.
+    pub(crate) is_partition: bool,
 }
 
 /// The schema and name `table` stands for on `connection`, where its type is one arc
@@ -320,6 +323,19 @@ impl Attached {
         let one =
             |rows: Vec<Row>| -> BTreeSet<String> { rows.iter().map(|row| text(row, 0)).collect() };
         let mut engine = None;
+        let is_partition = self.kind == Kind::Postgres
+            && !self
+                .remote_rows(
+                    &clock,
+                    &format!(
+                        "SELECT c.relname FROM pg_catalog.pg_class c \
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE n.nspname = {} AND c.relname = {} AND c.relispartition",
+                        pg_literal(&schema),
+                        pg_literal(&name)
+                    ),
+                )?
+                .is_empty();
         let fills_itself = match self.kind {
             Kind::Postgres => one(self.remote_rows(
                 &clock,
@@ -396,6 +412,7 @@ impl Attached {
             description: facts.description,
             fills_itself,
             engine,
+            is_partition,
         }))
     }
 

@@ -602,6 +602,12 @@ impl AssetGraph {
                     connections.get(&uses.name.to_ascii_lowercase())
             {
                 step_assets.record_created(path, AssetKind::File);
+                // A remote asset the operator named may share the file's name
+                // (`app.db` for the table `db` of the connection `app`): it is the
+                // file that is written, and held to what a run may write.
+                step_assets
+                    .declared_kind
+                    .insert(path.to_lowercase(), AssetKind::File);
             }
 
             // Phase 2: Explicit declarations (primarily for command steps). Both

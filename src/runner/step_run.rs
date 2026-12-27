@@ -664,20 +664,21 @@ impl StepRun<'_> {
                                         step.name, uses.name
                                     )));
                                 };
-                                let (prelude, scrub) = self.session.for_operator(
+                                let attaches = self.session.for_operator(
                                     self.manifest,
-                                    uses.name,
+                                    &uses,
                                     self.engine,
                                     self.extensions,
                                 )?;
                                 Some(operator::OpConnection {
                                     name: uses.name.to_string(),
                                     connection: declared.clone(),
-                                    prelude,
+                                    prelude: attaches.prelude,
+                                    sources: attaches.sources,
                                     made: self.state.made_table(&step.name)?,
                                     made_now: std::sync::Mutex::new(None),
                                     env: self.session.lookup.clone(),
-                                    scrub,
+                                    scrub: attaches.scrub,
                                 })
                             }
                             None => None,

@@ -1508,6 +1508,35 @@ fn postgres_is_replaced_added_to_and_refused() {
         "CAST(EXTRACT(EPOCH FROM seen) AS BIGINT)",
     );
 
+    // One partition of a table is not replaced: a table that refers to the whole table
+    // can lose rows with it, and is not among the keys read for the partition.
+    let server = Server::at("postgres");
+    let (whole, part) = (unique("whole"), unique("part"));
+    server.execute(&[
+        &format!(
+            "CREATE TABLE public.{whole} (region TEXT, amount INT) PARTITION BY RANGE (amount)"
+        ),
+        &format!(
+            "CREATE TABLE public.{part} PARTITION OF public.{whole} FOR VALUES FROM (0) TO (1000)"
+        ),
+        &format!("INSERT INTO public.{part} VALUES ('old', 1)"),
+    ]);
+    let p = sender(
+        &server,
+        &format!("public.{part}"),
+        "      mode: replace\n      existing: true\n",
+        "SELECT * FROM (VALUES ('north', 10)) AS t(region, amount)",
+    );
+    let said = p.run_fails_plain();
+    assert!(
+        said.contains(&format!("public.{part} is one partition of a table")),
+        "{said}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT region FROM public.{part}")),
+        "old"
+    );
+
     // A trigger holds the write at one row, after the old rows have been deleted.
     let server = Server::at("postgres");
     let table = unique("held");

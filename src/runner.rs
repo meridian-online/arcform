@@ -772,8 +772,7 @@ impl ConnectionSession {
             // An operator that reaches a connection needs that one attached, and its
             // credentials checked before the first step.
             if let Some(uses) = crate::operator::step_connection(step) {
-                let mut needs = crate::connection::Needs::none();
-                needs.insert(uses.name);
+                let needs = operator_needs(manifest, &uses, &self.names, &defs);
                 steps.insert(step.name.clone(), needs);
                 continue;
             }
@@ -964,30 +963,48 @@ impl ConnectionSession {
     fn for_operator(
         &mut self,
         manifest: &Manifest,
-        name: &str,
+        uses: &crate::operator::ConnectionUse<'_>,
         engine: &dyn Engine,
         extensions: &mut ExtensionRecheck,
-    ) -> Result<(crate::connection::ConnectionPrelude, Vec<String>)> {
+    ) -> Result<OperatorPreludes> {
         use crate::connection::{PreludeMode, PreludeOptions, prelude_for};
-        let mut needs = crate::connection::Needs::none();
-        needs.insert(name);
+        let needs = operator_needs(manifest, uses, &self.names, &self.definitions);
+        let mut own = crate::connection::Needs::none();
+        own.insert(uses.name);
+        // The other connections the step's table is made from: read, never written.
+        let mut others = crate::connection::Needs::none();
+        for name in manifest.connections.keys() {
+            if needs.includes(name) && !name.eq_ignore_ascii_case(uses.name) {
+                others.insert(name);
+            }
+        }
         let statically_linked = extensions.statically_linked(engine).clone();
-        let prelude = prelude_for(
-            manifest,
-            &needs,
-            &self.dir,
-            &self.lookup,
-            &PreludeOptions {
-                mode: PreludeMode::Strict,
-                force_read_only: false,
-                include_install: true,
-                statically_linked,
-                installed_extensions: None,
-            },
-        )?;
-        self.check_extensions(manifest, &prelude, engine, extensions)?;
-        let scrub = connection_scrub_list(manifest, &self.lookup, &prelude);
-        Ok((prelude, scrub))
+        let mut build = |needs: &crate::connection::Needs, force_read_only: bool| {
+            let prelude = prelude_for(
+                manifest,
+                needs,
+                &self.dir,
+                &self.lookup,
+                &PreludeOptions {
+                    mode: PreludeMode::Strict,
+                    force_read_only,
+                    include_install: true,
+                    statically_linked: statically_linked.clone(),
+                    installed_extensions: None,
+                },
+            )?;
+            self.check_extensions(manifest, &prelude, engine, extensions)?;
+            Ok::<_, Error>(prelude)
+        };
+        let prelude = build(&own, false)?;
+        let sources = build(&others, true)?;
+        let mut scrub = connection_scrub_list(manifest, &self.lookup, &prelude);
+        scrub.extend(connection_scrub_list(manifest, &self.lookup, &sources));
+        Ok(OperatorPreludes {
+            prelude,
+            sources,
+            scrub,
+        })
     }
 
     fn for_sql(
@@ -3526,6 +3543,35 @@ fn stage_inputs_inner(
 }
 
 /// Whether `step` is a publishing operator (`Operator::publishes`).
+/// What attaches an operator step's connections, and what to scrub from what DuckDB
+/// says of them.
+struct OperatorPreludes {
+    /// Attaches the connection the step names, and no other.
+    prelude: crate::connection::ConnectionPrelude,
+    /// Attaches, read-only, the other connections the table the step reads is made from.
+    sources: crate::connection::ConnectionPrelude,
+    scrub: Vec<String>,
+}
+
+/// The connections an operator step needs attached: the one it names, and any that the
+/// table or view it reads is itself made from, as a SQL step reading that view needs.
+fn operator_needs(
+    manifest: &Manifest,
+    uses: &crate::operator::ConnectionUse<'_>,
+    names: &std::collections::BTreeSet<String>,
+    defs: &crate::connection::Definitions,
+) -> crate::connection::Needs {
+    let mut needs = crate::connection::Needs::none();
+    needs.insert(uses.name);
+    if let Some(table) = uses.reads {
+        let sql = crate::operator::preview_table(table);
+        let catalog = crate::connection::connection_catalog(manifest);
+        let parsed = crate::introspect::read_sql_with_connections(&sql, "duckdb", None, &catalog);
+        needs.merge(crate::connection::needed(&sql, Some(&parsed), names, defs));
+    }
+    needs
+}
+
 fn step_publishes(step: &crate::manifest::Step) -> bool {
     step.op
         .as_deref()

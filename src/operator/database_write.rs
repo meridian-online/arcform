@@ -144,6 +144,7 @@ impl Operator for DatabaseWrite {
         Some(ConnectionUse {
             name: with.get("connection")?.as_str()?,
             writes: true,
+            reads: with.get("table").and_then(Value::as_str),
         })
     }
 
@@ -192,7 +193,7 @@ impl Operator for DatabaseWrite {
             Stop::TimedOut => Error::StepTimeout {
                 step: ctx.step_name.to_string(),
             },
-            Stop::Failed(message) => failed(NAME, scrubbed(&message)),
+            Stop::Failed(message) | Stop::Left(message) => failed(NAME, scrubbed(&message)),
             // Not a failure the runner tries again: what the first attempt left has to
             // be looked at before anything writes there a second time.
             Stop::Unsure(message) => Error::StepExecution {
@@ -283,6 +284,11 @@ pub(crate) fn address(
         value.as_deref().filter(|v| !v.trim().is_empty())
     }
     let host = named(&connection.host)?;
+    // A list of hosts is tried in turn by the client, so which one answered is not
+    // known; a socket's folder is a path, and where it leads is not a host either.
+    if host.contains(',') || host.starts_with('/') || host.starts_with('@') {
+        return None;
+    }
     let database = named(&connection.database)?;
     let port = match (connection.port, ambient(variable)) {
         (Some(port), _) => port,
@@ -333,6 +339,10 @@ enum Stop {
     /// write the database did not confirm, or a table it could not take away again.
     /// The reason says which, and is never set aside for the time limit.
     Unsure(String),
+    /// It failed and its rows were undone, and it left something that was not there
+    /// before, which the reason names: an empty table MySQL kept. The next run can go
+    /// on from it, and the reason is never set aside for the time limit.
+    Left(String),
     /// The step's time limit ran out, and nothing was written.
     TimedOut,
 }
@@ -574,6 +584,31 @@ impl Write<'_> {
         // Without DuckDB's `icu` extension there is no such setting, and UTC is the only
         // clock DuckDB has.
         let _ = conn.execute_batch("SET TimeZone = 'UTC';");
+        // The step's table may be a view over other connections, which are attached
+        // read-only before it is read. The destination is attached later, to write.
+        let sources = &self.handed.sources;
+        if !sources.temp_files.is_empty() || !sources.env_vars.is_empty() {
+            return Err(format!(
+                "`{}` reads a connection that hands DuckDB a credential through its \
+                 environment, which {NAME} cannot do",
+                self.cfg.table
+            ));
+        }
+        for statement in sources
+            .install_statements
+            .iter()
+            .chain(&sources.attach_statements)
+        {
+            conn.execute_batch(statement).map_err(|e| {
+                format!(
+                    "arc could not open a connection `{}` reads: {e}",
+                    self.cfg.table
+                )
+            })?;
+        }
+        // A source may have left its own database as the default.
+        conn.execute_batch(&format!("USE {PROTOCOL};"))
+            .map_err(|e| e.to_string())?;
         Ok(conn)
     }
 
@@ -648,6 +683,13 @@ impl Write<'_> {
             return Err(format!(
                 "{into} uses MySQL's {} storage, which cannot undo a failed write",
                 destination.engine.as_deref().unwrap_or("non-transactional")
+            ));
+        }
+        if self.cfg.mode == Mode::Replace && destination.is_partition {
+            return Err(format!(
+                "{into} is one partition of a table, and a table that refers to the whole \
+                 table can lose rows when a partition's are deleted. Replace the whole \
+                 table, or use mode: add_new"
             ));
         }
         if self.cfg.mode == Mode::Replace {
@@ -872,23 +914,39 @@ impl Write<'_> {
     /// own list of its tables was read before the step tried to make one. `None` where
     /// the server could not be asked.
     fn mysql_holds(&self, conn: &duckdb::Connection, table: &TableRef) -> Option<bool> {
+        self.mysql_asks(conn, table, "CAST(COUNT(*) AS CHAR)")
+            .map(|n| n != "0")
+    }
+
+    /// The storage MySQL keeps `table` in, where the server says.
+    fn mysql_engine(&self, conn: &duckdb::Connection, table: &TableRef) -> Option<String> {
+        self.mysql_asks(conn, table, "CAST(MAX(ENGINE) AS CHAR)")
+    }
+
+    /// One value MySQL's own catalogue holds of `table`, asked on the writing session.
+    fn mysql_asks(
+        &self,
+        conn: &duckdb::Connection,
+        table: &TableRef,
+        what: &str,
+    ) -> Option<String> {
         let asks = format!(
-            "SELECT COUNT(*) AS n FROM information_schema.TABLES \
+            "SELECT {what} AS n FROM information_schema.TABLES \
              WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}'",
             mysql_text(table.schema.as_deref().unwrap_or_default()),
             mysql_text(&table.name)
         );
         conn.query_row(
             &format!(
-                "SELECT n::BIGINT FROM mysql_query('{}', '{}')",
+                "SELECT n::VARCHAR FROM mysql_query('{}', '{}')",
                 self.handed.name.replace('\'', "''"),
                 asks.replace('\'', "''")
             ),
             [],
-            |row| row.get::<_, i64>(0),
+            |row| row.get::<_, Option<String>>(0),
         )
         .ok()
-        .map(|n| n > 0)
+        .flatten()
     }
 
     /// The write itself: one transaction, rolled back whole on any failure.
@@ -991,6 +1049,17 @@ impl Write<'_> {
                 ))?;
                 creating = false;
                 created = true;
+                // MySQL made the table with the server's own choice of storage, and
+                // only some can undo a failed write: no row goes into one that cannot.
+                if mysql
+                    && let Some(engine) = self.mysql_engine(conn, &plan.into)
+                    && !engine.eq_ignore_ascii_case("InnoDB")
+                {
+                    return Err(format!(
+                        "this server makes new tables with MySQL's {engine} storage, \
+                         which cannot undo a failed write, so no rows were written"
+                    ));
+                }
             } else if !mysql {
                 alter(&run)?;
             }
@@ -1051,7 +1120,7 @@ impl Write<'_> {
                 // by now another session may have put rows in it, which a drop would take.
                 if created && mysql {
                     self.remember(plan);
-                    return Err(Stop::Failed(format!(
+                    return Err(Stop::Left(format!(
                         "the write to {into} failed and its rows were undone: {message}. \
                          {into} was created by this step and is left there, empty"
                     )));
@@ -1230,6 +1299,9 @@ mod tests {
         );
         let none = |_: &str| None;
         for partly in [
+            // A list of hosts the client tries in turn, and a socket's folder.
+            "type: postgres\nhost: 'a.example,b.example'\ndatabase: d\n",
+            "type: postgres\nhost: /var/run/postgresql\ndatabase: d\n",
             "type: postgres\ndatabase: d\n",
             "type: postgres\nhost: h\n",
             "type: mysql\nhost: ''\ndatabase: d\n",
@@ -1253,23 +1325,27 @@ mod tests {
         .unwrap();
         let mut needs = crate::connection::Needs::none();
         needs.insert("app_db");
-        let prelude = crate::connection::prelude_for(
-            &manifest,
-            &needs,
-            dir,
-            &std::collections::HashMap::new(),
-            &crate::connection::PreludeOptions {
-                mode: crate::connection::PreludeMode::Strict,
-                force_read_only: false,
-                include_install: true,
-                statically_linked: BTreeSet::new(),
-                installed_extensions: None,
-            },
-        )
-        .unwrap();
+        let attaches = |needs: &crate::connection::Needs| {
+            crate::connection::prelude_for(
+                &manifest,
+                needs,
+                dir,
+                &std::collections::HashMap::new(),
+                &crate::connection::PreludeOptions {
+                    mode: crate::connection::PreludeMode::Strict,
+                    force_read_only: false,
+                    include_install: true,
+                    statically_linked: BTreeSet::new(),
+                    installed_extensions: None,
+                },
+            )
+            .unwrap()
+        };
+        let prelude = attaches(&needs);
         let handed = OpConnection {
             name: "app_db".to_string(),
             prelude,
+            sources: attaches(&crate::connection::Needs::none()),
             connection: manifest.connections["app_db"].clone(),
             made: None,
             made_now: std::sync::Mutex::new(None),
@@ -1375,6 +1451,9 @@ mod tests {
         assert_eq!(failed().once(true), Stop::TimedOut);
         assert_eq!(unsure().once(false), unsure());
         assert_eq!(unsure().once(true), unsure());
+        // Nor a table the failed write left behind.
+        let left = || Stop::Left("an empty table is left there".to_string());
+        assert_eq!(left().once(true), left());
     }
 
     #[test]

@@ -800,6 +800,62 @@ fn a_missing_credential_is_found_before_the_first_step() {
     assert!(dir.join("marked.txt").exists(), "{said}");
 }
 
+/// The step's table may be a view over another connection, which is attached for the
+/// step as it is for a SQL step that reads the view.
+#[test]
+fn a_view_over_another_connection_is_sent() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         connections:\n  app_db:\n    type: duckdb\n    path: data/app.duckdb\n    \
+         read_only: false\n  up:\n    type: duckdb\n    path: data/up.duckdb\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: region_summary\n      \
+         connection: app_db\n      into: region_summary\n      mode: replace\n",
+    );
+    shop.open(&shop.dir.join("data/up.duckdb"))
+        .execute_batch(
+            "CREATE TABLE app_db.main.regions AS \
+             SELECT * FROM (VALUES ('north', 10), ('south', 20)) AS t(region, amount);",
+        )
+        .unwrap();
+    std::fs::write(
+        shop.dir.join("models/summary.sql"),
+        "CREATE OR REPLACE VIEW region_summary AS SELECT * FROM up.main.regions;\n",
+    )
+    .unwrap();
+    let (report, _) = shop.run();
+    assert_eq!(report["inserted"], 2, "{report}");
+    assert_eq!(shop.summary(), rows(&[("north", 10), ("south", 20)]));
+}
+
+/// A database file that is one of the Protocol's inputs is not written to, though the
+/// connection and table together spell the file's own name.
+#[test]
+fn an_input_file_is_not_written_to() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         inputs:\n  theirs:\n    path: app.duckdb\n\n\
+         connections:\n  app:\n    type: duckdb\n    path: app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: region_summary\n      \
+         connection: app\n      into: duckdb\n      mode: replace\n",
+    );
+    let file = shop.dir.join("app.duckdb");
+    shop.open(&file)
+        .execute_batch("CREATE TABLE app_db.main.kept (x INTEGER);")
+        .unwrap();
+    let said = shop.run_fails();
+    assert!(said.contains("conflicts with declared input"), "{said}");
+    let tables = shop.read_at(
+        &file,
+        "SELECT table_name FROM duckdb_tables() WHERE database_name = 'app_db'",
+    );
+    assert_eq!(tables, ["{'table_name': kept}"], "{said}");
+}
+
 /// The same step against a SQLite file.
 mod sqlite {
     use super::*;

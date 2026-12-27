@@ -22,21 +22,23 @@ Each is checked before anything is written, and the step fails naming the cause:
 - The table exists, the step does not say `existing: true`, and arc's record of this Protocol's runs on this computer does not show that this step made it. A table with the same name and columns could be a colleague's, so matching proves nothing.
 - The step has a column the table lacks, or lacks one the table needs: one that may not be empty and has no default.
 - `replace`, where other tables point at the table's rows by foreign key: deleting them could delete theirs.
-- A MySQL table whose storage engine has no transactions (MyISAM), which could not undo a failed write.
-- `add_new`, where a row of the step leaves the key empty, or two rows share one.
+- A MySQL table whose storage engine has no transactions (MyISAM), which could not undo a failed write. A table the step creates on a server that makes new tables that way is left empty and refused the same way.
+- `add_new`, where a row of the step holds NULL in a key column, or two rows share a key. An empty text is a value like any other.
+- `replace`, where `into` is one partition of a PostgreSQL table. Replace the whole table, or use `add_new`.
 - `into` names a view.
 
 ## A table the step made
 
 arc remembers the table a step created, beside the step's run state in the Protocol's own database. In such a table a new column of the step is added to the end with `ALTER TABLE ... ADD COLUMN`. A column that has gone from the step or from the table, or changed its type, is refused with the difference named: pick a new table name, or change the table yourself. arc never drops a table to change its shape.
 
-The record is kept on the computer that ran the step, and counts only for the same table at the same address: a connection pointed at another host, port, database or file names another table. A PostgreSQL or MySQL connection has an address only when it names its `host` and `database` itself; one that leaves them to the environment (`PGHOST`, `PGDATABASE`) is never taken to hold a table the step made, and needs `existing: true`. So the run that creates a table prints the line to add, `existing: true`, which lets a run on another computer, or a scheduled one, write to it.
+The record is kept on the computer that ran the step, and counts only for the same table at the same address: a connection pointed at another host, port, database or file names another table. A PostgreSQL or MySQL connection has an address only when it names its `host` and `database` itself; one that leaves them to the environment (`PGHOST`, `PGDATABASE`), lists several hosts, or names a socket's folder is never taken to hold a table the step made, and needs `existing: true`. So the run that creates a table prints the line to add, `existing: true`, which lets a run on another computer, or a scheduled one, write to it.
 
 ## What to know
 
 - **A key is compared as the table holds it.** A key value the table would store as another, such as 1.2 in a whole-number column, is compared as the value stored. Two rows of the step whose keys would be stored as one value are refused as one key twice.
 - **Someone changing the table at the same moment.** The table is checked just before the write. A foreign key another session adds between that check and the write is not seen.
 - **A write the database did not confirm** (the connection lost as the write was being kept) is never tried again by a `retry:`: look at the table first.
+- **Inside another Protocol.** A Protocol that runs this one as a step, with a `retry:` on that step, runs it again after any failure in it, a write the database did not confirm included.
 - **Two runs at once.** Two runs on different computers that add rows to one table at the same moment can add a row twice, unless the table has a unique index on the key.
 - **MySQL creates and changes tables outside a transaction.** A column added to a MySQL table stays if the rows then fail to write. A table the failed run created stays too, empty, and arc remembers it as this step's, so the next run fills it.
 - **MySQL's `TINYINT(1)` columns** are written and compared as the numbers they hold, not as true and false. A `BIT(1)` column takes true and false, or 1 and 0.
@@ -76,7 +78,7 @@ Writes a table to a table in a database: replaces its rows, or adds the rows it 
 |---|---|---|---|---|
 | `connection` | string | yes | none | The connection to write to, declared under `connections:` with `read_only: false`: a `postgres`, `mysql`, `sqlite` or `duckdb` one. |
 | `existing` | boolean | no | `false` | Set `true` to write to a table that was there before this step: one someone else made, or one this step made on another computer. Left `false`, the step writes only to a table it created itself, as arc's record of its runs on this computer shows. |
-| `key` | list of string | no | none | With `mode: add_new` only, and required there: the columns that say whether a row is already in the table. No row of the step may leave one empty, and no two rows may share a key. |
+| `key` | list of string | no | none | With `mode: add_new` only, and required there: the columns that say whether a row is already in the table. No row of the step may hold NULL in one, and no two rows may share a key. |
 | `mode` | one of `replace`, `add_new` | yes | none | `replace` makes the table hold exactly the step's rows: its rows are deleted and the step's inserted in one transaction, and the table itself is never dropped. `add_new` inserts the rows whose `key` is not in the table yet and leaves every row already there as it is. |
 
 ### Example step
