@@ -1717,6 +1717,7 @@ mod tests {
     const REFUSED: &[(&str, &[&str])] = &[
         ("splink", &["inputs"]),
         ("ydf", &["features"]),
+        ("sklearn_linear", &["features"]),
         ("hmmlearn", &["values"]),
         ("dlt", &["source", "expect_total"]),
         ("umap_project", &["columns"]),
