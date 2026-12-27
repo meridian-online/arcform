@@ -360,7 +360,7 @@ steps:
     let state = crate::state::mock::MockStateBackend::new();
     let inputs = upstream_inputs(
         &manifest.top_level_steps()[1],
-        manifest.top_level_steps(),
+        &manifest.leaves(),
         dir.path(),
         &state,
         &graph,
@@ -417,7 +417,7 @@ steps:
 
     let indep_before = upstream_inputs(
         &manifest.top_level_steps()[2],
-        manifest.top_level_steps(),
+        &manifest.leaves(),
         dir.path(),
         &state,
         &graph,
@@ -427,7 +427,7 @@ steps:
     .unwrap();
     let export_before = upstream_inputs(
         &manifest.top_level_steps()[3],
-        manifest.top_level_steps(),
+        &manifest.leaves(),
         dir.path(),
         &state,
         &graph,
@@ -454,7 +454,7 @@ steps:
         .unwrap();
     let export_after_fetch = upstream_inputs(
         &manifest.top_level_steps()[3],
-        manifest.top_level_steps(),
+        &manifest.leaves(),
         dir.path(),
         &state,
         &graph,
@@ -484,7 +484,7 @@ steps:
 
     let indep_after = upstream_inputs(
         &manifest.top_level_steps()[2],
-        manifest.top_level_steps(),
+        &manifest.leaves(),
         dir.path(),
         &state,
         &graph,
@@ -494,7 +494,7 @@ steps:
     .unwrap();
     let export_after = upstream_inputs(
         &manifest.top_level_steps()[3],
-        manifest.top_level_steps(),
+        &manifest.leaves(),
         dir.path(),
         &state,
         &graph,

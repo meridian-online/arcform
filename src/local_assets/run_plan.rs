@@ -255,7 +255,7 @@ impl PackPlan {
     pub(crate) fn build(manifest: &Manifest) -> Result<Self> {
         let mut by_step: HashMap<String, Vec<PackRequirement>> = HashMap::new();
         let mut order: Vec<(String, PackRequirement)> = Vec::new();
-        for step in manifest.top_level_steps() {
+        for step in manifest.leaves_to_read() {
             let Some(op_ref) = step.op.as_deref() else {
                 continue;
             };
