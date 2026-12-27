@@ -14,7 +14,7 @@ use std::thread;
 use arcform::spec::{Manifest, required_secrets};
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 use common::strip_ansi;
 
 fn run_arc(
@@ -992,7 +992,8 @@ steps:
         );
         let az_combined = format!("{stdout}\n{stderr}");
         assert!(
-            az_combined.contains("credential.env.connection_string"),
+            az_combined.contains("opendal_fetch: invalid azure connection string")
+                && az_combined.contains("credential.env.connection_string"),
             "expected static message naming credential.env.connection_string:\n{az_combined}"
         );
         assert!(
@@ -1170,4 +1171,42 @@ steps:
         !combined.contains("key-secret-value"),
         "sensitive key_id must be redacted:\n{combined}"
     );
+}
+
+/// A run that may not publish leaves a publishing step out, so it does not ask for the
+/// credentials only that step reads.
+#[test]
+fn a_run_that_may_not_publish_does_not_need_the_publishing_steps_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        r#"name: unpublished
+engine: duckdb
+db: build/a.db
+steps:
+  - name: make
+    command: "mkdir -p build && echo made > build/t.parquet"
+    produces: [build/t.parquet]
+  - name: publish
+    op: ducklake_publish@1
+    with:
+      file: build/t.parquet
+      catalog: build/pub.ducklake
+      table: demo.t
+      credential:
+        type: s3
+        env:
+          key_id: ARC_UNSET_KEY_ID
+          secret: ARC_UNSET_SECRET
+"#,
+    )
+    .unwrap();
+    let unset = ["ARC_UNSET_KEY_ID", "ARC_UNSET_SECRET"];
+
+    let (code, out, err) = run_arc(dir.path(), &["run", "--no-publish"], &[], &unset, None);
+    assert_eq!(code, Some(0), "{out}{err}");
+
+    let (code, out, err) = run_arc(dir.path(), &["run"], &[], &unset, None);
+    assert_ne!(code, Some(0), "{out}{err}");
+    assert!(err.contains("ARC_UNSET_KEY_ID"), "{err}");
 }

@@ -3,7 +3,7 @@
 //! Needs a DuckDB 2 `duckdb` CLI on PATH, as any `arc run` with a SQL step does.
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -665,10 +665,9 @@ fn a_fixture_landing_above_the_protocol_is_refused_and_writes_nothing() {
     let (code, stdout, stderr) = p.arc_test();
     assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(
-        stdout.contains(
-            "fixture 'fetch_codes' lands at ../raw/codes.csv, outside the Protocol's folder; a test writes only inside its copy"
-        ),
-        "{stdout}"
+        format!("{stdout}{stderr}")
+            .contains("`out` is a path to a file inside the Protocol's folder"),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert_eq!(std::fs::read_to_string(real).unwrap(), "the user's own\n");
 }

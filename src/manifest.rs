@@ -69,8 +69,8 @@ pub enum RetryOn {
     Class(RetryClass),
 }
 
-/// The kinds of failure `retry.on` names. `timeout` is a step that ran out of time; the
-/// others are DuckDB's error type, the first `<Type> Error:` header on a line of the
+/// The kinds of failure `retry.on` names. `timeout` is a step that ran out of time, and
+/// `http` is also a fetch its source refused; those and the others are otherwise DuckDB's error type, the first `<Type> Error:` header on a line of the
 /// failure's message, at the line's start or after the `<context>: ` prefixes an operator
 /// adds (see `duckdb_error_is`). A SQL step's failure always carries one, and an
 /// operator's carries one when DuckDB raised the error.
@@ -152,6 +152,14 @@ impl RetryPolicy {
                 .duckdb_error_type()
                 .is_some_and(|error_type| duckdb_error_is(message, error_type)),
         })
+    }
+
+    /// Whether a fetch its source refused is worth another attempt: `on:` is empty, or
+    /// holds `http` or the exit code 1 such a failure has.
+    pub(crate) fn retries_answer(&self) -> bool {
+        self.on.is_empty()
+            || self.on.contains(&RetryOn::Class(RetryClass::Http))
+            || self.on.contains(&RetryOn::ExitCode(1))
     }
 }
 
@@ -244,9 +252,12 @@ pub struct Manifest {
     #[serde(default)]
     pub hooks: Hooks,
 
-    /// Ordered list of transform steps.
+    /// The Protocol's `steps:`, in the order written. An entry may be a block holding
+    /// steps of its own, so the field is private to this module: a reader says which
+    /// steps it means with [`Manifest::leaves`], [`Manifest::in_run_order`] or
+    /// [`Manifest::top_level_steps`].
     #[serde(default)]
-    pub steps: Vec<Step>,
+    steps: Vec<Step>,
 
     /// Optional asset overrides. Keys are asset names; values specify
     /// which step produces the asset and its dependencies.
@@ -672,6 +683,34 @@ fn check_step_labels(context: &str, step: &Step) -> Result<()> {
     Ok(())
 }
 
+/// The checks on an entry's name, alike for a block, a step outside one and a step inside:
+/// it is not empty, holds no `:`, and is no other entry's, and the entry's `stage:`,
+/// `group:` and `tags:` are each one line. `position` names an entry with no name to quote.
+fn check_step_name<'a>(
+    position: &str,
+    step: &'a Step,
+    seen_names: &mut std::collections::HashSet<&'a String>,
+) -> Result<()> {
+    if step.name.trim().is_empty() {
+        return Err(Error::ManifestValidation(format!(
+            "{position} has an empty name"
+        )));
+    }
+    if step.name.contains(':') {
+        return Err(Error::ManifestValidation(format!(
+            "step '{}': a step name cannot contain ':', which names a table or file in a check; rename the step",
+            step.name
+        )));
+    }
+    if !seen_names.insert(&step.name) {
+        return Err(Error::ManifestValidation(format!(
+            "duplicate step name: '{}'",
+            step.name
+        )));
+    }
+    check_step_labels(&format!("step '{}'", step.name), step)
+}
+
 impl Step {
     /// The step's stage as a reader groups it, and whether its author wrote it: the
     /// `stage:` it carries, one of the five stages lower-cased and any other trimmed,
@@ -826,7 +865,7 @@ pub struct Step {
     pub extensions: Vec<String>,
 
     /// Secrets declared for this step: top-level `secrets:` keys for `sql:`/`check:`/`measure:`
-    /// steps, or logical environment-variable names for `command:` and `op: uv@1` steps.
+    /// steps, or logical environment-variable names for `command:`, `uv@1`, `bun@1` and `uvr@1` steps.
     /// Refused on other `op:` steps (which declare secrets in `with:`). Validated at load and
     /// discovered by `arcform::spec::required_secrets`.
     #[serde(
@@ -835,6 +874,28 @@ pub struct Step {
         deserialize_with = "null_as_empty"
     )]
     pub secrets: Vec<String>,
+
+    /// The steps a block holds, run in the order written. An entry of `steps:` that has
+    /// this is a block: it runs nothing itself, and takes at least one of `for_each`,
+    /// `only_if` and `retry`. `None` for an ordinary step, so `steps: []` is told from no
+    /// `steps:` and refused. Left out of a manifest serialised from this struct when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<Step>>,
+
+    /// On a block: the list whose items its steps run for, one after another. Refused on
+    /// an ordinary step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub for_each: Option<crate::block::ForEach>,
+
+    /// On a block: one read-only query that answers yes or no, asked when the run reaches
+    /// the block. The block's steps run only on a yes. Refused on an ordinary step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only_if: Option<String>,
+
+    /// What the step waits for: a file, an address, a query or a time. A step with `wait`
+    /// runs nothing else. Mutually exclusive with the other step arms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait: Option<crate::block::Wait>,
 }
 
 /// Lifecycle hooks for pipeline setup, teardown, and notification.
@@ -933,7 +994,16 @@ impl Step {
             connection: None,
             extensions: Vec::new(),
             secrets: Vec::new(),
+            steps: None,
+            for_each: None,
+            only_if: None,
+            wait: None,
         }
+    }
+
+    /// Whether this entry of `steps:` is a block: it holds steps of its own.
+    pub fn is_block(&self) -> bool {
+        self.steps.is_some()
     }
 
     /// The SQL file this step runs: its `sql`, `check` or `measure` path, whichever is set.
@@ -1145,7 +1215,11 @@ pub fn protocol_declared_extensions(manifest: &Manifest) -> Vec<String> {
         manifest.hooks.on_failure.as_ref(),
         manifest.hooks.on_exit.as_ref(),
     ];
-    for step in manifest.steps.iter().chain(hooks.into_iter().flatten()) {
+    for step in manifest
+        .leaves()
+        .into_iter()
+        .chain(hooks.into_iter().flatten())
+    {
         for ext in &step.extensions {
             if seen.insert(ext.as_str()) {
                 out.push(ext.clone());
@@ -1153,6 +1227,23 @@ pub fn protocol_declared_extensions(manifest: &Manifest) -> Vec<String> {
         }
     }
     out
+}
+
+/// Refuse a `timeout_sec` a run cannot count down from: a negative number, one that is not
+/// finite, or one so long that its end is past what the clock can hold.
+fn validate_timeout(timeout_sec: Option<f64>, setting: &str) -> Result<()> {
+    let Some(secs) = timeout_sec else {
+        return Ok(());
+    };
+    let counted = std::time::Duration::try_from_secs_f64(secs)
+        .ok()
+        .and_then(|limit| std::time::Instant::now().checked_add(limit));
+    if counted.is_none() {
+        return Err(Error::ManifestValidation(format!(
+            "{setting} must be a number of seconds, 0 or more, that a run can last, got {secs}"
+        )));
+    }
+    Ok(())
 }
 
 /// Validate a retry policy's fields.
@@ -1334,7 +1425,9 @@ impl Manifest {
     ///
     /// Checks the manifest in isolation: names non-empty, unique and free of `:`, a
     /// `report:` path lexically relative and inside the Protocol folder, exactly one of
-    /// `sql`/`command`/`op`/`check`/`measure` per step, a `risk:` on each check and none
+    /// `sql`/`command`/`op`/`check`/`measure`/`wait` per step, or none of them on an
+    /// entry that holds `steps:` of its own (a block, checked against the rules on what
+    /// a block may hold, as each step inside it is checked), a `risk:` on each check and none
     /// on any other step, no `produces:`/`output:`/`preconditions:` on a check or measure,
     /// `op:` steps resolvable against the operator catalog with a `with:` block that
     /// deserialises, `extensions:` only on SQL steps and SQL hooks with valid lowercase
@@ -1346,6 +1439,84 @@ impl Manifest {
         let manifest: Manifest = serde_yaml::from_str(yaml)?;
         manifest.validate()?;
         Ok(manifest)
+    }
+
+    /// The entries of `steps:` as written, a block as one entry. The steps a block holds
+    /// are not among them: a reader that must see every step that runs wants
+    /// [`leaves`](Self::leaves) or [`in_run_order`](Self::in_run_order).
+    pub fn top_level_steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    /// The entries of `steps:`, to add to, remove from or change.
+    pub fn top_level_steps_mut(&mut self) -> &mut Vec<Step> {
+        &mut self.steps
+    }
+
+    /// Each step that runs something, in run order: the steps inside blocks and the
+    /// steps outside them. A block itself is not among them.
+    pub fn leaves(&self) -> Vec<&Step> {
+        self.in_run_order()
+            .into_iter()
+            .filter(|step| !step.is_block())
+            .collect()
+    }
+
+    /// [`leaves`](Self::leaves) for a reader that hands a step's settings to its operator
+    /// before a list's items are known: a step inside a list comes with each `{{column}}`
+    /// stood in for (see [`crate::block::stand_in`]), since the operator would refuse the
+    /// braces. Every other step is as written.
+    pub(crate) fn leaves_to_read(&self) -> Vec<std::borrow::Cow<'_, Step>> {
+        use std::borrow::Cow;
+        let mut out = Vec::new();
+        for entry in &self.steps {
+            let Some(inner) = &entry.steps else {
+                out.push(Cow::Borrowed(entry));
+                continue;
+            };
+            for step in inner {
+                let stood = entry
+                    .for_each
+                    .is_some()
+                    .then(|| crate::block::stand_in(step).ok())
+                    .flatten();
+                out.push(stood.map_or(Cow::Borrowed(step), Cow::Owned));
+            }
+        }
+        out
+    }
+
+    /// Each entry in run order, a block just before the steps it holds.
+    pub fn in_run_order(&self) -> Vec<&Step> {
+        fn walk<'a>(steps: &'a [Step], out: &mut Vec<&'a Step>) {
+            for step in steps {
+                out.push(step);
+                if let Some(inner) = &step.steps {
+                    walk(inner, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.steps, &mut out);
+        out
+    }
+
+    /// The Protocol's blocks, in the order written.
+    pub fn blocks(&self) -> impl Iterator<Item = &Step> {
+        self.steps.iter().filter(|step| step.is_block())
+    }
+
+    /// The block that holds the step named `step`, or `None` for a step outside every
+    /// block, a block's own name and a name the Protocol does not have.
+    pub fn block_of(&self, step: &str) -> Option<&Step> {
+        self.blocks()
+            .find(|block| block.steps.iter().flatten().any(|inner| inner.name == step))
+    }
+
+    /// Whether the step named `step` is inside a block with a list (`for_each`).
+    pub(crate) fn in_a_list(&self, step: &str) -> bool {
+        self.block_of(step)
+            .is_some_and(|block| block.for_each.is_some())
     }
 
     /// Where this Protocol's working database is: `db:` relative to the manifest
@@ -1478,8 +1649,16 @@ impl Manifest {
             .is_some_and(|target| target.publish == PublishMode::Required)
     }
 
-    /// Validate manifest constraints.
+    /// Validate manifest constraints. A refusal that quotes a path from a list's step
+    /// names its `{{column}}` as the author wrote it, whichever check raised it.
     fn validate(&self) -> Result<()> {
+        self.validate_as_stood_in()
+            .map_err(crate::block::restore_error)
+    }
+
+    /// [`validate`](Self::validate), in the words of the checks themselves: a list's
+    /// steps are read with a stand-in for each `{{column}}`.
+    fn validate_as_stood_in(&self) -> Result<()> {
         check_protocol_name(&self.name)?;
 
         for slot in self.inputs.keys() {
@@ -1549,6 +1728,8 @@ impl Manifest {
 
         crate::connection::validate_connections(self)?;
 
+        validate_timeout(self.timeout_sec, "timeout_sec")?;
+
         // Validate defaults.retry if present.
         if let Some(ref defaults) = self.defaults
             && let Some(ref retry) = defaults.retry
@@ -1611,190 +1792,33 @@ impl Manifest {
         let mut seen_names = std::collections::HashSet::new();
         // Normalised written path -> steps that declare they write it, in manifest order.
         let mut declared_writers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (i, step) in self.steps.iter().enumerate() {
-            // Check for empty step names.
-            if step.name.trim().is_empty() {
-                return Err(Error::ManifestValidation(format!(
-                    "step {} has an empty name",
-                    i + 1
-                )));
+        for (i, entry) in self.steps.iter().enumerate() {
+            check_step_name(&format!("step {}", i + 1), entry, &mut seen_names)?;
+            let Some(inner_steps) = &entry.steps else {
+                self.validate_leaf(entry, &mut declared_writers, &mut pack_catalogue)?;
+                continue;
+            };
+            crate::block::validate_block(entry)?;
+            if let Some(retry) = &entry.retry {
+                validate_retry_policy(retry, &format!("block '{}'", entry.name))?;
             }
-
-            if step.name.contains(':') {
-                return Err(Error::ManifestValidation(format!(
-                    "step '{}': a step name cannot contain ':', which names a table or file in a check; rename the step",
-                    step.name
-                )));
-            }
-
-            // Check for duplicate step names.
-            if !seen_names.insert(&step.name) {
-                return Err(Error::ManifestValidation(format!(
-                    "duplicate step name: '{}'",
-                    step.name
-                )));
-            }
-
-            check_step_labels(&format!("step '{}'", step.name), step)?;
-
-            // Validate preconditions.
-            for precondition in &step.preconditions {
-                precondition.validate().map_err(|e| {
-                    Error::ManifestValidation(format!("step '{}': {}", step.name, e))
-                })?;
-            }
-
-            // Each step must have exactly one of sql, command, op, check or measure.
-            let arms = [
-                step.sql.is_some(),
-                step.command.is_some(),
-                step.op.is_some(),
-                step.check.is_some(),
-                step.measure.is_some(),
-            ];
-            match arms.iter().filter(|present| **present).count() {
-                0 => {
-                    return Err(Error::ManifestValidation(format!(
-                        "step '{}': must have one of 'sql', 'command', 'op', 'check' or 'measure'",
-                        step.name
-                    )));
-                }
-                1 => {}
-                _ => {
-                    return Err(Error::ManifestValidation(format!(
-                        "step '{}': must have exactly one of 'sql', 'command', 'op', 'check' or 'measure', not several",
-                        step.name
-                    )));
+            // A list's steps are read before its items are known, each `{{column}}`
+            // stood in for, and a refusal names the column as its author wrote it.
+            let in_a_list = entry.for_each.is_some();
+            for (j, inner) in inner_steps.iter().enumerate() {
+                check_step_name(
+                    &format!("step {} of block '{}'", j + 1, entry.name),
+                    inner,
+                    &mut seen_names,
+                )?;
+                if in_a_list {
+                    let stood = crate::block::stand_in(inner)?;
+                    self.validate_leaf(&stood, &mut declared_writers, &mut pack_catalogue)
+                        .map_err(crate::block::restore_error)?;
+                } else {
+                    self.validate_leaf(inner, &mut declared_writers, &mut pack_catalogue)?;
                 }
             }
-
-            if step.is_check() || step.is_measure() {
-                let kind = if step.is_check() { "check" } else { "measure" };
-                for (set, field) in [
-                    (!step.produces.is_empty(), "produces"),
-                    (step.output.is_some(), "output"),
-                    (!step.preconditions.is_empty(), "preconditions"),
-                ] {
-                    if set {
-                        return Err(Error::ManifestValidation(format!(
-                            "step '{}': a {kind} step cannot declare {field}: it produces nothing and always runs; remove it",
-                            step.name
-                        )));
-                    }
-                }
-            }
-            if step.is_check() {
-                match step.risk.as_deref() {
-                    None => {
-                        return Err(Error::ManifestValidation(format!(
-                            "step '{}': a check needs risk: one line on what goes wrong for the explorer if it fails",
-                            step.name
-                        )));
-                    }
-                    Some(risk) if risk.trim().is_empty() || risk.contains(['\n', '\r']) => {
-                        return Err(Error::ManifestValidation(format!(
-                            "step '{}': risk: must be one non-empty line",
-                            step.name
-                        )));
-                    }
-                    Some(_) => {}
-                }
-            } else {
-                for (set, field) in [
-                    (step.risk.is_some(), "risk:"),
-                    (step.severity.is_some(), "severity:"),
-                ] {
-                    if set {
-                        return Err(Error::ManifestValidation(format!(
-                            "step '{}': only a check step takes {field}; remove it or make the step a check",
-                            step.name
-                        )));
-                    }
-                }
-            }
-
-            let mut step_written_files = std::collections::BTreeSet::new();
-            for raw in &step.produces {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() || is_bare_sql_table_name(step, trimmed) {
-                    continue;
-                }
-                let kind = crate::asset_kind::default_kind_for_declared_name(trimmed);
-                if matches!(
-                    kind,
-                    crate::asset_kind::AssetKind::File | crate::asset_kind::AssetKind::Directory
-                ) {
-                    step_written_files.insert(normalize_declared_path(trimmed));
-                }
-            }
-
-            // Validate op steps at load: the operator must exist, its version must be
-            // satisfied, and its `with:` config must deserialize (fail fast, not at run).
-            if let Some(ref op_ref) = step.op {
-                let op_assets =
-                    crate::operator::assets_for(op_ref, step.with.as_ref()).map_err(|e| {
-                        Error::ManifestValidation(format!("step '{}': {}", step.name, e))
-                    })?;
-                for raw in &op_assets.produces {
-                    let kind =
-                        op_assets.kinds.get(raw).copied().unwrap_or_else(|| {
-                            crate::asset_kind::default_kind_for_declared_name(raw)
-                        });
-                    if matches!(
-                        kind,
-                        crate::asset_kind::AssetKind::File
-                            | crate::asset_kind::AssetKind::Directory
-                    ) {
-                        step_written_files.insert(normalize_declared_path(raw));
-                    }
-                }
-                let reqs = crate::operator::required_packs_for(op_ref, step.with.as_ref())
-                    .map_err(|e| {
-                        Error::ManifestValidation(format!("step '{}': {}", step.name, e))
-                    })?;
-                if !reqs.is_empty() {
-                    if pack_catalogue.is_none() {
-                        pack_catalogue =
-                            Some(crate::local_assets::catalogue::PackCatalogue::from_env()?);
-                    }
-                    let catalogue = pack_catalogue.as_ref().expect("loaded above");
-                    self.validate_step_packs(&step.name, &reqs, catalogue)?;
-                }
-            }
-
-            for path in step_written_files {
-                declared_writers
-                    .entry(path)
-                    .or_default()
-                    .push(step.name.clone());
-            }
-
-            // SQL steps cannot declare an output field.
-            if step.sql.is_some() && step.output.is_some() {
-                return Err(Error::ManifestValidation(format!(
-                    "step '{}': SQL steps cannot declare an output field",
-                    step.name
-                )));
-            }
-
-            // Validate step-level extensions (SQL steps only, valid names, no duplicates).
-            validate_step_extensions(
-                &format!("step '{}'", step.name),
-                step.sql_file().is_some(),
-                &step.extensions,
-            )?;
-
-            // Validate step-level retry policy if present.
-            if let Some(ref retry) = step.retry {
-                validate_retry_policy(retry, &format!("step '{}'", step.name))?;
-            }
-
-            // Validate step-level secret opt-in after op resolution.
-            crate::secrets::validate_step_secrets(
-                &format!("step '{}'", step.name),
-                step,
-                &self.secrets,
-            )?;
         }
 
         // Top-level `assets:` overrides can also declare which step produces a path.
@@ -1872,6 +1896,21 @@ impl Manifest {
         for (label, hook_opt) in &hook_entries {
             if let Some(hook) = hook_opt {
                 check_step_labels(label, hook)?;
+
+                // A hook is one step: it holds none, and takes no list, condition or wait.
+                let hook_name = label.trim_start_matches("hooks.");
+                for (set, what) in [
+                    (hook.is_block(), "be a block"),
+                    (hook.wait.is_some(), "be a wait"),
+                    (hook.for_each.is_some(), "have for_each"),
+                    (hook.only_if.is_some(), "have only_if"),
+                ] {
+                    if set {
+                        return Err(Error::ManifestValidation(format!(
+                            "hook {hook_name} can't {what}"
+                        )));
+                    }
+                }
 
                 // Hook must have sql xor command.
                 match (&hook.sql, &hook.command) {
@@ -1980,6 +2019,191 @@ impl Manifest {
         Ok(())
     }
 
+    /// The checks on one step that runs something: a step outside a block, or one inside.
+    /// `declared_writers` gathers the files each step says it writes, and `pack_catalogue`
+    /// is read once, for the first step that needs a pack.
+    fn validate_leaf(
+        &self,
+        step: &Step,
+        declared_writers: &mut BTreeMap<String, Vec<String>>,
+        pack_catalogue: &mut Option<crate::local_assets::catalogue::PackCatalogue>,
+    ) -> Result<()> {
+        // A list or a condition belongs to a block, never to one step.
+        for (set, setting) in [
+            (step.only_if.is_some(), "only_if"),
+            (step.for_each.is_some(), "for_each"),
+        ] {
+            if set {
+                return Err(Error::ManifestValidation(format!(
+                    "step '{}': {setting} goes on a block: give the block a name and put this step under its steps:",
+                    step.name
+                )));
+            }
+        }
+
+        // Validate preconditions.
+        for precondition in &step.preconditions {
+            precondition
+                .validate()
+                .map_err(|e| Error::ManifestValidation(format!("step '{}': {}", step.name, e)))?;
+        }
+
+        // Each step must have exactly one of sql, command, op, check, measure or wait.
+        let arms = [
+            step.sql.is_some(),
+            step.command.is_some(),
+            step.op.is_some(),
+            step.check.is_some(),
+            step.measure.is_some(),
+            step.wait.is_some(),
+        ];
+        match arms.iter().filter(|present| **present).count() {
+            0 => {
+                return Err(Error::ManifestValidation(format!(
+                    "step '{}': must have one of 'sql', 'command', 'op', 'check', 'measure' or 'wait', or hold steps of its own",
+                    step.name
+                )));
+            }
+            1 => {}
+            _ => {
+                return Err(Error::ManifestValidation(format!(
+                    "step '{}': must have exactly one of 'sql', 'command', 'op', 'check', 'measure' or 'wait', not several",
+                    step.name
+                )));
+            }
+        }
+        crate::block::validate_wait(step)?;
+        validate_timeout(
+            step.timeout_sec,
+            &format!("step '{}': timeout_sec", step.name),
+        )?;
+
+        if step.is_check() || step.is_measure() {
+            let kind = if step.is_check() { "check" } else { "measure" };
+            for (set, field) in [
+                (!step.produces.is_empty(), "produces"),
+                (step.output.is_some(), "output"),
+                (!step.preconditions.is_empty(), "preconditions"),
+            ] {
+                if set {
+                    return Err(Error::ManifestValidation(format!(
+                        "step '{}': a {kind} step cannot declare {field}: it produces nothing and always runs; remove it",
+                        step.name
+                    )));
+                }
+            }
+        }
+        if step.is_check() {
+            match step.risk.as_deref() {
+                None => {
+                    return Err(Error::ManifestValidation(format!(
+                        "step '{}': a check needs risk: one line on what goes wrong for the explorer if it fails",
+                        step.name
+                    )));
+                }
+                Some(risk) if risk.trim().is_empty() || risk.contains(['\n', '\r']) => {
+                    return Err(Error::ManifestValidation(format!(
+                        "step '{}': risk: must be one non-empty line",
+                        step.name
+                    )));
+                }
+                Some(_) => {}
+            }
+        } else {
+            for (set, field) in [
+                (step.risk.is_some(), "risk:"),
+                (step.severity.is_some(), "severity:"),
+            ] {
+                if set {
+                    return Err(Error::ManifestValidation(format!(
+                        "step '{}': only a check step takes {field}; remove it or make the step a check",
+                        step.name
+                    )));
+                }
+            }
+        }
+
+        let mut step_written_files = std::collections::BTreeSet::new();
+        for raw in &step.produces {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || is_bare_sql_table_name(step, trimmed) {
+                continue;
+            }
+            let kind = crate::asset_kind::default_kind_for_declared_name(trimmed);
+            if matches!(
+                kind,
+                crate::asset_kind::AssetKind::File | crate::asset_kind::AssetKind::Directory
+            ) {
+                step_written_files.insert(normalize_declared_path(trimmed));
+            }
+        }
+
+        // Validate op steps at load: the operator must exist, its version must be
+        // satisfied, and its `with:` config must deserialize (fail fast, not at run).
+        if let Some(ref op_ref) = step.op {
+            let op_assets = crate::operator::assets_for(op_ref, step.with.as_ref())
+                .map_err(|e| Error::ManifestValidation(format!("step '{}': {}", step.name, e)))?;
+            for raw in &op_assets.produces {
+                let kind = op_assets
+                    .kinds
+                    .get(raw)
+                    .copied()
+                    .unwrap_or_else(|| crate::asset_kind::default_kind_for_declared_name(raw));
+                if matches!(
+                    kind,
+                    crate::asset_kind::AssetKind::File | crate::asset_kind::AssetKind::Directory
+                ) {
+                    step_written_files.insert(normalize_declared_path(raw));
+                }
+            }
+            let reqs = crate::operator::required_packs_for(op_ref, step.with.as_ref())
+                .map_err(|e| Error::ManifestValidation(format!("step '{}': {}", step.name, e)))?;
+            if !reqs.is_empty() {
+                if pack_catalogue.is_none() {
+                    *pack_catalogue =
+                        Some(crate::local_assets::catalogue::PackCatalogue::from_env()?);
+                }
+                let catalogue = pack_catalogue.as_ref().expect("loaded above");
+                self.validate_step_packs(&step.name, &reqs, catalogue)?;
+            }
+        }
+
+        for path in step_written_files {
+            declared_writers
+                .entry(path)
+                .or_default()
+                .push(step.name.clone());
+        }
+
+        // SQL steps cannot declare an output field.
+        if step.sql.is_some() && step.output.is_some() {
+            return Err(Error::ManifestValidation(format!(
+                "step '{}': SQL steps cannot declare an output field",
+                step.name
+            )));
+        }
+
+        // Validate step-level extensions (SQL steps only, valid names, no duplicates).
+        validate_step_extensions(
+            &format!("step '{}'", step.name),
+            step.sql_file().is_some(),
+            &step.extensions,
+        )?;
+
+        // Validate step-level retry policy if present.
+        if let Some(ref retry) = step.retry {
+            validate_retry_policy(retry, &format!("step '{}'", step.name))?;
+        }
+
+        // Validate step-level secret opt-in after op resolution.
+        crate::secrets::validate_step_secrets(
+            &format!("step '{}'", step.name),
+            step,
+            &self.secrets,
+        )?;
+        Ok(())
+    }
+
     /// Cross-check a step's required local asset packs against `self.packs` and `catalogue`.
     ///
     /// - A `PackPolicy::Pinned` pack must have a matching entry in `self.packs`; omitting it
@@ -2067,6 +2291,21 @@ impl Manifest {
         }
     }
 
+    /// Whether the engine has SQL of this Protocol's to run: a step's or a hook's file, a
+    /// block's condition, the table a list is read from, or a wait's query. A connection is
+    /// planned for any of them.
+    pub(crate) fn has_sql_to_run(&self) -> bool {
+        self.has_sql_steps()
+            || self.blocks().any(|block| {
+                block.only_if.is_some()
+                    || block.for_each.as_ref().is_some_and(|l| l.table.is_some())
+            })
+            || self
+                .leaves()
+                .iter()
+                .any(|step| step.wait.as_ref().is_some_and(|w| w.r#for.query.is_some()))
+    }
+
     /// Check if any steps or hooks use the SQL engine.
     pub(crate) fn has_sql_steps(&self) -> bool {
         let hook_has_sql = [
@@ -2077,7 +2316,7 @@ impl Manifest {
         ]
         .iter()
         .any(|h| h.as_ref().is_some_and(|s| s.sql_file().is_some()));
-        self.steps.iter().any(|s| s.sql_file().is_some()) || hook_has_sql
+        self.leaves().iter().any(|s| s.sql_file().is_some()) || hook_has_sql
     }
 }
 
@@ -2204,6 +2443,10 @@ mod tests {
             connection: None,
             extensions: vec![],
             secrets: vec![],
+            steps: None,
+            for_each: None,
+            only_if: None,
+            wait: None,
         }
     }
 
@@ -2232,6 +2475,10 @@ mod tests {
             connection: None,
             extensions: vec![],
             secrets: vec![],
+            steps: None,
+            for_each: None,
+            only_if: None,
+            wait: None,
         }
     }
 
@@ -2348,6 +2595,10 @@ mod tests {
                 connection: None,
                 extensions: vec![],
                 secrets: vec![],
+                steps: None,
+                for_each: None,
+                only_if: None,
+                wait: None,
             }],
         );
         let err = m.validate().unwrap_err();
@@ -2382,6 +2633,10 @@ mod tests {
                 connection: None,
                 extensions: vec![],
                 secrets: vec![],
+                steps: None,
+                for_each: None,
+                only_if: None,
+                wait: None,
             }],
         );
         let err = m.validate().unwrap_err();
@@ -2549,6 +2804,29 @@ assets:
             "engine_version '{}' should be valid semver",
             ev
         );
+    }
+
+    #[test]
+    fn a_time_limit_no_clock_can_hold_is_refused() {
+        let step_limit = |limit: &str| {
+            format!("name: p\nsteps:\n  - name: s\n    command: echo\n    timeout_sec: {limit}\n")
+        };
+        let run_limit = |limit: &str| {
+            format!("name: p\ntimeout_sec: {limit}\nsteps:\n  - name: s\n    command: echo\n")
+        };
+        for limit in ["-1", "-0.5", ".nan", ".inf", "-.inf", "1e30", "1.8e19"] {
+            for (yaml, place) in [
+                (step_limit(limit), "step 's': timeout_sec"),
+                (run_limit(limit), "invalid manifest: timeout_sec"),
+            ] {
+                let err = Manifest::from_yaml_str(&yaml).unwrap_err().to_string();
+                assert!(err.contains(place), "{limit}: {err}");
+            }
+        }
+        for limit in ["0", "0.5", "86400"] {
+            Manifest::from_yaml_str(&step_limit(limit)).unwrap();
+            Manifest::from_yaml_str(&run_limit(limit)).unwrap();
+        }
     }
 
     const PIN: &str = "e097b5dfe9ba6de62b87791857cf7f173049f3dc3ec4ad5b32deeca0d3fddacc";
@@ -2791,12 +3069,12 @@ assets:
         let both = "name: p\nsteps:\n  - name: a\n    sql: a.sql\n    check: c.sql\n    risk: x\n";
         assert!(
             load_err(both)
-                .contains("must have exactly one of 'sql', 'command', 'op', 'check' or 'measure'")
+                .contains("must have exactly one of 'sql', 'command', 'op', 'check', 'measure' or 'wait', not several")
         );
         let none = "name: p\nsteps:\n  - name: a\n";
         assert!(
             load_err(none)
-                .contains("must have one of 'sql', 'command', 'op', 'check' or 'measure'")
+                .contains("must have one of 'sql', 'command', 'op', 'check', 'measure' or 'wait', or hold steps of its own")
         );
     }
 

@@ -49,7 +49,8 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 159] = [
+const EXPORTED: [(&str, &str); 182] = [
+    ("Answer", "error.rs"),
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -71,6 +72,13 @@ const EXPORTED: [(&str, &str); 159] = [
     ("PackPin", "manifest.rs"),
     ("MANIFEST_FILENAME", "manifest.rs"),
     ("protocol_declared_extensions", "manifest.rs"),
+    // A block of steps and a wait: the list a block works through, the answers it
+    // reads as "not there", and what a wait is for. Each is the type of a `Step` field.
+    ("ForEach", "block.rs"),
+    ("NotFound", "block.rs"),
+    ("Wait", "block.rs"),
+    ("WaitFor", "block.rs"),
+    ("JsonMatch", "block.rs"),
     // Read-only vetted DuckDB extension metadata and Query.Farm pinned key fingerprints.
     ("ExtensionSource", "extension_meta.rs"),
     ("VettedExtensionInfo", "extension_meta.rs"),
@@ -90,6 +98,22 @@ const EXPORTED: [(&str, &str); 159] = [
     ("SkippedConnection", "connection/prelude.rs"),
     ("ConnectionDescriptor", "connection/prelude.rs"),
     ("IMPLICIT_ENGINE_ALIAS", "connection/prelude.rs"),
+    // What `arc database` answers with: a database's tables, one table's columns and
+    // keys, and the files a sample was written to.
+    ("TableRef", "database/types.rs"),
+    ("TableEntry", "database/types.rs"),
+    ("TableKind", "database/types.rs"),
+    ("TableDescription", "database/types.rs"),
+    ("ColumnEntry", "database/types.rs"),
+    ("ColumnStats", "database/types.rs"),
+    ("ForeignKey", "database/types.rs"),
+    ("Sample", "database/types.rs"),
+    ("SampleFile", "database/types.rs"),
+    ("Limit", "database/types.rs"),
+    ("Limits", "database/types.rs"),
+    ("QueryIn", "database/types.rs"),
+    ("DatabaseError", "database/types.rs"),
+    ("DatabaseErrorCode", "database/types.rs"),
     ("Precondition", "precondition.rs"),
     ("ModifiedAfterConfig", "precondition.rs"),
     ("FreshConfig", "precondition.rs"),
@@ -170,6 +194,7 @@ const EXPORTED: [(&str, &str); 159] = [
     // Reading a Protocol without running it: steps, statements, declarations, and assets.
     ("ReadOptions", "protocol_reading.rs"),
     ("read_protocol", "protocol_reading.rs"),
+    ("read_sql_statements", "protocol_reading.rs"),
     ("ProtocolReading", "protocol_reading.rs"),
     ("StepReading", "protocol_reading.rs"),
     ("StepKind", "protocol_reading.rs"),
@@ -183,7 +208,9 @@ const EXPORTED: [(&str, &str); 159] = [
     ("CheckWithResult", "protocol_reading.rs"),
     ("check_operator_with", "protocol_reading.rs"),
     ("operator_catalog_names", "protocol_reading.rs"),
+    ("operator_preview_sql", "protocol_reading.rs"),
     ("default_stage_for_operator", "protocol_reading.rs"),
+    ("StatementForm", "protocol_reading.rs"),
     ("StatementReading", "protocol_reading.rs"),
     ("Declared", "protocol_reading.rs"),
     ("AssetReading", "protocol_reading.rs"),
@@ -253,11 +280,13 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 109] = [
+const MODULE_FILES: [&str; 225] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
     "author.rs",
+    // Blocks of steps and waits: their types and the rules on what a block may hold.
+    "block.rs",
     "bridge.rs",
     "chart_check.rs",
     // Has Brightfield draw a chart or dashboard to a PNG. Private to the crate.
@@ -265,15 +294,37 @@ const MODULE_FILES: [&str; 109] = [
     // Reads a check or measure step's file as one query. Private to the crate.
     "check.rs",
     "cli.rs",
+    // The `arc assets` verbs. Private to the crate.
+    "cli/assets.rs",
+    // How `arc run` and `arc registry run` start a run. Private to the crate.
+    "cli/run.rs",
+    "cli/tests.rs",
     // The `connections:` schema and its validation: named databases a Protocol reads
     // from, holding the names of credential variables and never their values.
     "connection.rs",
+    // Which connections a SQL step, check, measure, or hook actually uses, and the
+    // filtered prelude that attaches only those. Private to the crate.
+    "connection/needs.rs",
     // Reads a passthrough step's query in its connection's dialect and writes the DuckDB
     // SQL that runs it there. Private to the crate.
     "connection/passthrough.rs",
     // The pure session prelude that attaches those connections in a DuckDB process.
     "connection/prelude.rs",
     "contract.rs",
+    // `arc database`: opens a database other than the Protocol's own, read-only, behind
+    // one interface. Private to the crate.
+    "database.rs",
+    // What each kind of database says of its tables, keys and kept statistics. Private
+    // to the crate.
+    "database/catalog.rs",
+    // A sample of one table to Parquet, with the parent rows its keys name. Private to
+    // the crate.
+    "database/sample.rs",
+    // `arc database serve`: one long-lived JSON-lines browsing session. Private to the
+    // crate.
+    "database/serve.rs",
+    // The answers `arc database` gives, as plain values.
+    "database/types.rs",
     // Reads a DuckDB SQL step from DuckDB 2.0's own parse of it. Private to the crate.
     "duckdb_lineage.rs",
     // A SQL file's tokens, asked of the DuckDB command line that runs it. Private to the
@@ -281,6 +332,12 @@ const MODULE_FILES: [&str; 109] = [
     "duckdb_tokens.rs",
     "edit.rs",
     "engine.rs",
+    // The pins of the DuckDB extensions a Protocol declares. Private to the crate.
+    "engine/extension_pins.rs",
+    // What a Protocol's SQL installs, read as DuckDB's command line reads it. Private to the crate.
+    "engine/extension_scan.rs",
+    "engine/extension_tests.rs",
+    "engine/tests.rs",
     "error.rs",
     // Read-only vetted DuckDB extension metadata and Query.Farm pinned key fingerprints.
     "extension_meta.rs",
@@ -294,6 +351,7 @@ const MODULE_FILES: [&str; 109] = [
     "ingress_meta.rs",
     "inspect.rs",
     "introspect.rs",
+    "introspect/tests.rs",
     "lake/check.rs",
     "lake/commit.rs",
     "lake/descriptor.rs",
@@ -325,6 +383,9 @@ const MODULE_FILES: [&str; 109] = [
     "mcp/finetype.rs",
     "mcp/hero.rs",
     "mcp/mod.rs",
+    // Makes a file new, following no link, for the steps that fetch or extract. Private to
+    // the crate: it exports nothing.
+    "new_file.rs",
     // The end-of-run summary, `arc runs show`, and the signed webhook. Private to the
     // crate: it exports nothing.
     "notify.rs",
@@ -332,6 +393,16 @@ const MODULE_FILES: [&str; 109] = [
     // crate: it exports nothing.
     "object.rs",
     "operator.rs",
+    // `analyse_text`, VADER sentiment and whatlang language detection. Private to the
+    // crate: it exports nothing.
+    "operator/analyse_text.rs",
+    // `archive_create`, over `zip`, `tar` and `flate2`. Private to the crate: it exports
+    // nothing.
+    "operator/archive_create.rs",
+    // `archive_extract`, and the zip half of it. Private to the crate: it exports nothing.
+    "operator/archive_extract.rs",
+    // The tar and gzip half of `archive_extract`. Private to the crate: it exports nothing.
+    "operator/archive_stream.rs",
     // Works out a parameter's `x-at-most` bound on the data a step reads, for the run's
     // refusal and for a description. Private to the crate: it exports nothing.
     "operator/bound.rs",
@@ -341,9 +412,17 @@ const MODULE_FILES: [&str; 109] = [
     // `convert_charset`, character-set transcoding over `encoding_rs`. Private to the
     // crate: it exports nothing.
     "operator/convert_charset.rs",
+    // `datapackage_describe`, over the `finetype` command. Private to the crate: it exports
+    // nothing.
+    "operator/datapackage_describe.rs",
+    // `describe_write`, a table's dictionary and schema and the Protocol's lineage.
+    // Private to the crate: it exports nothing.
+    "operator/describe_write.rs",
     // Holds a describe step's descriptor to the Parquet it describes, as SQL. Private to
     // the crate: it exports nothing.
     "operator/descriptor_check.rs",
+    // `dlt`, over an embedded Python script. Private to the crate: it exports nothing.
+    "operator/dlt.rs",
     // `ducklake_publish`, split out of `operator.rs` because it is a module's worth of
     // code on its own. Private to the crate like every operator: it exports nothing.
     "operator/ducklake_publish.rs",
@@ -353,15 +432,64 @@ const MODULE_FILES: [&str; 109] = [
     // `encrypt_column`, deterministic AES-256-SIV column encryption over `aes-siv`.
     // Private to the crate: it exports nothing.
     "operator/encrypt_column.rs",
+    // `evtx_read`, a Windows event log as a table. Private to the crate: it exports nothing.
+    "operator/evtx_read.rs",
+    // `find_topics`, over an embedded Python script. Private to the crate: it exports
+    // nothing.
+    "operator/find_topics.rs",
+    // `finetype_validate`, and how arc finds FineType's DuckDB extension. Private to the
+    // crate: it exports nothing.
+    "operator/finetype_validate.rs",
+    // `frictionless_validate`, over an embedded Python script. Private to the crate: it
+    // exports nothing.
+    "operator/frictionless_validate.rs",
+    // `google_sheets_write`, over the Sheets API. Private to the crate: it exports nothing.
+    "operator/google_sheets_write.rs",
+    // Request headers a step takes from declared secrets. Private to the crate: it exports
+    // nothing.
+    "operator/headers_env.rs",
+    // `highs`, over an embedded Python script. Private to the crate: it exports nothing.
+    "operator/highs.rs",
+    // `hmmlearn`, over an embedded Python script. Private to the crate: it exports nothing.
+    "operator/hmmlearn.rs",
+    // `html_link_discover`, over ureq. Private to the crate: it exports nothing.
+    "operator/html_link_discover.rs",
+    // `http_fetch`, over ureq. Private to the crate: it exports nothing.
+    "operator/http_fetch.rs",
+    // `image_embed`, image vectors from a CLIP model over `tract`. Private to the crate:
+    // it exports nothing.
+    "operator/image_embed.rs",
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
     // Private to the crate: it exports nothing.
     "operator/lake_descriptor.rs",
+    // `model_store`, a trained model table kept as a folder of files. Private to the
+    // crate: it exports nothing.
+    "operator/model_store.rs",
+    // `opendal_fetch`, over OpenDAL. Private to the crate: it exports nothing.
+    "operator/opendal_fetch.rs",
+    "operator/opendal_list.rs",
+    "operator/opendal_put.rs",
     // `pack_probe`, a test-only operator that requires the packs its `with:` names.
     // Compiled into debug builds only; it exports nothing.
     "operator/pack_probe.rs",
+    // Writes the embedded Python scripts to disk for `uv run`, and checks their paths. Private
+    // to the crate: it exports nothing.
+    "operator/packaged_script.rs",
+    // `parquet_export`, a table or view as a Parquet file. Private to the crate: it exports
+    // nothing.
+    "operator/parquet_export.rs",
     // `parse_international_address`, address parsing over libpostal. Private to the crate:
     // it exports nothing.
     "operator/parse_international_address.rs",
+    // `pdf_read`, a PDF's text and metadata as a table. Private to the crate: it exports
+    // nothing.
+    "operator/pdf_read.rs",
+    // `bun` and `uvr`, which run a script the Protocol carries, and the checks they share
+    // with `uv`. Private to the crate: it exports nothing.
+    "operator/pinned_script.rs",
+    // Runs a child process for the operators that wrap one. Private to the crate: it exports
+    // nothing.
+    "operator/process.rs",
     // `reconcile`, matching against a reconciliation service over ureq. Private to the
     // crate: it exports nothing.
     "operator/reconcile.rs",
@@ -371,9 +499,53 @@ const MODULE_FILES: [&str; 109] = [
     // `run_protocol`, subflow execution step in a file of its own. Private to the crate:
     // it exports nothing.
     "operator/run_protocol.rs",
+    // `splink`, over an embedded Python script. Private to the crate: it exports nothing.
+    "operator/splink.rs",
     // `standardise_contact`, names and phone numbers over `human_name` and `phonenumber`.
     // Private to the crate: it exports nothing.
     "operator/standardise_contact.rs",
+    // `stata_write`, over `polars-readstat-rs`. Private to the crate: it exports nothing.
+    "operator/stata_write.rs",
+    // `statistics_read`, a SAS, SPSS or Stata file as a table. Private to the crate: it
+    // exports nothing.
+    "operator/statistics_read.rs",
+    // `statsforecast`, over an embedded Python script. Private to the crate: it exports
+    // nothing.
+    "operator/statsforecast.rs",
+    "operator/store.rs",
+    // `surprise`, over an embedded Python script. Private to the crate: it exports nothing.
+    "operator/surprise.rs",
+    // The rows of a table as the values `stata_write` and `google_sheets_write` can hold.
+    // Private to the crate: it exports nothing.
+    "operator/table_cells.rs",
+    // Loads the rows of a file-reading operator into tables in one transaction. Private to
+    // the crate: it exports nothing.
+    "operator/table_load.rs",
+    "operator/tests.rs",
+    "operator/tests/datapackage_describe.rs",
+    "operator/tests/fetch_cache.rs",
+    "operator/tests/finetype_validate.rs",
+    "operator/tests/packaged_scripts.rs",
+    "operator/tests/parquet_export.rs",
+    "operator/tests/processes.rs",
+    "operator/tests/step_secrets.rs",
+    "operator/tests/transport.rs",
+    "operator/tests/umap_project.rs",
+    "operator/tests/uv_scripts.rs",
+    // `umap_project`, over an embedded Python script. Private to the crate: it exports
+    // nothing.
+    "operator/umap_project.rs",
+    // `uv`, which runs a Python script the Protocol carries. Private to the crate: it exports
+    // nothing.
+    "operator/uv.rs",
+    // Unit tests of the operators' `with:` schemas. Compiled only for tests; it exports
+    // nothing.
+    "operator/with_schema_tests.rs",
+    // `ydf`, over an embedded Python script. Private to the crate: it exports nothing.
+    "operator/ydf.rs",
+    // `ydf_apply`, scoring with a forest `ydf` saved. Private to the crate: it exports
+    // nothing.
+    "operator/ydf_apply.rs",
     "owned_folder.rs",
     "precondition.rs",
     "protocol_files.rs",
@@ -393,11 +565,35 @@ const MODULE_FILES: [&str; 109] = [
     "protocol_tree.rs",
     "record.rs",
     "record/acquire_ddl_ops.rs",
+    "record/arguments.rs",
+    "record/column_ops.rs",
+    "record/database_ops.rs",
     "record/extension_ops.rs",
+    "record/format_ops.rs",
+    "record/join_ops.rs",
+    "record/ml_ops.rs",
     "record/model_ops.rs",
+    "record/reader_ops.rs",
+    "record/row_ops.rs",
     "record/simulate_ops.rs",
     "record/sink_ops.rs",
+    "record/spatial_ops.rs",
     "record/table_ops.rs",
+    "record/tests.rs",
+    "record/tests/arguments.rs",
+    "record/tests/basic_operations.rs",
+    "record/tests/catalogue.rs",
+    "record/tests/column_operations.rs",
+    "record/tests/extensions.rs",
+    "record/tests/operator_steps.rs",
+    "record/tests/recording.rs",
+    "record/tests/recording_operations.rs",
+    "record/tests/rewriting.rs",
+    "record/tests/row_operations.rs",
+    "record/tests/sinks.rs",
+    "record/tests/step_details.rs",
+    "record/tests/table_operations.rs",
+    "record/text_ops.rs",
     "registry/cache.rs",
     "registry/index.rs",
     "registry/mod.rs",
@@ -414,12 +610,38 @@ const MODULE_FILES: [&str; 109] = [
     // Validator, offline RunSummary, and resolver for Protocol-bound Markdown reports.
     "report_resolve.rs",
     "runner.rs",
+    "runner/run_log.rs",
+    "runner/run_log_upload_tests.rs",
+    "runner/staleness.rs",
+    // Runs or skips one step of a Protocol; private to the crate.
+    "runner/step_run.rs",
+    "runner/tests.rs",
+    "runner/tests/captures.rs",
+    "runner/tests/child_runs.rs",
+    "runner/tests/connections.rs",
+    "runner/tests/directory_assets.rs",
+    "runner/tests/engine_version.rs",
+    "runner/tests/glob_patterns.rs",
+    "runner/tests/hooks.rs",
+    "runner/tests/loaded_extensions.rs",
+    "runner/tests/outputs.rs",
+    "runner/tests/parameters.rs",
+    "runner/tests/preconditions.rs",
+    "runner/tests/preflight.rs",
+    "runner/tests/retries.rs",
+    "runner/tests/run_log.rs",
+    "runner/tests/run_secrets.rs",
+    "runner/tests/staleness.rs",
+    "runner/tests/step_kinds.rs",
+    "runner/tests/steps.rs",
+    "runner/tests/upstream.rs",
     // The in-memory DuckDB the DuckLake code opens, with scan read-ahead off.
     // Private to the crate.
     "scratch_duckdb.rs",
     // Local secrets management: service secret declarations, discovery, and DuckDB
     // CREATE TEMP SECRET prelude builder. Private runtime helpers stay pub(crate).
     "secrets.rs",
+    "sftp.rs",
     // The shell every `command:` runs on (brush, pinned) and `arc shell`. Private to
     // the crate.
     "shell.rs",
@@ -468,7 +690,32 @@ const MODULE_FILES: [&str; 109] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 109] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 130] = [
+    (
+        "block.rs",
+        "ForEach",
+        &["Debug", "Clone", "Serialize", "Deserialize"],
+    ),
+    (
+        "block.rs",
+        "NotFound",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
+    ),
+    (
+        "block.rs",
+        "Wait",
+        &["Debug", "Clone", "Serialize", "Deserialize"],
+    ),
+    (
+        "block.rs",
+        "WaitFor",
+        &["Debug", "Clone", "Serialize", "Deserialize"],
+    ),
+    (
+        "block.rs",
+        "JsonMatch",
+        &["Debug", "Clone", "Serialize", "Deserialize"],
+    ),
     (
         "words.rs",
         "Alias",
@@ -775,6 +1022,164 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 109] = [
         "ConnectionPrelude",
         &["Clone", "PartialEq", "Eq"],
     ),
+    // What `arc database` answers with. Each is a value that crosses a process boundary
+    // as JSON, so each is serde both ways; the ones holding a share or a count as a
+    // float are not `Eq`.
+    (
+        "database/types.rs",
+        "TableRef",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Hash",
+            "PartialOrd",
+            "Ord",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "TableEntry",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "TableKind",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "TableDescription",
+        &["Debug", "Clone", "PartialEq", "Serialize", "Deserialize"],
+    ),
+    (
+        "database/types.rs",
+        "ColumnEntry",
+        &["Debug", "Clone", "PartialEq", "Serialize", "Deserialize"],
+    ),
+    (
+        "database/types.rs",
+        "ColumnStats",
+        &["Debug", "Clone", "PartialEq", "Serialize", "Deserialize"],
+    ),
+    (
+        "database/types.rs",
+        "ForeignKey",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "Sample",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "SampleFile",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "Limit",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "QueryIn",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "Limits",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "DatabaseError",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "database/types.rs",
+        "DatabaseErrorCode",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
     // The edit values are plain data — comparable and cloneable so a caller can
     // build, inspect and log a proposed edit. Deliberately NOT serde types: an
     // edit travels inside a process, not over a wire, and keeping serde off the
@@ -937,6 +1342,11 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 109] = [
         "protocol_reading.rs",
         "CheckWithResult",
         &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "StatementForm",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq", "Serialize"],
     ),
     (
         "protocol_reading.rs",
@@ -1170,6 +1580,11 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 109] = [
         "secrets.rs",
         "SecretPrelude",
         &["Debug", "Clone", "Default", "PartialEq", "Eq"],
+    ),
+    (
+        "error.rs",
+        "Answer",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
     ),
     ("error.rs", "Error", &["Debug", "thiserror::Error"]),
     (
@@ -1764,15 +2179,30 @@ fn cargo_toml_gates_the_binary_entry_point() {
     );
     assert!(
         manifest.contains(
-            "\ncli = [\"dep:clap\", \"http-fetch\", \"dep:brush-core\", \
-             \"dep:brush-builtins\", \"dep:tokio\"]"
+            "\ncli = [\"dep:clap\", \"http-fetch\", \"file-readers\", \"file-writers\", \
+             \"image-embed\", \"dep:brush-core\", \"dep:brush-builtins\", \"dep:tokio\"]"
         ),
         "the `cli` feature must be declared and own `clap`; it also pulls in \
-         `http-fetch` so the CLI-driven engine always ships the ingress operators, and \
-         the shell `arc shell` runs a command line on. With the feature off, neither \
-         the argv parser, nor ureq, nor the shell and its runtime is in a library \
+         `http-fetch`, `file-readers`, `file-writers` and `image-embed` so the CLI-driven engine always \
+         ships the ingress, file-reading, file-writing and image operators, and the shell `arc \
+         shell` runs a command line on. With the feature off, neither the argv parser, nor \
+         ureq, nor the file parsers, nor the image model, nor the shell and its runtime is in a library \
          consumer's dependency graph"
     );
+    let readers = ["polars-readstat-rs", "polars-core", "pdf-extract", "evtx"];
+    let owned = readers.map(|name| format!("\"dep:{name}\"")).join(", ");
+    assert!(
+        manifest.contains(&format!("\nfile-readers = [{owned}]")),
+        "`file-readers` must own the parsers of `statistics_read`, `pdf_read` and `evtx_read`"
+    );
+    for name in readers {
+        assert!(
+            manifest.lines().any(|line| {
+                line.starts_with(&format!("{name} = {{")) && line.contains("optional = true")
+            }),
+            "`{name}` must be optional, or turning `file-readers` off still builds it"
+        );
+    }
     assert!(
         manifest.contains("clap = { version = \"4\", features = [\"derive\"], optional = true }"),
         "`clap` must be optional, or turning `cli` off still builds it"
@@ -1780,19 +2210,47 @@ fn cargo_toml_gates_the_binary_entry_point() {
     // The ureq-backed HTTP ingress path (`http_fetch` + `html_link_discover` operators
     // and the `fresh` precondition's HEAD probe) is gated so a no-CLI consumer drops
     // ureq and, as its sole runtime consumer, the whole rustls/ring TLS stack. See
-    // src/operator.rs (http_fetch) for the reachability rationale.
+    // src/operator/http_fetch.rs for the reachability rationale.
     assert!(
-        manifest.contains("\nhttp-fetch = [\"dep:ureq\", \"dep:rusty-s3\"]"),
+        manifest.contains("\nhttp-fetch = [\"dep:ureq\", \"dep:rusty-s3\", \"dep:ring\"]"),
         "`http-fetch` must be declared and own `ureq`, so turning it off (which \
          `default-features = false` does) drops the HTTP client and its TLS stack. \
-         It also owns `rusty-s3`, the request signer the lake publish object store uses"
+         It also owns `rusty-s3`, the request signer the lake publish object store uses, \
+         and `ring`, which signs a Google service account's request for a token"
     );
+    assert!(
+        manifest.contains("\nfile-writers = [\"dep:polars-readstat-rs\", \"dep:polars-core\"]"),
+        "`file-writers` must own the data-frame crates `stata_write` runs on, so a \
+         library consumer does not build them"
+    );
+    for owned in ["ring", "polars-readstat-rs", "polars-core"] {
+        let line = manifest
+            .lines()
+            .find(|line| line.starts_with(&format!("{owned} = ")))
+            .unwrap_or_else(|| panic!("Cargo.toml has no `{owned}`"));
+        assert!(line.contains("optional = true"), "{line}");
+    }
     assert!(
         manifest.contains(
             "ureq = { version = \"2\", default-features = false, features = [\"tls\"], optional = true }"
         ),
         "`ureq` must be optional, or turning `http-fetch` off still builds it"
     );
+    // `image_embed`'s model runtime and image decoders, which a library consumer that
+    // only reads specs has no use for.
+    assert!(
+        manifest.contains("\nimage-embed = [\"dep:tract-onnx\", \"dep:image\"]"),
+        "`image-embed` must own `tract-onnx` and `image`, so turning it off drops both"
+    );
+    for dependency in ["tract-onnx", "image"] {
+        assert!(
+            manifest
+                .lines()
+                .any(|line| line.starts_with(&format!("{dependency} = {{"))
+                    && line.contains("optional = true")),
+            "`{dependency}` must be optional, or turning `image-embed` off still builds it"
+        );
+    }
     // `url` parses `ducklake_write`'s `public_base` when a manifest loads, which every
     // build does: it is pure Rust and carries no TLS, so it is not gated.
     assert!(
@@ -1810,7 +2268,9 @@ fn cargo_toml_gates_the_binary_entry_point() {
          `arc`; renaming either breaks every consumer's import or every user's command"
     );
     assert!(
-        manifest.contains("required-features = [\"cli\"]"),
+        manifest.contains(
+            "[[bin]]\nname = \"arc\"\npath = \"src/main.rs\"\nrequired-features = [\"cli\"]\n"
+        ),
         "the `arc` binary must require `cli`, so `--no-default-features` builds the \
          library alone instead of failing on a missing `cli_main`"
     );
@@ -1962,8 +2422,26 @@ fn exported_modules_declare_only_contracted_items() {
             // Where the Protocol's database is, so an application that opens one
             // asks arc rather than spelling the rule a second time.
             "db_path",
+            // The Protocol's steps. `steps:` may hold a block, so the list is read through
+            // a method that says which steps are meant: the entries as written, each step
+            // that runs something, or both in run order; and a block is found by itself
+            // or by a step it holds.
+            "top_level_steps",
+            "top_level_steps_mut",
+            "leaves",
+            "in_run_order",
+            "blocks",
+            "block_of",
+            "is_block",
         ]),
         "a `pub` item in `manifest.rs` is public API once its type is re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
+
+    assert_eq!(
+        pub_items(&src("block.rs")),
+        frozen(&["ForEach", "NotFound", "Wait", "WaitFor", "JsonMatch"]),
+        "a `pub` item in `block.rs` is public API once its types are re-exported; \
          use `pub(crate)` unless you mean to promise it"
     );
 
@@ -2004,6 +2482,32 @@ fn exported_modules_declare_only_contracted_items() {
     );
 
     assert_eq!(
+        pub_items(&src("database/types.rs")),
+        frozen(&[
+            // Re-exported types.
+            "TableRef",
+            "TableEntry",
+            "TableKind",
+            "TableDescription",
+            "ColumnEntry",
+            "ColumnStats",
+            "ForeignKey",
+            "Sample",
+            "SampleFile",
+            "Limit",
+            "Limits",
+            "QueryIn",
+            "DatabaseError",
+            "DatabaseErrorCode",
+            // A table's name from its two parts, and an error's code as it is written.
+            "new",
+            "as_str",
+        ]),
+        "a `pub` item in `database/types.rs` is public API once its types are \
+         re-exported; use `pub(crate)` unless you mean to promise it"
+    );
+
+    assert_eq!(
         pub_items(&src("precondition.rs")),
         frozen(&[
             "Precondition",
@@ -2019,8 +2523,8 @@ fn exported_modules_declare_only_contracted_items() {
 
     assert_eq!(
         pub_items(&src("error.rs")),
-        frozen(&["Error", "Result"]),
-        "`error.rs` contributes exactly the error type and its alias"
+        frozen(&["Answer", "Error", "Result"]),
+        "`error.rs` contributes exactly the error type, the answer it carries and its alias"
     );
 
     assert_eq!(
@@ -2191,6 +2695,7 @@ fn exported_modules_declare_only_contracted_items() {
         frozen(&[
             "ReadOptions",
             "read_protocol",
+            "read_sql_statements",
             "ProtocolReading",
             "StepReading",
             "StepKind",
@@ -2204,7 +2709,9 @@ fn exported_modules_declare_only_contracted_items() {
             "CheckWithResult",
             "check_operator_with",
             "operator_catalog_names",
+            "operator_preview_sql",
             "default_stage_for_operator",
+            "StatementForm",
             "StatementReading",
             "Declared",
             "AssetReading",
@@ -2317,8 +2824,10 @@ fn exported_modules_declare_only_contracted_items() {
 fn the_schema_types_derive_exactly_what_is_recorded() {
     for owner in [
         "manifest.rs",
+        "block.rs",
         "connection.rs",
         "connection/prelude.rs",
+        "database/types.rs",
         "precondition.rs",
         "edit.rs",
         "record.rs",

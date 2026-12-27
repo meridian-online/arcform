@@ -2,7 +2,8 @@
 //!
 //! Runs the real `arc` binary on Protocols with no script step: an `archive_extract@1`
 //! step extracts the member and writes its zip-recorded local date, and a `sql:` step
-//! reads both the extracted file and the dates JSON directly through DuckDB.
+//! reads both the extracted file and the dates JSON directly through DuckDB. The last
+//! section extracts tar and gzip archives.
 
 use std::io::{Cursor, Write};
 use std::path::Path;
@@ -482,4 +483,151 @@ fn remove_stale_does_not_follow_a_symbolic_link() {
     run_ok(dir.path());
     assert_eq!(tree(&dest), ["a.csv", "elsewhere"]);
     assert_eq!(tree(outside.path()), ["mine.csv"]);
+}
+
+// ---------------------------------------------------------------- tar and gzip
+
+/// A Protocol with one `archive_extract` step on `archive`, whose bytes are `bytes`.
+fn make_stream_protocol(archive: &str, bytes: &[u8], with: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("raw")).unwrap();
+    std::fs::write(dir.path().join("raw").join(archive), bytes).unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        format!(
+            "name: unpack\nengine: duckdb\nsteps:\n  - name: unpack\n    op: archive_extract@1\n    \
+             with: {{ archive: raw/{archive}, dest: out/, {with} }}\n"
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+fn reader_fixture(name: &str) -> Vec<u8> {
+    std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/readers")
+            .join(name),
+    )
+    .unwrap()
+}
+
+/// A tar holding `entries`, each name written as given, `..` and all.
+fn build_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    for (name, bytes) in entries {
+        let mut header = tar::Header::new_ustar();
+        header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_mtime(1_767_225_600);
+        header.set_cksum();
+        tar.append(&header, *bytes).unwrap();
+    }
+    tar.into_inner().unwrap()
+}
+
+#[test]
+fn a_tar_and_a_gzipped_tar_give_their_matching_files_and_dates() {
+    // The name does not say how the archive is packed: its content does.
+    for (fixture, name) in [
+        ("sites.tar", "sites.tar"),
+        ("sites.tar.gz", "sites.tar.gz"),
+        ("sites.tar.gz", "download"),
+    ] {
+        let dir = make_stream_protocol(
+            name,
+            &reader_fixture(fixture),
+            "pattern: '\\.csv$', dates: dates.json",
+        );
+        run_ok(dir.path());
+        // The link named `.csv` has no content of its own and is passed over.
+        assert_eq!(
+            tree(&dir.path().join("out")),
+            ["sites", "sites/hobart.csv", "sites/perth.csv"],
+            "{name}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out/sites/perth.csv")).unwrap(),
+            "site,n\nPerth,5\n"
+        );
+        let dates: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("dates.json")).unwrap()).unwrap();
+        // The last second of the day in UTC, which is the next day in Sydney.
+        assert_eq!(
+            dates,
+            serde_json::json!([
+                {"member": "sites/hobart.csv", "date": "2026-01-03"},
+                {"member": "sites/perth.csv", "date": "2026-01-03"},
+            ])
+        );
+    }
+}
+
+#[test]
+fn a_gzipped_file_gives_the_archives_name_without_gz() {
+    let dir = make_stream_protocol(
+        "access.log.gz",
+        &reader_fixture("access.log.gz"),
+        "members: [access.log]",
+    );
+    run_ok(dir.path());
+    assert_eq!(tree(&dir.path().join("out")), ["access.log"]);
+    assert_eq!(
+        std::fs::read(dir.path().join("out/access.log")).unwrap(),
+        reader_fixture("access.log")
+    );
+}
+
+#[test]
+fn remove_stale_clears_what_an_earlier_tar_left() {
+    let with = "pattern: '\\.csv$', remove_stale: true";
+    let dir = make_stream_protocol(
+        "s.tar",
+        &build_tar(&[("a.csv", b"1"), ("b.csv", b"2")]),
+        with,
+    );
+    run_ok(dir.path());
+    std::fs::write(dir.path().join("raw/s.tar"), build_tar(&[("b.csv", b"3")])).unwrap();
+    run_ok(dir.path());
+    assert_eq!(tree(&dir.path().join("out")), ["b.csv"]);
+}
+
+#[test]
+fn a_tar_that_cannot_be_extracted_as_asked_writes_nothing() {
+    let mut cut = reader_fixture("sites.tar.gz");
+    cut.truncate(cut.len() - 6);
+    for (case, bytes, with, why) in [
+        (
+            "a member outside dest",
+            build_tar(&[("ok.csv", b"1"), ("../evil.csv", b"2")]),
+            "pattern: csv",
+            "unsafe member path '../evil.csv'",
+        ),
+        (
+            "an absolute member",
+            build_tar(&[("/tmp/evil.csv", b"2")]),
+            "pattern: csv",
+            "unsafe member path",
+        ),
+        (
+            "a member twice",
+            build_tar(&[("a.csv", b"1"), ("a.csv", b"2")]),
+            "pattern: csv",
+            "holds 2 members named 'a.csv'",
+        ),
+        (
+            "a member that is not there",
+            build_tar(&[("a.csv", b"1")]),
+            "members: [b.csv]",
+            "holds 0 members named 'b.csv'",
+        ),
+        ("a cut-off archive", cut, "pattern: csv", "archive_extract"),
+    ] {
+        let dir = make_stream_protocol("s.tar", &bytes, with);
+        let said = run_refused(dir.path());
+        assert!(said.contains(why), "{case}: {said}");
+        assert!(!dir.path().join("out").exists(), "{case}");
+        assert!(!dir.path().join("evil.csv").exists(), "{case}");
+    }
 }

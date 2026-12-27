@@ -313,6 +313,110 @@ fn reconcile_sends_a_busy_batch_again_and_keeps_the_last_tables_when_the_service
     assert_eq!(rows(dir.path(), "SELECT count(*) FROM found"), ["6"]);
 }
 
+/// A step's `timeout_sec` ends it under the name the Protocol gives it, which is also the
+/// one a failure hook is told, and leaves the last run's tables as they were.
+#[test]
+fn reconcile_out_of_time_names_its_step_and_keeps_the_last_table() {
+    // The first run is answered; the second is told to wait longer than the step has.
+    let service = Service::start(|n, queries| match n {
+        0 => (200, vec![], known(queries)),
+        _ => (429, vec![("Retry-After", "60".into())], json!({})),
+    });
+    let dir = protocol(BANKS, &service.step(""));
+    runs(dir.path(), &["run"], &[]);
+    let matched = "SELECT count(*) FILTER (match_status = 'matched') FROM matched";
+    assert_eq!(rows(dir.path(), matched), ["3"]);
+
+    times_out(dir.path(), "match", "threshold: 90", "threshold: 10");
+    assert_eq!(service.asked.lock().unwrap().len(), 2);
+    assert_eq!(rows(dir.path(), matched), ["3"]);
+}
+
+/// The last attempt a busy service is given ends at the step's limit too: that is a timeout,
+/// not a service that failed four times.
+#[test]
+fn reconcile_out_of_time_on_its_last_attempt_is_a_timeout() {
+    let service = Service::start(|n, queries| match n {
+        0 => (200, vec![], known(queries)),
+        1..=3 => (503, vec![("Retry-After", "0".into())], json!({})),
+        _ => {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            (503, vec![], json!({}))
+        }
+    });
+    let dir = protocol(BANKS, &service.step(""));
+    runs(dir.path(), &["run"], &[]);
+    times_out(dir.path(), "match", "threshold: 90", "threshold: 10");
+    assert_eq!(service.asked.lock().unwrap().len(), 4);
+}
+
+/// Connecting counts towards the step's limit. 192.0.2.1 is set aside for documentation, so
+/// nothing answers there. A network that says so at once times out waiting to ask again.
+#[test]
+fn reconcile_out_of_time_while_connecting_is_a_timeout() {
+    let service = Service::start(|_, queries| (200, vec![], known(queries)));
+    let dir = protocol(BANKS, &service.step(""));
+    runs(dir.path(), &["run"], &[]);
+    let started = std::time::Instant::now();
+    times_out(dir.path(), "match", &service.url, "http://192.0.2.1/");
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(20), "took {took:?}");
+    let matched = "SELECT count(*) FILTER (match_status = 'matched') FROM matched";
+    assert_eq!(rows(dir.path(), matched), ["3"]);
+}
+
+/// Run the Protocol again with `from` changed to `to`, one second for its last step and a
+/// failure hook, and check that `step` is reported as out of time everywhere.
+fn times_out(dir: &Path, step: &str, from: &str, to: &str) {
+    let spec = dir.join("arcform.yaml");
+    let changed = std::fs::read_to_string(&spec).unwrap().replace(from, to);
+    std::fs::write(
+        &spec,
+        format!(
+            "{changed}    timeout_sec: 1\nhooks:\n  on_failure:\n    \
+             name: tell\n    command: echo \"$ARC_FAILED_STEP\" > failed.txt\n"
+        ),
+    )
+    .unwrap();
+    let out = arc(dir, &["run"], &[]);
+    assert!(!out.status.success(), "{}", said(&out));
+    assert!(
+        said(&out).contains(&format!("step '{step}' timed out")),
+        "{}",
+        said(&out)
+    );
+    let failed = std::fs::read_to_string(dir.join("failed.txt")).unwrap();
+    assert_eq!(failed.trim(), step);
+}
+
+#[test]
+fn reconcile_sees_a_tie_when_it_keeps_one_candidate() {
+    // As a real service does, give no more candidates than each query asks for.
+    let service = Service::start(|_, queries| {
+        let mut reply = known(queries);
+        for (key, query) in queries.as_object().unwrap() {
+            let limit = query["limit"].as_u64().unwrap() as usize;
+            let result = reply[key]["result"].as_array_mut().unwrap();
+            result.truncate(limit);
+        }
+        (200, vec![], reply)
+    });
+    let seed = "CREATE OR REPLACE TABLE banks AS SELECT 'First Bank' AS bank;";
+    let dir = protocol(
+        seed,
+        &service.step("      candidates: found\n      limit: 1\n"),
+    );
+    runs(dir.path(), &["run"], &[]);
+    assert_eq!(
+        rows(dir.path(), "SELECT match_status, match_id FROM matched"),
+        ["review|Q4"]
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT rank, id, name FROM found"),
+        ["1|Q4|First Bank"]
+    );
+}
+
 #[test]
 fn reconcile_refuses_a_redirect_and_sends_nothing_to_where_it_points() {
     let elsewhere = Service::start(|_, queries| (200, vec![], known(queries)));
@@ -359,6 +463,28 @@ fn reconcile_says_which_column_it_could_not_read_and_asks_the_service_nothing() 
     assert!(service.asked.lock().unwrap().is_empty());
 }
 
+/// A step that cannot write its table says which operator failed, and which table.
+#[test]
+fn a_step_that_cannot_write_its_table_names_its_operator() {
+    let service = Service::start(|_, queries| (200, vec![], known(queries)));
+    let seed = format!("{BANKS}\nCREATE OR REPLACE VIEW matched AS SELECT 1 AS id;");
+    let standardise = "  - name: names\n    op: standardise_contact@1\n    with:\n      \
+                       input: banks\n      output: matched\n      name_column: bank\n";
+    for (operator, step) in [
+        ("reconcile", service.step("")),
+        ("standardise_contact", standardise.to_string()),
+    ] {
+        let dir = protocol(&seed, &step);
+        let out = arc(dir.path(), &["run"], &[]);
+        assert!(!out.status.success());
+        assert!(
+            said(&out).contains(&format!("{operator}: write output table 'matched'")),
+            "{}",
+            said(&out)
+        );
+    }
+}
+
 /// `arc test` loads the matches and the candidates from files, and asks no service.
 #[test]
 fn a_protocol_that_matches_names_is_tested_from_fixtures_without_its_service() {
@@ -398,10 +524,10 @@ fn a_protocol_that_matches_names_is_tested_from_fixtures_without_its_service() {
 }
 
 /// Reads addresses from ten countries with libpostal's own model, which the test installs
-/// from its release (753 MB) into `ARCFORM_ASSETS_DIR`, or this machine's store.
+/// from its release (763 MB) into `ARCFORM_ASSETS_DIR`, or this machine's store.
 #[cfg(feature = "libpostal")]
 #[test]
-#[ignore = "downloads libpostal's 753 MB model; ci.yml's libpostal job runs it"]
+#[ignore = "downloads libpostal's 763 MB model; ci.yml's libpostal job runs it"]
 fn parse_international_address_reads_addresses_from_several_countries() {
     let dir = protocol(
         "CREATE OR REPLACE TABLE places AS SELECT * FROM (VALUES
@@ -450,6 +576,28 @@ fn parse_international_address_reads_addresses_from_several_countries() {
         ),
         ["pyrmont|nsw"]
     );
+}
+
+/// A table too large for the step's `timeout_sec` stops it part way through the rows.
+#[cfg(feature = "libpostal")]
+#[test]
+#[ignore = "downloads libpostal's 753 MB model; ci.yml's libpostal job runs it"]
+fn parse_international_address_out_of_time_names_its_step_and_keeps_the_last_table() {
+    let dir = protocol(
+        "CREATE OR REPLACE TABLE few AS SELECT '10 Bayfront Avenue, Singapore' AS address;
+         CREATE OR REPLACE TABLE many AS
+           SELECT i || ' Pirrama Road, Pyrmont NSW 2009, Australia' AS address
+           FROM range(1000000) t(i);",
+        "  - name: split_places\n    op: parse_international_address@1\n    with:\n      \
+         input: few\n      output: split\n      column: address\n",
+    );
+    runs(dir.path(), &["assets", "pull", "libpostal"], &[]);
+    runs(dir.path(), &["run"], &[]);
+    let kept = "SELECT address_road FROM split";
+    assert_eq!(rows(dir.path(), kept), ["bayfront avenue"]);
+
+    times_out(dir.path(), "split_places", "input: few", "input: many");
+    assert_eq!(rows(dir.path(), kept), ["bayfront avenue"]);
 }
 
 /// The operator is listed, checked and described in every build, and a build without

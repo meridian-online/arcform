@@ -546,32 +546,44 @@ impl<'a> Watch<'a> {
     }
 }
 
-/// Publish `tables` into the lake in `store` as one snapshot (`secret_sql` lets
-/// DuckDB reach `lake.write_path`, and never appears in an error), then upload each
-/// readable copy (`file`, `key`) and extra file, retrying the whole sequence when
-/// another publish wins the catalogue write, up to `max_attempts` times.
+/// What one publish puts in the lake, and how.
+pub struct PublishRequest<'a> {
+    pub lake: &'a Lake,
+    /// Lets DuckDB reach `lake.write_path`; it never appears in an error.
+    pub secret_sql: Option<&'a str>,
+    /// The folder the publish works in, made if it is missing.
+    pub work: &'a Path,
+    pub tables: &'a [TableInput],
+    /// Each readable copy's file and the key it is uploaded to.
+    pub readable: &'a [(PathBuf, String)],
+    pub extra: &'a [ExtraFile],
+    pub commit_info: &'a serde_json::Value,
+    /// How many times the whole sequence is tried when another publish wins the
+    /// catalogue write.
+    pub max_attempts: u32,
+}
+
+/// Publish the request's tables into the lake in `store` as one snapshot, then upload
+/// each readable copy and extra file, retrying the whole sequence when another publish
+/// wins the catalogue write, up to `max_attempts` times.
 ///
 /// A readable copy belongs to the table whose `parquet` is its file; one that
 /// matches no table, like an extra file, belongs to every table in the step. Either
 /// is skipped, and named in `superseded`, when a snapshot newer than this publish's
 /// changed a table it belongs to.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the publish signature the step calls"
-)]
-pub fn publish(
+pub fn publish(store: &dyn ObjectStore, request: &PublishRequest<'_>) -> Result<Published> {
+    publish_with_landing(store, request, &mut |_| {})
+}
+
+/// [`publish`], calling `on_landed` with the commit's outcome as soon as the
+/// catalogue holds it, before the uploads after it: whatever fails later, the
+/// snapshot is in the lake, and the caller may owe something it names.
+pub fn publish_with_landing(
     store: &dyn ObjectStore,
-    lake: &Lake,
-    secret_sql: Option<&str>,
-    work: &Path,
-    tables: &[TableInput],
-    readable: &[(PathBuf, String)],
-    extra: &[ExtraFile],
-    commit_info: &serde_json::Value,
-    max_attempts: u32,
+    request: &PublishRequest<'_>,
+    on_landed: &mut dyn FnMut(&CommitOutcome),
 ) -> Result<Published> {
-    publish_with_landing(
-        store,
+    let PublishRequest {
         lake,
         secret_sql,
         work,
@@ -580,29 +592,7 @@ pub fn publish(
         extra,
         commit_info,
         max_attempts,
-        &mut |_| {},
-    )
-}
-
-/// [`publish`], calling `on_landed` with the commit's outcome as soon as the
-/// catalogue holds it, before the uploads after it: whatever fails later, the
-/// snapshot is in the lake, and the caller may owe something it names.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the publish signature the step calls"
-)]
-pub fn publish_with_landing(
-    store: &dyn ObjectStore,
-    lake: &Lake,
-    secret_sql: Option<&str>,
-    work: &Path,
-    tables: &[TableInput],
-    readable: &[(PathBuf, String)],
-    extra: &[ExtraFile],
-    commit_info: &serde_json::Value,
-    max_attempts: u32,
-    on_landed: &mut dyn FnMut(&CommitOutcome),
-) -> Result<Published> {
+    } = *request;
     fs::create_dir_all(work).map_err(io_failed(work))?;
     // Every file to upload is expanded and read before the catalogue is touched, so
     // a missing source refuses the publish with nothing written.
@@ -801,14 +791,16 @@ mod tests {
         ) -> crate::error::Result<Published> {
             publish(
                 store,
-                &self.lake,
-                None,
-                &self.work(),
-                tables,
-                readable,
-                extra,
-                &json!({"run": "test"}),
-                3,
+                &PublishRequest {
+                    lake: &self.lake,
+                    secret_sql: None,
+                    work: &self.work(),
+                    tables,
+                    readable,
+                    extra,
+                    commit_info: &json!({"run": "test"}),
+                    max_attempts: 3,
+                },
             )
         }
 

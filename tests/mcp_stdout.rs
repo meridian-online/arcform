@@ -16,7 +16,7 @@
 #![cfg(feature = "mcp")]
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::path::Path;
 

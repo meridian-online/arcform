@@ -1,7 +1,7 @@
 #!/bin/sh
 # Start or stop the services tests/live_services.rs talks to, in Docker: PostgreSQL, MySQL,
-# MongoDB, an S3-compatible store, FTP and SFTP servers, and an HTTP server that echoes
-# each request. Their addresses, passwords and pinned images are in
+# MongoDB, an S3-compatible store, an Azure Blob emulator, HDFS, FTP and SFTP servers, and
+# an HTTP server that echoes each request. Their addresses, passwords and pinned images are in
 # tests/services/services.env.
 #
 #   scripts/test-services.sh up      start those not already running, and wait for each
@@ -16,12 +16,13 @@ services="$root/tests/services"
 # shellcheck source=tests/services/services.env
 . "$services/services.env"
 
-names="postgres mysql mongodb s3 ftp sftp http"
+names="postgres mysql mongodb s3 azure hdfs ftp sftp http"
 files_image=arc-test-files
-# How long a service has to answer, counted from when its container starts.
-wait_seconds=120
+# How long a service has to answer, counted from when its container starts. HDFS is the
+# slowest: a Mac runs its image emulated.
+wait_seconds=240
 # What a container was started from; one carrying another value is replaced.
-config=$(cat "$0" "$services/services.env" "$services/files/"* | cksum | tr ' ' '-')
+config=$(cat "$0" "$services/services.env" "$services/files/"* "$services/hdfs/"* | cksum | tr ' ' '-')
 
 # run <name> <host port>:<container port> <docker run arguments...>
 run() {
@@ -57,6 +58,16 @@ start() {
       run s3 "$ARC_TEST_S3_PORT:7070" \
         --env ROOT_ACCESS_KEY="$ARC_TEST_USER" --env ROOT_SECRET_KEY="$ARC_TEST_PASSWORD" \
         --volume /data "$ARC_TEST_S3_IMAGE" posix /data ;;
+    azure)
+      run azure "$ARC_TEST_AZURE_PORT:10000" \
+        --env AZURITE_ACCOUNTS="$ARC_TEST_USER:$ARC_TEST_AZURE_KEY" "$ARC_TEST_AZURE_IMAGE" \
+        azurite-blob --blobHost 0.0.0.0 --inMemoryPersistence --skipApiVersionCheck ;;
+    hdfs)
+      run hdfs "$ARC_TEST_HDFS_PORT:9870" --platform linux/amd64 \
+        --publish "$ARC_TEST_HOST:$ARC_TEST_HDFS_DATA_PORT:$ARC_TEST_HDFS_DATA_PORT" \
+        --env HADOOP_USER_NAME="$ARC_TEST_USER" --env HDFS_ADDRESS="$ARC_TEST_HOST" \
+        --env HDFS_DATA_PORT="$ARC_TEST_HDFS_DATA_PORT" \
+        --entrypoint /bin/bash "$ARC_TEST_HDFS_IMAGE" -c "$(cat "$services/hdfs/start.sh")" ;;
     ftp)
       run ftp "$ARC_TEST_FTP_PORT:21" \
         --publish "$ARC_TEST_HOST:$ARC_TEST_FTP_PASSIVE_FIRST-$ARC_TEST_FTP_PASSIVE_LAST:$ARC_TEST_FTP_PASSIVE_FIRST-$ARC_TEST_FTP_PASSIVE_LAST" \
@@ -91,6 +102,25 @@ ready() {
       # A folder under the store's root is a bucket.
       docker exec arc-test-s3 mkdir -p "/data/$ARC_TEST_S3_BUCKET" &&
         curl --silent --max-time 5 --output /dev/null "http://$ARC_TEST_HOST:$ARC_TEST_S3_PORT/" ;;
+    azure)
+      # The container the tests write in: made (201), or there already (409).
+      docker exec --env ACCOUNT="$ARC_TEST_USER" --env KEY="$ARC_TEST_AZURE_KEY" \
+        --env CONTAINER="$ARC_TEST_AZURE_CONTAINER" arc-test-azure node -e '
+          const { ACCOUNT, KEY, CONTAINER } = process.env;
+          const headers = { "x-ms-date": new Date().toUTCString(), "x-ms-version": "2021-12-02" };
+          const signed = "PUT" + "\n".repeat(12) +
+            Object.keys(headers).sort().map((h) => `${h}:${headers[h]}\n`).join("") +
+            `/${ACCOUNT}/${ACCOUNT}/${CONTAINER}\nrestype:container`;
+          const mac = require("crypto").createHmac("sha256", Buffer.from(KEY, "base64"));
+          headers.Authorization = `SharedKey ${ACCOUNT}:${mac.update(signed).digest("base64")}`;
+          const path = `/${ACCOUNT}/${CONTAINER}?restype=container`;
+          require("http").request({ port: 10000, method: "PUT", path, headers }, (reply) =>
+            process.exit([201, 409].includes(reply.statusCode) ? 0 : 1)).end();' &&
+        nc -z "$ARC_TEST_HOST" "$ARC_TEST_AZURE_PORT" ;;
+    hdfs)
+      # A write, not a listing: the name node answers before a data node has joined it.
+      curl --silent --fail --location --max-time 10 --request PUT --data-binary ready \
+        "http://$ARC_TEST_HOST:$ARC_TEST_HDFS_PORT/webhdfs/v1/ready?op=CREATE&overwrite=true&user.name=$ARC_TEST_USER" ;;
     ftp)
       curl --silent --fail --max-time 5 --user "$ARC_TEST_USER:$ARC_TEST_PASSWORD" \
         "ftp://$ARC_TEST_HOST:$ARC_TEST_FTP_PORT/" ;;
@@ -102,12 +132,27 @@ ready() {
   esac >/dev/null 2>&1
 }
 
+# Whether the MongoDB container stopped because its port was taken (exit code 48). Its image
+# makes the user on a temporary server, then starts the real one on the same port, which can
+# happen before the temporary one has let go of it. Started again, the container finds the
+# user made and goes straight to the real server.
+port_taken() {
+  [ "$1" = mongodb ] &&
+    [ "$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' arc-test-mongodb 2>/dev/null)" = "exited 48" ]
+}
+
 bring_up() {
   current "$1" || start "$1" || return 1
+  restarted=
   deadline=$(($(date +%s) + wait_seconds))
   until ready "$1"; do
     problem=
     if ! current "$1"; then
+      if [ -z "$restarted" ] && port_taken "$1"; then
+        restarted=yes
+        echo "test-services: $1 stopped because its port was still taken; starting it again" >&2
+        docker start "arc-test-$1" >/dev/null && continue
+      fi
       problem="stopped"
     elif [ "$(date +%s)" -ge "$deadline" ]; then
       problem="did not answer within ${wait_seconds}s"
