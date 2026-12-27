@@ -2094,6 +2094,7 @@ credential:
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),
             parent_inputs: crate::operator::no_parent_inputs(),
+            connection: None,
         };
         let out = DucklakeWrite.run(&with(&yaml), &ctx).unwrap();
         let report = out.report.unwrap();
@@ -2159,6 +2160,7 @@ credential:
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),
             parent_inputs: crate::operator::no_parent_inputs(),
+            connection: None,
         };
         let e = DucklakeWrite
             .run(&with(&yaml), &ctx)
@@ -2195,6 +2197,7 @@ credential:
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),
             parent_inputs: crate::operator::no_parent_inputs(),
+            connection: None,
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)
@@ -2234,6 +2237,7 @@ credential:
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),
             parent_inputs: crate::operator::no_parent_inputs(),
+            connection: None,
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)

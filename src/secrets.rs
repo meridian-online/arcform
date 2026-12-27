@@ -1138,7 +1138,8 @@ where
     // 3. Top-level `connections.<name>.credentials` declarations in manifest order
     //    (filtered by `active_connections` when provided, otherwise attached whenever SQL
     //    steps exist or unconditionally for full-manifest discovery).
-    let include_connections = runnable_steps.is_none() || manifest.has_sql_steps();
+    let include_connections =
+        runnable_steps.is_none() || manifest.has_sql_steps() || manifest.has_connection_operators();
     if include_connections {
         for (conn_name, conn) in &manifest.connections {
             if let Some(needs) = active_connections

@@ -422,6 +422,22 @@ pub(crate) fn validate_standalone(name: &str, conn: &Connection) -> Result<()> {
 }
 
 fn validate_step_connection(manifest: &Manifest, step: &Step, label: &str) -> Result<()> {
+    // An operator names its connection in its own `with:`.
+    if let Some(uses) = crate::operator::step_connection(step)
+        && !manifest.connections.contains_key(uses.name)
+    {
+        let declared: Vec<&str> = manifest.connections.keys().map(String::as_str).collect();
+        return Err(refuse(format!(
+            "{label}: connection '{}' is not declared under connections:, which declares \
+             {}; declare it there or name one that is",
+            uses.name,
+            if declared.is_empty() {
+                "none".to_string()
+            } else {
+                declared.join(", ")
+            }
+        )));
+    }
     let Some(name) = step.connection.as_deref() else {
         return Ok(());
     };

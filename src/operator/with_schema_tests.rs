@@ -509,6 +509,7 @@ fn configuration_fields_of(op: &str) -> BTreeMap<String, BTreeSet<String>> {
         "google_sheets_write" => {
             configuration_fields::<google_sheets_write::GoogleSheetsWriteConfig>()
         }
+        "database_write" => configuration_fields::<database_write::DatabaseWriteConfig>(),
         other => panic!(
             "operator `{other}` is in the catalogue, but configuration_fields_of does \
              not name its configuration struct — add it there"
@@ -1395,6 +1396,13 @@ fn every_operators_roles_are_the_keys_its_assets_record_from() {
                                 || (role_kind == "remote"
                                     && kind == "remote"
                                     && name.contains(&format!("/{value}/edit#")))
+                                // A table in a connection is recorded under the
+                                // connection's name, as a SQL step's is.
+                                || (role_kind == "remote"
+                                    && kind == "remote"
+                                    && with["connection"]
+                                        .as_str()
+                                        .is_some_and(|c| *name == format!("{c}.{value}")))
                         }
                         Json::Array(values) => kind_holds && values.iter().any(|v| v == name),
                         Json::Object(map) => kind_holds && map.values().any(|v| v == name),
@@ -3115,6 +3123,7 @@ fn configured(op: &str, with: &Json) -> std::result::Result<String, String> {
         "archive_create" => read_as::<archive_create::ArchiveCreateConfig>(with),
         "stata_write" => read_as::<stata_write::StataWriteConfig>(with),
         "google_sheets_write" => read_as::<google_sheets_write::GoogleSheetsWriteConfig>(with),
+        "database_write" => read_as::<database_write::DatabaseWriteConfig>(with),
         other => panic!(
             "operator `{other}` is in the catalogue, but configured does not name its \
              configuration struct — add it there"
@@ -3373,6 +3382,7 @@ fn plan_of(op: &str, with: &Json, dir: &Path) -> std::result::Result<Json, Strin
         "archive_create" => archive_create::plan(&with).map_err(refused)?,
         "stata_write" => stata_write::plan(&with).map_err(refused)?,
         "google_sheets_write" => google_sheets_write::plan(&with).map_err(refused)?,
+        "database_write" => database_write::plan(&with).map_err(refused)?,
         other => panic!(
             "operator `{other}` is in the catalogue, but plan_of does not build its plan \
              — add it there"

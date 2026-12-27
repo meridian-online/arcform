@@ -32,6 +32,7 @@ mod sample;
 pub(crate) mod serve;
 pub(crate) mod types;
 
+pub(crate) use catalog::{Destination, resolved_name};
 pub(crate) use types::{
     DatabaseError, DatabaseErrorCode, Limit, Limits, QueryIn, Sample, SampleFile, TableDescription,
     TableEntry, TableKind, TableRef,
@@ -240,6 +241,36 @@ pub(super) fn open_attached(
     seconds: u64,
     application_name: Option<String>,
 ) -> Result<Attached, DatabaseError> {
+    open_attached_with(
+        name,
+        connection,
+        secrets.connection_env_map(),
+        dir,
+        seconds,
+        application_name,
+    )
+}
+
+/// Open `connection`, read-only, for a step that is about to write to it and first
+/// needs to know what is there. `env` is where its credentials are read from.
+pub(crate) fn open_before_write(
+    name: &str,
+    connection: &Connection,
+    env: &HashMap<String, String>,
+    dir: &Path,
+    seconds: u64,
+) -> Result<Attached, DatabaseError> {
+    open_attached_with(name, connection, env.clone(), dir, seconds, None)
+}
+
+fn open_attached_with(
+    name: &str,
+    connection: &Connection,
+    env: HashMap<String, String>,
+    dir: &Path,
+    seconds: u64,
+    application_name: Option<String>,
+) -> Result<Attached, DatabaseError> {
     let kind = match connection.r#type {
         ConnectionType::Postgres => Kind::Postgres,
         ConnectionType::Mysql => Kind::Mysql,
@@ -261,7 +292,6 @@ pub(super) fn open_attached(
             .entry("connect_timeout".to_string())
             .or_insert_with(|| seconds.clamp(1, CONNECT_TIMEOUT).to_string());
     }
-    let env = secrets.connection_env_map();
     // Said before the address is tried: a credential that is not set is the same
     // mistake whether or not the server is up.
     if let Some((slot, variable)) = connection.credentials.iter().find(|(_, variable)| {

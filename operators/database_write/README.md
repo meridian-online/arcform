@@ -1,0 +1,90 @@
+# database_write
+
+Writes a table of the Protocol to a table in a database: a PostgreSQL or MySQL server, or a SQLite or DuckDB file. Its code lives in arc itself (`src/operator/database_write.rs`).
+
+## Which database
+
+`connection` names an entry under `connections:`, which must say `read_only: false`. A connection is read-only unless it says otherwise, and `arc run --read-only <name>` makes it read-only for one run whatever it says. The connection's credentials are checked before the run's first step, as they are for a SQL step that names it.
+
+## What it does to the table
+
+- **`mode: replace`** makes the table hold exactly the step's rows. Its rows are deleted and the step's inserted in one transaction. The table itself is never dropped, so its indexes, permissions and views stay.
+- **`mode: add_new`** inserts the rows whose `key` is not in the table yet and leaves every row already there as it was, a value someone edited by hand included. Running it again adds nothing. There is no plain append: a repeated append would add every row twice.
+- **A table that is not there is created** from the step's columns, and filled.
+- **A failure leaves the old rows.** The write is one transaction, so a row the database refuses, a dropped connection or the step's `timeout:` running out undoes all of it.
+- **Columns are matched by name.** A column the table fills by itself (one with a default, a serial or identity column) may be left out of the step, and so may one that may be empty.
+
+## When it refuses
+
+Each is checked before anything is written, and the step fails naming the cause:
+
+- The connection is read-only.
+- The table exists, the step does not say `existing: true`, and arc's record of this Protocol's runs on this computer does not show that this step made it. A table with the same name and columns could be a colleague's, so matching proves nothing.
+- The step has a column the table lacks, or lacks one the table needs: one that may not be empty and has no default.
+- `replace`, where other tables point at the table's rows by foreign key: deleting them could delete theirs.
+- A MySQL table whose storage engine has no transactions (MyISAM), which could not undo a failed write.
+- `add_new`, where a row of the step leaves the key empty, or two rows share one.
+- `into` names a view.
+
+## A table the step made
+
+arc remembers the table a step created, beside the step's run state in the Protocol's own database. In such a table a new column of the step is added to the end with `ALTER TABLE ... ADD COLUMN`. A column that has gone, or changed its type, is refused with the difference named: pick a new table name, or change the table yourself. arc never drops a table to change its shape.
+
+The record is kept on the computer that ran the step, and counts only for the same table at the same address: a connection pointed at another host, port, database or file names another table. So the run that creates a table prints the line to add, `existing: true`, which lets a run on another computer, or a scheduled one, write to it.
+
+## What to know
+
+- **Two runs at once.** Two runs on different computers that add rows to one table at the same moment can add a row twice, unless the table has a unique index on the key.
+- **MySQL creates and changes tables outside a transaction.** A column added to a MySQL table stays if the rows then fail to write; a table the failed run created is removed again.
+- **Times with a zone** are written as the same moment whichever computer runs the step. MySQL holds a time on a clock, and is given the UTC one.
+- **A large table.** The rows already in the table are deleted, and the keys of an `add_new` compared, through DuckDB, which reads the table's keys to do it.
+- **The report** in the run log holds the connection, the table, whether it was created, how many rows were deleted, inserted and already there, the columns added and how long it took. It holds no values.
+
+The step publishes: `arc run --no-publish` and `arc test` skip it, and a failing error check stops it. It runs on every run, since what the table holds may have changed since the last one.
+
+<!-- arc:reference:start -->
+
+## Reference
+
+<!-- Generated from arc's operator catalogue (src/operator.rs). Edit it there, then run `ARC_UPDATE_READMES=1 cargo test --lib operator::reference`. -->
+
+Writes a table to a table in a database: replaces its rows, or adds the rows it does not hold yet.
+
+### What it wraps
+
+- [DuckDB](https://duckdb.org): Reads the table and, through its postgres, mysql and sqlite extensions, writes it to the database in one transaction.
+
+### Reads
+
+| Key | Names | Required | Description |
+|---|---|---|---|
+| `table` | table | yes | The table or view in the pipeline's database whose rows are written. |
+
+### Writes
+
+| Key | Names | Required | Description |
+|---|---|---|---|
+| `into` | remote | yes | The table in the connection's database that is created, replaced or added to. |
+
+### Parameters
+
+| Key | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `connection` | string | yes | none | The connection to write to, declared under `connections:` with `read_only: false`: a `postgres`, `mysql`, `sqlite` or `duckdb` one. |
+| `existing` | boolean | no | `false` | Set `true` to write to a table that was there before this step: one someone else made, or one this step made on another computer. Left `false`, the step writes only to a table it created itself, as arc's record of its runs on this computer shows. |
+| `key` | list of string | no | none | With `mode: add_new` only, and required there: the columns that say whether a row is already in the table. No row of the step may leave one empty, and no two rows may share a key. |
+| `mode` | one of `replace`, `add_new` | yes | none | `replace` makes the table hold exactly the step's rows: its rows are deleted and the step's inserted in one transaction, and the table itself is never dropped. `add_new` inserts the rows whose `key` is not in the table yet and leaves every row already there as it is. |
+
+### Example step
+
+```yaml
+- name: send_region_summary
+  op: database_write@1
+  with:
+    table: region_summary
+    connection: app_db
+    into: public.region_summary
+    mode: replace
+```
+
+<!-- arc:reference:end -->

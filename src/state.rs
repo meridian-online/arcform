@@ -220,6 +220,22 @@ pub struct RanWith<'a> {
     pub input_hash: &'a str,
 }
 
+/// A table in another database that a step made, as arc remembers it beside the step's
+/// state: what lets a later run tell a table this Protocol created from one that was
+/// already there. It is kept in the Protocol's own database file, so deleting that file
+/// forgets it, as running on another computer does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MadeTable {
+    /// Where the database is: `<type>://<host>:<port>/<database>`, or a file's canonical
+    /// path. A connection pointed somewhere else has another address, and a table of
+    /// the same name there is not this one.
+    pub address: String,
+    /// The table, with its schema: `public.region_summary`.
+    pub table: String,
+    /// The columns the step last wrote, each with its DuckDB type, in the step's order.
+    pub columns: Vec<(String, String)>,
+}
+
 /// Trait for persisting step execution state across runs.
 pub trait StateBackend {
     /// Initialise the backend (create tables, etc.). Idempotent.
@@ -243,6 +259,17 @@ pub trait StateBackend {
         outcome: &str,
         total_retries: usize,
     ) -> Result<()>;
+
+    /// Remember that `step_name` made `made`, replacing what was remembered for the
+    /// step. A backend that keeps nothing between runs remembers nothing.
+    fn record_made_table(&self, _step_name: &str, _made: &MadeTable) -> Result<()> {
+        Ok(())
+    }
+
+    /// The table `step_name` is remembered to have made, if any.
+    fn made_table(&self, _step_name: &str) -> Result<Option<MadeTable>> {
+        Ok(None)
+    }
 }
 
 /// DuckDB-backed state backend using the `duckdb` crate.
@@ -341,7 +368,11 @@ impl StateBackend for DuckDbStateBackend {
             ALTER TABLE _arcform_state ADD COLUMN IF NOT EXISTS input_hash TEXT DEFAULT '';
             -- Migration: preserve the SQL hash of each step's last successful run across
             -- later failures so idempotent rename re-runs recover cleanly.
-            ALTER TABLE _arcform_state ADD COLUMN IF NOT EXISTS last_success_sql_hash TEXT DEFAULT '';",
+            ALTER TABLE _arcform_state ADD COLUMN IF NOT EXISTS last_success_sql_hash TEXT DEFAULT '';
+            -- Migration: a state db created before `database_write` has no made_table.
+            -- The empty default reads as a step that made no table, so a table it wrote
+            -- before is treated as one that was already there.
+            ALTER TABLE _arcform_state ADD COLUMN IF NOT EXISTS made_table VARCHAR DEFAULT '';",
         )
         .map_err(|e| Error::StateBackend(e.to_string()))?;
         Ok(())
@@ -423,8 +454,9 @@ impl StateBackend for DuckDbStateBackend {
         };
         conn.execute(
             &format!(
-                "INSERT OR REPLACE INTO _arcform_state (step_name, sql_hash, artifact_hash, pack_hash, param_hash, remote_state, input_hash, last_success_sql_hash, last_run_at, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, {UTC_NOW}, ?9)"
+                "INSERT OR REPLACE INTO _arcform_state (step_name, sql_hash, artifact_hash, pack_hash, param_hash, remote_state, input_hash, last_success_sql_hash, last_run_at, status, made_table)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, {UTC_NOW}, ?9, \
+             coalesce((SELECT made_table FROM _arcform_state WHERE step_name = ?1), ''))"
             ),
             duckdb::params![
                 step_name,
@@ -471,6 +503,38 @@ impl StateBackend for DuckDbStateBackend {
         // aggregate is not persisted to the state table.
         let _ = total_retries;
         Ok(())
+    }
+
+    fn record_made_table(&self, step_name: &str, made: &MadeTable) -> Result<()> {
+        let json = serde_json::to_string(made).map_err(|e| Error::StateBackend(e.to_string()))?;
+        let conn = self.open()?;
+        // The step's own row may not be written yet: the table is remembered as soon as
+        // the write that made it has committed, before the step is recorded as done. A
+        // row made here reads as a step that has not succeeded, until it is.
+        conn.execute(
+            "INSERT INTO _arcform_state (step_name, sql_hash, status, made_table) \
+             VALUES (?1, '', 'failed', ?2) \
+             ON CONFLICT (step_name) DO UPDATE SET made_table = excluded.made_table",
+            duckdb::params![step_name, json],
+        )
+        .map_err(|e| Error::StateBackend(e.to_string()))?;
+        Ok(())
+    }
+
+    fn made_table(&self, step_name: &str) -> Result<Option<MadeTable>> {
+        let conn = self.open()?;
+        let json = match conn.query_row(
+            "SELECT coalesce(made_table, '') FROM _arcform_state WHERE step_name = ?1",
+            [step_name],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(json) => json,
+            Err(duckdb::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(e) => return Err(Error::StateBackend(e.to_string())),
+        };
+        // A record this arc cannot read is no record: the table is then treated as one
+        // that was already there, which refuses the write and never loses a row.
+        Ok(serde_json::from_str(&json).ok())
     }
 }
 
@@ -674,6 +738,8 @@ pub mod mock {
         /// How many `get_step_state` calls succeed before one fails. `None` fails none,
         /// and it is `None` again once one has.
         pub reads_before_failure: std::cell::Cell<Option<usize>>,
+        /// The table each step is remembered to have made.
+        pub made: RefCell<HashMap<String, MadeTable>>,
     }
 
     impl MockStateBackend {
@@ -685,6 +751,7 @@ pub mod mock {
                 total_retries: std::cell::Cell::new(0),
                 writes: std::cell::Cell::new(0),
                 reads_before_failure: std::cell::Cell::new(None),
+                made: RefCell::new(HashMap::new()),
             }
         }
     }
@@ -693,6 +760,17 @@ pub mod mock {
         fn init(&self) -> Result<()> {
             *self.init_called.borrow_mut() = true;
             Ok(())
+        }
+
+        fn record_made_table(&self, step_name: &str, made: &MadeTable) -> Result<()> {
+            self.made
+                .borrow_mut()
+                .insert(step_name.to_string(), made.clone());
+            Ok(())
+        }
+
+        fn made_table(&self, step_name: &str) -> Result<Option<MadeTable>> {
+            Ok(self.made.borrow().get(step_name).cloned())
         }
 
         fn get_step_state(&self, step_name: &str) -> Result<Option<StepState>> {
@@ -822,6 +900,57 @@ mod tests {
             .unwrap()
         };
         assert_eq!(recorded("Australia/Sydney"), recorded("America/New_York"));
+    }
+
+    // What a step made in another database is remembered from the moment its write
+    // lands, before the step is recorded at all, and each later record of the step
+    // keeps it.
+    #[test]
+    fn a_made_table_is_remembered_across_records_of_its_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = DuckDbStateBackend::new(&dir.path().join("build/state.duckdb"));
+        backend.init().unwrap();
+        assert_eq!(backend.made_table("send").unwrap(), None);
+
+        let made = MadeTable {
+            address: "postgres://db.example:5432/app".to_string(),
+            table: "public.region_summary".to_string(),
+            columns: vec![("region".to_string(), "VARCHAR".to_string())],
+        };
+        backend.record_made_table("send", &made).unwrap();
+        assert_eq!(backend.made_table("send").unwrap(), Some(made.clone()));
+        let before = backend.get_step_state("send").unwrap().unwrap();
+        assert_eq!(
+            before.status,
+            StepStatus::Failed,
+            "a step with only a made table has not succeeded"
+        );
+
+        for status in [StepStatus::Failed, StepStatus::Success] {
+            let ran_with = RanWith {
+                sql_hash: "abc",
+                ..RanWith::default()
+            };
+            backend.record_step("send", ran_with, status).unwrap();
+            assert_eq!(backend.made_table("send").unwrap(), Some(made.clone()));
+        }
+        assert_eq!(backend.made_table("summary").unwrap(), None);
+
+        let wider = MadeTable {
+            columns: vec![
+                ("region".to_string(), "VARCHAR".to_string()),
+                ("tax".to_string(), "DOUBLE".to_string()),
+            ],
+            ..made
+        };
+        backend.record_made_table("send", &wider).unwrap();
+        assert_eq!(backend.made_table("send").unwrap(), Some(wider));
+        let after = backend.get_step_state("send").unwrap().unwrap();
+        assert_eq!(
+            (after.sql_hash.as_str(), after.status),
+            ("abc", StepStatus::Success),
+            "recording a made table leaves the step's own record alone"
+        );
     }
 
     #[test]

@@ -695,7 +695,7 @@ impl ConnectionSession {
         resolver: &crate::secrets::SecretResolver,
         engine_version: Option<&semver::Version>,
     ) -> Self {
-        let names = if manifest.has_sql_steps() {
+        let names = if manifest.has_sql_steps() || manifest.has_connection_operators() {
             crate::connection::all_connection_names(manifest)
         } else {
             std::collections::BTreeSet::new()
@@ -769,6 +769,14 @@ impl ConnectionSession {
 
         let mut steps = HashMap::new();
         for step in manifest.top_level_steps() {
+            // An operator that reaches a connection needs that one attached, and its
+            // credentials checked before the first step.
+            if let Some(uses) = crate::operator::step_connection(step) {
+                let mut needs = crate::connection::Needs::none();
+                needs.insert(uses.name);
+                steps.insert(step.name.clone(), needs);
+                continue;
+            }
             let Some(sql_file) = step.sql_file() else {
                 continue;
             };
@@ -949,6 +957,37 @@ impl ConnectionSession {
                 crate::connection::needed(sql_text, Some(&parsed), names, defs)
             },
         )
+    }
+
+    /// What attaches the one connection an operator step named, and what to scrub from
+    /// what DuckDB says of it: the step's own prelude, vetted as a SQL step's is.
+    fn for_operator(
+        &mut self,
+        manifest: &Manifest,
+        name: &str,
+        engine: &dyn Engine,
+        extensions: &mut ExtensionRecheck,
+    ) -> Result<(crate::connection::ConnectionPrelude, Vec<String>)> {
+        use crate::connection::{PreludeMode, PreludeOptions, prelude_for};
+        let mut needs = crate::connection::Needs::none();
+        needs.insert(name);
+        let statically_linked = extensions.statically_linked(engine).clone();
+        let prelude = prelude_for(
+            manifest,
+            &needs,
+            &self.dir,
+            &self.lookup,
+            &PreludeOptions {
+                mode: PreludeMode::Strict,
+                force_read_only: false,
+                include_install: true,
+                statically_linked,
+                installed_extensions: None,
+            },
+        )?;
+        self.check_extensions(manifest, &prelude, engine, extensions)?;
+        let scrub = connection_scrub_list(manifest, &self.lookup, &prelude);
+        Ok((prelude, scrub))
     }
 
     fn for_sql(
@@ -1860,8 +1899,10 @@ pub(crate) fn run_with_request(
     // Validate SQL hook path containment before any SQL file is read, tokenised, or run.
     crate::asset::validate_hook_sql_paths(&manifest, dir)?;
 
-    // If there are SQL steps, verify the engine is available and check its version.
-    if manifest.has_sql_steps() {
+    // If there are SQL steps, verify the engine is available and check its version. A
+    // step whose operator reaches a connection needs it too: the engine is asked which
+    // extensions it holds.
+    if manifest.has_sql_steps() || manifest.has_connection_operators() {
         let info = engine.preflight()?;
         engine_version = info.version.clone();
         let allow_untested = crate::engine::untested_engine_allowed();

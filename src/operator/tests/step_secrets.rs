@@ -30,6 +30,7 @@ fn op_context_secret_and_optional_secret_respect_step_scope() {
         strip_env: no_strip_env(),
         scrubber: no_scrubber(),
         parent_inputs: no_parent_inputs(),
+        connection: None,
     };
 
     assert_eq!(ctx.secret("API_KEY").unwrap(), "tok_12345678");
@@ -261,6 +262,7 @@ headers_env:
             strip_env: no_strip_env(),
             scrubber: no_scrubber(),
             parent_inputs: no_parent_inputs(),
+            connection: None,
         };
 
         #[cfg(feature = "http-fetch")]
@@ -326,6 +328,7 @@ fn dlt_auth_validation_resolved_json_invocation_and_literal_header_refusal() {
         strip_env: no_strip_env(),
         scrubber: no_scrubber(),
         parent_inputs: no_parent_inputs(),
+        connection: None,
     };
 
     let bearer = DltAuth::Bearer {
