@@ -590,6 +590,43 @@ fn a_failing_error_check_stops_the_write() {
     assert_eq!(shop.summary(), rows(&[("theirs", 7)]));
 }
 
+/// The check guards the step whatever schema the step spells its table with.
+#[test]
+fn a_failing_error_check_stops_a_write_of_a_table_named_with_its_schema() {
+    let check = "  - name: amounts_are_small\n    check: checks/small.sql\n    \
+                 risk: a large amount is sent to the app\n";
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        &manifest(Kind::Duckdb, "read_only: false", REPLACE_EXISTING, check)
+            .replace("table: region_summary", "table: main.region_summary"),
+    );
+    std::fs::create_dir_all(shop.dir.join("checks")).unwrap();
+    std::fs::write(
+        shop.dir.join("checks/small.sql"),
+        "SELECT region FROM region_summary WHERE amount >= 20;\n",
+    )
+    .unwrap();
+    shop.app(THEIRS);
+    let said = shop.run_fails();
+    assert!(said.contains("amounts_are_small"), "{said}");
+    assert_eq!(shop.summary(), rows(&[("theirs", 7)]));
+
+    // And a check of the table placed after the step is refused, as for a bare name.
+    let after = "  - name: amounts_are_small\n    check: checks/small.sql\n    \
+                 risk: a large amount is sent to the app\n";
+    let late = manifest(Kind::Duckdb, "read_only: false", REPLACE_EXISTING, "") + after;
+    for table in ["table: region_summary", "table: main.region_summary"] {
+        std::fs::write(
+            shop.dir.join("arcform.yaml"),
+            late.replace("table: region_summary", table),
+        )
+        .unwrap();
+        let said = shop.run_fails();
+        assert!(said.contains("amounts_are_small"), "{table}: {said}");
+        assert_eq!(shop.summary(), rows(&[("theirs", 7)]), "{table}");
+    }
+}
+
 #[test]
 fn read_only_on_the_command_line_refuses_the_write() {
     let shop = Shop::new(Kind::Duckdb, REPLACE);
@@ -894,6 +931,38 @@ fn an_input_file_is_not_written_to_through_a_hard_link() {
          connection: app\n      into: region_summary\n      mode: replace\n",
     );
     let file = shop.dir.join("given.duckdb");
+    shop.open(&file)
+        .execute_batch("CREATE TABLE app_db.main.kept (x INTEGER);")
+        .unwrap();
+    std::fs::hard_link(&file, shop.dir.join("other.duckdb")).unwrap();
+    let said = shop.run_fails();
+    assert!(
+        said.contains("which is the declared input inputs.theirs"),
+        "{said}"
+    );
+    let tables = shop.read_at(
+        &file,
+        "SELECT table_name FROM duckdb_tables() WHERE database_name = 'app_db'",
+    );
+    assert_eq!(tables, ["{'table_name': kept}"], "{said}");
+}
+
+/// Nor through a second name for a file inside a folder that is an input.
+#[cfg(unix)]
+#[test]
+fn a_file_in_an_input_folder_is_not_written_to_through_a_hard_link() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         inputs:\n  theirs:\n    path: given\n    kind: directory\n\n\
+         connections:\n  app:\n    type: duckdb\n    path: other.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: region_summary\n      \
+         connection: app\n      into: region_summary\n      mode: replace\n",
+    );
+    std::fs::create_dir_all(shop.dir.join("given/deep")).unwrap();
+    let file = shop.dir.join("given/deep/app.duckdb");
     shop.open(&file)
         .execute_batch("CREATE TABLE app_db.main.kept (x INTEGER);")
         .unwrap();

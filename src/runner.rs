@@ -972,15 +972,11 @@ impl ConnectionSession {
         let mut own = crate::connection::Needs::none();
         own.insert(uses.name);
         // The other connections the step's table is made from: read, never written.
-        // Where arc could not read what the table is made from, none is attached: a
-        // plain table needs none, and attaching every connection could fail the step
-        // for one it never reads.
+        // The other connections the step's table is made from: read, never written.
         let mut others = crate::connection::Needs::none();
-        if needs != crate::connection::Needs::All {
-            for name in manifest.connections.keys() {
-                if needs.includes(name) && !name.eq_ignore_ascii_case(uses.name) {
-                    others.insert(name);
-                }
+        for name in manifest.connections.keys() {
+            if needs.includes(name) && !name.eq_ignore_ascii_case(uses.name) {
+                others.insert(name);
             }
         }
         let statically_linked = extensions.statically_linked(engine).clone();
@@ -3571,9 +3567,49 @@ fn operator_needs(
         let sql = crate::operator::preview_table(table);
         let catalog = crate::connection::connection_catalog(manifest);
         let parsed = crate::introspect::read_sql_with_connections(&sql, "duckdb", None, &catalog);
-        needs.merge(crate::connection::needed(&sql, Some(&parsed), names, defs));
+        // Where what the table is made from cannot be read, the step is given no
+        // source, as a plain table needs none: an unrelated connection's missing
+        // credential then neither stops the run before its first step nor the step.
+        let sources = crate::connection::needed(&sql, Some(&parsed), names, defs);
+        if sources != crate::connection::Needs::All {
+            needs.merge(sources);
+        }
     }
     needs
+}
+
+#[cfg(test)]
+mod operator_needs_tests {
+    use super::*;
+
+    /// What is checked before the first step is what the step is then given: the
+    /// connection it names, and no other where its table's sources cannot be read.
+    #[test]
+    fn an_unreadable_source_asks_for_the_destination_alone() {
+        let manifest = Manifest::from_yaml_str(
+            "name: shop\nconnections:\n  app_db:\n    type: duckdb\n    path: app.duckdb\n  \
+             other:\n    type: duckdb\n    path: other.duckdb\n",
+        )
+        .unwrap();
+        let names = ["app_db", "other"]
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        let uses = crate::operator::ConnectionUse {
+            name: "app_db",
+            writes: true,
+            reads: Some("region_summary"),
+        };
+        let needs = operator_needs(
+            &manifest,
+            &uses,
+            &names,
+            &crate::connection::Definitions::unknown(),
+        );
+        assert!(needs.includes("app_db"));
+        assert!(!needs.includes("other"));
+        assert_ne!(needs, crate::connection::Needs::All);
+    }
 }
 
 /// Whether `step` is a publishing operator (`Operator::publishes`).

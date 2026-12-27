@@ -675,7 +675,7 @@ impl StepRun<'_> {
                                         let theirs =
                                             operator::canonical_path(&self.dir.join(&spec.path));
                                         if file.starts_with(&theirs)
-                                            || operator::same_file(&file, &theirs)
+                                            || operator::same_file_within(&file, &theirs)
                                         {
                                             return Err(Error::ManifestValidation(format!(
                                                 "step '{}': connection '{}' writes to \

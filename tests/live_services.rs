@@ -1673,6 +1673,45 @@ fn mysql_is_replaced_added_to_and_refused() {
     p.arc(&["run"]);
     assert_eq!(held(), "east,4,1\nwest,0,0");
 
+    // A view over a MySQL table gives the numbers a TINYINT(1) column holds, not true
+    // for each of them, to a step that adds its rows by that column.
+    let (scored, sent) = (unique("scored"), unique("sent"));
+    server.execute(&[
+        &format!("CREATE TABLE {database}.{scored} (region VARCHAR(50), stars TINYINT(1))"),
+        &format!("INSERT INTO {database}.{scored} VALUES ('north', 5), ('south', 2)"),
+        &format!("CREATE TABLE {database}.{sent} (region VARCHAR(50), stars TINYINT(1))"),
+    ]);
+    let manifest = sends_to(
+        &server,
+        &sent,
+        "      mode: add_new\n      key: [stars]\n      existing: true\n",
+    )
+    .replace(
+        "steps:\n",
+        &format!(
+            "  source_db:\n    type: mysql\n    host: {}\n    port: {}\n    database: {database}\n    \
+             credentials:\n      user: ARC_LIVE_USER\n      password: ARC_LIVE_PASSWORD\nsteps:\n",
+            server.host, server.port
+        ),
+    );
+    let p = Protocol::new(&manifest)
+        .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+        .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    p.write(
+        "summary.sql",
+        &format!(
+            "CREATE OR REPLACE VIEW region_summary AS \
+             SELECT region, stars FROM source_db.{database}.{scored};\n"
+        ),
+    );
+    p.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!(
+            "SELECT region, CAST(stars AS SIGNED) AS stars FROM {database}.{sent} ORDER BY region"
+        )),
+        "north,5\nsouth,2"
+    );
+
     // Enough rows that the insert is still under way when its session is ended.
     let table = unique("held");
     server.execute(&[

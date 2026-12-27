@@ -155,7 +155,11 @@ impl Operator for DatabaseWrite {
             format!("{}.{}", cfg.connection, cfg.into),
             AssetKind::Remote,
         );
-        assets.record_reads(cfg.table, AssetKind::Table);
+        // The Protocol's table by its own name, as a SQL step that makes or checks it
+        // names it, whatever schema the step spells: an error check on the table then
+        // guards this step.
+        let (_, table) = super::column_transform::split_table_ref(&cfg.table);
+        assets.record_reads(table.to_string(), AssetKind::Table);
         Ok(assets)
     }
 
@@ -302,6 +306,22 @@ pub(crate) fn address(
     ))
 }
 
+/// Whether the client would be given a list of hosts to try in turn: in the
+/// connection's `host:`, or, for PostgreSQL where it names none, in `PGHOST`.
+fn several_hosts(connection: &Connection, ambient: impl Fn(&str) -> Option<String>) -> bool {
+    let own = connection
+        .host
+        .as_deref()
+        .filter(|host| !host.trim().is_empty());
+    match own {
+        Some(host) => host.contains(','),
+        None => {
+            connection.r#type == ConnectionType::Postgres
+                && ambient("PGHOST").is_some_and(|host| host.contains(','))
+        }
+    }
+}
+
 /// `path` with its links followed. Where the file is not there yet, the part that is
 /// there is followed and the rest kept as written.
 pub(crate) fn canonical(path: &Path) -> std::path::PathBuf {
@@ -316,8 +336,22 @@ pub(crate) fn canonical(path: &Path) -> std::path::PathBuf {
     }
 }
 
+/// Whether `file` is `input` under another name, or a file somewhere inside the folder
+/// `input` under another name: a hard link reaches an input from outside its path.
+pub(crate) fn same_file_within(file: &Path, input: &Path) -> bool {
+    if same_file(file, input) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(input) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| same_file_within(file, &entry.path()))
+}
+
 /// Whether two paths that are both there name one file, as two hard links to it do.
-pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -466,15 +500,7 @@ impl Write<'_> {
         }
         // The client tries a list of hosts in turn, so the server whose table is
         // checked need not be the one then written to.
-        let ambient = (connection.r#type == ConnectionType::Postgres)
-            .then(|| std::env::var("PGHOST").ok())
-            .flatten();
-        let host = connection
-            .host
-            .as_deref()
-            .filter(|host| !host.trim().is_empty())
-            .or(ambient.as_deref());
-        if host.is_some_and(|host| host.contains(',')) {
+        if several_hosts(connection, |name| std::env::var(name).ok()) {
             return Err(Stop::Failed(format!(
                 "connection '{name}' lists several hosts, and {NAME} cannot tell which \
                  one it would write to: name one host"
@@ -639,6 +665,11 @@ impl Write<'_> {
                     self.cfg.table
                 )
             })?;
+        }
+        // A MySQL source's `TINYINT(1)` is read as the number it holds, as the
+        // destination's is written. Without MySQL's extension there is no such setting.
+        if !sources.attach_statements.is_empty() {
+            let _ = conn.execute_batch("SET mysql_tinyint1_as_boolean = false;");
         }
         // A source may have left its own database as the default.
         conn.execute_batch(&format!("USE {PROTOCOL};"))
@@ -1505,6 +1536,23 @@ mod tests {
         // Nor a table the failed write left behind.
         let left = || Stop::Left("an empty table is left there".to_string());
         assert_eq!(left().once(true), left());
+    }
+
+    #[test]
+    fn a_list_of_hosts_is_found_where_the_client_reads_it() {
+        let none = |_: &str| None;
+        let listed = |name: &str| (name == "PGHOST").then(|| "a.example,b.example".to_string());
+        let one = |name: &str| (name == "PGHOST").then(|| "a.example".to_string());
+        let at = |yaml: &str| connection(yaml);
+        assert!(several_hosts(&at("type: postgres\nhost: 'a,b'\n"), none));
+        assert!(!several_hosts(&at("type: postgres\nhost: a\n"), none));
+        // The connection's own host is the one used, whatever the environment lists.
+        assert!(!several_hosts(&at("type: postgres\nhost: a\n"), listed));
+        assert!(several_hosts(&at("type: postgres\ndatabase: d\n"), listed));
+        assert!(!several_hosts(&at("type: postgres\ndatabase: d\n"), one));
+        assert!(!several_hosts(&at("type: postgres\ndatabase: d\n"), none));
+        // PGHOST is PostgreSQL's alone.
+        assert!(!several_hosts(&at("type: mysql\ndatabase: d\n"), listed));
     }
 
     #[test]

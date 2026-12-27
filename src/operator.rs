@@ -75,7 +75,7 @@ mod statsforecast;
 mod store;
 mod surprise;
 mod table_cells;
-pub(crate) use database_write::{canonical as canonical_path, same_file};
+pub(crate) use database_write::{canonical as canonical_path, same_file_within};
 pub(crate) use table_cells::preview_table;
 mod table_load;
 mod umap_project;
