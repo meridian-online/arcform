@@ -4,7 +4,7 @@
 //! A trained model is a table of one row per parameter, so it can be read,
 //! exported and scored with SQL alone: [`APPLY_MODEL`] loads no extension.
 //! Clustering is DuckDB SQL too. `stats_duck` fits the regressions and runs the
-//! tests; `mlpack` trains the softmax and SVM classifiers.
+//! tests.
 
 use super::extension_ops::{arg_bool, arg_str, forbid_args, require_arg};
 use super::table_ops::{check_disjoint_columns, check_no_duplicate_columns};
@@ -17,18 +17,7 @@ pub(super) const TEST_MEANS: &str = "test-means";
 pub(super) const TEST_GROUPS: &str = "test-groups";
 pub(super) const TEST_COUNTS: &str = "test-counts";
 
-const LINEAR_ALGORITHMS: [&str; 5] = [
-    "linear_regression",
-    "logistic_regression",
-    "softmax_regression",
-    "naive_bayes",
-    "linear_svm",
-];
-
-/// The most rows `mlpack` trains on. Its table functions return every row in one
-/// DuckDB chunk, and a row past the chunk's 2,048 ends the DuckDB process with an
-/// internal error, so the step counts the rows first.
-const MLPACK_MAX_ROWS: usize = 2048;
+const LINEAR_ALGORITHMS: [&str; 3] = ["linear_regression", "logistic_regression", "naive_bayes"];
 
 const CLUSTER_METHODS: [&str; 3] = ["kmeans", "hierarchical", "dbscan"];
 const LINKAGES: [&str; 3] = ["average", "complete", "single"];
@@ -75,7 +64,7 @@ const fn column_role(description: &'static str) -> Role {
 pub(super) const TRAIN_LINEAR_MODEL_OP: Operation = Operation {
     long_name: TRAIN_LINEAR_MODEL,
     stage: Stage::Model,
-    summary: "Trains a linear, logistic or softmax regression, a naive Bayes classifier or a linear SVM, and keeps the model as a table.",
+    summary: "Trains a linear regression, a logistic regression or a naive Bayes classifier, and keeps the model as a table.",
     reads: &[
         table_role("The table of rows to learn from."),
         column_role("The column to predict, which the `target_column` argument names."),
@@ -86,9 +75,9 @@ pub(super) const TRAIN_LINEAR_MODEL_OP: Operation = Operation {
     recognised: None,
     checks: Some(train_linear_model_checks),
     reads_checks: None,
-    notes: Some(train_linear_model_notes),
+    notes: None,
     extensions: Some(train_linear_model_extensions),
-    extension_hint: Some(ExtensionHint::ByArgument(&["mlpack", "stats_duck"])),
+    extension_hint: Some(ExtensionHint::ByArgument(&["stats_duck"])),
     preview_sql: None,
     outputs: None,
 };
@@ -264,17 +253,7 @@ fn train_linear_model_parameters() -> serde_json::Value {
                 "enum": LINEAR_ALGORITHMS,
                 "default": LINEAR_ALGORITHMS[0],
                 "description": "`linear_regression` predicts a number by least squares; `logistic_regression` \
-                    separates exactly two classes; `softmax_regression`, `naive_bayes` (Gaussian) and \
-                    `linear_svm` separate two or more. `softmax_regression` and `linear_svm` train on at most \
-                    2,048 rows, and the step fails above that.",
-            },
-            "regularisation": {
-                "type": "number",
-                "minimum": 0,
-                "default": 0.0001,
-                "description": "How strongly large coefficients are held back, for `softmax_regression` and \
-                    `linear_svm` only. `softmax_regression` holds its intercepts back too, so centre \
-                    features that sit far from zero with `scale-column` first.",
+                    separates exactly two classes; `naive_bayes` (Gaussian) separates two or more.",
             },
         }),
         &["target_column", "features"],
@@ -285,27 +264,10 @@ fn algorithm_of(arguments: &serde_json::Map<String, serde_json::Value>) -> &str 
     arg_str(arguments, "algorithm").unwrap_or(LINEAR_ALGORITHMS[0])
 }
 
-fn uses_mlpack(algorithm: &str) -> bool {
-    matches!(algorithm, "softmax_regression" | "linear_svm")
-}
-
 fn train_linear_model_extensions(recording: &Recording) -> Vec<&'static str> {
     match algorithm_of(recording.arguments) {
         "naive_bayes" => vec![],
-        algorithm if uses_mlpack(algorithm) => vec!["mlpack"],
         _ => vec!["stats_duck"],
-    }
-}
-
-fn train_linear_model_notes(arguments: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
-    let algorithm = algorithm_of(arguments);
-    if uses_mlpack(algorithm) {
-        vec![format!(
-            "`{algorithm}` trains on at most {MLPACK_MAX_ROWS} rows, and the run fails above that; take a \
-             sample with `sample-rows` first, or use `naive_bayes`, which has no limit."
-        )]
-    } else {
-        vec![]
     }
 }
 
@@ -319,17 +281,7 @@ fn train_linear_model_checks(arguments: &serde_json::Map<String, serde_json::Val
         &[target],
         "features",
         &features,
-    )?;
-    let algorithm = algorithm_of(arguments);
-    if !uses_mlpack(algorithm) {
-        forbid_args(
-            TRAIN_LINEAR_MODEL,
-            &format!("with `algorithm: \"{algorithm}\"`"),
-            arguments,
-            &["regularisation"],
-        )?;
-    }
-    Ok(())
+    )
 }
 
 /// The model table's columns after the common ones, in the order every algorithm
@@ -391,8 +343,7 @@ fn train_linear_model_sql(recording: &Recording) -> String {
     let body = match algorithm {
         "linear_regression" => linear_regression_sql(recording),
         "logistic_regression" => logistic_regression_sql(recording),
-        "naive_bayes" => naive_bayes_sql(recording),
-        _ => mlpack_sql(recording, algorithm),
+        _ => naive_bayes_sql(recording),
     };
     format!("{prelude}{body}")
 }
@@ -429,13 +380,13 @@ fn linear_regression_sql(recording: &Recording) -> String {
 
 fn logistic_regression_sql(recording: &Recording) -> String {
     // The first class in order is the baseline, held at zero, so a logistic model
-    // is a softmax of two classes and `apply-model` scores both alike.
+    // holds both classes and `apply-model` compares them as it does any classifier's.
     format!(
         "CREATE OR REPLACE TABLE {} AS\n\
          WITH __arc_rows AS MATERIALIZED (\n  {}\n),\n\
          __arc_classes AS MATERIALIZED (\n  \
            SELECT CASE WHEN count(DISTINCT __arc_y) <> 2\n              \
-             THEN error('train-linear-model: logistic_regression needs exactly two classes and the target holds ' || count(DISTINCT __arc_y) || '; use softmax_regression, naive_bayes or linear_svm')\n              \
+             THEN error('train-linear-model: logistic_regression needs exactly two classes and the target holds ' || count(DISTINCT __arc_y) || '; use naive_bayes')\n              \
              ELSE min(__arc_y) END AS __arc_base,\n         \
              max(__arc_y) AS __arc_other\n  \
            FROM __arc_rows\n\
@@ -449,7 +400,7 @@ fn logistic_regression_sql(recording: &Recording) -> String {
              WHEN __arc_model IS NULL\n      \
              THEN error('train-linear-model: too few complete rows to fit logistic_regression; it needs more rows than features')\n    \
              WHEN __arc_model.separation OR NOT __arc_model.converged\n      \
-             THEN error('train-linear-model: logistic_regression did not settle, because the features separate the two classes completely; use linear_svm or naive_bayes')\n    \
+             THEN error('train-linear-model: logistic_regression did not settle, because the features separate the two classes completely; use naive_bayes')\n    \
              ELSE __arc_model END AS __arc_model\n  \
            FROM __arc_fit\n\
          ),\n\
@@ -510,110 +461,6 @@ fn naive_bayes_sql(recording: &Recording) -> String {
     )
 }
 
-/// `mlpack` reads its inputs and writes its model over a connection of its own, by
-/// table name, so they stand in an in-memory database every connection sees, and
-/// nothing of them is left in the Protocol's.
-fn mlpack_sql(recording: &Recording, algorithm: &str) -> String {
-    let features = string_list(recording.arguments, "features");
-    let n = features.len();
-    let columns: Vec<String> = (1..=n).map(|i| format!("__arc_x[{i}] AS x{i}")).collect();
-    let regularisation = recording
-        .arguments
-        .get("regularisation")
-        .map_or_else(|| "0.0001".to_string(), format_sql_number);
-    let numbers = |key: &str, name: &str| {
-        format!(
-            "(SELECT list_transform(regexp_extract_all(json, '\"{name}\": (\\S+?),?\\n', 1), lambda s: CAST(s AS DOUBLE)) \
-             FROM __arc_mlpack.main.model WHERE key = '{key}')"
-        )
-    };
-    let list = |key: &str| {
-        format!(
-            "(SELECT from_json(json_extract(json, '$.parameters'), '[\"DOUBLE\"]') \
-             FROM __arc_mlpack.main.model WHERE key = '{key}')"
-        )
-    };
-    // softmax: a row per class, a column per term, the intercept first.
-    // SVM: a row per term, the intercept last, a column per class, on features
-    // scaled to their mean and deviation, which the coefficients are taken back from.
-    let (function, matrix) = if algorithm == "softmax_regression" {
-        (
-            "mlpack_softmax_regression_fit",
-            format!(
-                "__arc_grid AS (\n  \
-                   SELECT __arc_code, __arc_position, __arc_w[__arc_position * __arc_k + __arc_code + 1] AS __arc_value\n  \
-                   FROM (SELECT {} AS __arc_w, (SELECT count(*) FROM __arc_mlpack.main.classes) AS __arc_k),\n       \
-                     (SELECT __arc_code FROM __arc_mlpack.main.classes),\n       \
-                     (SELECT unnest(range(0, {n} + 1)) AS __arc_position)\n\
-                 )",
-                numbers("model", "elem")
-            ),
-        )
-    } else {
-        (
-            "mlpack_linear_svm_train",
-            format!(
-                "__arc_scaled AS MATERIALIZED (\n  \
-                   SELECT __arc_code, __arc_position,\n         \
-                     __arc_w[__arc_code * ({n} + 1) + CASE WHEN __arc_position = 0 THEN {n} + 1 ELSE __arc_position END] AS __arc_v,\n         \
-                     __arc_mean[nullif(__arc_position, 0)] AS __arc_mean, __arc_sd[nullif(__arc_position, 0)] AS __arc_sd\n  \
-                   FROM (SELECT {} AS __arc_w, {} AS __arc_mean, {} AS __arc_sd),\n       \
-                     (SELECT __arc_code FROM __arc_mlpack.main.classes),\n       \
-                     (SELECT unnest(range(0, {n} + 1)) AS __arc_position)\n\
-                 ),\n\
-                 __arc_grid AS (\n  \
-                   SELECT __arc_code, 0 AS __arc_position,\n         \
-                     sum(CASE WHEN __arc_position = 0 THEN __arc_v ELSE -__arc_v * __arc_mean / __arc_sd END) AS __arc_value\n  \
-                   FROM __arc_scaled GROUP BY __arc_code\n  \
-                   UNION ALL\n  \
-                   SELECT __arc_code, __arc_position, __arc_v / __arc_sd FROM __arc_scaled WHERE __arc_position > 0\n\
-                 )",
-                numbers("model", "elem"),
-                list("means"),
-                list("stds"),
-            ),
-        )
-    };
-    format!(
-        "SET mlpack_silent = true;\n\
-         ATTACH IF NOT EXISTS ':memory:' AS __arc_mlpack;\n\
-         CREATE OR REPLACE TABLE __arc_mlpack.main.rows AS\n  {}\n  LIMIT {MLPACK_MAX_ROWS} + 1;\n\
-         CREATE OR REPLACE TABLE __arc_mlpack.main.classes AS\n\
-         WITH __arc_rows AS (SELECT * FROM __arc_mlpack.main.rows),\n\
-         __arc_checked AS (\n  \
-           SELECT CASE WHEN count(*) > {MLPACK_MAX_ROWS}\n              \
-             THEN error('train-linear-model: {algorithm} trains on at most {MLPACK_MAX_ROWS} rows and the table holds more; take a sample first, or use naive_bayes')\n              \
-             ELSE {} END AS __arc_n\n  \
-           FROM __arc_rows\n\
-         )\n\
-         SELECT __arc_y AS __arc_class, row_number() OVER (ORDER BY __arc_y) - 1 AS __arc_code\n\
-         FROM (SELECT DISTINCT __arc_y FROM __arc_rows) CROSS JOIN __arc_checked WHERE __arc_n > 0;\n\
-         CREATE OR REPLACE TABLE __arc_mlpack.main.coded AS\n\
-         SELECT CAST(__arc_code AS DOUBLE) AS __arc_code, __arc_x\n\
-         FROM __arc_mlpack.main.rows JOIN __arc_mlpack.main.classes ON __arc_class = __arc_y\n\
-         ORDER BY __arc_code, __arc_x;\n\
-         CREATE OR REPLACE TABLE __arc_mlpack.main.features AS SELECT {} FROM __arc_mlpack.main.coded;\n\
-         CREATE OR REPLACE TABLE __arc_mlpack.main.labels AS SELECT __arc_code FROM __arc_mlpack.main.coded;\n\
-         CREATE OR REPLACE TABLE __arc_mlpack.main.options AS SELECT 'lambda' AS name, '{regularisation}' AS value;\n\
-         CREATE OR REPLACE TABLE __arc_mlpack.main.model (key VARCHAR, json VARCHAR);\n\
-         CREATE OR REPLACE TABLE __arc_mlpack.main.fitted AS SELECT * FROM {function}('__arc_mlpack.main.features', '__arc_mlpack.main.labels', '__arc_mlpack.main.options', '__arc_mlpack.main.model');\n\
-         CREATE OR REPLACE TABLE {} AS\n\
-         WITH __arc_rows AS (SELECT * FROM __arc_mlpack.main.rows),\n\
-         {matrix},\n\
-         __arc_params AS (\n  \
-           SELECT __arc_class, __arc_position, __arc_value,\n         \
-             CASE WHEN __arc_position = 0 THEN 'intercept' ELSE 'coefficient' END AS __arc_parameter\n  \
-           FROM __arc_grid JOIN __arc_mlpack.main.classes USING (__arc_code)\n\
-         )\n{}\
-         DETACH __arc_mlpack;\n",
-        training_rows(recording),
-        two_classes_or_error(algorithm, "count(*)"),
-        columns.join(", "),
-        quote_ident(recording.name),
-        model_table_tail(recording, "mlpack"),
-    )
-}
-
 // -------------------------------------------------------------- apply-model
 
 fn apply_model_parameters() -> serde_json::Value {
@@ -633,7 +480,7 @@ fn apply_model_parameters() -> serde_json::Value {
                 "x-kind": "column",
                 "x-new": true,
                 "description": "Name of a column added with the probability of the predicted class, for a \
-                    logistic, softmax or naive Bayes model. The run fails on a model that gives none.",
+                    logistic or naive Bayes model. The run fails on a model that gives none.",
             },
         }),
         &[],
@@ -673,7 +520,7 @@ fn apply_model_sql(recording: &Recording) -> String {
     let probability = arg_str(recording.arguments, "probability_column");
     let (probability_check, probability_select, probability_rename) = match probability {
         Some(column) => (
-            "\n    WHEN min(algorithm) IN ('linear_regression', 'linear_svm') THEN error('apply-model: a ' || min(algorithm) || ' model gives no probability; leave out probability_column')",
+            "\n    WHEN min(algorithm) = 'linear_regression' THEN error('apply-model: a ' || min(algorithm) || ' model gives no probability; leave out probability_column')",
             ", __arc_p.__arc_probability",
             format!(
                 "ALTER TABLE {step} RENAME COLUMN __arc_probability TO {};\n",

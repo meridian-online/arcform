@@ -5,7 +5,7 @@
 //! `tests/fixtures/ml/reference.py` writes.
 //!
 //! What needs only DuckDB's own SQL runs unconditionally. A test that installs
-//! `stats_duck` or `mlpack` is `#[ignore]`d and run by the DuckDB 2.0.1 step of
+//! `stats_duck` is `#[ignore]`d and run by the DuckDB 2.0.1 step of
 //! `.github/workflows/ci.yml`.
 
 use std::path::{Path, PathBuf};
@@ -153,8 +153,7 @@ fn live_duckdb() -> PathBuf {
                 .expect("a DuckDB 2.0.1 command line");
             let out = Command::new(env!("CARGO_BIN_EXE_arc"))
                 .env("ARC_DUCKDB_BIN", &bin)
-                .args(["extensions", "ensure", "--ext", "mlpack"])
-                .args(["--ext", "stats_duck"])
+                .args(["extensions", "ensure", "--ext", "stats_duck"])
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{out:?}");
@@ -418,59 +417,6 @@ fn naive_bayes_trains_and_applies_as_scikit_learn_does() {
     );
 }
 
-/// The tables `mlpack` works on are gone when its step ends: they are no table of the
-/// Protocol, link no two steps, and draw no warning about SQL arc wrote. The seed fails,
-/// so nothing is installed; the run's contract holds what arc read either way.
-#[test]
-fn a_training_steps_working_tables_are_not_the_protocols() {
-    let p = Protocol::new(
-        "SELECT error('stop here');\nCREATE OR REPLACE TABLE iris AS SELECT 1 AS id;\n",
-    );
-    for (name, algorithm) in [
-        ("softmax", "algorithm=softmax_regression"),
-        ("svm", "algorithm=linear_svm"),
-        ("model", "algorithm=naive_bayes"),
-    ] {
-        let args = ["target_column=species", FEATURES, algorithm];
-        p.record("train-linear-model", "iris", name, &args);
-    }
-    let printed = p.fails(&["run"]);
-    assert!(printed.contains("stop here"), "{printed}");
-    assert!(!printed.contains("calls the table function"), "{printed}");
-
-    let contract = std::fs::read_dir(p.dir.join("build/.arcform/runs"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|x| x == "json"))
-        .expect("a run contract");
-    let contract: Value = serde_json::from_slice(&std::fs::read(contract).unwrap()).unwrap();
-    let assets: Vec<(&str, &Value, &Value)> = contract["assets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| {
-            (
-                a["name"].as_str().unwrap(),
-                &a["produced_by"],
-                &a["consumed_by"],
-            )
-        })
-        .collect();
-    let mut tables: Vec<&str> = assets.iter().map(|(name, ..)| *name).collect();
-    tables.sort_unstable();
-    assert_eq!(tables, ["iris", "model", "softmax", "svm"], "{assets:?}");
-    for (name, by, read_by) in &assets {
-        let maker = if *name == "iris" { "seed" } else { name };
-        assert_eq!(by.as_str(), Some(maker), "{name}: {by}");
-        let readers = read_by.as_array().map_or(0, Vec::len);
-        assert_eq!(
-            readers,
-            if *name == "iris" { 3 } else { 0 },
-            "{name}: {read_by}"
-        );
-    }
-}
-
 /// A model scores rows of a table that never held its target, matches features
 /// whatever their case or place, keeps a row it cannot score, and predicts in the
 /// target's own type.
@@ -563,15 +509,6 @@ fn modelling_operations_refuse_a_table_they_cannot_use() {
             &["target_column=species", "features=petal_width,species"],
             "species",
         ),
-        (
-            "train-linear-model",
-            &[
-                "target_column=petal_width",
-                "features=petal_length",
-                "regularisation=1",
-            ],
-            "takes no `regularisation`",
-        ),
     ] {
         let err = p.refuses(op, "iris", rest);
         assert!(err.contains(says), "{op} {rest:?}: {err}");
@@ -618,18 +555,6 @@ fn each_operation_declares_the_extension_its_sql_loads() {
         (
             "m3",
             "train-linear-model",
-            train("algorithm=softmax_regression"),
-            Some("mlpack"),
-        ),
-        (
-            "m4",
-            "train-linear-model",
-            train("algorithm=linear_svm"),
-            Some("mlpack"),
-        ),
-        (
-            "m5",
-            "train-linear-model",
             train("algorithm=naive_bayes"),
             None,
         ),
@@ -652,13 +577,7 @@ fn each_operation_declares_the_extension_its_sql_loads() {
             Some("stats_duck"),
         ),
     ] {
-        let out = p.record(op, "iris", name, &args);
-        let notes = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert_eq!(
-            notes.contains("2048 rows"),
-            extension == Some("mlpack"),
-            "{name}: {notes}"
-        );
+        p.record(op, "iris", name, &args);
         let manifest = arcform::spec::Manifest::load(&p.dir).unwrap();
         let step = manifest.steps.iter().find(|s| s.name == name).unwrap();
         assert_eq!(
@@ -791,6 +710,18 @@ fn regressions_match_scikit_learn_live() {
     );
     let version = p.column::<String>("SELECT DISTINCT library || library_version FROM line");
     assert!(version[0].starts_with("stats_duckv"), "{version:?}");
+
+    p.record(
+        "apply-model",
+        "iris",
+        "unsure",
+        &["read:model=line", "probability_column=p"],
+    );
+    let err = p.fails(&["run"]);
+    assert!(
+        err.contains("a linear_regression model gives no probability"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -826,90 +757,6 @@ fn regressions_refuse_data_they_cannot_fit_live() {
         let err = p.fails(&["run"]);
         assert!(err.contains(says), "{rest:?}: {err}");
     }
-}
-
-#[test]
-#[ignore = "installs mlpack from the community registry"]
-fn softmax_and_svm_match_scikit_learn_live() {
-    let p = Protocol::iris().live();
-    for (name, algorithm) in [("softmax", "softmax_regression"), ("svm", "linear_svm")] {
-        let model = format!("{name}_model");
-        let algorithm = format!("algorithm={algorithm}");
-        p.record(
-            "train-linear-model",
-            "iris",
-            &model,
-            &["target_column=species", FEATURES, &algorithm],
-        );
-        let read = format!("read:model={model}");
-        let mut args = vec![read.as_str()];
-        if name == "softmax" {
-            args.push("probability_column=p");
-        }
-        p.record("apply-model", "iris", name, &args);
-    }
-    p.ok(&["run"]);
-    let reference = reference();
-    for name in ["softmax", "svm"] {
-        assert_eq!(
-            p.column::<String>(&format!("SELECT prediction FROM {name} ORDER BY id")),
-            texts(&reference[name]),
-            "{name}"
-        );
-    }
-    close(
-        "softmax probability",
-        &p.column::<f64>("SELECT p FROM softmax ORDER BY id"),
-        &numbers(&reference["softmax_probability"]),
-        1e-4,
-    );
-    // Nothing the extension worked on is left in the Protocol's database.
-    assert_eq!(
-        p.column::<String>("SELECT table_name FROM duckdb_tables() WHERE table_name NOT LIKE '\\_arcform%' ESCAPE '\\' ORDER BY table_name"),
-        ["iris", "softmax", "softmax_model", "svm", "svm_model"]
-    );
-    p.record(
-        "apply-model",
-        "iris",
-        "unsure",
-        &["read:model=svm_model", "probability_column=p"],
-    );
-    let err = p.fails(&["run"]);
-    assert!(
-        err.contains("a linear_svm model gives no probability"),
-        "{err}"
-    );
-}
-
-/// `mlpack` ends the DuckDB process past 2,048 training rows; the step stops first.
-/// A table of any size is scored, since scoring does not use it.
-#[test]
-#[ignore = "installs mlpack from the community registry"]
-fn mlpack_trains_on_as_many_rows_as_it_can_and_no_more_live() {
-    let seed = |rows: usize| {
-        format!(
-            "CREATE OR REPLACE TABLE t AS SELECT i % 100 AS x, CASE WHEN i % 100 > 50 THEN 'hi' ELSE 'lo' END AS y FROM range({rows}) r(i);\n\
-             CREATE OR REPLACE TABLE wide AS SELECT i % 100 AS x FROM range(5000) r(i);\n"
-        )
-    };
-    let args = ["target_column=y", "features=x", "algorithm=linear_svm"];
-    let p = Protocol::new(&seed(2048)).live();
-    p.record("train-linear-model", "t", "model", &args);
-    p.record("apply-model", "wide", "scored", &["read:model=model"]);
-    p.ok(&["run"]);
-    // The classes meet at 50.5; the penalty lets the boundary sit a little off it.
-    assert_eq!(
-        p.column::<i64>("SELECT count(*) FROM scored WHERE prediction = CASE WHEN x > 55 THEN 'hi' WHEN x < 45 THEN 'lo' END"),
-        [4450]
-    );
-
-    let p = Protocol::new(&seed(2049)).live();
-    p.record("train-linear-model", "t", "model", &args);
-    let err = p.fails(&["run"]);
-    assert!(
-        err.contains("trains on at most 2048 rows and the table holds more"),
-        "{err}"
-    );
 }
 
 #[test]
