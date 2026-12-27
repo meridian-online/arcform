@@ -635,7 +635,7 @@ impl PlannedConnectionNeeds {
                 unique.push(needs.clone());
             }
         };
-        for step in manifest.leaves() {
+        for step in manifest.in_run_order() {
             if will_run.contains(&step.name)
                 && let Some(needs) = self.steps.get(&step.name)
             {
@@ -695,7 +695,7 @@ impl ConnectionSession {
         resolver: &crate::secrets::SecretResolver,
         engine_version: Option<&semver::Version>,
     ) -> Self {
-        let names = if manifest.has_sql_steps() {
+        let names = if manifest.has_sql_to_run() {
             crate::connection::all_connection_names(manifest)
         } else {
             std::collections::BTreeSet::new()
@@ -768,7 +768,23 @@ impl ConnectionSession {
         }
 
         let mut steps = HashMap::new();
-        for step in manifest.leaves() {
+        // A block is walked too: its condition is SQL the engine runs, as a wait's query
+        // is, and each connects to the databases it names.
+        for step in manifest.in_run_order() {
+            let asks = step.only_if.as_deref().or_else(|| {
+                step.wait
+                    .as_ref()
+                    .and_then(|wait| wait.r#for.query.as_deref())
+            });
+            if let Some(query) = asks {
+                let parsed =
+                    crate::introspect::read_sql_with_connections(query, "duckdb", None, &catalog);
+                steps.insert(
+                    step.name.clone(),
+                    crate::connection::needed(query, Some(&parsed), &self.names, &defs),
+                );
+                continue;
+            }
             let Some(sql_file) = step.sql_file() else {
                 continue;
             };
@@ -2200,7 +2216,7 @@ pub(crate) fn run_with_request(
         .map_err(refuse)?;
         will_run = if overrides.no_publish {
             manifest
-                .leaves()
+                .in_run_order()
                 .into_iter()
                 .filter(|s| staleness.stale.contains(&s.name) && !step_publishes(s))
                 .map(|s| s.name.clone())
@@ -3189,7 +3205,7 @@ pub(crate) fn check_secrets(
             let session = ConnectionSession::new(&manifest, dir, &db_path, &resolver, None);
             let planned = session.plan_needs(&manifest, dir, &built.sql_steps)?;
             let all_steps: std::collections::HashSet<String> = manifest
-                .leaves()
+                .in_run_order()
                 .into_iter()
                 .map(|s| s.name.clone())
                 .collect();

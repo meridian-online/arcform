@@ -129,7 +129,9 @@ enum FixtureTarget<'a> {
 /// fixture at that slot's declared path without removing any step. A fixture stands in for
 /// a file, so a step that makes a table, a directory input, and a publishing step (which
 /// never runs in a test) cannot have one. What is left must not reach the network: a fetch
-/// step with no fixture, a SQL step reading or writing a URL, or an unfixtured
+/// step with no fixture, a SQL step reading or writing a URL, a wait for an address, a
+/// block's list or condition or a wait's query that reads a URL or a remote connection
+/// (nothing can stand in for those), or an unfixtured
 /// `run_protocol` step whose local child (recursively) fails those invariants or is a
 /// registry reference refuses the test.
 ///
@@ -640,6 +642,8 @@ pub(super) fn inspect_protocol(
         let a = step_assets(graph, step, &empty_assets);
         let instead = if step.is_check() || step.is_measure() {
             "a fixture cannot stand in for a check or a measure"
+        } else if step.wait.is_some() {
+            "a fixture cannot stand in for a wait"
         } else {
             "give the step a table fixture under fixtures:"
         };
@@ -1284,6 +1288,32 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("a test cannot reach"), "{err}");
+    }
+
+    #[test]
+    fn a_list_over_a_table_on_a_remote_connection_refuses_the_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: t\nconnections:\n  app_db:\n    type: postgres\n    host: db.internal\nsteps:\n  - name: b\n    for_each: { table: app_db.public.orders, key: id }\n    steps:\n      - name: s\n        command: \"true\"\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let err = plan_test(&manifest, &graph, dir.path(), &test_with(&[], &[]))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            err.contains("block 'b' reads app_db.public.orders on connection 'app_db'"),
+            "{err}"
+        );
+        assert!(err.contains("a test cannot reach"), "{err}");
+
+        // A list over a table of the Protocol's own is not the network.
+        let local = Manifest::from_yaml_str(
+            "name: t\nsteps:\n  - name: b\n    for_each: { table: listed, key: id }\n    steps:\n      - name: s\n        command: \"true\"\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&local, dir.path());
+        plan_test(&local, &graph, dir.path(), &test_with(&[], &[])).expect("a local list");
     }
 
     #[test]

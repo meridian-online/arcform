@@ -2291,6 +2291,17 @@ impl Manifest {
         }
     }
 
+    /// Whether the engine has SQL of this Protocol's to run: a step's or a hook's file, a
+    /// block's condition or a wait's query. A connection is planned for any of them.
+    pub(crate) fn has_sql_to_run(&self) -> bool {
+        self.has_sql_steps()
+            || self.blocks().any(|block| block.only_if.is_some())
+            || self
+                .leaves()
+                .iter()
+                .any(|step| step.wait.as_ref().is_some_and(|w| w.r#for.query.is_some()))
+    }
+
     /// Check if any steps or hooks use the SQL engine.
     pub(crate) fn has_sql_steps(&self) -> bool {
         let hook_has_sql = [

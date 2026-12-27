@@ -492,13 +492,18 @@ impl AssetGraph {
 
             if written.is_block() {
                 if let Some(list) = &written.for_each {
+                    // The list's table is read as a query on it is, so one on a
+                    // connection is that connection's and not a table of the Protocol's.
                     if let Some(table) = &list.table {
-                        StepAssets::record(
-                            &mut step_assets.reads,
-                            &mut step_assets.declared_case,
-                            &mut step_assets.declared_kind,
-                            table,
-                            AssetKind::Table,
+                        read_inline_query(
+                            manifest,
+                            written,
+                            "for_each",
+                            &format!("SELECT * FROM {table}"),
+                            duckdb,
+                            &connections,
+                            &mut graph,
+                            &mut step_assets,
                         );
                     }
                     if let Some(file) = &list.file {
@@ -1771,6 +1776,37 @@ mod tests {
         for named in ["'paths'", "'latest'", "engine: duckdb", "connections:"] {
             assert!(refused.contains(named), "{named} missing: {refused}");
         }
+    }
+
+    // A list makes its items table on the block's node, and it is a local table like any
+    // other: a later step on the connection that names it unqualified is refused.
+    #[test]
+    fn a_lists_items_table_is_a_local_table_to_a_passthrough_step() {
+        let read = |sql: &str| {
+            introspect::test_reading::with(
+                |_| panic!("a passthrough step must not be read by DuckDB"),
+                || {
+                    built_graph(
+                        "name: t\nengine: postgres\nsteps:\n  \
+                         - name: b\n    for_each: { values: [x, y], key: k }\n    steps:\n      \
+                         - name: inner\n        command: \"true\"\n  \
+                         - name: after\n    sql: models/after.sql\n",
+                        &[("models/after.sql", sql)],
+                    )
+                },
+            )
+        };
+        let (_dir, manifest, built) = read("CREATE TABLE after AS SELECT * FROM b_items;\n");
+        let refused = built
+            .graph
+            .validate_passthrough_refs(&manifest)
+            .unwrap_err()
+            .to_string();
+        for named in ["'after'", "b_items", "'b'"] {
+            assert!(refused.contains(named), "{named} missing: {refused}");
+        }
+        let (_dir, manifest, built) = read("CREATE TABLE after AS SELECT * FROM public.b_items;\n");
+        built.graph.validate_passthrough_refs(&manifest).unwrap();
     }
 
     // The tables arc keeps its measures in are not graph assets for a check or a measure,
