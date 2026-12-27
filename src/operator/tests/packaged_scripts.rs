@@ -296,6 +296,11 @@ fn no_packaged_script_writes_over_the_spec() {
             "model: m\nscore: t.parquet\nout: arcform.yaml",
         ),
         (
+            "hmmlearn",
+            "parameters",
+            "input: t.parquet\norder_by: t\nvalues: [v]\nstates: 2\nout: new/o.parquet\nparameters: arcform.yaml",
+        ),
+        (
             "umap_project",
             "out",
             "input: t.parquet\ncolumns: [a, b]\nout: arcform.yaml",
