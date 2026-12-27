@@ -1104,6 +1104,10 @@ mod tests {
                 r#""app_db"."public"."order-lines""#,
             ),
             (r#""a.b".c"#, r#""a.b"."c""#),
+            // A quote at one end only is part of the name, not a quoted name.
+            (r#""a"b"#, r#""""a""b""#),
+            (r#"a"b""#, r#""a""b""""#),
+            (" listed ", r#""listed""#),
         ] {
             assert_eq!(
                 query(table),
