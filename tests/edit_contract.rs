@@ -58,7 +58,11 @@ fn arc_run(dir: &Path) {
 
 /// Step names, in order, as the loader sees them.
 fn step_names(manifest: &Manifest) -> Vec<&str> {
-    manifest.steps.iter().map(|s| s.name.as_str()).collect()
+    manifest
+        .top_level_steps()
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect()
 }
 
 // ------------------------------------------------------------ byte preservation
@@ -735,7 +739,7 @@ fn edit_spec_applies_validates_and_writes_atomically() {
     // edited param default is what the run used.
     let reloaded = Manifest::load(dir.path()).expect("the written spec loads");
     assert_eq!(reloaded.params["port"].default.as_deref(), Some("hobart"));
-    assert_eq!(reloaded.steps[3].timeout_sec, Some(15.0));
+    assert_eq!(reloaded.top_level_steps()[3].timeout_sec, Some(15.0));
     arc_run(dir.path());
     let report = std::fs::read_to_string(dir.path().join("data/report.csv")).unwrap();
     assert!(
@@ -752,32 +756,9 @@ fn create_spec_serialises_directly_and_the_result_runs() {
     let dir = tempfile::tempdir().expect("tempdir");
     let project = dir.path().join("fresh");
 
-    let mut manifest = Manifest {
-        name: "fresh".into(),
-        engine: "duckdb".into(),
-        engine_version: None,
-        extensions: Default::default(),
-        packs: Default::default(),
-        db: None,
-        secrets: Default::default(),
-        params: Default::default(),
-        inputs: Default::default(),
-        dotenv: Vec::new(),
-        timeout_sec: None,
-        defaults: None,
-        hooks: Default::default(),
-        steps: Vec::new(),
-        assets: Default::default(),
-        outputs: Vec::new(),
-        measure_history: Default::default(),
-        check_samples: true,
-        notify: None,
-        targets: Default::default(),
-        report: None,
-        selected_target: None,
-        connections: Default::default(),
-    };
-    manifest.steps.push(Step {
+    let mut manifest = Manifest::from_yaml_str("name: fresh\nengine: duckdb\n")
+        .expect("a Protocol with a name and no steps loads");
+    manifest.top_level_steps_mut().push(Step {
         name: "hello".into(),
         sql: None,
         description: None,
@@ -800,6 +781,10 @@ fn create_spec_serialises_directly_and_the_result_runs() {
         connection: None,
         extensions: Vec::new(),
         secrets: Vec::new(),
+        steps: None,
+        for_each: None,
+        only_if: None,
+        wait: None,
     });
 
     let out = create_spec(&project, &manifest).expect("create succeeds");
@@ -867,7 +852,7 @@ steps:
         text.ends_with("  - name: tidy\n    command: echo tidy\n"),
         "{text}"
     );
-    let fetch = &added.manifest().steps[0];
+    let fetch = &added.manifest().top_level_steps()[0];
     assert_eq!(fetch.stage.as_deref(), Some("acquire"));
     assert_eq!(fetch.group.as_deref(), Some("sources"));
     assert_eq!(fetch.tags, ["plumbing", "raw"]);

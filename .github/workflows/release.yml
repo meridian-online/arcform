@@ -83,7 +83,7 @@ jobs:
 
       - name: Build
         shell: bash
-        run: cargo build --release --locked --features mcp,bundled-duckdb,opendal --target "${{ matrix.target }}"
+        run: cargo build --release --locked --features mcp,bundled-duckdb,opendal,libpostal --target "${{ matrix.target }}"
 
       # Both macOS legs run on one Apple-silicon runner, so a leg that quietly built
       # for the host would still pass the smoke test (Rosetta runs either). The
@@ -212,9 +212,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --features mcp --lib finetype -- --include-ignored
-          cargo test --locked --features mcp --test finetype_validate -- --include-ignored
-          cargo test --locked --features mcp --test table_profile -- --include-ignored
-          cargo test --locked --features mcp --test skills
+          cargo test --locked --features mcp --test tools finetype_validate:: -- --include-ignored
+          cargo test --locked --features mcp --test tools table_profile:: -- --include-ignored
+          cargo test --locked --features mcp --test cli skills::
 
   release:
     name: Create the GitHub release

@@ -13,7 +13,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-mod common;
+use crate::common;
 use common::{arc_run, arc_run_raw, step_outcome};
 
 #[path = "../src/lake/test_server.rs"]

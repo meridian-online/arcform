@@ -714,9 +714,19 @@ fn transpose_table_sql(recording: &Recording) -> String {
         };
         (select_expr, idents.join(", "))
     };
+    // A column of that name is a row of the result, unless it is not transposed or is
+    // the header itself.
+    let is_header = |name: &str| name.eq_ignore_ascii_case("__arc_header");
+    let transposed = cols.is_empty() || cols.iter().any(|c| is_header(c));
+    let working: &[&str] = if transposed && !header_col.is_some_and(is_header) {
+        &["__arc_header"]
+    } else {
+        &[]
+    };
+    let guard = refuse_working_columns(TRANSPOSE_TABLE, &[(recording.on, working)]);
     format!(
         "BEGIN TRANSACTION;\n\
-         CREATE OR REPLACE TABLE {table} AS\n\
+         {guard}CREATE OR REPLACE TABLE {table} AS\n\
          WITH __arc_raw AS (\n\
            SELECT {header_expr} AS __arc_header, {select_cols}\n\
            FROM {}\n\

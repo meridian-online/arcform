@@ -1,0 +1,4 @@
+[env]
+# libpostal's C source (the `libpostal` feature) assigns one pointer type to another in a
+# function arc never calls. GCC 14 and later refuse that unless told otherwise.
+CFLAGS = "-Wno-incompatible-pointer-types"

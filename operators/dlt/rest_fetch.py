@@ -32,6 +32,10 @@ reproducible file needs and dlt does not give:
     reports its record count. Fewer records than that count minus the tolerance is a
     paging failure that stopped early, and nothing is written (exit 1).
 
+  SOURCE STATUS. When the API's own answer stopped the fetch, the last line on stderr is
+    `arc-source-status: <code>`, which arc reads. A failure with no answer, such as a
+    refused connection, and a refusal by an OAuth2 token endpoint print no such line.
+
   PAGING LOOPS. A GET page whose final URL, query included, was already read in this
     run is a next link that leads back to an earlier page; the fetch fails (exit
     1) and writes nothing. An empty page alone does not end the fetch: some cursor APIs
@@ -154,7 +158,10 @@ def write_records(records: list, out: str) -> None:
     """Sort the canonical lines by their UTF-8 bytes, write `<out>.part`, rename."""
     lines = sorted(canonical_line(r).encode("utf-8") for r in records)
     part = out + ".part"
-    with open(part, "wb") as fh:  # "wb" truncates a stale .part from a killed run
+    # A killed run can leave a stale .part. A symbolic link left at that name would carry
+    # the write to the file it points to, so whatever is there goes and "x" makes it new.
+    _remove(part)
+    with open(part, "xb") as fh:
         for line in lines:
             fh.write(line)
             fh.write(b"\n")
@@ -248,6 +255,7 @@ def _build_dlt_auth(auth_cfg: dict) -> object:
         def no_redirect_token_send(request, **kwargs):
             kwargs["allow_redirects"] = False
             resp = orig_token_send(request, **kwargs)
+            resp.from_token_endpoint = True  # see source_status
             if resp.is_redirect:
                 raise ValueError(
                     "OAuth2 token endpoint returned a redirect; refusing to follow redirect carrying client credentials"
@@ -449,6 +457,21 @@ def _innermost(exc: BaseException) -> BaseException:
     return exc
 
 
+def source_status(exc: BaseException) -> int | None:
+    """The status, 400 or over, with which the API stopped the fetch; None for any other
+    failure. A token endpoint's refusal says nothing of the resource, so it is left out."""
+    seen = set()
+    node: BaseException | None = exc
+    while node is not None and id(node) not in seen:
+        seen.add(id(node))
+        response = getattr(node, "response", None)
+        status = getattr(response, "status_code", None)
+        if isinstance(status, int) and status >= 400:
+            return None if getattr(response, "from_token_endpoint", False) else status
+        node = node.__cause__ or node.__context__
+    return None
+
+
 def _one_line(exc: BaseException) -> str:
     root = _innermost(exc)
     text = str(root).strip().splitlines()
@@ -512,6 +535,9 @@ def main() -> None:
             print(f"error: {_redact_text(str(root), auth_config)}", file=sys.stderr)
         else:
             print(f"error: fetch failed: {_redact_text(_one_line(exc), auth_config)}", file=sys.stderr)
+            status = source_status(exc)
+            if status is not None:
+                print(f"arc-source-status: {status}", file=sys.stderr)
         sys.exit(1)
 
     if args.expect_total_path is not None:

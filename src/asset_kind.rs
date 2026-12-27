@@ -107,7 +107,7 @@ pub fn is_remote(path: &str) -> bool {
 /// A `side.db` declared that way could be truncated or deleted and the step still
 /// reported `[skip: hash_clean]` at exit 0. A step that re-runs forever is expensive
 /// and visible; a step certifying an artifact it can no longer read is neither.
-/// `runner::tests::test_bare_produces_ordering_token_reruns_rather_than_settling`
+/// `runner::tests::directory_assets::test_bare_produces_ordering_token_reruns_rather_than_settling`
 /// and `tests/bare_produces_ordering_token.rs` pin that trade from both ends.
 ///
 /// The failure mode when this lands on a name that is really a directory: `fs::read`

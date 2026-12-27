@@ -15,7 +15,8 @@ use serde_yaml::Value;
 use super::column_transform::{
     quote_table_ref, split_table_ref, validate_distinct_tables, validate_table_ref,
 };
-use super::{OpAssets, OpContext, Operator, measure_file, sql_string_literal};
+use super::parquet_export::measure_file;
+use super::{OpAssets, OpContext, Operator, sql_string_literal};
 use crate::asset_kind::AssetKind;
 use crate::contract::quote_ident;
 use crate::engine::StepOutput;

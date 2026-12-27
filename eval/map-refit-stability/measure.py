@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.12,<3.13"
 # dependencies = [
-#   "duckdb>=1,<2",
+#   "duckdb>=2,<3",
 #   "numpy>=1.26,<3",
 # ]
 # ///
@@ -10,7 +10,7 @@
 This operator persists nothing between invocations, so appending rows means
 refitting the whole map on the next run, and a refit moves every point. Nobody had
 measured how much. This does, against a real corpus, through the shipped operators
-(`text_embed@1` then `umap_project@1`) rather than a reimplementation of either.
+(the extension the `embed-text` operation calls, then `umap_project@1`) rather than a reimplementation of either.
 
 CORPUS. `corpus.parquet` beside this script — 4,500 rows (`name`, `category`,
 `description`), COMMITTED, so a clean checkout can re-derive every number below
@@ -35,20 +35,16 @@ order become the appended rows, so append fraction f draws its rows from the sam
 pool for every f up to the largest.
 
 MODEL. `minishlab/potion-base-8M`, at the revision the embedding extension was built
-from. The weights are inside the extension; the three files fetched into `.cache/`
-beside this script exist so the harness can DECLARE which model it is embedding with
-and have the run refuse if the extension carries a different one — the same
-`model:` + `model_release:` pair a Protocol would write. Gitignored: the harness
-re-derives them rather than shipping 28.8 MB in git.
+from. The weights are inside the extension, which reports the model it carries; the run
+stops if that is not the one named here.
 
 EXTENSION. Set `ARC_SUBTOKEN_EXTENSION` to a built artifact. It is not fetched here
 and there is no default path — it is an input to the measurement like the corpus, and a
 harness that quietly found one somewhere would not be able to say which build produced
 these numbers.
 
-METHOD. For each experiment, write a Parquet slice, run the real
-`operators/text_embed/text_embed.py` over it (--metric is umap_project's, not
-text_embed's) to get 256-d vectors, then the real `operators/umap_project/umap_project.py`
+METHOD. For each experiment, write a Parquet slice, call the extension's
+`subtoken_embed()` over it to get 256-d vectors, then the real `operators/umap_project/umap_project.py`
 (metric cosine, defaults otherwise — SEED=42 is pinned inside that script and cannot be
 overridden from here, which is the point: every fit below uses the operator's own
 seed). Five fits:
@@ -89,7 +85,7 @@ compares map to map. This also compares each base row's true 256-d neighbourhood
 control_A against its true 256-d neighbourhood in the comparison experiment — over the
 SAME base rows and the SAME K=20 the map side uses, so the two overlaps are directly
 subtractable. A base row's own EMBEDDING VECTOR never changes when other rows are
-appended — `text_embed` is a per-row function of that row's text alone, confirmed here
+appended — `subtoken_embed()` is a per-row function of that row's text alone, confirmed here
 by `base_vectors_moved_by_append` in results.json, which measures 0.0 every run — so
 what changes a base row's true neighbour SET is competition: an appended row lands
 close enough in cosine space to displace one of its previous neighbours. Competition
@@ -181,7 +177,6 @@ import os
 import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
 from typing import NamedTuple
 
@@ -190,23 +185,14 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-CACHE = HERE / ".cache"
 BUILD = HERE / "build"
-MODEL_DIR = CACHE / "potion-base-8M"
 CORPUS = HERE / "corpus.parquet"  # committed — see the CORPUS section above
-TEXT_EMBED = REPO / "operators" / "text_embed" / "text_embed.py"
 UMAP_PROJECT = REPO / "operators" / "umap_project" / "umap_project.py"
 
-# Pinned to the revision the extension was built from, not to `main`. The model check
-# is over exact bytes, so a branch that moves would make the declaration uncheckable
-# the next time someone re-derived the cache.
+# The model the extension must report, or the run stops.
 MODEL_ID = "minishlab/potion-base-8M"
 MODEL_REVISION = "bf8b056651a2c21b8d2565580b8569da283cab23"
 MODEL_RELEASE = f"{MODEL_ID}@{MODEL_REVISION}"
-MODEL_URLS = {
-    name: f"https://huggingface.co/{MODEL_ID}/resolve/{MODEL_REVISION}/{name}"
-    for name in ("model.safetensors", "tokenizer.json", "config.json")
-}
 
 BASE_N = 3000
 APPEND_FRACTIONS = {"append_05": 0.05, "append_20": 0.20, "append_50": 0.50}
@@ -220,7 +206,7 @@ DENSITY_DUP_SUFFIX = "__density_dup"
 
 # density_control's bar for "measurably lower". The measured gap between it and
 # append_05's own vector overlap is ~0.073 on the committed corpus/model — every
-# figure here is exactly deterministic (text_embed is a pure per-row function, UMAP's
+# figure here is exactly deterministic (subtoken_embed is a pure per-row function, UMAP's
 # SEED is pinned), so this is not read against sampling noise. 0.03 is comfortably
 # below the measured gap and comfortably above zero, so it catches a comparison that
 # stopped moving without being brittle to a small corpus or model change.
@@ -280,22 +266,11 @@ MOSTLY_INFORMATION_MAX_GAP = 0.05
 
 
 class Fit(NamedTuple):
-    """Where one experiment's two outputs landed — the 256-d vectors `text_embed`
-    wrote, and the 2D coordinates `umap_project` derived from them."""
+    """Where one experiment's two outputs landed — the 256-d vectors the
+    extension gave, and the 2D coordinates `umap_project` derived from them."""
 
     embedded: Path
     projected: Path
-
-
-def ensure_model() -> None:
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    for name, url in MODEL_URLS.items():
-        dest = MODEL_DIR / name
-        if dest.is_file() and dest.stat().st_size > 0:
-            continue
-        print(f"[measure] fetching {name} …", file=sys.stderr)
-        with urllib.request.urlopen(url, timeout=120) as resp, open(dest, "wb") as f:
-            f.write(resp.read())
 
 
 def extension() -> Path:
@@ -517,23 +492,25 @@ def build_ood_control_slice(con: duckdb.DuckDBPyConnection, n_rows: int) -> int:
 
 
 def embed(tag: str) -> Path:
-    """Run the real text_embed@1 operator over `{tag}.parquet`, writing
+    """Embed `{tag}.parquet`'s descriptions with the extension, writing
     `{tag}_embedded.parquet` (adds a 256-d `embedding` column) and returning its
-    path."""
+    path. One thread and preserved insertion order keep the output's bytes the same
+    from run to run."""
     src = BUILD / f"{tag}.parquet"
     embedded = BUILD / f"{tag}_embedded.parquet"
-    run(
-        [
-            "uv", "run", str(TEXT_EMBED),
-            "--input", str(src),
-            "--text-column", "description",
-            "--extension", str(extension()),
-            "--out", str(embedded),
-            # Declared and checked: if the artifact carries a different model, the run
-            # stops instead of writing numbers nobody could attribute.
-            "--model", str(MODEL_DIR),
-            "--model-release", MODEL_RELEASE,
-        ]
+    con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+    con.execute("SET threads TO 1")
+    con.execute(f"LOAD '{extension().as_posix()}'")
+    reported = con.execute("SELECT subtoken_version()").fetchone()[0]
+    if f"{MODEL_ID}@{MODEL_REVISION[:12]}" not in reported:
+        raise SystemExit(f"measure.py: the extension carries another model: {reported}")
+    con.execute(
+        f"""
+        COPY (
+            SELECT *, CAST(subtoken_embed(description) AS FLOAT[256]) AS embedding
+            FROM read_parquet('{src.as_posix()}')
+        ) TO '{embedded.as_posix()}' (FORMAT parquet, COMPRESSION zstd)
+        """
     )
     return embedded
 
@@ -691,8 +668,7 @@ def compare(
 
 def main() -> int:
     started = time.time()
-    extension()  # fail before the fetch if the artifact is missing
-    ensure_model()
+    extension()  # fail before any work if the artifact is missing
     con = duckdb.connect()
     counts = build_corpus_slices(con)
     print(f"[measure] slices: {counts}", file=sys.stderr)

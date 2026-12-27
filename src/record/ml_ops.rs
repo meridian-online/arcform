@@ -7,6 +7,7 @@
 //! tests.
 
 use super::extension_ops::{arg_bool, arg_str, forbid_args, require_arg};
+use super::join_ops::{format_sql_number, sql_literal};
 use super::table_ops::{check_disjoint_columns, check_no_duplicate_columns};
 use super::*;
 
@@ -543,6 +544,7 @@ fn apply_model_sql(recording: &Recording) -> String {
         ),
         None => ("", "", String::new()),
     };
+    let guard = refuse_working_columns(APPLY_MODEL, &[(recording.on, &["__arc_rn"])]);
     let known: Vec<String> = SCORED_ALGORITHMS.iter().map(|a| sql_literal(a)).collect();
     // The model names its features, so they are not known until the run: the two
     // variables hand their names, and the prediction's type, to `COLUMNS`.
@@ -571,7 +573,7 @@ fn apply_model_sql(recording: &Recording) -> String {
            FROM (SELECT list(lower(column_name)) AS __arc_have FROM (DESCRIBE SELECT * FROM {table}))\n\
          ));\n\
          BEGIN TRANSACTION;\n\
-         CREATE OR REPLACE TABLE {step} AS\n\
+         {guard}CREATE OR REPLACE TABLE {step} AS\n\
          WITH __arc_t AS MATERIALIZED (SELECT row_number() OVER () AS __arc_rn, * FROM {table}),\n\
          __arc_x AS (\n  \
            SELECT __arc_rn, CAST(COLUMNS(lambda c: list_contains(getvariable('__arc_features'), lower(c))) AS DOUBLE) FROM __arc_t\n\
@@ -750,9 +752,10 @@ fn cluster_rows_sql(recording: &Recording) -> String {
         "hierarchical" => hierarchical_ctes(recording),
         _ => dbscan_ctes(recording),
     };
+    let guard = refuse_working_columns(CLUSTER_ROWS, &[(recording.on, &["__arc_rn"])]);
     format!(
         "BEGIN TRANSACTION;\n\
-         CREATE OR REPLACE TABLE {step} AS\n\
+         {guard}CREATE OR REPLACE TABLE {step} AS\n\
          WITH RECURSIVE\n\
          __arc_t AS MATERIALIZED (SELECT row_number() OVER () AS __arc_rn, * FROM {}),\n\
          __arc_x AS MATERIALIZED (\n  \

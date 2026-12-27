@@ -19,7 +19,7 @@ One Protocol can also run another as a step. The [`run_protocol`](../operators/r
 
 ## Carry a script in the Protocol
 
-The [`uv`](../operators/uv/README.md) operator runs a Python script kept in the Protocol's folder. The step pins the script by its SHA-256 and each package to an exact version, so a later run uses the same code. It also says what the script reads and writes, which places the step in the Protocol's graph.
+The [`uv`](../operators/uv/README.md) operator runs a Python script kept in the Protocol's folder. The step pins the script by its SHA-256 and each package to an exact version, so a later run uses the same code. It also says what the script reads and writes, which places the step in the Protocol's graph. [`bun`](../operators/bun/README.md) does the same for JavaScript and TypeScript, and [`uvr`](../operators/uvr/README.md) for R, where the step also pins the version of R.
 
 For another language or a command line tool, use a `command:` step. arc runs its line on [the shell built into arc](COMMAND_SHELL.md), and does not install the tool for you. Declare each program the line calls under the step's `preconditions:`, with a command that prints its version, or `arc run` refuses the Protocol before any step runs. Shell builtins and a few file utilities such as `cp` and `mkdir` need no declaration; [Allowed programs](COMMAND_SHELL.md#allowed-programs) lists them.
 

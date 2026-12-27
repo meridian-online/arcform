@@ -3,7 +3,7 @@
 //! binary. Needs a DuckDB 2 `duckdb` CLI on PATH, as any `arc run` with a SQL step does.
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::path::Path;
 
