@@ -744,9 +744,10 @@ Rulings behind it:
 - **Replace:** `BEGIN`, `DELETE FROM` the table, `INSERT ... SELECT` the step's rows, `COMMIT`. The table is never dropped, so its indexes, permissions and views stay.
 - **Add new rows:** the rows whose key is not in the table are worked out into a temporary table before the transaction (`WHERE NOT EXISTS` on the key), then inserted in it. A table is not read and written through one connection at once.
 - **A missing table** is created empty from the step's columns in the same transaction, then filled.
-- **Any failure** rolls the transaction back, and the error says the table holds what it held before. A step `timeout:` interrupts DuckDB, which rolls back the same way.
+- **Any failure** rolls the transaction back, and the error says the table holds what it held before. It says so only where that is known: a failure of `COMMIT` itself is reported as a write the database did not confirm, and a MySQL table the step created and then could not drop is named as left behind, empty.
+- **The step's `timeout_sec:`** is one deadline over the whole step: the read of the destination gets what is left of it, and reading the step's own table, checking the key and the write run under one watcher that interrupts DuckDB, which rolls back. Running out is a `StepTimeout`, as it is for any step, so `retry.on: timeout` sees it.
 - **A time with a zone** is written as the same moment whichever computer runs the step: the write's DuckDB works in UTC, since MySQL is handed a time on a clock and would otherwise get the computer's own.
-- **MySQL** commits a change to a table's shape by itself, so a column is added before the transaction there, and a table the failed run created is dropped again.
+- **MySQL** commits a change to a table's shape by itself, so a column is added before the transaction there, and a table the failed run created is dropped again. The write session is given the settings `arc database` reads with (`settings_before_write`), so a `TINYINT(1)` or `BIT(1)` column is written and compared as a number. The extension answers a delete with no row count, so the rows are counted first, in the transaction.
 
 **What refuses a write,** each before anything is written (the README lists them for an author): a read-only connection; a table that exists where the step neither says `existing: true` nor is remembered to have made it; columns that differ; a `replace` of a table other tables reference; a MySQL table whose engine has no transactions; an `add_new` key that is empty or repeated; a view.
 
@@ -764,7 +765,7 @@ Rulings behind it:
 - **Matching names and columns prove nothing.** A colleague's table could have both, so only the record or `existing: true` lets a step write to a table that is there. The record lives in the Protocol's own database, so another computer has none: the run that creates the table prints `existing: true` as the line to add.
 - **The table is never dropped to change its shape.** Any change but a new column in a table the step made is the author's to make.
 - **Run never asks about a write.** Saving the step with `read_only: false` on its connection is the approval, so a scheduled run needs no one. `arc run --read-only <name>` takes it back for one run.
-- **The write runs in arc's own process,** as `arc database` reads do, so it can count rows and choose what to do between statements. That process's environment is not changed: a connection whose credential DuckDB would read from an environment variable set only in a `dotenv:` file, or from a key file arc would have to write, is refused with that said. Credentials named under `credentials:` travel in a `CREATE TEMP SECRET` and work.
+- **The write runs in arc's own process,** as `arc database` reads do, so it can count rows and choose what to do between statements. Credentials named under `credentials:` travel in the prelude's `CREATE TEMP SECRET`, as they do for a SQL step. That process's environment is not changed, and none of the four types it writes to has a prelude that asks for an environment variable or a key file; the operator refuses one that does rather than attach without its credential.
 
 **Known limits.**
 

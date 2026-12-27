@@ -11,7 +11,7 @@ Writes a table of the Protocol to a table in a database: a PostgreSQL or MySQL s
 - **`mode: replace`** makes the table hold exactly the step's rows. Its rows are deleted and the step's inserted in one transaction. The table itself is never dropped, so its indexes, permissions and views stay.
 - **`mode: add_new`** inserts the rows whose `key` is not in the table yet and leaves every row already there as it was, a value someone edited by hand included. Running it again adds nothing. There is no plain append: a repeated append would add every row twice.
 - **A table that is not there is created** from the step's columns, and filled.
-- **A failure leaves the old rows.** The write is one transaction, so a row the database refuses, a dropped connection or the step's `timeout:` running out undoes all of it.
+- **A failure leaves the old rows.** The write is one transaction, so a row the database refuses, a dropped connection or the step's `timeout_sec:` running out undoes all of it. The limit covers the whole step, reading its own table included. If the connection is lost at the very moment the database is asked to keep the write, the step says it cannot tell whether it was kept, and to look before running again.
 - **Columns are matched by name.** A column the table fills by itself (one with a default, a serial or identity column) may be left out of the step, and so may one that may be empty.
 
 ## When it refuses
@@ -36,6 +36,7 @@ The record is kept on the computer that ran the step, and counts only for the sa
 
 - **Two runs at once.** Two runs on different computers that add rows to one table at the same moment can add a row twice, unless the table has a unique index on the key.
 - **MySQL creates and changes tables outside a transaction.** A column added to a MySQL table stays if the rows then fail to write; a table the failed run created is removed again.
+- **MySQL's `TINYINT(1)` and `BIT(1)` columns** are written and compared as the numbers they hold, not as true and false.
 - **Times with a zone** are written as the same moment whichever computer runs the step. MySQL holds a time on a clock, and is given the UTC one.
 - **A large table.** The rows already in the table are deleted, and the keys of an `add_new` compared, through DuckDB, which reads the table's keys to do it.
 - **The report** in the run log holds the connection, the table, whether it was created, how many rows were deleted, inserted and already there, the columns added and how long it took. It holds no values.

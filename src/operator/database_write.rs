@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde::Deserialize;
 use serde_yaml::Value;
@@ -38,7 +38,7 @@ const NAME: &str = "database_write";
 const PROTOCOL: &str = "__arc_protocol";
 
 /// How long reading what is at the destination may take where the step sets no
-/// `timeout:`.
+/// `timeout_sec:`.
 const DESCRIBE_SECONDS: u64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -180,13 +180,17 @@ impl Operator for DatabaseWrite {
             cfg: &cfg,
             handed,
             ctx,
+            deadline: ctx.timeout.map(|limit| started + limit),
         };
-        let report = step.run().map_err(|message| {
-            failed(
+        let report = step.run().map_err(|stop| match stop {
+            Stop::TimedOut => Error::StepTimeout {
+                step: ctx.step_name.to_string(),
+            },
+            Stop::Failed(message) => failed(
                 NAME,
                 ctx.scrubber
                     .scrub(&crate::engine::scrub_secrets(&message, &handed.scrub)),
-            )
+            ),
         })?;
         let into = report.into.to_string();
         let mut stderr = match (cfg.mode, report.created) {
@@ -292,6 +296,14 @@ fn list<S: AsRef<str>>(names: &[S]) -> String {
         .join(", ")
 }
 
+/// Why a write stopped.
+enum Stop {
+    /// It was refused or it failed, for this reason.
+    Failed(String),
+    /// The step's time limit ran out.
+    TimedOut,
+}
+
 /// What one write did.
 struct Report {
     into: TableRef,
@@ -322,6 +334,8 @@ struct Write<'a> {
     cfg: &'a DatabaseWriteConfig,
     handed: &'a OpConnection,
     ctx: &'a OpContext<'a>,
+    /// When the step's time limit runs out, which bounds every part of it.
+    deadline: Option<Instant>,
 }
 
 impl Write<'_> {
@@ -330,7 +344,22 @@ impl Write<'_> {
         self.ctx.step_name
     }
 
-    fn run(&self) -> std::result::Result<Report, String> {
+    /// The whole step, inside its time limit: a failure once the limit has passed is the
+    /// limit running out, whatever DuckDB or the database called it.
+    fn run(&self) -> std::result::Result<Report, Stop> {
+        self.run_inside().map_err(|message| {
+            if self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                Stop::TimedOut
+            } else {
+                Stop::Failed(message)
+            }
+        })
+    }
+
+    fn run_inside(&self) -> std::result::Result<Report, String> {
         let connection = &self.handed.connection;
         let name = &self.handed.name;
         if connection.read_only != Some(false) {
@@ -351,12 +380,16 @@ impl Write<'_> {
         let destination = self.destination(&resolved)?;
 
         let conn = self.session()?;
-        let source = self.source_columns(&conn)?;
-        let plan = self.plan(resolved, destination, source)?;
-        self.check_key(&conn, &plan)?;
-        self.attach(&conn)?;
-        let deadline = self.ctx.timeout.map(|limit| Instant::now() + limit);
-        let report = within(&conn, deadline, || self.write(&conn, &plan))?;
+        // One limit over all that follows: reading the step's table, which may be a
+        // view that takes long to work out, as much as the write.
+        let (plan, report) = within(&conn, self.deadline, || {
+            let source = self.source_columns(&conn)?;
+            let plan = self.plan(resolved, destination, source)?;
+            self.check_key(&conn)?;
+            self.attach(&conn)?;
+            let report = self.write(&conn, &plan)?;
+            Ok((plan, report))
+        })?;
         if plan.made_here {
             let made = MadeTable {
                 address: address(connection, self.ctx.dir),
@@ -375,10 +408,15 @@ impl Write<'_> {
     /// What the database holds at `table`, read through a read-only attach that is
     /// closed again before the write opens the database.
     fn destination(&self, table: &TableRef) -> std::result::Result<Option<Destination>, String> {
-        let seconds = self
-            .ctx
-            .timeout
-            .map_or(DESCRIBE_SECONDS, |limit| limit.as_secs().max(1));
+        // What is left of the step's limit, in the whole seconds the read counts in.
+        let seconds = self.deadline.map_or(DESCRIBE_SECONDS, |deadline| {
+            // Rounded up, so the read is never stopped short of the step's own limit.
+            (deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs_f64()
+                .ceil() as u64)
+                .max(1)
+        });
         let attached = crate::database::open_before_write(
             &self.handed.name,
             &self.handed.connection,
@@ -588,11 +626,7 @@ impl Write<'_> {
     }
 
     /// Refuse an `add_new` whose key is empty in some row, or the same in two.
-    fn check_key(
-        &self,
-        conn: &duckdb::Connection,
-        _plan: &Plan,
-    ) -> std::result::Result<(), String> {
+    fn check_key(&self, conn: &duckdb::Connection) -> std::result::Result<(), String> {
         if self.cfg.mode != Mode::AddNew {
             return Ok(());
         }
@@ -631,31 +665,22 @@ impl Write<'_> {
         let prelude = &self.handed.prelude;
         let name = &self.handed.name;
         // DuckDB runs inside arc's own process here, whose environment arc does not
-        // change: a credential DuckDB would read from its environment or from a file
-        // has to be there already.
-        if let Some(file) = prelude.temp_files.first() {
+        // change. No connection this step writes to asks for either today; one that
+        // came to would otherwise be attached without its credential.
+        if !prelude.temp_files.is_empty() || !prelude.env_vars.is_empty() {
             return Err(format!(
-                "connection '{name}' hands its credential to DuckDB as a file named by \
-                 {}, which {NAME} cannot do; set {} in the environment to the path of \
-                 the key file",
-                file.env_var, file.env_var
+                "connection '{name}' hands DuckDB a credential through its environment, \
+                 which {NAME} cannot do"
             ));
         }
-        if let Some((variable, _)) = prelude
-            .env_vars
-            .iter()
-            .find(|(variable, value)| std::env::var(variable).ok().as_ref() != Some(*value))
-        {
-            return Err(format!(
-                "connection '{name}' reads {variable} from DuckDB's environment, and its \
-                 value comes from a dotenv: file, which {NAME} cannot hand over; name the \
-                 variable under the connection's credentials: or set it in the environment"
-            ));
-        }
+        // MySQL's settings come last: its extension has to be loaded to know them.
+        let settings = crate::database::settings_before_write(&self.handed.connection);
         for statement in prelude
             .install_statements
             .iter()
-            .chain(&prelude.attach_statements)
+            .map(String::as_str)
+            .chain(prelude.attach_statements.iter().map(String::as_str))
+            .chain(std::iter::once(settings))
         {
             conn.execute_batch(statement)
                 .map_err(|e| format!("arc could not open connection '{name}': {e}"))?;
@@ -748,6 +773,7 @@ impl Write<'_> {
         }
         batch("BEGIN TRANSACTION;")?;
         let mut created = false;
+        let mut committing = false;
         let written = (|| {
             if plan.create {
                 run(&format!(
@@ -777,22 +803,39 @@ impl Write<'_> {
                 0
             };
             let inserted = run(&format!("INSERT INTO {target} ({columns}) {insert_from}"))?;
+            committing = true;
             batch("COMMIT;")?;
             Ok::<_, String>((deleted, inserted))
         })();
         let (deleted, inserted) = match written {
             Ok(counts) => counts,
             Err(message) => {
+                let into = &plan.into;
                 let _ = batch("ROLLBACK;");
+                // The database was asked to keep the write and did not say it had: the
+                // rows may be there or may not, and saying either would be a guess.
+                if committing {
+                    return Err(format!(
+                        "the write to {into} was sent, and the database did not confirm \
+                         it kept it, so look at {into} before running this again: {message}"
+                    ));
+                }
                 // MySQL keeps a table it was told to create, whatever follows. It was
                 // not there before this step, and holds nothing, so it is taken away.
-                if created && mysql {
-                    let _ = batch(&format!("DROP TABLE IF EXISTS {target};"));
+                if created
+                    && mysql
+                    && let Err(left) = batch(&format!("DROP TABLE IF EXISTS {target};"))
+                {
+                    return Err(format!(
+                        "the write to {into} failed: {message}. The step had created \
+                         {into} and could not remove it again ({left}), so it is there \
+                         and empty: drop it, or add existing: true to step '{}'",
+                        self.step()
+                    ));
                 }
                 return Err(format!(
-                    "the write to {} failed and was undone, so it holds what it held \
-                     before: {message}",
-                    plan.into
+                    "the write to {into} failed and was undone, so it holds what it held \
+                     before: {message}"
                 ));
             }
         };
@@ -821,30 +864,14 @@ fn within<T>(
     let (done, wait) = mpsc::channel::<()>();
     let left = deadline.saturating_duration_since(Instant::now());
     let watcher = std::thread::spawn(move || {
-        let timed_out = wait.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout);
-        if timed_out {
+        if wait.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
             handle.interrupt();
         }
-        timed_out
     });
     let result = work();
     drop(done);
-    let timed_out = watcher.join().unwrap_or(false);
-    result.map_err(|message| {
-        if timed_out {
-            format!(
-                "the step's timeout of {} ran out: {message}",
-                humantime(left)
-            )
-        } else {
-            message
-        }
-    })
-}
-
-/// A duration as a message says it.
-fn humantime(duration: Duration) -> String {
-    format!("{} seconds", duration.as_secs().max(1))
+    let _ = watcher.join();
+    result
 }
 
 /// What a step with this `with:` acts on, for the tests that hold the schema to it.
@@ -944,6 +971,126 @@ mod tests {
             address(&snowflake("ab12345"), dir),
             address(&snowflake("cd67890"), dir)
         );
+    }
+
+    /// A step in `dir` whose Protocol database is `dir/shop.duckdb` and whose connection
+    /// `app_db` is the DuckDB file `dir/app.duckdb`, run with `timeout`.
+    fn run_step(
+        dir: &Path,
+        with: &str,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<StepOutput> {
+        let manifest = crate::manifest::Manifest::from_yaml_str(
+            "name: shop\nconnections:\n  app_db:\n    type: duckdb\n    path: app.duckdb\n    \
+             read_only: false\n",
+        )
+        .unwrap();
+        let mut needs = crate::connection::Needs::none();
+        needs.insert("app_db");
+        let prelude = crate::connection::prelude_for(
+            &manifest,
+            &needs,
+            dir,
+            &std::collections::HashMap::new(),
+            &crate::connection::PreludeOptions {
+                mode: crate::connection::PreludeMode::Strict,
+                force_read_only: false,
+                include_install: true,
+                statically_linked: BTreeSet::new(),
+                installed_extensions: None,
+            },
+        )
+        .unwrap();
+        let handed = OpConnection {
+            name: "app_db".to_string(),
+            prelude,
+            connection: manifest.connections["app_db"].clone(),
+            made: None,
+            made_now: std::sync::Mutex::new(None),
+            env: std::collections::HashMap::new(),
+            scrub: Vec::new(),
+        };
+        let empty = std::collections::HashMap::new();
+        let db_path = dir.join("shop.duckdb");
+        let ctx = OpContext {
+            dir,
+            db_path: &db_path,
+            env: &empty,
+            dotenv: &empty,
+            timeout,
+            cache: None,
+            packs: std::collections::HashMap::new(),
+            step_name: "send",
+            source_dir: dir,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+            secrets: super::super::ResolvedStepSecrets::empty(),
+            strip_env: super::super::no_strip_env(),
+            scrubber: super::super::no_scrubber(),
+            parent_inputs: super::super::no_parent_inputs(),
+            connection: Some(handed),
+        };
+        DatabaseWrite.run(&serde_yaml::from_str(with).unwrap(), &ctx)
+    }
+
+    /// The step's time limit bounds reading its own table as much as the write: a view
+    /// that would take hours to check for an empty or repeated key stops the step as a
+    /// timeout, with nothing written. The view is made here and not by a run, which
+    /// would itself count its rows.
+    #[test]
+    fn the_time_limit_covers_reading_the_steps_table() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        duckdb::Connection::open(dir.join("shop.duckdb"))
+            .unwrap()
+            .execute_batch(
+                "CREATE VIEW slow_regions AS \
+                 SELECT (a.i * 1000000 + b.i)::VARCHAR AS region, 1 AS amount \
+                 FROM range(1000000) a(i), range(1000000) b(i); \
+                 CREATE TABLE two_regions AS \
+                 SELECT * FROM (VALUES ('north', 10), ('south', 20)) AS t(region, amount);",
+            )
+            .unwrap();
+        duckdb::Connection::open(dir.join("app.duckdb")).unwrap();
+        let with = |table: &str| {
+            format!(
+                "table: {table}\nconnection: app_db\ninto: region_summary\n\
+                 mode: add_new\nkey: [region]\n"
+            )
+        };
+        let tables = || -> i64 {
+            duckdb::Connection::open(dir.join("app.duckdb"))
+                .unwrap()
+                .query_row("SELECT count(*) FROM duckdb_tables()", [], |row| row.get(0))
+                .unwrap()
+        };
+
+        let started = Instant::now();
+        let limit = std::time::Duration::from_millis(500);
+        let stopped = run_step(&dir, &with("slow_regions"), Some(limit)).unwrap_err();
+        assert!(
+            matches!(&stopped, Error::StepTimeout { step } if step == "send"),
+            "{stopped}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the step ran for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(tables(), 0, "no table was made");
+
+        // The same step inside its limit writes, so the limit is what stopped the first.
+        let long = std::time::Duration::from_secs(300);
+        let report = run_step(&dir, &with("two_regions"), Some(long))
+            .unwrap()
+            .report
+            .unwrap();
+        assert_eq!(report["inserted"], 2, "{report}");
+        assert_eq!(tables(), 1);
     }
 
     #[test]

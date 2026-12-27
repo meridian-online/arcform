@@ -90,6 +90,15 @@ fn read_as_held(kind: Kind) -> &'static str {
     }
 }
 
+/// [`read_as_held`] for a step that writes to `connection`: a value it sends, and a key
+/// it compares, must reach the server as the number it is.
+pub(crate) fn settings_before_write(connection: &Connection) -> &'static str {
+    match connection.r#type {
+        ConnectionType::Mysql => read_as_held(Kind::Mysql),
+        _ => "",
+    }
+}
+
 /// The environment variable a type's client takes its port from when the connection
 /// names none.
 fn ambient_port(kind: Kind) -> &'static str {

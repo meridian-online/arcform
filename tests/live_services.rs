@@ -1248,19 +1248,12 @@ steps:
     );
 }
 
-/// `database_write@1` against a server of type `kind`, whose default schema is `schema`:
-/// a table is created, replaced and added to, with values that are easy to lose read
-/// back as they were sent; columns the server fills are left out of the step; and the
-/// step is refused where a replace would break another table's rows. `epoch` is the
-/// server's own SQL for a timestamp column `seen` as seconds since 1970, which must be
-/// the moment that was sent whatever time zone the machine running the test is in.
-fn a_database_is_replaced_added_to_and_refused(kind: &'static str, schema: &str, epoch: &str) {
-    let server = Server::at(kind);
-    let password = setting("ARC_TEST_PASSWORD");
-    let (made, theirs, child) = (unique("made"), unique("theirs"), unique("child"));
-    let manifest = |into: &str, rest: &str| {
-        format!(
-            "name: live
+/// A Protocol whose `summary` step makes `region_summary` and whose `send` step writes
+/// it with `database_write@1` to `into` on `server`. `rest` is the rest of the step's
+/// `with:`, each line indented by six spaces.
+fn sends_to(server: &Server, into: &str, rest: &str) -> String {
+    format!(
+        "name: live
 connections:
   app_db:
     type: {kind}
@@ -1279,13 +1272,39 @@ steps:
     with:
       table: region_summary
       connection: app_db
-      into: {schema}.{into}
+      into: {into}
 {rest}",
-            host = server.host,
-            port = server.port,
-            database = setting("ARC_TEST_DATABASE"),
-        )
-    };
+        kind = server.kind,
+        host = server.host,
+        port = server.port,
+        database = setting("ARC_TEST_DATABASE"),
+    )
+}
+
+/// [`sends_to`] as a Protocol that signs in as the services' own user, with `rows` as
+/// the query `summary` makes its table from.
+fn sender(server: &Server, into: &str, rest: &str, rows: &str) -> Protocol {
+    let p = Protocol::new(&sends_to(server, into, rest))
+        .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+        .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    p.write(
+        "summary.sql",
+        &format!("CREATE OR REPLACE TABLE region_summary AS {rows};\n"),
+    );
+    p
+}
+
+/// `database_write@1` against a server of type `kind`, whose default schema is `schema`:
+/// a table is created, replaced and added to, with values that are easy to lose read
+/// back as they were sent; columns the server fills are left out of the step; and the
+/// step is refused where a replace would break another table's rows. `epoch` is the
+/// server's own SQL for a timestamp column `seen` as seconds since 1970, which must be
+/// the moment that was sent whatever time zone the machine running the test is in.
+fn a_database_is_replaced_added_to_and_refused(kind: &'static str, schema: &str, epoch: &str) {
+    let server = Server::at(kind);
+    let password = setting("ARC_TEST_PASSWORD");
+    let (made, theirs, child) = (unique("made"), unique("theirs"), unique("child"));
+    let manifest = |into: &str, rest: &str| sends_to(&server, &format!("{schema}.{into}"), rest);
     let p = Protocol::new(&manifest(&made, "      mode: replace\n"))
         .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
         .env("ARC_LIVE_PASSWORD", &password);
@@ -1439,39 +1458,11 @@ fn a_session_ended_part_way_leaves_the_old_rows(
     end: impl Fn(&str) -> String,
 ) {
     let server = Server::at(kind);
-    let p = Protocol::new(&format!(
-        "name: live
-connections:
-  app_db:
-    type: {kind}
-    host: {host}
-    port: {port}
-    database: {database}
-    read_only: false
-    credentials:
-      user: ARC_LIVE_USER
-      password: ARC_LIVE_PASSWORD
-steps:
-  - name: summary
-    sql: summary.sql
-  - name: send
-    op: database_write@1
-    with:
-      table: region_summary
-      connection: app_db
-      into: {schema}.{table}
-      mode: replace
-      existing: true
-",
-        host = server.host,
-        port = server.port,
-        database = setting("ARC_TEST_DATABASE"),
-    ))
-    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
-    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
-    p.write(
-        "summary.sql",
-        &format!("CREATE OR REPLACE TABLE region_summary AS {rows};\n"),
+    let p = sender(
+        &server,
+        &format!("{schema}.{table}"),
+        "      mode: replace\n      existing: true\n",
+        rows,
     );
     let said = std::thread::scope(|scope| {
         let run = scope.spawn(|| p.spawn(&["run"]));
@@ -1564,40 +1555,11 @@ fn mysql_is_replaced_added_to_and_refused() {
         ),
         &format!("INSERT INTO {database}.{plain} VALUES ('old', 1)"),
     ]);
-    let p = Protocol::new(&format!(
-        "name: live
-connections:
-  app_db:
-    type: mysql
-    host: {host}
-    port: {port}
-    database: {database}
-    read_only: false
-    credentials:
-      user: ARC_LIVE_USER
-      password: ARC_LIVE_PASSWORD
-steps:
-  - name: summary
-    sql: summary.sql
-  - name: send
-    op: database_write@1
-    with:
-      table: region_summary
-      connection: app_db
-      into: {plain}
-      mode: add_new
-      key: [region]
-      existing: true
-",
-        host = server.host,
-        port = server.port,
-    ))
-    .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
-    .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
-    p.write(
-        "summary.sql",
-        "CREATE OR REPLACE TABLE region_summary AS \
-         SELECT * FROM (VALUES ('north', 10)) AS t(region, amount);\n",
+    let p = sender(
+        &server,
+        &plain,
+        "      mode: add_new\n      key: [region]\n      existing: true\n",
+        "SELECT * FROM (VALUES ('north', 10)) AS t(region, amount)",
     );
     let said = p.run_fails_plain();
     assert!(
@@ -1609,6 +1571,41 @@ steps:
     assert_eq!(
         server.query(&format!("SELECT region FROM {database}.{plain}")),
         "old"
+    );
+
+    // A TINYINT(1) column holds small numbers, not only 0 and 1: each arrives as the
+    // number it is, and as a key it matches the row that holds that number.
+    let rated = unique("rated");
+    server.execute(&[
+        &format!("CREATE TABLE {database}.{rated} (region VARCHAR(50), stars TINYINT(1))"),
+        &format!("INSERT INTO {database}.{rated} VALUES ('north', 5)"),
+    ]);
+    let stars = "SELECT * FROM (VALUES ('north', 5::TINYINT), ('south', 2::TINYINT)) \
+                 AS t(region, stars)";
+    let add = "      mode: add_new\n      key: [region, stars]\n      existing: true\n";
+    let p = sender(&server, &rated, add, stars);
+    for _ in 0..2 {
+        p.arc(&["run"]);
+        assert_eq!(
+            server.query(&format!(
+                "SELECT region, CAST(stars AS SIGNED) AS stars FROM {database}.{rated} ORDER BY region"
+            )),
+            "north,5\nsouth,2",
+            "a row whose key is there is not added again"
+        );
+    }
+    let p = sender(
+        &server,
+        &rated,
+        "      mode: replace\n      existing: true\n",
+        "SELECT * FROM (VALUES ('east', 4::TINYINT), ('west', 0::TINYINT)) AS t(region, stars)",
+    );
+    p.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!(
+            "SELECT region, CAST(stars AS SIGNED) AS stars FROM {database}.{rated} ORDER BY region"
+        )),
+        "east,4\nwest,0"
     );
 
     // Enough rows that the insert is still under way when its session is ended.
