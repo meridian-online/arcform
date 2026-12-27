@@ -27,7 +27,8 @@ use crate::record::refused;
 ///
 /// Runs nothing and writes nothing: it reads the Protocol's files, the input a bound
 /// counts and the run state, read-only, and evaluates no precondition. A Protocol that
-/// has never run is described as one whose every step would run.
+/// has never run is described as one whose every step would run, but for a `command:` step
+/// whose `preconditions:` alone could decide.
 ///
 /// With `target`, the step is described as a run on that target sees it: the target's
 /// parameter values, dotenv files and run state. A target the manifest does not declare
@@ -38,8 +39,12 @@ pub(crate) fn step_describe(
     target: Option<&str>,
 ) -> Result<serde_json::Value> {
     let manifest = Manifest::load_on_target(dir, target)?;
-    let Some(found) = manifest.steps.iter().find(|s| s.name == step) else {
-        let names: Vec<&str> = manifest.steps.iter().map(|s| s.name.as_str()).collect();
+    let Some(found) = manifest.top_level_steps().iter().find(|s| s.name == step) else {
+        let names: Vec<&str> = manifest
+            .top_level_steps()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
         return Err(refused(format!(
             "no step named `{step}`; the protocol's steps are {}",
             names.join(", ")
@@ -165,13 +170,21 @@ impl Writers {
         let would_run = match crate::runner::would_run(manifest, dir, &graph) {
             Err(Error::StateBackend(_)) => crate::runner::WouldRun {
                 stale: Default::default(),
-                undecided: manifest.steps.iter().map(|s| s.name.clone()).collect(),
+                undecided: manifest
+                    .top_level_steps()
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect(),
             },
             answer => answer?,
         };
         Ok(Writers {
             graph,
-            order: manifest.steps.iter().map(|s| s.name.clone()).collect(),
+            order: manifest
+                .top_level_steps()
+                .iter()
+                .map(|s| s.name.clone())
+                .collect(),
             would_run,
         })
     }

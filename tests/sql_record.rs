@@ -1314,7 +1314,12 @@ mod mcp {
             let manifest =
                 arcform::spec::Manifest::load(&agent.dir).expect("the recorded Protocol loads");
             assert_eq!(
-                manifest.steps.last().unwrap().description.as_deref(),
+                manifest
+                    .top_level_steps()
+                    .last()
+                    .unwrap()
+                    .description
+                    .as_deref(),
                 Some(description),
                 "{description:?}: did not read back verbatim"
             );

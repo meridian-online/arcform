@@ -21,7 +21,7 @@
 //!
 //! The pins are of names only: the contract records what a statement produces and reads by
 //! name, and not the kind of each (a file, a glob pattern, a directory) or the table
-//! functions arc could not read. The tests in `src/introspect.rs` hold those, on the
+//! functions arc could not read. The tests in `src/introspect/tests.rs` hold those, on the
 //! recorded steps.
 //!
 //! The reading asks a DuckDB 2.0 command line, named by `ARC_DUCKDB_RECORD_BIN`, so the
@@ -454,6 +454,7 @@ fn join_tables_fixture_matches_operation_model_and_reads_under_fallback() {
         group: None,
         tags: &[],
         secrets: &[],
+        connection: None,
     })
     .expect("generate join-tables model");
     assert_eq!(

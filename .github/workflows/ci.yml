@@ -15,7 +15,7 @@ env:
   # crate without the `bundled-duckdb` feature provides the C library and its headers.
   # The `bundled` job below builds DuckDB into the binary instead, as release binaries
   # are built. One version throughout: this pin, the exact `duckdb` crate version in
-  # Cargo.toml (1.20001.0 is v2.0.1), the pin in text-embed-parity.yml, install.sh's
+  # Cargo.toml (1.20001.0 is v2.0.1), install.sh's
   # recommendation and the versions in src/vetted_extensions.json move together,
   # because arc loads extensions into the linked library in-process and an extension
   # loads only into the version it was built for. scripts/check_duckdb_version.py,
@@ -24,6 +24,11 @@ env:
   # `bundled` feature, so the install step below writes the *_DIR / LD_LIBRARY_PATH
   # env vars that libduckdb-sys and the test runtime read.
   DUCKDB_VERSION: v2.0.1
+  # Development builds here carry no debug information. Each test executable links every
+  # dependency's copy of it, once for each set of features the build job tests, and the
+  # data-frame crates behind `file-readers` and `file-writers` hold the most. A failed
+  # assertion still prints its file and line; only a backtrace loses its lines.
+  CARGO_PROFILE_DEV_DEBUG: "0"
   # The finetype CLI release the build job installs, and the SHA-256 of its
   # x86_64-unknown-linux-gnu archive (the `.sha256` asset beside it on the release).
   # A new finetype release reaches CI only when these move, so a flag it drops fails
@@ -88,16 +93,20 @@ jobs:
       # here with the standard library alone.
       - name: ydf tests
         run: python3 operators/ydf/test_ydf.py
-      # forecast.py and recommend.py import statsforecast and Surprise inside `run()`,
-      # so their refusals, and how a forecast's future dates are worked out, are tested
-      # here with the standard library alone.
-      - name: forecast tests
-        run: python3 operators/forecast/test_forecast.py
-      - name: recommend tests
-        run: python3 operators/recommend/test_recommend.py
-      # hmm.py imports hmmlearn inside `run()`, so its refusals are tested here too.
-      - name: hmm tests
-        run: python3 operators/hmm/test_hmm.py
+      # ydf_apply.py is the same shape: its refusals and its reading of a raw prediction
+      # are tested here with the standard library alone.
+      - name: ydf_apply tests
+        run: python3 operators/ydf_apply/test_ydf_apply.py
+      # statsforecast_series.py and surprise_ratings.py import their libraries inside
+      # `run()`, so their refusals, and how a forecast's future dates are worked out, are
+      # tested here with the standard library alone.
+      - name: statsforecast tests
+        run: python3 operators/statsforecast/test_statsforecast.py
+      - name: surprise tests
+        run: python3 operators/surprise/test_surprise.py
+      # hmmlearn_states.py imports hmmlearn inside `run()`, so its refusals are tested here too.
+      - name: hmmlearn tests
+        run: python3 operators/hmmlearn/test_hmmlearn.py
       # rest_fetch.py, the dlt operator's script, likewise imports dlt inside `fetch()`,
       # so its refusals and its canonical, atomic write are tested here with the
       # standard library alone.
@@ -108,6 +117,10 @@ jobs:
       # are tested here with the standard library alone.
       - name: frictionless_validate tests
         run: python3 operators/frictionless_validate/test_frictionless_validate.py
+      # find_topics.py imports scikit-learn, numpy and pyarrow inside `run()`, so its
+      # option validation and ranking helpers are tested here with the standard library alone.
+      - name: find_topics tests
+        run: python3 operators/find_topics/test_find_topics.py
       # The checkers' own regression test runs FIRST, for the same reason the mutation
       # gate's self-test does: a checker is green over working prose and green over
       # broken prose, and the two runs look identical. Both defects it drives were
@@ -225,6 +238,8 @@ jobs:
   # they share a job that provisions the library once.
   build:
     runs-on: ubuntu-latest
+    # About 40 minutes with every dependency cached; a pull request that adds one compiles
+    # it again for each set of features below.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -261,9 +276,8 @@ jobs:
       # Stage finetype's DuckDB extension at FINETYPE_EXT_VERSION. Without it the
       # `finetype_validate` tests, the ones that drive a real refusal and read the
       # message it hands the operator, return early and report as `ok`, which is
-      # indistinguishable from having run. This is one ~14 MB release asset, not a
-      # second repo's build, so it belongs on the routine gate rather than in a
-      # scheduled workflow the way `subtoken` does.
+      # indistinguishable from having run. This is one ~14 MB release asset, so
+      # it belongs on the routine gate.
       #
       # The checksum makes a moved or missing asset a red step here, the LOAD makes
       # one built for another DuckDB a red step rather than a test failure, and
@@ -333,11 +347,16 @@ jobs:
       # load DuckDB's `sqlite` extension and never install it, as `arc sql query` and
       # `arc table describe` never do, and the SQLite tests in tests/connections.rs make
       # their files with it; they are #[ignore]d and run in the DuckDB step below.
-      - name: Stage the sqlite DuckDB extension
+      # tests/database.rs opens a SQLite file through `arc database`, and one of its
+      # tests connects to a listener that hangs up, to see a password scrubbed from the
+      # PostgreSQL client's error: DuckDB tries that attach only with the `postgres`
+      # extension installed.
+      - name: Stage the sqlite and postgres DuckDB extensions
         run: |
           set -euo pipefail
-          "$HOME/duckdb/duckdb" -c "INSTALL sqlite;"
+          "$HOME/duckdb/duckdb" -c "INSTALL sqlite; INSTALL postgres;"
           test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/sqlite_scanner.duckdb_extension"
+          test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/postgres_scanner.duckdb_extension"
 
       # `--all-targets` so the test modules are linted too, not just the binary.
       - name: clippy
@@ -396,35 +415,62 @@ jobs:
           export ARC_DUCKDB_RECORD_BIN="$HOME/duckdb/duckdb"
           cargo test --workspace --lib duckdb_lineage -- --include-ignored --nocapture
           cargo test --workspace --lib -- --include-ignored duckdb_tokens engine::extension_tests
-          cargo test --workspace --test duckdb_reader_switch -- --include-ignored
-          cargo test --workspace --test protocol_reading
-          cargo test --workspace --test reader_parity -- --include-ignored
-          cargo test --workspace --test vetted_extensions -- --include-ignored a_file_read_again_unchanged_is_not_asked_again
+          cargo test --workspace --test cli duckdb_reader_switch:: -- --include-ignored
+          cargo test --workspace --test cli protocol_reading::
+          cargo test --workspace --test tools reader_parity:: -- --include-ignored
+          cargo test --workspace --test tools -- --include-ignored vetted_extensions::a_file_read_again_unchanged_is_not_asked_again
           cargo test --workspace --lib protocol_test -- --include-ignored
-          cargo test --workspace --test arc_test -- --include-ignored a_table_fixture_in_an_xlsx_file
-          cargo test --workspace --test extension_operations -- --include-ignored
-          cargo test --workspace --test sink_operations -- --include-ignored
+          cargo test --workspace --test tools -- --include-ignored arc_test::a_table_fixture_in_an_xlsx_file
+          cargo test --workspace --test tools extension_operations:: -- --include-ignored
+          cargo test --workspace --test tools sink_operations:: -- --include-ignored
+          cargo test --workspace --test tools ml_operations:: -- --include-ignored
+          cargo test --workspace --test tools file_readers:: -- --include-ignored
+          cargo test --workspace --test tools spatial_operations:: -- --include-ignored
           cargo test --workspace --lib inspect::tests -- --include-ignored
-          cargo test --workspace --test connections -- --include-ignored
+          cargo test --workspace --test tools connections:: -- --include-ignored
+          cargo test --workspace --test tools database:: -- --include-ignored
+          cargo test --workspace --test tools database_operations:: -- --include-ignored
+          cargo test --workspace --test tools database_serve:: -- --include-ignored
 
-      # `uv` — and unlike the subtoken extension, it is cheap enough to belong on
-      # the routine gate. `tests/uv_operator.rs` proves three of its four properties
-      # with no `uv` at all (the two load-time refusals and the digest pin refuse
-      # before anything is spawned, and the asset-graph edge runs against a stub);
-      # the fourth is the operator's whole reason to exist — that a Protocol's Python
-      # step gets the packages it declares whether or not the machine has them — and
-      # that one cannot be stubbed. It resolves a single pure-Python wheel, so it
-      # costs seconds rather than the extension build `text-embed-parity.yml` exists
-      # to keep off this job.
-      #
-      # `--include-ignored` on that one test binary, not on the whole suite: the
-      # subtoken tests stay ignored here, and their count still lands in the
-      # summary below.
+      # `tests/uv_operator.rs` proves three of the `uv` operator's four properties with
+      # no `uv` at all (the two load-time refusals and the digest pin refuse before
+      # anything is spawned, and the asset-graph edge runs against a stub); the fourth is
+      # the operator's whole reason to exist — that a Protocol's Python step gets the
+      # packages it declares whether or not the machine has them — and that one cannot be
+      # stubbed. It resolves a single pure-Python wheel, so it costs seconds.
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 
       - name: test (uv operator, including the test that needs a real uv)
-        run: cargo test --workspace --test uv_operator -- --include-ignored
+        run: |
+          cargo test --workspace --test tools uv_operator:: -- --include-ignored
+
+      # `bun@1` and `uvr@1`, the same operator for JavaScript and R. Their tests that need
+      # the real programs show what only those can: that the pinned packages, and for uvr
+      # the pinned R, are the ones the script gets. uvr downloads R once.
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+
+      - name: Install uvr
+        env:
+          UVR_VERSION: v0.4.9
+          UVR_SHA256: ed426e163c640d61a8ae292fccda77ce252631ae157be7f667962c16be8977cf
+        run: |
+          set -euo pipefail
+          archive="uvr-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o "/tmp/$archive" \
+            "https://github.com/nbafrank/uvr/releases/download/${UVR_VERSION}/$archive"
+          echo "${UVR_SHA256}  /tmp/$archive" | sha256sum -c -
+          mkdir -p "$HOME/uvr"
+          tar -xzf "/tmp/$archive" -C "$HOME/uvr"
+          "$HOME/uvr/uvr" --version
+          echo "$HOME/uvr" >> "$GITHUB_PATH"
+
+      - name: test (bun and uvr operators, on the real programs)
+        run: |
+          cargo test --workspace --test tools script_operators:: -- --include-ignored
 
       # `umap_project --fit` end to end, and it has to be here rather than in the
       # `operators` job because it runs a real projection: UMAP, numpy and DuckDB under
@@ -458,21 +504,31 @@ jobs:
       - name: ydf end to end
         run: uv run operators/ydf/test_ydf_e2e.py
 
-      # `forecast@1` and `recommend@1` end to end, on public data that needs no download
+      # `ydf_apply@1` end to end: a model `ydf@1` saved, loaded in another process,
+      # gives the predictions the step that trained it gave.
+      - name: ydf_apply end to end
+        run: uv run operators/ydf_apply/test_ydf_apply_e2e.py
+
+      # `statsforecast@1` and `surprise@1` end to end, on public data that needs no download
       # (statsforecast ships the airline passengers; the restaurant ratings are in
-      # operators/recommend/testdata). They pin what the stdlib suites cannot reach: that
+      # operators/surprise/testdata). They pin what the stdlib suites cannot reach: that
       # each beats a naive baseline on data held back, and that two runs write the same
       # bytes whatever order the rows are in.
-      - name: forecast end to end
-        run: uv run operators/forecast/test_forecast_e2e.py
-      - name: recommend end to end
-        run: uv run operators/recommend/test_recommend_e2e.py
+      - name: statsforecast end to end
+        run: uv run operators/statsforecast/test_statsforecast_e2e.py
+      - name: surprise end to end
+        run: uv run operators/surprise/test_surprise_e2e.py
 
-      # `hmm@1` end to end. It pins that the fit matches a published one and hmmlearn's
+      # `hmmlearn@1` end to end. It pins that the fit matches a published one and hmmlearn's
       # own, that the written parameters alone give each sequence's log-likelihood, and
       # that two runs write the same bytes whatever order the rows are in.
-      - name: hmm end to end
-        run: uv run operators/hmm/test_hmm_e2e.py
+      - name: hmmlearn end to end
+        run: uv run operators/hmmlearn/test_hmmlearn_e2e.py
+
+      # `find_topics@1` end to end: real scikit-learn LDA under `uv`, pinning that a
+      # two-theme corpus separates cleanly and two runs write the same bytes.
+      - name: find_topics end to end
+        run: uv run operators/find_topics/test_find_topics_e2e.py
 
       # `dlt@1` end to end: the script pages a local three-page API through dlt under
       # `uv`, which the `operators` job has none of. It pins what the stdlib suite cannot
@@ -486,20 +542,29 @@ jobs:
       # temp directory and run by `uv`, which is where a script named for its package
       # once imported itself.
       - name: splink through arc
-        run: cargo test --workspace --test splink -- --include-ignored
+        run: |
+          cargo test --workspace --test tools splink:: -- --include-ignored
 
-      # `ydf@1` driven through `arc run`, from the script materialised in the temp
+      # `ydf@1`, then `ydf_apply@1` on the model it saved, driven through `arc run`, from the script materialised in the temp
       # directory, where a script named for its package would import itself.
       - name: ydf through arc
-        run: cargo test --workspace --test ydf -- --include-ignored
+        run: |
+          cargo test --workspace --test tools ydf:: -- --include-ignored
 
-      # `forecast@1` and `recommend@1` driven through `arc run`, for the same reason.
-      - name: forecast and recommend through arc
-        run: cargo test --workspace --test forecast_recommend -- --include-ignored
+      # `statsforecast@1` and `surprise@1` driven through `arc run`, for the same reason.
+      - name: statsforecast and surprise through arc
+        run: |
+          cargo test --workspace --test tools statsforecast_surprise:: -- --include-ignored
 
-      # `hmm@1` driven through `arc run`, for the same reason.
-      - name: hmm through arc
-        run: cargo test --workspace --test hmm -- --include-ignored
+      # `hmmlearn@1` driven through `arc run`, for the same reason.
+      - name: hmmlearn through arc
+        run: |
+          cargo test --workspace --test tools hmmlearn:: -- --include-ignored
+
+      # `find_topics@1` driven through `arc run`, on a real corpus under `uv`.
+      - name: find_topics through arc
+        run: |
+          cargo test --workspace --test tools text_extract:: -- --include-ignored
 
       # `frictionless_validate@1` end to end: real Frictionless validation under `uv`
       # (both standalone and driven through `arc run`).
@@ -507,40 +572,22 @@ jobs:
         run: uv run operators/frictionless_validate/test_frictionless_validate_e2e.py
 
       - name: frictionless_validate through arc
-        run: cargo test --workspace --test frictionless_validate -- --include-ignored
+        run: |
+          cargo test --workspace --test tools frictionless_validate:: -- --include-ignored
 
       # `umap_project` driven through `arc run`: real projections under `uv`, whose
       # umap-learn set the persisted-fit step above has already resolved. Its tests
       # are #[ignore]d so a machine without `uv` reports them as ignored rather than
       # as passes; this step is where they run.
       - name: umap_project through arc
-        run: cargo test --workspace --test umap_project -- --include-ignored
-
-      # tests/text_embed.rs and tests/text_embed_parity.rs carry #[ignore]d tests that
-      # need a built subtoken extension, which this runner does not stage — and,
-      # for the projection half, the several hundred megabytes `uv` resolves for
-      # umap-learn. The `uv` installed above is not enough to turn them on, and is not
-      # what keeps them off. See the module doc at the top of each file. The `test` step above already
-      # reports them as `ignored` rather than `ok`, in its own `cargo test` summary;
-      # this step re-runs just those two already-built binaries (nothing to recompile)
-      # so that count lands in the job summary too, where a PR reader sees it without
-      # opening a log.
-      - name: Summarise the parity suite's routine coverage
         run: |
-          set -euo pipefail
-          cargo test --workspace --test text_embed --test text_embed_parity \
-            2>&1 | tee "$RUNNER_TEMP/parity-routine.log"
-          {
-            echo "### text_embed / text_embed_parity — routine gate"
-            echo
-            echo "Needs a staged \`subtoken\` extension — this runner installs"
-            echo "\`uv\` but stages no extension, so:"
-            echo
-            grep '^test result:' "$RUNNER_TEMP/parity-routine.log" | sed 's/^/- /'
-            echo
-            echo "Ignored here is not a pass — those tests run for real on a schedule"
-            echo "and on demand, in \`text-embed-parity.yml\`."
-          } >> "$GITHUB_STEP_SUMMARY"
+          cargo test --workspace --test tools umap_project:: -- --include-ignored
+
+      # The routine tests run a model of a few hundred bytes; this one downloads the
+      # 350 MB model `image_embed` ships with and embeds real pictures offline with it.
+      - name: image_embed with its own model
+        run: |
+          cargo test --workspace --test tools image_embed:: -- --include-ignored
 
       # `mcp` is off by default, so the run above compiles none of the MCP module —
       # including the tests that pin the finetype min-version gate. A gate whose test
@@ -551,16 +598,15 @@ jobs:
         run: cargo test --workspace --features mcp
 
       # `opendal` is off by default, so run the OpenDAL S3 remote freshness tests,
-      # `arc storage ls` tests, and the opendal_fetch operator tests here (the opendal
+      # `arc storage ls` tests, and the opendal_* operator tests here (the opendal
       # dependency graph is already built by the clippy step above).
       - name: test (opendal)
         run: |
           cargo test --workspace --features opendal --lib remote_freshness
           cargo test --workspace --features opendal --lib storage::
-          cargo test --workspace --features opendal --lib operator::tests::opendal_fetch
-          cargo test --workspace --features opendal --test remote_reads
-          cargo test --workspace --features opendal --test operator_secrets
-          cargo test --workspace --features opendal --test storage_ls
+          cargo test --workspace --features opendal --lib opendal
+          cargo test --workspace --features opendal --lib sftp::
+          cargo test --workspace --features opendal --test cli -- remote_reads:: operator_secrets:: storage_ls::
 
       # A library user links arc with `default-features = false` and no transport, and
       # still reads Protocols naming the fetch and lake operators: they are in the
@@ -571,7 +617,13 @@ jobs:
         run: |
           cargo test --no-default-features --lib operator::
           cargo test --no-default-features --lib shell::
-          cargo test --no-default-features --test transport_free_reading
+          cargo test --no-default-features --test library transport_free_reading::
+
+      # This job builds the suite for several sets of features, and a runner out of disk
+      # stops with no test named, so say how close it came.
+      - name: Disk space left
+        if: always()
+        run: df -h /
 
   # tests/live_services.rs: Protocols run against a real PostgreSQL, MySQL, MongoDB,
   # S3-compatible store, FTP server, SFTP server and HTTP echo server, which
@@ -591,6 +643,7 @@ jobs:
           key: services
       - name: The service scripts are POSIX sh
         run: shellcheck -x --shell=sh scripts/test-services.sh tests/services/files/entrypoint.sh
+          && shellcheck tests/services/hdfs/start.sh
       - name: Install DuckDB (C library + CLI)
         run: |
           set -euo pipefail
@@ -609,12 +662,12 @@ jobs:
           echo "$HOME/duckdb" >> "$GITHUB_PATH"
       # arc installs these itself; staged first so a registry that serves nothing is a red
       # step here, and the tests do not each download one at once.
-      - name: Stage the postgres, mysql, ducklake and httpfs DuckDB extensions
+      - name: Stage the postgres, mysql, ducklake, httpfs and webbed DuckDB extensions
         run: |
           set -euo pipefail
-          "$HOME/duckdb/duckdb" -c "INSTALL postgres; INSTALL mysql; INSTALL ducklake; INSTALL httpfs;"
+          "$HOME/duckdb/duckdb" -c "INSTALL postgres; INSTALL mysql; INSTALL ducklake; INSTALL httpfs; INSTALL webbed FROM community;"
           dir="$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64"
-          for name in postgres_scanner mysql_scanner ducklake httpfs; do
+          for name in postgres_scanner mysql_scanner ducklake httpfs webbed; do
             test -f "$dir/$name.duckdb_extension"
           done
       - name: Install uv
@@ -623,6 +676,47 @@ jobs:
         run: scripts/test-services.sh up
       - name: test (live services)
         run: cargo test --features opendal --test live_services -- --include-ignored
+
+  # `parse_international_address@1` on addresses from ten countries, with the model it
+  # downloads for a user: the pack's URLs, digests and layout, the C library's build and
+  # the parser's answers, none of which a test without the model can show. The pack is
+  # kept between runs under the hash of the catalogue that names it.
+  libpostal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      ARCFORM_ASSETS_DIR: /home/runner/arc-assets
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.94"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: libpostal
+      - name: Install DuckDB (C library + CLI)
+        run: |
+          set -euo pipefail
+          base="https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}"
+          mkdir -p "$HOME/duckdb"
+          curl -fsSL -o /tmp/duckdb-shared-libs.tar.gz "$base/duckdb-shared-libs-linux-amd64.tar.gz"
+          tar -xzf /tmp/duckdb-shared-libs.tar.gz -C "$HOME/duckdb"
+          curl -fsSL -o /tmp/duckdb-cli.tar.gz "$base/duckdb-cli-linux-amd64.tar.gz"
+          tar -xzf /tmp/duckdb-cli.tar.gz -C "$HOME/duckdb"
+          chmod +x "$HOME/duckdb/duckdb"
+          {
+            echo "DUCKDB_LIB_DIR=$HOME/duckdb"
+            echo "DUCKDB_INCLUDE_DIR=$HOME/duckdb"
+            echo "LD_LIBRARY_PATH=$HOME/duckdb${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
+          echo "$HOME/duckdb" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.ARCFORM_ASSETS_DIR }}
+          key: libpostal-pack-${{ hashFiles('src/local_assets/catalogue.rs') }}
+      - name: test (addresses from several countries)
+        run: |
+          cargo test --workspace --features libpostal --test tools names_and_addresses:: -- --include-ignored
 
   # What crates.io would receive, checked on every pull request so a packaging fault
   # shows before a tag. arcform is published as `arcform`, and every dependency of it
@@ -750,14 +844,14 @@ jobs:
         run: |
           set -euo pipefail
           test -z "${DUCKDB_LIB_DIR:-}"
-          cargo test --release --locked --features mcp,bundled-duckdb,opendal
+          cargo test --release --locked --features mcp,bundled-duckdb,opendal,libpostal
 
       # The binary itself, not just the test harness: it starts, and it names no
       # libduckdb among the shared libraries it needs.
       - name: the release binary carries DuckDB
         run: |
           set -euo pipefail
-          cargo build --release --locked --features mcp,bundled-duckdb,opendal
+          cargo build --release --locked --features mcp,bundled-duckdb,opendal,libpostal
           ./target/release/arc --version
           if ldd target/release/arc | grep -i duckdb; then
             echo "target/release/arc links a shared libduckdb" >&2
@@ -795,7 +889,7 @@ jobs:
       - name: the release binary links and runs a SQL step
         run: |
           set -euo pipefail
-          cargo build --release --locked --features mcp,bundled-duckdb,opendal
+          cargo build --release --locked --features mcp,bundled-duckdb,opendal,libpostal
           bin="$PWD/target/release/arc"
           "$bin" --version
           if ldd "$bin" | grep -i duckdb; then

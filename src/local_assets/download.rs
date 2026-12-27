@@ -76,17 +76,19 @@ pub(crate) enum DownloadEvent {
 }
 
 /// Disk space required before starting a transfer for `source`:
-/// - `Archive`: `download_bytes + unpacked_bytes` (archive is deleted once extracted,
-///   so peak disk usage is both together), plus a safety margin.
+/// - `Archive` and `Archives`: `unpacked_bytes` plus the `download_bytes` of the largest
+///   single archive (each is deleted once extracted, before the next is fetched), plus a
+///   safety margin.
 /// - `Files`: `unpacked_bytes` plus a safety margin.
 pub(crate) fn required_disk_bytes(source: &PackSource) -> u64 {
     let base = match source {
-        PackSource::Archive {
-            download_bytes,
-            unpacked_bytes,
-            ..
-        } => download_bytes.saturating_add(*unpacked_bytes),
         PackSource::Files(_) => source.unpacked_bytes(),
+        // Archives are unpacked one at a time, each removed before the next is fetched.
+        _ => {
+            let archives = source.archives().iter();
+            let largest = archives.map(|a| a.download_bytes).max().unwrap_or(0);
+            source.unpacked_bytes().saturating_add(largest)
+        }
     };
     let margin = (base / 20).min(MAX_DISK_MARGIN_BYTES);
     base.saturating_add(margin)
@@ -298,53 +300,67 @@ fn pull_pack_inner(
 
     let mut throttle = ProgressThrottle::new(&def.id);
     let manifest_files = match &rev.source {
-        PackSource::Archive {
-            format,
-            url,
-            sha256,
-            download_bytes,
-            files,
-            ..
-        } => {
+        PackSource::Archive(_) | PackSource::Archives(_) => {
+            let total_bytes = rev.download_bytes();
             let archive_path = staging_guard.path().join("archive.part");
-            let (actual_archive_sha, actual_archive_bytes) = stream_url_to_file(
-                &def.id,
-                url,
-                &archive_path,
-                *download_bytes,
-                0,
-                *download_bytes,
-                &mut throttle,
-                on_event,
-            )?;
-            throttle.finish(actual_archive_bytes, *download_bytes, on_event);
+            let mut downloaded_so_far = 0u64;
+            let mut collected: Vec<PackManifestFile> = Vec::new();
 
-            on_event(DownloadEvent::PackVerifying {
-                pack_id: def.id.clone(),
-            });
-            if !actual_archive_sha.eq_ignore_ascii_case(sha256.trim()) {
-                return Err(Error::LocalAssetDigestMismatch {
+            for archive in rev.source.archives() {
+                let (actual_archive_sha, bytes) = stream_url_to_file(
+                    FileDownload {
+                        pack_id: &def.id,
+                        url: &archive.url,
+                        dest: &archive_path,
+                        expected_bytes: archive.download_bytes,
+                        base_downloaded: downloaded_so_far,
+                        total_bytes,
+                    },
+                    &mut throttle,
+                    on_event,
+                )?;
+                downloaded_so_far = downloaded_so_far.saturating_add(bytes);
+                throttle.finish(downloaded_so_far, total_bytes, on_event);
+
+                on_event(DownloadEvent::PackVerifying {
                     pack_id: def.id.clone(),
-                    target: format!("archive {}", url),
-                    expected: sha256.to_ascii_lowercase(),
-                    actual: actual_archive_sha,
                 });
+                if !actual_archive_sha.eq_ignore_ascii_case(archive.sha256.trim()) {
+                    return Err(Error::LocalAssetDigestMismatch {
+                        pack_id: def.id.clone(),
+                        target: format!("archive {}", archive.url),
+                        expected: archive.sha256.to_ascii_lowercase(),
+                        actual: actual_archive_sha,
+                    });
+                }
+
+                on_event(DownloadEvent::PackExtracting {
+                    pack_id: def.id.clone(),
+                });
+                let extracted = extract_archive(archive.format, &archive_path, &data_dir, &def.id)?;
+
+                // Remove the downloaded archive immediately so only the unpacked payload
+                // survives on disk (no double disk usage).
+                std::fs::remove_file(&archive_path).map_err(|source| Error::LocalAssetStoreIo {
+                    path: archive_path.clone(),
+                    source,
+                })?;
+
+                verify_archive_contents(&def.id, &archive.files, &extracted)?;
+                if let Some(twice) = extracted
+                    .iter()
+                    .find(|f| collected.iter().any(|c| c.rel_path == f.rel_path))
+                {
+                    return Err(Error::LocalAssetExtract {
+                        pack_id: def.id.clone(),
+                        detail: format!("two archives hold the file '{}'", twice.rel_path),
+                    });
+                }
+                collected.extend(extracted);
             }
-
-            on_event(DownloadEvent::PackExtracting {
-                pack_id: def.id.clone(),
-            });
-            let extracted = extract_archive(*format, &archive_path, &data_dir, &def.id)?;
-
-            // Remove the downloaded archive immediately so only the unpacked payload
-            // survives on disk (no double disk usage).
-            std::fs::remove_file(&archive_path).map_err(|source| Error::LocalAssetStoreIo {
-                path: archive_path,
-                source,
-            })?;
-
-            verify_archive_contents(&def.id, rev, files, &extracted)?;
-            extracted
+            collected.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            verify_pack_digest(&def.id, rev, &collected)?;
+            collected
         }
         PackSource::Files(file_specs) => {
             let total_bytes = rev.download_bytes();
@@ -367,12 +383,14 @@ fn pull_pack_inner(
                     })?;
                 }
                 let (actual_sha, bytes) = stream_url_to_file(
-                    &def.id,
-                    &spec.url,
-                    &dest,
-                    spec.download_bytes,
-                    downloaded_so_far,
-                    total_bytes,
+                    FileDownload {
+                        pack_id: &def.id,
+                        url: &spec.url,
+                        dest: &dest,
+                        expected_bytes: spec.download_bytes,
+                        base_downloaded: downloaded_so_far,
+                        total_bytes,
+                    },
                     &mut throttle,
                     on_event,
                 )?;
@@ -515,7 +533,6 @@ fn write_pack_manifest(staging_dir: &Path, manifest: &PackManifest) -> Result<()
 
 fn verify_archive_contents(
     pack_id: &str,
-    rev: &PackRevision,
     expected: &[ExpectedFile],
     extracted: &[PackManifestFile],
 ) -> Result<()> {
@@ -573,7 +590,7 @@ fn verify_archive_contents(
         }
     }
 
-    verify_pack_digest(pack_id, rev, extracted)
+    Ok(())
 }
 
 fn verify_pack_digest(pack_id: &str, rev: &PackRevision, files: &[PackManifestFile]) -> Result<()> {
@@ -847,18 +864,40 @@ fn copy_stream_hashing<R: Read>(
     Ok((format!("{:x}", hasher.finalize()), total))
 }
 
-#[cfg(feature = "http-fetch")]
-#[allow(clippy::too_many_arguments)]
-fn stream_url_to_file(
-    pack_id: &str,
-    url: &str,
-    dest: &Path,
+/// One file of a pack to download, and where it falls in the pack's progress.
+#[derive(Clone, Copy)]
+#[cfg_attr(
+    not(feature = "http-fetch"),
+    expect(
+        dead_code,
+        reason = "a build without `http-fetch` refuses the download"
+    )
+)]
+struct FileDownload<'a> {
+    pack_id: &'a str,
+    url: &'a str,
+    dest: &'a Path,
+    /// The size the pack declares; a longer response is refused. 0 sets no limit.
     expected_bytes: u64,
+    /// What the pack's earlier files came to, out of `total_bytes` for all of them.
     base_downloaded: u64,
     total_bytes: u64,
+}
+
+#[cfg(feature = "http-fetch")]
+fn stream_url_to_file(
+    download: FileDownload<'_>,
     throttle: &mut ProgressThrottle,
     on_event: &mut dyn FnMut(DownloadEvent),
 ) -> Result<(String, u64)> {
+    let FileDownload {
+        pack_id,
+        url,
+        dest,
+        expected_bytes,
+        base_downloaded,
+        total_bytes,
+    } = download;
     const MAX_ATTEMPTS: usize = 3;
     const BACKOFF_MS: [u64; 2] = [100, 300];
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -977,19 +1016,13 @@ fn stream_url_to_file(
 }
 
 #[cfg(not(feature = "http-fetch"))]
-#[allow(clippy::too_many_arguments)]
 fn stream_url_to_file(
-    pack_id: &str,
-    _url: &str,
-    _dest: &Path,
-    _expected_bytes: u64,
-    _base_downloaded: u64,
-    _total_bytes: u64,
+    download: FileDownload<'_>,
     _throttle: &mut ProgressThrottle,
     _on_event: &mut dyn FnMut(DownloadEvent),
 ) -> Result<(String, u64)> {
     Err(Error::LocalAssetDownload {
-        pack_id: pack_id.to_string(),
+        pack_id: download.pack_id.to_string(),
         detail: "HTTP downloads require building arcform with the `http-fetch` feature".to_string(),
     })
 }
@@ -1012,7 +1045,7 @@ pub(crate) fn error_code(err: &Error) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_assets::catalogue::{PackFileSpec, PackPolicy};
+    use crate::local_assets::catalogue::{PackArchive, PackFileSpec, PackPolicy};
     use crate::manifest::PackPin;
     use crate::state::content_hash;
     use flate2::Compression;
@@ -1229,14 +1262,14 @@ mod tests {
         let rev = PackRevision {
             rev: rev_tag.to_string(),
             released_at: "2026-12-01".to_string(),
-            source: PackSource::Archive {
+            source: PackSource::Archive(PackArchive {
                 format,
                 url,
                 sha256: content_hash(archive_bytes),
                 download_bytes: archive_bytes.len() as u64,
                 unpacked_bytes,
                 files: expected,
-            },
+            }),
             pack_sha256,
             licence: "MIT".to_string(),
             attribution_url: "https://example.invalid/pack".to_string(),
@@ -1411,6 +1444,103 @@ mod tests {
             zip_events.last(),
             Some(DownloadEvent::PackComplete { .. })
         ));
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_pack_in_two_archives_lands_as_one_and_no_file_may_be_in_both() {
+        let tables: &[(&str, &[u8])] = &[("tables/words.dat", b"words")];
+        let model: &[(&str, &[u8])] = &[("model/a.dat", b"model-a"), ("model/b.dat", b"b")];
+        let (tables_gz, model_gz) = (build_tar_gz(tables), build_tar_gz(model));
+        let server = LocalHttpServer::start(vec![
+            ("/tables.tar.gz", tables_gz.clone()),
+            ("/model.tar.gz", model_gz.clone()),
+        ]);
+        let part = |path: &str, bytes: &[u8], members: &[(&str, &[u8])]| {
+            let (_, rev) = make_archive_pack(
+                "part",
+                "1",
+                PackPolicy::Rolling,
+                ArchiveFormat::TarGz,
+                server.url(path),
+                bytes,
+                members,
+            );
+            rev.source.archives()[0].clone()
+        };
+        let first = part("/tables.tar.gz", &tables_gz, tables);
+        let second = part("/model.tar.gz", &model_gz, model);
+        let two = |archives: Vec<PackArchive>, members: &[(&str, &[u8])]| {
+            let (mut def, mut rev) = make_archive_pack(
+                "in-parts",
+                "1",
+                PackPolicy::Rolling,
+                ArchiveFormat::TarGz,
+                String::new(),
+                b"",
+                members,
+            );
+            rev.source = PackSource::Archives(archives);
+            def.revisions = vec![rev.clone()];
+            (def, rev)
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = AssetStore::at(tmp.path().join("assets"));
+        let (def, rev) = two(
+            vec![first.clone(), second.clone()],
+            &[tables, model].concat(),
+        );
+        let total = (tables_gz.len() + model_gz.len()) as u64;
+        assert_eq!(rev.download_bytes(), total);
+        // One archive is on disk at a time, beside everything unpacked.
+        let peak = rev.unpacked_bytes() + tables_gz.len().max(model_gz.len()) as u64;
+        assert_eq!(required_disk_bytes(&rev.source), peak + peak / 20);
+
+        let mut progress = Vec::new();
+        let installed = pull_pack(
+            &store,
+            &def,
+            &rev,
+            InstalledVia::Rolling,
+            false,
+            &mut |ev| {
+                if let DownloadEvent::PackProgress {
+                    downloaded_bytes,
+                    total_bytes,
+                    ..
+                } = ev
+                {
+                    progress.push((downloaded_bytes, total_bytes));
+                }
+            },
+        )
+        .unwrap();
+        store.full_verify(&installed).unwrap();
+        assert_eq!(installed.installed_bytes, 13);
+        assert_eq!(
+            std::fs::read(installed.data_dir().join("model/a.dat")).unwrap(),
+            b"model-a"
+        );
+        // Progress counts both archives as one download, and never goes back.
+        assert!(progress.is_sorted(), "{progress:?}");
+        assert_eq!(progress.last(), Some(&(total, total)));
+
+        let (def, rev) = two(vec![first.clone(), first], tables);
+        let other = AssetStore::at(tmp.path().join("other"));
+        let refused = pull_pack(
+            &other,
+            &def,
+            &rev,
+            InstalledVia::Rolling,
+            false,
+            &mut |_| {},
+        );
+        assert!(
+            matches!(&refused, Err(Error::LocalAssetExtract { detail, .. })
+                if detail.contains("two archives hold the file 'tables/words.dat'")),
+            "{refused:?}"
+        );
     }
 
     #[cfg(feature = "http-fetch")]
@@ -2026,7 +2156,10 @@ mod tests {
             &mut |e| evs.push(e),
         )
         .unwrap_err();
-        assert!(matches!(err, Error::LocalAssetDownload { .. }), "{err:?}");
+        assert!(
+            matches!(err, Error::LocalAssetDownload { ref pack_id, .. } if pack_id == "bad-files-pack"),
+            "{err:?}"
+        );
         assert!(matches!(
             evs.last(),
             Some(DownloadEvent::PackError { code, .. }) if code == "download_failed"
@@ -2303,7 +2436,7 @@ mod tests {
         .unwrap_err();
 
         assert!(
-            matches!(err, Error::LocalAssetDownload { ref detail, .. } if detail.contains("exceeded expected size")),
+            matches!(err, Error::LocalAssetDownload { ref pack_id, ref detail } if pack_id == "capped-pack" && detail.contains("exceeded expected size")),
             "expected oversized download error, got: {err:?}"
         );
         assert_eq!(
@@ -2379,13 +2512,13 @@ mod tests {
             bytes: 14,
         }];
         assert!(matches!(
-            verify_archive_contents("test-pack", &rev, &expected, &[actual_file]),
+            verify_archive_contents("test-pack", &expected, &[actual_file]),
             Err(Error::LocalAssetDigestMismatch { .. })
         ));
 
         // Empty archive is rejected.
         assert!(matches!(
-            verify_archive_contents("test-pack", &rev, &expected, &[]),
+            verify_archive_contents("test-pack", &expected, &[]),
             Err(Error::LocalAssetExtract { .. })
         ));
     }

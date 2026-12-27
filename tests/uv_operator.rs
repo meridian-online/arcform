@@ -23,7 +23,7 @@
 use std::path::Path;
 use std::process::Command;
 
-mod common;
+use crate::common;
 use common::step_outcome;
 
 /// The digest a `uv@1` step has to pin.

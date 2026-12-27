@@ -14,7 +14,7 @@
 //! trailing comment on an attribute's line.
 //!
 //! Nothing here needs the `arc` binary, so the file runs with the `cli` feature
-//! off: `cargo test --no-default-features --test yaml_splice`.
+//! off: `cargo test --no-default-features --test library yaml_splice::`.
 
 use arcform::spec::{Error, MANIFEST_FILENAME, SpecEdit, apply_edits, apply_yaml_edits, edit_spec};
 

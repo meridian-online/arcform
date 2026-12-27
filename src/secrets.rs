@@ -903,8 +903,8 @@ pub(crate) fn validate_sql_step_secrets(
 ///
 /// - On `sql:`, `check:`, and `measure:` steps (and SQL hooks): every entry must match a
 ///   declared top-level `manifest.secrets` key.
-/// - On `command:` steps (and command hooks) and `op: uv@1` steps: every entry must be a
-///   valid environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`).
+/// - On `command:` steps (and command hooks) and `uv@1`, `bun@1` and `uvr@1` steps:
+///   every entry must be a valid environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`).
 /// - On every other `op:` step: `step.secrets` is refused (typed operators declare secrets
 ///   through their `with:` block).
 pub(crate) fn validate_step_secrets(
@@ -920,12 +920,12 @@ pub(crate) fn validate_step_secrets(
         return validate_sql_step_secrets(context, &step.secrets, manifest_secrets);
     }
 
-    let is_uv_op = step
-        .op
-        .as_deref()
-        .is_some_and(|op_ref| crate::operator::resolve(op_ref).is_ok_and(|op| op.name() == "uv"));
+    let runs_a_script = step.op.as_deref().is_some_and(|op_ref| {
+        crate::operator::resolve(op_ref)
+            .is_ok_and(|op| crate::operator::pinned_script::runs_a_carried_script(op.name()))
+    });
 
-    if step.command.is_some() || is_uv_op {
+    if step.command.is_some() || runs_a_script {
         let mut seen = BTreeSet::new();
         for (idx, entry) in step.secrets.iter().enumerate() {
             if !is_env_var_name(entry) {
@@ -971,7 +971,13 @@ pub(crate) fn validate_step_secrets(
 /// When multiple consumers reference the same variable, `required` and `sensitive` are
 /// combined conservatively (`true` if any consumer sets `true`).
 pub fn required_secrets(manifest: &Manifest) -> Result<Vec<DeclaredSecret>> {
-    collect_secrets(manifest, None, false, crate::operator::required_secrets_for)
+    collect_secrets(
+        manifest,
+        None,
+        None,
+        false,
+        crate::operator::required_secrets_for,
+    )
 }
 
 /// Unified secret collector parameterised by an optional runnable-step filter, a `publish`
@@ -982,6 +988,7 @@ pub fn required_secrets(manifest: &Manifest) -> Result<Vec<DeclaredSecret>> {
 fn collect_secrets<F>(
     manifest: &Manifest,
     runnable_steps: Option<&HashSet<String>>,
+    active_connections: Option<&crate::connection::Needs>,
     publish: bool,
     op_secrets: F,
 ) -> Result<Vec<DeclaredSecret>>
@@ -1009,7 +1016,7 @@ where
         };
 
     // 1. Pipeline steps in manifest order (filtered by `runnable_steps` when provided).
-    for step in &manifest.steps {
+    for step in manifest.top_level_steps() {
         if let Some(active) = runnable_steps
             && !active.contains(&step.name)
         {
@@ -1129,10 +1136,16 @@ where
     }
 
     // 3. Top-level `connections.<name>.credentials` declarations in manifest order
-    //    (attached whenever SQL steps exist, or unconditionally for full-manifest discovery).
+    //    (filtered by `active_connections` when provided, otherwise attached whenever SQL
+    //    steps exist or unconditionally for full-manifest discovery).
     let include_connections = runnable_steps.is_none() || manifest.has_sql_steps();
     if include_connections {
         for (conn_name, conn) in &manifest.connections {
+            if let Some(needs) = active_connections
+                && !needs.includes(conn_name)
+            {
+                continue;
+            }
             let group_hint = match conn.r#type {
                 crate::connection::ConnectionType::Postgres => "postgres",
                 crate::connection::ConnectionType::Mysql => "mysql",
@@ -1230,7 +1243,7 @@ pub(crate) fn manifest_secret_extensions(manifest: &Manifest) -> Vec<RequiredSec
         manifest.hooks.on_exit.as_ref(),
     ];
     let sql_steps = manifest
-        .steps
+        .top_level_steps()
         .iter()
         .chain(hooks.into_iter().flatten())
         .filter(|step| step.sql_file().is_some());
@@ -1290,6 +1303,30 @@ impl SecretInput {
             source: SecretSourceKind::SecretsStdin,
             values,
         })
+    }
+
+    /// Build a [`SecretInput`] from an already-parsed JSON object (`{ "ENV_VAR": "value", ... }`),
+    /// such as the `secrets` map carried on the opening line of `arc database serve`.
+    /// Validates every variable name and value type without echoing any secret value in errors.
+    pub(crate) fn from_json_object(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        label: &str,
+    ) -> Result<Self> {
+        let values = parse_secrets_object(obj, label)?;
+        Ok(Self {
+            source: SecretSourceKind::SecretsStdin,
+            values,
+        })
+    }
+
+    /// Every non-empty value held in this input, regardless of key name, for scrubbing
+    /// messages produced before or while opening a connection.
+    pub(crate) fn all_values(&self) -> Vec<String> {
+        self.values
+            .values()
+            .filter(|v| !v.trim().is_empty())
+            .cloned()
+            .collect()
     }
 
     /// Read a JSON object or dotenv `KEY=VALUE` file from `path`.
@@ -1433,6 +1470,13 @@ fn parse_secrets_json(text: &str, label: &str) -> Result<BTreeMap<String, String
             "{label} must be a JSON object mapping environment-variable names to string values"
         )));
     };
+    parse_secrets_object(obj, label)
+}
+
+fn parse_secrets_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    label: &str,
+) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for (key, value) in obj {
         if !is_env_var_name(key) {
@@ -1701,6 +1745,9 @@ impl SecretScrubber {
                             &val,
                         ));
                     }
+                    if item.consumers.iter().any(|c| c.slot == "token") {
+                        collected.push(crate::storage::in_a_query(&val));
+                    }
                     collected.push(val);
                 }
             } else {
@@ -1899,6 +1946,15 @@ impl SecretScrubber {
                 step,
                 code,
                 stderr: self.scrub(&stderr),
+            },
+            Error::SourceAnswered {
+                step,
+                answer,
+                message,
+            } => Error::SourceAnswered {
+                step,
+                answer,
+                message: self.scrub(&message),
             },
             Error::ChildRunFailed {
                 step,
@@ -2294,9 +2350,21 @@ pub(crate) fn collect_secrets_for_run(
     runnable_steps: Option<&HashSet<String>>,
     publish: bool,
 ) -> Result<Vec<DeclaredSecret>> {
+    collect_secrets_for_run_connections(manifest, runnable_steps, None, publish)
+}
+
+/// Like [`collect_secrets_for_run`], additionally filtering `connections.<name>.credentials`
+/// to the connections named by `active_connections` when provided.
+pub(crate) fn collect_secrets_for_run_connections(
+    manifest: &Manifest,
+    runnable_steps: Option<&HashSet<String>>,
+    active_connections: Option<&crate::connection::Needs>,
+    publish: bool,
+) -> Result<Vec<DeclaredSecret>> {
     collect_secrets(
         manifest,
         runnable_steps,
+        active_connections,
         publish,
         crate::operator::required_secrets_for,
     )
@@ -2307,10 +2375,16 @@ pub(crate) fn collect_secrets_for_run(
 pub(crate) fn check_missing_secrets(
     manifest: &Manifest,
     runnable_steps: &HashSet<String>,
+    active_connections: Option<&crate::connection::Needs>,
     publish: bool,
     resolver: &SecretResolver,
 ) -> Result<()> {
-    let declared = collect_secrets_for_run(manifest, Some(runnable_steps), publish)?;
+    let declared = collect_secrets_for_run_connections(
+        manifest,
+        Some(runnable_steps),
+        active_connections,
+        publish,
+    )?;
     let mut missing = Vec::new();
     for secret in declared {
         if !secret.required {
@@ -2344,11 +2418,13 @@ pub(crate) fn check_missing_secrets(
 pub(crate) fn build_secrets_check_report(
     manifest: &Manifest,
     runnable_steps: Option<&HashSet<String>>,
+    active_connections: Option<&crate::connection::Needs>,
     runnable_only: bool,
     publish: bool,
     resolver: &SecretResolver,
 ) -> Result<SecretsCheckReport> {
-    let declared = collect_secrets_for_run(manifest, runnable_steps, publish)?;
+    let declared =
+        collect_secrets_for_run_connections(manifest, runnable_steps, active_connections, publish)?;
     let mut entries = Vec::with_capacity(declared.len());
     let mut missing_required = Vec::new();
 
@@ -2866,11 +2942,11 @@ steps:
             ServiceSecretType::Bearer
         );
         assert_eq!(
-            manifest.steps[0].secrets,
+            manifest.top_level_steps()[0].secrets,
             vec!["private_lake", "sheets_api"]
         );
-        assert_eq!(manifest.steps[3].secrets, vec!["CMD_TOKEN"]);
-        assert_eq!(manifest.steps[4].secrets, vec!["UV_API_KEY"]);
+        assert_eq!(manifest.top_level_steps()[3].secrets, vec!["CMD_TOKEN"]);
+        assert_eq!(manifest.top_level_steps()[4].secrets, vec!["UV_API_KEY"]);
         assert_eq!(
             manifest.hooks.on_init.as_ref().unwrap().secrets,
             vec!["private_lake"]
@@ -3042,7 +3118,7 @@ secrets:
 
     #[test]
     fn manifest_refuses_step_secrets_on_typed_operators_and_unknown_sql_secrets() {
-        // Typed operator other than uv@1 refuses step.secrets.
+        // Typed operator other than uv@1, bun@1 and uvr@1 refuses step.secrets.
         let typed_op = r#"
 name: typed_op_secret
 steps:
@@ -3420,7 +3496,7 @@ steps:
       dest: build/t.parquet
 "#;
         let manifest = Manifest::from_yaml_str(yaml).expect("valid manifest");
-        let discovered = collect_secrets(&manifest, None, false, |op_ref, _| {
+        let discovered = collect_secrets(&manifest, None, None, false, |op_ref, _| {
             assert_eq!(op_ref, "parquet_export@1");
             Ok(vec![
                 // Non-sensitive endpoint + shared key (marked non-required here, must stay required
@@ -3910,6 +3986,23 @@ secrets:
     }
 
     #[test]
+    fn secret_scrubber_scrubs_what_a_source_answered() {
+        let secret = "top-secret-token-999";
+        let scrubber = SecretScrubber::new(vec![secret.to_string()]);
+        let e = scrubber.scrub_error(Error::SourceAnswered {
+            step: "get".to_string(),
+            answer: crate::error::Answer::Missing,
+            message: format!("no {secret} here"),
+        });
+        let Error::SourceAnswered { step, message, .. } = e else {
+            panic!("another error");
+        };
+        assert_eq!(step, "get");
+        assert_eq!(message, scrubber.scrub(&format!("no {secret} here")));
+        assert!(!message.contains(secret), "{message}");
+    }
+
+    #[test]
     fn secret_scrubber_scrub_json_values_leaves_object_keys_intact() {
         let scrubber = SecretScrubber::new(vec!["top-secret-token-999".to_string()]);
         let mut value = serde_json::json!({
@@ -4052,6 +4145,37 @@ steps:
             err.to_string().contains("nonexistent_operator"),
             "unexpected error: {err}"
         );
+    }
+
+    /// A WebHDFS token travels in the URL, which a failed request's error quotes.
+    #[cfg(feature = "opendal")]
+    #[test]
+    fn a_token_opendal_puts_in_a_url_is_scrubbed_as_the_url_holds_it() {
+        let manifest: Manifest = serde_yaml::from_str(
+            r#"
+name: hdfs
+steps:
+  - name: fetch
+    op: opendal_fetch@1
+    with:
+      from: webhdfs://files.example/a.csv
+      to: a.csv
+      credential: { type: webhdfs, env: { token: HDFS_TOKEN } }
+"#,
+        )
+        .unwrap();
+        let token = "ab+cd/ef~gh==";
+        let resolver = SecretResolver::with_process_env(
+            BTreeMap::from([("HDFS_TOKEN".to_string(), token.to_string())]),
+            None,
+            HashMap::new(),
+        );
+        let scrubber = SecretScrubber::from_run(&manifest, &HashMap::new(), &resolver).unwrap();
+        assert_eq!(
+            scrubber.scrub("GET http://files.example/a?delegation=ab%2Bcd%2Fef%7Egh%3D%3D&op=OPEN"),
+            "GET http://files.example/a?delegation=***REDACTED***&op=OPEN"
+        );
+        assert_eq!(scrubber.scrub(token), "***REDACTED***");
     }
 
     #[test]

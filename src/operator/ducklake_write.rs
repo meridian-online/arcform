@@ -52,7 +52,7 @@ use crate::lake::meta::table_descriptor;
 use crate::lake::meta::{META_SCHEMA, OnDescriptorChange};
 #[cfg(feature = "http-fetch")]
 use crate::lake::publish::{
-    ExtraFile, Lake, Published, UploadedObject, publish, publish_with_landing,
+    ExtraFile, Lake, PublishRequest, Published, UploadedObject, publish, publish_with_landing,
 };
 #[cfg(feature = "http-fetch")]
 use crate::lake::store::{DirStore, ObjectStore, S3Store};
@@ -852,14 +852,16 @@ impl Job<'_> {
     ) -> Result<Published> {
         publish(
             store,
-            lake,
-            secret_sql,
-            work,
-            &self.inputs(),
-            &self.readable(),
-            &self.extra(),
-            &self.commit_info(run_log)?,
-            MAX_ATTEMPTS,
+            &PublishRequest {
+                lake,
+                secret_sql,
+                work,
+                tables: &self.inputs(),
+                readable: &self.readable(),
+                extra: &self.extra(),
+                commit_info: &self.commit_info(run_log)?,
+                max_attempts: MAX_ATTEMPTS,
+            },
         )
     }
 
@@ -941,14 +943,16 @@ impl Job<'_> {
         };
         let published = publish_with_landing(
             store.as_ref(),
-            lake,
-            secret_sql,
-            &work.0,
-            &self.inputs(),
-            &self.readable(),
-            &self.extra(),
-            &self.commit_info(Some(record_url))?,
-            MAX_ATTEMPTS,
+            &PublishRequest {
+                lake,
+                secret_sql,
+                work: &work.0,
+                tables: &self.inputs(),
+                readable: &self.readable(),
+                extra: &self.extra(),
+                commit_info: &self.commit_info(Some(record_url))?,
+                max_attempts: MAX_ATTEMPTS,
+            },
             &mut on_landed,
         )?;
         let mut report = Report::new("live", lake, published);
@@ -1693,6 +1697,8 @@ credential:
         };
         let report = job.publish_live(Arc::clone(&store), &lake, None).unwrap();
         assert!(report.committed);
+        let written: Vec<&str> = report.tables.iter().map(|t| t.table.as_str()).collect();
+        assert_eq!(written, ["demo.codes"]);
         assert!(
             !root.join("manifest.json").exists(),
             "a live publish writes no compatible manifest"
@@ -1810,10 +1816,28 @@ credential:
                 target: None,
             };
             let store = Arc::new(Counting::new(&root));
-            let _report = job
+            let report = job
                 .publish_live(Arc::clone(&store) as Arc<dyn ObjectStore>, &lake, None)
                 .unwrap();
             let _ = crate::lake::take_run_log_uploads();
+            // The first run uploads every copy and file; the second finds them there.
+            let mut served: Vec<&str> = if run == "run-1" {
+                report.uploaded.iter().map(|u| u.key.as_str()).collect()
+            } else {
+                report.unchanged.iter().map(String::as_str).collect()
+            };
+            served.sort_unstable();
+            assert_eq!(
+                served,
+                [
+                    "demo/codes.parquet",
+                    "demo/more.parquet",
+                    "demo/search/a.json",
+                    "demo/search/b.json",
+                    "demo/search/c.json",
+                ],
+                "{run}"
+            );
             // The attempt's own fetch, and none after the catalogue lands.
             assert_eq!(store.gets(&cfg.catalog), 1, "{run}");
             assert!(!root.join("manifest.json").exists(), "{run}");
@@ -1856,6 +1880,186 @@ credential:
             assert_eq!(queued.len(), usize::from(committed), "{run}");
             assert_eq!(report.run_log.is_some(), committed, "{run}");
         }
+    }
+
+    /// A store where another publish wins the first write of one key.
+    struct LosesOnce {
+        inner: DirStore,
+        key: String,
+        lost: std::sync::atomic::AtomicBool,
+    }
+
+    impl LosesOnce {
+        fn new(root: &Path, key: &str) -> Self {
+            LosesOnce {
+                inner: DirStore::new(root),
+                key: key.to_string(),
+                lost: false.into(),
+            }
+        }
+    }
+
+    impl ObjectStore for LosesOnce {
+        fn get(
+            &self,
+            key: &str,
+        ) -> std::result::Result<
+            Option<(Vec<u8>, crate::lake::store::ETag)>,
+            crate::lake::store::StoreError,
+        > {
+            self.inner.get(key)
+        }
+        fn head(
+            &self,
+            key: &str,
+        ) -> std::result::Result<
+            Option<crate::lake::store::ObjectHead>,
+            crate::lake::store::StoreError,
+        > {
+            self.inner.head(key)
+        }
+        fn put(
+            &self,
+            key: &str,
+            bytes: &[u8],
+            cond: crate::lake::store::PutCondition,
+            cache: Option<&str>,
+        ) -> std::result::Result<crate::lake::store::ETag, crate::lake::store::StoreError> {
+            if key == self.key && !self.lost.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::lake::store::StoreError::PreconditionFailed);
+            }
+            self.inner.put(key, bytes, cond, cache)
+        }
+        fn put_file(
+            &self,
+            key: &str,
+            path: &Path,
+            cond: crate::lake::store::PutCondition,
+            cache: Option<&str>,
+        ) -> std::result::Result<crate::lake::store::ETag, crate::lake::store::StoreError> {
+            self.inner.put_file(key, path, cond, cache)
+        }
+    }
+
+    /// The step's lake, in a store on disk at `root`.
+    fn lake_on_disk(cfg: &DucklakeWriteConfig, root: &Path) -> Lake {
+        std::fs::create_dir_all(root).unwrap();
+        Lake {
+            catalog_key: cfg.catalog.clone(),
+            data_path: format!("{}/lake/", root.display()),
+            data_prefix: "lake/".into(),
+            write_path: format!("{}/lake/", root.display()),
+            pinned_prefix: Some(pinned_prefix(&cfg.catalog)),
+        }
+    }
+
+    /// Losing the catalogue to another publish once is not a failure, for a publish
+    /// with a run log to queue or one without.
+    #[test]
+    fn a_publish_that_loses_the_catalogue_once_tries_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        write_codes(p);
+        let yaml = BASE.replace(
+            "files:\n  - from: build/search/\n    to: demo/search/\n",
+            "",
+        );
+        let cfg = DucklakeWriteConfig::parse(&with(&yaml)).unwrap();
+        let job = Job {
+            cfg: &cfg,
+            dir: p,
+            prepared: vec![prepare(p, &cfg.tables[0]).unwrap()],
+            run_id: Some("run-1".into()),
+            target: None,
+        };
+
+        let root = p.join("plain");
+        let lake = lake_on_disk(&cfg, &root);
+        let store = LosesOnce::new(&root, &cfg.catalog);
+        let published = job
+            .publish(&store, &lake, None, &p.join("work"), None)
+            .unwrap();
+        assert_eq!(published.attempts, 2);
+        assert!(root.join(&cfg.catalog).exists());
+
+        let root = p.join("live");
+        let lake = lake_on_disk(&cfg, &root);
+        let store: Arc<dyn ObjectStore> = Arc::new(LosesOnce::new(&root, &cfg.catalog));
+        let report = job.publish_live(store, &lake, None).unwrap();
+        assert!(report.committed);
+        assert!(root.join(&cfg.catalog).exists());
+        assert_eq!(
+            crate::lake::take_run_log_uploads().len(),
+            1,
+            "only the attempt that landed owes a run log"
+        );
+    }
+
+    /// The commit names each copy by its length and hash, so a copy that cannot be
+    /// read is refused by name before anything reaches the store.
+    #[test]
+    fn a_copy_that_cannot_be_read_is_named_and_nothing_is_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        write_codes(p);
+        let cfg = DucklakeWriteConfig::parse(&with(BASE)).unwrap();
+        let job = Job {
+            cfg: &cfg,
+            dir: p,
+            prepared: vec![prepare(p, &cfg.tables[0]).unwrap()],
+            run_id: Some("run-1".into()),
+            target: None,
+        };
+        let copy = p.join("data/codes.parquet");
+        std::fs::remove_file(&copy).unwrap();
+        let root = p.join("store");
+        let lake = lake_on_disk(&cfg, &root);
+        let refused = [
+            job.publish(
+                &DirStore::new(&root),
+                &lake,
+                None,
+                &p.join("work"),
+                Some("https://lake.example/runs/run-1.json".into()),
+            )
+            .map(|_| ()),
+            job.publish_live(Arc::new(DirStore::new(&root)), &lake, None)
+                .map(|_| ()),
+        ];
+        for outcome in refused {
+            let e = outcome.unwrap_err().to_string();
+            assert!(e.contains(&format!("read {}", copy.display())), "{e}");
+        }
+        assert!(!root.join(&cfg.catalog).exists());
+        assert!(crate::lake::take_run_log_uploads().is_empty());
+    }
+
+    /// A local publish leaves the files a live one would serve beside its catalogue.
+    #[test]
+    fn a_local_publish_writes_its_copies_and_files_beside_the_catalogue() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        write_codes(p);
+        std::fs::create_dir_all(p.join("build/search")).unwrap();
+        std::fs::write(p.join("build/search/a.json"), "a").unwrap();
+        let cfg = DucklakeWriteConfig::parse(&with(BASE)).unwrap();
+        let job = Job {
+            cfg: &cfg,
+            dir: p,
+            prepared: vec![prepare(p, &cfg.tables[0]).unwrap()],
+            run_id: None,
+            target: None,
+        };
+        let report = job.local(Vec::new()).unwrap();
+        assert_eq!(report.uploaded.len(), 2);
+        assert_eq!(
+            std::fs::read(p.join("build/lake/demo/codes.parquet")).unwrap(),
+            std::fs::read(p.join("data/codes.parquet")).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(p.join("build/lake/demo/search/a.json")).unwrap(),
+            b"a"
+        );
     }
 
     /// No reader fetches the local lake's catalogue by a pinned address, so a local

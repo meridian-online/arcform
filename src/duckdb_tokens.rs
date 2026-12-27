@@ -728,6 +728,80 @@ pub(crate) fn to_tok(batch: &[u8], tokens: &[Token]) -> Vec<(Tok, usize)> {
     out
 }
 
+/// Whether `word` opens a DuckDB string literal (`'...'`, `E'...'`, `N'...'`, `X'...'`,
+/// `B'...'`, or dollar-quoted `$tag$...`).
+pub(crate) fn opens_string_literal(word: &str) -> bool {
+    quote_prefix(word).is_some() || dollar_body(word).is_some()
+}
+
+/// Decodes a closed DuckDB string literal starting at `tokens[at]`, supporting single-quoted
+/// strings (`'...'`), prefixed strings (`E'...'` with escape decoding, `N'...'`, `X'...'`,
+/// `B'...'`), closed dollar-quoted strings (`$$...$$` / `$tag$...$tag$`), and SQL continued
+/// string literals (`'a'\n'b'`). Returns `Some((decoded, next_token_index))` or `None` when
+/// `tokens[at]` is not a string literal or is unterminated.
+pub(crate) fn decode_string_literal(
+    text: &[u8],
+    tokens: &[Token],
+    at: usize,
+) -> Option<(String, usize)> {
+    let token = tokens.get(at)?;
+    let word = token.word.as_str();
+    if let Some(prefix) = quote_prefix(word) {
+        if !closed_quoted(word, prefix) {
+            return None;
+        }
+        let mut raw = strip_quoted(word, prefix);
+        let mut end = token.start + word.len();
+        let mut k = at + 1;
+        while let Some((next, after)) = continuation(text, tokens, k, end) {
+            raw.push_str(&strip_quoted(&tokens[next].word, 1));
+            end = tokens[next].start + tokens[next].word.len();
+            k = after;
+        }
+        let decoded = if word.starts_with(['E', 'e']) {
+            e_unescape(&raw)
+        } else {
+            raw
+        };
+        return Some((decoded, k));
+    }
+    if let Some(body) = closed_dollar_body(word) {
+        return Some((body.to_string(), at + 1));
+    }
+    None
+}
+
+/// A closed dollar-quoted string's inner text; `None` when `word` is not dollar-quoted or
+/// lacks its closing `$tag$`.
+fn closed_dollar_body(word: &str) -> Option<&str> {
+    let rest = word.strip_prefix('$')?;
+    let close = rest.find('$')?;
+    let tag = &word[..close + 2];
+    if word.len() < 2 * tag.len() {
+        return None;
+    }
+    word[tag.len()..].strip_suffix(tag)
+}
+
+/// Whether `gap` (raw bytes between two string tokens) contains a `/*` block comment opener
+/// outside `--` line comments. Used by [`continuation`] when comment tokens were stripped.
+fn gap_has_block_comment(gap: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 1 < gap.len() {
+        if gap[i] == b'-' && gap[i + 1] == b'-' {
+            i += 2;
+            while i < gap.len() && !matches!(gap[i], b'\n' | b'\r') {
+                i += 1;
+            }
+        } else if gap[i] == b'/' && gap[i + 1] == b'*' {
+            return true;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 /// The plain `'…'` string that continues a single-quoted string ending at byte `end`, from
 /// the token at `from` on, and the index after it: the next token that is not a comment,
 /// when it is a plain single-quoted string, the text between holds `\n` or `\r`, and no
@@ -747,7 +821,11 @@ fn continuation(batch: &[u8], tokens: &[Token], from: usize, end: usize) -> Opti
     let token = tokens.get(next)?;
     let gap = batch.get(end..token.start)?;
     let plain = token.word.starts_with('\'') && closed_quoted(&token.word, 1);
-    (plain && !block && gap.iter().any(|&b| b == b'\n' || b == b'\r')).then_some((next, next + 1))
+    (plain
+        && !block
+        && !gap_has_block_comment(gap)
+        && gap.iter().any(|&b| b == b'\n' || b == b'\r'))
+    .then_some((next, next + 1))
 }
 
 /// The tokens of each file a run has asked about, by the SHA-256 of its bytes. The checks
@@ -1480,6 +1558,79 @@ mod tests {
         assert_eq!(
             starts,
             vec![(0, "SELECT"), (7, "'é'"), (11, ","), (13, "x"), (14, ";")]
+        );
+    }
+
+    #[test]
+    fn decode_string_literal_handles_special_dollar_and_continued_forms() {
+        let tok = |text: &str, word: &str, token_type: &str, from: usize| {
+            let start = text[from..].find(word).unwrap() + from;
+            Token {
+                start,
+                token_type: token_type.to_string(),
+                word: word.to_string(),
+            }
+        };
+
+        assert!(opens_string_literal("'a'"));
+        assert!(opens_string_literal("E'a'"));
+        assert!(opens_string_literal("$$a$$"));
+        assert!(!opens_string_literal("out_var"));
+
+        let dollar_sql = "$$out/File.csv$$";
+        let dollar_tokens = vec![tok(dollar_sql, dollar_sql, "string_constant", 0)];
+        assert_eq!(
+            decode_string_literal(dollar_sql.as_bytes(), &dollar_tokens, 0),
+            Some(("out/File.csv".to_string(), 1))
+        );
+        let unclosed_dollar = "$$unclosed";
+        let unclosed_tokens = vec![tok(unclosed_dollar, unclosed_dollar, "string_constant", 0)];
+        assert_eq!(
+            decode_string_literal(unclosed_dollar.as_bytes(), &unclosed_tokens, 0),
+            None
+        );
+
+        // Plain newline continuation joins `'a'\n'b'`, including across a `--` line comment,
+        // does not join `'a'\n123`, and does not join across a `/* */` block comment whether
+        // comment tokens are present or stripped.
+        let cont_sql = "'a' -- note\n'b'";
+        let cont_tokens = vec![
+            tok(cont_sql, "'a'", "string_constant", 0),
+            tok(cont_sql, "-- note\n", "comment", 3),
+            tok(cont_sql, "'b'", "string_constant", 12),
+        ];
+        assert_eq!(
+            decode_string_literal(cont_sql.as_bytes(), &cont_tokens, 0),
+            Some(("ab".to_string(), 3))
+        );
+
+        let non_str_sql = "'a'\n123";
+        let non_str_tokens = vec![
+            tok(non_str_sql, "'a'", "string_constant", 0),
+            tok(non_str_sql, "123", "numeric_constant", 4),
+        ];
+        assert_eq!(
+            decode_string_literal(non_str_sql.as_bytes(), &non_str_tokens, 0),
+            Some(("a".to_string(), 1))
+        );
+
+        let block_sql = "'a' /* c */\n'b'";
+        let block_with_comment = vec![
+            tok(block_sql, "'a'", "string_constant", 0),
+            tok(block_sql, "/* c */", "comment", 4),
+            tok(block_sql, "'b'", "string_constant", 12),
+        ];
+        assert_eq!(
+            decode_string_literal(block_sql.as_bytes(), &block_with_comment, 0),
+            Some(("a".to_string(), 1))
+        );
+        let block_stripped = vec![
+            tok(block_sql, "'a'", "string_constant", 0),
+            tok(block_sql, "'b'", "string_constant", 12),
+        ];
+        assert_eq!(
+            decode_string_literal(block_sql.as_bytes(), &block_stripped, 0),
+            Some(("a".to_string(), 1))
         );
     }
 

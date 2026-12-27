@@ -484,8 +484,8 @@ fn copy_tree(from: &Path, to: &Path, relative: &Path, skip: &[PathBuf]) -> std::
 /// would be a database outside the copy, the user's own or one in arc's data folder.
 ///
 /// A step a table fixture stands in for keeps its place, with its `sql:` swapped for
-/// `.arc-test/steps/<step>.sql`, which loads the placed fixture into its table, and its
-/// `connection:` taken out. The remote connections `plan` names are taken out of
+/// `.arc-test/steps/<step>.sql`, which loads each placed fixture into its table, and its
+/// `connection:`, or its `op:` and `with:`, taken out. The remote connections `plan` names are taken out of
 /// `connections:` (the key goes when none is left), and `engine:` becomes `duckdb` when
 /// `plan` says so. A manifest with neither table fixtures nor connections is written as
 /// it was before either existed.
@@ -527,6 +527,7 @@ fn rewrite_manifest(
         let name = step.get("name").and_then(Value::as_str);
         !name.is_some_and(|name| plan.removed_steps.iter().any(|r| r == name))
     });
+    let mut loads: IndexMap<&str, String> = IndexMap::new();
     for placement in &plan.placements {
         let Some(target) = &placement.table_target else {
             continue;
@@ -539,8 +540,14 @@ fn rewrite_manifest(
             ));
         }
         std::fs::create_dir_all(copy.join(STEPS_DIR)).map_err(|e| cannot(e.to_string()))?;
-        let sql = table_fixture_sql(&placement.table_schema, target, &placement.dest);
-        std::fs::write(copy.join(&file), sql).map_err(|e| cannot(e.to_string()))?;
+        // A step that makes several tables has a fixture for each, loaded by the one file.
+        let sql = loads.entry(&placement.step_name).or_default();
+        sql.push_str(&table_fixture_sql(
+            &placement.table_schema,
+            target,
+            &placement.dest,
+        ));
+        std::fs::write(copy.join(&file), &*sql).map_err(|e| cannot(e.to_string()))?;
         let Some(step) = steps.iter_mut().find_map(|step| {
             step.as_mapping_mut()
                 .filter(|m| m.get("name").and_then(Value::as_str) == Some(&placement.step_name))
@@ -548,7 +555,9 @@ fn rewrite_manifest(
             return Err(cannot(format!("it has no step '{}'", placement.step_name)));
         };
         step.insert("sql".into(), file.into());
-        step.remove("connection");
+        for key in ["connection", "op", "with"] {
+            step.remove(key);
+        }
     }
     if !test.checks.is_empty() {
         std::fs::create_dir_all(copy.join(CHECKS_DIR)).map_err(|e| cannot(e.to_string()))?;
@@ -975,9 +984,13 @@ LINE 1: SELECT error('x')\n         ^\n";
         let manifest = Manifest::load(dir.path()).unwrap();
         assert_eq!(manifest.db.as_deref(), Some(TEST_DB));
         assert!(!manifest.check_samples);
-        let names: Vec<&str> = manifest.steps.iter().map(|s| s.name.as_str()).collect();
+        let names: Vec<&str> = manifest
+            .top_level_steps()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
         assert_eq!(names, ["load", "arc-test-check-1"]);
-        let check = &manifest.steps[1];
+        let check = &manifest.top_level_steps()[1];
         assert_eq!(check.check.as_deref(), Some(".arc-test/checks/check-1.sql"));
         assert_eq!(check.risk.as_deref(), Some("a wrong table"));
         assert_eq!(
@@ -1142,7 +1155,7 @@ LINE 1: SELECT error('x')\n         ^\n";
         assert_eq!(manifest.engine, "duckdb");
         let connections: Vec<&str> = manifest.connections.keys().map(String::as_str).collect();
         assert_eq!(connections, ["crm"]);
-        let recent = &manifest.steps[0];
+        let recent = &manifest.top_level_steps()[0];
         assert_eq!(recent.name, "recent_orders");
         assert_eq!(
             recent.sql.as_deref(),
@@ -1153,7 +1166,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             recent.description.as_deref(),
             Some("the last week of orders")
         );
-        let people = &manifest.steps[1];
+        let people = &manifest.top_level_steps()[1];
         assert_eq!(people.sql.as_deref(), Some("people.sql"));
         assert_eq!(people.connection.as_deref(), Some("crm"));
 
@@ -1207,6 +1220,35 @@ LINE 1: SELECT error('x')\n         ^\n";
              outside the Protocol's folder, which a test must not change"
         );
         assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn a_table_fixtures_load_that_cannot_be_written_stops_the_test() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MANIFEST_FILENAME),
+            "name: t\nsteps:\n  - name: match\n    sql: match.sql\n",
+        )
+        .unwrap();
+        // A folder where the file would go.
+        std::fs::create_dir_all(dir.path().join(STEPS_DIR).join("match.sql")).unwrap();
+        let plan = TestPlan {
+            removed_steps: Vec::new(),
+            placements: vec![Placement {
+                key: "match".into(),
+                fixture: "testdata/m.csv".into(),
+                dest: ".arc-test/fixtures/match.csv".into(),
+                statements: None,
+                step_name: "match".into(),
+                table_target: Some("matched".into()),
+                table_schema: Vec::new(),
+            }],
+            writes: Vec::new(),
+            removed_connections: Vec::new(),
+            engine_to_duckdb: false,
+        };
+        let err = rewrite_manifest(dir.path(), &plain_test(Vec::new()), &plan).unwrap_err();
+        assert!(err.contains("could not be rewritten"), "{err}");
     }
 
     #[test]

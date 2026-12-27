@@ -127,6 +127,6 @@ To publish to a bucket of your own, set `public_base` and `credential.bucket` in
   run, which needs network once).
 - finetype's DuckDB extension, which `finetype_validate` installs from DuckDB's
   community repository on first use.
-> **Building `arc` on macOS:** if the build fails with `ld: library 'duckdb' not
-> found`, point the linker at Homebrew's copy:
-> `LIBRARY_PATH=/opt/homebrew/lib cargo build`.
+
+> **Building `arc` from source:** see [CONTRIBUTING.md](../../CONTRIBUTING.md)
+> for the DuckDB library the build links.

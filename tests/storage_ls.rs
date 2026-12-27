@@ -11,7 +11,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 use common::strip_ansi;
 
 fn run_arc_storage_raw(
@@ -141,6 +141,30 @@ mod opendal_tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
+
+    #[test]
+    fn a_listing_whose_store_cannot_be_built_says_what_failed() {
+        let conn = "never-echo-malformed-connection-string";
+        let (code, stdout, stderr) = run_arc_storage(
+            &[
+                "storage",
+                "ls",
+                "azblob://demo-container/",
+                "--credential-json",
+                r#"{"type":"azure","env":{"connection_string":"AZ_LS_CONN"}}"#,
+                "--json",
+            ],
+            &[("AZ_LS_CONN", conn)],
+            &[],
+            None,
+        );
+        assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(
+            stdout.contains("storage ls: invalid azure connection string"),
+            "{stdout}"
+        );
+        assert!(!format!("{stdout}{stderr}").contains(conn));
+    }
 
     #[derive(Clone)]
     struct CapturedReq {

@@ -34,7 +34,6 @@ ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = [
     ".github/workflows/ci.yml",
     ".github/workflows/release.yml",
-    ".github/workflows/text-embed-parity.yml",
 ]
 
 

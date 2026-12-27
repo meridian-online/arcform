@@ -2127,20 +2127,35 @@ fn key_is_on_dash_line(text: &str, doc: &yamlpath::Document, resolved_key: &[Pat
         })
 }
 
+/// A step's mapping as the document holds it.
+struct StepNode<'a> {
+    text: &'a str,
+    doc: &'a yamlpath::Document,
+    /// The path the edits and errors name the step by.
+    step_path: &'a [PathPart],
+    /// The path that finds the step in `doc`.
+    resolved_step: &'a [PathPart],
+    step_kind: yamlpath::FeatureKind,
+    /// The indentation of the step's keys; `None` for a flow mapping.
+    block_child_indent: Option<usize>,
+}
+
 /// Push [`SpecEdit`]s bringing a plain-identifier list key (`extensions:` or
-/// `secrets:`) on `step_name` into line with `items`.
-#[allow(clippy::too_many_arguments)]
+/// `secrets:`) on `step` into line with `items`.
 fn push_step_list_edits(
     edits: &mut Vec<SpecEdit>,
-    text: &str,
-    doc: &yamlpath::Document,
-    step_path: &[PathPart],
-    resolved_step: &[PathPart],
-    step_kind: yamlpath::FeatureKind,
-    block_child_indent_val: Option<usize>,
+    step: &StepNode<'_>,
     key_name: &str,
     items: &[String],
 ) -> Result<()> {
+    let StepNode {
+        text,
+        doc,
+        step_path,
+        resolved_step,
+        step_kind,
+        block_child_indent,
+    } = *step;
     let mut resolved_key = resolved_step.to_vec();
     resolved_key.push(PathPart::Key(key_name.to_string()));
     let mut named_key = step_path.to_vec();
@@ -2205,7 +2220,7 @@ fn push_step_list_edits(
             }
         }
         yamlpath::FeatureKind::BlockMapping => {
-            let child_indent = block_child_indent_val.unwrap_or(4);
+            let child_indent = block_child_indent.unwrap_or(4);
             let item_indent = " ".repeat(child_indent + 2);
             let mut value = String::new();
             for item in items {
@@ -2241,6 +2256,104 @@ fn push_step_list_edits(
     Ok(())
 }
 
+/// Push [`SpecEdit`]s updating or clearing a single scalar key (`description:`
+/// or `connection:`) on `step`.
+fn push_step_scalar_edits(
+    edits: &mut Vec<SpecEdit>,
+    step: &StepNode<'_>,
+    key: &str,
+    edit: StepDescriptionEdit<'_>,
+) {
+    let StepNode {
+        text,
+        doc,
+        step_path,
+        resolved_step,
+        step_kind,
+        ..
+    } = *step;
+    let mut resolved_key = resolved_step.to_vec();
+    resolved_key.push(PathPart::Key(key.to_string()));
+    let mut named_key = step_path.to_vec();
+    named_key.push(PathPart::Key(key.to_string()));
+
+    let has_key = doc.query_exists(&route_of(&resolved_key));
+    let key_is_bare = has_key && matches!(doc.query_exact(&route_of(&resolved_key)), Ok(None));
+
+    match step_kind {
+        yamlpath::FeatureKind::FlowMapping => match edit {
+            StepDescriptionEdit::Keep => {}
+            StepDescriptionEdit::Set { flow: scalar, .. } => {
+                if has_key {
+                    edits.push(SpecEdit::Replace {
+                        path: named_key,
+                        value: if key_is_bare {
+                            format!(" {scalar}")
+                        } else {
+                            scalar.to_string()
+                        },
+                    });
+                } else {
+                    edits.push(SpecEdit::Add {
+                        path: step_path.to_vec(),
+                        key: key.to_string(),
+                        value: scalar.to_string(),
+                    });
+                }
+            }
+            StepDescriptionEdit::Clear => {
+                if has_key {
+                    edits.push(SpecEdit::Replace {
+                        path: named_key,
+                        value: if key_is_bare {
+                            " null".to_string()
+                        } else {
+                            "null".to_string()
+                        },
+                    });
+                }
+            }
+        },
+        _ => match edit {
+            StepDescriptionEdit::Keep => {}
+            StepDescriptionEdit::Set { block: scalar, .. } => {
+                if has_key {
+                    edits.push(SpecEdit::Replace {
+                        path: named_key,
+                        value: if key_is_bare {
+                            format!(" {scalar}")
+                        } else {
+                            scalar.to_string()
+                        },
+                    });
+                } else {
+                    edits.push(SpecEdit::Add {
+                        path: step_path.to_vec(),
+                        key: key.to_string(),
+                        value: scalar.to_string(),
+                    });
+                }
+            }
+            StepDescriptionEdit::Clear => {
+                if has_key {
+                    if key_is_on_dash_line(text, doc, &resolved_key) {
+                        edits.push(SpecEdit::Replace {
+                            path: named_key,
+                            value: if key_is_bare {
+                                " null".to_string()
+                            } else {
+                                "null".to_string()
+                            },
+                        });
+                    } else {
+                        edits.push(SpecEdit::Delete { path: named_key });
+                    }
+                }
+            }
+        },
+    }
+}
+
 /// Push [`SpecEdit`]s updating or clearing `description:` on `step_name`.
 fn push_step_description_edits(
     edits: &mut Vec<SpecEdit>,
@@ -2251,86 +2364,15 @@ fn push_step_description_edits(
     step_kind: yamlpath::FeatureKind,
     description: StepDescriptionEdit<'_>,
 ) {
-    let mut resolved_desc = resolved_step.to_vec();
-    resolved_desc.push(PathPart::Key("description".to_string()));
-    let mut named_desc = step_path.to_vec();
-    named_desc.push(PathPart::Key("description".to_string()));
-
-    let has_desc = doc.query_exists(&route_of(&resolved_desc));
-    let desc_is_bare = has_desc && matches!(doc.query_exact(&route_of(&resolved_desc)), Ok(None));
-
-    match step_kind {
-        yamlpath::FeatureKind::FlowMapping => match description {
-            StepDescriptionEdit::Keep => {}
-            StepDescriptionEdit::Set { flow: scalar, .. } => {
-                if has_desc {
-                    edits.push(SpecEdit::Replace {
-                        path: named_desc,
-                        value: if desc_is_bare {
-                            format!(" {scalar}")
-                        } else {
-                            scalar.to_string()
-                        },
-                    });
-                } else {
-                    edits.push(SpecEdit::Add {
-                        path: step_path.to_vec(),
-                        key: "description".to_string(),
-                        value: scalar.to_string(),
-                    });
-                }
-            }
-            StepDescriptionEdit::Clear => {
-                if has_desc {
-                    edits.push(SpecEdit::Replace {
-                        path: named_desc,
-                        value: if desc_is_bare {
-                            " null".to_string()
-                        } else {
-                            "null".to_string()
-                        },
-                    });
-                }
-            }
-        },
-        _ => match description {
-            StepDescriptionEdit::Keep => {}
-            StepDescriptionEdit::Set { block: scalar, .. } => {
-                if has_desc {
-                    edits.push(SpecEdit::Replace {
-                        path: named_desc,
-                        value: if desc_is_bare {
-                            format!(" {scalar}")
-                        } else {
-                            scalar.to_string()
-                        },
-                    });
-                } else {
-                    edits.push(SpecEdit::Add {
-                        path: step_path.to_vec(),
-                        key: "description".to_string(),
-                        value: scalar.to_string(),
-                    });
-                }
-            }
-            StepDescriptionEdit::Clear => {
-                if has_desc {
-                    if key_is_on_dash_line(text, doc, &resolved_desc) {
-                        edits.push(SpecEdit::Replace {
-                            path: named_desc,
-                            value: if desc_is_bare {
-                                " null".to_string()
-                            } else {
-                                "null".to_string()
-                            },
-                        });
-                    } else {
-                        edits.push(SpecEdit::Delete { path: named_desc });
-                    }
-                }
-            }
-        },
-    }
+    let step = StepNode {
+        text,
+        doc,
+        step_path,
+        resolved_step,
+        step_kind,
+        block_child_indent: None,
+    };
+    push_step_scalar_edits(edits, &step, "description", description);
 }
 
 /// The [`SpecEdit`]s that bring `step_name`'s `extensions:` key in `text` into
@@ -2348,19 +2390,21 @@ pub(crate) fn step_extensions_edits(
         Some(extensions),
         None,
         StepDescriptionEdit::Keep,
+        StepDescriptionEdit::Keep,
     )
 }
 
-/// The [`SpecEdit`]s that update `step_name`'s `extensions:`, `secrets:`, and
-/// `description:` keys in place while leaving every surrounding byte of `text`
-/// verbatim. Any `None` (or [`StepDescriptionEdit::Keep`]) leaves that key
-/// untouched.
+/// The [`SpecEdit`]s that update `step_name`'s `extensions:`, `secrets:`,
+/// `description:`, and `connection:` keys in place while leaving every
+/// surrounding byte of `text` verbatim. Any `None` (or
+/// [`StepDescriptionEdit::Keep`]) leaves that key untouched.
 pub(crate) fn step_operation_update_edits(
     text: &str,
     step_name: &str,
     extensions: Option<&[String]>,
     secrets: Option<&[String]>,
     description: StepDescriptionEdit<'_>,
+    connection: StepDescriptionEdit<'_>,
 ) -> Result<Vec<SpecEdit>> {
     let step_path = vec![
         PathPart::Key("steps".to_string()),
@@ -2392,42 +2436,23 @@ pub(crate) fn step_operation_update_edits(
         }
     };
 
+    let step = StepNode {
+        text,
+        doc: &doc,
+        step_path: &step_path,
+        resolved_step: &resolved_step,
+        step_kind,
+        block_child_indent: block_indent,
+    };
     let mut edits = Vec::new();
     if let Some(extensions) = extensions {
-        push_step_list_edits(
-            &mut edits,
-            text,
-            &doc,
-            &step_path,
-            &resolved_step,
-            step_kind,
-            block_indent,
-            "extensions",
-            extensions,
-        )?;
+        push_step_list_edits(&mut edits, &step, "extensions", extensions)?;
     }
     if let Some(secrets) = secrets {
-        push_step_list_edits(
-            &mut edits,
-            text,
-            &doc,
-            &step_path,
-            &resolved_step,
-            step_kind,
-            block_indent,
-            "secrets",
-            secrets,
-        )?;
+        push_step_list_edits(&mut edits, &step, "secrets", secrets)?;
     }
-    push_step_description_edits(
-        &mut edits,
-        text,
-        &doc,
-        &step_path,
-        &resolved_step,
-        step_kind,
-        description,
-    );
+    push_step_scalar_edits(&mut edits, &step, "description", description);
+    push_step_scalar_edits(&mut edits, &step, "connection", connection);
     Ok(edits)
 }
 
@@ -2775,7 +2800,7 @@ steps:
             "the flush header belongs to the deleted item and must go:\n{}",
             out.text()
         );
-        assert_eq!(out.manifest().steps.len(), 1);
+        assert_eq!(out.manifest().top_level_steps().len(), 1);
     }
 
     fn named(name: &str) -> PathPart {
@@ -2790,7 +2815,12 @@ steps:
             path: vec!["steps".into(), named("first")],
         };
         let out = apply_edits(SPEC, &[edit]).unwrap();
-        let names: Vec<_> = out.manifest().steps.iter().map(|s| &s.name).collect();
+        let names: Vec<_> = out
+            .manifest()
+            .top_level_steps()
+            .iter()
+            .map(|s| &s.name)
+            .collect();
         assert_eq!(names, ["second"]);
 
         // The same address, after a step has been put in front of it, still
@@ -2804,7 +2834,12 @@ steps:
             path: vec!["steps".into(), named("first")],
         };
         let out = apply_edits(&moved, &[edit]).unwrap();
-        let names: Vec<_> = out.manifest().steps.iter().map(|s| &s.name).collect();
+        let names: Vec<_> = out
+            .manifest()
+            .top_level_steps()
+            .iter()
+            .map(|s| &s.name)
+            .collect();
         assert_eq!(names, ["zeroth", "second"]);
     }
 
@@ -2939,7 +2974,7 @@ steps:
         let out = apply_edits(SPEC, &[edit]).unwrap();
         let names: Vec<&str> = out
             .manifest()
-            .steps
+            .top_level_steps()
             .iter()
             .map(|s| s.name.as_str())
             .collect();
@@ -2970,9 +3005,9 @@ steps:
     fn step_names(text: &str) -> Vec<String> {
         Manifest::from_yaml_str(text)
             .unwrap()
-            .steps
-            .into_iter()
-            .map(|step| step.name)
+            .top_level_steps()
+            .iter()
+            .map(|step| step.name.clone())
             .collect()
     }
 

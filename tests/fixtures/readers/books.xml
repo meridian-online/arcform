@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<catalogue>
+  <book id="b1"><title>Tides &amp; Time</title><price>12.50</price></book>
+  <book id="b2"><title>Salt</title><price>8.00</price></book>
+  <note>stock take due</note>
+</catalogue>

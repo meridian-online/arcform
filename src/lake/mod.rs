@@ -38,6 +38,7 @@ pub(crate) mod test_server;
 
 /// A run log a live publish asked to have uploaded once the run ends.
 #[cfg(feature = "http-fetch")]
+#[derive(Clone)]
 pub(crate) struct RunLogUpload {
     pub store: Arc<dyn ObjectStore>,
     /// The record's key, `<runs><run_id>.json`: `runs` is the configured prefix
