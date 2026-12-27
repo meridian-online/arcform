@@ -458,9 +458,6 @@ const MODULE_FILES: [&str; 223] = [
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
     // Private to the crate: it exports nothing.
     "operator/lake_descriptor.rs",
-    // `sklearn_linear`, a softmax regression or linear SVM trained with scikit-learn. Private
-    // to the crate: it exports nothing.
-    "operator/sklearn_linear.rs",
     // `model_store`, a trained model table kept as a folder of files. Private to the
     // crate: it exports nothing.
     "operator/model_store.rs",
@@ -498,6 +495,9 @@ const MODULE_FILES: [&str; 223] = [
     // `run_protocol`, subflow execution step in a file of its own. Private to the crate:
     // it exports nothing.
     "operator/run_protocol.rs",
+    // `sklearn_linear`, a softmax regression or linear SVM trained with scikit-learn. Private
+    // to the crate: it exports nothing.
+    "operator/sklearn_linear.rs",
     // `splink`, over an embedded Python script. Private to the crate: it exports nothing.
     "operator/splink.rs",
     // `standardise_contact`, names and phone numbers over `human_name` and `phonenumber`.

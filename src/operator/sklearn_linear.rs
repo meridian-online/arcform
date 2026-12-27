@@ -16,7 +16,9 @@ use super::column_transform::{
     quote_table_ref, split_table_ref, validate_column_name, validate_distinct_tables,
     validate_table_ref,
 };
-use super::{OpAssets, OpContext, Operator, OutputMode, sql_string_literal};
+use super::packaged_script::{materialize_frozen_script, uv_run_args};
+use super::process::{OutputMode, run_process};
+use super::{OpAssets, OpContext, Operator, sql_string_literal};
 use crate::asset_kind::AssetKind;
 use crate::contract::quote_ident;
 use crate::engine::{AnswerDir, StepOutput};
@@ -228,8 +230,8 @@ fn path_literal(path: &Path) -> String {
 /// The argv `run` hands `uv`: the frozen script, the rows it reads and the parameters it
 /// writes.
 fn invocation(cfg: &SklearnLinearConfig, rows: &Path, params: &Path) -> Result<Vec<String>> {
-    super::materialize_frozen_script(NAME, "1.0.0", SCRIPT).map(|script| {
-        super::uv_run_args(
+    materialize_frozen_script(NAME, "1.0.0", SCRIPT).map(|script| {
+        uv_run_args(
             &script.to_string_lossy(),
             &[
                 "--rows".to_string(),
@@ -280,7 +282,7 @@ impl Operator for SklearnLinear {
             cfg.check_rows(&conn, &rows)?;
         }
         // The database is closed while the model trains, which can take minutes.
-        let output = super::run_process("uv", &args, ctx, OutputMode::Inherit, NAME)?;
+        let output = run_process("uv", &args, ctx, OutputMode::Inherit, NAME)?;
 
         cfg.write_model(&open()?, &params).map(|()| output)
     }
