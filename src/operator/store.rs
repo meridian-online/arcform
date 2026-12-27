@@ -325,7 +325,13 @@ async fn walk_folders(
     dal: &opendal::Operator,
     folder: &str,
     recursive: bool,
-) -> std::result::Result<Vec<opendal::Entry>, (String, opendal::Error)> {
+) -> std::result::Result<Vec<opendal::Entry>, (String, String)> {
+    if crate::storage::has_control_chars(folder) {
+        return Err((
+            String::new(),
+            "folder path cannot contain control characters".to_string(),
+        ));
+    }
     let mut found = Vec::new();
     let mut folders = vec![folder.to_string()];
     while let Some(at) = folders.pop() {
@@ -336,8 +342,14 @@ async fn walk_folders(
             }
             answer => answer,
         }
-        .map_err(|e| (at.clone(), e))?;
+        .map_err(|e| (at.clone(), e.to_string()))?;
         for entry in entries {
+            if crate::storage::has_control_chars(entry.path()) {
+                return Err((
+                    at.clone(),
+                    "server listing contains a path with control characters".to_string(),
+                ));
+            }
             if !entry.metadata().is_dir() {
                 found.push(entry);
                 continue;
@@ -353,11 +365,25 @@ async fn walk_folders(
     Ok(found)
 }
 
+/// Refuse any ASCII control character (CR, LF, NUL, ...) before it reaches an FTP command
+/// line. The value is never echoed back, as it may be a password.
+#[cfg(feature = "opendal")]
+fn check_ftp_text(label: &str, value: &str) -> std::result::Result<(), String> {
+    if crate::storage::has_control_chars(value) {
+        return Err(format!("{label} cannot contain control characters"));
+    }
+    Ok(())
+}
+
 /// Sign in to an FTP server, to move files as they are.
 #[cfg(feature = "opendal")]
 fn sign_in_ftp(login: &FtpLogin) -> std::result::Result<suppaftp::FtpStream, String> {
     use std::net::ToSocketAddrs;
     use suppaftp::{FtpError, FtpStream, types::FileType};
+
+    check_ftp_text("FTP server address", &login.server)?;
+    check_ftp_text("FTP username", &login.username)?;
+    check_ftp_text("FTP password", &login.password)?;
 
     let said = |e: FtpError| e.to_string();
     let patience = login.patience;
@@ -396,6 +422,7 @@ fn read_ftp(
     path: &str,
     to: &mut std::fs::File,
 ) -> std::result::Result<(), String> {
+    check_ftp_text("FTP path", path)?;
     let mut server = sign_in_ftp(login)?;
     let mut from = server
         .retr_as_stream(format!("/{path}"))
@@ -422,6 +449,7 @@ fn write_ftp(
 ) -> std::result::Result<(), String> {
     use suppaftp::FtpError;
 
+    check_ftp_text("FTP path", path)?;
     let mut from = std::fs::File::open(from).map_err(|e| e.to_string())?;
     let said = |e: FtpError| e.to_string();
     let mut server = sign_in_ftp(login)?;
@@ -611,6 +639,8 @@ mod tests {
                              d--------- 2 a a 0 Jan 01 2024 shut\r\n"
                         }
                         "raw/empty" => "",
+                        "tainted_dir" => "drwxr-xr-x 2 a a 0 Jan 01 2024 sub\rDELE\r\n",
+                        "tainted_file" => "-rw-r--r-- 1 a a 3 Jan 01 2024 bad\x07.csv\r\n",
                         _ => {
                             say.write_all(b"550 no such folder\r\n")?;
                             continue;
@@ -821,5 +851,86 @@ mod tests {
         assert_eq!(walk("raw/empty/", true), Ok(vec![]));
         assert_eq!(walk("nowhere/", true), Err("nowhere/".to_string()));
         assert_eq!(walk("raw/", true), Err("raw/shut/".to_string()));
+    }
+
+    #[test]
+    fn opendal_ftp_refuses_control_characters_before_connecting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.csv");
+        std::fs::write(&src, b"id\n1\n").unwrap();
+        let dst = dir.path().join("out.csv");
+        let rt = runtime();
+
+        for bad in [
+            "val\r\nDELE secret.csv",
+            "val\nDELE secret.csv",
+            "val\rDELE secret.csv",
+            "val\0rest",
+            "val\x1brest",
+            "val\x7frest",
+        ] {
+            let mut bad_user = login(addr.clone());
+            bad_user.username = bad.to_string();
+            let err = sign_in_ftp(&bad_user).err().expect("refused username");
+            assert!(err.contains("FTP username"), "{bad:?}: {err}");
+            assert!(!err.contains("DELE"), "{bad:?}: {err}");
+
+            let mut bad_pass = login(addr.clone());
+            bad_pass.password = bad.to_string();
+            let err = sign_in_ftp(&bad_pass).err().expect("refused password");
+            assert!(err.contains("FTP password"), "{bad:?}: {err}");
+            assert!(!err.contains("DELE"), "{bad:?}: {err}");
+
+            let mut bad_server = login(format!("{addr}{bad}"));
+            bad_server.username = "alice".to_string();
+            let err = sign_in_ftp(&bad_server).err().expect("refused server");
+            assert!(err.contains("FTP server address"), "{bad:?}: {err}");
+
+            let mut out = std::fs::File::create(&dst).unwrap();
+            let err = read_ftp(&login(addr.clone()), bad, &mut out).unwrap_err();
+            assert!(err.contains("FTP path"), "{bad:?}: {err}");
+            assert!(!err.contains("DELE"), "{bad:?}: {err}");
+
+            let err = write_ftp(&rt, &login(addr.clone()), &src, bad).unwrap_err();
+            assert!(err.contains("FTP path"), "{bad:?}: {err}");
+            assert!(!err.contains("DELE"), "{bad:?}: {err}");
+        }
+
+        // None of the refused calls should have opened a TCP connection.
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn opendal_walk_refuses_control_characters_in_folder_and_listing() {
+        let server = ftp_server(Manner::Obliging, &Files::default());
+        let dal = opendal::Operator::new(
+            opendal::services::Ftp::default()
+                .endpoint(&format!("ftp://{server}"))
+                .user("anonymous")
+                .password("anonymous"),
+        )
+        .unwrap();
+        let rt = runtime();
+
+        let (at, err) = rt
+            .block_on(walk_folders(&dal, "raw\r\nDELE a.csv/", true))
+            .unwrap_err();
+        assert_eq!(at, "");
+        assert!(err.contains("control characters"), "{err}");
+
+        for (folder, recursive) in [("tainted_dir/", true), ("tainted_file/", false)] {
+            let (at, err) = rt
+                .block_on(walk_folders(&dal, folder, recursive))
+                .unwrap_err();
+            assert_eq!(at, folder);
+            assert!(err.contains("control characters"), "{err}");
+        }
     }
 }

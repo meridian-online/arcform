@@ -19,7 +19,8 @@ pub(super) struct StepRun<'a> {
     pub(super) all_produced: &'a std::collections::HashSet<String>,
     pub(super) staleness: &'a Staleness,
     pub(super) descriptors: &'a [crate::connection::ConnectionDescriptor],
-    pub(super) session: &'a ConnectionSession,
+    pub(super) step_needs: &'a HashMap<String, crate::connection::Needs>,
+    pub(super) session: &'a mut ConnectionSession,
     pub(super) pack_plan: &'a PackPlan,
     pub(super) fetch_cache: Option<&'a crate::fetch_cache::FetchCache>,
     pub(super) resolved_params: &'a HashMap<String, String>,
@@ -56,6 +57,8 @@ pub(super) struct Progress {
     /// Earlier runs' measures: what a check reads as `measure_history`.
     pub(super) run_history: Vec<check::HistoryRow>,
     pub(super) run_written: Vec<WrittenOutput>,
+    /// Downstream steps made stale at runtime after an upstream step executed.
+    pub(super) live_stale: std::collections::HashSet<String>,
     pub(super) executed: usize,
     pub(super) succeeded: usize,
     pub(super) skipped: usize,
@@ -76,6 +79,27 @@ pub(super) fn run_status(err: &Error) -> &'static str {
 }
 
 impl StepRun<'_> {
+    /// Whether `step`'s live connection needs (from its current SQL file and the
+    /// session's live view/macro definitions after `on_init` and executed steps) differ
+    /// from the planned needs certified during pre-run staleness. Returns `true` if the
+    /// SQL file disappeared or became unreadable mid-run so execution reaches the standard
+    /// missing/unreadable SQL failure path and records the failure in every run artefact.
+    fn live_needs_stale(&self, step: &crate::manifest::Step) -> bool {
+        let Some(sql_file) = step.sql_file() else {
+            return false;
+        };
+        let Some(planned_needs) = self.step_needs.get(&step.name) else {
+            return false;
+        };
+        match self
+            .session
+            .needs_for_step(self.manifest, step, &self.dir.join(sql_file))
+        {
+            Ok(live_needs) => live_needs != *planned_needs,
+            Err(_) => true,
+        }
+    }
+
     /// Runs `step`, or skips it when it is fresh, and records its state row, stream line,
     /// printed line and outcome. Never calls `state.finish_run`: the caller does, once,
     /// because a step that fails does not always end the run.
@@ -87,25 +111,39 @@ impl StepRun<'_> {
         let (is_stale, skip_reason) = if self.overrides.no_publish && step_publishes(step) {
             (false, Some(SkipReason::ChildPublishDisabled))
         } else {
-            let mut is_stale = self.staleness.stale.contains(&step.name);
+            let mut is_stale = self.staleness.stale.contains(&step.name)
+                || progress.live_stale.contains(&step.name);
             let mut skip_reason = self.staleness.skip_reasons.get(&step.name).copied();
             // Stale only because a step upstream of it is: if the steps that ran left
             // everything this one reads as it last read it, it is fresh after all.
-            if is_stale
-                && let Some(reason) = self.staleness.propagated.get(&step.name)
-                && upstream_unchanged(
+            let propagated_reason = self
+                .staleness
+                .propagated
+                .get(&step.name)
+                .copied()
+                .or(skip_reason);
+            if is_stale && let Some(reason) = propagated_reason {
+                match upstream_unchanged(
                     step,
                     &self.manifest.leaves(),
                     self.dir,
                     self.state,
                     self.asset_graph,
                     self.all_produced,
-                )?
-            {
-                is_stale = false;
-                skip_reason = Some(*reason);
+                ) {
+                    Ok(true) => {
+                        is_stale = false;
+                        skip_reason = Some(reason);
+                    }
+                    Ok(false) => {}
+                    Err(err) => return Err(self.fail_step_state(step, progress, None, err)),
+                }
             }
-            (is_stale, skip_reason)
+            if is_stale || self.live_needs_stale(step) {
+                (true, None)
+            } else {
+                (false, skip_reason)
+            }
         };
 
         if !is_stale {
@@ -200,7 +238,7 @@ impl StepRun<'_> {
         }
 
         // Compute the SQL hash for this step (for state recording).
-        let sql_hash = if let Some(sql) = step.sql_file() {
+        let (mut sql_hash, sql_content) = if let Some(sql) = step.sql_file() {
             let sql_path = self.dir.join(sql);
             let sql_err = if !sql_path.exists() {
                 Err(Error::SqlFileNotFound {
@@ -252,37 +290,45 @@ impl StepRun<'_> {
                     return Err(err);
                 }
             };
-            sql_config_hash(
+            let hash = sql_config_hash_with_needs(
                 self.manifest,
                 step,
                 &content,
                 self.asset_graph.steps.get(&step.name),
                 self.descriptors,
-            )
+                self.step_needs.get(&step.name),
+            );
+            (hash, Some(content))
         } else if step.op.is_some() {
-            self.staleness
-                .op_config_hashes
-                .get(&step.name)
-                .cloned()
-                .unwrap_or_else(|| op_config_hash(step, self.effective_source_dir))
-                .unwrap_or_default()
+            (
+                self.staleness
+                    .op_config_hashes
+                    .get(&step.name)
+                    .cloned()
+                    .unwrap_or_else(|| op_config_hash(step, self.effective_source_dir))
+                    .unwrap_or_default(),
+                None,
+            )
         } else if step.command.is_some() {
-            command_config_hash(step)
+            (command_config_hash(step), None)
         } else {
-            String::new()
+            (String::new(), None)
         };
 
         // Whether this exact SQL step has previously succeeded in `_arcform_state`
         // (preserved across any intervening failed attempt via `last_success_sql_hash`),
         // used to safely drop a previously created `manage-ddl` `rename_table`
         // destination on re-run without touching untracked tables or table comments.
-        let rerun_owned_rename = !sql_hash.is_empty()
-            && self
-                .state
-                .get_step_state(&step.name)
-                .ok()
-                .flatten()
-                .is_some_and(|prev| prev.last_success_sql_hash == sql_hash);
+        let prior_sql_state = if step.sql.is_some() {
+            match self.state.get_step_state(&step.name) {
+                Ok(prev) => prev,
+                Err(err) => return Err(self.fail_step_state(step, progress, None, err)),
+            }
+        } else {
+            None
+        };
+        let rerun_owned_rename =
+            prior_sql_state.is_some_and(|prev| prev.last_success_sql_hash == sql_hash);
 
         let capture_stdout = step.output.is_some();
 
@@ -302,6 +348,9 @@ impl StepRun<'_> {
         let mut check_section: Option<contract::CheckSection> = None;
         // What a measure step measured, for the record and for the checks after it.
         let mut measured: IndexMap<String, Option<f64>> = IndexMap::new();
+        // Live connection needs actually attached by a regular SQL step when it ran, so
+        // generated/rewritten SQL files and view-redirected steps record accurate hashes.
+        let mut executed_needs: Option<crate::connection::Needs> = None;
 
         // Wall-clock timer for this step — spans every attempt and its backoff sleep,
         // captured into the contract as `duration_sec` (per-step timing, replacing the
@@ -386,7 +435,6 @@ impl StepRun<'_> {
             let context = StepContext {
                 manifest: self.manifest,
                 engine: self.engine,
-                session: self.session,
                 resolver: self.secret_resolver,
                 strip_env: self.all_declared_secret_vars,
                 scrubber: self.scrubber,
@@ -394,8 +442,19 @@ impl StepRun<'_> {
             let result = if step.is_check()
                 && let Some(source) = ProtocolSql::step(step, self.dir)
             {
-                // The wrapper counts and samples the check's rows.
-                StepSqlSession::for_step(step, &context, self.extensions)
+                // Recheck the file before building the step's connection session so a file
+                // rewritten mid-run is refused before any unused connection is attached or
+                // validated, matching regular SQL steps and hooks.
+                check_again(self.extensions, self.engine, &source)
+                    .and_then(|()| {
+                        StepSqlSession::for_step(
+                            step,
+                            &source.path,
+                            &context,
+                            self.session,
+                            self.extensions,
+                        )
+                    })
                     .and_then(|step_session| {
                         run_step_query(
                             &SqlRun {
@@ -448,8 +507,18 @@ impl StepRun<'_> {
             } else if step.is_measure()
                 && let Some(source) = ProtocolSql::step(step, self.dir)
             {
-                // The wrapper hands back the one row the measure must return.
-                StepSqlSession::for_step(step, &context, self.extensions)
+                // Recheck the file before building the step's connection session, matching
+                // regular SQL steps, checks and hooks.
+                check_again(self.extensions, self.engine, &source)
+                    .and_then(|()| {
+                        StepSqlSession::for_step(
+                            step,
+                            &source.path,
+                            &context,
+                            self.session,
+                            self.extensions,
+                        )
+                    })
                     .and_then(|step_session| {
                         run_step_query(
                             &SqlRun {
@@ -485,7 +554,14 @@ impl StepRun<'_> {
                 // Before each attempt: a step earlier in the run, or an earlier attempt of
                 // this one, can have written over the file since a check read it.
                 check_and_prepare(self.extensions, self.engine, &source).and_then(|prepared| {
-                    let step_session = StepSqlSession::for_step(step, &context, self.extensions)?;
+                    let step_session = StepSqlSession::for_step(
+                        step,
+                        &source.path,
+                        &context,
+                        self.session,
+                        self.extensions,
+                    )?;
+                    executed_needs = step_session.needs.clone();
                     let sql_run = SqlRun {
                         engine: self.engine,
                         db_path: self.db_path,
@@ -639,12 +715,40 @@ impl StepRun<'_> {
 
             match result {
                 Ok(mut output) => {
+                    if let Some(sql_file) = step.sql_file()
+                        && let Ok(sql_text) = std::fs::read_to_string(self.dir.join(sql_file))
+                    {
+                        self.session.record_sql(&sql_text);
+                    }
+                    let runtime_graph = executed_needs
+                        .as_ref()
+                        .filter(|actual| self.step_needs.get(&step.name) != Some(*actual))
+                        .map(|actual| {
+                            self.asset_graph.with_step_local_connection_reads(
+                                self.manifest,
+                                &step.name,
+                                actual,
+                            )
+                        });
+                    let record_graph = runtime_graph.as_ref().unwrap_or(self.asset_graph);
+                    if let (Some(content), Some(actual)) =
+                        (sql_content.as_deref(), executed_needs.as_ref())
+                        && runtime_graph.is_some()
+                    {
+                        sql_hash = sql_config_hash_with_needs(
+                            self.manifest,
+                            step,
+                            content,
+                            record_graph.steps.get(&step.name),
+                            self.descriptors,
+                            Some(actual),
+                        );
+                    }
                     if let Some(ref mut cr) = output.child_run {
                         for check in &mut cr.flagged_checks {
                             self.scrubber.scrub_check_section(check);
                         }
                     }
-                    progress.succeeded += 1;
                     progress.executed += 1;
                     // An operator that captures its child's output (to parse its
                     // stdout, or to keep its stderr for a failure's error) holds
@@ -671,7 +775,7 @@ impl StepRun<'_> {
                         let hash = produced_artifact_hash(
                             step,
                             self.dir,
-                            self.asset_graph,
+                            record_graph,
                             self.all_produced,
                             unreadable,
                         );
@@ -691,8 +795,7 @@ impl StepRun<'_> {
                         if (hash.is_none() || unreadable == Unreadable::LeavesTheNameOut)
                             && !always_runs(step)
                         {
-                            let missing =
-                                missing_declared_produces(step, self.dir, self.asset_graph);
+                            let missing = missing_declared_produces(step, self.dir, record_graph);
                             if !missing.is_empty() {
                                 let consequence = match unreadable {
                                     Unreadable::WithholdsTheHash => {
@@ -765,16 +868,30 @@ impl StepRun<'_> {
                     // What it read from upstream, for a later run's upstream re-run to
                     // compare against. A step with no skip path never needs it.
                     let input_hash = if step_can_skip(step) {
-                        upstream_inputs(
+                        match upstream_inputs(
                             step,
                             &self.manifest.leaves(),
                             self.dir,
                             self.state,
-                            self.asset_graph,
+                            record_graph,
                             self.all_produced,
-                        )?
-                        .map(|inputs| inputs.to_row())
-                        .unwrap_or_default()
+                        ) {
+                            Ok(inputs) => inputs.map(|inputs| inputs.to_row()).unwrap_or_default(),
+                            Err(err) => {
+                                return Err(self.fail_step_state(
+                                    step,
+                                    progress,
+                                    Some(ExecutedState {
+                                        attempts: attempt,
+                                        start_sec,
+                                        elapsed: step_start.elapsed(),
+                                        check: None,
+                                        child_run: output.child_run,
+                                    }),
+                                    err,
+                                ));
+                            }
+                        }
                     } else {
                         String::new()
                     };
@@ -791,7 +908,7 @@ impl StepRun<'_> {
                     } else {
                         &sql_hash
                     };
-                    let _ = self.state.record_step(
+                    if let Err(err) = self.state.record_step(
                         &step.name,
                         RanWith {
                             sql_hash: recorded_sql_hash,
@@ -802,7 +919,27 @@ impl StepRun<'_> {
                             input_hash: &input_hash,
                         },
                         StepStatus::Success,
-                    );
+                    ) {
+                        return Err(self.fail_step_state(
+                            step,
+                            progress,
+                            Some(ExecutedState {
+                                attempts: attempt,
+                                start_sec,
+                                elapsed: step_start.elapsed(),
+                                check: check_section.take(),
+                                child_run: output.child_run,
+                            }),
+                            err,
+                        ));
+                    }
+                    progress.succeeded += 1;
+                    progress.live_stale.extend(downstream_for_step(
+                        &step.name,
+                        &self.manifest.leaves(),
+                        self.dir,
+                        record_graph,
+                    ));
                     // What the step's declared tools were at the moment it ran — the
                     // identity the next run compares against. Recorded here rather
                     // than at plan time so a step that was un-skipped and then never
@@ -1038,14 +1175,7 @@ impl StepRun<'_> {
                             Some(step_elapsed),
                         )
                     );
-                    let _ = self.state.record_step(
-                        &step.name,
-                        RanWith {
-                            sql_hash: &sql_hash,
-                            ..RanWith::default()
-                        },
-                        StepStatus::Failed,
-                    );
+                    record_failed_step_state(self.state, &step.name, &sql_hash, self.scrubber);
                     self.stream.step(&step.name, "failed");
                     progress.step_outcomes.insert(
                         step.name.clone(),
@@ -1083,14 +1213,7 @@ impl StepRun<'_> {
                 )
             );
             progress.executed += 1;
-            let _ = self.state.record_step(
-                &step.name,
-                RanWith {
-                    sql_hash: &sql_hash,
-                    ..RanWith::default()
-                },
-                StepStatus::Failed,
-            );
+            record_failed_step_state(self.state, &step.name, &sql_hash, self.scrubber);
             self.stream.step(&step.name, "failed");
             let child_run = match &err {
                 Error::ChildRunFailed { child_run, .. } => child_run.as_deref().cloned(),
@@ -1122,5 +1245,90 @@ impl StepRun<'_> {
         }
 
         Ok(())
+    }
+
+    /// Record a step that failed while reading or writing its state row: print `Failed`,
+    /// emit its stream event and `StepOutcome` (preserving any check or child-run results
+    /// already produced when the step executed), and return the scrubbed error.
+    fn fail_step_state(
+        &mut self,
+        step: &crate::manifest::Step,
+        progress: &mut Progress,
+        executed: Option<ExecutedState>,
+        err: Error,
+    ) -> Error {
+        let err = self.scrubber.scrub_error(err);
+        let (attempts, start_sec, duration_sec, elapsed, check, child_run) = match executed {
+            Some(exec) => (
+                exec.attempts,
+                Some(exec.start_sec),
+                Some(exec.elapsed.as_secs_f64()),
+                Some(exec.elapsed),
+                exec.check,
+                exec.child_run,
+            ),
+            None => (0, None, None, None, None, None),
+        };
+        println!(
+            "{}",
+            terminal::format_verb_line(
+                self.stdout_style,
+                VerbTone::Fail,
+                "Failed",
+                &step.name,
+                None,
+                elapsed,
+            )
+        );
+        self.stream.step(&step.name, "failed");
+        progress.step_outcomes.insert(
+            step.name.clone(),
+            contract::StepOutcome {
+                state: "failed".to_string(),
+                attempts,
+                skip_reason: None,
+                error: Some(step_error_text(&err, self.scrubber)),
+                start_sec,
+                duration_sec,
+                report: None,
+                check,
+                measure: None,
+                packs: Vec::new(),
+                child_run,
+            },
+        );
+        err
+    }
+}
+
+/// What a step had already produced before a post-execution state read or write failed.
+struct ExecutedState {
+    attempts: u32,
+    start_sec: f64,
+    elapsed: Duration,
+    check: Option<contract::CheckSection>,
+    child_run: Option<contract::ChildRunInfo>,
+}
+
+/// Record a failed step's row in the state backend, warning on stderr if the write also
+/// fails so the step's own error stays the one reported.
+fn record_failed_step_state(
+    state: &dyn StateBackend,
+    step_name: &str,
+    sql_hash: &str,
+    scrubber: &crate::secrets::SecretScrubber,
+) {
+    if let Err(err) = state.record_step(
+        step_name,
+        RanWith {
+            sql_hash,
+            ..RanWith::default()
+        },
+        StepStatus::Failed,
+    ) {
+        terminal::eprintln_warning_scrubbed(
+            format!("could not record step '{step_name}' failure in run state: {err}"),
+            scrubber,
+        );
     }
 }

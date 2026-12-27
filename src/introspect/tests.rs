@@ -1138,6 +1138,13 @@ fn test_alter_table_rename_to_records_new_name() {
         with: Vec::new(),
         calls: Vec::new(),
         options: Vec::new(),
+        explained: false,
+        is_create: false,
+        or_replace: false,
+        session_only: false,
+        writes_file: false,
+        file_destination: None,
+        export_database: None,
     };
     let duckdb_out = duckdb_statement(&duckdb_stmt);
     assert_eq!(duckdb_out.creates, sqlparser_out.creates);
@@ -1169,6 +1176,13 @@ fn test_alter_table_rename_to_records_new_name() {
         with: Vec::new(),
         calls: Vec::new(),
         options: Vec::new(),
+        explained: false,
+        is_create: false,
+        or_replace: false,
+        session_only: false,
+        writes_file: false,
+        file_destination: None,
+        export_database: None,
     };
     let db_q = duckdb_statement(&db_q_stmt);
     assert_eq!(db_q.creates, sp_q.creates);
@@ -1203,6 +1217,13 @@ fn test_create_index_tracks_indexed_table_creators() {
         with: Vec::new(),
         calls: Vec::new(),
         options: Vec::new(),
+        explained: false,
+        is_create: false,
+        or_replace: false,
+        session_only: false,
+        writes_file: false,
+        file_destination: None,
+        export_database: None,
     };
     let db = duckdb_statement(&db_stmt);
     assert_eq!(db.tracks_creates, sp.tracks_creates);
@@ -1563,6 +1584,13 @@ fn test_columnar_readers_lift_file_pattern_and_remote_paths() {
                     }],
                 }],
                 options: Vec::new(),
+                explained: false,
+                is_create: true,
+                or_replace: false,
+                session_only: false,
+                writes_file: false,
+                file_destination: None,
+                export_database: None,
             };
             let by_duckdb = duckdb_statement(&stmt);
             assert_eq!(
@@ -2174,9 +2202,19 @@ fn byte_ranges_follow_the_engine_the_sql_is_for() {
     for engine in ["postgres", "mysql"] {
         assert_eq!(texts(engine, marked), ["SELECT 1;", "SELECT 'é'"]);
     }
-    // sqlparser-rs misplaces the tokens inside a version hint, so its file is cut by bytes.
+    // A MySQL version hint is placed whole, matching the statements sqlparser-rs reads.
     let hint = "/*!40101 SET NAMES utf8 */; SELECT 1";
-    assert_eq!(texts("mysql", hint), ["SELECT 1"]);
+    assert_eq!(
+        texts("mysql", hint),
+        ["/*!40101 SET NAMES utf8 */;", "SELECT 1"]
+    );
+    // Adjacent statements with no space after `;` still place cleanly.
+    assert_eq!(
+        token_byte_ranges("SELECT 1;SELECT 2", &MySqlDialect {}),
+        Some(vec![(0, 9), (9, 17)])
+    );
+    // Two statements inside one hint cannot be split by bytes, so token_byte_ranges returns None.
+    assert!(token_byte_ranges("/*! SELECT 1; SELECT 2 */", &MySqlDialect {}).is_none());
     // Only DuckDB reads U+200B as a space, so another engine's name keeps it.
     let name = "SELECT * FROM orders\u{200b}";
     assert_eq!(texts("postgres", name), [name]);
@@ -2184,6 +2222,10 @@ fn byte_ranges_follow_the_engine_the_sql_is_for() {
     assert_eq!(
         texts("postgres", "SELECT 1; SELECT 'a"),
         ["SELECT 1;", "SELECT 'a"]
+    );
+    assert_eq!(
+        texts("mysql", "SELECT 1 /*! LIMIT 10 */; SELECT 'a"),
+        ["SELECT 1 /*! LIMIT 10 */;", "SELECT 'a"]
     );
 }
 
@@ -2882,6 +2924,13 @@ fn duckdbs_reading_keeps_a_connections_tables_apart_from_local_ones() {
             }],
         }],
         options: Vec::new(),
+        explained: false,
+        is_create: true,
+        or_replace: false,
+        session_only: false,
+        writes_file: false,
+        file_destination: None,
+        export_database: None,
     };
     let assets = duckdb_statement_named(&statement, naming);
     assert_eq!(
@@ -3030,6 +3079,62 @@ fn a_query_on_a_connection_is_placed_after_a_comment_holding_an_opener() {
     }
 }
 
+// A MySQL query opening in a version hint, with or without a leading UTF-8 BOM, keeps its
+// whole range, its landed table and its remote table read. A double BOM stays unread, and
+// PostgreSQL still treats `/*! ... */` as an ordinary block comment.
+#[test]
+fn a_mysql_query_with_version_hint_and_bom_keeps_lineage_and_byte_range() {
+    for (sql, start) in [
+        ("/*!50000 SELECT id FROM orders */", 0),
+        ("/*! SELECT */ id FROM orders", 0),
+        ("\u{feff}/*!50000 SELECT id FROM orders */", 3),
+        ("\u{feff}/*! SELECT */ id FROM orders", 3),
+    ] {
+        let step = read_sql_on_connection(
+            sql,
+            "mysql",
+            "shop",
+            &ConnectionAssetTarget::Remote,
+            Some("recent_orders"),
+        );
+        assert_eq!(step.statements.len(), 1, "{sql:?}");
+        assert_eq!(step.byte_ranges, [Some((start, sql.len()))], "{sql:?}");
+        assert_eq!(step.is_query, [true], "{sql:?}");
+        assert!(step.unread.is_empty(), "{sql:?}");
+        let merged = step.merged();
+        assert_eq!(merged.creates, set(&["recent_orders"]), "{sql:?}");
+        assert_eq!(merged.inputs, set(&["shop.orders"]), "{sql:?}");
+        assert_eq!(
+            merged.kinds.get("shop.orders"),
+            Some(&AssetKind::Remote),
+            "{sql:?}"
+        );
+    }
+
+    // A second leading BOM is not stripped.
+    let double_bom = read_sql_on_connection(
+        "\u{feff}\u{feff}SELECT id FROM orders",
+        "mysql",
+        "shop",
+        &ConnectionAssetTarget::Remote,
+        Some("recent_orders"),
+    );
+    assert_eq!(double_bom.unread.len(), 1);
+    assert_eq!(double_bom.read_by, [ReadBy::Nothing]);
+
+    // On PostgreSQL, `/*! ... */` is an ordinary block comment, not an executable hint.
+    let pg_sql = "/*! note */ SELECT id FROM orders";
+    let pg = read_sql_on_connection(
+        pg_sql,
+        "postgres",
+        "app_db",
+        &ConnectionAssetTarget::Remote,
+        None,
+    );
+    assert_eq!(pg.byte_ranges, [Some((12, pg_sql.len()))]);
+    assert_eq!(pg.is_query, [true]);
+}
+
 // A passthrough function's connection is named by its position: the first argument,
 // or `snowflake_query`'s second in its `__arc_conn_<alias>` form. An alias anywhere
 // else, the query text included, is not the connection.
@@ -3080,6 +3185,13 @@ fn a_passthrough_call_names_its_connection_by_position() {
                 .collect(),
         }],
         options: Vec::new(),
+        explained: false,
+        is_create: false,
+        or_replace: false,
+        session_only: true,
+        writes_file: false,
+        file_destination: None,
+        export_database: None,
     };
     let inputs = |statement| duckdb_statement_named(&statement, naming).inputs;
     assert_eq!(
@@ -3107,4 +3219,252 @@ fn a_path_in_a_remote_query_is_not_a_local_read() {
     let local = read_sql_on_connection(sql, "duckdb", "local_crm", &file, None).merged();
     assert_eq!(local.inputs, set(&["data/crm.sqlite", "x.csv"]));
     assert_eq!(local.kinds["x.csv"], AssetKind::File);
+}
+
+#[test]
+fn guarded_parse_expression_subqueries_and_statement_forms_hold_under_sqlparser() {
+    // 1. parse_sql_guarded rejects tokenizer errors and chained EXPLAIN prefixes while
+    // accepting normal SQL.
+    assert!(parse_sql_guarded(&DuckDbDialect {}, "SELECT 'unterminated").is_err());
+    let deep_explain = format!("{}SELECT 1;", "EXPLAIN ANALYZE ".repeat(500));
+    assert!(parse_sql_guarded(&DuckDbDialect {}, &deep_explain).is_err());
+    assert!(parse_sql_guarded(&DuckDbDialect {}, "SELECT 1;").is_ok());
+
+    // 2. TopLevelSubqueryVisitor keeps nested CTEs scoped to their declaring subquery
+    // while visiting sibling subqueries in the same expression.
+    let nested_cte =
+        sqlparser_step("SELECT (WITH c AS (SELECT * FROM b) SELECT (SELECT count(*) FROM c));")
+            .merged();
+    assert_eq!(nested_cte.inputs, set(&["b"]));
+    let siblings =
+        sqlparser_step("SELECT 1 WHERE EXISTS (SELECT 1 FROM a) AND EXISTS (SELECT 1 FROM b);")
+            .merged();
+    assert_eq!(siblings.inputs, set(&["a", "b"]));
+
+    // 3. EXPLAIN ANALYZE and EXPLAIN (ANALYZE ...) unwrap to the inner statement's form
+    // and outputs, while plain EXPLAIN and disabled ANALYZE options stay session-only.
+    // DESCRIBE/DESC <query> stays Query and extracts query reads.
+    let explain_analyze = sqlparser_step("EXPLAIN ANALYZE COPY orders TO 'out.csv';").merged();
+    assert_eq!(explain_analyze.form, StatementForm::CopyTo);
+    assert_eq!(explain_analyze.inputs, set(&["orders"]));
+    assert_eq!(explain_analyze.creates, set(&["out.csv"]));
+
+    for sql in [
+        "EXPLAIN (ANALYZE) COPY orders TO 'out.csv';",
+        "EXPLAIN (ANALYSE) COPY orders TO 'out.csv';",
+        "EXPLAIN (ANALYZE 1) COPY orders TO 'out.csv';",
+    ] {
+        let parsed = sqlparser_step(sql).merged();
+        assert_eq!(parsed.form, StatementForm::CopyTo, "{sql}");
+        assert_eq!(parsed.inputs, set(&["orders"]), "{sql}");
+        assert_eq!(parsed.creates, set(&["out.csv"]), "{sql}");
+        assert_eq!(parsed.file_destination.as_deref(), Some("out.csv"), "{sql}");
+    }
+
+    let pg_explain = sqlparser_step_with_dialect(
+        "EXPLAIN (ANALYZE true, FORMAT json) INSERT INTO t SELECT * FROM s;",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_explain.form, StatementForm::Mutate);
+    assert_eq!(pg_explain.changes, set(&["t"]));
+    assert_eq!(pg_explain.inputs, set(&["s"]));
+
+    for sql in [
+        "EXPLAIN COPY orders TO 'out.csv';",
+        "EXPLAIN (FORMAT json) COPY orders TO 'out.csv';",
+        "EXPLAIN (ANALYZE false) COPY orders TO 'out.csv';",
+        "EXPLAIN (ANALYZE 0) COPY orders TO 'out.csv';",
+        "EXPLAIN (ANALYZE 'false') COPY orders TO 'out.csv';",
+        "EXPLAIN (ANALYZE off) COPY orders TO 'out.csv';",
+    ] {
+        let parsed = sqlparser_step(sql).merged();
+        assert_eq!(parsed.form, StatementForm::Session, "{sql}");
+        assert!(parsed.creates.is_empty(), "{sql}");
+        assert_eq!(parsed.file_destination, None, "{sql}");
+    }
+
+    for sql in [
+        "DESCRIBE SELECT * FROM orders;",
+        "DESC SELECT * FROM orders;",
+    ] {
+        let parsed = sqlparser_step(sql).merged();
+        assert_eq!(parsed.form, StatementForm::Query, "{sql}");
+        assert_eq!(parsed.inputs, set(&["orders"]), "{sql}");
+    }
+
+    // 4. PostgreSQL SELECT ... INTO records the created table and Create form, while
+    // enclosing CopyTo and CreateOrReplace statements keep their form when a nested
+    // CTE or subquery mutates or selects into a table.
+    let pg_into = sqlparser_step_with_dialect(
+        "SELECT id INTO new_orders FROM orders;",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_into.form, StatementForm::Create);
+    assert_eq!(pg_into.creates, set(&["new_orders"]));
+    assert_eq!(pg_into.inputs, set(&["orders"]));
+
+    let pg_wcte_only = sqlparser_step_with_dialect(
+        "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d;",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_wcte_only.form, StatementForm::Mutate);
+    assert_eq!(pg_wcte_only.changes, set(&["orders"]));
+
+    let pg_copy_wcte = sqlparser_step_with_dialect(
+        "COPY (WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d) TO 'Build/Out.csv';",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_copy_wcte.form, StatementForm::CopyTo);
+    assert_eq!(
+        pg_copy_wcte.file_destination.as_deref(),
+        Some("Build/Out.csv")
+    );
+    assert_eq!(pg_copy_wcte.creates, set(&["Build/Out.csv"]));
+    assert_eq!(pg_copy_wcte.changes, set(&["orders"]));
+
+    let pg_ctas_wcte = sqlparser_step_with_dialect(
+        "CREATE OR REPLACE TABLE archive AS WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d;",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_ctas_wcte.form, StatementForm::CreateOrReplace);
+    assert_eq!(pg_ctas_wcte.creates, set(&["archive"]));
+    assert_eq!(pg_ctas_wcte.changes, set(&["orders"]));
+
+    let pg_ctas_into = sqlparser_step_with_dialect(
+        "CREATE OR REPLACE TABLE archive AS (SELECT id INTO tmp_copy FROM orders);",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_ctas_into.form, StatementForm::CreateOrReplace);
+    assert_eq!(pg_ctas_into.creates, set(&["archive", "tmp_copy"]));
+
+    let pg_wcte_into = sqlparser_step_with_dialect(
+        "WITH d AS (DELETE FROM orders RETURNING *) SELECT * INTO archive FROM d;",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_wcte_into.form, StatementForm::Create);
+    assert_eq!(pg_wcte_into.creates, set(&["archive"]));
+    assert_eq!(pg_wcte_into.changes, set(&["orders"]));
+
+    let pg_copy_stdout_wcte = sqlparser_step_with_dialect(
+        "COPY (WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d) TO STDOUT;",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_copy_stdout_wcte.form, StatementForm::Mutate);
+    assert_eq!(pg_copy_stdout_wcte.changes, set(&["orders"]));
+
+    let pg_copy_stdout_into = sqlparser_step_with_dialect(
+        "COPY (SELECT id INTO tmp_out FROM orders) TO STDOUT;",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(pg_copy_stdout_into.form, StatementForm::Create);
+    assert_eq!(pg_copy_stdout_into.creates, set(&["tmp_out"]));
+
+    // 4b. VALUES and query-level ORDER BY / LIMIT subqueries are extracted with CTE scope,
+    // and CALL passes through table-function classification with name_is_a_table = false.
+    let values_sub = sqlparser_step("VALUES ((SELECT count(*) FROM orders));").merged();
+    assert_eq!(values_sub.inputs, set(&["orders"]));
+
+    let order_limit_sub = sqlparser_step(
+        "SELECT id FROM a ORDER BY (SELECT count(*) FROM query_table('orders')) \
+         LIMIT (SELECT count(*) FROM lim_tbl);",
+    )
+    .merged();
+    assert_eq!(order_limit_sub.inputs, set(&["a", "lim_tbl"]));
+    assert!(order_limit_sub.dynamic_table_calls);
+
+    let call_dyn = sqlparser_step("CALL query_table('orders');").merged();
+    assert_eq!(call_dyn.form, StatementForm::Mutate);
+    assert!(call_dyn.dynamic_table_calls);
+    assert!(call_dyn.inputs.is_empty());
+
+    let call_file = sqlparser_step("CALL read_csv('data.csv');").merged();
+    assert_eq!(call_file.inputs, set(&["data.csv"]));
+    assert_eq!(call_file.kinds.get("data.csv"), Some(&AssetKind::File));
+
+    let call_proc = sqlparser_step("CALL dbgen(sf = 1);").merged();
+    assert_eq!(call_proc.form, StatementForm::Mutate);
+    assert!(call_proc.inputs.is_empty());
+    assert!(!call_proc.dynamic_table_calls);
+
+    let copy_program_tbl = sqlparser_step_with_dialect(
+        "COPY orders TO PROGRAM 'cat';",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(copy_program_tbl.form, StatementForm::CopyTo);
+    assert!(copy_program_tbl.has_unresolved_file_write);
+    assert_eq!(copy_program_tbl.inputs, set(&["orders"]));
+
+    let copy_program_q = sqlparser_step_with_dialect(
+        "COPY (SELECT * FROM orders) TO PROGRAM 'cat';",
+        &PostgreSqlDialect {},
+        false,
+        Naming::plain(),
+    )
+    .merged();
+    assert_eq!(copy_program_q.form, StatementForm::CopyTo);
+    assert!(copy_program_q.has_unresolved_file_write);
+    assert_eq!(copy_program_q.inputs, set(&["orders"]));
+
+    // 5. Default SqlAssets does not set reads_whole_database; ExportDatabase without a
+    // declared connection does.
+    assert!(!SqlAssets::default().reads_whole_database);
+    let export_stmt = duckdb_lineage::Statement {
+        text: "EXPORT DATABASE 'build/out'".to_string(),
+        line: 1,
+        byte_range: Some((0, 27)),
+        form: duckdb_lineage::Form::ExportDatabase,
+        reads: Vec::new(),
+        produces: vec![Relation::File("build/out".to_string())],
+        destroys: Vec::new(),
+        with: Vec::new(),
+        calls: Vec::new(),
+        options: Vec::new(),
+        explained: false,
+        is_create: false,
+        or_replace: false,
+        session_only: false,
+        writes_file: true,
+        file_destination: Some("build/out".to_string()),
+        export_database: None,
+    };
+    let export_assets = duckdb_statement(&export_stmt);
+    assert!(export_assets.reads_whole_database);
+    let query_stmt = duckdb_lineage::Statement {
+        form: duckdb_lineage::Form::Query,
+        produces: Vec::new(),
+        writes_file: false,
+        file_destination: None,
+        ..export_stmt
+    };
+    assert!(!duckdb_statement(&query_stmt).reads_whole_database);
 }

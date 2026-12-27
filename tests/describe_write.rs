@@ -254,3 +254,153 @@ fn a_link_cannot_carry_a_file_out_of_the_protocol() {
     assert!(said.contains("outside the Protocol folder"), "{said}");
     assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn a_dictionary_reads_set_column_metadata_comments_and_falls_back_when_description_is_absent() {
+    if !common::finetype_cli_present() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        "name: orders_doc\nengine: duckdb\ndb: orders.duckdb\nsteps:\n  - name: raw\n    \
+         sql: raw.sql\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("raw.sql"),
+        "CREATE OR REPLACE TABLE raw AS SELECT \
+         i AS id, \
+         (i * 10.50)::DOUBLE AS amount, \
+         'user' || i || '@example.com' AS email, \
+         'note ' || i AS note \
+         FROM range(25) r(i);\n",
+    )
+    .unwrap();
+
+    // Record a real `set-column-metadata` step setting both a described column and a
+    // metadata-only column (no `description`), plus an extra plain-text column comment.
+    let columns_arg = r#"columns=[{"column":"amount","description":"Order total","role":"measure","unit":"USD"},{"column":"email","role":"identifier"},{"column":"id","description":"Raw id","role":"identifier"}]"#;
+    ok(arc(
+        dir.path(),
+        &[
+            "operation",
+            "record",
+            "set-column-metadata",
+            "--name",
+            "annotated",
+            "--on",
+            "raw",
+            "--arg",
+            columns_arg,
+        ],
+        None,
+    ));
+
+    let mut spec = std::fs::read_to_string(dir.path().join("arcform.yaml")).unwrap();
+    std::fs::write(
+        dir.path().join("note_comment.sql"),
+        "COMMENT ON COLUMN annotated.note IS 'Plain text note.';\n",
+    )
+    .unwrap();
+    spec.push_str(
+        "  - name: comment_note\n    sql: note_comment.sql\n  \
+         - name: describe\n    op: describe_write@1\n    \
+         with: {input: annotated, dictionary: docs/annotated.json, \
+         descriptions: {id: Step description wins.}}\n",
+    );
+    std::fs::write(dir.path().join("arcform.yaml"), spec).unwrap();
+
+    ok(arc(dir.path(), &["run"], None));
+
+    let dictionary = json_file(&dir.path().join("docs/annotated.json"));
+    let columns = dictionary["columns"].as_array().unwrap();
+    let desc = |name: &str| {
+        columns.iter().find(|c| c["name"] == name).unwrap()["description"]
+            .as_str()
+            .unwrap()
+    };
+
+    assert_eq!(desc("id"), "Step description wins.");
+    assert_eq!(desc("amount"), "Order total");
+    assert_eq!(desc("note"), "Plain text note.");
+    let email_desc = desc("email");
+    assert!(
+        !email_desc.starts_with('{') && email_desc.to_lowercase().contains("email"),
+        "JSON metadata without description must fall back to FineType, got: {email_desc}"
+    );
+}
+
+#[test]
+fn editing_a_comment_only_sql_step_reruns_describe_write_dictionary() {
+    const NONE: Option<&str> = Some("/no/such/finetype");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("load.sql"),
+        "CREATE OR REPLACE TABLE contacts (id BIGINT, joined DATE);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("annotate.sql"),
+        "COMMENT ON COLUMN contacts.joined IS 'When they signed up.';\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("other.sql"),
+        "CREATE OR REPLACE TABLE other AS SELECT 1 AS n;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        "name: people\nengine: duckdb\ndb: people.duckdb\nsteps:\n  \
+         - name: load\n    sql: load.sql\n  \
+         - name: annotate\n    sql: annotate.sql\n  \
+         - name: describe\n    op: describe_write@1\n    \
+         with: {input: contacts, dictionary: docs/contacts.json}\n  \
+         - name: other\n    sql: other.sql\n",
+    )
+    .unwrap();
+
+    ok(arc(dir.path(), &["run"], NONE));
+    let read_joined_desc = || {
+        let dictionary = json_file(&dir.path().join("docs/contacts.json"));
+        dictionary["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "joined")
+            .unwrap()["description"]
+            .as_str()
+            .map(str::to_string)
+    };
+    assert_eq!(read_joined_desc().as_deref(), Some("When they signed up."));
+
+    // Unchanged rerun skips `describe`.
+    let (second, _) = ok(arc(dir.path(), &["run"], NONE));
+    assert_ne!(common::step_outcome(&second, "describe"), "ran");
+
+    // Editing the comment-only SQL step reruns both `annotate` and `describe` and
+    // updates the dictionary.
+    std::fs::write(
+        dir.path().join("annotate.sql"),
+        "COMMENT ON COLUMN contacts.joined IS '{\"description\":\"Date the contact joined.\",\"role\":\"dimension\"}';\n",
+    )
+    .unwrap();
+    let (third, _) = ok(arc(dir.path(), &["run"], NONE));
+    assert_eq!(common::step_outcome(&third, "annotate"), "ran");
+    assert_eq!(common::step_outcome(&third, "describe"), "ran");
+    assert_eq!(
+        read_joined_desc().as_deref(),
+        Some("Date the contact joined.")
+    );
+
+    // Editing an unrelated SQL step without `COMMENT ON` does not rerun `describe`.
+    std::fs::write(
+        dir.path().join("other.sql"),
+        "CREATE OR REPLACE TABLE other AS SELECT 2 AS n;\n",
+    )
+    .unwrap();
+    let (fourth, _) = ok(arc(dir.path(), &["run"], NONE));
+    assert_eq!(common::step_outcome(&fourth, "other"), "ran");
+    assert_ne!(common::step_outcome(&fourth, "describe"), "ran");
+}

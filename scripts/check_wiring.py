@@ -45,9 +45,9 @@ package.
    `#[cfg(test)]` or `#[cfg(all(test, ...))]`, never `#[cfg(any(test, ...))]`.
 
 3. roborev reads REVIEW.md, the review standard shared across Meridian's
-   repos, only when .roborev.toml sets no `review_guidelines`. This repo sets
-   them, for its own recurring findings, so they must hold REVIEW.md whole:
-   when REVIEW.md changes, its copy there changes with it.
+   repos, only when .roborev.toml sets no `review_guidelines`. If .roborev.toml
+   sets `review_guidelines`, they must hold REVIEW.md whole so reviews do not
+   silently lose the shared standard.
 
 Stdlib only and build-free. It reads the Rust sources with a small lexer that
 skips comments and string literals, so a `#[ignore]` quoted in a doc comment

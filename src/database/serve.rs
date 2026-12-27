@@ -1,0 +1,1136 @@
+//! `arc database serve`: one long-lived browsing session over JSON lines on stdin and
+//! stdout.
+//!
+//! The first line opens the session and carries the connections, optional secrets (in the
+//! same shape `--secrets-stdin` takes), optional Protocol database file path (`protocol`),
+//! and optional base folder (`dir`) for relative database file paths:
+//!
+//! ```text
+//! → {"connections": {"shop_db": {"type": "postgres", ...}}, "secrets": {"PW": "..."}, "protocol": "/path/to/p.duckdb"}
+//! ← {"ready": true}
+//! ```
+//!
+//! Every line after that is one JSON request carrying an integer `id` and a `do` verb
+//! (`tables`, `describe`, `sample`, `query`, `estimate`), or a cancellation
+//! `{"do": "cancel", "id": <target_id>}`. One request runs at a time in arrival order; a
+//! reader thread reads stdin concurrently so `cancel` reaches a running request through
+//! DuckDB's interrupt handle and, on PostgreSQL, a second short-lived connection calling
+//! `pg_cancel_backend`.
+//!
+//! A connection dropped by its server is re-opened once before the request fails with
+//! `unreachable`. The session exits 0 when stdin closes or after five idle minutes
+//! without a request. No byte of the opening line is ever echoed in an error.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::{
+    Attached, DatabaseError, DatabaseErrorCode, Limits, MultiDuckDbQuery, PgCancelInfo, QueryIn,
+    Remote, TableRef, cancel_postgres_backend, cancelled_error, open_attached, query_duckdb_many,
+};
+use crate::connection::{Connection, ConnectionType};
+use crate::secrets::{MAX_SECRETS_INPUT_BYTES, SecretInput, SecretResolver};
+
+/// How long a session waits with no incoming request before exiting cleanly.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Maximum size of one request line after the opening handshake (16 MiB).
+const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Process-wide counter giving each PostgreSQL browsing connection a unique
+/// `application_name` so `pg_cancel_backend` targets only this connection's backends.
+static PG_APP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_pg_application_name(kind: ConnectionType) -> Option<String> {
+    (kind == ConnectionType::Postgres).then(|| {
+        let seq = PG_APP_SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("arc_browse_{}_{seq}", std::process::id())
+    })
+}
+
+/// Run `arc database serve` on the process's stdin and `out`.
+///
+/// Returns `Ok(())` when the session opened and later ended cleanly (EOF or idle
+/// timeout). Returns `Err(message)` when the opening handshake failed, after already
+/// writing the `{"error": {"code": ..., "message": ...}}` line to `out`.
+pub(crate) fn run(default_dir: Option<&Path>, out: &mut impl Write) -> Result<(), String> {
+    let stdin = std::io::stdin();
+    let reader = BufReader::new(stdin);
+    serve_io(reader, out, default_dir, IDLE_TIMEOUT)
+}
+
+/// Core session loop over arbitrary `Read` and `Write` streams, with a configurable idle
+/// timeout so unit tests can exercise idle exit without waiting five minutes.
+fn serve_io<R: Read + Send + 'static>(
+    mut reader: BufReader<R>,
+    out: &mut impl Write,
+    default_dir: Option<&Path>,
+    idle_timeout: Duration,
+) -> Result<(), String> {
+    let opening = match read_opening(&mut reader, default_dir) {
+        Ok(opening) => opening,
+        Err(error) => {
+            let _ = write_opening_error(out, &error);
+            return Err(format!(
+                "database serve ({}): {}",
+                error.code.as_str(),
+                error.message
+            ));
+        }
+    };
+
+    let mut session = match Session::open(opening) {
+        Ok(session) => session,
+        Err(error) => {
+            let _ = write_opening_error(out, &error);
+            return Err(format!(
+                "database serve ({}): {}",
+                error.code.as_str(),
+                error.message
+            ));
+        }
+    };
+
+    write_line(out, &json!({ "ready": true })).map_err(|e| e.to_string())?;
+
+    let cancel_state = Arc::new(Mutex::new(CancelState::default()));
+    let (tx, rx) = mpsc::channel::<IncomingLine>();
+
+    let reader_cancel = Arc::clone(&cancel_state);
+    std::thread::spawn(move || {
+        read_loop(reader, tx, reader_cancel);
+    });
+
+    while let Ok(line) = rx.recv_timeout(idle_timeout) {
+        let reply = session.handle_line(line, &cancel_state);
+        if write_line(out, &reply).is_err() {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+/// Parsed opening line of a browsing session.
+struct Opening {
+    connections: BTreeMap<String, Connection>,
+    secrets: SecretResolver,
+    /// Every secret value handed on the opening line, scrubbed from every error message.
+    secret_values: Vec<String>,
+    protocol: Option<PathBuf>,
+    dir: PathBuf,
+}
+
+/// Read a single `\n`-terminated line up to `max_bytes`, returning `Ok(None)` on clean EOF.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, LineReadError> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().map_err(LineReadError::Io)?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                // Drain until newline so a later line starts clean if the session stays up.
+                reader.consume(take);
+                return Err(LineReadError::TooLarge);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            // Drain the rest of the oversized line.
+            reader.consume(len);
+            drain_to_newline(reader);
+            return Err(LineReadError::TooLarge);
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    let text = String::from_utf8(buf).map_err(|_| LineReadError::InvalidUtf8)?;
+    Ok(Some(text))
+}
+
+fn drain_to_newline<R: BufRead>(reader: &mut R) {
+    loop {
+        let Ok(available) = reader.fill_buf() else {
+            return;
+        };
+        if available.is_empty() {
+            return;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return;
+        }
+        let len = available.len();
+        reader.consume(len);
+    }
+}
+
+enum LineReadError {
+    TooLarge,
+    InvalidUtf8,
+    Io(std::io::Error),
+}
+
+/// Parse and validate the opening line without ever echoing any of its bytes in errors.
+fn read_opening<R: BufRead>(
+    reader: &mut R,
+    default_dir: Option<&Path>,
+) -> Result<Opening, DatabaseError> {
+    let refused = |message: &str| DatabaseError::new(DatabaseErrorCode::Refused, message);
+    let line = match read_bounded_line(reader, MAX_SECRETS_INPUT_BYTES) {
+        Ok(Some(line)) => line,
+        Ok(None) => {
+            return Err(refused(
+                "opening line missing: stdin closed before session opened",
+            ));
+        }
+        Err(LineReadError::TooLarge) => {
+            return Err(refused("opening line exceeds the 1 MiB limit"));
+        }
+        Err(LineReadError::InvalidUtf8) => {
+            return Err(refused("opening line must be valid UTF-8"));
+        }
+        Err(LineReadError::Io(e)) => {
+            return Err(DatabaseError::new(
+                DatabaseErrorCode::Failed,
+                format!("could not read opening line: {e}"),
+            ));
+        }
+    };
+
+    // Never echo serde_json's parse error or the line itself: it may carry secrets.
+    let parsed: Value = serde_json::from_str(&line).map_err(|_| {
+        refused(
+            "opening line must be a JSON object with \"connections\" and optional \"secrets\", \
+             \"protocol\" and \"dir\"",
+        )
+    })?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(refused(
+            "opening line must be a JSON object with \"connections\"",
+        ));
+    };
+
+    // Read secrets first so any later error is scrubbed of them.
+    let (secret_input, secret_values) = match obj.get("secrets") {
+        None | Some(Value::Null) => (None, Vec::new()),
+        Some(Value::Object(map)) => {
+            let input = SecretInput::from_json_object(map, "opening secrets")
+                .map_err(|e| DatabaseError::new(DatabaseErrorCode::Refused, e.to_string()))?;
+            let values = input.all_values();
+            (Some(input), values)
+        }
+        Some(_) => {
+            return Err(refused(
+                "opening \"secrets\" must be a JSON object mapping variable names to strings",
+            ));
+        }
+    };
+
+    let Some(conns_value) = obj.get("connections").and_then(Value::as_object) else {
+        return Err(refused(
+            "opening line must include a non-empty \"connections\" object",
+        ));
+    };
+    if conns_value.is_empty() {
+        return Err(refused(
+            "opening line \"connections\" must name at least one connection",
+        ));
+    }
+
+    let mut connections = BTreeMap::new();
+    for (name, body) in conns_value {
+        // Avoid quoting serde_json's error text verbatim in case an inline secret was misplaced.
+        let conn: Connection = serde_json::from_value(body.clone()).map_err(|_| {
+            DatabaseError::new(
+                DatabaseErrorCode::Refused,
+                format!(
+                    "connections.{name} is not a valid connection entry: give type and its \
+                     non-secret settings, with credentials naming environment variables"
+                ),
+            )
+        })?;
+        connections.insert(name.clone(), conn);
+    }
+
+    let dir = match obj.get("dir") {
+        None | Some(Value::Null) => default_dir.unwrap_or(Path::new(".")).to_path_buf(),
+        Some(Value::String(path)) if !path.trim().is_empty() => PathBuf::from(path),
+        Some(_) => {
+            return Err(refused(
+                "opening \"dir\" must be a folder path string or null",
+            ));
+        }
+    };
+
+    let protocol = match obj.get("protocol") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(path)) if !path.trim().is_empty() => {
+            let p = PathBuf::from(path);
+            Some(if p.is_relative() { dir.join(p) } else { p })
+        }
+        Some(_) => {
+            return Err(refused(
+                "opening \"protocol\" must be a file path string or null",
+            ));
+        }
+    };
+
+    let secrets = SecretResolver::new(secret_input, HashMap::new());
+    Ok(Opening {
+        connections,
+        secrets,
+        secret_values,
+        protocol,
+        dir,
+    })
+}
+
+/// Active cancellation state shared between the stdin reader thread and the worker loop.
+#[derive(Default)]
+struct CancelState {
+    running: Option<RunningCancel>,
+    queued_cancels: HashSet<u64>,
+}
+
+struct RunningCancel {
+    id: u64,
+    cancelled: Arc<AtomicBool>,
+    interrupt: Option<Arc<duckdb::InterruptHandle>>,
+    pg_cancel: Vec<PgCancelInfo>,
+    pg_cancel_handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+enum IncomingLine {
+    Text(String),
+    TooLarge,
+    InvalidUtf8,
+}
+
+/// Reader thread loop: intercepts `{"do": "cancel", "id": N}` immediately to interrupt a
+/// running request, and forwards every other line to the worker in order.
+fn read_loop<R: Read>(
+    mut reader: BufReader<R>,
+    tx: mpsc::Sender<IncomingLine>,
+    cancel_state: Arc<Mutex<CancelState>>,
+) {
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(LineReadError::TooLarge) => {
+                if tx.send(IncomingLine::TooLarge).is_err() {
+                    break;
+                }
+                continue;
+            }
+            Err(LineReadError::InvalidUtf8) => {
+                if tx.send(IncomingLine::InvalidUtf8).is_err() {
+                    break;
+                }
+                continue;
+            }
+            Err(LineReadError::Io(_)) => break,
+        };
+
+        if let Ok(Value::Object(ref map)) = serde_json::from_str::<Value>(&line)
+            && map.get("do").and_then(Value::as_str) == Some("cancel")
+            && let Some(target_id) = map.get("id").and_then(Value::as_u64)
+        {
+            trigger_cancel(&cancel_state, target_id);
+            continue;
+        }
+
+        if tx.send(IncomingLine::Text(line)).is_err() {
+            break;
+        }
+    }
+}
+
+/// Signal cancellation for `target_id`. If `target_id` is currently running, interrupts
+/// its DuckDB handle under the lock (so no interrupt can leak onto the next request) and
+/// spawns best-effort `pg_cancel_backend` calls for any PostgreSQL connections involved,
+/// storing their handles on `RunningCancel` so the worker joins them before starting the
+/// next request (preventing a late cancel from hitting a subsequent query).
+fn trigger_cancel(cancel_state: &Arc<Mutex<CancelState>>, target_id: u64) {
+    let mut state = cancel_state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(running) = state.running.as_mut().filter(|r| r.id == target_id) {
+        running.cancelled.store(true, Ordering::SeqCst);
+        if let Some(handle) = &running.interrupt {
+            handle.interrupt();
+        }
+        let pg_targets = std::mem::take(&mut running.pg_cancel);
+        for info in pg_targets {
+            running.pg_cancel_handles.push(std::thread::spawn(move || {
+                cancel_postgres_backend(&info);
+            }));
+        }
+    } else {
+        state.queued_cancels.insert(target_id);
+    }
+}
+
+/// Live browsing session holding one or more open connections.
+struct Session {
+    connections: BTreeMap<String, Connection>,
+    remotes: BTreeMap<String, Attached>,
+    secrets: SecretResolver,
+    secret_values: Vec<String>,
+    protocol: Option<PathBuf>,
+    dir: PathBuf,
+}
+
+impl Session {
+    fn open(opening: Opening) -> Result<Self, DatabaseError> {
+        let mut remotes = BTreeMap::new();
+        for (name, conn) in &opening.connections {
+            let app_name = next_pg_application_name(conn.r#type);
+            let attached = open_attached(
+                name,
+                conn,
+                &opening.secrets,
+                &opening.dir,
+                Limits::default().seconds,
+                app_name,
+            )
+            .map_err(|e| scrub_error(e, &opening.secret_values))?;
+            // A browsing session holds connections open across idle intervals; each
+            // request starts its own clock rather than inheriting the opening deadline.
+            attached.clear_first_deadline();
+            remotes.insert(name.clone(), attached);
+        }
+        Ok(Self {
+            connections: opening.connections,
+            remotes,
+            secrets: opening.secrets,
+            secret_values: opening.secret_values,
+            protocol: opening.protocol,
+            dir: opening.dir,
+        })
+    }
+
+    fn handle_line(
+        &mut self,
+        incoming: IncomingLine,
+        cancel_state: &Arc<Mutex<CancelState>>,
+    ) -> Value {
+        let text = match incoming {
+            IncomingLine::Text(t) => t,
+            IncomingLine::TooLarge => {
+                return error_reply(
+                    None,
+                    DatabaseError::new(
+                        DatabaseErrorCode::Refused,
+                        "request line exceeds the 16 MiB limit",
+                    ),
+                    &self.secret_values,
+                );
+            }
+            IncomingLine::InvalidUtf8 => {
+                return error_reply(
+                    None,
+                    DatabaseError::new(
+                        DatabaseErrorCode::Refused,
+                        "request line must be valid UTF-8",
+                    ),
+                    &self.secret_values,
+                );
+            }
+        };
+
+        let parsed: Value = match serde_json::from_str(&text) {
+            Ok(val) => val,
+            Err(e) => {
+                return error_reply(
+                    None,
+                    DatabaseError::new(
+                        DatabaseErrorCode::Refused,
+                        format!("invalid JSON request: {e}"),
+                    ),
+                    &self.secret_values,
+                );
+            }
+        };
+
+        let Some(obj) = parsed.as_object() else {
+            return error_reply(
+                None,
+                DatabaseError::new(
+                    DatabaseErrorCode::Refused,
+                    "each request line must be a JSON object",
+                ),
+                &self.secret_values,
+            );
+        };
+
+        let id = obj.get("id").and_then(Value::as_u64);
+        let Some(id) = id else {
+            return error_reply(
+                None,
+                DatabaseError::new(
+                    DatabaseErrorCode::Refused,
+                    "request must include an integer \"id\"",
+                ),
+                &self.secret_values,
+            );
+        };
+
+        // If `cancel` arrived while this request was waiting in the queue, answer at once.
+        let already_cancelled = {
+            let mut state = cancel_state.lock().unwrap_or_else(|e| e.into_inner());
+            state.queued_cancels.remove(&id)
+        };
+        if already_cancelled {
+            return error_reply(
+                Some(id),
+                DatabaseError::new(DatabaseErrorCode::Cancelled, "the request was cancelled"),
+                &self.secret_values,
+            );
+        }
+
+        let request = match parse_request(obj) {
+            Ok(req) => req,
+            Err(err) => return error_reply(Some(id), err, &self.secret_values),
+        };
+
+        match self.execute(id, request, cancel_state) {
+            Ok(value) => json!({ "id": id, "ok": value }),
+            Err(err) => error_reply(Some(id), err, &self.secret_values),
+        }
+    }
+
+    fn resolve_target_name(&self, on: Option<&str>) -> Result<String, DatabaseError> {
+        match on {
+            Some(name) => {
+                if self.remotes.contains_key(name) {
+                    Ok(name.to_string())
+                } else {
+                    let known: Vec<&str> = self.remotes.keys().map(String::as_str).collect();
+                    Err(DatabaseError::new(
+                        DatabaseErrorCode::Refused,
+                        format!(
+                            "unknown connection '{name}'; this session holds: {}",
+                            known.join(", ")
+                        ),
+                    ))
+                }
+            }
+            None if self.remotes.len() == 1 => {
+                Ok(self.remotes.keys().next().cloned().unwrap_or_default())
+            }
+            None => {
+                let known: Vec<&str> = self.remotes.keys().map(String::as_str).collect();
+                Err(DatabaseError::new(
+                    DatabaseErrorCode::Refused,
+                    format!(
+                        "name which connection with \"on\"; this session holds: {}",
+                        known.join(", ")
+                    ),
+                ))
+            }
+        }
+    }
+
+    fn execute(
+        &mut self,
+        id: u64,
+        request: Request,
+        cancel_state: &Arc<Mutex<CancelState>>,
+    ) -> Result<Value, DatabaseError> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _guard = ActiveRequestGuard {
+            cancel_state: Arc::clone(cancel_state),
+        };
+
+        // Multi-connection DuckDB query runs across all connections in the session plus
+        // the optional Protocol file.
+        if let Request::Query {
+            on: _,
+            query_in: QueryIn::DuckDb,
+            sql,
+            into,
+            limits,
+        } = &request
+            && self.remotes.len() > 1
+        {
+            let pg_app_name = self
+                .connections
+                .values()
+                .any(|c| c.r#type == ConnectionType::Postgres)
+                .then(|| next_pg_application_name(ConnectionType::Postgres).unwrap_or_default());
+            let pg_cancel: Vec<PgCancelInfo> = pg_app_name
+                .as_ref()
+                .map(|app| {
+                    let env = self.secrets.connection_env_map();
+                    self.connections
+                        .values()
+                        .filter(|c| c.r#type == ConnectionType::Postgres)
+                        .map(|c| PgCancelInfo {
+                            connection: c.clone(),
+                            dir: self.dir.clone(),
+                            env: env.clone(),
+                            application_name: app.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            {
+                let mut state = cancel_state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.queued_cancels.remove(&id) || cancelled.load(Ordering::SeqCst) {
+                    return Err(cancelled_error());
+                }
+                state.running = Some(RunningCancel {
+                    id,
+                    cancelled: Arc::clone(&cancelled),
+                    interrupt: None,
+                    pg_cancel,
+                    pg_cancel_handles: Vec::new(),
+                });
+            }
+
+            let cancel_for_open = Arc::clone(cancel_state);
+            let sample = query_duckdb_many(
+                MultiDuckDbQuery {
+                    connections: &self.connections,
+                    secrets: &self.secrets,
+                    dir: &self.dir,
+                    protocol: self.protocol.as_deref(),
+                    sql,
+                    into,
+                    limits,
+                    cancel: Some(Arc::clone(&cancelled)),
+                    application_name: pg_app_name.as_deref(),
+                },
+                move |handle| {
+                    let mut state = cancel_for_open.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(running) = state.running.as_mut().filter(|r| r.id == id) {
+                        if running.cancelled.load(Ordering::SeqCst) {
+                            handle.interrupt();
+                        }
+                        running.interrupt = Some(handle);
+                    }
+                },
+            )?;
+            return serde_json::to_value(&sample)
+                .map_err(|e| DatabaseError::new(DatabaseErrorCode::Failed, e.to_string()));
+        }
+
+        let target = self.resolve_target_name(request.on())?;
+        let mut retried = false;
+        loop {
+            let (interrupt, pg_cancel, is_network) = {
+                let remote = self.remotes.get(&target).expect("target resolved");
+                (
+                    remote.interrupt_handle(),
+                    remote.pg_cancel_info().into_iter().collect::<Vec<_>>(),
+                    remote.is_network(),
+                )
+            };
+
+            // Register this handle under the lock; if cancel arrived between parsing and
+            // execution (or between retry attempts), stop immediately before running.
+            {
+                let mut state = cancel_state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.queued_cancels.remove(&id) || cancelled.load(Ordering::SeqCst) {
+                    // Clear any armed opening deadline (for example from a reconnect just
+                    // completed) so the next request on this handle gets a fresh clock.
+                    if let Some(remote) = self.remotes.get(&target) {
+                        remote.clear_first_deadline();
+                    }
+                    return Err(cancelled_error());
+                }
+                state.running = Some(RunningCancel {
+                    id,
+                    cancelled: Arc::clone(&cancelled),
+                    interrupt: Some(interrupt),
+                    pg_cancel,
+                    pg_cancel_handles: Vec::new(),
+                });
+            }
+
+            let result = {
+                let remote = self.remotes.get(&target).expect("target resolved");
+                remote.set_cancel(Some(Arc::clone(&cancelled)));
+                let res = run_on_attached(remote, &request, self.protocol.as_deref());
+                remote.set_cancel(None);
+                res
+            };
+
+            match result {
+                Ok(value) => return Ok(value),
+                Err(err)
+                    if !retried
+                        && is_network
+                        && err.code == DatabaseErrorCode::Unreachable
+                        && !cancelled.load(Ordering::SeqCst) =>
+                {
+                    retried = true;
+                    // Drop the dead connection before opening a fresh one so any lock or
+                    // socket is released cleanly.
+                    let conn_cfg = self
+                        .connections
+                        .get(&target)
+                        .expect("connection exists")
+                        .clone();
+                    let app_name = next_pg_application_name(conn_cfg.r#type);
+                    let fresh = open_attached(
+                        &target,
+                        &conn_cfg,
+                        &self.secrets,
+                        &self.dir,
+                        request.timeout_seconds(),
+                        app_name,
+                    )?;
+                    if cancelled.load(Ordering::SeqCst) {
+                        fresh.clear_first_deadline();
+                        self.remotes.insert(target.clone(), fresh);
+                        return Err(cancelled_error());
+                    }
+                    self.remotes.insert(target.clone(), fresh);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+/// Clears `CancelState::running` under the lock as soon as the request ends so no late
+/// `cancel` interrupt can land on the next request.
+struct ActiveRequestGuard {
+    cancel_state: Arc<Mutex<CancelState>>,
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        let handles = {
+            let mut state = self.cancel_state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .running
+                .take()
+                .map(|r| r.pg_cancel_handles)
+                .unwrap_or_default()
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_on_attached(
+    remote: &Attached,
+    request: &Request,
+    protocol: Option<&Path>,
+) -> Result<Value, DatabaseError> {
+    let encode = |res: serde_json::Result<Value>| {
+        res.map_err(|e| DatabaseError::new(DatabaseErrorCode::Failed, e.to_string()))
+    };
+    match request {
+        Request::Tables { .. } => {
+            let tables = remote.tables()?;
+            encode(serde_json::to_value(&tables))
+        }
+        Request::Describe { table, .. } => {
+            let described = remote.describe(table)?;
+            encode(serde_json::to_value(&described))
+        }
+        Request::Sample {
+            table,
+            also,
+            into,
+            limits,
+            ..
+        } => {
+            let sample = remote.sample(table, also, into, limits)?;
+            encode(serde_json::to_value(&sample))
+        }
+        Request::Query {
+            query_in: QueryIn::Database,
+            sql,
+            into,
+            limits,
+            ..
+        } => {
+            let sample = remote.query(sql, into, limits)?;
+            encode(serde_json::to_value(&sample))
+        }
+        Request::Query {
+            query_in: QueryIn::DuckDb,
+            sql,
+            into,
+            limits,
+            ..
+        } => {
+            let sample = remote.query_duckdb(sql, protocol, into, limits)?;
+            encode(serde_json::to_value(&sample))
+        }
+        Request::Estimate { sql, .. } => {
+            let bytes = remote.estimate(sql)?;
+            Ok(json!({ "bytes": bytes }))
+        }
+    }
+}
+
+enum Request {
+    Tables {
+        on: Option<String>,
+    },
+    Describe {
+        on: Option<String>,
+        table: TableRef,
+    },
+    Sample {
+        on: Option<String>,
+        table: TableRef,
+        also: Vec<TableRef>,
+        into: PathBuf,
+        limits: Limits,
+    },
+    Query {
+        on: Option<String>,
+        query_in: QueryIn,
+        sql: String,
+        into: PathBuf,
+        limits: Limits,
+    },
+    Estimate {
+        on: Option<String>,
+        sql: String,
+    },
+}
+
+impl Request {
+    fn on(&self) -> Option<&str> {
+        match self {
+            Self::Tables { on }
+            | Self::Describe { on, .. }
+            | Self::Sample { on, .. }
+            | Self::Query { on, .. }
+            | Self::Estimate { on, .. } => on.as_deref(),
+        }
+    }
+
+    fn timeout_seconds(&self) -> u64 {
+        match self {
+            Self::Sample { limits, .. } | Self::Query { limits, .. } => limits.seconds,
+            _ => Limits::default().seconds,
+        }
+    }
+}
+
+fn parse_request(obj: &serde_json::Map<String, Value>) -> Result<Request, DatabaseError> {
+    let refused = |message: String| DatabaseError::new(DatabaseErrorCode::Refused, message);
+    let action = obj
+        .get("do")
+        .and_then(Value::as_str)
+        .ok_or_else(|| refused("request must include a string \"do\"".to_string()))?;
+
+    let on = match obj.get("on") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(_) => return Err(refused("\"on\" must be a non-empty string".to_string())),
+    };
+
+    let req_string = |key: &str| -> Result<String, DatabaseError> {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| refused(format!("request \"{action}\" requires string \"{key}\"")))
+    };
+
+    let parse_table =
+        |raw: &str| -> Result<TableRef, DatabaseError> { raw.parse::<TableRef>().map_err(refused) };
+
+    let parse_limits = || -> Result<Limits, DatabaseError> {
+        let defaults = Limits::default();
+        let read_u64 = |key: &str, default: u64| -> Result<u64, DatabaseError> {
+            match obj.get(key) {
+                None | Some(Value::Null) => Ok(default),
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| refused(format!("\"{key}\" must be a whole number"))),
+            }
+        };
+        Ok(Limits {
+            rows: read_u64("rows", defaults.rows)?,
+            seconds: read_u64("seconds", defaults.seconds)?,
+            bytes: read_u64("bytes", defaults.bytes)?,
+        })
+    };
+
+    match action {
+        "tables" => Ok(Request::Tables { on }),
+        "describe" => {
+            let table = parse_table(&req_string("table")?)?;
+            Ok(Request::Describe { on, table })
+        }
+        "sample" => {
+            let table = parse_table(&req_string("table")?)?;
+            let into = PathBuf::from(req_string("into")?);
+            let also = match obj.get("with") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|item| {
+                        let raw = item.as_str().ok_or_else(|| {
+                            refused("\"with\" must be an array of table name strings".to_string())
+                        })?;
+                        parse_table(raw)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => {
+                    return Err(refused(
+                        "\"with\" must be an array of table name strings".to_string(),
+                    ));
+                }
+            };
+            let limits = parse_limits()?;
+            Ok(Request::Sample {
+                on,
+                table,
+                also,
+                into,
+                limits,
+            })
+        }
+        "query" => {
+            let sql = req_string("sql")?;
+            let into = PathBuf::from(req_string("into")?);
+            let query_in = match obj.get("in") {
+                None | Some(Value::Null) => QueryIn::Database,
+                Some(val) => serde_json::from_value::<QueryIn>(val.clone()).map_err(|_| {
+                    refused("\"in\" must be \"database\" or \"duckdb\"".to_string())
+                })?,
+            };
+            let limits = parse_limits()?;
+            Ok(Request::Query {
+                on,
+                query_in,
+                sql,
+                into,
+                limits,
+            })
+        }
+        "estimate" => {
+            let sql = req_string("sql")?;
+            Ok(Request::Estimate { on, sql })
+        }
+        other => Err(refused(format!(
+            "unknown request \"{other}\"; expected tables, describe, sample, query, estimate or cancel"
+        ))),
+    }
+}
+
+fn scrub_error(mut err: DatabaseError, secrets: &[String]) -> DatabaseError {
+    if !secrets.is_empty() {
+        err.message = crate::engine::scrub_secrets(&err.message, secrets);
+    }
+    err
+}
+
+fn error_reply(id: Option<u64>, err: DatabaseError, secrets: &[String]) -> Value {
+    let err = scrub_error(err, secrets);
+    json!({
+        "id": id,
+        "error": {
+            "code": err.code,
+            "message": err.message,
+        }
+    })
+}
+
+fn write_opening_error(out: &mut impl Write, err: &DatabaseError) -> std::io::Result<()> {
+    write_line(
+        out,
+        &json!({
+            "error": {
+                "code": err.code,
+                "message": err.message,
+            }
+        }),
+    )
+}
+
+fn write_line(out: &mut impl Write, value: &Value) -> std::io::Result<()> {
+    serde_json::to_writer(&mut *out, value).map_err(std::io::Error::other)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_timeout_ends_the_session_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("shop.duckdb");
+        crate::scratch_duckdb::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE t(id INT); INSERT INTO t VALUES (1);")
+            .unwrap();
+
+        // Keep the writer open past the short idle timeout so only idle expiry ends it.
+        let (rx, mut tx) = std::io::pipe().unwrap();
+        writeln!(
+            tx,
+            r#"{{"connections": {{"shop": {{"type": "duckdb", "path": "shop.duckdb"}}}}}}"#
+        )
+        .unwrap();
+        tx.flush().unwrap();
+
+        let mut out = Vec::new();
+        let started = std::time::Instant::now();
+        let result = serve_io(
+            BufReader::new(rx),
+            &mut out,
+            Some(dir.path()),
+            Duration::from_millis(80),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let line = String::from_utf8(out).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(line.trim()).unwrap(),
+            json!({ "ready": true })
+        );
+        drop(tx);
+    }
+
+    #[test]
+    fn malformed_opening_line_never_echoes_secret_bytes() {
+        let bad = r#"{"connections": {"db": {"type": "duckdb", "path": "a.duckdb"}}, "secrets": {"PW": "ultra-secret-token-98765""#;
+        let mut out = Vec::new();
+        let res = serve_io(
+            BufReader::new(bad.as_bytes()),
+            &mut out,
+            None,
+            Duration::from_secs(5),
+        );
+        let err = res.unwrap_err();
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(!err.contains("ultra-secret-token-98765"), "{err}");
+        assert!(!stdout.contains("ultra-secret-token-98765"), "{stdout}");
+        let parsed: Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(parsed["error"]["code"], "refused");
+    }
+
+    #[test]
+    fn queued_cancel_answers_cancelled_without_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("shop.duckdb");
+        crate::scratch_duckdb::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE t(id INT);")
+            .unwrap();
+
+        let cancel_state = Arc::new(Mutex::new(CancelState::default()));
+        let opening = read_opening(
+            &mut BufReader::new(
+                r#"{"connections": {"shop": {"type": "duckdb", "path": "shop.duckdb"}}}"#
+                    .as_bytes(),
+            ),
+            Some(dir.path()),
+        )
+        .unwrap();
+        let mut session = Session::open(opening).unwrap();
+        trigger_cancel(&cancel_state, 42);
+        let reply = session.handle_line(
+            IncomingLine::Text(r#"{"id": 42, "do": "tables"}"#.to_string()),
+            &cancel_state,
+        );
+        assert_eq!(reply["id"], 42);
+        assert_eq!(reply["error"]["code"], "cancelled");
+    }
+
+    #[test]
+    fn first_request_after_open_starts_its_own_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("shop.duckdb");
+        crate::scratch_duckdb::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE t(id INT); INSERT INTO t VALUES (1);")
+            .unwrap();
+
+        let opening = read_opening(
+            &mut BufReader::new(
+                r#"{"connections": {"shop": {"type": "duckdb", "path": "shop.duckdb"}}}"#
+                    .as_bytes(),
+            ),
+            Some(dir.path()),
+        )
+        .unwrap();
+        let session = Session::open(opening).unwrap();
+        let remote = session.remotes.get("shop").unwrap();
+        // A session connection clears its opening deadline so a request asking for 30s
+        // gets a fresh ~30s budget rather than being clamped to the opening 10s budget.
+        let left = remote.clock(30).left().unwrap();
+        assert!(
+            left > Duration::from_secs(20),
+            "expected fresh ~30s budget, got {left:?}"
+        );
+    }
+
+    #[test]
+    fn relative_protocol_path_resolves_against_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let shop = dir.path().join("shop.duckdb");
+        crate::scratch_duckdb::open(&shop)
+            .unwrap()
+            .execute_batch("CREATE TABLE orders(id INT); INSERT INTO orders VALUES (1);")
+            .unwrap();
+        let proto = dir.path().join("proto.duckdb");
+        crate::scratch_duckdb::open(&proto)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE tags(id INT, label VARCHAR); INSERT INTO tags VALUES (1, 'ok');",
+            )
+            .unwrap();
+
+        let line = json!({
+            "connections": { "shop": { "type": "duckdb", "path": "shop.duckdb" } },
+            "protocol": "proto.duckdb",
+            "dir": dir.path().to_str().unwrap(),
+        })
+        .to_string();
+        let opening = read_opening(&mut BufReader::new(line.as_bytes()), None).unwrap();
+        assert_eq!(opening.protocol.as_deref(), Some(proto.as_path()));
+
+        let mut session = Session::open(opening).unwrap();
+        let out_dir = dir.path().join("out");
+        let cancel_state = Arc::new(Mutex::new(CancelState::default()));
+        let reply = session.handle_line(
+            IncomingLine::Text(
+                json!({
+                    "id": 1,
+                    "do": "query",
+                    "in": "duckdb",
+                    "sql": "SELECT o.id, t.label FROM shop.main.orders o JOIN tags t ON o.id = t.id",
+                    "into": out_dir.to_str().unwrap()
+                })
+                .to_string(),
+            ),
+            &cancel_state,
+        );
+        assert_eq!(reply["id"], 1, "{reply:#}");
+        assert_eq!(reply["ok"]["files"][0]["rows"], 1, "{reply:#}");
+    }
+}

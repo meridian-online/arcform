@@ -281,6 +281,11 @@ pub enum Commands {
         #[arg(long = "forwarded-secret", hide = true, value_name = "NAME")]
         forwarded_secrets: Vec<String>,
 
+        /// Attach the named connection read-only for this run, overriding its `read_only:`
+        /// setting in arcform.yaml (repeatable).
+        #[arg(long = "read-only", value_name = "NAME")]
+        read_only: Vec<String>,
+
         /// Record that this is the published Protocol at NAMESPACE/NAME@COMMIT, the commit in
         /// full: the run log keeps it as `run.protocol.reference`. arc fetches nothing and
         /// takes the caller's word for it; `arc registry run` records its own.
@@ -580,6 +585,65 @@ pub enum DatabaseCmd {
         #[command(flatten)]
         target: DatabaseTarget,
     },
+
+    /// Run one read-only SELECT query and write up to `--rows` rows to `query.parquet`
+    /// inside `--into`.
+    Query {
+        /// One read-only SELECT statement, in the database's SQL (`--in database`) or
+        /// DuckDB SQL (`--in duckdb`).
+        sql: String,
+
+        /// The folder `query.parquet` is written to; made if it is not there.
+        #[arg(long, value_name = "DIR")]
+        into: PathBuf,
+
+        /// Where the query runs: `database` (default, in the database's own SQL) or
+        /// `duckdb` (DuckDB SQL naming the attached connection and, with `--connection`,
+        /// the Protocol's own tables).
+        #[arg(
+            long = "in",
+            value_name = "WHERE",
+            default_value = "database",
+            value_parser = parse_query_in
+        )]
+        query_in: crate::spec::QueryIn,
+
+        /// The most rows to return.
+        #[arg(long, value_name = "N", default_value_t = crate::spec::Limits::default().rows)]
+        rows: u64,
+
+        /// Stop after this many seconds.
+        #[arg(long, value_name = "N", default_value_t = crate::spec::Limits::default().seconds)]
+        seconds: u64,
+
+        /// The most bytes a database that bills by bytes read may bill for.
+        #[arg(long, value_name = "N", default_value_t = crate::spec::Limits::default().bytes)]
+        bytes: u64,
+
+        #[command(flatten)]
+        target: DatabaseTarget,
+    },
+
+    /// Hold one browsing session open over JSON lines on stdin and stdout. The first
+    /// line opens the connections and carries secrets; each line after is a request
+    /// (`tables`, `describe`, `sample`, `query`, `estimate`, `cancel`). Exits 0 when
+    /// stdin closes or after five idle minutes.
+    Serve {
+        /// Default folder relative database file paths are read against when the opening
+        /// line omits `dir`. Default: this folder.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+    },
+}
+
+fn parse_query_in(raw: &str) -> std::result::Result<crate::spec::QueryIn, String> {
+    match raw {
+        "database" => Ok(crate::spec::QueryIn::Database),
+        "duckdb" => Ok(crate::spec::QueryIn::DuckDb),
+        other => Err(format!(
+            "unknown --in value '{other}'; expected 'database' or 'duckdb'"
+        )),
+    }
 }
 
 /// The `arc storage` verbs.
@@ -2822,6 +2886,7 @@ fn dispatch_inner(
             secrets_stdin,
             secrets_file,
             forwarded_secrets,
+            read_only,
             protocol_ref,
         } => {
             if preflight_assets {
@@ -2829,8 +2894,13 @@ fn dispatch_inner(
                 let target = crate::manifest::chosen_target(target);
                 enter_protocol_dir(&dir)?;
                 let dir = std::env::current_dir()?;
-                let report =
-                    crate::runner::preflight_assets(&dir, force, &cli_params, target.as_deref())?;
+                let report = crate::runner::preflight_assets(
+                    &dir,
+                    force,
+                    &cli_params,
+                    target.as_deref(),
+                    &read_only,
+                )?;
                 print_preflight(&report, json, &mut std::io::stdout())
             } else {
                 // Read explicit secrets BEFORE `enter_protocol_dir` changes cwd, so a relative
@@ -2859,6 +2929,7 @@ fn dispatch_inner(
                     source_dir,
                     db_override: db,
                     forwarded_secret_names: forwarded_secrets,
+                    read_only_connections: read_only,
                     reference: protocol_ref,
                 };
                 run_pipeline_with_scrubber(
@@ -2933,12 +3004,25 @@ fn dispatch_database(
     exit_code_override: &mut Option<i32>,
     silent_out: &mut bool,
 ) -> Result<()> {
-    use crate::database::{DatabaseError, DatabaseErrorCode, Limits, TableRef};
+    use crate::database::{DatabaseError, DatabaseErrorCode, Limits, QueryIn, Remote, TableRef};
+
+    if let DatabaseCmd::Serve { dir } = cmd {
+        return match crate::database::serve::run(dir.as_deref(), out) {
+            Ok(()) => Ok(()),
+            Err(message) => {
+                *exit_code_override = Some(1);
+                *silent_out = true;
+                Err(Error::Io(std::io::Error::other(message)))
+            }
+        };
+    }
 
     let (verb, target) = match &cmd {
         DatabaseCmd::Tables { target } => ("tables", target),
         DatabaseCmd::Describe { target, .. } => ("describe", target),
         DatabaseCmd::Sample { target, .. } => ("sample", target),
+        DatabaseCmd::Query { target, .. } => ("query", target),
+        DatabaseCmd::Serve { .. } => unreachable!(),
     };
     let json = target.json;
     let table = |text: &str| {
@@ -2957,7 +3041,7 @@ fn dispatch_database(
         };
         // A name arc cannot read is refused before any database is reached for.
         let (asked, also) = match &cmd {
-            DatabaseCmd::Tables { .. } => (None, Vec::new()),
+            DatabaseCmd::Tables { .. } | DatabaseCmd::Query { .. } => (None, Vec::new()),
             DatabaseCmd::Describe { table: name, .. } => (Some(table(name)?), Vec::new()),
             DatabaseCmd::Sample {
                 table: name, also, ..
@@ -2967,14 +3051,17 @@ fn dispatch_database(
                     .map(|name| table(name))
                     .collect::<std::result::Result<Vec<_>, _>>()?,
             ),
+            DatabaseCmd::Serve { .. } => unreachable!(),
         };
-        let database = crate::database::open_target(
+        let opened = crate::database::open_target(
             target.connection.as_deref(),
             target.connection_json.as_deref(),
             target.dir.as_deref(),
             secrets,
             match &cmd {
-                DatabaseCmd::Sample { seconds, .. } => *seconds,
+                DatabaseCmd::Sample { seconds, .. } | DatabaseCmd::Query { seconds, .. } => {
+                    *seconds
+                }
                 _ => Limits::default().seconds,
             },
         )?;
@@ -2986,7 +3073,7 @@ fn dispatch_database(
         };
         match (&cmd, asked) {
             (DatabaseCmd::Describe { .. }, Some(asked)) => {
-                let described = database.describe(&asked)?;
+                let described = opened.attached.describe(&asked)?;
                 if json {
                     encoded(serde_json::to_value(&described))
                 } else {
@@ -3008,7 +3095,39 @@ fn dispatch_database(
                     seconds: *seconds,
                     bytes: *bytes,
                 };
-                let sample = database.sample(&asked, &also, into, &limits)?;
+                let sample = opened.attached.sample(&asked, &also, into, &limits)?;
+                if json {
+                    encoded(serde_json::to_value(&sample))
+                } else {
+                    Ok(database_sample_text(&sample))
+                }
+            }
+            (
+                DatabaseCmd::Query {
+                    sql,
+                    into,
+                    query_in,
+                    rows,
+                    seconds,
+                    bytes,
+                    ..
+                },
+                _,
+            ) => {
+                let limits = Limits {
+                    rows: *rows,
+                    seconds: *seconds,
+                    bytes: *bytes,
+                };
+                let sample = match query_in {
+                    QueryIn::Database => opened.attached.query(sql, into, &limits)?,
+                    QueryIn::DuckDb => opened.attached.query_duckdb(
+                        sql,
+                        opened.protocol_db.as_deref(),
+                        into,
+                        &limits,
+                    )?,
+                };
                 if json {
                     encoded(serde_json::to_value(&sample))
                 } else {
@@ -3016,7 +3135,7 @@ fn dispatch_database(
                 }
             }
             _ => {
-                let tables = database.tables()?;
+                let tables = opened.attached.tables()?;
                 if json {
                     encoded(serde_json::to_value(&tables).map(|t| serde_json::json!({"tables": t})))
                 } else {
@@ -4369,6 +4488,7 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
                 group: group.as_deref(),
                 tags: &tags,
                 secrets: &secrets,
+                connection: None,
             };
             operation_record(&dir, &request, &history, json, out)
         }

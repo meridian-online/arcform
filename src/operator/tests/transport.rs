@@ -2086,24 +2086,22 @@ fn an_http_or_opendal_fetch_writes_through_a_linked_folder() {
 }
 
 /// An origin that promises more bytes than it sends.
-#[cfg(feature = "http-fetch")]
+#[cfg(any(feature = "http-fetch", feature = "opendal"))]
 const CUT_SHORT: &str = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhalf";
 
 #[cfg(feature = "http-fetch")]
 #[test]
 fn a_failed_http_or_opendal_fetch_keeps_a_last_good_file_named_part() {
     let (cut_short, _requests) = answering(CUT_SHORT);
-    let (missing, _requests) = answering(&reply("404 Not Found", ""));
     let dir = tempfile::tempdir().unwrap();
     let env = HashMap::new();
     let kept = dir.path().join("a.part");
     // `http_fetch` makes its unfinished file once an answer has come, and `opendal_fetch`
-    // before it asks. OpenDAL would resume a reply cut short for as long as bytes came.
-    let fetches = [
-        fetches_to(&cut_short, "a.part").swap_remove(0),
-        fetches_to(&missing, "a.part").swap_remove(1),
-    ];
-    for (op, with) in fetches.into_iter().filter(|(op, _)| can_run(*op)) {
+    // before it asks. Both fail on a reply cut short without disturbing an existing file.
+    for (op, with) in fetches_to(&cut_short, "a.part")
+        .into_iter()
+        .filter(|(op, _)| op.name() != "dlt" && can_run(*op))
+    {
         std::fs::write(&kept, "the last good copy").unwrap();
         assert!(
             op.run(&with, &test_ctx(dir.path(), &env)).is_err(),
@@ -2117,5 +2115,137 @@ fn a_failed_http_or_opendal_fetch_keeps_a_last_good_file_named_part() {
             op.name()
         );
         assert!(!dir.path().join("a.part.part").exists(), "{}", op.name());
+    }
+}
+
+/// An origin that answers `HEAD` with `405` and each `GET` with the next raw HTTP reply in
+/// `replies` (repeating the last once the list is spent).
+#[cfg(feature = "opendal")]
+fn answering_gets(replies: &[&str]) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let heard = requests.clone();
+    let replies: Vec<String> = replies.iter().map(|r| (*r).to_string()).collect();
+    std::thread::spawn(move || {
+        let mut get_index = 0usize;
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            while reader.read_line(&mut request).is_ok_and(|n| n > 2) {}
+            if request.starts_with("HEAD ") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
+            heard.lock().unwrap().push(request);
+            let answer = &replies[get_index.min(replies.len() - 1)];
+            get_index += 1;
+            let _ = stream.write_all(answer.as_bytes());
+        }
+    });
+    (url, requests)
+}
+
+#[cfg(feature = "opendal")]
+#[test]
+fn opendal_fetch_refuses_a_200_reply_to_a_ranged_retry() {
+    let half = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcde";
+    let full = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcdefghij";
+    let (url, requests) = answering_gets(&[half, full]);
+    let dir = tempfile::tempdir().unwrap();
+    let env = HashMap::new();
+    let with: Value = serde_yaml::from_str(&format!("from: {url}\nto: out.bin")).unwrap();
+
+    let result = OpendalFetch.run(&with, &test_ctx(dir.path(), &env));
+    let out = dir.path().join("out.bin");
+    assert!(
+        result.is_err(),
+        "expected error, got Ok with file {:?}",
+        std::fs::read_to_string(&out).ok()
+    );
+    assert!(!out.exists(), "must not write a corrupted file");
+    assert!(!dir.path().join("out.bin.part").exists());
+    let seen = requests.lock().unwrap();
+    assert_eq!(seen.len(), 2, "expected initial GET plus one ranged retry");
+    assert!(
+        seen[1].to_ascii_lowercase().contains("range: bytes=5-"),
+        "{}",
+        seen[1]
+    );
+}
+
+#[cfg(feature = "opendal")]
+#[test]
+fn opendal_fetch_stops_when_a_server_always_cuts_short_and_ignores_ranges() {
+    let (url, requests) = answering_gets(&[CUT_SHORT]);
+    let dir = tempfile::tempdir().unwrap();
+    let env = HashMap::new();
+    let with: Value = serde_yaml::from_str(&format!("from: {url}\nto: out.bin")).unwrap();
+
+    let err = OpendalFetch
+        .run(&with, &test_ctx(dir.path(), &env))
+        .expect_err("cut-short server ignoring Range must fail instead of looping")
+        .to_string();
+    assert!(err.contains("200 OK"), "{err}");
+    assert!(!dir.path().join("out.bin").exists());
+    assert!(!dir.path().join("out.bin.part").exists());
+    let seen = requests.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        2,
+        "expected initial GET plus one refused ranged retry, got {}",
+        seen.len()
+    );
+    assert!(
+        seen[1].to_ascii_lowercase().contains("range: bytes=4-"),
+        "{}",
+        seen[1]
+    );
+}
+
+#[cfg(feature = "opendal")]
+#[test]
+fn opendal_fetch_resumes_a_cut_short_reply_only_with_a_matching_206_content_range() {
+    let half = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcde";
+    let rest_ok = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfghij";
+    let rest_wrong_start = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcdefghij";
+    let rest_no_header =
+        "HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfghij";
+
+    let env = HashMap::new();
+
+    // Matching 206 Content-Range resumes cleanly and writes the exact file.
+    let (url, requests) = answering_gets(&[half, rest_ok]);
+    let dir = tempfile::tempdir().unwrap();
+    let with: Value = serde_yaml::from_str(&format!("from: {url}\nto: out.bin")).unwrap();
+    OpendalFetch
+        .run(&with, &test_ctx(dir.path(), &env))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("out.bin")).unwrap(),
+        "abcdefghij"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 2);
+
+    // A 206 with a mismatched start offset or no Content-Range is refused.
+    for (label, bad_rest) in [
+        ("wrong start", rest_wrong_start),
+        ("missing Content-Range", rest_no_header),
+    ] {
+        let (url, requests) = answering_gets(&[half, bad_rest]);
+        let dir = tempfile::tempdir().unwrap();
+        let with: Value = serde_yaml::from_str(&format!("from: {url}\nto: out.bin")).unwrap();
+        let err = OpendalFetch
+            .run(&with, &test_ctx(dir.path(), &env))
+            .expect_err(label)
+            .to_string();
+        assert!(err.contains("Content-Range"), "{label}: {err}");
+        assert!(!dir.path().join("out.bin").exists(), "{label}");
+        assert!(!dir.path().join("out.bin.part").exists(), "{label}");
+        assert_eq!(requests.lock().unwrap().len(), 2, "{label}");
     }
 }

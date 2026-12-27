@@ -2256,6 +2256,104 @@ fn push_step_list_edits(
     Ok(())
 }
 
+/// Push [`SpecEdit`]s updating or clearing a single scalar key (`description:`
+/// or `connection:`) on `step`.
+fn push_step_scalar_edits(
+    edits: &mut Vec<SpecEdit>,
+    step: &StepNode<'_>,
+    key: &str,
+    edit: StepDescriptionEdit<'_>,
+) {
+    let StepNode {
+        text,
+        doc,
+        step_path,
+        resolved_step,
+        step_kind,
+        ..
+    } = *step;
+    let mut resolved_key = resolved_step.to_vec();
+    resolved_key.push(PathPart::Key(key.to_string()));
+    let mut named_key = step_path.to_vec();
+    named_key.push(PathPart::Key(key.to_string()));
+
+    let has_key = doc.query_exists(&route_of(&resolved_key));
+    let key_is_bare = has_key && matches!(doc.query_exact(&route_of(&resolved_key)), Ok(None));
+
+    match step_kind {
+        yamlpath::FeatureKind::FlowMapping => match edit {
+            StepDescriptionEdit::Keep => {}
+            StepDescriptionEdit::Set { flow: scalar, .. } => {
+                if has_key {
+                    edits.push(SpecEdit::Replace {
+                        path: named_key,
+                        value: if key_is_bare {
+                            format!(" {scalar}")
+                        } else {
+                            scalar.to_string()
+                        },
+                    });
+                } else {
+                    edits.push(SpecEdit::Add {
+                        path: step_path.to_vec(),
+                        key: key.to_string(),
+                        value: scalar.to_string(),
+                    });
+                }
+            }
+            StepDescriptionEdit::Clear => {
+                if has_key {
+                    edits.push(SpecEdit::Replace {
+                        path: named_key,
+                        value: if key_is_bare {
+                            " null".to_string()
+                        } else {
+                            "null".to_string()
+                        },
+                    });
+                }
+            }
+        },
+        _ => match edit {
+            StepDescriptionEdit::Keep => {}
+            StepDescriptionEdit::Set { block: scalar, .. } => {
+                if has_key {
+                    edits.push(SpecEdit::Replace {
+                        path: named_key,
+                        value: if key_is_bare {
+                            format!(" {scalar}")
+                        } else {
+                            scalar.to_string()
+                        },
+                    });
+                } else {
+                    edits.push(SpecEdit::Add {
+                        path: step_path.to_vec(),
+                        key: key.to_string(),
+                        value: scalar.to_string(),
+                    });
+                }
+            }
+            StepDescriptionEdit::Clear => {
+                if has_key {
+                    if key_is_on_dash_line(text, doc, &resolved_key) {
+                        edits.push(SpecEdit::Replace {
+                            path: named_key,
+                            value: if key_is_bare {
+                                " null".to_string()
+                            } else {
+                                "null".to_string()
+                            },
+                        });
+                    } else {
+                        edits.push(SpecEdit::Delete { path: named_key });
+                    }
+                }
+            }
+        },
+    }
+}
+
 /// Push [`SpecEdit`]s updating or clearing `description:` on `step_name`.
 fn push_step_description_edits(
     edits: &mut Vec<SpecEdit>,
@@ -2266,86 +2364,15 @@ fn push_step_description_edits(
     step_kind: yamlpath::FeatureKind,
     description: StepDescriptionEdit<'_>,
 ) {
-    let mut resolved_desc = resolved_step.to_vec();
-    resolved_desc.push(PathPart::Key("description".to_string()));
-    let mut named_desc = step_path.to_vec();
-    named_desc.push(PathPart::Key("description".to_string()));
-
-    let has_desc = doc.query_exists(&route_of(&resolved_desc));
-    let desc_is_bare = has_desc && matches!(doc.query_exact(&route_of(&resolved_desc)), Ok(None));
-
-    match step_kind {
-        yamlpath::FeatureKind::FlowMapping => match description {
-            StepDescriptionEdit::Keep => {}
-            StepDescriptionEdit::Set { flow: scalar, .. } => {
-                if has_desc {
-                    edits.push(SpecEdit::Replace {
-                        path: named_desc,
-                        value: if desc_is_bare {
-                            format!(" {scalar}")
-                        } else {
-                            scalar.to_string()
-                        },
-                    });
-                } else {
-                    edits.push(SpecEdit::Add {
-                        path: step_path.to_vec(),
-                        key: "description".to_string(),
-                        value: scalar.to_string(),
-                    });
-                }
-            }
-            StepDescriptionEdit::Clear => {
-                if has_desc {
-                    edits.push(SpecEdit::Replace {
-                        path: named_desc,
-                        value: if desc_is_bare {
-                            " null".to_string()
-                        } else {
-                            "null".to_string()
-                        },
-                    });
-                }
-            }
-        },
-        _ => match description {
-            StepDescriptionEdit::Keep => {}
-            StepDescriptionEdit::Set { block: scalar, .. } => {
-                if has_desc {
-                    edits.push(SpecEdit::Replace {
-                        path: named_desc,
-                        value: if desc_is_bare {
-                            format!(" {scalar}")
-                        } else {
-                            scalar.to_string()
-                        },
-                    });
-                } else {
-                    edits.push(SpecEdit::Add {
-                        path: step_path.to_vec(),
-                        key: "description".to_string(),
-                        value: scalar.to_string(),
-                    });
-                }
-            }
-            StepDescriptionEdit::Clear => {
-                if has_desc {
-                    if key_is_on_dash_line(text, doc, &resolved_desc) {
-                        edits.push(SpecEdit::Replace {
-                            path: named_desc,
-                            value: if desc_is_bare {
-                                " null".to_string()
-                            } else {
-                                "null".to_string()
-                            },
-                        });
-                    } else {
-                        edits.push(SpecEdit::Delete { path: named_desc });
-                    }
-                }
-            }
-        },
-    }
+    let step = StepNode {
+        text,
+        doc,
+        step_path,
+        resolved_step,
+        step_kind,
+        block_child_indent: None,
+    };
+    push_step_scalar_edits(edits, &step, "description", description);
 }
 
 /// The [`SpecEdit`]s that bring `step_name`'s `extensions:` key in `text` into
@@ -2363,19 +2390,21 @@ pub(crate) fn step_extensions_edits(
         Some(extensions),
         None,
         StepDescriptionEdit::Keep,
+        StepDescriptionEdit::Keep,
     )
 }
 
-/// The [`SpecEdit`]s that update `step_name`'s `extensions:`, `secrets:`, and
-/// `description:` keys in place while leaving every surrounding byte of `text`
-/// verbatim. Any `None` (or [`StepDescriptionEdit::Keep`]) leaves that key
-/// untouched.
+/// The [`SpecEdit`]s that update `step_name`'s `extensions:`, `secrets:`,
+/// `description:`, and `connection:` keys in place while leaving every
+/// surrounding byte of `text` verbatim. Any `None` (or
+/// [`StepDescriptionEdit::Keep`]) leaves that key untouched.
 pub(crate) fn step_operation_update_edits(
     text: &str,
     step_name: &str,
     extensions: Option<&[String]>,
     secrets: Option<&[String]>,
     description: StepDescriptionEdit<'_>,
+    connection: StepDescriptionEdit<'_>,
 ) -> Result<Vec<SpecEdit>> {
     let step_path = vec![
         PathPart::Key("steps".to_string()),
@@ -2422,15 +2451,8 @@ pub(crate) fn step_operation_update_edits(
     if let Some(secrets) = secrets {
         push_step_list_edits(&mut edits, &step, "secrets", secrets)?;
     }
-    push_step_description_edits(
-        &mut edits,
-        text,
-        &doc,
-        &step_path,
-        &resolved_step,
-        step_kind,
-        description,
-    );
+    push_step_scalar_edits(&mut edits, &step, "description", description);
+    push_step_scalar_edits(&mut edits, &step, "connection", connection);
     Ok(edits)
 }
 

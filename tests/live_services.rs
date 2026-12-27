@@ -695,6 +695,246 @@ fn postgres_is_listed_described_and_sampled() {
     ]);
 }
 
+/// Cancelling a running PostgreSQL query in `arc database serve` stops the query inside
+/// PostgreSQL via `pg_cancel_backend`, leaving no `pg_sleep` in `pg_stat_activity`.
+#[test]
+#[ignore = "needs PostgreSQL: scripts/test-services.sh up"]
+fn a_cancelled_postgres_query_stops_in_the_server() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let server = Server::at("postgres");
+    let tag = unique("cancel_sleep");
+    let into = tempfile::tempdir().unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["database", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn arc database serve");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut send = |val: &Value| {
+        writeln!(stdin, "{}", serde_json::to_string(val).unwrap()).unwrap();
+        stdin.flush().unwrap();
+    };
+    let mut recv = || -> Value {
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "arc database serve closed stdout");
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    };
+
+    let conn: Value = serde_json::from_str(&server.connection()).unwrap();
+    send(&json!({
+        "connections": { "pg": conn },
+        "secrets": {
+            "ARC_LIVE_USER": setting("ARC_TEST_USER"),
+            "ARC_LIVE_PASSWORD": setting("ARC_TEST_PASSWORD"),
+        }
+    }));
+    assert_eq!(recv(), json!({ "ready": true }));
+
+    send(&json!({
+        "id": 1,
+        "do": "query",
+        "in": "database",
+        "sql": format!("SELECT pg_sleep(30)::text AS slept, '{tag}' AS tag"),
+        "into": into.path().to_str().unwrap(),
+        "seconds": 30
+    }));
+
+    // Wait until PostgreSQL actually shows the sleep query as active.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let active = server.query(&format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' \
+             AND pid <> pg_backend_pid() AND query LIKE '%{tag}%'"
+        ));
+        if active.trim() != "0" || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let cancelled_at = std::time::Instant::now();
+    send(&json!({ "do": "cancel", "id": 1 }));
+    let reply = recv();
+    assert_eq!(reply["id"], 1, "{reply:#}");
+    assert_eq!(reply["error"]["code"], "cancelled", "{reply:#}");
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(5),
+        "cancel took too long: {:?}",
+        cancelled_at.elapsed()
+    );
+
+    // One second after cancel, `pg_stat_activity` must hold no `pg_sleep` for this query.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        server.query(&format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' \
+             AND pid <> pg_backend_pid() AND query LIKE '%{tag}%'"
+        )),
+        "0",
+        "PostgreSQL is still running the cancelled pg_sleep query"
+    );
+
+    // The session stays usable for subsequent requests.
+    send(&json!({ "id": 2, "do": "tables" }));
+    let next = recv();
+    assert_eq!(next["id"], 2, "{next:#}");
+    assert!(next.get("ok").is_some(), "{next:#}");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+/// A PostgreSQL connection terminated by the server is opened again once before the
+/// request fails; once the server stops answering, the session returns `unreachable`.
+#[test]
+#[ignore = "needs PostgreSQL: scripts/test-services.sh up"]
+fn a_dropped_connection_is_opened_again_once() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::process::Stdio;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let server = Server::at("postgres");
+    let upstream = format!("{}:{}", server.host, server.port);
+
+    // Local TCP proxy in front of PostgreSQL so we can simulate the server stopping
+    // without disturbing the shared PostgreSQL container.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let alive = Arc::new(AtomicBool::new(true));
+    let sockets: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let proxy_thread = {
+        let alive = Arc::clone(&alive);
+        let sockets = Arc::clone(&sockets);
+        std::thread::spawn(move || {
+            while alive.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let Ok(backend) = TcpStream::connect(&upstream) else {
+                            continue;
+                        };
+                        let _ = client.set_nonblocking(false);
+                        let _ = backend.set_nonblocking(false);
+                        {
+                            let mut list = sockets.lock().unwrap();
+                            if let Ok(c) = client.try_clone() {
+                                list.push(c);
+                            }
+                            if let Ok(b) = backend.try_clone() {
+                                list.push(b);
+                            }
+                        }
+                        if let (Ok(mut c_in), Ok(mut b_out)) =
+                            (client.try_clone(), backend.try_clone())
+                        {
+                            std::thread::spawn(move || {
+                                let _ = std::io::copy(&mut c_in, &mut b_out);
+                                let _ = b_out.shutdown(Shutdown::Write);
+                            });
+                        }
+                        std::thread::spawn(move || {
+                            let mut b_in = backend;
+                            let mut c_out = client;
+                            let _ = std::io::copy(&mut b_in, &mut c_out);
+                            let _ = c_out.shutdown(Shutdown::Write);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    };
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["database", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn arc database serve");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut send = |val: &Value| {
+        writeln!(stdin, "{}", serde_json::to_string(val).unwrap()).unwrap();
+        stdin.flush().unwrap();
+    };
+    let mut recv = || -> Value {
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "arc database serve closed stdout");
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    };
+
+    let conn = json!({
+        "type": "postgres",
+        "host": "127.0.0.1",
+        "port": proxy_port,
+        "database": setting("ARC_TEST_DATABASE"),
+        "credentials": { "user": "ARC_LIVE_USER", "password": "ARC_LIVE_PASSWORD" },
+    });
+    send(&json!({
+        "connections": { "pg": conn },
+        "secrets": {
+            "ARC_LIVE_USER": setting("ARC_TEST_USER"),
+            "ARC_LIVE_PASSWORD": setting("ARC_TEST_PASSWORD"),
+        }
+    }));
+    assert_eq!(recv(), json!({ "ready": true }));
+
+    // 1. Initial tables call works.
+    send(&json!({ "id": 1, "do": "tables" }));
+    let first = recv();
+    assert_eq!(first["id"], 1, "{first:#}");
+    assert!(first.get("ok").is_some(), "{first:#}");
+
+    // 2. Terminate only this child's backend(s) in PostgreSQL so parallel live tests are
+    // unaffected; the next `tables` reopens once and answers cleanly.
+    let _ = server.query(&format!(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE application_name LIKE 'arc_browse_{}_%' AND pid <> pg_backend_pid()",
+        child.id()
+    ));
+    send(&json!({ "id": 2, "do": "tables" }));
+    let reconnected = recv();
+    assert_eq!(reconnected["id"], 2, "{reconnected:#}");
+    assert!(
+        reconnected.get("ok").is_some(),
+        "expected reconnect after pg_terminate_backend: {reconnected:#}"
+    );
+
+    // 3. Stop the proxy so the server no longer answers; the next request returns `unreachable`.
+    alive.store(false, Ordering::SeqCst);
+    for sock in sockets.lock().unwrap().drain(..) {
+        let _ = sock.shutdown(Shutdown::Both);
+    }
+    let _ = proxy_thread.join();
+
+    send(&json!({ "id": 3, "do": "tables" }));
+    let down = recv();
+    assert_eq!(down["id"], 3, "{down:#}");
+    assert_eq!(down["error"]["code"], "unreachable", "{down:#}");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
 // `arc database` against a real MySQL: the keys `information_schema` holds, a histogram
 // the server keeps, a sample at even intervals along the primary key with the parents its
 // keys name, and a query the server is made to stop when its time runs out.
