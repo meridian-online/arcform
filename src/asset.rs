@@ -597,7 +597,14 @@ impl AssetGraph {
             // sides take the same default — see `default_kind_for_declared_name`
             // for what a separator-free `produces:` token costs and why that cost
             // is the one taken.
-            if step.command.is_some() {
+            if step.command.is_some()
+                || step.op.as_deref().is_some_and(|op_ref| {
+                    op_ref
+                        .split('@')
+                        .next()
+                        .is_some_and(crate::operator::pinned_script::runs_a_carried_script)
+                })
+            {
                 step_assets.mutates_local_database = true;
             }
             for asset in &step.produces {
@@ -3349,5 +3356,66 @@ steps:
             .collect();
         assert!(ds.contains("export_db"), "{ds:?}");
         assert!(ds.contains("consume_csv"), "{ds:?}");
+
+        // Carried-script operators (`uv@1`, `bun@1`, `uvr@1`) and `command:` steps receive
+        // `ARC_DB_PATH` and therefore invalidate downstream `EXPORT DATABASE` steps, whereas
+        // non-DB typed operators such as `http_fetch@1` do not.
+        let (dir, manifest, built) = built_graph(
+            "\
+name: export_op_mutations
+steps:
+  - name: fetch_file
+    op: http_fetch@1
+    with:
+      url: https://example.org/a.csv
+      out: build/a.csv
+  - name: run_script
+    op: uv@1
+    with:
+      script: scripts/mutate.py
+      sha256: 0000000000000000000000000000000000000000000000000000000000000000
+      reads: [data/seed.csv]
+      produces: [build/script.out]
+  - name: run_cmd
+    command: echo ok
+  - name: export_db
+    sql: models/export_db.sql
+",
+            &[("models/export_db.sql", "SELECT 1;\n")],
+        );
+        let mut op_graph = built.graph;
+        op_graph
+            .steps
+            .get_mut("export_db")
+            .unwrap()
+            .reads_whole_database = true;
+        assert!(
+            !op_graph.steps["fetch_file"].mutates_local_database(),
+            "http_fetch must not mark mutates_local_database"
+        );
+        assert!(
+            op_graph.steps["run_script"].mutates_local_database(),
+            "uv@1 carried-script operator must mark mutates_local_database"
+        );
+        assert!(
+            op_graph.steps["run_cmd"].mutates_local_database(),
+            "command step must mark mutates_local_database"
+        );
+        assert!(
+            !op_graph
+                .downstream_steps(&["fetch_file".to_string()])
+                .contains(&"export_db".to_string())
+        );
+        assert!(
+            op_graph
+                .downstream_steps(&["run_script".to_string()])
+                .contains(&"export_db".to_string())
+        );
+        assert!(
+            op_graph
+                .downstream_steps(&["run_cmd".to_string()])
+                .contains(&"export_db".to_string())
+        );
+        let _ = (dir, manifest);
     }
 }
