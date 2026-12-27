@@ -304,7 +304,7 @@ pub(crate) fn address(
 
 /// `path` with its links followed. Where the file is not there yet, the part that is
 /// there is followed and the rest kept as written.
-fn canonical(path: &Path) -> std::path::PathBuf {
+pub(crate) fn canonical(path: &Path) -> std::path::PathBuf {
     if let Ok(whole) = path.canonicalize() {
         return whole;
     }
@@ -444,6 +444,18 @@ impl Write<'_> {
             return Err(Stop::Failed(format!(
                 "connection '{name}' is read-only. Set read_only: false on it to let this \
                  Protocol write there"
+            )));
+        }
+        // The client tries a list of hosts in turn, so the server whose table is
+        // checked need not be the one then written to.
+        if connection
+            .host
+            .as_deref()
+            .is_some_and(|host| host.contains(','))
+        {
+            return Err(Stop::Failed(format!(
+                "connection '{name}' lists several hosts, and {NAME} cannot tell which \
+                 one it would write to: name one host"
             )));
         }
         let asked = self.cfg.destination()?;
@@ -690,6 +702,14 @@ impl Write<'_> {
                 "{into} is one partition of a table, and a table that refers to the whole \
                  table can lose rows when a partition's are deleted. Replace the whole \
                  table, or use mode: add_new"
+            ));
+        }
+        if self.cfg.mode == Mode::Replace
+            && let Some(theirs) = &destination.partition_referenced_by
+        {
+            return Err(format!(
+                "{theirs} refers to the rows of a partition of {into}, and deleting them \
+                 could delete its rows too. Use mode: add_new, or remove the foreign key"
             ));
         }
         if self.cfg.mode == Mode::Replace {
@@ -1051,14 +1071,23 @@ impl Write<'_> {
                 created = true;
                 // MySQL made the table with the server's own choice of storage, and
                 // only some can undo a failed write: no row goes into one that cannot.
-                if mysql
-                    && let Some(engine) = self.mysql_engine(conn, &plan.into)
-                    && !engine.eq_ignore_ascii_case("InnoDB")
-                {
-                    return Err(format!(
-                        "this server makes new tables with MySQL's {engine} storage, \
-                         which cannot undo a failed write, so no rows were written"
-                    ));
+                if mysql {
+                    match self.mysql_engine(conn, &plan.into) {
+                        Some(engine) if engine.eq_ignore_ascii_case("InnoDB") => {}
+                        Some(engine) => {
+                            return Err(format!(
+                                "this server makes new tables with MySQL's {engine} \
+                                 storage, which cannot undo a failed write, so no rows \
+                                 were written"
+                            ));
+                        }
+                        None => {
+                            return Err("arc could not find out which storage MySQL made \
+                                 the new table with, and so whether a failed write to it \
+                                 could be undone, so no rows were written"
+                                .to_string());
+                        }
+                    }
                 }
             } else if !mysql {
                 alter(&run)?;

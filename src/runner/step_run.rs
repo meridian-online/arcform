@@ -664,6 +664,27 @@ impl StepRun<'_> {
                                         step.name, uses.name
                                     )));
                                 };
+                                // A file the step writes is not one of the Protocol's
+                                // inputs, by whatever links its path reaches it.
+                                if uses.writes
+                                    && let Some(path) = declared.path.as_deref()
+                                    && declared.r#type.is_local_file(Some(path))
+                                {
+                                    let file = operator::canonical_path(&self.dir.join(path));
+                                    for (input, spec) in &self.manifest.inputs {
+                                        let theirs =
+                                            operator::canonical_path(&self.dir.join(&spec.path));
+                                        if file.starts_with(&theirs) {
+                                            return Err(Error::ManifestValidation(format!(
+                                                "step '{}': connection '{}' writes to \
+                                                 '{path}', which is the declared input \
+                                                 inputs.{input} ('{}') (an input comes from \
+                                                 outside the Protocol)",
+                                                step.name, uses.name, spec.path
+                                            )));
+                                        }
+                                    }
+                                }
                                 let attaches = self.session.for_operator(
                                     self.manifest,
                                     &uses,

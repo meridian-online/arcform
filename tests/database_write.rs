@@ -856,6 +856,38 @@ fn an_input_file_is_not_written_to() {
     assert_eq!(tables, ["{'table_name': kept}"], "{said}");
 }
 
+/// Nor is it written to through a folder that is a link to the input's own.
+#[cfg(unix)]
+#[test]
+fn an_input_file_is_not_written_to_through_a_link() {
+    let shop = Shop::with_manifest(
+        Kind::Duckdb,
+        "name: shop\nengine: duckdb\ndb: build/shop.duckdb\n\n\
+         inputs:\n  theirs:\n    path: given/app.duckdb\n\n\
+         connections:\n  app:\n    type: duckdb\n    path: alias/app.duckdb\n    \
+         read_only: false\n\n\
+         steps:\n  - name: summary\n    sql: models/summary.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: region_summary\n      \
+         connection: app\n      into: region_summary\n      mode: replace\n",
+    );
+    std::fs::create_dir_all(shop.dir.join("given")).unwrap();
+    std::os::unix::fs::symlink(shop.dir.join("given"), shop.dir.join("alias")).unwrap();
+    let file = shop.dir.join("given/app.duckdb");
+    shop.open(&file)
+        .execute_batch("CREATE TABLE app_db.main.kept (x INTEGER);")
+        .unwrap();
+    let said = shop.run_fails();
+    assert!(
+        said.contains("which is the declared input inputs.theirs"),
+        "{said}"
+    );
+    let tables = shop.read_at(
+        &file,
+        "SELECT table_name FROM duckdb_tables() WHERE database_name = 'app_db'",
+    );
+    assert_eq!(tables, ["{'table_name': kept}"], "{said}");
+}
+
 /// The same step against a SQLite file.
 mod sqlite {
     use super::*;

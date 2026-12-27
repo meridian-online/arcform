@@ -73,6 +73,10 @@ pub(crate) struct Destination {
     /// It is one partition of a PostgreSQL table. A foreign key to the whole table
     /// reaches its rows, and is not among the keys read for the partition itself.
     pub(crate) is_partition: bool,
+    /// A table that refers by foreign key to one of this PostgreSQL table's own
+    /// partitions or children, whose rows a delete from this table reaches. Such a key
+    /// is not among those read for the table itself.
+    pub(crate) partition_referenced_by: Option<String>,
 }
 
 /// The schema and name `table` stands for on `connection`, where its type is one arc
@@ -336,6 +340,34 @@ impl Attached {
                     ),
                 )?
                 .is_empty();
+        let partition_referenced_by = if self.kind == Kind::Postgres {
+            self.remote_rows(
+                &clock,
+                &format!(
+                    "WITH RECURSIVE kids(oid) AS (\
+                     SELECT i.inhrelid FROM pg_catalog.pg_inherits i \
+                     JOIN pg_catalog.pg_class c ON c.oid = i.inhparent \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = {} AND c.relname = {} \
+                     UNION SELECT i.inhrelid FROM pg_catalog.pg_inherits i \
+                     JOIN kids k ON i.inhparent = k.oid) \
+                     SELECT fn.nspname || '.' || fc.relname \
+                     FROM pg_catalog.pg_constraint con \
+                     JOIN pg_catalog.pg_class fc ON fc.oid = con.conrelid \
+                     JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace \
+                     WHERE con.contype = 'f' AND con.conparentid = 0 \
+                     AND con.confrelid IN (SELECT oid FROM kids) \
+                     AND con.conrelid NOT IN (SELECT oid FROM kids) \
+                     ORDER BY 1 LIMIT 1",
+                    pg_literal(&schema),
+                    pg_literal(&name)
+                ),
+            )?
+            .first()
+            .and_then(|row| opt(row, 0))
+        } else {
+            None
+        };
         let fills_itself = match self.kind {
             Kind::Postgres => one(self.remote_rows(
                 &clock,
@@ -413,6 +445,7 @@ impl Attached {
             fills_itself,
             engine,
             is_partition,
+            partition_referenced_by,
         }))
     }
 

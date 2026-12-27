@@ -1537,6 +1537,35 @@ fn postgres_is_replaced_added_to_and_refused() {
         "old"
     );
 
+    // Nor is the whole table replaced while another table refers to one partition's
+    // rows, which a delete from the whole table reaches.
+    let child = unique("child");
+    server.execute(&[
+        &format!("ALTER TABLE public.{part} ADD UNIQUE (region)"),
+        &format!(
+            "CREATE TABLE public.{child} \
+             (region TEXT REFERENCES public.{part} (region) ON DELETE CASCADE)"
+        ),
+        &format!("INSERT INTO public.{child} VALUES ('old')"),
+    ]);
+    let p = sender(
+        &server,
+        &format!("public.{whole}"),
+        "      mode: replace\n      existing: true\n",
+        "SELECT * FROM (VALUES ('north', 10)) AS t(region, amount)",
+    );
+    let said = p.run_fails_plain();
+    assert!(
+        said.contains(&format!(
+            "public.{child} refers to the rows of a partition of public.{whole}"
+        )),
+        "{said}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT region FROM public.{child}")),
+        "old"
+    );
+
     // A trigger holds the write at one row, after the old rows have been deleted.
     let server = Server::at("postgres");
     let table = unique("held");

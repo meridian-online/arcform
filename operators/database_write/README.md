@@ -25,6 +25,9 @@ Each is checked before anything is written, and the step fails naming the cause:
 - A MySQL table whose storage engine has no transactions (MyISAM), which could not undo a failed write. A table the step creates on a server that makes new tables that way is left empty and refused the same way.
 - `add_new`, where a row of the step holds NULL in a key column, or two rows share a key. An empty text is a value like any other.
 - `replace`, where `into` is one partition of a PostgreSQL table. Replace the whole table, or use `add_new`.
+- `replace`, where another table points at the rows of one of the table's partitions.
+- A PostgreSQL connection that lists several hosts.
+- The connection's file is one of the Protocol's `inputs:`.
 - `into` names a view.
 
 ## A table the step made
@@ -38,6 +41,7 @@ The record is kept on the computer that ran the step, and counts only for the sa
 - **A key is compared as the table holds it.** A key value the table would store as another, such as 1.2 in a whole-number column, is compared as the value stored. Two rows of the step whose keys would be stored as one value are refused as one key twice.
 - **Someone changing the table at the same moment.** The table is checked just before the write. A foreign key another session adds between that check and the write is not seen.
 - **A write the database did not confirm** (the connection lost as the write was being kept) is never tried again by a `retry:`: look at the table first.
+- **A view that reads the same connection** the step writes to cannot be the step's table. Make a table of it with a SQL step first.
 - **Inside another Protocol.** A Protocol that runs this one as a step, with a `retry:` on that step, runs it again after any failure in it, a write the database did not confirm included.
 - **Two runs at once.** Two runs on different computers that add rows to one table at the same moment can add a row twice, unless the table has a unique index on the key.
 - **MySQL creates and changes tables outside a transaction.** A column added to a MySQL table stays if the rows then fail to write. A table the failed run created stays too, empty, and arc remembers it as this step's, so the next run fills it.
