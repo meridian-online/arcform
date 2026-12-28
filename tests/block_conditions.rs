@@ -2075,3 +2075,93 @@ outputs:
     assert!(outputs[0].get("not_made").is_none(), "{l}");
     assert_eq!(outputs[0]["files"].as_array().unwrap().len(), 1, "{l}");
 }
+
+#[test]
+fn arc_test_refuses_emptied_fixtured_conditional_block_with_remote_only_if() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: remote_gate
+    only_if: "SELECT count(*) > 0 FROM read_csv('https://example.com/check.csv')"
+    steps:
+      - name: fetch_api
+        op: http_fetch@1
+        with:
+          url: https://example.com/raw.csv
+          out: build/raw.csv
+  - name: load
+    sql: load.sql
+"#,
+        ),
+        (
+            "load.sql",
+            "CREATE OR REPLACE TABLE prices AS SELECT * FROM read_csv('build/raw.csv', header = true);",
+        ),
+        ("testdata/good.csv", "id,price\n1,10\n"),
+        (
+            "tests.yaml",
+            r#"- name: remote_condition_refused
+  risk: remote only_if must still be refused when all inner steps are fixtured
+  fixtures:
+    fetch_api: testdata/good.csv
+"#,
+        ),
+    ]);
+
+    let (code, stdout, stderr) = arc_cmd(dir.path(), &["test"], &[]);
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("block 'remote_gate' reads https://example.com/check.csv")
+            && combined.contains("which a test cannot reach"),
+        "expected plan-time remote URL refusal for retained emptied block, got:\n{combined}"
+    );
+
+    let conn_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+connections:
+  app_db:
+    type: postgres
+    host: 127.0.0.1
+steps:
+  - name: remote_gate
+    only_if: "SELECT count(*) > 0 FROM app_db.public.orders"
+    steps:
+      - name: fetch_api
+        op: http_fetch@1
+        with:
+          url: https://example.com/raw.csv
+          out: build/raw.csv
+  - name: load
+    sql: load.sql
+"#,
+        ),
+        (
+            "load.sql",
+            "CREATE OR REPLACE TABLE prices AS SELECT * FROM read_csv('build/raw.csv', header = true);",
+        ),
+        ("testdata/good.csv", "id,price\n1,10\n"),
+        (
+            "tests.yaml",
+            r#"- name: remote_conn_condition_refused
+  risk: remote connection only_if must still be refused when all inner steps are fixtured
+  fixtures:
+    fetch_api: testdata/good.csv
+"#,
+        ),
+    ]);
+    let (code, stdout, stderr) = arc_cmd(conn_dir.path(), &["test"], &[]);
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("a fixture cannot stand in for a block's list or condition")
+            && combined.contains("remote_gate"),
+        "expected plan-time remote connection refusal for retained emptied block, got:\n{combined}"
+    );
+}

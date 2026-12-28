@@ -579,6 +579,31 @@ pub(crate) fn plan_test(
         let _ = block;
         removed_steps.iter().any(|r| r == &step.name) && fixtured_steps.contains(step.name.as_str())
     });
+    // `rewrite_manifest` retains an emptied conditional block (`only_if:`, no `for_each:`)
+    // that appears in `placed_block_assets` so its condition still evaluates in the copy;
+    // enforce the same offline/remote refusal that `inspect_protocol` applies to blocks
+    // with unremoved steps.
+    for block in manifest.blocks() {
+        let retained_emptied = block.only_if.is_some()
+            && block.for_each.is_none()
+            && placed_block_assets.contains_key(&block.name)
+            && block
+                .steps
+                .iter()
+                .flatten()
+                .all(|inner| removed_steps.contains(&inner.name));
+        let Some(a) = graph.steps.get(&block.name).filter(|_| retained_emptied) else {
+            continue;
+        };
+        let kind = |name: &String| a.declared_kind.get(name).copied();
+        refuse_remote(
+            &reach,
+            &format!("block '{}'", block.name),
+            "a fixture cannot stand in for a block's list or condition",
+            a.reads.iter().map(|r| (declared_case(a, r), kind(r))),
+            a.produces.iter().map(|p| (declared_case(a, p), kind(p))),
+        )?;
+    }
     Ok(TestPlan {
         removed_steps,
         placements,
