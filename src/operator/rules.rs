@@ -10,13 +10,15 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_yaml::Value;
 
-use super::{OpAssets, OpContext, Operator, OutputMode};
+use super::packaged_script::{
+    materialize_frozen_script, path_in, refuse_file_writes_outside, refuse_label_and_features,
+    refuse_unsafe_writes, uv_run_args,
+};
+use super::process::{OutputMode, run_process};
+use super::{OpAssets, OpContext, Operator};
 use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
-use crate::manifest::{
-    normalize_declared_path, normalized_paths_overlap, validate_relative_output_paths,
-};
 
 const NAME: &str = "rules";
 
@@ -73,7 +75,7 @@ impl RulesConfig {
                 METHODS.join(", ")
             ));
         }
-        super::refuse_label_and_features(NAME, &cfg.label, cfg.features.as_deref())?;
+        refuse_label_and_features(NAME, &cfg.label, cfg.features.as_deref())?;
         for (key, value, least) in [
             ("max_rules", cfg.max_rules, 1),
             ("max_conditions", cfg.max_conditions, 1),
@@ -83,16 +85,7 @@ impl RulesConfig {
                 return refuse(format!("`{key}: {value}` must be at least {least}"));
             }
         }
-        validate_relative_output_paths(std::slice::from_ref(&cfg.out), "rules: with")?;
-        if normalized_paths_overlap(
-            &normalize_declared_path(&cfg.input),
-            &normalize_declared_path(&cfg.out),
-        ) {
-            return refuse(format!(
-                "{:?} is written over {:?}, which the step reads",
-                cfg.out, cfg.input
-            ));
-        }
+        refuse_unsafe_writes(NAME, &[&cfg.input], &[&cfg.out])?;
         Ok(cfg)
     }
 }
@@ -116,18 +109,9 @@ impl Operator for Rules {
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = RulesConfig::parse(with)?;
-        // A symbolic link inside the folder could still carry the write out of it.
-        let out = ctx.dir.join(normalize_declared_path(&cfg.out));
-        if !crate::protocol_files::resolves_inside_for_replace(ctx.dir, &out)? {
-            return Err(super::write_leaves_protocol(NAME, "out", &cfg.out));
-        }
-        super::run_process(
-            "uv",
-            &invocation(&cfg, ctx.dir)?,
-            ctx,
-            OutputMode::Inherit,
-            NAME,
-        )
+        refuse_file_writes_outside(NAME, &[("out", &cfg.out)], ctx.dir)?;
+        let args = invocation(&cfg, ctx.dir)?;
+        run_process("uv", &args, ctx, OutputMode::Inherit, NAME)
     }
 }
 
@@ -136,8 +120,8 @@ impl Operator for Rules {
 /// applied. A value goes in one argument with its flag, so a column named `-x` is not
 /// read as an option.
 pub(super) fn invocation(cfg: &RulesConfig, dir: &Path) -> Result<Vec<String>> {
-    let script = super::materialize_frozen_script(NAME, "1.0.0", SCRIPT)?;
-    let at = |p: &str| dir.join(normalize_declared_path(p)).display().to_string();
+    let script = materialize_frozen_script(NAME, "1.0.0", SCRIPT)?;
+    let at = |p: &str| path_in(dir, p);
     let mut extra = Vec::new();
     let mut option = |flag: &str, value: Option<String>| {
         extra.extend(value.map(|value| format!("{flag}={value}")));
@@ -157,7 +141,7 @@ pub(super) fn invocation(cfg: &RulesConfig, dir: &Path) -> Result<Vec<String>> {
     option("--bins", cfg.bins.map(|n| n.to_string()));
     option("--seed", cfg.seed.map(|n| n.to_string()));
     option("--out", Some(at(&cfg.out)));
-    Ok(super::uv_run_args(&script.to_string_lossy(), &extra))
+    Ok(uv_run_args(&script.to_string_lossy(), &extra))
 }
 
 #[cfg(test)]

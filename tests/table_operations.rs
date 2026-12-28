@@ -126,7 +126,7 @@ impl Protocol {
     fn model_of(&self, step_name: &str) -> String {
         let manifest = arcform::spec::Manifest::load(&self.dir).unwrap();
         let step = manifest
-            .steps
+            .top_level_steps()
             .iter()
             .find(|s| s.name == step_name)
             .unwrap_or_else(|| panic!("no step named `{step_name}`"));
@@ -649,6 +649,7 @@ fn operation_model_matches_cli_record_byte_for_byte_for_all_eight_operations() {
             group: None,
             tags: &[],
             secrets: &[],
+            connection: None,
         })
         .unwrap_or_else(|e| panic!("operation_model failed for {op}: {e}"));
         assert_eq!(rendered.model, on_disk, "model bytes differed for `{op}`");

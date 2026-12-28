@@ -513,6 +513,10 @@ fn each_extension_the_proofs_added_starts_its_step() {
         "splink_udfs",
         "orc",
         "nanoarrow",
+        "stats_duck",
+        "rusty_sheet",
+        "yaml",
+        "onager",
     ] {
         let sql = format!("INSTALL {name} FROM community; LOAD {name};\n");
         Protocol::steps(&[("s", &sql)])
@@ -2604,8 +2608,8 @@ fn held_entries() -> Vec<Entry> {
 fn the_page_and_the_list_arc_holds_are_the_same_list() {
     let page = page_entries();
     let held = held_entries();
-    assert_eq!(page.len(), 14, "fourteen rows on the page: {page:?}");
-    assert_eq!(held.len(), 14, "fourteen entries arc holds: {held:?}");
+    assert_eq!(page.len(), 18, "eighteen rows on the page: {page:?}");
+    assert_eq!(held.len(), 18, "eighteen entries arc holds: {held:?}");
     let page: BTreeSet<Entry> = page.into_iter().collect();
     let held: BTreeSet<Entry> = held.into_iter().collect();
     assert_eq!(

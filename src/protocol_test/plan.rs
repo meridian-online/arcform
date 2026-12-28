@@ -129,7 +129,9 @@ enum FixtureTarget<'a> {
 /// fixture at that slot's declared path without removing any step. A fixture stands in for
 /// a file, so a step that makes a table, a directory input, and a publishing step (which
 /// never runs in a test) cannot have one. What is left must not reach the network: a fetch
-/// step with no fixture, a SQL step reading or writing a URL, or an unfixtured
+/// step with no fixture, a SQL step reading or writing a URL, a wait for an address, a
+/// block's list or condition or a wait's query that reads a URL or a remote connection
+/// (nothing can stand in for those), or an unfixtured
 /// `run_protocol` step whose local child (recursively) fails those invariants or is a
 /// registry reference refuses the test.
 ///
@@ -242,7 +244,7 @@ pub(crate) fn plan_test(
     let mut keyed_inputs: BTreeSet<&str> = BTreeSet::new();
     let mut placements = Vec::new();
     for (key, fixture) in &test.fixtures {
-        let target = if let Some(step) = manifest.steps.iter().find(|s| s.name == *key) {
+        let target = if let Some(step) = manifest.leaves().into_iter().find(|s| s.name == *key) {
             if let StandsIn::Tables(tables) = refuse_unfixturable(key, step)? {
                 // A step is often named after one of the tables it makes.
                 let lowered = key.to_lowercase();
@@ -290,7 +292,7 @@ pub(crate) fn plan_test(
             }
         } else {
             let lowered = key.to_lowercase();
-            let non_table_step = manifest.steps.iter().find(|s| {
+            let non_table_step = manifest.leaves().into_iter().find(|s| {
                 let a = assets(s);
                 a.produces.contains(&lowered)
                     && a.declared_kind.get(&lowered) != Some(&AssetKind::Table)
@@ -329,8 +331,8 @@ pub(crate) fn plan_test(
                     dest: normalize_declared_path(&spec.path),
                 }
             } else if let Some(step) = manifest
-                .steps
-                .iter()
+                .leaves()
+                .into_iter()
                 .find(|s| assets(s).produces.contains(&lowered))
             {
                 // The key is one of this step's tables, so a step that passes is one whose
@@ -427,7 +429,7 @@ pub(crate) fn plan_test(
 
     // A fixtured step does not run, so every file it writes, or every table a table fixture
     // stands in for one of, has to come from a fixture.
-    for step in &manifest.steps {
+    for step in manifest.leaves() {
         let Some(outputs) = keyed.get(step.name.as_str()) else {
             continue;
         };
@@ -483,6 +485,12 @@ pub(crate) fn plan_test(
             with_kinds(&assets, assets.inputs.iter()),
             with_kinds(&assets, assets.outputs.iter()),
         )?;
+        if assets.has_unresolved_file_write {
+            return Err(format!(
+                "{who} writes a file whose destination cannot be determined statically, \
+                 so a test cannot guarantee it stays inside the Protocol's folder"
+            ));
+        }
         for path in assets
             .outputs
             .iter()
@@ -499,7 +507,7 @@ pub(crate) fn plan_test(
     // fixture's step would run on that engine too, which is refused.
     let mut engine_to_duckdb = false;
     if engine_is_runnable(&manifest.engine) && !engine_is_duckdb(&manifest.engine) {
-        let on_engine = manifest.steps.iter().find(|step| {
+        let on_engine = manifest.leaves().into_iter().find(|step| {
             !tabled.contains(step.name.as_str())
                 && !removed_steps.contains(&step.name)
                 && step.connection.is_none()
@@ -604,7 +612,7 @@ pub(super) fn inspect_protocol(
     let catalog = &reach.catalog;
     let empty_assets = StepAssets::default();
     let is_root = root.is_some();
-    for step in &manifest.steps {
+    for step in manifest.leaves() {
         let op = operator(step);
         if root
             .as_ref()
@@ -634,6 +642,8 @@ pub(super) fn inspect_protocol(
         let a = step_assets(graph, step, &empty_assets);
         let instead = if step.is_check() || step.is_measure() {
             "a fixture cannot stand in for a check or a measure"
+        } else if step.wait.is_some() {
+            "a fixture cannot stand in for a wait"
         } else {
             "give the step a table fixture under fixtures:"
         };
@@ -645,9 +655,16 @@ pub(super) fn inspect_protocol(
                 reach.describe(alias)
             ));
         }
-        // A step DuckDB runs reads and writes what its SQL names; a URL or a table on a
-        // remote connection there is the network.
-        if step.sql.is_some() || step.is_check() || step.is_measure() {
+        // A wait for an address asks the network, and nothing can stand in for it.
+        if let Some(url) = step.wait.as_ref().and_then(|w| w.r#for.url.as_deref()) {
+            return Err(format!(
+                "{who} waits for {url}, which a test cannot reach; a fixture cannot stand in \
+                 for a wait"
+            ));
+        }
+        // A step DuckDB runs reads and writes what its SQL names, and so does a wait's
+        // query; a URL or a table on a remote connection there is the network.
+        if step.sql.is_some() || step.is_check() || step.is_measure() || step.wait.is_some() {
             let kind = |name: &String| a.declared_kind.get(name).copied();
             refuse_remote(
                 &reach,
@@ -660,6 +677,12 @@ pub(super) fn inspect_protocol(
         // A path a step arc runs writes must stay in the copy. A `command:` step's writes
         // are its own: arc cannot see them, so what it declares is not held to this.
         if step.sql.is_some() || step.is_check() || step.is_measure() || step.op.is_some() {
+            if a.has_unresolved_file_write {
+                return Err(format!(
+                    "{who} writes a file whose destination cannot be determined statically, \
+                     so a test cannot guarantee it stays inside the Protocol's folder"
+                ));
+            }
             for path in a
                 .produces
                 .iter()
@@ -671,6 +694,27 @@ pub(super) fn inspect_protocol(
         if op.is_some_and(|op| op.name() == "run_protocol") {
             inspect_live_child_step(step, dir, active_path, depth)?;
         }
+    }
+
+    // A block's node holds what its list and its condition read, which the engine asks
+    // for as it does a step's SQL. A block whose steps are all left out of the copy is
+    // left out with them.
+    for block in manifest.blocks() {
+        let kept = block.steps.iter().flatten().any(|inner| {
+            root.as_ref()
+                .is_none_or(|r| !r.removed_steps.contains(&inner.name))
+        });
+        let Some(a) = graph.steps.get(&block.name).filter(|_| kept) else {
+            continue;
+        };
+        let kind = |name: &String| a.declared_kind.get(name).copied();
+        refuse_remote(
+            &reach,
+            &format!("block '{}'", block.name),
+            "a fixture cannot stand in for a block's list or condition",
+            a.reads.iter().map(|r| (declared_case(a, r), kind(r))),
+            a.produces.iter().map(|p| (declared_case(a, p), kind(p))),
+        )?;
     }
 
     // Hooks are not in the graph, so a `sql:` hook's file is read here the same way.
@@ -693,8 +737,10 @@ pub(super) fn inspect_protocol(
         let Some(path) = hook.as_ref().and_then(|h| h.sql.as_deref()) else {
             continue;
         };
+        let full = crate::protocol_files::checked_sql_path(dir, path)
+            .map_err(|e| format!("hook '{slot}': {e}"))?;
         // A file that cannot be read is the run's to report, not the plan's.
-        let Ok(sql) = std::fs::read_to_string(dir.join(path)) else {
+        let Ok(sql) = std::fs::read_to_string(&full) else {
             continue;
         };
         let assets = read_unfixturable_sql(manifest, catalog, &sql).merged();
@@ -706,6 +752,12 @@ pub(super) fn inspect_protocol(
             with_kinds(&assets, assets.inputs.iter()),
             with_kinds(&assets, assets.outputs.iter()),
         )?;
+        if assets.has_unresolved_file_write {
+            return Err(format!(
+                "{who} writes a file whose destination cannot be determined statically, \
+                 so a test cannot guarantee it stays inside the Protocol's folder"
+            ));
+        }
         for path in assets
             .outputs
             .iter()
@@ -951,9 +1003,8 @@ impl<'a> Reach<'a> {
 fn qualified_target(dir: &Path, step: &Step, table: &str) -> Option<Vec<String>> {
     use sqlparser::ast::Statement;
     use sqlparser::dialect::DuckDbDialect;
-    use sqlparser::parser::Parser;
     let sql = std::fs::read_to_string(dir.join(step.sql.as_deref()?)).ok()?;
-    let statements = Parser::parse_sql(&DuckDbDialect {}, &sql).ok()?;
+    let statements = crate::introspect::parse_sql_guarded(&DuckDbDialect {}, &sql).ok()?;
     statements.iter().find_map(|statement| {
         let Statement::CreateTable(create) = statement else {
             return None;
@@ -1158,6 +1209,7 @@ mod tests {
             "http_fetch",
             "lake_descriptor",
             "opendal_fetch",
+            "opendal_list",
             "reconcile",
         ];
         let mut ingress = ingress;
@@ -1207,6 +1259,79 @@ mod tests {
         assert!(err.contains("step 'fetch'"), "{err}");
         assert!(err.contains("fetches data"), "{err}");
         assert!(err.contains("http_fetch"), "{err}");
+    }
+
+    #[test]
+    fn a_wait_for_an_address_refuses_the_test() {
+        let err = plan(
+            "  - name: w\n    wait:\n      for: { url: \"https://example.com/ready\" }\n      at_most_sec: 60\n",
+            &[],
+            &test_with(&[], &[]),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("step 'w' waits for https://example.com/ready, which a test cannot reach"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_condition_reading_a_url_refuses_the_test() {
+        let err = plan(
+            "  - name: gate\n    only_if: \"SELECT count(*) > 0 FROM read_csv('https://x.org/a.csv')\"\n    steps:\n      - name: s\n        command: \"true\"\n",
+            &[],
+            &test_with(&[], &[]),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("block 'gate' reads https://x.org/a.csv"),
+            "{err}"
+        );
+        assert!(err.contains("a test cannot reach"), "{err}");
+    }
+
+    #[test]
+    fn a_list_over_a_table_on_a_remote_connection_refuses_the_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: t\nconnections:\n  app_db:\n    type: postgres\n    host: db.internal\nsteps:\n  - name: b\n    for_each: { table: app_db.public.orders, key: id }\n    steps:\n      - name: s\n        command: \"true\"\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let err = plan_test(&manifest, &graph, dir.path(), &test_with(&[], &[]))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            err.contains("block 'b' reads app_db.public.orders on connection 'app_db'"),
+            "{err}"
+        );
+        assert!(err.contains("a test cannot reach"), "{err}");
+
+        // A wait's query on that connection is refused too, and told nothing stands in for it.
+        let waits = Manifest::from_yaml_str(
+            "name: t\nconnections:\n  app_db:\n    type: postgres\n    host: db.internal\nsteps:\n  - name: w\n    wait:\n      for:\n        query: \"SELECT count(*) > 0 FROM app_db.public.orders\"\n      at_most_sec: 60\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&waits, dir.path());
+        let err = plan_test(&waits, &graph, dir.path(), &test_with(&[], &[]))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            err.contains("step 'w' reads app_db.public.orders on connection 'app_db'"),
+            "{err}"
+        );
+        assert!(
+            err.ends_with("a fixture cannot stand in for a wait"),
+            "{err}"
+        );
+
+        // A list over a table of the Protocol's own is not the network.
+        let local = Manifest::from_yaml_str(
+            "name: t\nsteps:\n  - name: b\n    for_each: { table: listed, key: id }\n    steps:\n      - name: s\n        command: \"true\"\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&local, dir.path());
+        plan_test(&local, &graph, dir.path(), &test_with(&[], &[])).expect("a local list");
     }
 
     #[test]
@@ -1291,7 +1416,12 @@ mod tests {
         .unwrap();
         let test = test_with(&[], &[("t", "DELETE FROM t WHERE k::text ~ '^1';")]);
         let planned = test_reading::with(
-            |_| panic!("a step of another engine must not be read by DuckDB"),
+            |sql| {
+                panic!(
+                    "a step of another engine must not be read by DuckDB: {sql:?}\n{}",
+                    std::backtrace::Backtrace::force_capture()
+                )
+            },
             || {
                 let graph = AssetGraph::build(&manifest, dir.path());
                 plan_test(&manifest, &graph, dir.path(), &test)
@@ -1337,8 +1467,10 @@ mod tests {
 
     #[test]
     fn a_fixture_or_a_kept_step_writing_outside_the_folder_is_refused() {
-        let steps = FETCH.replace("build/raw/a.csv", "./raw/../../raw/a.csv");
-        let err = plan(&steps, &[], &test_with(&[("fetch", "a.csv")], &[])).unwrap_err();
+        // A fetch refuses such a path when the manifest is read; a command's `produces:` does not.
+        let steps =
+            "  - name: fetch\n    command: \"true\"\n    produces: [./raw/../../raw/a.csv]\n";
+        let err = plan(steps, &[], &test_with(&[("fetch", "a.csv")], &[])).unwrap_err();
         assert_eq!(
             err,
             "fixture 'fetch' lands at ./raw/../../raw/a.csv, outside the Protocol's folder; a \
@@ -2712,5 +2844,80 @@ steps:
         );
         assert!(plan.placements[0].table_schema.is_empty());
         assert_eq!(plan.placements[0].dest, ".arc-test/fixtures/orders.v2.csv");
+    }
+
+    #[test]
+    fn plan_refuses_unresolved_file_writes_in_break_and_hook_and_escaping_hook_paths() {
+        let break_yaml = "\
+name: t
+steps:
+  - name: fetch
+    op: http_fetch@1
+    with:
+      url: https://example.org/a.csv
+      out: data/a.csv
+  - name: load
+    sql: load.sql
+";
+        let load_sql = "CREATE TABLE orders AS SELECT * FROM read_csv('data/a.csv');\n";
+
+        let break_err = plan_manifest(
+            break_yaml,
+            &[("load.sql", load_sql)],
+            &test_with(
+                &[("fetch", "t.csv")],
+                &[("fetch", "COPY orders TO PROGRAM 'cat';")],
+            ),
+        )
+        .expect_err("break with unresolved file write must be refused");
+        assert!(
+            break_err.contains("the break of fetch") && break_err.contains("statically"),
+            "{break_err}"
+        );
+
+        let hook_write_yaml = "\
+name: t
+hooks:
+  on_success:
+    name: after
+    sql: hooks/after.sql
+steps:
+  - name: load
+    sql: load.sql
+";
+        let hook_write_err = plan_manifest(
+            hook_write_yaml,
+            &[
+                ("load.sql", load_sql),
+                ("hooks/after.sql", "COPY orders TO PROGRAM 'cat';\n"),
+            ],
+            &test_with(&[], &[]),
+        )
+        .expect_err("hook with unresolved file write must be refused");
+        assert!(
+            hook_write_err.contains("hook 'on_success'") && hook_write_err.contains("statically"),
+            "{hook_write_err}"
+        );
+
+        let hook_escape_yaml = "\
+name: t
+hooks:
+  on_init:
+    name: init
+    sql: ../outside.sql
+steps:
+  - name: load
+    sql: load.sql
+";
+        let hook_escape_err = plan_manifest(
+            hook_escape_yaml,
+            &[("load.sql", load_sql)],
+            &test_with(&[], &[]),
+        )
+        .expect_err("hook with escaping SQL path must be refused");
+        assert!(
+            hook_escape_err.contains("hook 'on_init'") && hook_escape_err.contains("outside"),
+            "{hook_escape_err}"
+        );
     }
 }

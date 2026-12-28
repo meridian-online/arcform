@@ -6,7 +6,7 @@
 //! runners have no network to autoload the extensions those functions need — but
 //! lineage recording is a static property of the parsed SQL, independent of whether
 //! DuckDB could run it, and the run contract is written either way (see
-//! `src/introspect.rs`'s own unit tests for the in-process version of these same
+//! `src/introspect/tests.rs`'s own unit tests for the in-process version of these same
 //! claims). Every assertion here is about the printed asset graph and the recorded
 //! contract, never about a query's result.
 

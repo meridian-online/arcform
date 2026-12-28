@@ -39,6 +39,8 @@
 mod asset;
 mod asset_kind;
 mod author;
+mod block;
+mod bound_dir;
 mod bridge;
 mod chart_check;
 mod chart_render;
@@ -47,6 +49,7 @@ mod check;
 mod cli;
 mod connection;
 mod contract;
+mod database;
 mod duckdb_lineage;
 mod duckdb_tokens;
 mod edit;
@@ -64,6 +67,7 @@ mod local_assets;
 mod manifest;
 #[cfg(feature = "mcp")]
 mod mcp;
+mod new_file;
 mod notify;
 #[cfg(feature = "http-fetch")]
 mod object;
@@ -85,8 +89,11 @@ mod report_resolve;
 mod runner;
 mod scratch_duckdb;
 mod secrets;
+#[cfg(feature = "opendal")]
+mod sftp;
 mod shell;
 mod skills;
+mod sql_tree;
 mod state;
 #[cfg(feature = "cli")]
 mod step_describe;

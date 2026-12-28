@@ -248,7 +248,12 @@ class RestFetchE2E(unittest.TestCase):
         Path(str(self.out) + ".part").write_bytes(b"stale\n")
         api = self.three_pages(fail_page=1)
         r = self.run_op(self.source(api))
-        self.assertFailed(r, "500")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        lines = r.stderr.strip().splitlines()
+        self.assertEqual(len(lines), 2, r.stderr)
+        self.assertIn("500", lines[0])
+        self.assertEqual(lines[1], "arc-source-status: 500")
+        self.assertFalse(Path(str(self.out) + ".part").exists())
         self.assertEqual(self.out.read_bytes(), b'{"earlier":"run"}\n')
         self.assertEqual(len(api.requests), 2, "RUNTIME__REQUEST_MAX_ATTEMPTS=1 reached the session")
 
@@ -488,6 +493,19 @@ class RestFetchE2E(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(origin_headers[0].get("x-api-key"), "secret-redirect-key")
         self.assertNotIn("x-api-key", target.headers_seen[0])
+
+    def test_a_refusal_by_the_token_endpoint_is_not_the_apis_status(self) -> None:
+        api = self.three_pages()
+        auth_file = self.dir / "oauth2_missing.json"
+        auth_file.write_text(json.dumps({
+            "type": "oauth2_client_credentials",
+            "access_token_url": api.base + "/no/such/token",
+            "client_id": "cid",
+            "client_secret": "csec",
+        }))
+        r = self.run_op(self.source(api), "--auth-file", str(auth_file))
+        self.assertFailed(r, "404")
+        self.assertEqual(api.requests, [])
 
     def test_oauth2_token_endpoint_redirect_is_refused_without_forwarding_secret(self) -> None:
         api = self.start(Api([RECORDS[:2]]))

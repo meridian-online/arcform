@@ -11,13 +11,15 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_yaml::Value;
 
-use super::{OpAssets, OpContext, Operator, OutputMode};
+use super::packaged_script::{
+    materialize_frozen_script, path_in, refuse_file_writes_outside, refuse_label_and_features,
+    refuse_protected_writes, refuse_unsafe_writes, uv_run_args, write_resolves_outside,
+};
+use super::process::{OutputMode, run_process};
+use super::{OpAssets, OpContext, Operator};
 use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
-use crate::manifest::{
-    normalize_declared_path, normalized_paths_overlap, validate_relative_output_paths,
-};
 
 const NAME: &str = "mlp_train";
 
@@ -94,7 +96,7 @@ impl MlpTrainConfig {
                 ));
             }
         }
-        super::refuse_label_and_features(NAME, &cfg.label, cfg.features.as_deref())?;
+        refuse_label_and_features(NAME, &cfg.label, cfg.features.as_deref())?;
         match cfg.hidden_layers.as_deref() {
             Some([]) => {
                 return refuse(
@@ -146,22 +148,9 @@ impl MlpTrainConfig {
         }
         // The model directory is replaced whole on every run, so it stays inside the
         // Protocol's folder and clear of what the step reads.
-        let written: Vec<String> = std::iter::once(&cfg.model)
-            .chain(&cfg.out)
-            .cloned()
-            .collect();
-        validate_relative_output_paths(&written, "mlp_train: with")?;
-        for read in std::iter::once(&cfg.train).chain(&cfg.score) {
-            let read_at = normalize_declared_path(read);
-            if let Some(over) = written
-                .iter()
-                .find(|w| normalized_paths_overlap(&read_at, &normalize_declared_path(w)))
-            {
-                return refuse(format!(
-                    "{over:?} is written over {read:?}, which the step reads"
-                ));
-            }
-        }
+        let writes: Vec<&String> = std::iter::once(&cfg.model).chain(&cfg.out).collect();
+        let reads: Vec<&String> = std::iter::once(&cfg.train).chain(&cfg.score).collect();
+        refuse_unsafe_writes(NAME, &reads, &writes)?;
         Ok(cfg)
     }
 }
@@ -191,32 +180,23 @@ impl Operator for MlpTrain {
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = MlpTrainConfig::parse(with)?;
-        // A symbolic link inside the folder could still carry a write out of it. The
-        // script renames its file over a link at `out` itself, but refuses one at `model`.
-        let model = ctx.dir.join(normalize_declared_path(&cfg.model));
-        let mut inside = vec![(
-            "model",
-            &cfg.model,
-            crate::protocol_files::resolves_inside(ctx.dir, &model)?,
-        )];
-        if let Some(out) = &cfg.out {
-            let at = ctx.dir.join(normalize_declared_path(out));
-            inside.push((
-                "out",
-                out,
-                crate::protocol_files::resolves_inside_for_replace(ctx.dir, &at)?,
-            ));
-        }
-        if let Some((key, path, _)) = inside.into_iter().find(|(_, _, inside)| !inside) {
-            return Err(super::write_leaves_protocol(NAME, key, path));
-        }
-        super::run_process(
-            "uv",
-            &invocation(&cfg, ctx.dir)?,
-            ctx,
-            OutputMode::Inherit,
-            NAME,
-        )
+        refuse_writes_outside(&cfg, ctx.dir)?;
+        let args = invocation(&cfg, ctx.dir)?;
+        run_process("uv", &args, ctx, OutputMode::Inherit, NAME)
+    }
+}
+
+/// Refuse a `model` or `out` that a symbolic link carries out of the Protocol's folder, or
+/// that is a spec or a version log, before anything is created. The script renames its
+/// file over a link at `out` itself, but refuses one at `model`.
+fn refuse_writes_outside(cfg: &MlpTrainConfig, dir: &Path) -> Result<()> {
+    if !crate::protocol_files::resolves_inside(dir, Path::new(&path_in(dir, &cfg.model)))? {
+        return Err(write_resolves_outside(NAME, "model", &cfg.model));
+    }
+    refuse_protected_writes(NAME, &[("model", &cfg.model)], dir)?;
+    match &cfg.out {
+        Some(out) => refuse_file_writes_outside(NAME, &[("out", out)], dir),
+        None => Ok(()),
     }
 }
 
@@ -225,8 +205,8 @@ impl Operator for MlpTrain {
 /// applied. A value goes in one argument with its flag, so a column named `-x` is not
 /// read as an option.
 pub(super) fn invocation(cfg: &MlpTrainConfig, dir: &Path) -> Result<Vec<String>> {
-    let script = super::materialize_frozen_script(NAME, "1.0.0", SCRIPT)?;
-    let at = |p: &String| dir.join(normalize_declared_path(p)).display().to_string();
+    let script = materialize_frozen_script(NAME, "1.0.0", SCRIPT)?;
+    let at = |p: &String| path_in(dir, p);
     let mut extra = Vec::new();
     let mut option = |flag: &str, value: Option<String>| {
         extra.extend(value.map(|value| format!("{flag}={value}")));
@@ -252,7 +232,7 @@ pub(super) fn invocation(cfg: &MlpTrainConfig, dir: &Path) -> Result<Vec<String>
     option("--score", cfg.score.as_ref().map(at));
     option("--out", cfg.out.as_ref().map(at));
     option("--prediction-column", cfg.prediction_column.clone());
-    Ok(super::uv_run_args(&script.to_string_lossy(), &extra))
+    Ok(uv_run_args(&script.to_string_lossy(), &extra))
 }
 
 #[cfg(test)]

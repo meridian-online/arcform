@@ -1,0 +1,1685 @@
+//! Look inside a database other than a Protocol's own: list its tables, describe one,
+//! and write a sample of one to Parquet with the parent rows its keys name. The verbs of
+//! `arc database`.
+//!
+//! One interface, [`Remote`], sits over every kind of database, so a caller does not
+//! know which route reaches it. PostgreSQL, MySQL, SQLite and DuckDB files are attached
+//! to a DuckDB that lives in memory inside arc's own process ([`Attached`]), under the
+//! connection's name and always `READ_ONLY`, whatever the connection's `read_only:` says.
+//! Nothing here writes to the database it reads.
+//!
+//! Each request runs under a time limit ([`Limits::seconds`], ten seconds unless the
+//! caller asks for another). A server is told the limit itself, so that a statement
+//! which runs over is stopped there: PostgreSQL as its `statement_timeout`, MySQL as a
+//! `MAX_EXECUTION_TIME` hint on every query arc writes (the MySQL extension's own
+//! catalogue reads carry none). DuckDB is interrupted at the limit too,
+//! which is all that stops a read of a SQLite or DuckDB file. A message from the database is scrubbed of every
+//! credential the connection was given before it leaves this module.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use crate::connection::{Connection, ConnectionType, PostgresSession};
+use crate::secrets::SecretResolver;
+
+mod catalog;
+mod sample;
+pub(crate) mod serve;
+pub(crate) mod types;
+
+pub(crate) use catalog::{Destination, resolved_name};
+pub(crate) use types::{
+    DatabaseError, DatabaseErrorCode, Limit, Limits, QueryIn, Sample, SampleFile, TableDescription,
+    TableEntry, TableKind, TableRef,
+};
+
+/// A database arc can look inside.
+pub(crate) trait Remote {
+    /// Every table and view, with its column names and, where the database keeps them,
+    /// its row count and size.
+    fn tables(&self) -> Result<Vec<TableEntry>, DatabaseError>;
+
+    /// One table's columns, keys in both directions, triggers and kept statistics.
+    fn describe(&self, table: &TableRef) -> Result<TableDescription, DatabaseError>;
+
+    /// Write up to `limits.rows` rows of `table` to a Parquet file in `into`, then the
+    /// rows of each parent table that the sample's keys name. A declared foreign key is
+    /// always followed. A table in `also` is followed too where a column of `table` is
+    /// named as its key is.
+    fn sample(
+        &self,
+        table: &TableRef,
+        also: &[TableRef],
+        into: &Path,
+        limits: &Limits,
+    ) -> Result<Sample, DatabaseError>;
+
+    /// Run one read-only `SELECT` query in the database's own SQL, writing up to
+    /// `limits.rows` rows to a Parquet file in `into`.
+    fn query(&self, sql: &str, into: &Path, limits: &Limits) -> Result<Sample, DatabaseError>;
+
+    /// Estimate the bytes a read-only `SELECT` query would read, where the database
+    /// reports one (such as BigQuery's dry run); `None` where it does not.
+    fn estimate(&self, sql: &str) -> Result<Option<u64>, DatabaseError>;
+}
+
+/// The name a connection handed to arc with no Protocol is attached under.
+pub(crate) const STANDALONE_NAME: &str = "db";
+
+/// The longest a PostgreSQL connection waits to connect, in seconds, when the connection
+/// sets no `connect_timeout`: the limit a request runs under unless it asks another.
+const CONNECT_TIMEOUT: u64 = 10;
+
+/// How far past the time a request has left a PostgreSQL server's own limit may stand
+/// before the connection is attached again with a shorter one.
+const TIMEOUT_SLACK_MS: u64 = 1_000;
+
+/// The DuckDB settings a type's extension is given once it is loaded, so that values
+/// reach a sample as the server holds them. MySQL's would otherwise read a `TINYINT(1)`
+/// or `BIT(1)` column as true or false, which loses every value but 0 and 1 and gives
+/// a key the server matches to the wrong rows.
+fn read_as_held(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Mysql => "SET mysql_tinyint1_as_boolean = false; SET mysql_bit1_as_boolean = false;",
+        _ => "",
+    }
+}
+
+/// The settings a step that writes to `connection` gives its extension. MySQL's
+/// `TINYINT(1)` is held as the number it is, as in [`read_as_held`], so a value sent and
+/// a key compared reach the server whole. Its `BIT(1)` stays true or false: read as held
+/// it is a blob, which neither a number nor a boolean can be written to, and it holds
+/// nothing but 0 and 1 to lose.
+pub(crate) fn settings_before_write(connection: &Connection) -> &'static str {
+    match connection.r#type {
+        ConnectionType::Mysql => "SET mysql_tinyint1_as_boolean = false;",
+        _ => "",
+    }
+}
+
+/// The environment variable a type's client takes its port from when the connection
+/// names none.
+fn ambient_port(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Postgres => "PGPORT",
+        _ => "MYSQL_TCP_PORT",
+    }
+}
+
+/// The port the client will connect to: the connection's own, else the one `set` in the
+/// client's environment variable, else the type's usual one. None when the variable
+/// holds no port, which is left to the client to report.
+fn port_tried(kind: Kind, own: Option<u16>, set: Option<&str>) -> Option<u16> {
+    match (own, set) {
+        (Some(port), _) => Some(port),
+        (None, Some(set)) => set.trim().parse().ok(),
+        (None, None) => Some(match kind {
+            Kind::Postgres => 5432,
+            _ => 3306,
+        }),
+    }
+}
+
+/// Check that something answers at a PostgreSQL or MySQL connection's address within
+/// `seconds`, so that a host which drops every packet is given up on then and not when
+/// the operating system gives up, which can be minutes. MySQL's client is given no
+/// limit of its own, and waits for the server to speak first, so a MySQL address must
+/// also send the first byte of its greeting within `seconds`: something that accepts a
+/// connection and says nothing is not a MySQL server. The host name is looked up within
+/// `seconds` too. A connection that names no host, as a file's does not, or a socket
+/// file, is not checked, whatever host the client's environment would give it, and nor
+/// is MySQL's `localhost`, which its client reaches
+/// through a socket file. The port tried is the one the client will use, which without a
+/// `port:` is `PGPORT` or `MYSQL_TCP_PORT` where arc's own environment sets it.
+fn answers(kind: Kind, connection: &Connection, seconds: u64) -> Result<(), DatabaseError> {
+    // A limit of no seconds still gets a second to try in.
+    let deadline = Instant::now() + Duration::from_secs(seconds.max(1));
+    answers_until(kind, connection, deadline)
+}
+
+/// Same as [`answers`], bounded by an explicit `deadline`.
+fn answers_until(
+    kind: Kind,
+    connection: &Connection,
+    deadline: Instant,
+) -> Result<(), DatabaseError> {
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let Some(host) = connection.host.as_deref().filter(|h| !h.starts_with('/')) else {
+        return Ok(());
+    };
+    // A list of hosts is libpq's to try in turn, and MySQL's client reaches `localhost`
+    // through its socket file, which a TCP connect says nothing about.
+    if host.contains(',') || (kind == Kind::Mysql && host == "localhost") {
+        return Ok(());
+    }
+    let set = std::env::var(ambient_port(kind)).ok();
+    let Some(port) = port_tried(kind, connection.port, set.as_deref()) else {
+        return Ok(());
+    };
+    let unreachable = |why: &str| {
+        DatabaseError::new(
+            DatabaseErrorCode::Unreachable,
+            format!("nothing answered at {host}:{port}: {why}"),
+        )
+    };
+    // A lookup has no limit of its own, so it is waited for on another thread.
+    let (found, lookup) = mpsc::channel();
+    let name = (host.to_string(), port);
+    std::thread::spawn(move || {
+        let _ = found.send(
+            name.to_socket_addrs()
+                .map(|found| found.collect::<Vec<_>>()),
+        );
+    });
+    let left = deadline.saturating_duration_since(Instant::now());
+    let addresses = match lookup.recv_timeout(left) {
+        Ok(Ok(addresses)) => addresses,
+        Ok(Err(e)) => return Err(unreachable(&e.to_string())),
+        Err(_) => return Err(unreachable("its name was not found in time")),
+    };
+    let mut last = None;
+    for address in addresses {
+        // With no time left this fails at once, as it should.
+        let left = deadline.saturating_duration_since(Instant::now());
+        let answered = TcpStream::connect_timeout(&address, left)
+            .map_err(|e| e.to_string())
+            .and_then(|stream| match kind {
+                Kind::Mysql => greeted(&stream, deadline),
+                _ => Ok(()),
+            });
+        match answered {
+            Ok(()) => return Ok(()),
+            Err(why) => last = Some(why),
+        }
+    }
+    Err(match last {
+        Some(why) => unreachable(&why),
+        None => unreachable("the host name has no address"),
+    })
+}
+
+/// Wait until `deadline` for the first byte a server sends on `stream` unasked, as a
+/// MySQL server does. One that says nothing, or hangs up, sent no greeting.
+fn greeted(stream: &std::net::TcpStream, deadline: Instant) -> Result<(), String> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    // With no time left the limit cannot be set, which is no greeting either.
+    let said = stream
+        .set_read_timeout(Some(left))
+        .and_then(|()| stream.peek(&mut [0u8; 1]));
+    match said {
+        Ok(read) if read > 0 => Ok(()),
+        _ => Err("it sent no greeting".to_string()),
+    }
+}
+
+/// Open `connection`, named `name`, to look inside it. Its credentials are read from
+/// `secrets`, and a relative file path is read against `dir`.
+///
+/// A kind of database arc has no way into yet is refused. An extension DuckDB needs and
+/// does not hold is installed, unless arc is offline.
+///
+/// `seconds` is the time limit of the request that follows, which starts here: a server
+/// that does not answer is given up on within it, and the first request made of what
+/// this returns runs in what is left of it. Installing an extension is not held to it,
+/// nor is opening a DuckDB file at a web or object-store address, nor connecting to a
+/// PostgreSQL `host` that lists several hosts, each of which gets its own
+/// `connect_timeout`, nor connecting to a MySQL host named only by `MYSQL_HOST`.
+#[allow(dead_code)] // Trait-object factory retained for non-DuckDB Remote backends.
+pub(crate) fn open(
+    name: &str,
+    connection: &Connection,
+    secrets: &SecretResolver,
+    dir: &Path,
+    seconds: u64,
+) -> Result<Box<dyn Remote>, DatabaseError> {
+    open_attached(name, connection, secrets, dir, seconds, None)
+        .map(|attached| Box::new(attached) as Box<dyn Remote>)
+}
+
+/// Open `connection` as an [`Attached`] handle directly. `application_name`, when set,
+/// rides in a PostgreSQL connection string so a browsing session can cancel its running
+/// queries via `pg_cancel_backend`.
+pub(super) fn open_attached(
+    name: &str,
+    connection: &Connection,
+    secrets: &SecretResolver,
+    dir: &Path,
+    seconds: u64,
+    application_name: Option<String>,
+) -> Result<Attached, DatabaseError> {
+    open_attached_with(
+        name,
+        connection,
+        secrets.connection_env_map(),
+        dir,
+        seconds,
+        application_name,
+    )
+}
+
+/// Open `connection`, read-only, for a step that is about to write to it and first
+/// needs to know what is there. `env` is where its credentials are read from.
+pub(crate) fn open_before_write(
+    name: &str,
+    connection: &Connection,
+    env: &HashMap<String, String>,
+    dir: &Path,
+    seconds: u64,
+) -> Result<Attached, DatabaseError> {
+    open_attached_with(name, connection, env.clone(), dir, seconds, None)
+}
+
+fn open_attached_with(
+    name: &str,
+    connection: &Connection,
+    env: HashMap<String, String>,
+    dir: &Path,
+    seconds: u64,
+    application_name: Option<String>,
+) -> Result<Attached, DatabaseError> {
+    let kind = match connection.r#type {
+        ConnectionType::Postgres => Kind::Postgres,
+        ConnectionType::Mysql => Kind::Mysql,
+        ConnectionType::Sqlite => Kind::Sqlite,
+        ConnectionType::Duckdb => Kind::Duckdb,
+        other => {
+            return Err(DatabaseError::new(
+                DatabaseErrorCode::Refused,
+                format!("arc cannot browse a {} database", other.canonical_name()),
+            ));
+        }
+    };
+    crate::connection::validate_standalone(name, connection)
+        .map_err(|e| DatabaseError::new(DatabaseErrorCode::Refused, e.to_string()))?;
+    let mut connection = connection.clone();
+    if kind == Kind::Postgres {
+        connection
+            .options
+            .entry("connect_timeout".to_string())
+            .or_insert_with(|| seconds.clamp(1, CONNECT_TIMEOUT).to_string());
+    }
+    // Said before the address is tried: a credential that is not set is the same
+    // mistake whether or not the server is up.
+    if let Some((slot, variable)) = connection.credentials.iter().find(|(_, variable)| {
+        env.get(*variable)
+            .is_none_or(|value| value.trim().is_empty())
+    }) {
+        return Err(DatabaseError::new(
+            DatabaseErrorCode::SignIn,
+            format!(
+                "credentials.{slot} names {variable}, which is not set: arc looked in the \
+                 environment, what --secrets-stdin gave, and the Protocol's dotenv: files"
+            ),
+        ));
+    }
+    // A read-only attach of a file that is not there would be refused in DuckDB's words,
+    // or, for SQLite, could make the file.
+    if let Some(path) = connection.path.as_deref()
+        && connection.r#type.is_local_file(Some(path))
+    {
+        let file = dir.join(path);
+        if !file.is_file() {
+            return Err(DatabaseError::new(
+                DatabaseErrorCode::Unreachable,
+                format!("no database file at {}", file.display()),
+            ));
+        }
+    }
+    let config = duckdb::Config::default()
+        .with("autoinstall_known_extensions", "false")
+        .map_err(|e| failed(&e.to_string(), &[]))?;
+    let conn = crate::scratch_duckdb::open_in_memory_with_flags(config)
+        .map_err(|e| failed(&e.to_string(), &[]))?;
+    let attached = Attached {
+        conn,
+        alias: name.to_string(),
+        kind,
+        connection,
+        dir: dir.to_path_buf(),
+        env,
+        secrets: RefCell::new(Vec::new()),
+        attached: Cell::new(false),
+        statement_timeout_ms: Cell::new(seconds.max(1).saturating_mul(1_000)),
+        first_deadline: Cell::new(None),
+        application_name,
+        cancel: RefCell::new(None),
+    };
+    // The address is tried before anything is downloaded for it, and held to the
+    // request's time; the download that may follow takes as long as it takes and is no
+    // part of that time. A file names no host, so nothing is tried for one.
+    let trying = Instant::now();
+    answers(kind, &attached.connection, seconds)?;
+    let tried = trying.elapsed();
+    crate::inspect::install_for_one(
+        &attached.conn,
+        &attached.alias,
+        &attached.connection,
+        &attached.dir,
+        &attached.env,
+    )
+    .map_err(|reason| {
+        DatabaseError::new(
+            DatabaseErrorCode::Failed,
+            format!("arc could not open the database: {reason}"),
+        )
+    })?;
+    attached.first_deadline.set(Some(
+        Instant::now() + Duration::from_secs(seconds).saturating_sub(tried),
+    ));
+    attached.attach()?;
+    Ok(attached)
+}
+
+/// An opened one-shot target for `arc database`: the [`Attached`] connection plus the
+/// Protocol's own DuckDB file path, when opened via `--connection` and that file exists.
+pub(crate) struct OpenedTarget {
+    pub(crate) attached: Attached,
+    pub(crate) protocol_db: Option<PathBuf>,
+}
+
+/// Open the database an `arc database` command names: the connection `connection`
+/// declared by the Protocol in `dir`, or the one `connection_json` holds, which is the
+/// body of one `connections:` entry. `dir` is the current folder when it is not given.
+/// `secrets` is what `--secrets-stdin` read, which credentials are looked for in after
+/// the environment and before the Protocol's `dotenv:` files.
+pub(crate) fn open_target(
+    connection: Option<&str>,
+    connection_json: Option<&str>,
+    dir: Option<&Path>,
+    secrets: Option<crate::secrets::SecretInput>,
+    seconds: u64,
+) -> Result<OpenedTarget, DatabaseError> {
+    let refused = |message: String| DatabaseError::new(DatabaseErrorCode::Refused, message);
+    let dir = dir.unwrap_or(Path::new("."));
+    match (connection, connection_json) {
+        (Some(name), _) => {
+            let manifest =
+                crate::manifest::Manifest::load(dir).map_err(|e| refused(e.to_string()))?;
+            let Some(declared) = manifest.connections.get(name) else {
+                let known: Vec<&str> = manifest.connections.keys().map(String::as_str).collect();
+                return Err(refused(format!(
+                    "the Protocol in {} declares no connection '{name}'; it declares {}",
+                    dir.display(),
+                    if known.is_empty() {
+                        "none".to_string()
+                    } else {
+                        known.join(", ")
+                    }
+                )));
+            };
+            let dotenv = crate::runner::load_dotenv_files(dir, &manifest.dotenv);
+            let resolver = SecretResolver::new(secrets, dotenv);
+            let attached = open_attached(name, declared, &resolver, dir, seconds, None)?;
+            let protocol_db = crate::protocol_read::protocol_db_path(dir)
+                .ok()
+                .filter(|path| path.is_file());
+            Ok(OpenedTarget {
+                attached,
+                protocol_db,
+            })
+        }
+        (None, Some(json)) => {
+            // The parser's own message can quote a value, and a value put in the wrong
+            // place may be a secret, so only where it stopped is passed on.
+            let declared: Connection = serde_json::from_str(json).map_err(|e| {
+                refused(format!(
+                    "--connection-json is not the body of one connections: entry (column \
+                     {}): give type and its non-secret settings (host, port, database, \
+                     schema, path, options), and under credentials the name of the \
+                     environment variable that holds each secret",
+                    e.column()
+                ))
+            })?;
+            let resolver = SecretResolver::new(secrets, HashMap::new());
+            let attached =
+                open_attached(STANDALONE_NAME, &declared, &resolver, dir, seconds, None)?;
+            Ok(OpenedTarget {
+                attached,
+                protocol_db: None,
+            })
+        }
+        (None, None) => Err(refused(
+            "name the database with --connection or --connection-json".to_string(),
+        )),
+    }
+}
+
+/// The kinds of database [`Attached`] reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Postgres,
+    Mysql,
+    Sqlite,
+    Duckdb,
+}
+
+/// Everything a second short-lived connection needs to cancel a running PostgreSQL
+/// backend for one browsing session via `pg_cancel_backend`.
+#[derive(Clone)]
+pub(super) struct PgCancelInfo {
+    pub(super) connection: Connection,
+    pub(super) dir: PathBuf,
+    pub(super) env: HashMap<String, String>,
+    pub(super) application_name: String,
+}
+
+/// A database attached, read-only, to a DuckDB in memory under its connection's name.
+pub(crate) struct Attached {
+    conn: duckdb::Connection,
+    /// The name it is attached under.
+    alias: String,
+    kind: Kind,
+    connection: Connection,
+    dir: PathBuf,
+    /// Where the connection's credentials are read from when it is attached.
+    env: HashMap<String, String>,
+    /// Every credential DuckDB was handed, scrubbed from what it says back.
+    secrets: RefCell<Vec<String>>,
+    /// Whether the connection is currently attached in `self.conn` (cleared before a
+    /// PostgreSQL timeout re-attach so a failed re-attach does not leave `within`
+    /// believing the alias is still attached).
+    attached: Cell<bool>,
+    /// The statement timeout a PostgreSQL server was given when this was attached.
+    statement_timeout_ms: Cell<u64>,
+    /// When the request this was opened for must have finished by, until that request
+    /// takes it: its time began when the connection was opened.
+    first_deadline: Cell<Option<Instant>>,
+    /// Optional libpq `application_name` identifying this session's PostgreSQL backends.
+    application_name: Option<String>,
+    /// Cancellation flag for the currently running request, set by `serve`.
+    cancel: RefCell<Option<Arc<AtomicBool>>>,
+}
+
+/// When a request must have finished by, and whether a caller cancelled it.
+pub(super) struct Clock {
+    deadline: Instant,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+impl Clock {
+    fn with_cancel(seconds: u64, cancelled: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            deadline: Instant::now() + Duration::from_secs(seconds),
+            cancelled,
+        }
+    }
+
+    /// A clock that began before now.
+    fn until(deadline: Instant, cancelled: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            deadline,
+            cancelled,
+        }
+    }
+
+    /// Whether the caller cancelled this request.
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    /// The time left, or `None` once there is none.
+    pub(super) fn left(&self) -> Option<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
+    }
+}
+
+/// A row of a result, each value as text.
+pub(super) type Row = Vec<Option<String>>;
+
+impl Attached {
+    /// Attach the connection.
+    fn attach(&self) -> Result<(), DatabaseError> {
+        let timeout = (self.kind == Kind::Postgres).then(|| self.statement_timeout_ms.get());
+        match crate::inspect::attach_one_read_only(
+            &self.conn,
+            &self.alias,
+            &self.connection,
+            &self.dir,
+            &self.env,
+            PostgresSession {
+                statement_timeout_ms: timeout,
+                application_name: self.application_name.as_deref(),
+            },
+        ) {
+            Ok(secrets) => {
+                *self.secrets.borrow_mut() = secrets;
+                let settings = read_as_held(self.kind);
+                self.conn
+                    .execute_batch(settings)
+                    .map_err(|e| self.failure(&e.to_string()))?;
+                self.attached.set(true);
+                Ok(())
+            }
+            Err(reason) => Err(DatabaseError::new(
+                classify(&reason),
+                format!("arc could not open the database: {reason}"),
+            )),
+        }
+    }
+
+    /// A handle that interrupts any statement currently executing on this DuckDB connection.
+    pub(super) fn interrupt_handle(&self) -> Arc<duckdb::InterruptHandle> {
+        self.conn.interrupt_handle()
+    }
+
+    /// The PostgreSQL server cancel metadata for this handle, when it is a PostgreSQL
+    /// connection opened with an `application_name`.
+    pub(super) fn pg_cancel_info(&self) -> Option<PgCancelInfo> {
+        if self.kind != Kind::Postgres {
+            return None;
+        }
+        let application_name = self.application_name.clone()?;
+        Some(PgCancelInfo {
+            connection: self.connection.clone(),
+            dir: self.dir.clone(),
+            env: self.env.clone(),
+            application_name,
+        })
+    }
+
+    /// Clear the opening deadline so a long-lived browsing session gives each request its
+    /// own fresh time limit rather than consuming the opening connect budget.
+    pub(super) fn clear_first_deadline(&self) {
+        self.first_deadline.set(None);
+    }
+
+    /// Attach or clear the cancellation flag for the currently running request.
+    pub(super) fn set_cancel(&self, flag: Option<Arc<AtomicBool>>) {
+        *self.cancel.borrow_mut() = flag;
+    }
+
+    /// Whether this connection talks to a network server (so a dropped connection is
+    /// worth re-opening once).
+    pub(super) fn is_network(&self) -> bool {
+        matches!(self.kind, Kind::Postgres | Kind::Mysql)
+    }
+
+    /// The clock a request of `seconds` runs on: the one that began when the connection
+    /// was opened, for the first request, and one that begins now for each after it.
+    pub(super) fn clock(&self, seconds: u64) -> Clock {
+        let cancelled = self.cancel.borrow().clone();
+        match self.first_deadline.take() {
+            Some(deadline) => Clock::until(deadline, cancelled),
+            None => Clock::with_cancel(seconds, cancelled),
+        }
+    }
+
+    /// Have a PostgreSQL server stop a statement by the time `clock` runs out, by
+    /// attaching it again where the limit it was attached under is not the time left,
+    /// give or take [`TIMEOUT_SLACK_MS`]. The limit rides in the connection string, so it
+    /// cannot be changed on a connection that is open, and it is the server's limit
+    /// for each statement: without this, one that starts late in a request could run
+    /// on in the server for the whole limit again.
+    pub(super) fn within(&self, clock: &Clock) -> Result<(), DatabaseError> {
+        if clock.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        if self.kind != Kind::Postgres {
+            return Ok(());
+        }
+        let Some(left) = clock.left() else {
+            return Err(time_limit());
+        };
+        let wanted = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1);
+        let held = self.statement_timeout_ms.get();
+        if self.attached.get() && held >= wanted && held - wanted <= TIMEOUT_SLACK_MS {
+            return Ok(());
+        }
+        self.attached.set(false);
+        self.conn
+            .execute_batch(&format!(
+                "DETACH IF EXISTS {}; DROP SECRET IF EXISTS {};",
+                ident(&self.alias),
+                ident(&format!("__arc_conn_{}", self.alias))
+            ))
+            .map_err(|e| map_cancel(clock, self.failure(&e.to_string())))?;
+        self.statement_timeout_ms.set(wanted);
+        self.attach().map_err(|e| map_cancel(clock, e))
+    }
+
+    /// Run `work` on the connection, interrupting DuckDB when `clock` runs out. A
+    /// cancelled request returns `cancelled`; an error DuckDB gives after the timeout
+    /// interrupt, or that says the database stopped the statement for running too long,
+    /// is `time_limit`; any other is scrubbed and classified.
+    pub(super) fn guarded<T>(
+        &self,
+        clock: &Clock,
+        work: impl FnOnce(&duckdb::Connection) -> duckdb::Result<T>,
+    ) -> Result<T, DatabaseError> {
+        if clock.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        let Some(left) = clock.left() else {
+            return Err(time_limit());
+        };
+        let handle = self.conn.interrupt_handle();
+        let fired = Arc::new(AtomicBool::new(false));
+        let (done, wait) = mpsc::channel::<()>();
+        let watcher = {
+            let fired = Arc::clone(&fired);
+            std::thread::spawn(move || {
+                if wait.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    fired.store(true, Ordering::SeqCst);
+                    handle.interrupt();
+                }
+            })
+        };
+        // DuckDB plans a nested query by recursion, on the stack it is called on.
+        let result = crate::sql_tree::on_deep_stack(|| work(&self.conn));
+        // Dropping the sender wakes the watcher, which is joined so that no interrupt
+        // can land on the statement after this one.
+        drop(done);
+        let _ = watcher.join();
+        result.map_err(|e| {
+            let message = e.to_string();
+            if clock.is_cancelled() {
+                cancelled_error()
+            } else if fired.load(Ordering::SeqCst) || says_timed_out(&message) {
+                time_limit()
+            } else {
+                self.failure(&message)
+            }
+        })
+    }
+
+    /// The rows of the DuckDB query `sql`, each value cast to text.
+    pub(super) fn local_rows(&self, clock: &Clock, sql: &str) -> Result<Vec<Row>, DatabaseError> {
+        let sql = format!("SELECT COLUMNS(*)::VARCHAR FROM ({sql})");
+        self.guarded(clock, |conn| {
+            let mut statement = conn.prepare(&sql)?;
+            let mut rows = statement.query([])?;
+            let width = rows.as_ref().map_or(0, |s| s.column_count());
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(
+                    (0..width)
+                        .map(|i| row.get::<_, Option<String>>(i))
+                        .collect::<duckdb::Result<Row>>()?,
+                );
+            }
+            Ok(out)
+        })
+    }
+
+    /// The rows of `sql`, written in the database's own SQL and run there: through the
+    /// extension's query function for PostgreSQL, MySQL and SQLite. A DuckDB file has no
+    /// SQL of its own, so this is not called for one.
+    pub(super) fn remote_rows(&self, clock: &Clock, sql: &str) -> Result<Vec<Row>, DatabaseError> {
+        let sql = self.stoppable(clock, sql);
+        self.local_rows(clock, &format!("SELECT * FROM {}", self.remote_call(&sql)))
+    }
+
+    /// `sql`, a `SELECT` in the database's own SQL, with MySQL's hint that has the
+    /// server stop it when `clock` runs out. MySQL takes its limit a statement at a
+    /// time; the other kinds are stopped another way, and their SQL is left as it is.
+    pub(super) fn stoppable(&self, clock: &Clock, sql: &str) -> String {
+        match sql.strip_prefix("SELECT ") {
+            Some(rest) if self.kind == Kind::Mysql => {
+                let left = clock.left().map_or(1, |left| left.as_millis().max(1));
+                format!("SELECT /*+ MAX_EXECUTION_TIME({left}) */ {rest}")
+            }
+            _ => sql.to_string(),
+        }
+    }
+
+    /// The table function call that runs `sql` in the database. A DuckDB file has no
+    /// such function, and is never asked this way: DuckDB reads it as its own.
+    pub(super) fn remote_call(&self, sql: &str) -> String {
+        let function = match self.kind {
+            Kind::Postgres => "postgres_query",
+            Kind::Mysql => "mysql_query",
+            Kind::Sqlite | Kind::Duckdb => "sqlite_query",
+        };
+        format!("{function}({}, {})", literal(&self.alias), literal(sql))
+    }
+
+    /// `schema.name` under the attached catalogue, as DuckDB SQL names it.
+    pub(super) fn local_name(&self, schema: &str, name: &str) -> String {
+        format!("{}.{}.{}", ident(&self.alias), ident(schema), ident(name))
+    }
+
+    /// A failure in DuckDB's or the database's words, scrubbed and classified.
+    pub(super) fn failure(&self, message: &str) -> DatabaseError {
+        failed(message, &self.secrets.borrow())
+    }
+
+    /// Validate that `sql` is a single read-only `SELECT` in this database's dialect.
+    fn validate_database_select(&self, sql: &str) -> Result<String, DatabaseError> {
+        match self.kind {
+            Kind::Sqlite | Kind::Duckdb => {
+                crate::inspect::gate_single_select(&self.conn, sql, true).map_err(|e| {
+                    DatabaseError::new(
+                        DatabaseErrorCode::Refused,
+                        crate::engine::scrub_secrets(e.to_string().trim(), &self.secrets.borrow()),
+                    )
+                })
+            }
+            Kind::Postgres | Kind::Mysql => {
+                crate::connection::extract_single_select(sql, self.connection.r#type)
+                    .map_err(|reason| DatabaseError::new(DatabaseErrorCode::Refused, reason))
+            }
+        }
+    }
+
+    /// Run one read-only DuckDB `SELECT` over this attached connection and, when given,
+    /// the Protocol's own DuckDB file (attached read-only for this request and detached
+    /// straight after so another process can open it immediately).
+    pub(crate) fn query_duckdb(
+        &self,
+        sql: &str,
+        protocol: Option<&Path>,
+        into: &Path,
+        limits: &Limits,
+    ) -> Result<Sample, DatabaseError> {
+        let clock = self.clock(limits.seconds);
+        let stmt = crate::inspect::gate_single_select(&self.conn, sql, true).map_err(|e| {
+            map_cancel(
+                &clock,
+                DatabaseError::new(
+                    DatabaseErrorCode::Refused,
+                    crate::engine::scrub_secrets(e.to_string().trim(), &self.secrets.borrow()),
+                ),
+            )
+        })?;
+        let _proto_guard = match protocol {
+            Some(path) => Some(
+                ProtocolAttachGuard::attach(&self.conn, path, &self.secrets.borrow())
+                    .map_err(|e| map_cancel(&clock, e))?,
+            ),
+            None => None,
+        };
+        let into = sample::prepare(into)?;
+        let path = into.join("query.parquet");
+        let rows_limit = limits.rows.max(1);
+        let result = self.within(&clock).and_then(|()| {
+            self.copy(
+                &clock,
+                &format!("SELECT * FROM ({stmt}) AS __arc_q LIMIT {rows_limit}"),
+                &path,
+            )
+        });
+        match result {
+            Ok(rows) => Ok(Sample {
+                files: vec![SampleFile {
+                    table: "query".to_string(),
+                    path,
+                    rows,
+                    parents_of: None,
+                    columns: Vec::new(),
+                    references: Vec::new(),
+                }],
+                method: "duckdb".to_string(),
+                stopped_by: None,
+            }),
+            Err(e) if e.code == DatabaseErrorCode::TimeLimit => Ok(Sample {
+                files: Vec::new(),
+                method: "duckdb".to_string(),
+                stopped_by: Some(Limit::Time),
+            }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Attaches a Protocol's own DuckDB file read-only as `__arc_protocol` and switches the
+/// session to it so bare table names resolve against the Protocol's tables. On drop,
+/// switches back to `memory` and detaches `__arc_protocol`, releasing the file lock.
+struct ProtocolAttachGuard<'a> {
+    conn: &'a duckdb::Connection,
+}
+
+impl<'a> ProtocolAttachGuard<'a> {
+    fn attach(
+        conn: &'a duckdb::Connection,
+        path: &Path,
+        secrets: &[String],
+    ) -> Result<Self, DatabaseError> {
+        if !path.is_file() {
+            return Err(DatabaseError::new(
+                DatabaseErrorCode::Unreachable,
+                format!("no protocol database file at {}", path.display()),
+            ));
+        }
+        let path_str = sample::path_text(path)?;
+        conn.execute_batch(&format!(
+            "ATTACH {} AS __arc_protocol (READ_ONLY); USE __arc_protocol;",
+            literal(path_str)
+        ))
+        .map_err(|e| failed(&e.to_string(), secrets))?;
+        Ok(Self { conn })
+    }
+}
+
+impl Drop for ProtocolAttachGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .conn
+            .execute_batch("USE memory; DETACH IF EXISTS __arc_protocol;");
+    }
+}
+
+/// Switches DuckDB's current catalogue to `alias` and restores `memory` on drop.
+struct UseDatabaseGuard<'a> {
+    conn: &'a duckdb::Connection,
+}
+
+impl<'a> UseDatabaseGuard<'a> {
+    fn enter(
+        conn: &'a duckdb::Connection,
+        alias: &str,
+        secrets: &[String],
+    ) -> Result<Self, DatabaseError> {
+        conn.execute_batch(&format!("USE {};", ident(alias)))
+            .map_err(|e| failed(&e.to_string(), secrets))?;
+        Ok(Self { conn })
+    }
+}
+
+impl Drop for UseDatabaseGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.conn.execute_batch("USE memory;");
+    }
+}
+
+/// Parameters for running one DuckDB `SELECT` across multiple connections in a browsing
+/// session plus an optional Protocol database file.
+pub(super) struct MultiDuckDbQuery<'a> {
+    pub(super) connections: &'a BTreeMap<String, Connection>,
+    pub(super) secrets: &'a SecretResolver,
+    pub(super) dir: &'a Path,
+    pub(super) protocol: Option<&'a Path>,
+    pub(super) sql: &'a str,
+    pub(super) into: &'a Path,
+    pub(super) limits: &'a Limits,
+    pub(super) cancel: Option<Arc<AtomicBool>>,
+    pub(super) application_name: Option<&'a str>,
+}
+
+/// Run one read-only DuckDB `SELECT` across several attached connections and an optional
+/// Protocol database file. Calls `on_open` with the fresh DuckDB connection's interrupt
+/// handle before running so a concurrent `cancel` can interrupt it.
+pub(super) fn query_duckdb_many(
+    req: MultiDuckDbQuery<'_>,
+    on_open: impl FnOnce(Arc<duckdb::InterruptHandle>),
+) -> Result<Sample, DatabaseError> {
+    let clock = Clock::with_cancel(req.limits.seconds, req.cancel);
+    if clock.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    let config = duckdb::Config::default()
+        .with("autoinstall_known_extensions", "false")
+        .map_err(|e| failed(&e.to_string(), &[]))?;
+    let conn = crate::scratch_duckdb::open_in_memory_with_flags(config)
+        .map_err(|e| failed(&e.to_string(), &[]))?;
+    on_open(conn.interrupt_handle());
+
+    let stmt = crate::inspect::gate_single_select(&conn, req.sql, true).map_err(|e| {
+        map_cancel(
+            &clock,
+            DatabaseError::new(DatabaseErrorCode::Refused, e.to_string()),
+        )
+    })?;
+
+    let time_stopped = || Sample {
+        files: Vec::new(),
+        method: "duckdb".to_string(),
+        stopped_by: Some(Limit::Time),
+    };
+    let env = req.secrets.connection_env_map();
+    let mut all_secrets = Vec::new();
+    for (name, connection) in req.connections {
+        if clock.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        if clock.left().is_none() {
+            return Ok(time_stopped());
+        }
+        let kind = match connection.r#type {
+            ConnectionType::Postgres => Kind::Postgres,
+            ConnectionType::Mysql => Kind::Mysql,
+            ConnectionType::Sqlite => Kind::Sqlite,
+            ConnectionType::Duckdb => Kind::Duckdb,
+            other => {
+                return Err(DatabaseError::new(
+                    DatabaseErrorCode::Refused,
+                    format!("arc cannot browse a {} database", other.canonical_name()),
+                ));
+            }
+        };
+        if let Some(path) = connection.path.as_deref()
+            && connection.r#type.is_local_file(Some(path))
+        {
+            let file = req.dir.join(path);
+            if !file.is_file() {
+                return Err(DatabaseError::new(
+                    DatabaseErrorCode::Unreachable,
+                    format!("no database file at {}", file.display()),
+                ));
+            }
+        }
+        let mut prepared = connection.clone();
+        answers_until(kind, &prepared, clock.deadline).map_err(|e| map_cancel(&clock, e))?;
+        if clock.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        let Some(left_after_probe) = clock.left() else {
+            return Ok(time_stopped());
+        };
+        let remaining_ms = u64::try_from(left_after_probe.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let connect_secs = remaining_ms.div_ceil(1_000).clamp(1, CONNECT_TIMEOUT);
+        if kind == Kind::Postgres {
+            prepared
+                .options
+                .entry("connect_timeout".to_string())
+                .or_insert_with(|| connect_secs.to_string());
+        }
+        let attached_secrets = match crate::inspect::attach_one_read_only(
+            &conn,
+            name,
+            &prepared,
+            req.dir,
+            &env,
+            PostgresSession {
+                statement_timeout_ms: Some(remaining_ms),
+                application_name: req.application_name,
+            },
+        ) {
+            Ok(secrets) => secrets,
+            Err(reason) => {
+                let err = map_cancel(
+                    &clock,
+                    DatabaseError::new(
+                        classify(&reason),
+                        format!("arc could not open connection '{name}': {reason}"),
+                    ),
+                );
+                if err.code == DatabaseErrorCode::TimeLimit {
+                    return Ok(time_stopped());
+                }
+                return Err(err);
+            }
+        };
+        all_secrets.extend(attached_secrets);
+        if kind == Kind::Mysql
+            && let Err(e) = conn.execute_batch(read_as_held(Kind::Mysql))
+        {
+            let err = map_cancel(&clock, failed(&e.to_string(), &all_secrets));
+            if err.code == DatabaseErrorCode::TimeLimit {
+                return Ok(time_stopped());
+            }
+            return Err(err);
+        }
+    }
+    let _proto_guard = match req.protocol {
+        Some(path) => Some(
+            ProtocolAttachGuard::attach(&conn, path, &all_secrets)
+                .map_err(|e| map_cancel(&clock, e))?,
+        ),
+        None => None,
+    };
+
+    let into = sample::prepare(req.into)?;
+    let path = into.join("query.parquet");
+    if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        std::fs::remove_file(&path).map_err(|e| {
+            DatabaseError::new(
+                DatabaseErrorCode::Failed,
+                format!("arc could not replace {}: {e}", path.display()),
+            )
+        })?;
+    }
+    let file = literal(sample::path_text(&path)?);
+    let rows_limit = req.limits.rows.max(1);
+    let select = format!("SELECT * FROM ({stmt}) AS __arc_q LIMIT {rows_limit}");
+
+    if clock.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    let Some(left) = clock.left() else {
+        return Ok(Sample {
+            files: Vec::new(),
+            method: "duckdb".to_string(),
+            stopped_by: Some(Limit::Time),
+        });
+    };
+    let handle = conn.interrupt_handle();
+    let fired = Arc::new(AtomicBool::new(false));
+    let (done, wait) = mpsc::channel::<()>();
+    let watcher = {
+        let fired = Arc::clone(&fired);
+        std::thread::spawn(move || {
+            if wait.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
+                fired.store(true, Ordering::SeqCst);
+                handle.interrupt();
+            }
+        })
+    };
+    let written = crate::sql_tree::on_deep_stack(|| -> duckdb::Result<i64> {
+        conn.execute_batch(&format!("COPY ({select}) TO {file} (FORMAT parquet)"))?;
+        conn.query_row(
+            &format!("SELECT count(*) FROM read_parquet({file})"),
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+    });
+    drop(done);
+    let _ = watcher.join();
+
+    match written {
+        Ok(rows) => Ok(Sample {
+            files: vec![SampleFile {
+                table: "query".to_string(),
+                path,
+                rows: u64::try_from(rows).unwrap_or(0),
+                parents_of: None,
+                columns: Vec::new(),
+                references: Vec::new(),
+            }],
+            method: "duckdb".to_string(),
+            stopped_by: None,
+        }),
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+                let _ = std::fs::remove_file(dir.join(format!("tmp_{}", name.to_string_lossy())));
+            }
+            let message = e.to_string();
+            if clock.is_cancelled() {
+                Err(cancelled_error())
+            } else if fired.load(Ordering::SeqCst) || says_timed_out(&message) {
+                Ok(Sample {
+                    files: Vec::new(),
+                    method: "duckdb".to_string(),
+                    stopped_by: Some(Limit::Time),
+                })
+            } else {
+                Err(failed(&message, &all_secrets))
+            }
+        }
+    }
+}
+
+/// Ask a PostgreSQL server, over a short-lived second connection, to cancel every active
+/// backend belonging to `info.application_name`. Best-effort: errors are ignored because
+/// DuckDB's own interrupt handle already unblocks the caller.
+pub(super) fn cancel_postgres_backend(info: &PgCancelInfo) {
+    let Ok(config) = duckdb::Config::default().with("autoinstall_known_extensions", "false") else {
+        return;
+    };
+    let Ok(conn) = crate::scratch_duckdb::open_in_memory_with_flags(config) else {
+        return;
+    };
+    let mut connection = info.connection.clone();
+    connection
+        .options
+        .insert("connect_timeout".to_string(), "2".to_string());
+    if crate::inspect::attach_one_read_only(
+        &conn,
+        "cancel",
+        &connection,
+        &info.dir,
+        &info.env,
+        PostgresSession {
+            statement_timeout_ms: Some(3_000),
+            application_name: None,
+        },
+    )
+    .is_err()
+    {
+        return;
+    }
+    let query = format!(
+        "SELECT pg_cancel_backend(pid) FROM pg_stat_activity \
+         WHERE application_name = {} AND pid <> pg_backend_pid()",
+        literal(&info.application_name)
+    );
+    let call = format!(
+        "SELECT * FROM postgres_query('cancel', {})",
+        literal(&query)
+    );
+    let _ = conn.execute_batch(&call);
+}
+
+impl Remote for Attached {
+    fn tables(&self) -> Result<Vec<TableEntry>, DatabaseError> {
+        let clock = self.clock(Limits::default().seconds);
+        self.within(&clock)?;
+        self.list(&clock)
+    }
+
+    fn describe(&self, table: &TableRef) -> Result<TableDescription, DatabaseError> {
+        let clock = self.clock(Limits::default().seconds);
+        self.within(&clock)?;
+        Ok(self.facts(&clock, table)?.description)
+    }
+
+    fn sample(
+        &self,
+        table: &TableRef,
+        also: &[TableRef],
+        into: &Path,
+        limits: &Limits,
+    ) -> Result<Sample, DatabaseError> {
+        self.sample_into(table, also, into, limits)
+    }
+
+    fn query(&self, sql: &str, into: &Path, limits: &Limits) -> Result<Sample, DatabaseError> {
+        let clock = self.clock(limits.seconds);
+        let validated = self
+            .validate_database_select(sql)
+            .map_err(|e| map_cancel(&clock, e))?;
+        let into = sample::prepare(into)?;
+        let path = into.join("query.parquet");
+        let rows_limit = limits.rows.max(1);
+        let wrapped = format!("SELECT * FROM ({validated}) AS __arc_q LIMIT {rows_limit}");
+        let result = match self.kind {
+            Kind::Sqlite | Kind::Duckdb => {
+                let _guard =
+                    UseDatabaseGuard::enter(&self.conn, &self.alias, &self.secrets.borrow())
+                        .map_err(|e| map_cancel(&clock, e))?;
+                self.copy(&clock, &wrapped, &path)
+            }
+            Kind::Postgres | Kind::Mysql => self
+                .within(&clock)
+                .and_then(|()| self.copy_remote(&clock, &wrapped, &path))
+                .map_err(clarify_duplicate_column),
+        };
+        match result {
+            Ok(rows) => Ok(Sample {
+                files: vec![SampleFile {
+                    table: "query".to_string(),
+                    path,
+                    rows,
+                    parents_of: None,
+                    columns: Vec::new(),
+                    references: Vec::new(),
+                }],
+                method: "query".to_string(),
+                stopped_by: None,
+            }),
+            Err(e) if e.code == DatabaseErrorCode::TimeLimit => Ok(Sample {
+                files: Vec::new(),
+                method: "query".to_string(),
+                stopped_by: Some(Limit::Time),
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn estimate(&self, sql: &str) -> Result<Option<u64>, DatabaseError> {
+        let clock = self.clock(Limits::default().seconds);
+        self.validate_database_select(sql)
+            .map_err(|e| map_cancel(&clock, e))?;
+        Ok(None)
+    }
+}
+
+pub(super) fn cancelled_error() -> DatabaseError {
+    DatabaseError::new(DatabaseErrorCode::Cancelled, "the request was cancelled")
+}
+
+/// If `clock` was cancelled when a DuckDB setup or attach statement failed (for instance
+/// with `"INTERRUPT Error: Interrupted!"`), report `cancelled` rather than `time_limit`
+/// or `refused`.
+fn map_cancel(clock: &Clock, err: DatabaseError) -> DatabaseError {
+    if clock.is_cancelled() {
+        cancelled_error()
+    } else {
+        err
+    }
+}
+
+/// Give a clearer hint when a passthrough query returned two columns with the same name.
+fn clarify_duplicate_column(mut error: DatabaseError) -> DatabaseError {
+    let lower = error.message.to_lowercase();
+    if lower.contains("duplicate column name") || lower.contains("column reference is ambiguous") {
+        error.message = format!(
+            "{}; give duplicate columns distinct names with AS",
+            error.message
+        );
+    }
+    error
+}
+
+fn time_limit() -> DatabaseError {
+    DatabaseError::new(
+        DatabaseErrorCode::TimeLimit,
+        "the database did not answer within the time limit",
+    )
+}
+
+/// `message` scrubbed of `secrets` and classified by what it says.
+fn failed(message: &str, secrets: &[String]) -> DatabaseError {
+    DatabaseError::new(
+        classify(message),
+        crate::engine::scrub_secrets(message.trim(), secrets),
+    )
+}
+
+/// Whether a database's message says it stopped a statement for running too long:
+/// PostgreSQL's `statement_timeout`, MySQL's `MAX_EXECUTION_TIME`, or DuckDB interrupted.
+fn says_timed_out(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    [
+        "statement timeout",
+        "maximum statement execution time exceeded",
+        "interrupted!",
+    ]
+    .iter()
+    .any(|sign| lower.contains(sign))
+}
+
+/// The code for a failure, from the words DuckDB, libpq and MySQL's client use.
+fn classify(message: &str) -> DatabaseErrorCode {
+    let lower = message.to_lowercase();
+    let says = |signs: &[&str]| signs.iter().any(|sign| lower.contains(sign));
+    if says_timed_out(message) {
+        DatabaseErrorCode::TimeLimit
+    } else if says(&["unknown database"]) || (says(&["database \""]) && says(&["does not exist"])) {
+        // The server answered, and holds no such database: DuckDB still opens its
+        // message with "unable to connect".
+        DatabaseErrorCode::NotFound
+    } else if says(&[
+        "no pg_hba.conf entry",
+        "role \"",
+        "password authentication failed",
+        "authentication failed",
+        "no password supplied",
+        "access denied for user",
+        "which is set in neither",
+    ]) {
+        DatabaseErrorCode::SignIn
+    } else if says(&["unsupported startup parameter"]) {
+        // A connection pooler answered and refused the time limit arc sends with the
+        // connection: the server is there, whatever DuckDB's "unable to connect" says.
+        DatabaseErrorCode::Failed
+    } else if says(&[
+        "connection refused",
+        "could not connect",
+        "can't connect",
+        "unable to connect",
+        "failed to connect",
+        "could not translate host name",
+        "unknown mysql server host",
+        "unknown server host",
+        "timeout expired",
+        "timed out",
+        "no route to host",
+        "network is unreachable",
+        "server closed the connection",
+        "lost connection",
+        "connection reset",
+        "terminating connection",
+        "no connection to the server",
+        "connection pointer is null",
+        "mysql server has gone away",
+        "eof detected",
+        "broken pipe",
+        "ssl connection has been closed",
+    ]) {
+        DatabaseErrorCode::Unreachable
+    } else {
+        DatabaseErrorCode::Failed
+    }
+}
+
+/// A DuckDB string literal: the one escape is a doubled `'`.
+pub(super) fn literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// A quoted identifier, as DuckDB, PostgreSQL and SQLite all read one: `"` doubled.
+pub(super) fn ident(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_is_classified_by_what_the_database_said() {
+        for (message, code) in [
+            (
+                "IO Error: Unable to connect to Postgres at \"\": connection to server at \
+                 \"127.0.0.1\", port 1 failed: Connection refused",
+                DatabaseErrorCode::Unreachable,
+            ),
+            (
+                "connection to server failed: FATAL:  password authentication failed for \
+                 user \"arc\"",
+                DatabaseErrorCode::SignIn,
+            ),
+            (
+                "Failed to connect to MySQL: Access denied for user 'arc'@'%' (using \
+                 password: YES)",
+                DatabaseErrorCode::SignIn,
+            ),
+            (
+                "credentials.password names PW, which is set in neither dotenv: nor the \
+                 environment",
+                DatabaseErrorCode::SignIn,
+            ),
+            (
+                "ERROR:  canceling statement due to statement timeout",
+                DatabaseErrorCode::TimeLimit,
+            ),
+            (
+                "Query execution was interrupted, maximum statement execution time exceeded",
+                DatabaseErrorCode::TimeLimit,
+            ),
+            (
+                "INTERRUPT Error: Interrupted!",
+                DatabaseErrorCode::TimeLimit,
+            ),
+            (
+                "could not translate host name \"nowhere\" to address",
+                DatabaseErrorCode::Unreachable,
+            ),
+            ("Binder Error: no such column", DatabaseErrorCode::Failed),
+            (
+                "IO Error: Unable to connect to Postgres at \"\": connection to server at \
+                 \"db\", port 5432 failed: FATAL:  database \"shpo\" does not exist",
+                DatabaseErrorCode::NotFound,
+            ),
+            (
+                "Failed to connect to MySQL database: Unknown database 'shpo'",
+                DatabaseErrorCode::NotFound,
+            ),
+            (
+                "Unable to connect to Postgres: FATAL:  role \"nobody\" does not exist",
+                DatabaseErrorCode::SignIn,
+            ),
+            // A pooler that answered is not a server that did not.
+            (
+                "Unable to connect to Postgres: ERROR:  unsupported startup parameter \
+                 in options: statement_timeout",
+                DatabaseErrorCode::Failed,
+            ),
+            (
+                "Unable to connect to Postgres: FATAL:  no pg_hba.conf entry for host \
+                 \"10.0.0.9\", user \"arc\", database \"shop\", no encryption",
+                DatabaseErrorCode::SignIn,
+            ),
+        ] {
+            assert_eq!(classify(message), code, "{message}");
+        }
+    }
+
+    #[test]
+    fn only_mysql_is_told_to_keep_small_numbers_as_numbers() {
+        let settings = read_as_held(Kind::Mysql);
+        assert!(settings.contains("mysql_tinyint1_as_boolean = false"));
+        assert!(settings.contains("mysql_bit1_as_boolean = false"));
+        for kind in [Kind::Postgres, Kind::Sqlite, Kind::Duckdb] {
+            assert_eq!(read_as_held(kind), "");
+        }
+    }
+
+    #[test]
+    fn the_port_tried_is_the_one_the_client_will_use() {
+        assert_eq!(ambient_port(Kind::Postgres), "PGPORT");
+        assert_eq!(ambient_port(Kind::Mysql), "MYSQL_TCP_PORT");
+        // The connection's own port wins over the environment's.
+        assert_eq!(
+            port_tried(Kind::Postgres, Some(6000), Some("5433")),
+            Some(6000)
+        );
+        assert_eq!(port_tried(Kind::Postgres, None, Some("5433")), Some(5433));
+        assert_eq!(port_tried(Kind::Mysql, None, Some(" 3307 ")), Some(3307));
+        assert_eq!(port_tried(Kind::Postgres, None, None), Some(5432));
+        assert_eq!(port_tried(Kind::Mysql, None, None), Some(3306));
+        // What is no port is left to the client to report.
+        assert_eq!(port_tried(Kind::Postgres, None, Some("five")), None);
+        assert_eq!(port_tried(Kind::Postgres, None, Some("")), None);
+    }
+
+    #[test]
+    fn an_address_is_tried_only_where_there_is_one_host_to_try() {
+        let connection = |json: String| -> Connection { serde_json::from_str(&json).unwrap() };
+        let limit = 5;
+        // A port something listens on answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = listener.local_addr().unwrap().port();
+        let at = |port: u16| {
+            connection(format!(
+                r#"{{"type": "postgres", "host": "127.0.0.1", "port": {port}}}"#
+            ))
+        };
+        assert_eq!(answers(Kind::Postgres, &at(open), limit), Ok(()));
+        assert_eq!(answers(Kind::Postgres, &at(open), 0), Ok(()));
+        // One nothing listens on does not, and the error says where.
+        drop(listener);
+        let error = answers(Kind::Mysql, &at(open), limit).unwrap_err();
+        assert_eq!(error.code, DatabaseErrorCode::Unreachable);
+        assert!(
+            error.message.contains(&format!("127.0.0.1:{open}: "))
+                && !error.message.ends_with(": "),
+            "{}",
+            error.message
+        );
+        // A MySQL server speaks first, so one that accepts and says nothing is not one,
+        // and a PostgreSQL server, which waits to be spoken to, is not asked to.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let quiet = silent.local_addr().unwrap().port();
+        assert_eq!(answers(Kind::Postgres, &at(quiet), 1), Ok(()));
+        let started = Instant::now();
+        let error = answers(Kind::Mysql, &at(quiet), 1).unwrap_err();
+        assert_eq!(error.code, DatabaseErrorCode::Unreachable);
+        assert!(error.message.contains("no greeting"), "{}", error.message);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        let speaking = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let spoken = speaking.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::Write;
+            let (mut stream, _) = speaking.accept().unwrap();
+            stream.write_all(b"\x0a").unwrap();
+            // Held open until the other end has read and gone.
+            let _ = std::io::Read::read(&mut stream, &mut [0u8; 1]);
+        });
+        assert_eq!(answers(Kind::Mysql, &at(spoken), limit), Ok(()));
+        server.join().unwrap();
+        // One that hangs up without a word is no MySQL server either.
+        let closing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = closing.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || drop(closing.accept().unwrap()));
+        let error = answers(Kind::Mysql, &at(closed), limit).unwrap_err();
+        assert!(error.message.contains("no greeting"), "{}", error.message);
+        server.join().unwrap();
+        // A name that cannot be found is unreachable too.
+        let nowhere =
+            connection(r#"{"type": "mysql", "host": "no-such-host.invalid"}"#.to_string());
+        let error = answers(Kind::Mysql, &nowhere, limit).unwrap_err();
+        assert_eq!(error.code, DatabaseErrorCode::Unreachable);
+        // The error says why, after where.
+        assert!(
+            error.message.contains("no-such-host.invalid:3306: ") && !error.message.ends_with(": "),
+            "{}",
+            error.message
+        );
+        // A file, a socket file and a list of hosts are left to what opens them: each of
+        // these would fail if it were tried as one host.
+        for json in [
+            r#"{"type": "sqlite", "path": "a.db"}"#.to_string(),
+            r#"{"type": "postgres", "host": "/no/such/socket/dir"}"#.to_string(),
+            format!(r#"{{"type": "postgres", "host": "127.0.0.1,127.0.0.1", "port": {open}}}"#),
+        ] {
+            assert_eq!(
+                answers(Kind::Postgres, &connection(json.clone()), limit),
+                Ok(()),
+                "{json}"
+            );
+        }
+        // MySQL's client reaches `localhost` through a socket file, so a port nothing
+        // listens on says nothing there. PostgreSQL's client does use the port.
+        let shut = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let local = |kind: &str| {
+            connection(format!(
+                r#"{{"type": "{kind}", "host": "localhost", "port": {shut}}}"#
+            ))
+        };
+        assert_eq!(answers(Kind::Mysql, &local("mysql"), limit), Ok(()));
+        let error = answers(Kind::Postgres, &local("postgres"), limit).unwrap_err();
+        assert_eq!(error.code, DatabaseErrorCode::Unreachable);
+    }
+
+    #[test]
+    fn a_failure_never_carries_a_credential() {
+        let error = failed(
+            "could not connect with password 'p@ss/w:rd#1''' to the server",
+            &["p@ss/w:rd#1'".to_string()],
+        );
+        assert!(!error.message.contains("p@ss"), "{}", error.message);
+        assert_eq!(error.code, DatabaseErrorCode::Unreachable);
+    }
+
+    #[test]
+    fn a_kind_arc_has_no_way_into_is_refused_by_name() {
+        let connection: Connection =
+            serde_json::from_str(r#"{"type": "snowflake", "host": "acme"}"#).unwrap();
+        let secrets = SecretResolver::new(None, HashMap::new());
+        let error = open("db", &connection, &secrets, Path::new("."), 10)
+            .err()
+            .expect("refused");
+        assert_eq!(error.code, DatabaseErrorCode::Refused);
+        assert_eq!(error.message, "arc cannot browse a snowflake database");
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_is_unreachable_and_is_not_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let connection: Connection =
+            serde_json::from_str(r#"{"type": "sqlite", "path": "absent.db"}"#).unwrap();
+        let secrets = SecretResolver::new(None, HashMap::new());
+        let error = open("db", &connection, &secrets, dir.path(), 10)
+            .err()
+            .expect("unreachable");
+        assert_eq!(error.code, DatabaseErrorCode::Unreachable);
+        assert!(error.message.contains("absent.db"), "{}", error.message);
+        assert!(!dir.path().join("absent.db").exists());
+    }
+
+    #[test]
+    fn a_connection_that_breaks_the_manifests_rules_is_refused() {
+        let connection: Connection = serde_json::from_str(
+            r#"{"type": "postgres", "host": "user:hunter2secret@db.internal"}"#,
+        )
+        .unwrap();
+        let secrets = SecretResolver::new(None, HashMap::new());
+        let error = open("db", &connection, &secrets, Path::new("."), 10)
+            .err()
+            .expect("refused");
+        assert_eq!(error.code, DatabaseErrorCode::Refused);
+        assert!(
+            !error.message.contains("hunter2secret"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn query_duckdb_many_checks_missing_files_and_silent_mysql_within_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = SecretResolver::new(None, HashMap::new());
+        let out_dir = dir.path().join("out");
+
+        // A missing local file is reported unreachable without creating it.
+        let mut conns = BTreeMap::new();
+        conns.insert(
+            "gone".to_string(),
+            serde_json::from_str::<Connection>(r#"{"type": "sqlite", "path": "removed.db"}"#)
+                .unwrap(),
+        );
+        let err = query_duckdb_many(
+            MultiDuckDbQuery {
+                connections: &conns,
+                secrets: &secrets,
+                dir: dir.path(),
+                protocol: None,
+                sql: "SELECT 1",
+                into: &out_dir,
+                limits: &Limits::default(),
+                cancel: None,
+                application_name: None,
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, DatabaseErrorCode::Unreachable);
+        assert!(!dir.path().join("removed.db").exists());
+
+        // A MySQL port that accepts and sends no greeting fails within the request's limit.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let mut mysql_conns = BTreeMap::new();
+        mysql_conns.insert(
+            "my".to_string(),
+            serde_json::from_str::<Connection>(&format!(
+                r#"{{"type": "mysql", "host": "127.0.0.1", "port": {port}}}"#
+            ))
+            .unwrap(),
+        );
+        let started = Instant::now();
+        let err = query_duckdb_many(
+            MultiDuckDbQuery {
+                connections: &mysql_conns,
+                secrets: &secrets,
+                dir: dir.path(),
+                protocol: None,
+                sql: "SELECT 1",
+                into: &out_dir,
+                limits: &Limits {
+                    rows: 10,
+                    seconds: 1,
+                    bytes: 1_000,
+                },
+                cancel: None,
+                application_name: None,
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, DatabaseErrorCode::Unreachable);
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn map_cancel_maps_errors_to_cancelled_only_when_cancelled() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let clock = Clock::with_cancel(10, Some(Arc::clone(&flag)));
+        assert_eq!(
+            map_cancel(&clock, time_limit()).code,
+            DatabaseErrorCode::TimeLimit
+        );
+        let refused = DatabaseError::new(DatabaseErrorCode::Refused, "bad sql");
+        assert_eq!(
+            map_cancel(&clock, refused.clone()).code,
+            DatabaseErrorCode::Refused
+        );
+
+        flag.store(true, Ordering::SeqCst);
+        assert_eq!(
+            map_cancel(&clock, time_limit()).code,
+            DatabaseErrorCode::Cancelled
+        );
+        assert_eq!(
+            map_cancel(&clock, refused).code,
+            DatabaseErrorCode::Cancelled
+        );
+    }
+}

@@ -1,4 +1,0 @@
-build/
-# Staged by the tests from ARC_SUBTOKEN_EXTENSION, or put here by hand to run this
-# Protocol. Tens of megabytes, most of them weights — never committed.
-subtoken.duckdb_extension

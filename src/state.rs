@@ -33,21 +33,22 @@ pub struct StepState {
     /// map of `<param_name> -> <sha256(value)>`. Kept apart from `sql_hash` so read-only
     /// staleness checks (`would_run`) can still check file/config staleness when a
     /// required parameter is unset, and so the runner can name which parameter changed.
-    /// Empty for a step that references no manifest parameter and for a row written before
-    /// this field existed.
+    /// Keys starting `output:` hold the hashes of values captured with `output:`: the one
+    /// this step captured, and each it read from an earlier step. Empty for a step with
+    /// neither and for a row written before this field existed.
     pub param_hash: String,
     /// Serialised remote asset validators (`BTreeMap<String, RemoteValidator>` as JSON)
     /// captured when the step last succeeded. Empty for a step with no remote assets, a
     /// step whose remote asset yielded no certifiable validator, or a row written before
     /// this column existed.
     pub remote_state: String,
-    /// SHA-256 hex digest over every FILE, DIRECTORY or PATTERN asset this step reads
-    /// that another step in the manifest produces, as those files stood when the step
-    /// last succeeded: what it read from upstream. A run in which an upstream step re-runs
-    /// compares this with the same files after that step has run, and a step whose
-    /// upstream files hash the same is left fresh (see [`crate::runner`]'s
-    /// `upstream_input_hash`). Empty for a step that cannot skip, for a failure, and for
-    /// a row written before this column existed, which never matches.
+    /// What this step read from other steps in the manifest when it last succeeded: a file
+    /// by its hash, a table by when the step that made it last ran. Each run compares it
+    /// with what is there now, and a step that read the same is left fresh (see
+    /// [`crate::runner`]'s `upstream_inputs`). Empty for a step that cannot skip, for a
+    /// failure, and for a row written before this column existed. A marker of the format
+    /// comes first, then each input's value and one SHA-256 hex digest over them all; arc
+    /// 0.3.0 wrote that digest alone.
     pub input_hash: String,
     /// SHA-256 hex digest of the step's SQL/config at its most recent
     /// `StepStatus::Success`, preserved across subsequent failed attempts so a
@@ -137,7 +138,8 @@ pub fn content_hash(content: &[u8]) -> String {
 /// not skipped because it is a directory, and not satisfied by the directory node
 /// merely existing while what is inside it changes underneath.
 ///
-/// Walks every regular file in the tree (recursively, symlinks not followed),
+/// Walks every regular file in the tree (recursively, symlinks not followed), save the
+/// record arc keeps beside a fetched file ([`crate::ingress_meta::is_sidecar`]), and
 /// hashes each one's bytes, then hashes the sorted `(relative_path, file_hash)`
 /// pairs together. Sorted so the combined digest is independent of readdir order;
 /// keyed on relative path so a file moving to a different name inside the tree
@@ -149,6 +151,16 @@ pub fn content_hash(content: &[u8]) -> String {
 /// unreadable file already produces, so an absent or damaged tree forces a re-run
 /// exactly as a deleted file does.
 pub fn hash_directory_contents(dir: &Path) -> Option<String> {
+    hash_tree(dir, |path| !crate::ingress_meta::is_sidecar(path))
+}
+
+/// [`hash_directory_contents`] with every regular file counted, for deciding whether a
+/// folder still holds only what arc wrote there and may be deleted.
+pub(crate) fn hash_every_file(dir: &Path) -> Option<String> {
+    hash_tree(dir, |_| true)
+}
+
+fn hash_tree(dir: &Path, counts: impl Fn(&Path) -> bool) -> Option<String> {
     let mut entries: Vec<(String, String)> = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
@@ -159,7 +171,7 @@ pub fn hash_directory_contents(dir: &Path) -> Option<String> {
             let file_type = entry.file_type().ok()?;
             if file_type.is_dir() {
                 stack.push(path);
-            } else if file_type.is_file() {
+            } else if file_type.is_file() && counts(&path) {
                 let rel = path
                     .strip_prefix(dir)
                     .unwrap_or(&path)
@@ -184,6 +196,46 @@ pub fn hash_directory_contents(dir: &Path) -> Option<String> {
     Some(format!("{:x}", hasher.finalize()))
 }
 
+/// The time now in UTC, as SQL for a `TIMESTAMP` column. `current_timestamp` put in one is
+/// the local time, which goes back when daylight saving ends, and [`StepState::last_run_at`]
+/// says which of two steps ran later. A row arc 0.3.0 wrote keeps its local time until its
+/// step runs again.
+const UTC_NOW: &str = "make_timestamp(epoch_us(current_timestamp))";
+
+/// What a step ran with, for [`StateBackend::record_step`]: each field as the one of the
+/// same name in [`StepState`] describes it, and empty where that says a step has none.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RanWith<'a> {
+    /// See [`StepState::sql_hash`].
+    pub sql_hash: &'a str,
+    /// See [`StepState::artifact_hash`].
+    pub artifact_hash: &'a str,
+    /// See [`StepState::pack_hash`].
+    pub pack_hash: &'a str,
+    /// See [`StepState::param_hash`].
+    pub param_hash: &'a str,
+    /// See [`StepState::remote_state`].
+    pub remote_state: &'a str,
+    /// See [`StepState::input_hash`].
+    pub input_hash: &'a str,
+}
+
+/// A table in another database that a step made, as arc remembers it beside the step's
+/// state: what lets a later run tell a table this Protocol created from one that was
+/// already there. It is kept in the Protocol's own database file, so deleting that file
+/// forgets it, as running on another computer does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MadeTable {
+    /// Where the database is: `<type>://<host>:<port>/<database>`, or a file's canonical
+    /// path. A connection pointed somewhere else has another address, and a table of
+    /// the same name there is not this one.
+    pub address: String,
+    /// The table, with its schema: `public.region_summary`.
+    pub table: String,
+    /// The columns the step last wrote, each with its DuckDB type, in the step's order.
+    pub columns: Vec<(String, String)>,
+}
+
 /// Trait for persisting step execution state across runs.
 pub trait StateBackend {
     /// Initialise the backend (create tables, etc.). Idempotent.
@@ -192,24 +244,9 @@ pub trait StateBackend {
     /// Get the last recorded state for a step, or None if never run.
     fn get_step_state(&self, step_name: &str) -> Result<Option<StepState>>;
 
-    /// Record a step's execution result: its config hash, its combined produced/
-    /// external-read artifact hash (see [`StepState::artifact_hash`]), the packs it ran
-    /// with (see [`StepState::pack_hash`]), the manifest parameters it referenced (see
-    /// [`StepState::param_hash`]), its remote validators (see
-    /// [`StepState::remote_state`]), what it read from upstream (see
-    /// [`StepState::input_hash`]), and status.
-    #[allow(clippy::too_many_arguments)]
-    fn record_step(
-        &self,
-        step_name: &str,
-        sql_hash: &str,
-        artifact_hash: &str,
-        pack_hash: &str,
-        param_hash: &str,
-        remote_state: &str,
-        input_hash: &str,
-        status: StepStatus,
-    ) -> Result<()>;
+    /// Record a step's execution result: what it ran with, and its status.
+    fn record_step(&self, step_name: &str, ran_with: RanWith<'_>, status: StepStatus)
+    -> Result<()>;
 
     /// Record the start of a pipeline run. Returns a run ID.
     fn start_run(&self) -> Result<String>;
@@ -222,6 +259,17 @@ pub trait StateBackend {
         outcome: &str,
         total_retries: usize,
     ) -> Result<()>;
+
+    /// Remember that `step_name` made `made`, replacing what was remembered for the
+    /// step. A backend that keeps nothing between runs remembers nothing.
+    fn record_made_table(&self, _step_name: &str, _made: &MadeTable) -> Result<()> {
+        Ok(())
+    }
+
+    /// The table `step_name` is remembered to have made, if any.
+    fn made_table(&self, _step_name: &str) -> Result<Option<MadeTable>> {
+        Ok(None)
+    }
 }
 
 /// DuckDB-backed state backend using the `duckdb` crate.
@@ -320,7 +368,11 @@ impl StateBackend for DuckDbStateBackend {
             ALTER TABLE _arcform_state ADD COLUMN IF NOT EXISTS input_hash TEXT DEFAULT '';
             -- Migration: preserve the SQL hash of each step's last successful run across
             -- later failures so idempotent rename re-runs recover cleanly.
-            ALTER TABLE _arcform_state ADD COLUMN IF NOT EXISTS last_success_sql_hash TEXT DEFAULT '';",
+            ALTER TABLE _arcform_state ADD COLUMN IF NOT EXISTS last_success_sql_hash TEXT DEFAULT '';
+            -- Migration: a state db created before `database_write` has no made_table.
+            -- The empty default reads as a step that made no table, so a table it wrote
+            -- before is treated as one that was already there.
+            ALTER TABLE _arcform_state ADD COLUMN IF NOT EXISTS made_table VARCHAR DEFAULT '';",
         )
         .map_err(|e| Error::StateBackend(e.to_string()))?;
         Ok(())
@@ -372,14 +424,17 @@ impl StateBackend for DuckDbStateBackend {
     fn record_step(
         &self,
         step_name: &str,
-        sql_hash: &str,
-        artifact_hash: &str,
-        pack_hash: &str,
-        param_hash: &str,
-        remote_state: &str,
-        input_hash: &str,
+        ran_with: RanWith<'_>,
         status: StepStatus,
     ) -> Result<()> {
+        let RanWith {
+            sql_hash,
+            artifact_hash,
+            pack_hash,
+            param_hash,
+            remote_state,
+            input_hash,
+        } = ran_with;
         let conn = self.open()?;
         let last_success_sql_hash = if status == StepStatus::Success {
             sql_hash.to_string()
@@ -398,8 +453,11 @@ impl StateBackend for DuckDbStateBackend {
             }
         };
         conn.execute(
-            "INSERT OR REPLACE INTO _arcform_state (step_name, sql_hash, artifact_hash, pack_hash, param_hash, remote_state, input_hash, last_success_sql_hash, last_run_at, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, current_timestamp, ?9)",
+            &format!(
+                "INSERT OR REPLACE INTO _arcform_state (step_name, sql_hash, artifact_hash, pack_hash, param_hash, remote_state, input_hash, last_success_sql_hash, last_run_at, status, made_table)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, {UTC_NOW}, ?9, \
+             coalesce((SELECT made_table FROM _arcform_state WHERE step_name = ?1), ''))"
+            ),
             duckdb::params![
                 step_name,
                 sql_hash,
@@ -445,6 +503,38 @@ impl StateBackend for DuckDbStateBackend {
         // aggregate is not persisted to the state table.
         let _ = total_retries;
         Ok(())
+    }
+
+    fn record_made_table(&self, step_name: &str, made: &MadeTable) -> Result<()> {
+        let json = serde_json::to_string(made).map_err(|e| Error::StateBackend(e.to_string()))?;
+        let conn = self.open()?;
+        // The step's own row may not be written yet: the table is remembered as soon as
+        // the write that made it has committed, before the step is recorded as done. A
+        // row made here reads as a step that has not succeeded, until it is.
+        conn.execute(
+            "INSERT INTO _arcform_state (step_name, sql_hash, status, made_table) \
+             VALUES (?1, '', 'failed', ?2) \
+             ON CONFLICT (step_name) DO UPDATE SET made_table = excluded.made_table",
+            duckdb::params![step_name, json],
+        )
+        .map_err(|e| Error::StateBackend(e.to_string()))?;
+        Ok(())
+    }
+
+    fn made_table(&self, step_name: &str) -> Result<Option<MadeTable>> {
+        let conn = self.open()?;
+        let json = match conn.query_row(
+            "SELECT coalesce(made_table, '') FROM _arcform_state WHERE step_name = ?1",
+            [step_name],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(json) => json,
+            Err(duckdb::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(e) => return Err(Error::StateBackend(e.to_string())),
+        };
+        // A record this arc cannot read is no record: the table is then treated as one
+        // that was already there, which refuses the write and never loses a row.
+        Ok(serde_json::from_str(&json).ok())
     }
 }
 
@@ -562,17 +652,7 @@ impl StateBackend for StateSnapshot {
         Ok(self.steps.get(step_name).cloned())
     }
 
-    fn record_step(
-        &self,
-        step_name: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: StepStatus,
-    ) -> Result<()> {
+    fn record_step(&self, step_name: &str, _: RanWith<'_>, _: StepStatus) -> Result<()> {
         Err(Error::StateBackend(format!(
             "a read-only snapshot of the run state cannot record step {step_name}"
         )))
@@ -655,6 +735,11 @@ pub mod mock {
         pub total_retries: std::cell::Cell<usize>,
         /// Counts `record_step` calls, standing in for the time a row was written.
         pub writes: std::cell::Cell<usize>,
+        /// How many `get_step_state` calls succeed before one fails. `None` fails none,
+        /// and it is `None` again once one has.
+        pub reads_before_failure: std::cell::Cell<Option<usize>>,
+        /// The table each step is remembered to have made.
+        pub made: RefCell<HashMap<String, MadeTable>>,
     }
 
     impl MockStateBackend {
@@ -665,6 +750,8 @@ pub mod mock {
                 init_called: RefCell::new(false),
                 total_retries: std::cell::Cell::new(0),
                 writes: std::cell::Cell::new(0),
+                reads_before_failure: std::cell::Cell::new(None),
+                made: RefCell::new(HashMap::new()),
             }
         }
     }
@@ -675,21 +762,41 @@ pub mod mock {
             Ok(())
         }
 
+        fn record_made_table(&self, step_name: &str, made: &MadeTable) -> Result<()> {
+            self.made
+                .borrow_mut()
+                .insert(step_name.to_string(), made.clone());
+            Ok(())
+        }
+
+        fn made_table(&self, step_name: &str) -> Result<Option<MadeTable>> {
+            Ok(self.made.borrow().get(step_name).cloned())
+        }
+
         fn get_step_state(&self, step_name: &str) -> Result<Option<StepState>> {
+            if let Some(left) = self.reads_before_failure.get() {
+                self.reads_before_failure.set(left.checked_sub(1));
+                if left == 0 {
+                    return Err(Error::StateBackend("state read failed".to_string()));
+                }
+            }
             Ok(self.states.borrow().get(step_name).cloned())
         }
 
         fn record_step(
             &self,
             step_name: &str,
-            sql_hash: &str,
-            artifact_hash: &str,
-            pack_hash: &str,
-            param_hash: &str,
-            remote_state: &str,
-            input_hash: &str,
+            ran_with: RanWith<'_>,
             status: StepStatus,
         ) -> Result<()> {
+            let RanWith {
+                sql_hash,
+                artifact_hash,
+                pack_hash,
+                param_hash,
+                remote_state,
+                input_hash,
+            } = ran_with;
             let mut states = self.states.borrow_mut();
             let last_success_sql_hash = if status == StepStatus::Success {
                 sql_hash.to_string()
@@ -711,7 +818,8 @@ pub mod mock {
                     last_success_sql_hash,
                     last_run_at: {
                         self.writes.set(self.writes.get() + 1);
-                        self.writes.get().to_string()
+                        // Padded, so that later sorts after earlier, as a timestamp does.
+                        format!("{:06}", self.writes.get())
                     },
                     status,
                 },
@@ -774,6 +882,77 @@ mod tests {
         );
     }
 
+    // One moment is recorded as one time whatever zone the machine is in, so a step that
+    // runs after the clocks go back is still the later one.
+    #[test]
+    fn a_step_is_recorded_at_the_same_time_in_every_time_zone() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        // One transaction, within which the current time stands still.
+        conn.execute_batch("BEGIN").unwrap();
+        let recorded = |zone: &str| -> String {
+            conn.execute_batch(&format!("SET TimeZone = '{zone}'"))
+                .unwrap();
+            conn.query_row(
+                &format!("SELECT CAST(CAST({UTC_NOW} AS TIMESTAMP) AS VARCHAR)"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(recorded("Australia/Sydney"), recorded("America/New_York"));
+    }
+
+    // What a step made in another database is remembered from the moment its write
+    // lands, before the step is recorded at all, and each later record of the step
+    // keeps it.
+    #[test]
+    fn a_made_table_is_remembered_across_records_of_its_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = DuckDbStateBackend::new(&dir.path().join("build/state.duckdb"));
+        backend.init().unwrap();
+        assert_eq!(backend.made_table("send").unwrap(), None);
+
+        let made = MadeTable {
+            address: "postgres://db.example:5432/app".to_string(),
+            table: "public.region_summary".to_string(),
+            columns: vec![("region".to_string(), "VARCHAR".to_string())],
+        };
+        backend.record_made_table("send", &made).unwrap();
+        assert_eq!(backend.made_table("send").unwrap(), Some(made.clone()));
+        let before = backend.get_step_state("send").unwrap().unwrap();
+        assert_eq!(
+            before.status,
+            StepStatus::Failed,
+            "a step with only a made table has not succeeded"
+        );
+
+        for status in [StepStatus::Failed, StepStatus::Success] {
+            let ran_with = RanWith {
+                sql_hash: "abc",
+                ..RanWith::default()
+            };
+            backend.record_step("send", ran_with, status).unwrap();
+            assert_eq!(backend.made_table("send").unwrap(), Some(made.clone()));
+        }
+        assert_eq!(backend.made_table("summary").unwrap(), None);
+
+        let wider = MadeTable {
+            columns: vec![
+                ("region".to_string(), "VARCHAR".to_string()),
+                ("tax".to_string(), "DOUBLE".to_string()),
+            ],
+            ..made
+        };
+        backend.record_made_table("send", &wider).unwrap();
+        assert_eq!(backend.made_table("send").unwrap(), Some(wider));
+        let after = backend.get_step_state("send").unwrap().unwrap();
+        assert_eq!(
+            (after.sql_hash.as_str(), after.status),
+            ("abc", StepStatus::Success),
+            "recording a made table leaves the step's own record alone"
+        );
+    }
+
     #[test]
     fn a_snapshot_reads_what_was_recorded_and_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -786,7 +965,15 @@ mod tests {
 
         backend.init().unwrap();
         backend
-            .record_step("load", "abc", "def", "", "", "", "", StepStatus::Success)
+            .record_step(
+                "load",
+                RanWith {
+                    sql_hash: "abc",
+                    artifact_hash: "def",
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
             .unwrap();
         let snapshot = backend.snapshot().unwrap();
         let load = snapshot.get_step_state("load").unwrap().unwrap();
@@ -798,7 +985,15 @@ mod tests {
         assert!(snapshot.get_step_state("other").unwrap().is_none());
         assert!(
             snapshot
-                .record_step("load", "x", "y", "", "", "", "", StepStatus::Failed)
+                .record_step(
+                    "load",
+                    RanWith {
+                        sql_hash: "x",
+                        artifact_hash: "y",
+                        ..RanWith::default()
+                    },
+                    StepStatus::Failed
+                )
                 .is_err()
         );
     }
@@ -844,12 +1039,12 @@ mod tests {
         backend
             .record_step(
                 "probe",
-                "h",
-                "a",
-                "addr@0123",
-                "",
-                "",
-                "",
+                RanWith {
+                    sql_hash: "h",
+                    artifact_hash: "a",
+                    pack_hash: "addr@0123",
+                    ..RanWith::default()
+                },
                 StepStatus::Success,
             )
             .unwrap();
@@ -909,7 +1104,16 @@ mod tests {
 
         let fp = r#"{"year":"0123"}"#;
         backend
-            .record_step("trending", "h", "a", "", fp, "", "", StepStatus::Success)
+            .record_step(
+                "trending",
+                RanWith {
+                    sql_hash: "h",
+                    artifact_hash: "a",
+                    param_hash: fp,
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
             .unwrap();
         assert_eq!(
             backend
@@ -974,12 +1178,12 @@ mod tests {
         backend
             .record_step(
                 "remote",
-                "h",
-                "a",
-                "",
-                "",
-                validators,
-                "",
+                RanWith {
+                    sql_hash: "h",
+                    artifact_hash: "a",
+                    remote_state: validators,
+                    ..RanWith::default()
+                },
                 StepStatus::Success,
             )
             .unwrap();
@@ -1029,7 +1233,16 @@ mod tests {
         assert_eq!(input(&backend, "load"), "");
 
         backend
-            .record_step("shape", "h", "a", "", "", "", "in1", StepStatus::Success)
+            .record_step(
+                "shape",
+                RanWith {
+                    sql_hash: "h",
+                    artifact_hash: "a",
+                    input_hash: "in1",
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
             .unwrap();
         assert_eq!(input(&backend, "shape"), "in1");
         assert_eq!(input(&backend.snapshot().unwrap(), "shape"), "in1");
@@ -1134,7 +1347,14 @@ mod tests {
 
         // Record and retrieve.
         backend
-            .record_step("foo", "abc123", "", "", "", "", "", StepStatus::Success)
+            .record_step(
+                "foo",
+                RanWith {
+                    sql_hash: "abc123",
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
             .unwrap();
         let state = backend.get_step_state("foo").unwrap().unwrap();
         assert_eq!(state.sql_hash, "abc123");
@@ -1198,7 +1418,14 @@ mod tests {
         );
         // Tables are usable.
         backend
-            .record_step("s", "h", "", "", "", "", "", StepStatus::Success)
+            .record_step(
+                "s",
+                RanWith {
+                    sql_hash: "h",
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
             .unwrap();
         assert_eq!(backend.get_step_state("s").unwrap().unwrap().sql_hash, "h");
     }
@@ -1214,7 +1441,14 @@ mod tests {
         let sql = "CREATE TABLE foo (id INT);";
         let hash = content_hash(sql.as_bytes());
         backend
-            .record_step("load", &hash, "", "", "", "", "", StepStatus::Success)
+            .record_step(
+                "load",
+                RanWith {
+                    sql_hash: &hash,
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
             .unwrap();
 
         let state = backend.get_step_state("load").unwrap().unwrap();
