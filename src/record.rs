@@ -2151,6 +2151,14 @@ fn read_as_operation_until(
     catalogue: &[Operation],
     stopped: &dyn Fn() -> bool,
 ) -> Result<Option<(&'static str, Reading)>> {
+    crate::sql_tree::on_deep_stack(|| read_on_deep_stack(sql, catalogue, stopped))
+}
+
+fn read_on_deep_stack(
+    sql: &str,
+    catalogue: &[Operation],
+    stopped: &dyn Fn() -> bool,
+) -> Result<Option<(&'static str, Reading)>> {
     let ended = || refused("the reading of the statement was stopped".to_string());
     if stopped() {
         return Err(ended());
@@ -2223,11 +2231,10 @@ impl<'a> Statement<'a> {
         };
         let con = crate::scratch_duckdb::open_in_memory()
             .map_err(|e| refused_by(format!("opened no in-memory database ({e})")))?;
-        let Some(tree) = tree(&con, text) else {
-            return Err(refused_by(
-                "gave no tree from `json_serialize_sql`".to_string(),
-            ));
-        };
+        let json = tree_json(&con, text)
+            .map_err(|e| refused_by(format!("gave no tree from `json_serialize_sql` ({e})")))?;
+        let tree = crate::sql_tree::parse(&json)
+            .map_err(|reason| refused(format!("arc cannot read the statement: {reason}")))?;
         Ok(Statement {
             text: text.to_string(),
             shape: unlocated(&tree),
@@ -2254,20 +2261,23 @@ pub(crate) fn duckdb_sql_tree(text: &str) -> Option<serde_json::Value> {
 }
 
 /// DuckDB's tree of `text`, from `json_serialize_sql` on `con`, or `None` when
-/// the query fails or answers something other than JSON. The function takes a
-/// `VARCHAR` and refuses a parameter of no type, and answers DuckDB's `JSON`
-/// type, so each side is cast.
+/// the query fails or answers something [`crate::sql_tree::parse`] refuses.
 fn tree(con: &duckdb::Connection, text: &str) -> Option<serde_json::Value> {
+    crate::sql_tree::parse(&tree_json(con, text).ok()?).ok()
+}
+
+/// The JSON of [`tree`], as DuckDB wrote it. The function takes a `VARCHAR` and
+/// refuses a parameter of no type, and answers DuckDB's `JSON` type, so each side
+/// is cast.
+fn tree_json(con: &duckdb::Connection, text: &str) -> duckdb::Result<String> {
     let query = "SELECT json_serialize_sql(?::VARCHAR)::VARCHAR";
-    con.query_row(query, [text], |row| row.get::<_, String>(0))
-        .ok()
-        .and_then(|tree| serde_json::from_str(&tree).ok())
+    con.query_row(query, [text], |row| row.get(0))
 }
 
 /// `tree` with each `query_location` and `query_location_length` key left out, at
 /// every depth: DuckDB 2.0 gives a node the length of its text as well as where it
 /// starts, and `"order"` is longer than `order`, or `*` than nothing.
-fn unlocated(tree: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn unlocated(tree: &serde_json::Value) -> serde_json::Value {
     match tree {
         serde_json::Value::Object(node) => node
             .iter()
@@ -2772,6 +2782,19 @@ impl Operation {
     }
 
     fn model_with_mode(
+        &self,
+        on: Option<&str>,
+        reads: &serde_json::Map<String, serde_json::Value>,
+        name: &str,
+        arguments: &serde_json::Map<String, serde_json::Value>,
+        mode: database_ops::ManifestMode<'_>,
+    ) -> Result<BuiltModel> {
+        crate::sql_tree::on_deep_stack(|| {
+            self.model_on_deep_stack(on, reads, name, arguments, mode)
+        })
+    }
+
+    fn model_on_deep_stack(
         &self,
         on: Option<&str>,
         reads: &serde_json::Map<String, serde_json::Value>,

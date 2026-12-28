@@ -654,6 +654,7 @@ const MODULE_FILES: [&str; 226] = [
     // Private to the crate.
     "skills.rs",
     "spec.rs",
+    "sql_tree.rs",
     "state.rs",
     // What a step an operator makes is given: `arc step describe`. Private to the
     // crate, and compiled only with the CLI.

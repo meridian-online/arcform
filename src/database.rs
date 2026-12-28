@@ -673,7 +673,8 @@ impl Attached {
                 }
             })
         };
-        let result = work(&self.conn);
+        // DuckDB plans a nested query by recursion, on the stack it is called on.
+        let result = crate::sql_tree::on_deep_stack(|| work(&self.conn));
         // Dropping the sender wakes the watcher, which is joined so that no interrupt
         // can land on the statement after this one.
         drop(done);
@@ -1064,14 +1065,14 @@ pub(super) fn query_duckdb_many(
             }
         })
     };
-    let written = (|| -> duckdb::Result<i64> {
+    let written = crate::sql_tree::on_deep_stack(|| -> duckdb::Result<i64> {
         conn.execute_batch(&format!("COPY ({select}) TO {file} (FORMAT parquet)"))?;
         conn.query_row(
             &format!("SELECT count(*) FROM read_parquet({file})"),
             [],
             |r| r.get::<_, i64>(0),
         )
-    })();
+    });
     drop(done);
     let _ = watcher.join();
 
