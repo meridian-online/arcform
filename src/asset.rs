@@ -717,12 +717,6 @@ impl AssetGraph {
                         step_assets
                             .through_destroys
                             .extend(sql_assets.through_destroys.values().flatten().cloned());
-                        for table in step_assets
-                            .through_creates
-                            .intersection(&step_assets.through_destroys)
-                        {
-                            step_assets.through_replaces.insert(table.clone());
-                        }
                         step_assets.internal.extend(sql_assets.internal);
                         step_assets.destroys.extend(sql_assets.destroys);
                         step_assets.tracks_creates.extend(sql_assets.tracks_creates);
@@ -897,6 +891,20 @@ impl AssetGraph {
                     "asset '{}' references step '{}' which does not exist",
                     asset_name, override_entry.produced_by
                 ));
+            }
+        }
+
+        // A step that creates a local-connection table after it was dropped (in the same
+        // step or an earlier step) replaces the table's contents.
+        let mut destroyed_through: BTreeSet<String> = BTreeSet::new();
+        for step_name in &graph.step_order {
+            if let Some(sa) = graph.steps.get_mut(step_name) {
+                destroyed_through.extend(sa.through_destroys.iter().cloned());
+                for table in &sa.through_creates {
+                    if destroyed_through.remove(table) {
+                        sa.through_replaces.insert(table.clone());
+                    }
+                }
             }
         }
 
@@ -4123,6 +4131,21 @@ steps:
         )
         .unwrap();
         std::fs::write(
+            p.join("models/drop_v.sql"),
+            "DROP TABLE IF EXISTS side.v;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/create_v.sql"),
+            "CREATE TABLE side.v (id INT);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/insert_v.sql"),
+            "INSERT INTO side.v VALUES (1);\n",
+        )
+        .unwrap();
+        std::fs::write(
             p.join("models/make_t.sql"),
             "CREATE OR REPLACE TABLE side.t AS SELECT 1 AS id;\n",
         )
@@ -4154,7 +4177,7 @@ steps:
         .unwrap();
 
         let manifest = Manifest::from_yaml_str(
-            "name: mut_prop\nengine: duckdb\nconnections:\n  side:\n    type: duckdb\n    path: ./build/side.db\nsteps:\n  - name: make_side\n    command: true\n    produces: [build/side.db]\n  - name: init_if_absent\n    sql: models/init_if_absent.sql\n  - name: make_t\n    sql: models/make_t.sql\n  - name: bump_t\n    sql: models/bump_t.sql\n  - name: insert_t\n    sql: models/insert_t.sql\n  - name: drop_and_create\n    sql: models/drop_and_create.sql\n  - name: insert_u\n    sql: models/insert_u.sql\n  - name: write_part\n    sql: models/write_part.sql\n  - name: read_glob\n    sql: models/read_glob.sql\n  - name: write_glob\n    command: true\n    produces: [build/glob/*.csv]\n  - name: read_csv_file\n    sql: models/read_csv_file.sql\n  - name: dw_replace\n    op: database_write@1\n    with:\n      table: summary\n      connection: side\n      into: r\n      mode: replace\n  - name: dw_add_new\n    op: database_write@1\n    with:\n      table: summary\n      connection: side\n      into: a\n      mode: add_new\n      key: [id]\n",
+            "name: mut_prop\nengine: duckdb\nconnections:\n  side:\n    type: duckdb\n    path: ./build/side.db\nsteps:\n  - name: make_side\n    command: true\n    produces: [build/side.db]\n  - name: init_if_absent\n    sql: models/init_if_absent.sql\n  - name: make_t\n    sql: models/make_t.sql\n  - name: bump_t\n    sql: models/bump_t.sql\n  - name: insert_t\n    sql: models/insert_t.sql\n  - name: drop_and_create\n    sql: models/drop_and_create.sql\n  - name: insert_u\n    sql: models/insert_u.sql\n  - name: drop_v\n    sql: models/drop_v.sql\n  - name: create_v\n    sql: models/create_v.sql\n  - name: insert_v\n    sql: models/insert_v.sql\n  - name: write_part\n    sql: models/write_part.sql\n  - name: read_glob\n    sql: models/read_glob.sql\n  - name: write_glob\n    command: true\n    produces: [build/glob/*.csv]\n  - name: read_csv_file\n    sql: models/read_csv_file.sql\n  - name: dw_replace\n    op: database_write@1\n    with:\n      table: summary\n      connection: side\n      into: r\n      mode: replace\n  - name: dw_add_new\n    op: database_write@1\n    with:\n      table: summary\n      connection: side\n      into: a\n      mode: add_new\n      key: [id]\n",
         )
         .unwrap();
         let graph = AssetGraph::build(&manifest, p);
@@ -4169,11 +4192,16 @@ steps:
             "{from_table:?}"
         );
 
-        // `DROP` + `CREATE` in one step replaces the table and propagates to `insert_u`.
+        // `DROP` + `CREATE` in one step or split across steps replaces the table.
         let from_drop_create = graph.downstream_steps(&["drop_and_create".to_string()]);
         assert!(
             from_drop_create.contains(&"insert_u".to_string()),
             "{from_drop_create:?}"
+        );
+        let from_split_create = graph.downstream_steps(&["create_v".to_string()]);
+        assert!(
+            from_split_create.contains(&"insert_v".to_string()),
+            "{from_split_create:?}"
         );
 
         // `CREATE TABLE IF NOT EXISTS` does not replace existing rows, so it does not

@@ -2320,31 +2320,35 @@ pub(super) fn upstream_inputs(
                 earlier && sa.feeds_read(read, read_kind)
             })
             .collect();
-        enum SingleHash<'a> {
+        enum ContentHash<'a> {
             Producer(&'a str, &'a StepAssets, &'a String),
-            Reader(&'a str),
+            Reader,
         }
-        let single_hash = match producers.as_slice() {
-            [(producer_name, producer)] if assets.produces_matching(read, read_kind).is_none() => {
-                if let Some(prod_asset) = producer.produces_matching(read, read_kind) {
-                    is_hashable_kind(producer, prod_asset).then_some(SingleHash::Producer(
+        let content_hash =
+            if !producers.is_empty() && assets.produces_matching(read, read_kind).is_none() {
+                if let [(producer_name, producer)] = producers.as_slice()
+                    && let Some(prod_asset) = producer.produces_matching(read, read_kind)
+                {
+                    is_hashable_kind(producer, prod_asset).then_some(ContentHash::Producer(
                         producer_name,
                         producer,
                         prod_asset,
                     ))
-                } else if !producer.produces_or_contains(read, read_kind)
-                    && is_hashable_kind(assets, read)
+                } else if is_hashable_kind(assets, read)
+                    && producers
+                        .iter()
+                        .all(|(_, sa)| !sa.produces_or_contains(read, read_kind))
                 {
-                    Some(SingleHash::Reader(producer_name))
+                    Some(ContentHash::Reader)
                 } else {
                     None
                 }
-            }
-            _ => None,
-        };
-        if let Some(target) = single_hash {
-            let (producer_name, digest) = match target {
-                SingleHash::Producer(producer_name, producer, prod_asset) => {
+            } else {
+                None
+            };
+        if let Some(target) = content_hash {
+            let digest = match target {
+                ContentHash::Producer(producer_name, producer, prod_asset) => {
                     let raw = match producer.declared_case.get(prod_asset) {
                         Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
                         Some(raws) if raws.len() > 1 => return Ok(None),
@@ -2352,7 +2356,7 @@ pub(super) fn upstream_inputs(
                     };
                     let producer_step = steps.iter().copied().find(|s| s.name == producer_name);
                     let producer_expands_tilde = producer_step.is_some_and(step_expands_tilde);
-                    let digest = hash_asset_for_step(
+                    hash_asset_for_step(
                         step,
                         read,
                         dir,
@@ -2360,16 +2364,15 @@ pub(super) fn upstream_inputs(
                         declared_kind_of(producer, prod_asset),
                         home.as_deref(),
                         producer_expands_tilde,
-                    );
-                    (producer_name, digest)
+                    )
                 }
-                SingleHash::Reader(producer_name) => {
+                ContentHash::Reader => {
                     let raw = match assets.declared_case.get(read) {
                         Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
                         Some(raws) if raws.len() > 1 => return Ok(None),
                         _ => read,
                     };
-                    let digest = hash_asset_for_step(
+                    hash_asset_for_step(
                         step,
                         read,
                         dir,
@@ -2377,22 +2380,31 @@ pub(super) fn upstream_inputs(
                         read_kind,
                         home.as_deref(),
                         step_expands_tilde(step),
-                    );
-                    (producer_name, digest)
+                    )
                 }
             };
-            let producer_step = steps.iter().copied().find(|s| s.name == producer_name);
             match digest {
                 Some(digest) => {
                     let key = format!("read\u{1f}{read}");
-                    runs.insert(key.clone(), last_run(producer_name)?);
+                    let mut latest_run = NEVER_RAN.to_string();
+                    for (name, _) in &producers {
+                        let ran = last_run(name)?;
+                        if ran != NEVER_RAN && (latest_run == NEVER_RAN || ran > latest_run) {
+                            latest_run = ran;
+                        }
+                    }
+                    runs.insert(key.clone(), latest_run);
                     entries.insert(key, digest);
                 }
-                None if producer_step.is_some_and(|s| s.command.is_some()) => {
-                    entries.insert(
-                        format!("ran\u{1f}{producer_name}"),
-                        last_run(producer_name)?,
-                    );
+                None if producers.iter().all(|(name, _)| {
+                    steps
+                        .iter()
+                        .any(|s| &s.name == *name && s.command.is_some())
+                }) =>
+                {
+                    for (name, _) in &producers {
+                        entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
+                    }
                 }
                 None => return Ok(None),
             }
@@ -2586,6 +2598,7 @@ mod tests {
         std::fs::create_dir_all(p.join("build/dir")).unwrap();
         std::fs::write(p.join("build/out.csv"), "id\n1\n").unwrap();
         std::fs::write(p.join("build/raw/a.csv"), "id\n1\n").unwrap();
+        std::fs::write(p.join("build/raw/b.csv"), "id\n2\n").unwrap();
         std::fs::write(p.join("build/dir/a.csv"), "id\n1\n").unwrap();
         std::fs::write(
             p.join("models/read_out.sql"),
@@ -2624,7 +2637,7 @@ mod tests {
         .unwrap();
 
         let manifest = Manifest::from_yaml_str(
-            "name: up_inputs\nengine: duckdb\nconnections:\n  side:\n    type: duckdb\n    path: ./build/side.db\nsteps:\n  - name: emit\n    command: true\n    produces: [./build/out.csv]\n  - name: read_out\n    sql: models/read_out.sql\n  - name: emit_part\n    command: true\n    produces: [build/raw/a.csv]\n  - name: read_glob\n    sql: models/read_glob.sql\n  - name: emit_dir\n    command: true\n    produces: [build/dir/]\n  - name: read_in_dir\n    sql: models/read_in_dir.sql\n  - name: make_side\n    command: true\n    produces: [build/side.db]\n  - name: init_if_absent\n    sql: models/init_if_absent.sql\n  - name: make_t\n    sql: models/make_t.sql\n  - name: bump_t\n    sql: models/bump_t.sql\n  - name: insert_t\n    sql: models/insert_t.sql\n",
+            "name: up_inputs\nengine: duckdb\nconnections:\n  side:\n    type: duckdb\n    path: ./build/side.db\nsteps:\n  - name: emit\n    command: true\n    produces: [./build/out.csv]\n  - name: read_out\n    sql: models/read_out.sql\n  - name: emit_part_a\n    command: true\n    produces: [build/raw/a.csv]\n  - name: emit_part_b\n    command: true\n    produces: [build/raw/b.csv]\n  - name: read_glob\n    sql: models/read_glob.sql\n  - name: emit_dir\n    command: true\n    produces: [build/dir/]\n  - name: read_in_dir\n    sql: models/read_in_dir.sql\n  - name: make_side\n    command: true\n    produces: [build/side.db]\n  - name: init_if_absent\n    sql: models/init_if_absent.sql\n  - name: make_t\n    sql: models/make_t.sql\n  - name: bump_t\n    sql: models/bump_t.sql\n  - name: insert_t\n    sql: models/insert_t.sql\n",
         )
         .unwrap();
         let graph = AssetGraph::build(&manifest, p);
@@ -2637,7 +2650,8 @@ mod tests {
         let state = MockStateBackend::new();
         for name in [
             "emit",
-            "emit_part",
+            "emit_part_a",
+            "emit_part_b",
             "emit_dir",
             "make_side",
             "init_if_absent",
@@ -2673,7 +2687,8 @@ mod tests {
             .unwrap();
         assert_ne!(first.all, second.all);
 
-        // Glob reader fed by single file producer hashes the glob bytes directly.
+        // Glob reader fed by two file producers hashes the glob bytes directly (and records
+        // the latest producer run under `runs`, not `ran\x1f...`).
         let glob_step = leaves.iter().find(|s| s.name == "read_glob").unwrap();
         let glob_first = upstream_inputs(glob_step, &leaves, p, &state, &graph, &all_produced)
             .unwrap()
@@ -2683,8 +2698,16 @@ mod tests {
             "{:?}",
             glob_first.before
         );
-        assert!(!glob_first.before.contains_key("ran\u{1f}emit_part"));
-        std::fs::write(p.join("build/raw/a.csv"), "id\n2\n").unwrap();
+        assert!(!glob_first.before.contains_key("ran\u{1f}emit_part_a"));
+        assert!(!glob_first.before.contains_key("ran\u{1f}emit_part_b"));
+        assert_ne!(
+            glob_first
+                .runs
+                .get("read\u{1f}build/raw/*.csv")
+                .map(String::as_str),
+            Some(NEVER_RAN)
+        );
+        std::fs::write(p.join("build/raw/b.csv"), "id\n3\n").unwrap();
         let glob_second = upstream_inputs(glob_step, &leaves, p, &state, &graph, &all_produced)
             .unwrap()
             .unwrap();

@@ -4560,3 +4560,117 @@ steps:
     );
     assert_eq!(side_count(), "1");
 }
+
+#[test]
+fn two_ungated_commands_feeding_one_glob_skip_appending_reader_until_bytes_change() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  b_val:
+    type: string
+    default: "2"
+steps:
+  - name: init_t
+    sql: init_t.sql
+  - name: emit_a
+    command: "mkdir -p build/raw && printf 'id\\n1\\n' > build/raw/a.csv"
+    produces: [build/raw/a.csv]
+  - name: emit_b
+    command: "mkdir -p build/raw && printf 'id\\n%s\\n' \"$ARC_PARAM_B_VAL\" > build/raw/b.csv"
+    produces: [build/raw/b.csv]
+  - name: append_glob
+    sql: append_glob.sql
+"#,
+        ),
+        ("init_t.sql", "CREATE TABLE IF NOT EXISTS t (id INT);"),
+        (
+            "append_glob.sql",
+            "INSERT INTO t SELECT id FROM read_csv_auto('build/raw/*.csv');",
+        ),
+    ]);
+
+    // Run 1: emits a.csv (1) and b.csv (2), appends 2 rows to t.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("b_val", "2")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["2"]]);
+
+    // Run 2 (unchanged): both ungated commands rewrite identical bytes; append_glob stays
+    // hash_clean and t still has 2 rows.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("b_val", "2")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "append_glob")["status"]["skip_reason"],
+        "hash_clean",
+        "{l2}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["2"]]);
+
+    // Run 3 (b.csv bytes change): append_glob re-runs and appends the 2 updated rows (total 4).
+    let (code, stdout, stderr) = run_params(dir.path(), &[("b_val", "3")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    assert_eq!(
+        entry(&l3, "append_glob")["status"]["state"],
+        "success",
+        "{l3}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["4"]]);
+}
+
+#[test]
+fn local_connection_split_drop_and_create_reruns_downstream_insert_on_rerun() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+connections:
+  side:
+    type: duckdb
+    path: build/side.db
+    read_only: false
+steps:
+  - name: drop_t
+    sql: drop_t.sql
+  - name: create_t
+    sql: create_t.sql
+  - name: insert_t
+    sql: insert_t.sql
+"#,
+        ),
+        ("drop_t.sql", "DROP TABLE IF EXISTS side.t;"),
+        ("create_t.sql", "CREATE TABLE side.t (id INT);"),
+        ("insert_t.sql", "INSERT INTO side.t VALUES (1);"),
+    ]);
+
+    let side_count = || -> String {
+        let out = std::process::Command::new("duckdb")
+            .args([
+                "-csv",
+                "-noheader",
+                dir.path().join("build/side.db").to_str().unwrap(),
+                "SELECT count(*) FROM t;",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+
+    // Run 1: drops (if exists), creates side.t, inserts 1 row.
+    let (code, stdout, stderr) = run_params(dir.path(), &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(side_count(), "1");
+
+    // Run 2: drop_t and create_t re-run because side.db changed after insert_t; create_t
+    // counts as replacing side.t, so insert_t re-runs and side.t still holds 1 row.
+    let (code, stdout, stderr) = run_params(dir.path(), &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(entry(&l2, "insert_t")["status"]["state"], "success", "{l2}");
+    assert_eq!(side_count(), "1");
+}
