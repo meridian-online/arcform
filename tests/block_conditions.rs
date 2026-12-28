@@ -1632,3 +1632,81 @@ steps:
         "unreached inline check must not mask step failure:\n{combined}"
     );
 }
+
+#[test]
+fn arc_test_with_fixtured_fetch_in_yes_block_still_runs_loader_and_catches_check_failure() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  mode:
+    type: string
+    default: api
+steps:
+  - name: from_api
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'api'"
+    steps:
+      - name: fetch_api
+        op: http_fetch@1
+        with:
+          url: https://example.com/raw.csv
+          out: build/raw.csv
+  - name: from_file
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'file'"
+    steps:
+      - name: make_file
+        sql: make_file.sql
+  - name: load
+    sql: load.sql
+  - name: positive_prices
+    check: positive_prices.sql
+    risk: non-positive price published
+"#,
+        ),
+        (
+            "make_file.sql",
+            "COPY (SELECT 1 AS id, 99 AS price) TO 'build/raw.csv' (HEADER, DELIMITER ',');",
+        ),
+        (
+            "load.sql",
+            "CREATE OR REPLACE TABLE prices AS SELECT * FROM read_csv('build/raw.csv', header = true);",
+        ),
+        (
+            "positive_prices.sql",
+            "SELECT * FROM prices WHERE price <= 0;",
+        ),
+        ("testdata/good.csv", "id,price\n1,10\n"),
+        ("testdata/bad.csv", "id,price\n1,-5\n"),
+        (
+            "tests.yaml",
+            r#"- name: good_rows
+  risk: loader must run over fixtured file from yes block
+  params:
+    mode: api
+  fixtures:
+    fetch_api: testdata/good.csv
+  checks:
+    - SELECT * FROM prices WHERE price != 10
+- name: bad_rows
+  risk: protocol check must fail on negative price in fixtured file
+  params:
+    mode: api
+  fixtures:
+    fetch_api: testdata/bad.csv
+"#,
+        ),
+    ]);
+
+    let (code, stdout, stderr) = arc_cmd(dir.path(), &["test", "good_rows"], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    let (code, stdout, stderr) = arc_cmd(dir.path(), &["test", "bad_rows"], &[]);
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("positive_prices") && combined.contains("non-positive price published"),
+        "expected failing Protocol check on fixtured file, got:\n{combined}"
+    );
+}

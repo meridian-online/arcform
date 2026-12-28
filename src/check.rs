@@ -843,7 +843,8 @@ pub(crate) fn refuse_check_shapes_with_sql(
 
 /// Read placed block assets written by `arc test` or `arc lake check` from
 /// [`BLOCK_ASSETS_FILE_ENV`], returning an empty map for an ordinary `arc run`.
-fn placed_block_assets_from_env() -> std::collections::BTreeMap<String, crate::asset::StepAssets> {
+pub(crate) fn placed_block_assets_from_env()
+-> std::collections::BTreeMap<String, crate::asset::StepAssets> {
     let Some(path) = std::env::var_os(BLOCK_ASSETS_FILE_ENV) else {
         return std::collections::BTreeMap::new();
     };

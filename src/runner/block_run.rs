@@ -55,6 +55,7 @@ pub(super) fn is_upstream_skipped(
         return false;
     };
     let earlier = &asset_graph.step_order[..pos];
+    let placed_block_assets = check::placed_block_assets_from_env();
     for read in &assets.reads {
         if assets.produces.contains(read) {
             continue;
@@ -73,7 +74,12 @@ pub(super) fn is_upstream_skipped(
                     .is_some_and(|sa| sa.produces_or_contains(read, read_kind))
             })
             .collect();
+        let placed_by_active_block = placed_block_assets.iter().any(|(block_name, placed_sa)| {
+            placed_sa.creates_or_contains(read, read_kind)
+                && !contract::is_condition_skipped(step_outcomes, block_name)
+        });
         if !producers.is_empty()
+            && !placed_by_active_block
             && producers
                 .iter()
                 .all(|p| contract::is_condition_skipped(step_outcomes, p))
