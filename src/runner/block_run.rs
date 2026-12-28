@@ -262,7 +262,8 @@ fn has_other_matching_files_on_disk(
 ) -> bool {
     match read_kind {
         AssetKind::Pattern => {
-            let (root, pattern_rest) = if read_raw.starts_with('/') {
+            let is_abs = read_raw.starts_with('/');
+            let (root, pattern_rest) = if is_abs {
                 (std::path::PathBuf::from("/"), read_raw)
             } else {
                 (dir.to_path_buf(), read_raw)
@@ -279,11 +280,15 @@ fn has_other_matching_files_on_disk(
                 return true;
             }
             matches.iter().any(|path| {
-                let rel = path
-                    .strip_prefix(&root)
-                    .unwrap_or(path)
-                    .to_string_lossy()
-                    .replace(std::path::MAIN_SEPARATOR, "/");
+                let rel = if is_abs {
+                    path.to_string_lossy()
+                        .replace(std::path::MAIN_SEPARATOR, "/")
+                } else {
+                    path.strip_prefix(&root)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .replace(std::path::MAIN_SEPARATOR, "/")
+                };
                 !contract::file_covered_by_skipped_inner(&rel, skipped_inner)
             })
         }
@@ -689,34 +694,32 @@ pub(super) fn run_block(
     // files, and declared/operator outputs) count as makers; in-place mutations (`changes`)
     // are not makers.
     let mut block_assets: BTreeMap<String, String> = BTreeMap::new();
+    let record_step_assets = |sa: &crate::asset::StepAssets,
+                              target: &mut BTreeMap<String, String>| {
+        for created in &sa.creates {
+            let kind = sa
+                .declared_kind
+                .get(created)
+                .copied()
+                .unwrap_or(AssetKind::Table);
+            target
+                .entry(crate::asset::canonical_asset_key(created, kind))
+                .or_insert_with(|| sa.as_written(created).to_string());
+        }
+        for table in &sa.through_creates {
+            target.entry(table.clone()).or_insert_with(|| table.clone());
+        }
+    };
     for inner in block.steps.as_deref().unwrap_or_default() {
         if let Some(sa) = run.asset_graph.steps.get(&inner.name) {
-            for created in &sa.creates {
-                block_assets
-                    .entry(created.clone())
-                    .or_insert_with(|| sa.as_written(created).to_string());
-            }
-            for table in &sa.through_creates {
-                block_assets
-                    .entry(table.clone())
-                    .or_insert_with(|| table.clone());
-            }
+            record_step_assets(sa, &mut block_assets);
         }
     }
     let placed = check::placed_block_assets_from_env()?;
     if placed.drive_skips
         && let Some(placed_sa) = placed.blocks.get(&block.name)
     {
-        for created in &placed_sa.creates {
-            block_assets
-                .entry(created.clone())
-                .or_insert_with(|| placed_sa.as_written(created).to_string());
-        }
-        for table in &placed_sa.through_creates {
-            block_assets
-                .entry(table.clone())
-                .or_insert_with(|| table.clone());
-        }
+        record_step_assets(placed_sa, &mut block_assets);
     }
     for (earlier_block, earlier_assets) in &progress.yes_blocks {
         if let Some((_, shared)) = block_assets

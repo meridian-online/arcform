@@ -1438,6 +1438,18 @@ fn check_written_path_against_inputs(
     Ok(())
 }
 
+/// Canonical comparison key for an asset: filesystem assets (`File`, `Directory`, `Pattern`)
+/// use [`crate::manifest::normalize_declared_path`] (lowercased) so `./build/out.csv` and
+/// `build/out.csv` compare equal, while tables and remotes keep their lowercased names.
+pub(crate) fn canonical_asset_key(name: &str, kind: AssetKind) -> String {
+    match kind {
+        AssetKind::File | AssetKind::Directory | AssetKind::Pattern => {
+            crate::manifest::normalize_declared_path(name).to_lowercase()
+        }
+        AssetKind::Table | AssetKind::Remote => name.to_lowercase(),
+    }
+}
+
 impl StepAssets {
     /// Whether this step produces `read_asset` directly, or produces a `Directory` asset
     /// containing `read_asset`.
@@ -1445,23 +1457,40 @@ impl StepAssets {
         self.set_or_contains(&self.produces, read_asset, read_kind)
     }
 
-    /// Whether this step creates `read_asset` directly, creates a `Directory` asset
-    /// containing `read_asset`, or creates a `Pattern` asset matching a `File` read
-    /// (excluding in-place `changes`).
+    /// Whether this step creates `read_asset` directly (normalising filesystem paths so
+    /// `./build/out.csv` and `build/out.csv` match), creates a `Directory` asset containing
+    /// `read_asset`, or creates a `Pattern` asset matching a `File` read (excluding in-place
+    /// `changes`).
     pub(crate) fn creates_or_contains(&self, read_asset: &str, read_kind: AssetKind) -> bool {
         if self.set_or_contains(&self.creates, read_asset, read_kind) {
             return true;
         }
-        if read_kind == AssetKind::File {
-            let read_norm = crate::manifest::normalize_declared_path(read_asset);
-            let path_parts: Vec<&str> = read_norm.split('/').collect();
+        if matches!(
+            read_kind,
+            AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+        ) {
+            let read_norm = canonical_asset_key(read_asset, read_kind);
+            let read_parts: Vec<&str> = read_norm.split('/').collect();
             return self.creates.iter().any(|made| {
-                if self.declared_kind.get(made).copied() != Some(AssetKind::Pattern) {
+                let made_kind = self
+                    .declared_kind
+                    .get(made)
+                    .copied()
+                    .unwrap_or(AssetKind::Table);
+                if !matches!(
+                    made_kind,
+                    AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+                ) {
                     return false;
                 }
-                let made_norm = crate::manifest::normalize_declared_path(made);
-                let pat_parts: Vec<&str> = made_norm.split('/').collect();
-                crate::runner::pattern_matches(&pat_parts, &path_parts)
+                let made_norm = canonical_asset_key(made, made_kind);
+                made_norm == read_norm
+                    || (made_kind == AssetKind::Directory
+                        && asset_under_directory(&read_norm, &made_norm))
+                    || (read_kind == AssetKind::File && made_kind == AssetKind::Pattern && {
+                        let pat_parts: Vec<&str> = made_norm.split('/').collect();
+                        crate::runner::pattern_matches(&pat_parts, &read_parts)
+                    })
             });
         }
         false
@@ -3855,5 +3884,38 @@ steps:
                 .contains(&"export_db".to_string())
         );
         let _ = (dir, manifest);
+    }
+
+    #[test]
+    fn canonical_asset_key_and_creates_or_contains_normalise_filesystem_paths() {
+        assert_eq!(
+            canonical_asset_key("./build/Out.csv", AssetKind::File),
+            "build/out.csv"
+        );
+        assert_eq!(
+            canonical_asset_key("./build/dir/", AssetKind::Directory),
+            "build/dir"
+        );
+        assert_eq!(
+            canonical_asset_key("./build/*.csv", AssetKind::Pattern),
+            "build/*.csv"
+        );
+        assert_eq!(canonical_asset_key("Sales", AssetKind::Table), "sales");
+        assert_eq!(
+            canonical_asset_key("https://Example.com/a", AssetKind::Remote),
+            "https://example.com/a"
+        );
+
+        let mut sa = StepAssets::default();
+        sa.record_created("./build/out.csv", AssetKind::File);
+        sa.record_created("./build/dir/", AssetKind::Directory);
+        sa.record_created("./build/raw/*.csv", AssetKind::Pattern);
+        sa.record_created("tbl", AssetKind::Table);
+
+        assert!(sa.creates_or_contains("build/out.csv", AssetKind::File));
+        assert!(sa.creates_or_contains("build/dir/sub.csv", AssetKind::File));
+        assert!(sa.creates_or_contains("build/raw/a.csv", AssetKind::File));
+        assert!(!sa.creates_or_contains("./tbl", AssetKind::File));
+        assert!(!sa.creates_or_contains("build/other.csv", AssetKind::File));
     }
 }

@@ -1069,6 +1069,15 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
 ) -> Result<()> {
     use std::collections::{BTreeMap, BTreeSet};
 
+    let asset_key = |sa: &crate::asset::StepAssets, asset: &str| {
+        let kind = sa
+            .declared_kind
+            .get(asset)
+            .copied()
+            .unwrap_or(crate::asset_kind::AssetKind::Table);
+        crate::asset::canonical_asset_key(asset, kind)
+    };
+
     let mut creators: BTreeMap<String, Vec<(&str, Option<&str>)>> = BTreeMap::new();
     let mut through_creators: BTreeMap<String, Vec<(&str, Option<&str>)>> = BTreeMap::new();
     for leaf in manifest.leaves() {
@@ -1081,7 +1090,7 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
             .map(|b| b.name.as_str());
         for asset in &sa.creates {
             creators
-                .entry(asset.clone())
+                .entry(asset_key(sa, asset))
                 .or_default()
                 .push((leaf.name.as_str(), cond_block));
         }
@@ -1104,8 +1113,9 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
                 continue;
             };
             for asset in &sa.creates {
+                let key = asset_key(sa, asset);
                 if let Some((outer_step, _)) = creators
-                    .get(asset)
+                    .get(&key)
                     .into_iter()
                     .flatten()
                     .find(|(_, owner_block)| owner_block.is_none())
@@ -1118,7 +1128,7 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
                         block.name, inner.name
                     )));
                 }
-                created_in_block.insert(asset.clone());
+                created_in_block.insert(key);
             }
             for table in &sa.through_creates {
                 if let Some((outer_step, _)) = through_creators
@@ -1137,11 +1147,12 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
                 through_created_in_block.insert(table.clone());
             }
             for asset in sa.changes.iter().chain(&sa.destroys) {
-                if created_in_block.contains(asset) {
+                let key = asset_key(sa, asset);
+                if created_in_block.contains(&key) {
                     continue;
                 }
                 if let Some((outer_step, _)) = creators
-                    .get(asset)
+                    .get(&key)
                     .into_iter()
                     .flatten()
                     .find(|(_, owner_block)| *owner_block != Some(block.name.as_str()))

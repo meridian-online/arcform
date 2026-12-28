@@ -3905,3 +3905,163 @@ steps:
         "{l1}"
     );
 }
+
+#[test]
+fn two_yes_blocks_spelling_same_file_differently_collide_and_opposite_reader_still_runs() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  mode:
+    type: string
+    default: both
+steps:
+  - name: block_a
+    only_if: "SELECT getenv('ARC_PARAM_MODE') IN ('a', 'both')"
+    steps:
+      - name: write_a
+        command: "mkdir -p build && printf 'id\\n1\\n' > ./build/out.csv"
+        produces:
+          - ./build/out.csv
+  - name: block_b
+    only_if: "SELECT getenv('ARC_PARAM_MODE') IN ('b', 'both')"
+    steps:
+      - name: write_b
+        command: "mkdir -p build && printf 'id\\n2\\n' > build/out.csv"
+        produces:
+          - build/out.csv
+  - name: read_out
+    sql: read_out.sql
+"#,
+        ),
+        (
+            "read_out.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT id FROM read_csv_auto('build/out.csv');",
+        ),
+    ]);
+
+    // mode = both: ./build/out.csv and build/out.csv normalise to the same file, so the
+    // second block must fail before running.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "both")]);
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("block_a")
+            && combined.contains("block_b")
+            && combined.contains("both said yes"),
+        "expected two-yes collision naming both blocks, got:\n{combined}"
+    );
+
+    // mode = a: block_a writes ./build/out.csv and block_b skips; read_out (reading
+    // build/out.csv) must still run rather than skipping as upstream_skipped.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "a")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    assert_eq!(entry(&l1, "read_out")["status"]["state"], "success", "{l1}");
+    assert_eq!(rows(dir.path(), "SELECT id FROM summary"), vec![vec!["1"]]);
+
+    // Unconditional SQL step writing `./build/out.csv` and conditional block SQL step
+    // writing `build/out.csv` must be refused at load by refuse_conditional_outer_asset_writes.
+    let dir_outer = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: outer_write
+    sql: outer_write.sql
+  - name: maybe_write
+    only_if: "SELECT false"
+    steps:
+      - name: inner_write
+        sql: inner_write.sql
+"#,
+        ),
+        (
+            "outer_write.sql",
+            "COPY (SELECT 1 AS id) TO './build/out.csv' (HEADER, DELIMITER ',');",
+        ),
+        (
+            "inner_write.sql",
+            "COPY (SELECT 2 AS id) TO 'build/out.csv' (HEADER, DELIMITER ',');",
+        ),
+    ]);
+    let (code, stdout, stderr) = run_params(dir_outer.path(), &[]);
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("maybe_write") && combined.contains("outer_write"),
+        "expected outer-write refusal for differently spelled same file, got:\n{combined}"
+    );
+}
+
+#[test]
+fn absolute_glob_reader_skips_after_yes_then_no_and_runs_when_other_file_present() {
+    let ext = tempfile::tempdir().unwrap();
+    let ext_dir = std::fs::canonicalize(ext.path()).unwrap();
+    let file_a = ext_dir.join("a.csv");
+    let glob_pat = ext_dir.join("*.csv");
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  make_a:
+    type: string
+    default: "yes"
+steps:
+  - name: if_a
+    only_if: "SELECT getenv('ARC_PARAM_MAKE_A') = 'yes'"
+    steps:
+      - name: write_a
+        sql: write_a.sql
+  - name: read_glob
+    sql: read_glob.sql
+"#,
+        ),
+        (
+            "write_a.sql",
+            &format!(
+                "COPY (SELECT 1 AS id) TO '{}' (HEADER, DELIMITER ',');",
+                file_a.display()
+            ),
+        ),
+        (
+            "read_glob.sql",
+            &format!(
+                "CREATE OR REPLACE TABLE summary AS SELECT count(*) AS n FROM read_csv_auto('{}');",
+                glob_pat.display()
+            ),
+        ),
+    ]);
+
+    // Run 1 (yes): creates <ext_dir>/a.csv and runs read_glob.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_a", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT n FROM summary"), vec![vec!["1"]]);
+
+    // Run 2 (no): <ext_dir>/a.csv is still on disk from run 1, and read_glob must be
+    // upstream_skipped because only the skipped block's file matches.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_a", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "read_glob")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l2}"
+    );
+
+    // Run 3 (no, with another file <ext_dir>/other.csv present): read_glob must run.
+    std::fs::write(ext_dir.join("other.csv"), "id\n2\n").unwrap();
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_a", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    assert_eq!(
+        entry(&l3, "read_glob")["status"]["state"],
+        "success",
+        "{l3}"
+    );
+}

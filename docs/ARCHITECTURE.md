@@ -991,7 +991,7 @@ WHERE m.value < p.prev * 0.5;
 
 **Rulings and their reasons.** The design chose checks and measures as steps over checks hanging off the step they check (which must file a check across several tables under one of them) and over a convention folder that runs every file as soon as its tables exist (which a reader of `arcform.yaml` cannot see). The calls made while building it:
 
-- *The contract tag is `b5/1`*, and every new field defaults on read, so records written before checks existed still read, and so does history built from them.
+- *Adding checks and measures kept the contract tag at `b5/1` (a Protocol holding a block or a wait writes `b6/1`)*, and every new field defaults on read, so records written before checks existed still read, and so does history built from them.
 - *A sample keeps 20 rows, each cell cut to 200 characters with a trailing `…`*, with SQL `NULL` kept as JSON `null`. Twenty rows are enough for a person to see the pattern of a failure, and the cut keeps a stray blob from swelling a record that may be published.
 - *Built-in measures live in the producing step's own entry, as a `measure` section of the same shape a measure step has*, so `measure_history` reads one shape from every step. A step skipped as fresh is still measured, so history has no holes on runs where nothing changed.
 - *`table:<t>.bytes` is storage blocks times block size.* `duckdb_tables().estimated_size` is a row estimate, not bytes; the block count is coarse but stable and DuckDB's own. `row_count` is `count(*)`. A table arc cannot measure records nothing rather than failing the run, since a measure no one asked for should never break a Protocol.
