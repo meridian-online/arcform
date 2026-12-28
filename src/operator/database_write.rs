@@ -416,6 +416,33 @@ fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
+/// Refuse top-level column names that contain `.` or start with `$`, which MongoDB
+/// update operators (`$setOnInsert`) treat differently from `insert_many`.
+fn validate_mongodb_column_names(source: &[(String, String)]) -> std::result::Result<(), String> {
+    for (col, _) in source {
+        if col.contains('.') || col.starts_with('$') {
+            return Err(format!(
+                "column '{col}' cannot be written to MongoDB: top-level field names must not \
+                 contain '.' or start with '$'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve `key` column names case-insensitively against `source`'s exact spellings so
+/// `mongodb.py` looks up the exact JSON keys exported by DuckDB.
+fn resolve_mongodb_keys(keys: &[String], source: &[(String, String)]) -> Vec<String> {
+    keys.iter()
+        .map(|k| {
+            source
+                .iter()
+                .find(|(name, _)| same_name(name, k))
+                .map_or_else(|| k.clone(), |(name, _)| name.clone())
+        })
+        .collect()
+}
+
 /// A quoted identifier, as DuckDB reads one.
 fn ident(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
@@ -609,42 +636,50 @@ impl Write<'_> {
 
         self.in_time()?;
         let conn = self.session()?;
-        let (source, scratch, jsonl_path) = within(&conn, self.deadline, &self.settling, || {
-            self.in_time()?;
-            let source = self.source_columns(&conn)?;
-            self.in_time()?;
-            let rows_expr = self.rows(&conn, &source)?;
-            if self.cfg.mode == Mode::AddNew {
-                self.check_mongodb_add_new_keys(&conn, &rows_expr)?;
-            }
-            let scratch = crate::inspect::ScratchDir::new()
-                .map_err(|e| Stop::Failed(format!("create scratch dir: {e}")))?;
-            let jsonl_path = scratch.path().join("rows.jsonl");
-            let out_lit = format!("'{}'", jsonl_path.to_string_lossy().replace('\'', "''"));
-            // Cast top-level DECIMAL to VARCHAR (so every digit survives JSON without float
-            // rounding) and BLOB to base64 (so raw bytes survive JSON); mongodb.py restores
-            // native BSON types (date, Decimal128, Binary, UUID) from `columns`.
-            let select = source
-                .iter()
-                .map(|(col, ty)| {
-                    let q = ident(col);
-                    let upper = ty.trim().to_ascii_uppercase();
-                    if upper.starts_with("DECIMAL") || upper.starts_with("NUMERIC") {
-                        format!("CAST({q} AS VARCHAR) AS {q}")
-                    } else if matches!(upper.as_str(), "BLOB" | "BYTEA" | "BINARY" | "VARBINARY") {
-                        format!("base64({q}) AS {q}")
-                    } else {
-                        q
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            conn.execute_batch(&format!(
-                "COPY (SELECT {select} FROM {rows_expr}) TO {out_lit} (FORMAT json);"
-            ))
-            .map_err(|e| Stop::Failed(format!("export `{}` to JSON Lines: {e}", self.cfg.table)))?;
-            Ok::<_, Stop>((source, scratch, jsonl_path))
-        })?;
+        let (source, resolved_keys, scratch, jsonl_path) =
+            within(&conn, self.deadline, &self.settling, || {
+                self.in_time()?;
+                let source = self.source_columns(&conn)?;
+                validate_mongodb_column_names(&source)?;
+                let resolved_keys = resolve_mongodb_keys(&self.cfg.key, &source);
+                self.in_time()?;
+                let rows_expr = self.rows(&conn, &source)?;
+                if self.cfg.mode == Mode::AddNew {
+                    self.check_mongodb_add_new_keys(&conn, &rows_expr, &resolved_keys)?;
+                }
+                let scratch = crate::inspect::ScratchDir::new()
+                    .map_err(|e| Stop::Failed(format!("create scratch dir: {e}")))?;
+                let jsonl_path = scratch.path().join("rows.jsonl");
+                let out_lit = format!("'{}'", jsonl_path.to_string_lossy().replace('\'', "''"));
+                // Cast top-level DECIMAL to VARCHAR (so every digit survives JSON without float
+                // rounding) and BLOB to base64 (so raw bytes survive JSON); mongodb.py restores
+                // native BSON types (date, Decimal128, Binary, UUID) from `columns`.
+                let select = source
+                    .iter()
+                    .map(|(col, ty)| {
+                        let q = ident(col);
+                        let upper = ty.trim().to_ascii_uppercase();
+                        if upper.starts_with("DECIMAL") || upper.starts_with("NUMERIC") {
+                            format!("CAST({q} AS VARCHAR) AS {q}")
+                        } else if matches!(
+                            upper.as_str(),
+                            "BLOB" | "BYTEA" | "BINARY" | "VARBINARY"
+                        ) {
+                            format!("base64({q}) AS {q}")
+                        } else {
+                            q
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                conn.execute_batch(&format!(
+                    "COPY (SELECT {select} FROM {rows_expr}) TO {out_lit} (FORMAT json);"
+                ))
+                .map_err(|e| {
+                    Stop::Failed(format!("export `{}` to JSON Lines: {e}", self.cfg.table))
+                })?;
+                Ok::<_, Stop>((source, resolved_keys, scratch, jsonl_path))
+            })?;
 
         self.in_time()?;
         let here = self.address();
@@ -677,7 +712,7 @@ impl Write<'_> {
                 Mode::Replace => "replace",
                 Mode::AddNew => "add_new",
             },
-            "key": self.cfg.key,
+            "key": resolved_keys,
             "existing": self.cfg.existing,
             "made_here": made_here,
             "connection_name": self.handed.name,
@@ -753,10 +788,9 @@ impl Write<'_> {
         &self,
         conn: &duckdb::Connection,
         rows_expr: &str,
+        resolved_keys: &[String],
     ) -> std::result::Result<(), String> {
-        let null_cond = self
-            .cfg
-            .key
+        let null_cond = resolved_keys
             .iter()
             .map(|c| format!("{} IS NULL", ident(c)))
             .collect::<Vec<_>>()
@@ -771,13 +805,11 @@ impl Write<'_> {
         if nulls > 0 {
             return Err(format!(
                 "`key` ({}) has NULL in {nulls} row(s) of `{}`",
-                list(&self.cfg.key),
+                list(resolved_keys),
                 self.cfg.table
             ));
         }
-        let key_cols = self
-            .cfg
-            .key
+        let key_cols = resolved_keys
             .iter()
             .map(|c| ident(c))
             .collect::<Vec<_>>()
@@ -795,7 +827,7 @@ impl Write<'_> {
         if dupes > 0 {
             return Err(format!(
                 "`key` ({}) repeats a value in `{}`",
-                list(&self.cfg.key),
+                list(resolved_keys),
                 self.cfg.table
             ));
         }
@@ -1910,5 +1942,23 @@ mod tests {
             named("data/new.sqlite"),
             dir.join("data/new.sqlite").display().to_string()
         );
+    }
+
+    #[test]
+    fn mongodb_column_names_refuse_dots_and_leading_dollar_and_resolve_keys_case_insensitively() {
+        let ok = vec![
+            ("sku".to_string(), "VARCHAR".to_string()),
+            ("amount".to_string(), "INTEGER".to_string()),
+        ];
+        assert!(validate_mongodb_column_names(&ok).is_ok());
+
+        for bad in ["a.b", "$price"] {
+            let cols = vec![(bad.to_string(), "VARCHAR".to_string())];
+            let err = validate_mongodb_column_names(&cols).unwrap_err();
+            assert!(err.contains(bad), "{err}");
+        }
+
+        let resolved = resolve_mongodb_keys(&["SKU".to_string(), "Amount".to_string()], &ok);
+        assert_eq!(resolved, vec!["sku", "amount"]);
     }
 }

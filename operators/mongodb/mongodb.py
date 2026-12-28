@@ -553,6 +553,50 @@ def read_jsonl_documents(
     return docs
 
 
+def validate_mongodb_field_names(
+    column_types: dict[str, str],
+    docs: list[dict[str, Any]],
+) -> None:
+    """Refuse top-level column/field names containing '.' or starting with '$', which
+    MongoDB update operators (`$setOnInsert`) treat differently from `insert_many`.
+    """
+    for col in column_types:
+        if "." in col or col.startswith("$"):
+            raise MongoOpError(
+                "refused",
+                f"column '{col}' cannot be written to MongoDB: top-level field names must not "
+                "contain '.' or start with '$'",
+            )
+    for doc in docs:
+        for key in doc:
+            if "." in key or key.startswith("$"):
+                raise MongoOpError(
+                    "refused",
+                    f"column '{key}' cannot be written to MongoDB: top-level field names must "
+                    "not contain '.' or start with '$'",
+                )
+
+
+def _bson_key_canonical(value: Any) -> Any:
+    """Canonical representation for `add_new` duplicate-key checks matching BSON storage.
+
+    BSON Date stores whole milliseconds since the Unix epoch, so Python datetimes
+    within the same millisecond collapse to the same BSON key value.
+    """
+    if isinstance(value, datetime.datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=datetime.timezone.utc)
+        else:
+            value = value.astimezone(datetime.timezone.utc)
+        value = value.replace(microsecond=(value.microsecond // 1000) * 1000)
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(k): _bson_key_canonical(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_bson_key_canonical(item) for item in value]
+    return bson_to_json(value)
+
+
 def validate_add_new_keys(docs: list[dict[str, Any]], key_fields: list[str]) -> None:
     """Refuse missing/null or repeated key values before writing anything."""
     if not key_fields:
@@ -570,7 +614,7 @@ def validate_add_new_keys(docs: list[dict[str, Any]], key_fields: list[str]) -> 
                     "refused",
                     f"`key` column '{field}' is NULL in a row of the step",
                 )
-            parts.append(bson_to_json(val))
+            parts.append(_bson_key_canonical(val))
         canonical = json.dumps(parts, sort_keys=True, separators=(",", ":"), allow_nan=False)
         if canonical in seen:
             raise MongoOpError(
@@ -943,6 +987,122 @@ def _drop_staging_quietly(db: Any, staging: str) -> None:
         pass
 
 
+def _emit_finalizing() -> None:
+    """Tell the host process that an irreversible rename or commit is starting."""
+    sys.stdout.write(json.dumps({"progress": "finalizing"}) + "\n")
+    sys.stdout.flush()
+
+
+def _add_new_standalone(
+    coll: Any,
+    docs: list[dict[str, Any]],
+    key_fields: list[str],
+    deadline: float | None,
+    collection: str,
+    make_object_id: Any = None,
+    make_update_one: Any = None,
+) -> tuple[int, int]:
+    """Run `add_new` on a standalone MongoDB server with best-effort rollback.
+
+    Documents without an explicit `_id` receive a client-generated ObjectId recorded
+    BEFORE calling `bulk_write`, so even if a disconnect or interrupt hits mid-batch,
+    rollback deletes every generated document from the in-flight batch without risking
+    pre-existing documents. If an in-flight batch contained user-supplied `_id`s and
+    failed without a server `BulkWriteError` summary, or if rollback `delete_many`
+    fails, raises `MongoOpError("unsure", ...)` so the runner never auto-retries.
+    """
+    if make_object_id is None:
+        from bson.objectid import ObjectId
+
+        make_object_id = ObjectId
+    if make_update_one is None:
+        from pymongo import UpdateOne
+
+        make_update_one = UpdateOne
+
+    inserted = 0
+    already_present = 0
+    confirmed_inserted_ids: list[Any] = []
+    sent_generated_ids: list[Any] = []
+    batch_has_user_ids = False
+
+    try:
+        for start in range(0, len(docs), BATCH_SIZE):
+            _remaining_ms(deadline)
+            batch_docs = docs[start : start + BATCH_SIZE]
+            batch_ops = []
+            batch_generated: list[Any] = []
+            batch_has_user_ids = False
+            for doc in batch_docs:
+                if "_id" not in doc:
+                    gen_id = make_object_id()
+                    doc_to_insert = dict(doc)
+                    doc_to_insert["_id"] = gen_id
+                    batch_generated.append(gen_id)
+                else:
+                    doc_to_insert = doc
+                    batch_has_user_ids = True
+                batch_ops.append(
+                    make_update_one(
+                        {field: doc[field] for field in key_fields},
+                        {"$setOnInsert": doc_to_insert},
+                        upsert=True,
+                    )
+                )
+            # Record generated IDs BEFORE sending the batch so an interruption or
+            # disconnect mid-batch can still clean up any rows that landed.
+            sent_generated_ids.extend(batch_generated)
+            res = coll.bulk_write(batch_ops, ordered=True)
+            inserted += int(res.upserted_count)
+            already_present += int(res.matched_count)
+            if res.upserted_ids:
+                confirmed_inserted_ids.extend(res.upserted_ids.values())
+            batch_has_user_ids = False
+    except BaseException as exc:
+        is_bulk_write_err = type(exc).__name__ == "BulkWriteError"
+        if is_bulk_write_err:
+            details = getattr(exc, "details", None) or {}
+            for up in details.get("upserted") or []:
+                if "_id" in up:
+                    confirmed_inserted_ids.append(up["_id"])
+
+        ids_to_delete: list[Any] = []
+        seen_ids: set[Any] = set()
+        for doc_id in confirmed_inserted_ids + sent_generated_ids:
+            if doc_id not in seen_ids:
+                seen_ids.add(doc_id)
+                ids_to_delete.append(doc_id)
+
+        rollback_error: BaseException | None = None
+        if ids_to_delete:
+            try:
+                for pos in range(0, len(ids_to_delete), BATCH_SIZE):
+                    coll.delete_many(
+                        {"_id": {"$in": ids_to_delete[pos : pos + BATCH_SIZE]}}
+                    )
+            except BaseException as r_exc:
+                rollback_error = r_exc
+
+        if rollback_error is not None:
+            raise MongoOpError(
+                "unsure",
+                f"adding rows to {collection} failed ({exc}) after sending "
+                f"{len(ids_to_delete)} document(s), and arc could not remove them "
+                f"({rollback_error}); check the collection before running again",
+            ) from exc
+
+        if batch_has_user_ids and not is_bulk_write_err:
+            raise MongoOpError(
+                "unsure",
+                f"adding rows to {collection} was interrupted mid-batch with user-supplied "
+                f"`_id` values ({exc}); check the collection before running again",
+            ) from exc
+
+        raise
+
+    return inserted, already_present
+
+
 def action_write(
     client: Any,
     db: Any,
@@ -950,7 +1110,6 @@ def action_write(
     deadline: float | None,
 ) -> dict[str, Any]:
     from pymongo import UpdateOne
-    from pymongo.errors import BulkWriteError
 
     collection = req.get("collection") or ""
     in_path = req.get("in_path") or ""
@@ -969,6 +1128,7 @@ def action_write(
         raise MongoOpError("refused", f"unknown mode '{mode}'; expected replace or add_new")
 
     docs = read_jsonl_documents(in_path, column_types=column_types)
+    validate_mongodb_field_names(column_types, docs)
     if mode == "add_new":
         validate_add_new_keys(docs, key_fields)
 
@@ -1000,10 +1160,13 @@ def action_write(
                     _insert_in_batches(db[staging], docs, deadline)
                 _remaining_ms(deadline)
                 renaming = True
+                _emit_finalizing()
                 db[staging].rename(collection, dropTarget=False)
             except BaseException as exc:
-                _drop_staging_quietly(db, staging)
-                if renaming and not isinstance(exc, MongoOpError):
+                if not renaming:
+                    _drop_staging_quietly(db, staging)
+                    raise
+                if not isinstance(exc, MongoOpError):
                     raise MongoOpError(
                         "unsure",
                         f"creating {collection} failed while finalizing the rename; check "
@@ -1032,10 +1195,13 @@ def action_write(
                     _insert_in_batches(db[staging], docs, deadline)
                 _remaining_ms(deadline)
                 renaming = True
+                _emit_finalizing()
                 db[staging].rename(collection, dropTarget=True)
             except BaseException as exc:
-                _drop_staging_quietly(db, staging)
-                if renaming and not isinstance(exc, MongoOpError):
+                if not renaming:
+                    _drop_staging_quietly(db, staging)
+                    raise
+                if not isinstance(exc, MongoOpError):
                     raise MongoOpError(
                         "unsure",
                         f"replacing {collection} failed while finalizing the rename; check "
@@ -1070,6 +1236,7 @@ def action_write(
                     _insert_in_batches(db[collection], docs, deadline, session=session)
                 _remaining_ms(deadline)
                 committing = True
+                _emit_finalizing()
                 session.commit_transaction()
             except BaseException as exc:
                 if not committing:
@@ -1102,10 +1269,13 @@ def action_write(
                 _insert_in_batches(db[staging], docs, deadline)
             _remaining_ms(deadline)
             renaming = True
+            _emit_finalizing()
             db[staging].rename(collection, dropTarget=False)
         except BaseException as exc:
-            _drop_staging_quietly(db, staging)
-            if renaming and not isinstance(exc, MongoOpError):
+            if not renaming:
+                _drop_staging_quietly(db, staging)
+                raise
+            if not isinstance(exc, MongoOpError):
                 raise MongoOpError(
                     "unsure",
                     f"creating {collection} failed while finalizing the rename; check "
@@ -1129,17 +1299,17 @@ def action_write(
             "made_here": made_here,
         }
 
-    ops = [
-        UpdateOne(
-            {field: doc[field] for field in key_fields},
-            {"$setOnInsert": doc},
-            upsert=True,
-        )
-        for doc in docs
-    ]
     inserted = 0
     already_present = 0
     if transactional:
+        ops = [
+            UpdateOne(
+                {field: doc[field] for field in key_fields},
+                {"$setOnInsert": doc},
+                upsert=True,
+            )
+            for doc in docs
+        ]
         with client.start_session() as session:
             session.start_transaction()
             committing = False
@@ -1155,6 +1325,7 @@ def action_write(
                     already_present += int(res.matched_count)
                 _remaining_ms(deadline)
                 committing = True
+                _emit_finalizing()
                 session.commit_transaction()
             except BaseException as exc:
                 if not committing:
@@ -1169,41 +1340,13 @@ def action_write(
                     f"check whether the new documents were kept before running again: {exc}",
                 ) from exc
     else:
-        # Standalone server has no multi-document transactions. Record every `_id`
-        # inserted by this run so a later batch/document failure deletes only what this
-        # run added and leaves pre-existing documents untouched.
-        inserted_ids: list[Any] = []
-        try:
-            for start in range(0, len(ops), BATCH_SIZE):
-                _remaining_ms(deadline)
-                res = db[collection].bulk_write(
-                    ops[start : start + BATCH_SIZE],
-                    ordered=True,
-                )
-                inserted += int(res.upserted_count)
-                already_present += int(res.matched_count)
-                if res.upserted_ids:
-                    inserted_ids.extend(res.upserted_ids.values())
-        except BaseException as exc:
-            if isinstance(exc, BulkWriteError):
-                details = exc.details or {}
-                for up in details.get("upserted") or []:
-                    if "_id" in up:
-                        inserted_ids.append(up["_id"])
-            if inserted_ids:
-                try:
-                    for pos in range(0, len(inserted_ids), BATCH_SIZE):
-                        db[collection].delete_many(
-                            {"_id": {"$in": inserted_ids[pos : pos + BATCH_SIZE]}}
-                        )
-                except BaseException as rollback_exc:
-                    raise MongoOpError(
-                        "unsure",
-                        f"adding rows to {collection} failed ({exc}) after inserting "
-                        f"{len(inserted_ids)} document(s), and arc could not remove them "
-                        f"({rollback_exc}); check the collection before running again",
-                    ) from exc
-            raise
+        inserted, already_present = _add_new_standalone(
+            db[collection],
+            docs,
+            key_fields,
+            deadline,
+            collection,
+        )
 
     return {
         "created": False,

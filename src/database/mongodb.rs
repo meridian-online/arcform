@@ -326,6 +326,18 @@ fn run_script_with_program(
     let status = loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             crate::engine::stop_with_descendants(&mut child);
+            let stdout_bytes = stdout_pipe.finish_failed();
+            let stdout_text = String::from_utf8_lossy(&stdout_bytes);
+            if let Some(ScriptError::Unsure(msg)) = parse_script_error_line(&stdout_text, secrets) {
+                return Err(ScriptError::Unsure(msg));
+            }
+            if saw_finalizing_progress(&stdout_text) {
+                return Err(ScriptError::Unsure(
+                    "the write was interrupted while finalizing on MongoDB; check the collection \
+                     before running again"
+                        .to_string(),
+                ));
+            }
             return Err(ScriptError::Database(cancelled_error()));
         }
         match child.try_wait() {
@@ -334,14 +346,22 @@ fn run_script_with_program(
                 if let Some(end) = deadline {
                     if Instant::now() >= end {
                         crate::engine::stop_with_descendants(&mut child);
-                        // If Python had already written an `unsure` verdict before exit
-                        // (for instance while finalizing a rename or commit), preserve it.
+                        // If Python had already written an `unsure` verdict or signaled it
+                        // had entered the final rename/commit, preserve `Unsure` so the
+                        // runner never auto-retries.
                         let stdout_bytes = stdout_pipe.finish_failed();
                         let stdout_text = String::from_utf8_lossy(&stdout_bytes);
                         if let Some(ScriptError::Unsure(msg)) =
                             parse_script_error_line(&stdout_text, secrets)
                         {
                             return Err(ScriptError::Unsure(msg));
+                        }
+                        if saw_finalizing_progress(&stdout_text) {
+                            return Err(ScriptError::Unsure(
+                                "the write timed out while finalizing on MongoDB; check the \
+                                 collection before running again"
+                                    .to_string(),
+                            ));
                         }
                         return Err(ScriptError::Database(DatabaseError::new(
                             DatabaseErrorCode::TimeLimit,
@@ -369,6 +389,16 @@ fn run_script_with_program(
     let stderr_text = String::from_utf8_lossy(&stderr_bytes);
 
     if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        if let Some(ScriptError::Unsure(msg)) = parse_script_error_line(&stdout_text, secrets) {
+            return Err(ScriptError::Unsure(msg));
+        }
+        if saw_finalizing_progress(&stdout_text) {
+            return Err(ScriptError::Unsure(
+                "the write was interrupted while finalizing on MongoDB; check the collection \
+                 before running again"
+                    .to_string(),
+            ));
+        }
         return Err(ScriptError::Database(cancelled_error()));
     }
 
@@ -389,6 +419,14 @@ fn run_script_with_program(
         }
     }
 
+    if saw_finalizing_progress(&stdout_text) {
+        return Err(ScriptError::Unsure(
+            "the write exited without confirming after finalizing on MongoDB; check the \
+             collection before running again"
+                .to_string(),
+        ));
+    }
+
     let detail = if !stderr_text.trim().is_empty() {
         stderr_text.trim().to_string()
     } else if !stdout_text.trim().is_empty() {
@@ -401,6 +439,22 @@ fn run_script_with_program(
         DatabaseErrorCode::Failed,
         scrubbed,
     )))
+}
+
+fn saw_finalizing_progress(stdout_text: &str) -> bool {
+    stdout_text.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty()
+            && serde_json::from_str::<Value>(trimmed)
+                .ok()
+                .and_then(|v| {
+                    v.get("progress")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .as_deref()
+                == Some("finalizing")
+    })
 }
 
 fn parse_script_error_line(stdout_text: &str, secrets: &[String]) -> Option<ScriptError> {
@@ -552,36 +606,40 @@ impl MongoDb {
     }
 
     fn parse_query_spec(&self, sql: &str) -> Result<(String, Value), DatabaseError> {
-        let query_refusal = || {
-            DatabaseError::new(
-                DatabaseErrorCode::Refused,
-                format!(
-                    "{}, or pass JSON {{\"collection\": \"<name>\", \"pipeline\": [...]}}",
-                    mongodb_sql_refusal(&self.alias)
-                ),
-            )
-        };
-        let parsed: Value = serde_json::from_str(sql).map_err(|_| query_refusal())?;
-        let Some(obj) = parsed.as_object() else {
-            return Err(query_refusal());
-        };
-        let Some(collection) = obj.get("collection").and_then(Value::as_str) else {
-            return Err(query_refusal());
-        };
-        if collection.trim().is_empty() {
-            return Err(DatabaseError::new(
-                DatabaseErrorCode::Refused,
-                "collection name must not be empty",
-            ));
-        }
-        let pipeline = obj
-            .get("pipeline")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        validate_pipeline_json(&pipeline)
-            .map_err(|why| DatabaseError::new(DatabaseErrorCode::Refused, why))?;
-        Ok((collection.to_string(), pipeline))
+        parse_query_spec(&self.alias, sql)
     }
+}
+
+fn parse_query_spec(alias: &str, sql: &str) -> Result<(String, Value), DatabaseError> {
+    let query_refusal = || {
+        DatabaseError::new(
+            DatabaseErrorCode::Refused,
+            format!(
+                "{}, or pass JSON {{\"collection\": \"<name>\", \"pipeline\": [...]}}",
+                mongodb_sql_refusal(alias)
+            ),
+        )
+    };
+    let parsed: Value = serde_json::from_str(sql).map_err(|_| query_refusal())?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(query_refusal());
+    };
+    let Some(collection) = obj.get("collection").and_then(Value::as_str) else {
+        return Err(query_refusal());
+    };
+    if collection.trim().is_empty() {
+        return Err(DatabaseError::new(
+            DatabaseErrorCode::Refused,
+            "collection name must not be empty",
+        ));
+    }
+    let pipeline = obj
+        .get("pipeline")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    validate_pipeline_json(&pipeline)
+        .map_err(|why| DatabaseError::new(DatabaseErrorCode::Refused, why))?;
+    Ok((collection.to_string(), pipeline))
 }
 
 fn probe_tcp(connection: &Connection, seconds: u64) -> Result<(), DatabaseError> {
@@ -810,5 +868,87 @@ mod tests {
             !alive,
             "descendant process {child_pid} must be stopped before run_script returns"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_script_returns_unsure_when_timed_out_after_finalizing() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_uv = dir.path().join("fake_finalize.sh");
+        std::fs::write(
+            &fake_uv,
+            "#!/bin/sh\nprintf '{\"progress\":\"finalizing\"}\\n'\nsleep 30\n",
+        )
+        .unwrap();
+        let err = run_script_with_program(
+            "/bin/sh",
+            &[fake_uv.to_string_lossy().into_owned()],
+            &json!({"action": "write"}),
+            &[],
+            Some(Duration::from_millis(300)),
+            None,
+            None,
+        )
+        .expect_err("should return unsure after finalizing");
+        assert!(
+            matches!(err, ScriptError::Unsure(ref msg) if msg.contains("finalizing")),
+            "expected Unsure after finalizing"
+        );
+    }
+
+    #[test]
+    fn parse_query_spec_accepts_read_only_pipeline_and_refuses_sql_or_writes() {
+        let (coll, pipe) = parse_query_spec(
+            "docs",
+            r#"{"collection": "orders", "pipeline": [{"$match": {"open": true}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(coll, "orders");
+        assert_eq!(pipe, json!([{"$match": {"open": true}}]));
+
+        // Omitting `pipeline` defaults to an empty array.
+        let (coll2, pipe2) = parse_query_spec("docs", r#"{"collection": "orders"}"#).unwrap();
+        assert_eq!(coll2, "orders");
+        assert_eq!(pipe2, json!([]));
+
+        // Plain SQL points to `mongodb_read` and the JSON form.
+        let sql_err = parse_query_spec("docs", "SELECT * FROM docs.orders").unwrap_err();
+        assert_eq!(sql_err.code, DatabaseErrorCode::Refused);
+        assert!(
+            sql_err.message.contains("mongodb_read"),
+            "{}",
+            sql_err.message
+        );
+        assert!(
+            sql_err.message.contains("\"collection\""),
+            "{}",
+            sql_err.message
+        );
+
+        // Malformed JSON and empty collection name are refused.
+        assert_eq!(
+            parse_query_spec("docs", "{bad json").unwrap_err().code,
+            DatabaseErrorCode::Refused
+        );
+        assert_eq!(
+            parse_query_spec("docs", r#"{"collection": "   "}"#)
+                .unwrap_err()
+                .code,
+            DatabaseErrorCode::Refused
+        );
+
+        // Writing stages (`$out` / `$merge`) are refused recursively.
+        for bad in [
+            r#"{"collection": "orders", "pipeline": [{"$out": "target"}]}"#,
+            r#"{"collection": "orders", "pipeline": [{"$facet": {"a": [{"$merge": {"into": "t"}}]}}]}"#,
+        ] {
+            let err = parse_query_spec("docs", bad).unwrap_err();
+            assert_eq!(err.code, DatabaseErrorCode::Refused);
+            assert!(
+                err.message.contains("writes to the database"),
+                "{}",
+                err.message
+            );
+        }
     }
 }

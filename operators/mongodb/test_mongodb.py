@@ -308,6 +308,133 @@ class DuckDbTypeConversionTests(unittest.TestCase):
             mongodb.convert_value_by_type(1 << 80, "HUGEINT")
         self.assertEqual(ctx.exception.code, "refused")
 
+    def test_validate_add_new_keys_truncates_datetimes_to_bson_milliseconds(self) -> None:
+        t1 = datetime.datetime(2026, 12, 28, 10, 30, 0, 123100, tzinfo=datetime.timezone.utc)
+        t2 = datetime.datetime(2026, 12, 28, 10, 30, 0, 123900, tzinfo=datetime.timezone.utc)
+        t3 = datetime.datetime(2026, 12, 28, 10, 30, 0, 124000, tzinfo=datetime.timezone.utc)
+        # Same millisecond collides in BSON Date and must be refused.
+        with self.assertRaises(mongodb.MongoOpError) as ctx:
+            mongodb.validate_add_new_keys([{"at": t1}, {"at": t2}], ["at"])
+        self.assertEqual(ctx.exception.code, "refused")
+        # Also inside nested structs.
+        with self.assertRaises(mongodb.MongoOpError) as ctx:
+            mongodb.validate_add_new_keys(
+                [{"k": {"at": t1}}, {"k": {"at": t2}}],
+                ["k"],
+            )
+        self.assertEqual(ctx.exception.code, "refused")
+        # Distinct milliseconds are accepted.
+        mongodb.validate_add_new_keys([{"at": t1}, {"at": t3}], ["at"])
+
+    def test_validate_mongodb_field_names_refuses_dots_and_leading_dollar(self) -> None:
+        mongodb.validate_mongodb_field_names({"sku": "VARCHAR"}, [{"sku": "A"}])
+        for bad in ("a.b", "$price"):
+            with self.assertRaises(mongodb.MongoOpError) as ctx:
+                mongodb.validate_mongodb_field_names({bad: "VARCHAR"}, [])
+            self.assertEqual(ctx.exception.code, "refused")
+            self.assertIn(bad, ctx.exception.message)
+            with self.assertRaises(mongodb.MongoOpError) as ctx:
+                mongodb.validate_mongodb_field_names({}, [{bad: 1}])
+            self.assertEqual(ctx.exception.code, "refused")
+            self.assertIn(bad, ctx.exception.message)
+
+
+class FakeUpdateOne:
+    def __init__(self, flt: dict, update: dict, upsert: bool = False) -> None:
+        self.filter = flt
+        self.update = update
+        self.upsert = upsert
+
+
+class FakeCollection:
+    def __init__(
+        self,
+        initial: list[dict],
+        fail_after_inserts: int | None = None,
+        fail_delete: bool = False,
+    ) -> None:
+        self.docs = [dict(d) for d in initial]
+        self.fail_after_inserts = fail_after_inserts
+        self.fail_delete = fail_delete
+
+    def bulk_write(self, ops: list[FakeUpdateOne], ordered: bool = True) -> object:
+        inserts_done = 0
+        for op in ops:
+            doc = dict(op.update["$setOnInsert"])
+            matched = any(
+                all(existing.get(k) == v for k, v in op.filter.items())
+                for existing in self.docs
+            )
+            if not matched:
+                self.docs.append(doc)
+                inserts_done += 1
+                if self.fail_after_inserts is not None and inserts_done >= self.fail_after_inserts:
+                    raise RuntimeError("simulated connection drop mid-batch")
+
+        class _Res:
+            upserted_count = inserts_done
+            matched_count = len(ops) - inserts_done
+            upserted_ids: dict = {}
+
+        return _Res()
+
+    def delete_many(self, flt: dict) -> None:
+        if self.fail_delete:
+            raise RuntimeError("server still unreachable")
+        to_remove = set(flt["_id"]["$in"])
+        self.docs = [d for d in self.docs if d.get("_id") not in to_remove]
+
+
+class StandaloneAddNewRollbackTests(unittest.TestCase):
+    def test_in_flight_batch_disconnect_deletes_generated_rows_and_keeps_existing(self) -> None:
+        existing = {"_id": "pre-existing", "sku": "A"}
+        coll = FakeCollection([existing], fail_after_inserts=1)
+        counter = iter(["gen-1", "gen-2"])
+        with self.assertRaises(RuntimeError):
+            mongodb._add_new_standalone(
+                coll,
+                [{"sku": "B"}, {"sku": "C"}],
+                ["sku"],
+                None,
+                "orders",
+                make_object_id=lambda: next(counter),
+                make_update_one=FakeUpdateOne,
+            )
+        # Generated doc from the interrupted in-flight batch was deleted; pre-existing kept.
+        self.assertEqual(coll.docs, [existing])
+
+    def test_failed_rollback_raises_unsure(self) -> None:
+        coll = FakeCollection([], fail_after_inserts=1, fail_delete=True)
+        counter = iter(["gen-1"])
+        with self.assertRaises(mongodb.MongoOpError) as ctx:
+            mongodb._add_new_standalone(
+                coll,
+                [{"sku": "B"}],
+                ["sku"],
+                None,
+                "orders",
+                make_object_id=lambda: next(counter),
+                make_update_one=FakeUpdateOne,
+            )
+        self.assertEqual(ctx.exception.code, "unsure")
+
+    def test_user_supplied_id_interrupt_raises_unsure_and_does_not_delete_existing(self) -> None:
+        existing = {"_id": "user-1", "sku": "A"}
+        coll = FakeCollection([existing], fail_after_inserts=1)
+        with self.assertRaises(mongodb.MongoOpError) as ctx:
+            mongodb._add_new_standalone(
+                coll,
+                [{"_id": "user-1", "sku": "A"}, {"_id": "user-2", "sku": "B"}],
+                ["sku"],
+                None,
+                "orders",
+                make_object_id=lambda: "unused",
+                make_update_one=FakeUpdateOne,
+            )
+        self.assertEqual(ctx.exception.code, "unsure")
+        # Pre-existing doc with user-supplied `_id` was never blindly deleted.
+        self.assertIn(existing, coll.docs)
+
 
 if __name__ == "__main__":
     unittest.main()

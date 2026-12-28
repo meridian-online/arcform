@@ -231,9 +231,25 @@ impl Operator for MongodbRead {
     }
 }
 
+/// Deduplicated top-level field names for a `fields:` projection (`customer.city` ->
+/// `customer`), preserving first-seen order.
+fn top_level_fields(fields: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for field in fields {
+        let top = field.split('.').next().unwrap_or(field.as_str());
+        if seen.insert(top) {
+            out.push(top.to_string());
+        }
+    }
+    out
+}
+
 /// Load a JSON Lines file written by `mongodb.py` into `output` in `db_path` inside one
 /// transaction. DuckDB's `read_json` keeps embedded documents as `STRUCT`, arrays as
-/// `LIST`, and mixed-type fields as `JSON`.
+/// `LIST`, and mixed-type fields as `JSON`. Any top-level field requested in `fields`
+/// that appeared in no returned document is added as a nullable `VARCHAR` column so
+/// downstream SQL referencing it still resolves.
 fn load_jsonl_into_table(
     db_path: &Path,
     output: &str,
@@ -257,7 +273,7 @@ fn load_jsonl_into_table(
         let target = quote_table_ref(output);
         if expected_rows == 0 || std::fs::metadata(jsonl_path).is_ok_and(|m| m.len() == 0) {
             let cols = match fields {
-                Some(list) if !list.is_empty() => list
+                Some(list) if !list.is_empty() => top_level_fields(list)
                     .iter()
                     .map(|f| format!("{} VARCHAR", quote_ident(f)))
                     .collect::<Vec<_>>()
@@ -275,6 +291,28 @@ fn load_jsonl_into_table(
              auto_detect=true, sample_size=-1);"
         ))
         .map_err(|e| failed(NAME, format!("load rows into '{output}': {e}")))?;
+
+        if let Some(list) = fields {
+            let existing: BTreeSet<String> = conn
+                .prepare(&format!("DESCRIBE {target}"))
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |r| Ok(r.get::<_, String>(0)?.to_ascii_lowercase()))?
+                        .collect::<duckdb::Result<BTreeSet<_>>>()
+                })
+                .map_err(|e| failed(NAME, format!("describe '{output}': {e}")))?;
+            for col in top_level_fields(list) {
+                if !existing.contains(&col.to_ascii_lowercase()) {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE {target} ADD COLUMN {} VARCHAR;",
+                        quote_ident(&col)
+                    ))
+                    .map_err(|e| {
+                        failed(NAME, format!("add absent field '{col}' to '{output}': {e}"))
+                    })?;
+                }
+            }
+        }
+
         let count: i64 = conn
             .query_row(&format!("SELECT count(*) FROM {target}"), [], |r| r.get(0))
             .map_err(|e| failed(NAME, format!("count rows in '{output}': {e}")))?;
@@ -355,5 +393,58 @@ mod tests {
         .unwrap();
         let err = MongodbReadConfig::parse(&yaml).unwrap_err().to_string();
         assert!(err.contains("not both"), "{err}");
+    }
+
+    #[test]
+    fn load_jsonl_into_table_adds_absent_requested_fields_and_normalizes_dotted_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pipe.duckdb");
+        let jsonl_path = dir.path().join("rows.jsonl");
+        std::fs::write(
+            &jsonl_path,
+            "{\"sku\":\"A\",\"customer\":{\"city\":\"Sydney\"}}\n",
+        )
+        .unwrap();
+
+        let requested = vec![
+            "sku".to_string(),
+            "customer.city".to_string(),
+            "customer.name".to_string(),
+            "missing_note".to_string(),
+        ];
+        let rows =
+            load_jsonl_into_table(&db_path, "orders", &jsonl_path, 1, Some(&requested)).unwrap();
+        assert_eq!(rows, 1);
+
+        let conn = crate::scratch_duckdb::open(&db_path).unwrap();
+        let (sku, city, note, customer_ty): (String, String, Option<String>, String) = conn
+            .query_row(
+                "SELECT sku, customer.city, missing_note, typeof(customer) FROM orders",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(sku, "A");
+        assert_eq!(city, "Sydney");
+        assert_eq!(note, None);
+        assert!(customer_ty.starts_with("STRUCT("), "{customer_ty}");
+        drop(conn);
+
+        // Empty JSONL with dotted fields produces the same deduplicated top-level columns.
+        let empty_path = dir.path().join("empty.jsonl");
+        std::fs::write(&empty_path, "").unwrap();
+        let empty_rows =
+            load_jsonl_into_table(&db_path, "empty_orders", &empty_path, 0, Some(&requested))
+                .unwrap();
+        assert_eq!(empty_rows, 0);
+        let conn = crate::scratch_duckdb::open(&db_path).unwrap();
+        let cols: Vec<String> = conn
+            .prepare("DESCRIBE empty_orders")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<duckdb::Result<_>>()
+            .unwrap();
+        assert_eq!(cols, vec!["sku", "customer", "missing_note"]);
     }
 }

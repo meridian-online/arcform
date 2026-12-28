@@ -2724,6 +2724,83 @@ fn mongodb_is_browsed_and_read_with_nesting_kept() {
             .contains("Use a mongodb_read step"),
         "{r2:#}"
     );
+
+    // MongoDB read-only pipeline query via `serve` (`in: "database"`), row limit, and $out refusal.
+    let serve_q_all = tempfile::tempdir().unwrap();
+    let pipe_sql = json!({
+        "collection": coll,
+        "pipeline": [
+            { "$project": { "_id": 0, "sku": 1, "city": "$customer.city" } },
+            { "$sort": { "sku": 1 } }
+        ]
+    })
+    .to_string();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "id": 3,
+            "do": "query",
+            "on": "docs",
+            "in": "database",
+            "sql": pipe_sql,
+            "into": serve_q_all.path().to_str().unwrap()
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let r3 = next_line();
+    assert_eq!(r3["ok"]["method"], "mongodb", "{r3:#}");
+    assert_eq!(r3["ok"]["files"][0]["rows"], 2, "{r3:#}");
+
+    let serve_q_one = tempfile::tempdir().unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "id": 4,
+            "do": "query",
+            "on": "docs",
+            "in": "database",
+            "sql": pipe_sql,
+            "rows": 1,
+            "into": serve_q_one.path().to_str().unwrap()
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let r4 = next_line();
+    assert_eq!(r4["ok"]["files"][0]["rows"], 1, "{r4:#}");
+
+    let serve_q_bad = tempfile::tempdir().unwrap();
+    let bad_pipe_sql = json!({
+        "collection": coll,
+        "pipeline": [{ "$out": "should_not_exist" }]
+    })
+    .to_string();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "id": 5,
+            "do": "query",
+            "on": "docs",
+            "in": "database",
+            "sql": bad_pipe_sql,
+            "into": serve_q_bad.path().to_str().unwrap()
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let r5 = next_line();
+    assert_eq!(r5["error"]["code"], "refused", "{r5:#}");
+    assert!(
+        r5["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("writes to the database"),
+        "{r5:#}"
+    );
     drop(stdin);
     assert!(serve.wait().unwrap().success());
 
@@ -2986,7 +3063,7 @@ fn add_new_leaves_existing_documents_alone() {
         "name: mongo_add_new\nconnections:\n{}steps:\n  \
          - name: rows\n    sql: rows.sql\n  \
          - name: send\n    op: database_write@1\n    with:\n      table: rows\n      \
-           connection: docs\n      into: {coll}\n      mode: add_new\n      key: [sku]\n      \
+           connection: docs\n      into: {coll}\n      mode: add_new\n      key: [SKU]\n      \
            existing: true\n",
         server.connection_yaml("docs", false),
     )));

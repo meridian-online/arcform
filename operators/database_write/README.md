@@ -8,11 +8,11 @@ Writes a table of the Protocol to a table or collection in a database: a Postgre
 
 ## What it does to the table
 
-- **`mode: replace`** makes the table hold exactly the step's rows. Its rows are deleted and the step's inserted in one transaction. The table itself is never dropped, so its indexes, permissions and views stay.
-- **`mode: add_new`** reads the step's rows once, then inserts the rows whose `key` is not in the table yet and leaves every row already there as it was, a value someone edited by hand included. Running it again adds nothing. There is no plain append: a repeated append would add every row twice.
-- **A table that is not there is created** from the step's columns, and filled.
-- **A failure leaves the old rows.** The write is one transaction, so a row the database refuses, a dropped connection or the step's `timeout_sec:` running out undoes all of it. The limit covers the whole step, reading its own table included. If the connection is lost at the very moment the database is asked to keep the write, the step says it cannot tell whether it was kept, and to look before running again.
-- **Columns are matched by name.** A column the table fills by itself (one with a default, a serial or identity column) may be left out of the step, and so may one that may be empty.
+- **`mode: replace`** makes the table or collection hold exactly the step's rows. For SQL tables, its rows are deleted and the step's inserted in one transaction, and the table itself is never dropped so its indexes, permissions and views stay. For MongoDB collections, see **MongoDB collections** below.
+- **`mode: add_new`** reads the step's rows once, then inserts the rows whose `key` is not in the table or collection yet and leaves every row already there as it was, a value someone edited by hand included. Running it again adds nothing. There is no plain append: a repeated append would add every row twice.
+- **A table or collection that is not there is created** from the step's columns, and filled.
+- **A failure leaves the old rows.** For SQL tables and MongoDB replica sets, the write is one transaction, so a row the database refuses, a dropped connection or the step's `timeout_sec:` running out undoes all of it; standalone MongoDB uses staging-and-swap on `replace` and tracked rollback on `add_new` (see **MongoDB collections**). The limit covers the whole step, reading its own table included. If the connection is lost at the very moment the database is asked to keep the write, the step says it cannot tell whether it was kept, and to look before running again.
+- **For SQL tables, columns are matched by name.** A column the table fills by itself (one with a default, a serial or identity column) may be left out of the step, and so may one that may be empty.
 
 ## When it refuses
 
@@ -20,7 +20,8 @@ Each is checked before anything is written, and the step fails naming the cause:
 
 - The connection is read-only.
 - The table exists, the step does not say `existing: true`, and arc's record of this Protocol's runs on this computer does not show that this step made it. A table with the same name and columns could be a colleague's, so matching proves nothing.
-- The step has a column the table lacks, or lacks one the table needs: one that may not be empty and has no default.
+- For SQL tables, the step has a column the table lacks, or lacks one the table needs: one that may not be empty and has no default.
+- For MongoDB collections, a top-level column name contains `.` or starts with `$`, or `replace` targets an existing collection made elsewhere on a standalone server (which has no multi-document transactions).
 - `replace`, where other tables point at the table's rows by foreign key: deleting them could delete theirs.
 - A MySQL table whose storage engine has no transactions (MyISAM), which could not undo a failed write. A table the step creates on a server that makes new tables that way is left empty and refused the same way.
 - `add_new`, where a row of the step holds NULL in a key column, or two rows share a key. An empty text is a value like any other.
@@ -32,7 +33,7 @@ Each is checked before anything is written, and the step fails naming the cause:
 
 ## A table the step made
 
-arc remembers the table a step created, beside the step's run state in the Protocol's own database. In such a table a new column of the step is added to the end with `ALTER TABLE ... ADD COLUMN`. A column that has gone from the step or from the table, or whose type in the step has changed, is refused with the difference named (a column someone has retyped in the table itself takes the value or refuses the row, which undoes the write): pick a new table name, or change the table yourself. arc never drops a table to change its shape.
+arc remembers the table or collection a step created, beside the step's run state in the Protocol's own database. In a SQL table this step made, a new column of the step is added to the end with `ALTER TABLE ... ADD COLUMN`; a column that has gone from the step or from the table, or whose type in the step has changed, is refused with the difference named (a column someone has retyped in the table itself takes the value or refuses the row, which undoes the write): pick a new table name, or change the table yourself. arc never drops a SQL table to change its shape. For a MongoDB collection (which is schemaless), the record lets this step replace the collection by staging and swap without needing `existing: true`.
 
 The record is kept on the computer that ran the step, and counts only for the same table at the same address: a connection pointed at another host, port, database or file names another table. A PostgreSQL or MySQL connection has an address only when it names its `host` and `database` itself; one that leaves them to the environment (`PGHOST`, `PGDATABASE`) or names a socket's folder is never taken to hold a table the step made, and needs `existing: true`. So the run that creates a table prints the line to add, `existing: true`, which lets a run on another computer, or a scheduled one, write to it.
 
