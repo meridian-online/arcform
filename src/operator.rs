@@ -47,6 +47,7 @@ mod finetype_validate;
 mod frictionless_validate;
 mod google_sheets_write;
 mod headers_env;
+mod highs;
 mod hmmlearn;
 mod html_link_discover;
 mod http_fetch;
@@ -498,6 +499,7 @@ static YDF: Ydf = Ydf;
 static STATSFORECAST: Statsforecast = Statsforecast;
 static SURPRISE: Surprise = Surprise;
 static HMMLEARN: hmmlearn::Hmmlearn = hmmlearn::Hmmlearn;
+static HIGHS: highs::Highs = highs::Highs;
 static YDF_APPLY: ydf_apply::YdfApply = ydf_apply::YdfApply;
 static SKLEARN_LINEAR: sklearn_linear::SklearnLinear = sklearn_linear::SklearnLinear;
 static MODEL_STORE: model_store::ModelStore = model_store::ModelStore;
@@ -556,6 +558,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &STATSFORECAST,
         &SURPRISE,
         &HMMLEARN,
+        &HIGHS,
         &DLT,
         &UMAP_PROJECT,
         &UV,
@@ -829,7 +832,7 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         | "standardise_contact"
         | "parse_international_address" => Some("shape"),
         "splink" | "ydf" | "ydf_apply" | "sklearn_linear" | "model_store" | "statsforecast"
-        | "surprise" | "hmmlearn" | "umap_project" | "reconcile" | "image_embed"
+        | "surprise" | "hmmlearn" | "highs" | "umap_project" | "reconcile" | "image_embed"
         | "analyse_text" | "find_topics" => Some("model"),
         "parquet_export"
         | "datapackage_describe"
@@ -1164,6 +1167,30 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "log_likelihoods": { "type": "string", "description": "A Parquet file to write each sequence's log-likelihood under the model to: the sequence column, `rows` and `log_likelihood`. A sequence unlike the others has a low one for its length." }
             }),
             &["input", "order_by", "values", "states", "out"],
+        ),
+        "highs" => object(
+            json!({
+                "variables": { "type": "string", "description": "The Parquet file of the problem's variables, the quantities to decide, one row for each, relative to the protocol directory." },
+                "variable": { "type": "string", "description": "The column that names a variable, text or an integer. `coefficients` and `quadratic` name variables in a column of the same name." },
+                "sense": { "type": "string", "enum": highs::SENSES, "description": "Whether to `maximise` or `minimise` the objective." },
+                "objective": { "type": "string", "description": "The numeric column of `variables` holding what one unit of each variable adds to the objective. Left out, only `quadratic` counts, or, without it, any solution that meets the constraints will do." },
+                "lower": { "type": "string", "description": "The numeric column of `variables` holding each variable's least value, where NULL is no limit. Left out, no variable goes below 0." },
+                "upper": { "type": "string", "description": "The numeric column of `variables` holding each variable's greatest value, where NULL is no limit. Left out, there is none." },
+                "type": { "type": "string", "description": "The text column of `variables` holding each variable's type: `continuous`, `integer` or `binary` (0 or 1). Left out, every variable is continuous." },
+                "constraints": { "type": "string", "description": "A Parquet file of constraints, one row for each. Each holds the sum of its variables times their `coefficients` between two bounds. Needs `constraint`, `coefficients`, `coefficient`, and `constraint_lower` or `constraint_upper`." },
+                "constraint": { "type": "string", "description": "The column that names a constraint, text or an integer, in both `constraints` and `coefficients`." },
+                "constraint_lower": { "type": "string", "description": "The numeric column of `constraints` holding the least the sum may be, where NULL is no limit. The same number in both bounds makes the constraint an equality." },
+                "constraint_upper": { "type": "string", "description": "The numeric column of `constraints` holding the most the sum may be, where NULL is no limit." },
+                "coefficients": { "type": "string", "description": "The Parquet file of coefficients: a row for each constraint and variable that appear together. A pair with no row has a coefficient of 0." },
+                "coefficient": { "type": "string", "description": "The numeric column holding the coefficient, in `coefficients` and in `quadratic`." },
+                "quadratic": { "type": "string", "description": "A Parquet file of quadratic terms: each row adds its `coefficient` times its two variables to the objective, so a covariance matrix with both its halves gives a portfolio's variance. The terms must be convex to minimise and concave to maximise, and every variable continuous. Needs `other_variable` and `coefficient`." },
+                "other_variable": { "type": "string", "description": "The column of `quadratic` naming a term's second variable; the same variable as the first makes a square." },
+                "time_limit": { "type": "integer", "minimum": 1, "description": "Seconds after which to stop, writing the best solution found so far, if any, with the status `time_limit`. What is found by then can differ from run to run. Unset, the solver runs until it is done." },
+                "mip_gap": { "type": "number", "minimum": 0, "exclusiveMaximum": 1, "description": "How far from the best possible, as a fraction of the objective, a solution with integer or binary variables may be and still count as `optimal`. Unset, HiGHS's default of 0.0001." },
+                "out": { "type": "string", "description": "The Parquet file the solution is written to: a row for each variable, sorted, with its name and `value`. Every `value` is NULL when there is no solution." },
+                "summary": { "type": "string", "description": "The Parquet file of one row saying how it went: `status` (`optimal`, `infeasible`, `unbounded` or `time_limit`), `objective` (NULL when there is no solution), `sense`, `problem` (`linear`, `mixed_integer` or `quadratic`), the number of `variables` and `constraints`, and, for a mixed-integer problem, `mip_gap` and `best_bound`. An infeasible or unbounded problem does not fail the step, so check `status` in a later one." }
+            }),
+            &["variables", "variable", "sense", "out", "summary"],
         ),
         "dlt" => object(
             json!({
@@ -3019,6 +3046,106 @@ const DESCRIBED: &[Described] = &[
                 "log_likelihoods",
                 "file",
                 "The Parquet file of each sequence's log-likelihood.",
+            ),
+        ],
+        sources: &[],
+    },
+    Described {
+        name: "highs",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Solves a linear, mixed-integer or quadratic optimisation problem stated in Parquet files with HiGHS and writes the solution and the solver's status.",
+        wraps: &[
+            Wraps {
+                id: "highs",
+                name: "HiGHS",
+                url: "https://highs.dev",
+                use_: "Solves the problem and says whether it is optimal, infeasible or unbounded.",
+            },
+            Wraps {
+                id: "pyarrow",
+                name: "Apache Arrow (pyarrow)",
+                url: "https://arrow.apache.org/docs/python/",
+                use_: "Reads the Parquet inputs and writes the solution.",
+            },
+        ],
+        example: r#"- name: plan_production
+  op: highs@1
+  with:
+    variables: build/products.parquet
+    variable: product
+    objective: profit_per_batch
+    sense: maximise
+    constraints: build/plants.parquet
+    constraint: plant
+    constraint_upper: hours_free
+    coefficients: build/hours_per_batch.parquet
+    coefficient: hours
+    out: build/plan.parquet
+    summary: build/plan_status.parquet
+"#,
+        reads: &[
+            role(
+                "variables",
+                "file",
+                "The Parquet file of variables to decide.",
+            ),
+            column_of("variable", "variables", "The column that names a variable."),
+            column_of(
+                "objective",
+                "variables",
+                "What one unit of each variable adds to the objective.",
+            ),
+            column_of("lower", "variables", "Each variable's least value."),
+            column_of("upper", "variables", "Each variable's greatest value."),
+            column_of("type", "variables", "Each variable's type."),
+            role("constraints", "file", "The Parquet file of constraints."),
+            column_of(
+                "constraint",
+                "constraints",
+                "The column that names a constraint.",
+            ),
+            column_of(
+                "constraint_lower",
+                "constraints",
+                "The least each constraint's sum may be.",
+            ),
+            column_of(
+                "constraint_upper",
+                "constraints",
+                "The most each constraint's sum may be.",
+            ),
+            role(
+                "coefficients",
+                "file",
+                "The Parquet file of each variable's coefficient in each constraint.",
+            ),
+            column_of(
+                "coefficient",
+                "coefficients",
+                "The column holding the coefficient.",
+            ),
+            role(
+                "quadratic",
+                "file",
+                "The Parquet file of the objective's quadratic terms.",
+            ),
+            column_of(
+                "other_variable",
+                "quadratic",
+                "The column naming a quadratic term's second variable.",
+            ),
+        ],
+        writes: &[
+            role(
+                "out",
+                "file",
+                "The Parquet file of each variable's value in the solution.",
+            ),
+            role(
+                "summary",
+                "file",
+                "The Parquet file of one row with the solver's status and the objective.",
             ),
         ],
         sources: &[],

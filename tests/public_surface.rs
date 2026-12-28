@@ -280,7 +280,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 227] = [
+const MODULE_FILES: [&str; 229] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -453,6 +453,8 @@ const MODULE_FILES: [&str; 227] = [
     // Request headers a step takes from declared secrets. Private to the crate: it exports
     // nothing.
     "operator/headers_env.rs",
+    // `highs`, over an embedded Python script. Private to the crate: it exports nothing.
+    "operator/highs.rs",
     // `hmmlearn`, over an embedded Python script. Private to the crate: it exports nothing.
     "operator/hmmlearn.rs",
     // `html_link_discover`, over ureq. Private to the crate: it exports nothing.
@@ -581,6 +583,7 @@ const MODULE_FILES: [&str; 227] = [
     "record/model_ops.rs",
     "record/reader_ops.rs",
     "record/row_ops.rs",
+    "record/simulate_ops.rs",
     "record/sink_ops.rs",
     "record/spatial_ops.rs",
     "record/table_ops.rs",

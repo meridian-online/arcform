@@ -103,6 +103,7 @@ const CLUSTER_ROWS: &str = "cluster-rows";
 const TEST_MEANS: &str = "test-means";
 const TEST_GROUPS: &str = "test-groups";
 const TEST_COUNTS: &str = "test-counts";
+const SIMULATE_ROWS: &str = "simulate-rows";
 const PARSE_ADDRESS: &str = "parse-address";
 const EMBED_TEXT: &str = "embed-text";
 const TRAIN_TEXT_CLASSIFIER: &str = "train-text-classifier";
@@ -141,7 +142,7 @@ const QUERY_IN_DATABASE: &str = "query-in-database";
 /// `lake_descriptor`, `reconcile`, `google_sheets_write`, `stata_write`, `statistics_read`, `pdf_read`,
 /// `evtx_read` and the `opendal_*` operators,
 /// and `libpostal` only running `parse_international_address`.
-const OPERATORS: [&str; 43] = [
+const OPERATORS: [&str; 44] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -155,6 +156,7 @@ const OPERATORS: [&str; 43] = [
     "statsforecast",
     "surprise",
     "hmmlearn",
+    "highs",
     "dlt",
     "umap_project",
     "uv",
@@ -193,7 +195,7 @@ const OPERATORS: [&str; 43] = [
 const INTERNAL_OPERATORS: [&str; 3] = ["html_link_discover", "ducklake_write", "lake_descriptor"];
 
 /// Explorer-facing operators listed in `arc operation list`, in catalogue order.
-const EXPLORER_OPERATORS: [&str; 40] = [
+const EXPLORER_OPERATORS: [&str; 41] = [
     "parquet_export",
     "http_fetch",
     "opendal_fetch",
@@ -211,6 +213,7 @@ const EXPLORER_OPERATORS: [&str; 40] = [
     "statsforecast",
     "surprise",
     "hmmlearn",
+    "highs",
     "dlt",
     "umap_project",
     "uv",
@@ -527,6 +530,7 @@ fn list_prints_each_operation_with_a_sentence() {
         TEST_MEANS,
         TEST_GROUPS,
         TEST_COUNTS,
+        SIMULATE_ROWS,
         PARSE_ADDRESS,
         EMBED_TEXT,
         TRAIN_TEXT_CLASSIFIER,
@@ -635,6 +639,7 @@ fn list_prints_each_operation_with_a_sentence() {
         TEST_MEANS,
         TEST_GROUPS,
         TEST_COUNTS,
+        SIMULATE_ROWS,
         PARSE_ADDRESS,
         EMBED_TEXT,
         TRAIN_TEXT_CLASSIFIER,
@@ -922,6 +927,7 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         TEST_MEANS,
         TEST_GROUPS,
         TEST_COUNTS,
+        SIMULATE_ROWS,
         PARSE_ADDRESS,
         EMBED_TEXT,
         TRAIN_TEXT_CLASSIFIER,
@@ -1423,6 +1429,7 @@ fn list_prints_operations_and_explorer_facing_operators_only() {
         TEST_MEANS,
         TEST_GROUPS,
         TEST_COUNTS,
+        SIMULATE_ROWS,
         PARSE_ADDRESS,
         EMBED_TEXT,
         TRAIN_TEXT_CLASSIFIER,

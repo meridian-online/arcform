@@ -107,6 +107,9 @@ jobs:
       # hmmlearn_states.py imports hmmlearn inside `run()`, so its refusals are tested here too.
       - name: hmmlearn tests
         run: python3 operators/hmmlearn/test_hmmlearn.py
+      # highs.py likewise imports HiGHS inside `run()`.
+      - name: highs tests
+        run: python3 operators/highs/test_highs.py
       # rest_fetch.py, the dlt operator's script, likewise imports dlt inside `fetch()`,
       # so its refusals and its canonical, atomic write are tested here with the
       # standard library alone.
@@ -526,6 +529,12 @@ jobs:
       - name: hmmlearn end to end
         run: uv run operators/hmmlearn/test_hmmlearn_e2e.py
 
+      # `highs@1` end to end: a linear, a mixed-integer and two quadratic problems
+      # against their published answers, an infeasible and an unbounded problem of each
+      # kind, and that the order of the rows does not change a byte.
+      - name: highs end to end
+        run: uv run operators/highs/test_highs_e2e.py
+
       # `find_topics@1` end to end: real scikit-learn LDA under `uv`, pinning that a
       # two-theme corpus separates cleanly and two runs write the same bytes.
       - name: find_topics end to end
@@ -567,6 +576,11 @@ jobs:
       - name: hmmlearn through arc
         run: |
           cargo test --workspace --test tools hmmlearn:: -- --include-ignored
+
+      # `highs@1` driven through `arc run`, for the same reason.
+      - name: highs through arc
+        run: |
+          cargo test --workspace --test tools highs:: -- --include-ignored
 
       # `find_topics@1` driven through `arc run`, on a real corpus under `uv`.
       - name: find_topics through arc

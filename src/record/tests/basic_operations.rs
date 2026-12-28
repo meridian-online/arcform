@@ -260,7 +260,7 @@ fn every_column_argument_says_whether_it_names_a_column_of_a_read_or_a_new_one()
         }
     }
     assert_eq!(
-        seen, 197,
+        seen, 198,
         "the column arguments the catalogue holds changed"
     );
     let new_ones = |op: &str| -> Vec<String> {
@@ -309,6 +309,7 @@ fn every_column_argument_says_whether_it_names_a_column_of_a_read_or_a_new_one()
     assert!(new_ones(acquire_ddl_ops::MANAGE_DDL).is_empty());
     assert!(new_ones(extension_ops::READ_COLUMNAR).is_empty());
     assert!(new_ones(reader_ops::READ_XML).is_empty());
+    assert!(new_ones(simulate_ops::SIMULATE_ROWS).is_empty());
     assert!(new_ones(extension_ops::READ_ELEMENTS).is_empty());
     assert_eq!(new_ones(extension_ops::PARSE_XML), ["into"]);
     assert_eq!(

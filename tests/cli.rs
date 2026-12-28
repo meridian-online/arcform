@@ -90,6 +90,7 @@ mod run_target;
 mod secrets_cli;
 mod secrets_scrubbing;
 mod shape_columns;
+mod simulate_rows;
 mod sink_execution;
 mod skills;
 mod skills_install;
