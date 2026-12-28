@@ -2361,6 +2361,23 @@ pub(super) fn upstream_inputs(
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
 ) -> Result<Option<UpstreamInputs>> {
+    upstream_inputs_inner(step, steps, dir, state, asset_graph, all_produced, false)
+}
+
+/// Core of [`upstream_inputs`]. When `legacy` is true, only exact raw-name matches count as
+/// `exact_producers` so a differently-spelled produced directory (such as `build/raw/` read as
+/// `build/raw`, which arc 0.3.0 recorded under `ran\x1f<producer>`) still matches an unmarked
+/// 0.3.0 `input_hash` row without dropping newer soundness edges (`partial_producers`,
+/// `creates_matching`, `through_replaces`) that 0.3.0 never recorded.
+fn upstream_inputs_inner(
+    step: &crate::manifest::Step,
+    steps: &[&crate::manifest::Step],
+    dir: &Path,
+    state: &dyn StateBackend,
+    asset_graph: &AssetGraph,
+    all_produced: &std::collections::HashSet<String>,
+    legacy: bool,
+) -> Result<Option<UpstreamInputs>> {
     let Some(assets) = asset_graph.steps.get(&step.name) else {
         return Ok(None);
     };
@@ -2395,7 +2412,12 @@ pub(super) fn upstream_inputs(
         let mut exact_producers: Vec<(&String, &StepAssets, &String)> = Vec::new();
         let mut partial_producers: Vec<&String> = Vec::new();
         for (name, sa) in &producers {
-            if let Some(prod_asset) = sa.produces_matching(read, read_kind) {
+            let exact = if legacy {
+                sa.produces.get(read)
+            } else {
+                sa.produces_matching(read, read_kind)
+            };
+            if let Some(prod_asset) = exact {
                 exact_producers.push((*name, *sa, prod_asset));
             } else if sa.produces_containing_directory(read, read_kind) {
                 dir_producers.push(*name);
@@ -2676,11 +2698,18 @@ pub(super) fn upstream_unchanged(
     if capture_staleness(step, steps, dir, state)?.is_some() {
         return Ok(false);
     }
-    let read = UpstreamInputs::recorded(&prior.input_hash).map_or(prior.input_hash, |r| r.all);
-    Ok(
-        upstream_inputs(step, steps, dir, state, asset_graph, all_produced)?
-            .is_some_and(|now| now.all == read),
-    )
+    match UpstreamInputs::recorded(&prior.input_hash) {
+        Some(recorded) => Ok(
+            upstream_inputs(step, steps, dir, state, asset_graph, all_produced)?
+                .is_some_and(|now| now.all == recorded.all),
+        ),
+        None => {
+            Ok(
+                upstream_inputs_inner(step, steps, dir, state, asset_graph, all_produced, true)?
+                    .is_some_and(|legacy| legacy.all == prior.input_hash),
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2915,6 +2944,94 @@ mod tests {
             !mut_inputs.before.contains_key("ran\u{1f}bump_t"),
             "{:?}",
             mut_inputs.before
+        );
+
+        // Legacy 0.3.0 hash keeps `ran\x1femit_dir` for differently-spelled folder reads
+        // (`build/dir` vs `build/dir/`) while preserving newly-tracked soundness edges
+        // (`dir_glob_step`'s partial file producer and `insert_step`'s `creates_matching`
+        // and `through_replaces`).
+        let emit_dir_ran = state
+            .get_step_state("emit_dir")
+            .unwrap()
+            .unwrap()
+            .last_run_at;
+        let expected_dir_only =
+            state::content_hash(format!("ran\u{1f}emit_dir\u{1f}{emit_dir_ran}\n").as_bytes());
+        assert_eq!(
+            upstream_inputs_inner(
+                bare_dir_step,
+                &leaves,
+                p,
+                &state,
+                &graph,
+                &all_produced,
+                true
+            )
+            .unwrap()
+            .unwrap()
+            .all,
+            expected_dir_only
+        );
+        assert_ne!(
+            upstream_inputs_inner(
+                dir_glob_step,
+                &leaves,
+                p,
+                &state,
+                &graph,
+                &all_produced,
+                true
+            )
+            .unwrap()
+            .unwrap()
+            .all,
+            expected_dir_only
+        );
+        assert_eq!(
+            upstream_inputs_inner(insert_step, &leaves, p, &state, &graph, &all_produced, true)
+                .unwrap()
+                .unwrap()
+                .all,
+            mut_inputs.all
+        );
+
+        // `upstream_unchanged` matches an unmarked 0.3.0 `input_hash` row on `bare_dir_step`
+        // (using the legacy hash) and rejects a mismatched legacy hash.
+        let bare_art = produced_artifact_hash(
+            bare_dir_step,
+            p,
+            &graph,
+            &all_produced,
+            Unreadable::for_step(bare_dir_step),
+        )
+        .unwrap();
+        state
+            .record_step(
+                "read_dir_bare",
+                RanWith {
+                    artifact_hash: &bare_art,
+                    input_hash: &expected_dir_only,
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
+            .unwrap();
+        assert!(
+            upstream_unchanged(bare_dir_step, &leaves, p, &state, &graph, &all_produced).unwrap()
+        );
+        state
+            .record_step(
+                "read_dir_bare",
+                RanWith {
+                    artifact_hash: &bare_art,
+                    input_hash: "not-matching",
+                    ..RanWith::default()
+                },
+                StepStatus::Success,
+            )
+            .unwrap();
+        assert!(
+            !upstream_unchanged(bare_dir_step, &leaves, p, &state, &graph, &all_produced).unwrap()
         );
     }
 }

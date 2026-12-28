@@ -1594,6 +1594,69 @@ steps:
 }
 
 #[test]
+fn check_and_condition_not_reading_measures_are_not_skipped_for_matching_string_literal() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: make_loads
+    sql: make_loads.sql
+  - name: gate
+    only_if: "SELECT false"
+    steps:
+      - name: make_t
+        sql: make_t.sql
+      - name: orders
+        measure: orders.sql
+  - name: check_loads
+    check: check_loads.sql
+    risk: negative amount in loads
+  - name: after_gate
+    only_if: "SELECT count(*) > 0 FROM loads WHERE source = 'orders.csv'"
+    steps:
+      - name: after_step
+        sql: after_step.sql
+"#,
+        ),
+        (
+            "make_loads.sql",
+            "CREATE OR REPLACE TABLE loads AS SELECT 'orders.csv' AS source, 10 AS amount;",
+        ),
+        ("make_t.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS id;"),
+        ("orders.sql", "SELECT count(*) AS n FROM t;"),
+        (
+            "check_loads.sql",
+            "SELECT * FROM loads WHERE source = 'orders.csv' AND amount < 0;",
+        ),
+        (
+            "after_step.sql",
+            "CREATE OR REPLACE TABLE ran_after AS SELECT 1 AS ok;",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l = log(dir.path());
+    assert_eq!(
+        entry(&l, "check_loads")["status"]["state"],
+        "success",
+        "{l}"
+    );
+    assert_eq!(l["run"]["checks"]["passed"], 1, "{l}");
+    assert!(
+        l["run"]["checks"].get("not_run").is_none(),
+        "non-measures check must not be counted in not_run: {l}"
+    );
+    assert_eq!(entry(&l, "after_step")["status"]["state"], "success", "{l}");
+    assert_eq!(
+        rows(dir.path(), "SELECT ok FROM ran_after"),
+        vec![vec!["1"]]
+    );
+}
+
+#[test]
 fn arc_test_with_inline_check_reports_earlier_step_failure_not_skipped_check() {
     let dir = folder(&[
         (
@@ -4906,6 +4969,157 @@ steps:
         "{l3}"
     );
     assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["4"]]);
+
+    // Upgrade soundness: if append_glob carries an unmarked 0.3.0 `input_hash` covering
+    // only `ran\x1femit_dir` (which never hashed `extra.csv`) and `emit_extra` changes
+    // `extra.csv` on the next run, append_glob MUST re-run rather than silently serving
+    // stale data (total 6 rows).
+    let emit_dir_ran_out = std::process::Command::new("duckdb")
+        .args([
+            "-csv",
+            "-noheader",
+            dir.path().join("build/p.duckdb").to_str().unwrap(),
+            "SELECT last_run_at FROM _arcform_state WHERE step_name = 'emit_dir';",
+        ])
+        .output()
+        .unwrap();
+    assert!(emit_dir_ran_out.status.success());
+    let emit_dir_ran = String::from_utf8(emit_dir_ran_out.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    let legacy_hash = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(format!("ran\u{1f}emit_dir\u{1f}{emit_dir_ran}\n").as_bytes());
+        format!("{:x}", h.finalize())
+    };
+    let status = std::process::Command::new("duckdb")
+        .args([
+            dir.path().join("build/p.duckdb").to_str().unwrap(),
+            &format!(
+                "UPDATE _arcform_state SET input_hash = '{legacy_hash}' WHERE step_name = 'append_glob';"
+            ),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let (code, stdout, stderr) = run_params(dir.path(), &[("extra_val", "4")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l4 = log(dir.path());
+    assert_eq!(
+        entry(&l4, "append_glob")["status"]["state"],
+        "success",
+        "{l4}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["6"]]);
+}
+
+#[test]
+fn bare_folder_reader_with_ungated_peer_file_matches_legacy_0_3_0_input_hash() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+hooks:
+  on_init:
+    name: init_t
+    sql: init_t.sql
+params:
+  other_val:
+    type: string
+    default: "1"
+steps:
+  - name: make_dir
+    command: "mkdir -p build/raw && printf 'id\\n1\\n' > build/raw/a.csv"
+    produces: [build/raw/]
+    preconditions:
+      - command: "test -f build/raw/a.csv"
+  - name: emit_other
+    command: "mkdir -p build && printf 'id\\n%s\\n' \"$ARC_PARAM_OTHER_VAL\" > build/other.csv"
+    produces: [build/other.csv]
+  - name: append_both
+    sql: append_both.sql
+    depends_on: [build/raw]
+"#,
+        ),
+        ("init_t.sql", "CREATE TABLE IF NOT EXISTS t (id INT);"),
+        (
+            "append_both.sql",
+            "INSERT INTO t SELECT id FROM read_csv_auto('build/other.csv');",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run_params(dir.path(), &[("other_val", "1")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["1"]]);
+
+    // Write the unmarked arc 0.3.0 hash (`ran\x1fmake_dir` + `read\x1fbuild/other.csv`).
+    let make_dir_ran_out = std::process::Command::new("duckdb")
+        .args([
+            "-csv",
+            "-noheader",
+            dir.path().join("build/p.duckdb").to_str().unwrap(),
+            "SELECT last_run_at FROM _arcform_state WHERE step_name = 'make_dir';",
+        ])
+        .output()
+        .unwrap();
+    assert!(make_dir_ran_out.status.success());
+    let make_dir_ran = String::from_utf8(make_dir_ran_out.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    let other_digest = {
+        use sha2::{Digest, Sha256};
+        let bytes = std::fs::read(dir.path().join("build/other.csv")).unwrap();
+        let mut h = Sha256::new();
+        h.update(&bytes);
+        format!("{:x}", h.finalize())
+    };
+    let legacy_hash = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(
+            format!(
+                "ran\u{1f}make_dir\u{1f}{make_dir_ran}\nread\u{1f}build/other.csv\u{1f}{other_digest}\n"
+            )
+            .as_bytes(),
+        );
+        format!("{:x}", h.finalize())
+    };
+    let status = std::process::Command::new("duckdb")
+        .args([
+            dir.path().join("build/p.duckdb").to_str().unwrap(),
+            &format!(
+                "UPDATE _arcform_state SET input_hash = '{legacy_hash}' WHERE step_name = 'append_both';"
+            ),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // Unchanged run with unmarked 0.3.0 hash stays hash_clean (still 1 row).
+    let (code, stdout, stderr) = run_params(dir.path(), &[("other_val", "1")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "append_both")["status"]["skip_reason"],
+        "hash_clean",
+        "{l2}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["1"]]);
+
+    // Changing build/other.csv still re-runs append_both (2 rows).
+    let (code, stdout, stderr) = run_params(dir.path(), &[("other_val", "2")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    assert_eq!(
+        entry(&l3, "append_both")["status"]["state"],
+        "success",
+        "{l3}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["2"]]);
 }
 
 #[test]

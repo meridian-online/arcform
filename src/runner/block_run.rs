@@ -198,14 +198,10 @@ pub(super) fn is_upstream_skipped(
             return Ok(true);
         }
     }
-    // A check, measure, or conditional block that names a measure taken by earlier steps
-    // whose takers were all condition-skipped must be skipped as `upstream_skipped` rather
-    // than silently reading an empty `measures` row.
-    let has_checks = manifest
-        .leaves()
-        .into_iter()
-        .any(|s| s.is_check() || s.is_measure());
-    if has_checks && (step.is_check() || step.is_measure() || step.only_if.is_some()) {
+    // A check, measure, or conditional block that reads `measures` or `measure_history`
+    // and names a measure taken by earlier steps whose takers were all condition-skipped
+    // must be skipped as `upstream_skipped` rather than silently reading an empty row.
+    if assets.reads_measures {
         let sql_text = if let Some(cond) = step.only_if.as_deref() {
             Some(cond.to_lowercase())
         } else {

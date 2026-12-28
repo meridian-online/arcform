@@ -306,6 +306,7 @@ fn read_inline_query(
     let assets = reading.merged();
     for asset in &assets.inputs {
         if has_checks && crate::check::is_reserved_table(asset) {
+            step_assets.reads_measures = true;
             continue;
         }
         let kind = assets.kinds.get(asset).copied().unwrap_or(AssetKind::Table);

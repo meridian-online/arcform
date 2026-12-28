@@ -1086,13 +1086,11 @@ fn named_table_measures(sql_lower: &str) -> (Vec<&str>, bool) {
             break;
         };
         let literal = &after[..quote];
-        if let Some(dot) = literal.find('.') {
-            let table = &literal[..dot];
-            if table.contains(['%', '*', '?']) {
-                has_wildcard = true;
-            } else if !table.is_empty() && !out.contains(&table) {
-                out.push(table);
-            }
+        let table = literal.split('.').next().unwrap_or("");
+        if table.contains(['%', '*', '?']) {
+            has_wildcard = true;
+        } else if literal.contains('.') && !table.is_empty() && !out.contains(&table) {
+            out.push(table);
         }
         rest = &after[quote + 1..];
     }
@@ -2654,8 +2652,31 @@ mod tests {
         let ok_wildcard_graph = AssetGraph::build(&ok_wildcard, p);
         refuse_conditional_check_reads_outer(&ok_wildcard, p, &ok_wildcard_graph).unwrap();
 
+        // A check combining an in-block table measure with a dotless wildcard (`LIKE 'table:%'`)
+        // is still refused when an outer table precedes the block.
+        std::fs::write(
+            p.join("models/chk_mixed_wildcard.sql"),
+            "SELECT * FROM measures WHERE name LIKE 'table:%' AND name <> 'table:inner_t.row_count' AND value = 0;\n",
+        )
+        .unwrap();
+        let bad_mixed_wildcard = Manifest::from_yaml_str(
+            "name: bad_mw\nengine: duckdb\nsteps:\n  - name: make_orders\n    sql: models/make_orders.sql\n  - name: b\n    only_if: \"SELECT false\"\n    steps:\n      - name: make_inner\n        sql: models/make_inner.sql\n      - name: chk\n        check: models/chk_mixed_wildcard.sql\n        risk: empty table\n",
+        )
+        .unwrap();
+        let bad_mixed_wildcard_graph = AssetGraph::build(&bad_mixed_wildcard, p);
+        let err =
+            refuse_conditional_check_reads_outer(&bad_mixed_wildcard, p, &bad_mixed_wildcard_graph)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("reads measures without naming one")
+                && err.contains("move the check after the block"),
+            "{err}"
+        );
+
         // `named_table_measures` stops at the closing quote, ignores literals without `.`,
-        // and flags wildcard table patterns rather than returning `%` as a table name.
+        // and flags wildcard table patterns (with or without `.`) while allowing a wildcard
+        // only in the metric part (`'table:inner_t.%'`).
         assert_eq!(
             named_table_measures("where name = 'table:' || 'inner_t' || '.row_count'"),
             (Vec::<&str>::new(), false)
@@ -2667,6 +2688,14 @@ mod tests {
         assert_eq!(
             named_table_measures("where name like 'table:%.row_count'"),
             (Vec::<&str>::new(), true)
+        );
+        assert_eq!(
+            named_table_measures("where name like 'table:%'"),
+            (Vec::<&str>::new(), true)
+        );
+        assert_eq!(
+            named_table_measures("where name like 'table:inner_t.%'"),
+            (vec!["inner_t"], false)
         );
     }
 }
