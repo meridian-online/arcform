@@ -466,13 +466,13 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
     // Which earlier steps capture a value each step or block that can run in this run
     // names. A publishing step skipped by `no_publish` will not run, so it does not pull
     // its capturers in. A source that cannot be read has already made a skippable step stale.
-    let captures: HashMap<&str, std::collections::BTreeMap<String, &crate::manifest::Step>> =
+    let captures: HashMap<&str, std::collections::BTreeMap<String, Vec<&crate::manifest::Step>>> =
         in_order
             .iter()
             .copied()
             .filter(|s| !(no_publish && super::step_publishes(s)))
             .filter_map(|s| {
-                let named = step_captures(s, &leaves, dir)?;
+                let named = step_captures(s, &in_order, dir)?;
                 (!named.is_empty()).then_some((s.name.as_str(), named))
             })
             .collect();
@@ -567,7 +567,7 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
             for capturer in captures
                 .get(reader.name.as_str())
                 .into_iter()
-                .flat_map(|named| named.values())
+                .flat_map(|named| named.values().flatten())
             {
                 let provisional = reasons.remove(&capturer.name).is_some();
                 if stale.insert(capturer.name.clone()) || provisional {
@@ -856,20 +856,22 @@ pub(super) fn captured_hash(value: &str, scrubber: &crate::secrets::SecretScrubb
 }
 
 /// The captured values `step` names through `ARC_PARAM_<NAME>`, found as
-/// [`step_referenced_params`] finds a parameter: each upper-cased name, with the step that
-/// captures it. When several earlier steps capture one name the last is the one read.
-/// `None` when the step's source cannot be read.
+/// [`step_referenced_params`] finds a parameter: each upper-cased name, with every earlier
+/// step in `steps` that captures it, in run order. Pass `manifest.in_run_order()` when
+/// `step` may be a block so capturers inside or after the block are not included. `None`
+/// when the step's source cannot be read.
 pub(super) fn step_captures<'a>(
     step: &crate::manifest::Step,
     steps: &[&'a crate::manifest::Step],
     dir: &Path,
-) -> Option<std::collections::BTreeMap<String, &'a crate::manifest::Step>> {
-    let mut captures: std::collections::BTreeMap<String, &crate::manifest::Step> = steps
-        .iter()
-        .copied()
-        .take_while(|s| s.name != step.name)
-        .filter_map(|s| Some((s.output.as_ref()?.to_uppercase(), s)))
-        .collect();
+) -> Option<std::collections::BTreeMap<String, Vec<&'a crate::manifest::Step>>> {
+    let mut captures: std::collections::BTreeMap<String, Vec<&crate::manifest::Step>> =
+        std::collections::BTreeMap::new();
+    for s in steps.iter().copied().take_while(|s| s.name != step.name) {
+        if let Some(output) = s.output.as_ref() {
+            captures.entry(output.to_uppercase()).or_default().push(s);
+        }
+    }
     if !captures.is_empty() {
         let texts = step_env_texts(step, dir)?;
         captures.retain(|name, _| names_env_param(&texts, name));
@@ -892,8 +894,12 @@ pub(super) fn with_captures(
     };
     let mut added: Vec<(String, &String)> = named
         .iter()
-        .filter_map(|(name, by)| {
-            Some((format!("{CAPTURE_READ_KEY}{name}"), captured.get(&by.name)?))
+        .filter_map(|(name, capturers)| {
+            let value = capturers
+                .iter()
+                .rev()
+                .find_map(|by| captured.get(&by.name))?;
+            Some((format!("{CAPTURE_READ_KEY}{name}"), value))
         })
         .collect();
     if step.output.is_some()
@@ -953,8 +959,28 @@ pub(super) fn capture_staleness(
             gone.to_lowercase()
         )));
     }
-    for (name, by) in &named {
-        let Some(now) = recorded_params(&by.name, state)?.remove(CAPTURED_KEY) else {
+    for (name, capturers) in &named {
+        // Pick the capturer that ran most recently (breaking ties by later position in
+        // run order), so opposite conditional blocks that capture the same name compare
+        // against the branch that actually ran rather than an older or skipped one.
+        let mut latest: Option<(&crate::manifest::Step, String, String)> = None;
+        for by in capturers {
+            let Some(row) = state.get_step_state(&by.name)? else {
+                continue;
+            };
+            let mut recorded: std::collections::BTreeMap<String, String> =
+                serde_json::from_str(&row.param_hash).unwrap_or_default();
+            let Some(val) = recorded.remove(CAPTURED_KEY) else {
+                continue;
+            };
+            let newer = latest
+                .as_ref()
+                .is_none_or(|(_, best_at, _)| row.last_run_at.as_str() >= best_at.as_str());
+            if newer {
+                latest = Some((*by, row.last_run_at, val));
+            }
+        }
+        let Some((by, _, now)) = latest else {
             continue;
         };
         let shown = by.output.as_deref().unwrap_or(name);
@@ -980,16 +1006,17 @@ pub(super) fn downstream_for_step(
     dir: &Path,
     asset_graph: &AssetGraph,
 ) -> std::collections::HashSet<String> {
-    let captures: HashMap<&str, std::collections::BTreeMap<String, &crate::manifest::Step>> = steps
-        .iter()
-        .copied()
-        .filter(|s| step_can_skip(s))
-        .filter_map(|s| {
-            step_captures(s, steps, dir)
-                .filter(|named| !named.is_empty())
-                .map(|named| (s.name.as_str(), named))
-        })
-        .collect();
+    let captures: HashMap<&str, std::collections::BTreeMap<String, Vec<&crate::manifest::Step>>> =
+        steps
+            .iter()
+            .copied()
+            .filter(|s| step_can_skip(s))
+            .filter_map(|s| {
+                step_captures(s, steps, dir)
+                    .filter(|named| !named.is_empty())
+                    .map(|named| (s.name.as_str(), named))
+            })
+            .collect();
     let mut found = downstream_steps(&[root.to_string()], asset_graph, &captures);
     found.remove(root);
     found
@@ -1000,7 +1027,7 @@ pub(super) fn downstream_for_step(
 fn downstream_steps(
     roots: &[String],
     asset_graph: &AssetGraph,
-    captures: &HashMap<&str, std::collections::BTreeMap<String, &crate::manifest::Step>>,
+    captures: &HashMap<&str, std::collections::BTreeMap<String, Vec<&crate::manifest::Step>>>,
 ) -> std::collections::HashSet<String> {
     let mut found: std::collections::HashSet<String> = roots.iter().cloned().collect();
     loop {
@@ -1009,7 +1036,10 @@ fn downstream_steps(
         let readers: Vec<String> = captures
             .iter()
             .filter(|(name, named)| {
-                !found.contains(**name) && named.values().any(|by| found.contains(&by.name))
+                !found.contains(**name)
+                    && named
+                        .values()
+                        .any(|capturers| capturers.iter().any(|by| found.contains(&by.name)))
             })
             .map(|(name, _)| name.to_string())
             .collect();
@@ -2367,7 +2397,10 @@ pub(super) fn upstream_inputs(
     // [`capture_staleness`]).
     let named = step_captures(step, steps, dir).unwrap_or_default();
     for name in upstream {
-        if named.values().any(|by| &by.name == name) {
+        if named
+            .values()
+            .any(|capturers| capturers.iter().any(|by| &by.name == name))
+        {
             continue;
         }
         if steps.iter().any(|s| &s.name == name && s.output.is_some()) {

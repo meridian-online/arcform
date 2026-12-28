@@ -206,6 +206,7 @@ fn standings(
     manifest: &Manifest,
     graph: &AssetGraph,
     sql: &BTreeMap<String, StepSql>,
+    condition_sqls: &BTreeMap<String, StepSql>,
     dir: &Path,
     placed: &[Placed],
 ) -> Vec<Standing> {
@@ -260,6 +261,90 @@ fn standings(
                 step.name,
                 reach.describe(&alias)
             ));
+        }
+        // An enclosing conditional block's `only_if` runs before any step inside the
+        // block, so every step inside inherits what the condition reads and needs.
+        if let Some(block) = manifest.block_of(&step.name)
+            && block.only_if.is_some()
+            && let Some(block_assets) = graph.steps.get(&block.name)
+        {
+            if let Some(alias) = reach.read_by(block, block_assets) {
+                why.push(format!(
+                    "need block '{}', which reads {}",
+                    block.name,
+                    reach.describe(&alias)
+                ));
+            }
+            let cond_reserved: BTreeSet<String> = condition_sqls
+                .get(&block.name)
+                .map(|s| s.merged().inputs)
+                .into_iter()
+                .flatten()
+                .map(|t| key(&t))
+                .filter(|t| is_reserved_table(t))
+                .collect();
+            if cond_reserved.contains("measure_history") {
+                why.push("read measure_history, and a copy has no earlier runs".to_string());
+            }
+            if cond_reserved.contains("measures") {
+                let text = block.only_if.as_deref().unwrap_or_default().to_lowercase();
+                let measured: BTreeSet<usize> = (0..at)
+                    .filter(|earlier| {
+                        manifest
+                            .block_of(&steps[*earlier].name)
+                            .is_none_or(|b| b.name != block.name)
+                            && names_a_measure(steps[*earlier], graph, &text)
+                    })
+                    .collect();
+                if measured.is_empty() {
+                    why.push("read measures without naming one taken here".to_string());
+                }
+                for maker in measured {
+                    inherit(&mut standing, &mut why, &out, maker);
+                }
+            }
+            for read in &block_assets.reads {
+                let name = key(read);
+                if let Some(p) = given.get(&name) {
+                    standing.tables.extend(p.table.clone());
+                    standing.shared |= p.others;
+                    if let Err(reason) = &p.file {
+                        why.push(reason.clone());
+                    }
+                    continue;
+                }
+                let from: BTreeSet<usize> = makers_of(&makers, &name)
+                    .into_iter()
+                    .filter(|maker| {
+                        manifest
+                            .block_of(&steps[*maker].name)
+                            .is_none_or(|b| b.name != block.name)
+                    })
+                    .collect();
+                if !from.is_empty() {
+                    for maker in from {
+                        inherit(&mut standing, &mut why, &out, maker);
+                    }
+                    continue;
+                }
+                let written = declared_case(block_assets, read);
+                if is_remote(&written) {
+                    why.push(format!("need {written}, which is a fetch"));
+                    continue;
+                }
+                if block_assets.declared_kind.get(read) == Some(&AssetKind::Table) {
+                    continue;
+                }
+                let path = normalize_declared_path(&written);
+                if Path::new(&path).starts_with("build") {
+                    why.push(format!(
+                        "need {path}, which no step before the publish makes"
+                    ));
+                    continue;
+                }
+                standing.shared |= crate::record::leaves_the_folder(&path);
+                standing.files.insert(path);
+            }
         }
         // The graph leaves out the tables arc keeps for checks and measures.
         let mut kept_by_arc = BTreeSet::new();
@@ -466,12 +551,14 @@ fn inspect(
             .leaves()
             .into_iter()
             .any(|s| keep(&s.name) && resolved_step_connection(manifest, s).is_some());
+    let placed_block_assets = super::plan::placed_block_assets(manifest, graph, &removed_steps);
     Ok(TestPlan {
         removed_steps,
         placements: Vec::new(),
         writes,
         removed_connections,
         engine_to_duckdb,
+        placed_block_assets,
     })
 }
 
@@ -495,13 +582,17 @@ pub(crate) fn run_over_served(
     params.retain(|name, _| manifest.params.contains_key(name));
     crate::connection::refuse_unrunnable_engine(&manifest, false).map_err(|e| e.to_string())?;
     let BuiltAssetGraph {
-        graph, sql_steps, ..
+        graph,
+        sql_steps,
+        condition_sqls,
     } = AssetGraph::build_with_sql(&manifest, dir, None);
     if !graph.passthrough_refusals.is_empty() {
         return Err(graph.passthrough_refusals.join("\n"));
     }
+    crate::check::refuse_conditional_check_reads_outer(&manifest, &graph)
+        .map_err(|e| e.to_string())?;
     let none = StepAssets::default();
-    let mut standings = standings(&manifest, &graph, &sql_steps, dir, placed);
+    let mut standings = standings(&manifest, &graph, &sql_steps, &condition_sqls, dir, placed);
     let mut served = Served::default();
     let given: BTreeSet<String> = placed
         .iter()
@@ -626,46 +717,78 @@ pub(crate) fn run_over_served(
             }
             break;
         };
-        let failed = run.log.as_ref().and_then(|log| {
-            let entry = log.failed_step()?;
-            let at = kept
-                .iter()
-                .copied()
-                .find(|at| steps[*at].name == entry.name)?;
-            Some((at, entry))
-        });
-        let Some((at, entry)) = failed else {
+        let Some(entry) = run.log.as_ref().and_then(|log| log.failed_step()) else {
             return Err(message);
         };
-        let error = entry.status.error.clone().unwrap_or(message);
-        let lacks = lacks_left_out(&manifest, &graph, &standings, &given, &error);
-        let crash = !is_verdict(steps[at], &error);
-        // A needed step reading no published table is still what kept those checks from
-        // running, so it is filed under the tables they read.
-        let mut out = judged(at, error, crash);
-        let gone = dependants(&standings, &kept, at);
-        let why = lacks
-            .clone()
-            .unwrap_or_else(|| format!("need step '{}', which failed", out.step));
-        for other in &gone {
-            out.tables.extend(standings[*other].tables.iter().cloned());
-            // What a later step lacks of this one's, out of the graph's sight, is lacked for
-            // the same reason.
-            standings[*other].blocked = Some(why.clone());
-            let step = steps[*other];
-            let reported = *other == at && lacks.is_none();
-            if !reported && is_gate(step, graph.steps.get(&step.name).unwrap_or(&none)) {
-                let steps = served.left_out.entry(why.clone()).or_default();
-                steps.push(step.name.clone());
+        if let Some(at) = kept
+            .iter()
+            .copied()
+            .find(|at| steps[*at].name == entry.name)
+        {
+            let error = entry.status.error.clone().unwrap_or(message);
+            let lacks = lacks_left_out(&manifest, &graph, &standings, &given, &error);
+            let crash = !is_verdict(steps[at], &error);
+            // A needed step reading no published table is still what kept those checks from
+            // running, so it is filed under the tables they read.
+            let mut out = judged(at, error, crash);
+            let gone = dependants(&standings, &kept, at);
+            let why = lacks
+                .clone()
+                .unwrap_or_else(|| format!("need step '{}', which failed", out.step));
+            for other in &gone {
+                out.tables.extend(standings[*other].tables.iter().cloned());
+                // What a later step lacks of this one's, out of the graph's sight, is lacked for
+                // the same reason.
+                standings[*other].blocked = Some(why.clone());
+                let step = steps[*other];
+                let reported = *other == at && lacks.is_none();
+                if !reported && is_gate(step, graph.steps.get(&step.name).unwrap_or(&none)) {
+                    let steps = served.left_out.entry(why.clone()).or_default();
+                    steps.push(step.name.clone());
+                }
             }
-        }
-        if lacks.is_none() {
-            if !crash {
-                served.ran.push(out.step.clone());
+            if lacks.is_none() {
+                if !crash {
+                    served.ran.push(out.step.clone());
+                }
+                served.found.push(out);
             }
-            served.found.push(out);
+            kept.retain(|k| !gone.contains(k));
+        } else if entry.kind == crate::contract::StepKind::Block {
+            // The block itself failed (for example its condition failed or gave no clear
+            // answer): leave out the kept steps in this block and their dependants, and
+            // run the rest.
+            let in_block: Vec<usize> = kept
+                .iter()
+                .copied()
+                .filter(|at| {
+                    manifest
+                        .block_of(&steps[*at].name)
+                        .is_some_and(|b| b.name == entry.name)
+                })
+                .collect();
+            if in_block.is_empty() {
+                return Err(message);
+            }
+            let error = entry.status.error.clone().unwrap_or(message);
+            let why = lacks_left_out(&manifest, &graph, &standings, &given, &error)
+                .unwrap_or_else(|| format!("need block '{}', which failed", entry.name));
+            let mut gone = BTreeSet::new();
+            for at in in_block {
+                gone.extend(dependants(&standings, &kept, at));
+            }
+            for other in &gone {
+                standings[*other].blocked = Some(why.clone());
+                let step = steps[*other];
+                if is_gate(step, graph.steps.get(&step.name).unwrap_or(&none)) {
+                    let steps = served.left_out.entry(why.clone()).or_default();
+                    steps.push(step.name.clone());
+                }
+            }
+            kept.retain(|k| !gone.contains(k));
+        } else {
+            return Err(message);
         }
-        kept.retain(|k| !gone.contains(k));
     }
     Ok(served)
 }
@@ -780,7 +903,9 @@ mod tests {
         *manifest.top_level_steps_mut() = vec![step];
         let dir = Path::new("no-such-folder");
         let BuiltAssetGraph {
-            graph, sql_steps, ..
+            graph,
+            sql_steps,
+            condition_sqls,
         } = AssetGraph::build_with_sql(&manifest, dir, None);
         let placed = Placed {
             path: "build/a.parquet".into(),
@@ -788,7 +913,14 @@ mod tests {
             table: Some("s.a".into()),
             others: false,
         };
-        let standings = standings(&manifest, &graph, &sql_steps, dir, &[placed]);
+        let standings = standings(
+            &manifest,
+            &graph,
+            &sql_steps,
+            &condition_sqls,
+            dir,
+            &[placed],
+        );
         assert!(standings[0].files.contains("scripts/shape.py"));
         assert_eq!(standings[0].tables, BTreeSet::from(["s.a".to_string()]));
         assert!(runs_a_script(&manifest.top_level_steps()[0], dir, 0));
@@ -1067,6 +1199,263 @@ steps:
             served.ran.contains(&"outer_check".to_string()),
             "independent check should still run: {:?}",
             served.ran
+        );
+    }
+
+    #[test]
+    fn served_check_in_conditional_block_reading_placed_file_directly_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let served_file = dir.path().join("served_t.parquet");
+        write_test_parquet(&served_file, "SELECT 1 AS id, 10 AS val");
+
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: gate
+    only_if: "SELECT true"
+    steps:
+      - name: export
+        sql: export.sql
+      - name: check_direct
+        check: check_direct.sql
+        risk: negative value in published parquet
+  - name: publish
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/open.ducklake
+      data_path: lake/
+      local_catalog: build/lake/open.ducklake
+      tables:
+        - table: main.t
+          from: build/t.parquet
+          descriptor: t.datapackage.json
+          readable_copy: main/t.parquet
+      credential:
+        type: r2
+        bucket: lake
+        env: { key_id: K, secret: S, account_id: A }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("export.sql"),
+            "COPY (SELECT 1 AS id, 10 AS val) TO 'build/t.parquet' (FORMAT parquet);",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("check_direct.sql"),
+            "SELECT * FROM read_parquet('build/t.parquet') WHERE val < 0;",
+        )
+        .unwrap();
+
+        let placed = [Placed {
+            path: "build/t.parquet".to_string(),
+            file: Ok(served_file),
+            table: Some("main.t".to_string()),
+            others: false,
+        }];
+        let served = run_over_served(dir.path(), &placed, &IndexMap::new())
+            .expect("check reading placed file inside conditional block should run");
+        assert!(served.found.is_empty(), "{:?}", served.found);
+        assert!(
+            served.ran.contains(&"check_direct".to_string()),
+            "{:?}",
+            served.ran
+        );
+    }
+
+    #[test]
+    fn served_block_whose_condition_reads_fetched_table_leaves_inner_check_out_and_runs_outer() {
+        let dir = tempfile::tempdir().unwrap();
+        let served_file = dir.path().join("served_t.parquet");
+        write_test_parquet(&served_file, "SELECT 1 AS id, 10 AS val");
+
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: fetch_raw
+    op: http_fetch@1
+    with:
+      url: https://example.com/new.csv
+      out: build/new.csv
+  - name: load_new
+    sql: load_new.sql
+  - name: export
+    sql: export.sql
+  - name: if_new
+    only_if: "SELECT count(*) > 0 FROM new_prices"
+    steps:
+      - name: stage_in_block
+        sql: stage_in_block.sql
+      - name: inner_check
+        check: inner_check.sql
+        risk: negative value in conditional branch
+  - name: outer_check
+    check: outer_check.sql
+    risk: negative value in served table
+  - name: publish
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/open.ducklake
+      data_path: lake/
+      local_catalog: build/lake/open.ducklake
+      tables:
+        - table: main.t
+          from: build/t.parquet
+          descriptor: t.datapackage.json
+          readable_copy: main/t.parquet
+      credential:
+        type: r2
+        bucket: lake
+        env: { key_id: K, secret: S, account_id: A }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("load_new.sql"),
+            "CREATE OR REPLACE TABLE new_prices AS SELECT * FROM read_csv('build/new.csv');",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("export.sql"),
+            "COPY (SELECT 1 AS id, 10 AS val) TO 'build/t.parquet' (FORMAT parquet);",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("stage_in_block.sql"),
+            "CREATE OR REPLACE TABLE staged AS SELECT * FROM read_parquet('build/t.parquet');",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("inner_check.sql"),
+            "SELECT * FROM staged WHERE val < 0;",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("outer_check.sql"),
+            "SELECT * FROM read_parquet('build/t.parquet') WHERE val < 0;",
+        )
+        .unwrap();
+
+        let placed = [Placed {
+            path: "build/t.parquet".to_string(),
+            file: Ok(served_file),
+            table: Some("main.t".to_string()),
+            others: false,
+        }];
+        let served = run_over_served(dir.path(), &placed, &IndexMap::new())
+            .expect("block depending on fetch must leave inner check out and run outer check");
+        assert!(served.found.is_empty(), "{:?}", served.found);
+        assert!(
+            served.ran.contains(&"outer_check".to_string()),
+            "{:?}",
+            served.ran
+        );
+        assert!(
+            !served.ran.contains(&"inner_check".to_string()),
+            "{:?}",
+            served.ran
+        );
+        assert!(
+            served
+                .left_out
+                .values()
+                .any(|v| v.iter().any(|s| s == "inner_check")),
+            "inner_check should be in left_out: {:?}",
+            served.left_out
+        );
+    }
+
+    #[test]
+    fn served_block_whose_condition_fails_at_runtime_leaves_block_out_and_runs_outer() {
+        let dir = tempfile::tempdir().unwrap();
+        let served_file = dir.path().join("served_t.parquet");
+        write_test_parquet(&served_file, "SELECT 1 AS id, 10 AS val");
+
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: export
+    sql: export.sql
+  - name: unclear_gate
+    only_if: "SELECT true WHERE false"
+    steps:
+      - name: stage_in_block
+        sql: stage_in_block.sql
+      - name: inner_check
+        check: inner_check.sql
+        risk: negative value in unclear branch
+  - name: outer_check
+    check: outer_check.sql
+    risk: negative value in served table
+  - name: publish
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/open.ducklake
+      data_path: lake/
+      local_catalog: build/lake/open.ducklake
+      tables:
+        - table: main.t
+          from: build/t.parquet
+          descriptor: t.datapackage.json
+          readable_copy: main/t.parquet
+      credential:
+        type: r2
+        bucket: lake
+        env: { key_id: K, secret: S, account_id: A }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("export.sql"),
+            "COPY (SELECT 1 AS id, 10 AS val) TO 'build/t.parquet' (FORMAT parquet);",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("stage_in_block.sql"),
+            "CREATE OR REPLACE TABLE staged AS SELECT * FROM read_parquet('build/t.parquet');",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("inner_check.sql"),
+            "SELECT * FROM staged WHERE val < 0;",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("outer_check.sql"),
+            "SELECT * FROM read_parquet('build/t.parquet') WHERE val < 0;",
+        )
+        .unwrap();
+
+        let placed = [Placed {
+            path: "build/t.parquet".to_string(),
+            file: Ok(served_file),
+            table: Some("main.t".to_string()),
+            others: false,
+        }];
+        let served = run_over_served(dir.path(), &placed, &IndexMap::new())
+            .expect("failing block condition should leave block out and still run outer check");
+        assert!(
+            served.ran.contains(&"outer_check".to_string()),
+            "{:?}",
+            served.ran
+        );
+        assert!(
+            served
+                .left_out
+                .values()
+                .any(|v| v.iter().any(|s| s == "inner_check")),
+            "inner_check should be in left_out: {:?}",
+            served.left_out
         );
     }
 

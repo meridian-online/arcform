@@ -1321,3 +1321,157 @@ steps:
         "from_file:1"
     );
 }
+
+#[test]
+fn two_opposite_blocks_capturing_the_same_output_feed_downstream_and_skip_when_both_no() {
+    let dir = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+params:
+  mode:
+    type: string
+    default: api
+  api_val:
+    type: string
+    default: api-1
+steps:
+  - name: from_api
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'api'"
+    steps:
+      - name: emit_api
+        command: "printf '%s' \"$ARC_PARAM_API_VAL\""
+        output: tag
+  - name: from_file
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'file'"
+    steps:
+      - name: emit_file
+        command: "printf 'file-1'"
+        output: tag
+  - name: write_tag
+    command: "mkdir -p build && printf '%s' \"$ARC_PARAM_TAG\" > build/tag.txt"
+    produces: [build/tag.txt]
+    preconditions:
+      - modified_after: { path: build/tag.txt, period: 24h }
+"#,
+    )]);
+
+    // 1. First block says yes, second says no: write_tag runs and gets `api-1`.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "api"), ("api_val", "api-1")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/tag.txt")).unwrap(),
+        "api-1"
+    );
+
+    // 2. First block says yes again with a changed value: write_tag notices and updates.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "api"), ("api_val", "api-2")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/tag.txt")).unwrap(),
+        "api-2"
+    );
+
+    // 3. Second block says yes, first says no: write_tag runs and gets `file-1`.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "file")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/tag.txt")).unwrap(),
+        "file-1"
+    );
+
+    // 4. Both blocks say no: write_tag is upstream_skipped.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "none")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l = log(dir.path());
+    assert_eq!(entry(&l, "write_tag")["status"]["state"], "skipped", "{l}");
+    assert_eq!(
+        entry(&l, "write_tag")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l}"
+    );
+}
+
+#[test]
+fn check_after_skipped_block_is_upstream_skipped_even_when_a_later_step_inserts_into_t() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: make_block
+    only_if: "SELECT false"
+    steps:
+      - name: make_t
+        sql: make_t.sql
+  - name: check_t
+    check: check_t.sql
+    risk: bad row in t
+  - name: add_t
+    sql: add_t.sql
+"#,
+        ),
+        ("make_t.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS id;"),
+        ("check_t.sql", "SELECT * FROM t WHERE id < 0;"),
+        ("add_t.sql", "INSERT INTO t VALUES (2);"),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l = log(dir.path());
+    assert_eq!(entry(&l, "check_t")["status"]["state"], "skipped", "{l}");
+    assert_eq!(
+        entry(&l, "check_t")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l}"
+    );
+    assert_eq!(entry(&l, "add_t")["status"]["state"], "skipped", "{l}");
+    assert_eq!(
+        entry(&l, "add_t")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l}"
+    );
+    assert_eq!(l["run"]["checks"]["not_run"], 1, "{l}");
+    assert_eq!(l["run"]["checks"]["passed"], 0, "{l}");
+}
+
+#[test]
+fn arc_test_with_file_fixture_for_step_inside_conditional_block_runs_inner_check() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: gate
+    only_if: "SELECT true"
+    steps:
+      - name: fetch_t
+        op: http_fetch@1
+        with:
+          url: https://example.com/t.csv
+          out: build/t.csv
+      - name: check_t
+        check: check_t.sql
+        risk: negative value in fetched file
+"#,
+        ),
+        (
+            "check_t.sql",
+            "SELECT * FROM read_csv('build/t.csv', header = true) WHERE val < 0;",
+        ),
+        ("testdata/t.csv", "id,val\n1,10\n2,20\n"),
+        (
+            "tests.yaml",
+            r#"- name: clean_rows
+  risk: conditional block check rejects valid fetched rows
+  fixtures:
+    fetch_t: testdata/t.csv
+"#,
+        ),
+    ]);
+
+    let (code, stdout, stderr) = arc_cmd(dir.path(), &["test"], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+}

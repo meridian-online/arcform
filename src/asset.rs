@@ -142,7 +142,7 @@ impl StepAssets {
         self.produces.insert(raw.to_lowercase());
     }
 
-    fn record_created(&mut self, raw: &str, kind: AssetKind) {
+    pub(crate) fn record_created(&mut self, raw: &str, kind: AssetKind) {
         self.record_output(raw, kind, false);
     }
 

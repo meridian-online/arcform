@@ -175,6 +175,12 @@ pub(crate) const MEASURE_HISTORY_ENV: &str = "ARC_TEST_MEASURE_HISTORY";
 /// happens to start the same way. It is `arc test`'s own, as [`MEASURE_HISTORY_ENV`] is.
 pub(crate) const ERROR_FILE_ENV: &str = "ARC_TEST_ERROR_FILE";
 
+/// JSON map of assets created by steps removed from conditional blocks in an `arc test` or
+/// `arc lake check` copy (replaced by fixtures or served files), so
+/// [`refuse_conditional_check_reads_outer`] still counts those placed assets as made by the
+/// block after validating the original Protocol.
+pub(crate) const BLOCK_ASSETS_FILE_ENV: &str = "ARC_TEST_BLOCK_ASSETS_FILE";
+
 /// Earlier runs' measures from a CSV with the header `run_id,run_at,name,value`, read with
 /// the linked library, every row taken as given and in file order: no window and no
 /// parameter filter. An empty `value` is SQL `NULL`.
@@ -802,6 +808,38 @@ pub(crate) fn refuse_check_shapes_with_sql(
     Ok(())
 }
 
+/// Read placed block assets written by `arc test` or `arc lake check` from
+/// [`BLOCK_ASSETS_FILE_ENV`], returning an empty map for an ordinary `arc run`.
+fn placed_block_assets_from_env() -> std::collections::BTreeMap<String, crate::asset::StepAssets> {
+    let Some(path) = std::env::var_os(BLOCK_ASSETS_FILE_ENV) else {
+        return std::collections::BTreeMap::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return std::collections::BTreeMap::new();
+    };
+    let Ok(raw): std::result::Result<std::collections::BTreeMap<String, Vec<(String, String)>>, _> =
+        serde_json::from_str(&text)
+    else {
+        return std::collections::BTreeMap::new();
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (block, assets) in raw {
+        let mut sa = crate::asset::StepAssets::default();
+        for (name, kind_str) in assets {
+            let kind = match kind_str.as_str() {
+                "file" => AssetKind::File,
+                "directory" => AssetKind::Directory,
+                "pattern" => AssetKind::Pattern,
+                "remote" => AssetKind::Remote,
+                _ => AssetKind::Table,
+            };
+            sa.record_created(&name, kind);
+        }
+        out.insert(block, sa);
+    }
+    out
+}
+
 /// Refuse a `check:` step inside a conditional block when it reads an asset that the block
 /// itself does not create before the check: otherwise the block's condition would decide
 /// whether an outside table or file is tested.
@@ -809,12 +847,16 @@ pub(crate) fn refuse_conditional_check_reads_outer(
     manifest: &Manifest,
     graph: &AssetGraph,
 ) -> Result<()> {
+    let placed = placed_block_assets_from_env();
     for block in manifest.blocks() {
         if block.only_if.is_none() {
             continue;
         }
         let inner = block.steps.as_deref().unwrap_or_default();
         let mut earlier_steps: Vec<&crate::asset::StepAssets> = Vec::new();
+        if let Some(sa) = placed.get(&block.name) {
+            earlier_steps.push(sa);
+        }
         for step in inner {
             if step.is_check()
                 && let Some(check_assets) = graph.steps.get(&step.name)

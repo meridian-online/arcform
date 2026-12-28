@@ -2264,9 +2264,9 @@ pub(crate) fn run_with_request(
         _ => None,
     };
 
-    // A block or a wait is read and checked, and not run yet. Refused here, after each
-    // check above has had its say and before anything is initialised, so the refusal
-    // leaves no run behind.
+    // Unbuilt block settings (`for_each`, block `retry`) and waits are read and checked,
+    // and not run yet. Refused here, after each check above has had its say and before
+    // anything is initialised, so the refusal leaves no run behind.
     crate::block::refuse_unbuilt(&manifest)?;
 
     // Load any existing views/macros from the Protocol's database BEFORE `state.init()`

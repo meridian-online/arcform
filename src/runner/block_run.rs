@@ -18,13 +18,14 @@ pub(super) const CONDITION_YES: &str = "condition:yes";
 pub(super) const CONDITION_NO: &str = "condition:no";
 
 /// Whether `step` must be skipped with `upstream_skipped`:
-/// - for some asset `step` reads, at least one other step makes it and every such step was
-///   skipped in this run with `condition_no` or `upstream_skipped`;
+/// - for some asset `step` reads, at least one earlier step makes it and every such
+///   earlier step was skipped in this run with `condition_no` or `upstream_skipped`;
 /// - for some asset `step` changes, destroys, or tracks (`tracks_creates`, such as
 ///   `CREATE INDEX`), at least one earlier step creates it and every such earlier creator
 ///   was skipped in this run with `condition_no` or `upstream_skipped`; or
-/// - `step` names a captured `output:` value (`ARC_PARAM_<NAME>`) whose capturing step was
-///   skipped in this run with `condition_no` or `upstream_skipped`.
+/// - `step` names a captured `output:` value (`ARC_PARAM_<NAME>`) for which at least one
+///   earlier step captures that name and every such earlier capturer was skipped in this
+///   run with `condition_no` or `upstream_skipped`.
 pub(super) fn is_upstream_skipped(
     step: &crate::manifest::Step,
     manifest: &Manifest,
@@ -32,21 +33,28 @@ pub(super) fn is_upstream_skipped(
     asset_graph: &AssetGraph,
     step_outcomes: &HashMap<String, StepOutcome>,
 ) -> bool {
-    let leaves = manifest.leaves();
-    if let Some(named) = super::staleness::step_captures(step, &leaves, dir)
-        && named
-            .values()
-            .any(|capturer| contract::is_condition_skipped(step_outcomes, &capturer.name))
+    let in_order = manifest.in_run_order();
+    if let Some(named) = super::staleness::step_captures(step, &in_order, dir)
+        && named.values().any(|capturers| {
+            !capturers.is_empty()
+                && capturers
+                    .iter()
+                    .all(|capturer| contract::is_condition_skipped(step_outcomes, &capturer.name))
+        })
     {
         return true;
     }
     let Some(assets) = asset_graph.steps.get(&step.name) else {
         return false;
     };
-    let in_order_pos = asset_graph
+    let Some(pos) = asset_graph
         .step_order
         .iter()
-        .position(|name| name == &step.name);
+        .position(|name| name == &step.name)
+    else {
+        return false;
+    };
+    let earlier = &asset_graph.step_order[..pos];
     for read in &assets.reads {
         if assets.produces.contains(read) {
             continue;
@@ -56,24 +64,14 @@ pub(super) fn is_upstream_skipped(
             .get(read)
             .copied()
             .unwrap_or(AssetKind::Table);
-        let producers: Vec<&String> = asset_graph
-            .steps
+        let producers: Vec<&String> = earlier
             .iter()
-            .filter(|(name, sa)| {
-                if *name == &step.name {
-                    return false;
-                }
-                if sa.produces.contains(read) {
-                    return true;
-                }
-                let earlier = in_order_pos.is_some_and(|pos| {
-                    asset_graph.step_order[..pos]
-                        .iter()
-                        .any(|earlier_name| earlier_name == *name)
-                });
-                earlier && sa.produces_or_contains(read, read_kind)
+            .filter(|name| {
+                asset_graph
+                    .steps
+                    .get(*name)
+                    .is_some_and(|sa| sa.produces_or_contains(read, read_kind))
             })
-            .map(|(name, _)| name)
             .collect();
         if !producers.is_empty()
             && producers
@@ -83,33 +81,30 @@ pub(super) fn is_upstream_skipped(
             return true;
         }
     }
-    if let Some(pos) = in_order_pos {
-        let earlier = &asset_graph.step_order[..pos];
-        for target in assets
-            .changes
+    for target in assets
+        .changes
+        .iter()
+        .chain(&assets.destroys)
+        .chain(&assets.tracks_creates)
+    {
+        if assets.creates.contains(target) {
+            continue;
+        }
+        let creators: Vec<&String> = earlier
             .iter()
-            .chain(&assets.destroys)
-            .chain(&assets.tracks_creates)
-        {
-            if assets.creates.contains(target) {
-                continue;
-            }
-            let creators: Vec<&String> = earlier
+            .filter(|name| {
+                asset_graph
+                    .steps
+                    .get(*name)
+                    .is_some_and(|sa| sa.creates.contains(target))
+            })
+            .collect();
+        if !creators.is_empty()
+            && creators
                 .iter()
-                .filter(|name| {
-                    asset_graph
-                        .steps
-                        .get(*name)
-                        .is_some_and(|sa| sa.creates.contains(target))
-                })
-                .collect();
-            if !creators.is_empty()
-                && creators
-                    .iter()
-                    .all(|c| contract::is_condition_skipped(step_outcomes, c))
-            {
-                return true;
-            }
+                .all(|c| contract::is_condition_skipped(step_outcomes, c))
+        {
+            return true;
         }
     }
     false

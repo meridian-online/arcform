@@ -41,6 +41,10 @@ pub(crate) struct TestPlan {
     /// Whether the copy's top-level `engine:` becomes `duckdb`: the engine is another
     /// database's, and every step whose query ran on it has a table fixture.
     pub engine_to_duckdb: bool,
+    /// Assets created by steps removed from conditional blocks (replaced by fixtures or
+    /// served files), keyed by block name, so the copy's `arc run` still counts them as
+    /// made by the block.
+    pub placed_block_assets: BTreeMap<String, Vec<(String, AssetKind)>>,
 }
 
 /// One path a test's run writes, and who writes it.
@@ -166,6 +170,8 @@ pub(crate) fn plan_test(
     dir: &Path,
     test: &ProtocolTest,
 ) -> std::result::Result<TestPlan, String> {
+    crate::check::refuse_conditional_check_reads_outer(manifest, graph)
+        .map_err(|e| e.to_string())?;
     let no_assets = StepAssets::default();
     let assets = |step: &Step| step_assets(graph, step, &no_assets);
     let declared = |step: &Step, lowered: &str| declared_case(assets(step), lowered);
@@ -568,13 +574,48 @@ pub(crate) fn plan_test(
         }
     }
 
+    let placed_block_assets = placed_block_assets(manifest, graph, &removed_steps);
     Ok(TestPlan {
         removed_steps,
         placements,
         writes,
         removed_connections,
         engine_to_duckdb,
+        placed_block_assets,
     })
+}
+
+/// Assets created by steps inside conditional blocks (`only_if:`) that were removed from
+/// the test or served copy (replaced by fixtures or served files), keyed by block name.
+pub(super) fn placed_block_assets(
+    manifest: &Manifest,
+    graph: &AssetGraph,
+    removed_steps: &[String],
+) -> BTreeMap<String, Vec<(String, AssetKind)>> {
+    let mut out: BTreeMap<String, Vec<(String, AssetKind)>> = BTreeMap::new();
+    for block in manifest.blocks() {
+        if block.only_if.is_none() {
+            continue;
+        }
+        for step in block.steps.as_deref().unwrap_or_default() {
+            if !removed_steps.iter().any(|r| r == &step.name) {
+                continue;
+            }
+            if let Some(sa) = graph.steps.get(&step.name) {
+                let entry = out.entry(block.name.clone()).or_default();
+                for asset in &sa.creates {
+                    let kind = sa
+                        .declared_kind
+                        .get(asset)
+                        .copied()
+                        .unwrap_or(AssetKind::Table);
+                    entry.push((asset.clone(), kind));
+                }
+            }
+        }
+    }
+    out.retain(|_, assets| !assets.is_empty());
+    out
 }
 
 fn step_assets<'a>(graph: &'a AssetGraph, step: &Step, empty: &'a StepAssets) -> &'a StepAssets {

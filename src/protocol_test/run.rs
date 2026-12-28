@@ -10,7 +10,8 @@ use indexmap::IndexMap;
 use serde_yaml::Value;
 
 use crate::asset::AssetGraph;
-use crate::check::{ERROR_FILE_ENV, MEASURE_HISTORY_ENV};
+use crate::asset_kind::AssetKind;
+use crate::check::{BLOCK_ASSETS_FILE_ENV, ERROR_FILE_ENV, MEASURE_HISTORY_ENV};
 use crate::contract::{CheckSection, Contract};
 use crate::engine::Engine;
 use crate::manifest::{MANIFEST_FILENAME, Manifest};
@@ -44,6 +45,10 @@ const CHECK_STEP_PREFIX: &str = "arc-test-check-";
 
 /// Where in the copy the child `arc run` writes its error, through [`ERROR_FILE_ENV`].
 const ERROR_FILE: &str = ".arc-test/error.txt";
+
+/// Where in the copy the placed conditional-block assets map is written for
+/// [`BLOCK_ASSETS_FILE_ENV`].
+const BLOCK_ASSETS_FILE: &str = ".arc-test/block-assets.json";
 
 /// The folder in the copy that holds the test's inline checks as files.
 const CHECKS_DIR: &str = ".arc-test/checks";
@@ -219,8 +224,50 @@ fn in_copy<T>(
         place(copy.path(), placement, &dir, engine, round_trip)?;
     }
     prepare(copy.path())?;
+    let block_assets_file = if plan.placed_block_assets.is_empty() {
+        None
+    } else {
+        let file = copy.path().join(BLOCK_ASSETS_FILE);
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("could not write {BLOCK_ASSETS_FILE}: {e}"))?;
+        }
+        let encoded: std::collections::BTreeMap<&str, Vec<(&str, &str)>> = plan
+            .placed_block_assets
+            .iter()
+            .map(|(block, assets)| {
+                (
+                    block.as_str(),
+                    assets
+                        .iter()
+                        .map(|(name, kind)| {
+                            let kind_str = match kind {
+                                AssetKind::File => "file",
+                                AssetKind::Directory => "directory",
+                                AssetKind::Pattern => "pattern",
+                                AssetKind::Table => "table",
+                                AssetKind::Remote => "remote",
+                            };
+                            (name.as_str(), kind_str)
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        let json = serde_json::to_string(&encoded)
+            .map_err(|e| format!("could not encode {BLOCK_ASSETS_FILE}: {e}"))?;
+        std::fs::write(&file, json)
+            .map_err(|e| format!("could not write {BLOCK_ASSETS_FILE}: {e}"))?;
+        Some(file)
+    };
     let history = test.measure_history.as_ref().map(|h| dir.join(h));
-    let failure = run_child(copy.path(), &dir, test, history.as_deref())?;
+    let failure = run_child(
+        copy.path(),
+        &dir,
+        test,
+        history.as_deref(),
+        block_assets_file.as_deref(),
+    )?;
     Ok(read(copy.path(), failure))
 }
 
@@ -672,6 +719,7 @@ fn build_child_command(
     protocol_dir: &Path,
     test: &ProtocolTest,
     history: Option<&Path>,
+    block_assets: Option<&Path>,
     error_file: &Path,
 ) -> std::process::Command {
     use std::process::{Command, Stdio};
@@ -696,11 +744,15 @@ fn build_child_command(
         .env_remove(PUBLISH_ENV)
         .env_remove(crate::manifest::TARGET_ENV)
         .env_remove(MEASURE_HISTORY_ENV)
+        .env_remove(BLOCK_ASSETS_FILE_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     if let Some(history) = history {
         command.env(MEASURE_HISTORY_ENV, history);
+    }
+    if let Some(block_assets) = block_assets {
+        command.env(BLOCK_ASSETS_FILE_ENV, block_assets);
     }
     command
 }
@@ -713,6 +765,7 @@ fn run_child(
     protocol_dir: &Path,
     test: &ProtocolTest,
     history: Option<&Path>,
+    block_assets: Option<&Path>,
 ) -> std::result::Result<Option<String>, String> {
     use std::io::Read;
 
@@ -723,8 +776,15 @@ fn run_child(
     }
     let _ = std::fs::remove_file(&error_file);
     let executable = crate::shell::arc_executable();
-    let mut command =
-        build_child_command(&executable, copy, protocol_dir, test, history, &error_file);
+    let mut command = build_child_command(
+        &executable,
+        copy,
+        protocol_dir,
+        test,
+        history,
+        block_assets,
+        &error_file,
+    );
     let mut child = command.spawn().map_err(cannot)?;
 
     // A process the run left behind, such as a step's `sleep 30 &`, inherits the pipe and
@@ -917,6 +977,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             writes: Vec::new(),
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
+            placed_block_assets: Default::default(),
         };
         let test = ProtocolTest {
             name: "n".into(),
@@ -971,6 +1032,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             writes: Vec::new(),
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
+            placed_block_assets: Default::default(),
         };
         let test = ProtocolTest {
             name: "n".into(),
@@ -1011,6 +1073,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             writes: Vec::new(),
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
+            placed_block_assets: Default::default(),
         };
         rewrite_manifest(dir.path(), &test, &plan).unwrap();
         let manifest = Manifest::load(dir.path()).unwrap();
@@ -1052,6 +1115,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             &copy,
             &protocol_dir,
             &test,
+            None,
             None,
             &error_file,
         );
@@ -1136,6 +1200,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             writes: Vec::new(),
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
+            placed_block_assets: Default::default(),
         };
         rewrite_manifest(dir.path(), &plain_test(vec!["SELECT 1".into()]), &plan).unwrap();
         assert_eq!(
@@ -1176,6 +1241,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             writes: Vec::new(),
             removed_connections: vec!["app_db".into()],
             engine_to_duckdb: true,
+            placed_block_assets: Default::default(),
         };
         rewrite_manifest(dir.path(), &plain_test(Vec::new()), &plan).unwrap();
         assert_eq!(
@@ -1244,6 +1310,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             writes: Vec::new(),
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
+            placed_block_assets: Default::default(),
         };
         let err = rewrite_manifest(dir.path(), &plain_test(Vec::new()), &plan).unwrap_err();
         assert_eq!(
@@ -1278,6 +1345,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             writes: Vec::new(),
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
+            placed_block_assets: Default::default(),
         };
         let err = rewrite_manifest(dir.path(), &plain_test(Vec::new()), &plan).unwrap_err();
         assert!(err.contains("could not be rewritten"), "{err}");
