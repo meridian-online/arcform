@@ -41,7 +41,7 @@ use staleness::{
     upstream_inputs, upstream_unchanged, with_captures, would_run_with, would_run_with_plan,
 };
 pub(crate) use staleness::{
-    WouldRun, component_matches, drop_hidden_matches, expand_pattern, would_run,
+    WouldRun, component_matches, drop_hidden_matches, expand_pattern, pattern_matches, would_run,
 };
 use step_run::{Progress, StepRun, run_status};
 

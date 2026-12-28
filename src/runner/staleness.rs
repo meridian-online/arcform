@@ -1993,6 +1993,24 @@ pub(crate) fn component_matches(pattern: &str, name: &str) -> bool {
     glob_match(&p, &n)
 }
 
+/// Whether `pattern` matches `path`, one `/` component at a time (including `**` for any
+/// number of components), using [`component_matches`] for each segment.
+pub(crate) fn pattern_matches(pattern: &[&str], path: &[&str]) -> bool {
+    match (pattern.split_first(), path.split_first()) {
+        (None, None) => true,
+        (Some((&"**", rest)), _) => {
+            pattern_matches(rest, path)
+                || path
+                    .split_first()
+                    .is_some_and(|(_, below)| pattern_matches(pattern, below))
+        }
+        (Some((head, rest)), Some((name, below))) => {
+            component_matches(head, name) && pattern_matches(rest, below)
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn glob_match(p: &[char], n: &[char]) -> bool {
     match p.first() {
         None => n.is_empty(),

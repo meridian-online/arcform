@@ -1241,12 +1241,12 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
 pub(crate) fn list_outputs_with_skipped(
     dir: &Path,
     outputs: &[String],
-    skipped: &BTreeMap<String, String>,
+    skipped: &SkippedOutputs,
 ) -> crate::error::Result<Vec<(String, String, Vec<String>)>> {
     let mut listed = Vec::new();
     for declared in outputs {
         let key = crate::manifest::normalize_declared_path(declared).to_lowercase();
-        if skipped.contains_key(&key) {
+        if skipped.whole.contains_key(&key) {
             continue;
         }
         let path = declared.trim_end_matches('/').to_string();
@@ -1280,6 +1280,9 @@ pub(crate) fn list_outputs_with_skipped(
         } else if meta.is_dir() {
             let mut files = Vec::new();
             walk_output_dir(&full, &path, &mut files)?;
+            if let Some(omitted) = skipped.omitted_inner.get(&key) {
+                files.retain(|rel| !file_covered_by_skipped_inner(rel, omitted));
+            }
             files.sort_by(|a: &String, b: &String| a.as_bytes().cmp(b.as_bytes()));
             listed.push((path, "directory".to_string(), files));
         } else {
@@ -1339,7 +1342,7 @@ fn walk_output_dir(full: &Path, rel: &str, files: &mut Vec<String>) -> crate::er
 pub(crate) fn record_outputs_with_skipped(
     dir: &Path,
     outputs: &[String],
-    skipped: &BTreeMap<String, String>,
+    skipped: &SkippedOutputs,
 ) -> crate::error::Result<Vec<OutputEntry>> {
     let mut made_by_path: BTreeMap<String, (String, Vec<String>)> =
         list_outputs_with_skipped(dir, outputs, skipped)?
@@ -1350,7 +1353,7 @@ pub(crate) fn record_outputs_with_skipped(
     for declared in outputs {
         let path = declared.trim_end_matches('/').to_string();
         let key = crate::manifest::normalize_declared_path(declared).to_lowercase();
-        if let Some(kind) = skipped.get(&key) {
+        if let Some(kind) = skipped.whole.get(&key) {
             recorded.push(OutputEntry {
                 path,
                 kind: kind.clone(),
@@ -1389,34 +1392,49 @@ pub(crate) fn record_outputs_with_skipped(
     Ok(recorded)
 }
 
-/// Declared `outputs:` paths whose creators in `graph` were all skipped by a condition
-/// (`condition_no` or `upstream_skipped`), mapped from lower-cased normalised path to kind
-/// (`"file"` or `"directory"`).
+/// Declared `outputs:` skipped by a condition in this run.
+#[derive(Debug, Default)]
+pub(crate) struct SkippedOutputs {
+    /// Whole declared outputs recorded with `not_made: true` and `files: []`, mapped from
+    /// lower-cased normalised path to kind (`"file"` or `"directory"`).
+    pub(crate) whole: BTreeMap<String, String>,
+    /// For declared directory outputs that are NOT wholly `not_made`, inner assets inside the
+    /// directory whose creators were all condition-skipped (mapped from lower-cased normalised
+    /// declared directory path to `(asset_norm, kind)`). Leftover copies of those files (and
+    /// their `.arcmeta` sidecars) from earlier runs are left out of the folder's `files`.
+    pub(crate) omitted_inner: BTreeMap<String, Vec<(String, AssetKind)>>,
+}
+
+/// Compute which declared `outputs:` are wholly `not_made` and which inner files inside
+/// populated directory outputs belong only to condition-skipped steps.
 ///
 /// When skipped steps only create files or subpaths inside a declared directory output (never
 /// the whole directory or a containing directory), disk is checked: the folder is marked
-/// `not_made` only if it is absent or holds only files accounted for by those skipped steps.
+/// `not_made` only if it is absent or holds only files (and `.arcmeta` sidecars) accounted
+/// for by those skipped steps. Otherwise the folder is hashed with any leftover files from
+/// condition-skipped inner creators left out.
 pub(crate) fn skipped_outputs_for_run(
     dir: &Path,
     manifest: &Manifest,
     graph: &AssetGraph,
     outcomes: &HashMap<String, StepOutcome>,
-) -> BTreeMap<String, String> {
-    let mut skipped = BTreeMap::new();
+) -> SkippedOutputs {
+    let mut skipped = SkippedOutputs::default();
     let in_order = manifest.in_run_order();
     for declared in &manifest.outputs {
         let norm = crate::manifest::normalize_declared_path(declared);
         let key = norm.to_lowercase();
         let prefix = format!("{key}/");
-        let mut creators = Vec::new();
-        let mut has_whole_creator = false;
-        let mut inner_assets: Vec<(String, AssetKind)> = Vec::new();
+        let mut whole_creators: Vec<&str> = Vec::new();
+        let mut all_creators: Vec<&str> = Vec::new();
+        let mut inner_creators: BTreeMap<(String, AssetKind), Vec<&str>> = BTreeMap::new();
         let mut dir_kind = declared.ends_with('/');
         for step in &in_order {
             let Some(sa) = graph.steps.get(&step.name) else {
                 continue;
             };
-            let mut matched_step = false;
+            let mut matched_whole = false;
+            let mut matched_any = false;
             for created in &sa.creates {
                 let prod_kind = sa
                     .declared_kind
@@ -1436,64 +1454,93 @@ pub(crate) fn skipped_outputs_for_run(
                 let is_inner = prod_norm.starts_with(&prefix);
                 if is_whole || is_inner {
                     if is_whole {
-                        has_whole_creator = true;
+                        matched_whole = true;
                         if prod_norm == key && prod_kind == AssetKind::Directory {
                             dir_kind = true;
                         }
                     } else {
                         dir_kind = true;
-                        inner_assets.push((prod_norm, prod_kind));
+                        inner_creators
+                            .entry((prod_norm, prod_kind))
+                            .or_default()
+                            .push(step.name.as_str());
                     }
-                    matched_step = true;
+                    matched_any = true;
                 }
             }
-            if matched_step {
-                creators.push(step.name.as_str());
+            if matched_whole {
+                whole_creators.push(step.name.as_str());
+            }
+            if matched_any {
+                all_creators.push(step.name.as_str());
             }
         }
-        if creators.is_empty() || !creators.iter().all(|c| is_condition_skipped(outcomes, c)) {
+        let skipped_inner: Vec<(String, AssetKind)> = inner_creators
+            .into_iter()
+            .filter(|(_, steps)| {
+                !steps.is_empty() && steps.iter().all(|c| is_condition_skipped(outcomes, c))
+            })
+            .map(|(asset, _)| asset)
+            .collect();
+        let all_skipped = !all_creators.is_empty()
+            && all_creators
+                .iter()
+                .all(|c| is_condition_skipped(outcomes, c));
+        if all_skipped && !whole_creators.is_empty() {
+            skipped
+                .whole
+                .insert(key, if dir_kind { "directory" } else { "file" }.to_string());
             continue;
         }
-        if has_whole_creator {
-            skipped.insert(key, if dir_kind { "directory" } else { "file" }.to_string());
-            continue;
-        }
-        // Only inner paths inside this declared folder were created by skipped steps.
-        // Mark the whole folder `not_made` only when it is absent or holds only files
-        // accounted for by those skipped steps; if other work populated the folder (for
-        // example an opaque `command:` step or hook), let ordinary output hashing record it.
-        let path = declared.trim_end_matches('/');
-        let mut parent = dir.to_path_buf();
-        let parts: Vec<&str> = path.split('/').collect();
-        let parent_has_symlink = parts[..parts.len().saturating_sub(1)].iter().any(|part| {
-            parent.push(part);
-            std::fs::symlink_metadata(&parent).is_ok_and(|m| m.file_type().is_symlink())
-        });
-        if parent_has_symlink {
-            continue;
-        }
-        let full = dir.join(path);
-        match std::fs::symlink_metadata(&full) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                skipped.insert(key, "directory".to_string());
-            }
-            Ok(meta) if meta.is_dir() => {
-                let mut files = Vec::new();
-                if walk_output_dir(&full, path, &mut files).is_ok()
-                    && files.iter().all(|rel| {
-                        let rel_norm = crate::manifest::normalize_declared_path(rel).to_lowercase();
-                        inner_assets
-                            .iter()
-                            .any(|(asset, kind)| file_covered_by_asset(&rel_norm, asset, *kind))
-                    })
-                {
-                    skipped.insert(key, "directory".to_string());
+        if all_skipped {
+            // Only inner paths inside this declared folder were created by skipped steps.
+            // Mark the whole folder `not_made` only when it is absent or holds only files
+            // (and their `.arcmeta` sidecars) accounted for by those skipped steps; if other
+            // work populated the folder, hash the folder while omitting leftover skipped files.
+            let path = declared.trim_end_matches('/');
+            let mut parent = dir.to_path_buf();
+            let parts: Vec<&str> = path.split('/').collect();
+            let parent_has_symlink = parts[..parts.len().saturating_sub(1)].iter().any(|part| {
+                parent.push(part);
+                std::fs::symlink_metadata(&parent).is_ok_and(|m| m.file_type().is_symlink())
+            });
+            if !parent_has_symlink {
+                let full = dir.join(path);
+                match std::fs::symlink_metadata(&full) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        skipped.whole.insert(key, "directory".to_string());
+                        continue;
+                    }
+                    Ok(meta) if meta.is_dir() => {
+                        let mut files = Vec::new();
+                        if walk_output_dir(&full, path, &mut files).is_ok()
+                            && files
+                                .iter()
+                                .all(|rel| file_covered_by_skipped_inner(rel, &skipped_inner))
+                        {
+                            skipped.whole.insert(key, "directory".to_string());
+                            continue;
+                        }
+                    }
+                    _ => {}
                 }
             }
-            _ => {}
+        }
+        if !skipped_inner.is_empty() {
+            skipped.omitted_inner.insert(key, skipped_inner);
         }
     }
     skipped
+}
+
+fn file_covered_by_skipped_inner(rel: &str, skipped_inner: &[(String, AssetKind)]) -> bool {
+    let rel_norm = crate::manifest::normalize_declared_path(rel).to_lowercase();
+    let covered = |candidate: &str| {
+        skipped_inner
+            .iter()
+            .any(|(asset, kind)| file_covered_by_asset(candidate, asset, *kind))
+    };
+    covered(&rel_norm) || rel_norm.strip_suffix(".arcmeta").is_some_and(covered)
 }
 
 fn file_covered_by_asset(rel_norm: &str, asset_norm: &str, kind: AssetKind) -> bool {
@@ -1505,65 +1552,9 @@ fn file_covered_by_asset(rel_norm: &str, asset_norm: &str, kind: AssetKind) -> b
         AssetKind::Pattern => {
             let pat_parts: Vec<&str> = asset_norm.split('/').collect();
             let path_parts: Vec<&str> = rel_norm.split('/').collect();
-            glob_path_matches(&pat_parts, &path_parts)
+            crate::runner::pattern_matches(&pat_parts, &path_parts)
         }
         AssetKind::Table | AssetKind::Remote => false,
-    }
-}
-
-fn glob_path_matches(pat: &[&str], path: &[&str]) -> bool {
-    match pat.first() {
-        None => path.is_empty(),
-        Some(&"**") => (0..=path.len()).any(|i| glob_path_matches(&pat[1..], &path[i..])),
-        Some(seg) => {
-            !path.is_empty()
-                && glob_seg_matches(
-                    &seg.chars().collect::<Vec<_>>(),
-                    &path[0].chars().collect::<Vec<_>>(),
-                )
-                && glob_path_matches(&pat[1..], &path[1..])
-        }
-    }
-}
-
-fn glob_seg_matches(p: &[char], n: &[char]) -> bool {
-    match p.first() {
-        None => n.is_empty(),
-        Some('*') => (0..=n.len()).any(|i| glob_seg_matches(&p[1..], &n[i..])),
-        Some('?') => !n.is_empty() && glob_seg_matches(&p[1..], &n[1..]),
-        Some('[') => {
-            let close = p.iter().skip(1).position(|c| *c == ']').map(|i| i + 1);
-            match close {
-                Some(close) if close > 1 => {
-                    if n.is_empty() {
-                        return false;
-                    }
-                    let body = &p[1..close];
-                    let (negated, body) = match body.first() {
-                        Some('!') | Some('^') => (true, &body[1..]),
-                        _ => (false, body),
-                    };
-                    let mut hit = false;
-                    let mut i = 0;
-                    while i < body.len() {
-                        if i + 2 < body.len() && body[i + 1] == '-' {
-                            if body[i] <= n[0] && n[0] <= body[i + 2] {
-                                hit = true;
-                            }
-                            i += 3;
-                        } else {
-                            if body[i] == n[0] {
-                                hit = true;
-                            }
-                            i += 1;
-                        }
-                    }
-                    hit != negated && glob_seg_matches(&p[close + 1..], &n[1..])
-                }
-                _ => !n.is_empty() && n[0] == '[' && glob_seg_matches(&p[1..], &n[1..]),
-            }
-        }
-        Some(c) => !n.is_empty() && n[0] == *c && glob_seg_matches(&p[1..], &n[1..]),
     }
 }
 

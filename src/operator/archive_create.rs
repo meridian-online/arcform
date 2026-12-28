@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::manifest::{InputKind, InputSpec, Manifest, normalize_declared_path};
 use crate::operator::table_cells::{check_relative_path, failed, ready_dest, write_beside};
 use crate::operator::{OpAssets, OpContext, Operator, sql_string_literal};
-use crate::runner::{component_matches, drop_hidden_matches, expand_pattern};
+use crate::runner::{component_matches, drop_hidden_matches, expand_pattern, pattern_matches};
 use crate::subflow::resolve_staged_input;
 
 const NAME: &str = "archive_create";
@@ -52,23 +52,6 @@ fn is_pattern(path: &str) -> bool {
 fn slashed(path: &Path) -> Option<String> {
     let names: Option<Vec<&str>> = path.iter().map(|name| name.to_str()).collect();
     Some(names?.join("/"))
-}
-
-/// Whether `pattern` matches `path`, one component at a time, as `expand_pattern` does.
-fn pattern_matches(pattern: &[&str], path: &[&str]) -> bool {
-    match (pattern.split_first(), path.split_first()) {
-        (None, None) => true,
-        (Some((&"**", rest)), _) => {
-            pattern_matches(rest, path)
-                || path
-                    .split_first()
-                    .is_some_and(|(_, below)| pattern_matches(pattern, below))
-        }
-        (Some((head, rest)), Some((name, below))) => {
-            component_matches(head, name) && pattern_matches(rest, below)
-        }
-        _ => false,
-    }
 }
 
 /// Collect into `rests` each way `pattern` can match `folder` and go on below it: the

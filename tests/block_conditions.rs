@@ -2586,4 +2586,89 @@ steps:
         vec!["build/site/extra.parquet", "build/site/index.html"],
         "{site_out2}"
     );
+
+    // Run 3 (no after yes): build/site/extra.parquet is still on disk from run 2, while
+    // build/site/index.html belongs to build_index. The folder must still be hashed (not
+    // not_made), listing index.html and omitting the leftover extra.parquet.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("add_extra", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    let site_out3 = l3["outputs"]
+        .as_array()
+        .expect("outputs array")
+        .iter()
+        .find(|o| o["path"] == "build/site")
+        .unwrap_or_else(|| panic!("missing build/site output in {l3}"));
+    assert!(
+        site_out3.get("not_made").is_none() || site_out3["not_made"] == false,
+        "folder populated by build_index must not be marked not_made: {site_out3}"
+    );
+    let paths3: Vec<&str> = site_out3["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert_eq!(
+        paths3,
+        vec!["build/site/index.html"],
+        "leftover skipped extra.parquet must be omitted on run 3: {site_out3}"
+    );
+}
+
+#[test]
+fn declared_folder_output_with_skipped_inner_file_and_arcmeta_sidecar_is_marked_not_made() {
+    let dir = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+params:
+  fetch_raw:
+    type: string
+    default: "yes"
+outputs:
+  - build/raw
+steps:
+  - name: maybe_fetch
+    only_if: "SELECT getenv('ARC_PARAM_FETCH_RAW') = 'yes'"
+    steps:
+      - name: write_raw
+        command: "mkdir -p build/raw && printf 'id\\n1\\n' > build/raw/a.csv && printf 'fetched_at: 2026-01-01\\n' > build/raw/a.csv.arcmeta"
+        produces:
+          - build/raw/a.csv
+"#,
+    )]);
+
+    // Run 1 (yes): leaves build/raw/a.csv and its .arcmeta sidecar on disk.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("fetch_raw", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    let raw_out1 = l1["outputs"]
+        .as_array()
+        .expect("outputs array")
+        .iter()
+        .find(|o| o["path"] == "build/raw")
+        .unwrap_or_else(|| panic!("missing build/raw output in {l1}"));
+    assert!(
+        raw_out1.get("not_made").is_none() || raw_out1["not_made"] == false,
+        "{raw_out1}"
+    );
+
+    // Run 2 (no): write_raw is skipped; build/raw holds only a.csv and a.csv.arcmeta from
+    // run 1, so the declared folder must be recorded as not_made: true with files: [].
+    let (code, stdout, stderr) = run_params(dir.path(), &[("fetch_raw", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    let raw_out2 = l2["outputs"]
+        .as_array()
+        .expect("outputs array")
+        .iter()
+        .find(|o| o["path"] == "build/raw")
+        .unwrap_or_else(|| panic!("missing build/raw output in {l2}"));
+    assert_eq!(raw_out2["not_made"], true, "{raw_out2}");
+    assert_eq!(
+        raw_out2["files"].as_array().expect("files array").len(),
+        0,
+        "{raw_out2}"
+    );
 }
