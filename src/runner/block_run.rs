@@ -101,6 +101,29 @@ pub(super) fn is_upstream_skipped(
         {
             return true;
         }
+        if let Some(conn_tables) = assets.through_reads.get(read) {
+            for table in conn_tables {
+                if assets.through_creates.contains(table) {
+                    continue;
+                }
+                let table_makers: Vec<&String> = earlier
+                    .iter()
+                    .filter(|name| {
+                        asset_graph
+                            .steps
+                            .get(*name)
+                            .is_some_and(|sa| sa.through_creates.contains(table))
+                    })
+                    .collect();
+                if !table_makers.is_empty()
+                    && table_makers
+                        .iter()
+                        .all(|p| contract::is_condition_skipped(step_outcomes, p))
+                {
+                    return true;
+                }
+            }
+        }
     }
     for target in assets
         .changes
@@ -118,6 +141,31 @@ pub(super) fn is_upstream_skipped(
                     .steps
                     .get(*name)
                     .is_some_and(|sa| sa.creates.contains(target))
+            })
+            .collect();
+        if !creators.is_empty()
+            && creators
+                .iter()
+                .all(|c| contract::is_condition_skipped(step_outcomes, c))
+        {
+            return true;
+        }
+    }
+    for table in assets
+        .through_changes
+        .iter()
+        .chain(&assets.through_destroys)
+    {
+        if assets.through_creates.contains(table) {
+            continue;
+        }
+        let creators: Vec<&String> = earlier
+            .iter()
+            .filter(|name| {
+                asset_graph
+                    .steps
+                    .get(*name)
+                    .is_some_and(|sa| sa.through_creates.contains(table))
             })
             .collect();
         if !creators.is_empty()
@@ -559,6 +607,11 @@ pub(super) fn run_block(
                 block_assets
                     .entry(created.clone())
                     .or_insert_with(|| sa.as_written(created).to_string());
+            }
+            for table in &sa.through_creates {
+                block_assets
+                    .entry(table.clone())
+                    .or_insert_with(|| table.clone());
             }
         }
     }

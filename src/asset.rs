@@ -84,6 +84,15 @@ pub struct StepAssets {
     /// to a literal path (for example `COPY t TO (getvariable('p'))` or
     /// `EXPORT DATABASE dir_var`).
     pub(crate) has_unresolved_file_write: bool,
+    /// Qualified tables (`<alias>.<table>`, lowercased) read through each local
+    /// file-backed connection database file (lowercased file path -> tables). Keeps
+    /// table-level identity for conditional-block rules alongside the file-level `reads`.
+    pub(crate) through_reads: BTreeMap<String, BTreeSet<String>>,
+    /// Qualified tables (`<alias>.<table>`, lowercased) created, changed, or destroyed
+    /// through a local file-backed connection.
+    pub(crate) through_creates: BTreeSet<String>,
+    pub(crate) through_changes: BTreeSet<String>,
+    pub(crate) through_destroys: BTreeSet<String>,
 }
 
 impl StepAssets {
@@ -298,6 +307,13 @@ fn read_inline_query(
             asset,
             kind,
         );
+    }
+    for (file, tables) in &assets.through_reads {
+        step_assets
+            .through_reads
+            .entry(file.to_lowercase())
+            .or_default()
+            .extend(tables.iter().cloned());
     }
     reading
 }
@@ -664,6 +680,22 @@ impl AssetGraph {
                                 kind,
                             );
                         }
+                        for (file, tables) in &sql_assets.through_reads {
+                            step_assets
+                                .through_reads
+                                .entry(file.to_lowercase())
+                                .or_default()
+                                .extend(tables.iter().cloned());
+                        }
+                        step_assets
+                            .through_creates
+                            .extend(sql_assets.through_creates.values().flatten().cloned());
+                        step_assets
+                            .through_changes
+                            .extend(sql_assets.through_changes.values().flatten().cloned());
+                        step_assets
+                            .through_destroys
+                            .extend(sql_assets.through_destroys.values().flatten().cloned());
                         step_assets.internal.extend(sql_assets.internal);
                         step_assets.destroys.extend(sql_assets.destroys);
                         step_assets.tracks_creates.extend(sql_assets.tracks_creates);

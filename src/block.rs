@@ -1070,6 +1070,7 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
     use std::collections::{BTreeMap, BTreeSet};
 
     let mut creators: BTreeMap<String, Vec<(&str, Option<&str>)>> = BTreeMap::new();
+    let mut through_creators: BTreeMap<String, Vec<(&str, Option<&str>)>> = BTreeMap::new();
     for leaf in manifest.leaves() {
         let Some(sa) = graph.steps.get(&leaf.name) else {
             continue;
@@ -1084,6 +1085,12 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
                 .or_default()
                 .push((leaf.name.as_str(), cond_block));
         }
+        for table in &sa.through_creates {
+            through_creators
+                .entry(table.clone())
+                .or_default()
+                .push((leaf.name.as_str(), cond_block));
+        }
     }
 
     for block in manifest.blocks() {
@@ -1091,6 +1098,7 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
             continue;
         }
         let mut created_in_block: BTreeSet<String> = BTreeSet::new();
+        let mut through_created_in_block: BTreeSet<String> = BTreeSet::new();
         for inner in block.steps.as_deref().unwrap_or_default() {
             let Some(sa) = graph.steps.get(&inner.name) else {
                 continue;
@@ -1112,6 +1120,22 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
                 }
                 created_in_block.insert(asset.clone());
             }
+            for table in &sa.through_creates {
+                if let Some((outer_step, _)) = through_creators
+                    .get(table)
+                    .into_iter()
+                    .flatten()
+                    .find(|(_, owner_block)| owner_block.is_none())
+                {
+                    return Err(Error::ManifestValidation(format!(
+                        "block '{}': step '{}' makes '{table}', which step '{outer_step}' \
+                         also makes outside a conditional block; put '{outer_step}' in an \
+                         opposite conditional block or write a separate table or file",
+                        block.name, inner.name
+                    )));
+                }
+                through_created_in_block.insert(table.clone());
+            }
             for asset in sa.changes.iter().chain(&sa.destroys) {
                 if created_in_block.contains(asset) {
                     continue;
@@ -1127,6 +1151,24 @@ pub(crate) fn refuse_conditional_outer_asset_writes(
                         "block '{}': step '{}' changes '{written}', which step '{outer_step}' \
                          makes outside the block; build a new table in the block instead of \
                          modifying '{written}' in place",
+                        block.name, inner.name
+                    )));
+                }
+            }
+            for table in sa.through_changes.iter().chain(&sa.through_destroys) {
+                if through_created_in_block.contains(table) {
+                    continue;
+                }
+                if let Some((outer_step, _)) = through_creators
+                    .get(table)
+                    .into_iter()
+                    .flatten()
+                    .find(|(_, owner_block)| *owner_block != Some(block.name.as_str()))
+                {
+                    return Err(Error::ManifestValidation(format!(
+                        "block '{}': step '{}' changes '{table}', which step '{outer_step}' \
+                         makes outside the block; build a new table in the block instead of \
+                         modifying '{table}' in place",
                         block.name, inner.name
                     )));
                 }

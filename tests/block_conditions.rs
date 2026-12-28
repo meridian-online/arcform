@@ -1718,13 +1718,17 @@ fn hook_table_with_skipped_conditional_insert_still_runs_downstream_reader_and_c
             "arcform.yaml",
             r#"name: p
 db: build/p.duckdb
+params:
+  add:
+    type: string
+    default: "no"
 hooks:
   on_init:
     name: init_raw
     sql: init_raw.sql
 steps:
   - name: maybe_add
-    only_if: "SELECT false"
+    only_if: "SELECT getenv('ARC_PARAM_ADD') = 'yes'"
     steps:
       - name: add_row
         sql: add_row.sql
@@ -1747,20 +1751,58 @@ steps:
         ("check_raw.sql", "SELECT * FROM raw WHERE id < 0;"),
     ]);
 
-    let (code, stdout, stderr) = run(dir.path());
+    // Run 1 (no): on a fresh DB, add_row skips as condition_no while report and check_raw
+    // still run against the hook-created `raw` table.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("add", "no")]);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    let l = log(dir.path());
-    assert_eq!(entry(&l, "add_row")["status"]["state"], "skipped", "{l}");
+    let l1 = log(dir.path());
+    assert_eq!(entry(&l1, "add_row")["status"]["state"], "skipped", "{l1}");
     assert_eq!(
-        entry(&l, "add_row")["status"]["skip_reason"],
+        entry(&l1, "add_row")["status"]["skip_reason"],
         "condition_no",
-        "{l}"
+        "{l1}"
     );
-    assert_eq!(entry(&l, "report")["status"]["state"], "success", "{l}");
-    assert_eq!(entry(&l, "check_raw")["status"]["state"], "success", "{l}");
-    assert_eq!(l["run"]["checks"]["passed"], 1, "{l}");
-    assert!(l["run"]["checks"].get("not_run").is_none(), "{l}");
+    assert_eq!(entry(&l1, "report")["status"]["state"], "success", "{l1}");
+    assert_eq!(
+        entry(&l1, "check_raw")["status"]["state"],
+        "success",
+        "{l1}"
+    );
+    assert_eq!(l1["run"]["checks"]["passed"], 1, "{l1}");
+    assert!(l1["run"]["checks"].get("not_run").is_none(), "{l1}");
     assert_eq!(rows(dir.path(), "SELECT n FROM summary"), vec![vec!["1"]]);
+
+    // Run 2 (yes): add_row runs and records a state row.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("add", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT n FROM summary"), vec![vec!["2"]]);
+
+    // Run 3 (no): on_init rebuilds `raw`, add_row skips as condition_no, check_raw runs,
+    // and `raw` must NOT carry `from_earlier_run` because no creator of `raw` was skipped.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("add", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    assert_eq!(
+        entry(&l3, "add_row")["status"]["skip_reason"],
+        "condition_no",
+        "{l3}"
+    );
+    assert_ne!(
+        entry(&l3, "report")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l3}"
+    );
+    assert_eq!(
+        entry(&l3, "check_raw")["status"]["state"],
+        "success",
+        "{l3}"
+    );
+    assert_eq!(l3["run"]["checks"]["passed"], 1, "{l3}");
+    assert!(l3["run"]["checks"].get("not_run").is_none(), "{l3}");
+    assert!(
+        asset(&l3, "raw").get("from_earlier_run").is_none(),
+        "hook-rebuilt table must not be marked from_earlier_run: {l3}"
+    );
 }
 
 #[test]
@@ -2210,4 +2252,87 @@ steps:
             && combined.contains("build/raw.csv"),
         "expected plan-time refusal naming block, outer step, and file, got:\n{combined}"
     );
+}
+
+#[test]
+fn conditional_block_writing_local_connection_table_supports_inner_check_and_skips_downstream() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  run_crm:
+    type: string
+    default: "no"
+connections:
+  crm:
+    type: duckdb
+    path: build/crm.duckdb
+    read_only: false
+steps:
+  - name: if_crm
+    only_if: "SELECT getenv('ARC_PARAM_RUN_CRM') = 'yes'"
+    steps:
+      - name: make_prices
+        sql: make_prices.sql
+      - name: check_prices
+        check: check_prices.sql
+        risk: non-positive crm price
+  - name: read_prices
+    sql: read_prices.sql
+"#,
+        ),
+        (
+            "make_prices.sql",
+            "CREATE OR REPLACE TABLE crm.prices AS SELECT 1 AS id, 10 AS price;",
+        ),
+        (
+            "check_prices.sql",
+            "SELECT * FROM crm.prices WHERE price <= 0;",
+        ),
+        (
+            "read_prices.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT count(*) AS n FROM crm.prices;",
+        ),
+    ]);
+    // Create the local DuckDB file for the writable connection before the first run.
+    std::fs::create_dir_all(dir.path().join("build")).unwrap();
+    let _crm_conn = duckdb::Connection::open(dir.path().join("build/crm.duckdb")).unwrap();
+    drop(_crm_conn);
+
+    // Run 1 (no): make_prices and check_prices skip as condition_no, and read_prices skips
+    // as upstream_skipped (rather than failing on missing crm.prices).
+    let (code, stdout, stderr) = run_params(dir.path(), &[("run_crm", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    assert_eq!(
+        entry(&l1, "check_prices")["status"]["skip_reason"],
+        "condition_no",
+        "{l1}"
+    );
+    assert_eq!(
+        entry(&l1, "read_prices")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l1}"
+    );
+    assert_eq!(l1["run"]["checks"]["not_run"], 1, "{l1}");
+
+    // Run 2 (yes): check_prices inside if_crm is allowed (not refused as reading outer),
+    // runs and passes, and read_prices builds summary.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("run_crm", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "check_prices")["status"]["state"],
+        "success",
+        "{l2}"
+    );
+    assert_eq!(
+        entry(&l2, "read_prices")["status"]["state"],
+        "success",
+        "{l2}"
+    );
+    assert_eq!(l2["run"]["checks"]["passed"], 1, "{l2}");
+    assert_eq!(rows(dir.path(), "SELECT n FROM summary"), vec![vec!["1"]]);
 }

@@ -921,6 +921,27 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                         .get(asset)
                         .copied()
                         .unwrap_or(AssetKind::Table);
+                    if let Some(conn_tables) = check_assets.through_reads.get(asset) {
+                        let file_made = earlier_steps
+                            .iter()
+                            .any(|sa| sa.creates_or_contains(asset, read_kind));
+                        if !file_made {
+                            for table in conn_tables {
+                                let table_made = earlier_steps
+                                    .iter()
+                                    .any(|sa| sa.through_creates.contains(table));
+                                if !table_made {
+                                    return Err(Error::ManifestValidation(format!(
+                                        "check '{}' reads '{table}', which block '{}' doesn't make, \
+                                         so the block's condition would decide whether it is tested: \
+                                         move the check after the block",
+                                        step.name, block.name
+                                    )));
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let made_in_block = earlier_steps
                         .iter()
                         .any(|sa| sa.creates_or_contains(asset, read_kind));

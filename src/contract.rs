@@ -1554,6 +1554,7 @@ fn build_assets(
 ) -> Vec<AssetEntry> {
     // Walk steps in declared order so producer selection is deterministic.
     let mut producers_by_asset: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut creators_by_asset: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut consumers: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut universe: BTreeSet<String> = BTreeSet::new();
 
@@ -1565,6 +1566,12 @@ fn build_assets(
             universe.insert(produced.clone());
             producers_by_asset
                 .entry(produced.clone())
+                .or_default()
+                .push(step.name.clone());
+        }
+        for created in &sa.creates {
+            creators_by_asset
+                .entry(created.clone())
                 .or_default()
                 .push(step.name.clone());
         }
@@ -1597,16 +1604,27 @@ fn build_assets(
                     {
                         (Some(active.clone()), None)
                     } else {
-                        // Every step that makes this asset was skipped with condition_no
-                        // or upstream_skipped: name the one that made it last, and record
-                        // when it was made.
-                        let latest = producers
-                            .iter()
-                            .filter_map(|p| last_made_at(conn, p).map(|ts| (ts, p)))
-                            .max_by(|a, b| a.0.cmp(&b.0));
-                        match latest {
-                            Some((ts, p)) => (Some(p.clone()), Some(ts)),
-                            None => (producers.first().cloned(), None),
+                        // Every step touching this asset was skipped with condition_no or
+                        // upstream_skipped. Only set `from_earlier_run` when at least one
+                        // step creates the asset (and every creator was skipped); an asset
+                        // that skipped steps only change (such as a hook-created table)
+                        // was not skipped from creation.
+                        let has_skipped_creator =
+                            creators_by_asset.get(name).is_some_and(|creators| {
+                                !creators.is_empty()
+                                    && creators.iter().all(|c| is_condition_skipped(outcomes, c))
+                            });
+                        if has_skipped_creator {
+                            let latest = creators_by_asset[name]
+                                .iter()
+                                .filter_map(|p| last_made_at(conn, p).map(|ts| (ts, p)))
+                                .max_by(|a, b| a.0.cmp(&b.0));
+                            match latest {
+                                Some((ts, p)) => (Some(p.clone()), Some(ts)),
+                                None => (producers.first().cloned(), None),
+                            }
+                        } else {
+                            (producers.first().cloned(), None)
                         }
                     }
                 }

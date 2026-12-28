@@ -253,7 +253,12 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
                 .map(|prior| prior.last_run_at);
             let mut overwritten_since = false;
             if let Some(sa) = asset_graph.steps.get(&step.name) {
-                'check_overwritten: for asset in &sa.creates {
+                'check_overwritten: for (asset, is_through) in sa
+                    .creates
+                    .iter()
+                    .map(|a| (a, false))
+                    .chain(sa.through_creates.iter().map(|t| (t, true)))
+                {
                     for other in &leaves {
                         if other.name == step.name {
                             continue;
@@ -269,10 +274,15 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
                         if !in_other_cond_block {
                             continue;
                         }
-                        if asset_graph
-                            .steps
-                            .get(&other.name)
-                            .is_some_and(|other_sa| other_sa.creates.contains(asset))
+                        let other_creates =
+                            asset_graph.steps.get(&other.name).is_some_and(|other_sa| {
+                                if is_through {
+                                    other_sa.through_creates.contains(asset)
+                                } else {
+                                    other_sa.creates.contains(asset)
+                                }
+                            });
+                        if other_creates
                             && let Some(other_state) = state.get_step_state(&other.name)?
                             && my_last_run
                                 .as_deref()
