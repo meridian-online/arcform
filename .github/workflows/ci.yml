@@ -538,6 +538,12 @@ jobs:
       # two-theme corpus separates cleanly and two runs write the same bytes.
       - name: find_topics end to end
         run: uv run operators/find_topics/test_find_topics_e2e.py
+      # `sklearn_linear@1` through `arc run`: a softmax regression and a linear SVM trained by
+      # scikit-learn under `uv`, scored by `apply-model` and compared with scikit-learn's
+      # own answers on the iris data.
+      - name: sklearn_linear through arc
+        run: |
+          cargo test --workspace --test tools sklearn_linear:: -- --include-ignored
 
       # `dlt@1` end to end: the script pages a local three-page API through dlt under
       # `uv`, which the `operators` job has none of. It pins what the stdlib suite cannot

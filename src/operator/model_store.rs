@@ -1,6 +1,6 @@
-//! `model_store@1` (model): keep a model `train-linear-model` made as a folder of files,
-//! and load it back into a table, refusing one that another library or another version of
-//! it made.
+//! `model_store@1` (model): keep a model `train-linear-model` or `sklearn_linear` made as
+//! a folder of files, and load it back into a table, refusing one that another library or
+//! another version of it made.
 //!
 //! A store is a folder holding [`MODEL_FILE`], the model table, and [`RECORD_FILE`], which
 //! names the library and version that trained it and the SHA-256 of the table. A forest
@@ -230,7 +230,7 @@ impl Operator for ModelStore {
 fn trained_with(conn: &Connection, source: &str, called: &str) -> Result<Trained> {
     let not_a_model = |why: String| {
         failed(format!(
-            "{called} holds no model `train-linear-model` made: {why}"
+            "{called} holds no model `train-linear-model` or `sklearn_linear` made: {why}"
         ))
     };
     let mut statement = conn

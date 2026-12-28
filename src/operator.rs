@@ -65,6 +65,7 @@ mod pdf_read;
 pub(crate) mod pinned_script;
 mod process;
 mod reconcile;
+mod sklearn_linear;
 // Only its test reads it: the generated README sections are checked, not built.
 #[cfg(test)]
 mod reference;
@@ -443,6 +444,7 @@ static SURPRISE: Surprise = Surprise;
 static HMMLEARN: hmmlearn::Hmmlearn = hmmlearn::Hmmlearn;
 static HIGHS: highs::Highs = highs::Highs;
 static YDF_APPLY: ydf_apply::YdfApply = ydf_apply::YdfApply;
+static SKLEARN_LINEAR: sklearn_linear::SklearnLinear = sklearn_linear::SklearnLinear;
 static MODEL_STORE: model_store::ModelStore = model_store::ModelStore;
 static DLT: Dlt = Dlt;
 static UMAP_PROJECT: UmapProject = UmapProject;
@@ -493,6 +495,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &SPLINK,
         &YDF,
         &YDF_APPLY,
+        &SKLEARN_LINEAR,
         &MODEL_STORE,
         &STATSFORECAST,
         &SURPRISE,
@@ -769,9 +772,9 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         | "encrypt_column"
         | "standardise_contact"
         | "parse_international_address" => Some("shape"),
-        "splink" | "ydf" | "ydf_apply" | "model_store" | "statsforecast" | "surprise"
-        | "hmmlearn" | "highs" | "umap_project" | "reconcile" | "image_embed" | "analyse_text"
-        | "find_topics" => Some("model"),
+        "splink" | "ydf" | "ydf_apply" | "sklearn_linear" | "model_store" | "statsforecast"
+        | "surprise" | "hmmlearn" | "highs" | "umap_project" | "reconcile" | "image_embed"
+        | "analyse_text" | "find_topics" => Some("model"),
         "parquet_export"
         | "datapackage_describe"
         | "describe_write"
@@ -1034,13 +1037,24 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             }),
             &["model", "score", "out"],
         ),
+        "sklearn_linear" => object(
+            json!({
+                "table": { "type": "string", "description": "The table of rows to learn from. A row missing the target or a feature is left out." },
+                "target_column": { "type": "string", "description": "The column holding the class the model learns to predict, of two or more." },
+                "features": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The numeric columns the model learns from. Turn a category into numbers with `encode-column` first. The step scales them for training itself." },
+                "algorithm": { "type": "string", "enum": sklearn_linear::ALGORITHMS, "description": "`softmax_regression` gives each class a probability. `linear_svm` separates each class from the rest by the widest margin and gives no probability, so `apply-model` refuses `probability_column` for it." },
+                "regularisation": { "type": "number", "exclusiveMinimum": 0, "default": 1.0, "description": "How strongly large coefficients are held back: the inverse of scikit-learn's `C`. Raise it when the model does well on its own rows and badly on new ones." },
+                "model": { "type": "string", "description": "The table the model is written to, one row per parameter, as `train-linear-model` writes one. `apply-model` scores with it and `model_store` saves it." }
+            }),
+            &["table", "target_column", "features", "algorithm", "model"],
+        ),
         "model_store" => object(
             json!({
-                "table": { "type": "string", "description": "The model table to save, as `train-linear-model` made it. Set it with `store`." },
+                "table": { "type": "string", "description": "The model table to save, as `train-linear-model` or `sklearn_linear` made it. Set it with `store`." },
                 "store": { "type": "string", "description": "The folder the model is saved to, relative to the protocol directory. It is replaced on every run, so it must be absent, empty or a saved model already; the step refuses to replace any other folder." },
                 "from": { "type": "string", "description": "The folder of a saved model to load. Set it with `into`, `library` and `library_version`." },
                 "into": { "type": "string", "description": "The table the saved model is loaded into, which `apply-model` reads." },
-                "library": { "type": "string", "description": "The library the loaded model must have been trained with, as the model table's `library` column names it: `duckdb` or `stats_duck`. The step refuses a model of another." },
+                "library": { "type": "string", "description": "The library the loaded model must have been trained with, as the model table's `library` column names it: `duckdb`, `scikit-learn` or `stats_duck`. The step refuses a model of another." },
                 "library_version": { "type": "string", "description": "The version of `library` the loaded model must have been trained with, as the model table's `library_version` column holds it. The step refuses a model of another version." }
             }),
             &[],
@@ -2726,6 +2740,46 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The Parquet file of predictions: the scored rows plus the prediction column.",
         )],
+        sources: &[],
+    },
+    Described {
+        name: "sklearn_linear",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Trains a softmax regression or a linear SVM on a table with scikit-learn, and keeps the model as a table.",
+        wraps: &[
+            Wraps {
+                id: "scikit-learn",
+                name: "scikit-learn",
+                url: "https://scikit-learn.org",
+                use_: "Scales the features and trains the model.",
+            },
+            Wraps {
+                id: "pyarrow",
+                name: "Apache Arrow (pyarrow)",
+                url: "https://arrow.apache.org/docs/python/",
+                use_: "Hands the rows to scikit-learn and the model's parameters back.",
+            },
+        ],
+        example: r#"- name: train_species_model
+  op: sklearn_linear@1
+  with:
+    table: iris
+    target_column: species
+    features: [petal_length, petal_width]
+    algorithm: softmax_regression
+    model: species_model
+"#,
+        reads: &[
+            role("table", "table", "The table of rows to learn from."),
+            column_of(
+                "target_column",
+                "table",
+                "The column holding the class to predict.",
+            ),
+            column_of("features", "table", "The columns the model learns from."),
+        ],
+        writes: &[role("model", "table", "The model, one row per parameter.")],
         sources: &[],
     },
     Described {
