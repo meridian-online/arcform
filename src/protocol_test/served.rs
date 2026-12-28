@@ -595,6 +595,8 @@ pub(crate) fn run_over_served(
     }
     crate::check::refuse_conditional_check_reads_outer(&manifest, &graph)
         .map_err(|e| e.to_string())?;
+    crate::block::refuse_conditional_outer_asset_writes(&manifest, &graph)
+        .map_err(|e| e.to_string())?;
     let none = StepAssets::default();
     let mut standings = standings(&manifest, &graph, &sql_steps, &condition_sqls, dir, placed);
     let mut served = Served::default();

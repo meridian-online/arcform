@@ -2165,3 +2165,49 @@ steps:
         "expected plan-time remote connection refusal for retained emptied block, got:\n{combined}"
     );
 }
+
+#[test]
+fn arc_test_refuses_conditional_outer_asset_write_even_when_outer_fetch_is_fixtured() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: fetch_raw
+    op: http_fetch@1
+    with:
+      url: https://example.com/raw.csv
+      out: build/raw.csv
+  - name: maybe_override
+    only_if: "SELECT false"
+    steps:
+      - name: overwrite_raw
+        sql: overwrite_raw.sql
+"#,
+        ),
+        (
+            "overwrite_raw.sql",
+            "COPY (SELECT 1 AS id) TO 'build/raw.csv' (HEADER, DELIMITER ',');",
+        ),
+        ("testdata/raw.csv", "id\n1\n"),
+        (
+            "tests.yaml",
+            r#"- name: outer_conflict_refused
+  risk: conditional block writing same file as outer fetch must be refused in arc test
+  fixtures:
+    fetch_raw: testdata/raw.csv
+"#,
+        ),
+    ]);
+
+    let (code, stdout, stderr) = arc_cmd(dir.path(), &["test"], &[]);
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("maybe_override")
+            && combined.contains("fetch_raw")
+            && combined.contains("build/raw.csv"),
+        "expected plan-time refusal naming block, outer step, and file, got:\n{combined}"
+    );
+}

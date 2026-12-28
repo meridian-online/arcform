@@ -172,6 +172,8 @@ pub(crate) fn plan_test(
 ) -> std::result::Result<TestPlan, String> {
     crate::check::refuse_conditional_check_reads_outer(manifest, graph)
         .map_err(|e| e.to_string())?;
+    crate::block::refuse_conditional_outer_asset_writes(manifest, graph)
+        .map_err(|e| e.to_string())?;
     let no_assets = StepAssets::default();
     let assets = |step: &Step| step_assets(graph, step, &no_assets);
     let declared = |step: &Step, lowered: &str| declared_case(assets(step), lowered);
