@@ -3199,6 +3199,57 @@ steps:
         .unwrap_or_else(|| panic!("missing output in {l3}"));
     assert_eq!(out3["not_made"], true, "{out3}");
     assert_eq!(out3["files"].as_array().unwrap().len(), 0, "{out3}");
+
+    // Same no -> yes -> no sequence when the skipped step uses a trailing `/**` glob:
+    // the declared single file must still be `not_made: true`, `kind: "file"`, `files: []`.
+    let dir_ds = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+params:
+  make_files:
+    type: string
+    default: "no"
+outputs:
+  - build/raw/a.csv
+steps:
+  - name: if_files
+    only_if: "SELECT getenv('ARC_PARAM_MAKE_FILES') = 'yes'"
+    steps:
+      - name: write_glob
+        command: "mkdir -p build/raw && printf 'id\\n1\\n' > build/raw/a.csv"
+        produces:
+          - build/raw/**
+"#,
+    )]);
+    let (code, stdout, stderr) = run_params(dir_ds.path(), &[("make_files", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let ds1 = log(dir_ds.path());
+    let ds_out1 = ds1["outputs"]
+        .as_array()
+        .expect("outputs array")
+        .iter()
+        .find(|o| o["path"] == "build/raw/a.csv")
+        .unwrap_or_else(|| panic!("missing output in {ds1}"));
+    assert_eq!(ds_out1["not_made"], true, "{ds_out1}");
+    assert_eq!(ds_out1["kind"], "file", "{ds_out1}");
+    assert_eq!(ds_out1["files"].as_array().unwrap().len(), 0, "{ds_out1}");
+
+    let (code, stdout, stderr) = run_params(dir_ds.path(), &[("make_files", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    let (code, stdout, stderr) = run_params(dir_ds.path(), &[("make_files", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let ds3 = log(dir_ds.path());
+    let ds_out3 = ds3["outputs"]
+        .as_array()
+        .expect("outputs array")
+        .iter()
+        .find(|o| o["path"] == "build/raw/a.csv")
+        .unwrap_or_else(|| panic!("missing output in {ds3}"));
+    assert_eq!(ds_out3["not_made"], true, "{ds_out3}");
+    assert_eq!(ds_out3["kind"], "file", "{ds_out3}");
+    assert_eq!(ds_out3["files"].as_array().unwrap().len(), 0, "{ds_out3}");
 }
 
 #[test]
@@ -3369,4 +3420,58 @@ steps:
     assert_eq!(entry(&l2, "read_a")["status"]["state"], "success", "{l2}");
     assert_eq!(l2["run"]["checks"]["passed"], 1, "{l2}");
     assert_eq!(rows(dir.path(), "SELECT n FROM summary"), vec![vec!["1"]]);
+}
+
+#[test]
+fn glob_reader_runs_when_active_file_block_overlaps_skipped_glob_block_and_skips_when_both_no() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  mode:
+    type: string
+    default: file
+steps:
+  - name: glob_block
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'glob'"
+    steps:
+      - name: write_glob
+        command: "mkdir -p build/raw && printf 'id\\n10\\n' > build/raw/g.csv"
+        produces:
+          - build/raw/*.csv
+  - name: file_block
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'file'"
+    steps:
+      - name: write_file
+        command: "mkdir -p build/raw && printf 'id\\n1\\n' > build/raw/a.csv"
+        produces:
+          - build/raw/a.csv
+  - name: read_all
+    sql: read_all.sql
+"#,
+        ),
+        (
+            "read_all.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT count(*) AS n FROM read_csv_auto('build/raw/*.csv');",
+        ),
+    ]);
+
+    // mode = file: glob_block says no, file_block says yes -> read_all must run and succeed.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "file")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    assert_eq!(entry(&l1, "read_all")["status"]["state"], "success", "{l1}");
+    assert_eq!(rows(dir.path(), "SELECT n FROM summary"), vec![vec!["1"]]);
+
+    // mode = none: both blocks say no -> read_all must be upstream_skipped.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "none")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "read_all")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l2}"
+    );
 }

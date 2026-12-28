@@ -1442,9 +1442,12 @@ pub(crate) fn skipped_outputs_for_run(
         let mut all_creators: Vec<&str> = Vec::new();
         let mut inner_creators: BTreeMap<(String, AssetKind), Vec<&str>> = BTreeMap::new();
         let mut active_assets: Vec<(String, AssetKind)> = Vec::new();
-        let declared_is_dir = declared.ends_with('/')
-            || std::fs::symlink_metadata(dir.join(declared.trim_end_matches('/')))
-                .is_ok_and(|m| m.is_dir());
+        let declared_meta =
+            std::fs::symlink_metadata(dir.join(declared.trim_end_matches('/'))).ok();
+        let declared_is_dir =
+            declared.ends_with('/') || declared_meta.as_ref().is_some_and(|m| m.is_dir());
+        let declared_is_file =
+            !declared.ends_with('/') && declared_meta.as_ref().is_some_and(|m| m.is_file());
         let mut dir_kind = declared_is_dir;
         for step in &in_order {
             let Some(sa) = graph.steps.get(&step.name) else {
@@ -1467,9 +1470,9 @@ pub(crate) fn skipped_outputs_for_run(
                 }
                 let prod_norm = crate::manifest::normalize_declared_path(created).to_lowercase();
                 let pattern_is_inner = prod_kind == AssetKind::Pattern
+                    && !declared_is_file
                     && (prod_norm.starts_with(&prefix)
-                        || ((declared_is_dir || prod_norm.ends_with("/**"))
-                            && pattern_can_match_under(&prod_norm, &key)));
+                        || (declared_is_dir && pattern_can_match_under(&prod_norm, &key)));
                 let is_whole = prod_norm == key
                     || (prod_kind == AssetKind::Directory
                         && key.starts_with(&format!("{prod_norm}/")))
@@ -1478,6 +1481,7 @@ pub(crate) fn skipped_outputs_for_run(
                         && !pattern_is_inner
                         && file_covered_by_asset(&key, &prod_norm, AssetKind::Pattern));
                 let is_inner = !is_whole
+                    && !declared_is_file
                     && (prod_norm.starts_with(&prefix)
                         || (prod_kind == AssetKind::Pattern
                             && pattern_can_match_under(&prod_norm, &key)));

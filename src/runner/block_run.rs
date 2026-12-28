@@ -94,10 +94,8 @@ pub(super) fn is_upstream_skipped(
             .get(read)
             .copied()
             .unwrap_or(AssetKind::Table);
-        if all_makers_skipped(&|sa| sa.creates_or_contains(read, read_kind)) {
-            return Ok(true);
-        }
         if matches!(read_kind, AssetKind::Pattern | AssetKind::Directory) {
+            let mut has_skipped_whole = false;
             let mut covered_assets: Vec<(String, AssetKind)> = Vec::new();
             let mut has_unskipped_maker = false;
             for name in earlier {
@@ -109,6 +107,7 @@ pub(super) fn is_upstream_skipped(
                         has_unskipped_maker = true;
                         break;
                     }
+                    has_skipped_whole = true;
                     continue;
                 }
                 let partial = sa.creates_covered_by(read, read_kind);
@@ -130,6 +129,7 @@ pub(super) fn is_upstream_skipped(
                             has_unskipped_maker = true;
                             break;
                         }
+                        has_skipped_whole = true;
                         continue;
                     }
                     let partial = placed_sa.creates_covered_by(read, read_kind);
@@ -143,16 +143,19 @@ pub(super) fn is_upstream_skipped(
                 }
             }
             if !has_unskipped_maker
-                && !covered_assets.is_empty()
-                && !has_other_matching_files_on_disk(
-                    dir,
-                    assets.as_written(read),
-                    read_kind,
-                    &covered_assets,
-                )
+                && (has_skipped_whole
+                    || (!covered_assets.is_empty()
+                        && !has_other_matching_files_on_disk(
+                            dir,
+                            assets.as_written(read),
+                            read_kind,
+                            &covered_assets,
+                        )))
             {
                 return Ok(true);
             }
+        } else if all_makers_skipped(&|sa| sa.creates_or_contains(read, read_kind)) {
+            return Ok(true);
         }
     }
     for conn_tables in assets.through_reads.values() {
