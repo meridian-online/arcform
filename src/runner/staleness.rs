@@ -384,11 +384,43 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
             stale_reasons.insert(step.name.clone(), reason);
         }
 
+        // When only local artifacts differed (not config, remote validators, packs,
+        // parameters, captures, or preconditions) and this step has an upstream-fed read
+        // hashed by `produced_artifact_hash` (absent from `all_produced`, not under a
+        // produced directory), keep its provisional skip reason so `upstream_unchanged`
+        // rechecks `produced_artifact_hash` after the upstream producer has run: a
+        // deleted or rewritten file restored with the same bytes leaves the step skipped.
+        let artifact_only_with_upstream_read = hash_check == HashCheck::ArtifactStale
+            && !param_undecided
+            && asset_graph.steps.get(&step.name).is_some_and(|sa| {
+                let Some(pos) = asset_graph.step_order.iter().position(|n| n == &step.name) else {
+                    return false;
+                };
+                sa.reads.iter().any(|read| {
+                    let kind = declared_kind_of(sa, read);
+                    is_hashable_kind(sa, read)
+                        && !all_produced.contains(read.as_str())
+                        && !asset_graph.is_under_earlier_produced_directory(&step.name, read, kind)
+                        && asset_graph.step_order[..pos].iter().any(|earlier| {
+                            asset_graph
+                                .steps
+                                .get(earlier)
+                                .is_some_and(|esa| esa.feeds_read(read, kind))
+                        })
+                })
+            });
+
         if step.preconditions.is_empty() {
             // No preconditions — hash + remote validators + parameters.
             match hash_check {
                 HashCheck::Stale => {
                     stale.insert(step.name.clone());
+                }
+                HashCheck::ArtifactStale => {
+                    stale.insert(step.name.clone());
+                    if artifact_only_with_upstream_read {
+                        reasons.insert(step.name.clone(), SkipReason::HashClean);
+                    }
                 }
                 HashCheck::Undecided => {
                     undecided.insert(step.name.clone());
@@ -432,6 +464,12 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
             };
             if hash_check != HashCheck::Fresh || !preconditions_fresh {
                 stale.insert(step.name.clone());
+                if preconditions_fresh && artifact_only_with_upstream_read {
+                    reasons.insert(
+                        step.name.clone(),
+                        precondition_skip_reason(&step.preconditions),
+                    );
+                }
             } else if param_undecided {
                 undecided.insert(step.name.clone());
             } else {
@@ -441,7 +479,7 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
                     precondition_skip_reason(&step.preconditions),
                 );
             }
-        } else if hash_check == HashCheck::Stale {
+        } else if matches!(hash_check, HashCheck::Stale | HashCheck::ArtifactStale) {
             stale.insert(step.name.clone());
         } else {
             // Evaluating a precondition or probing a remote source can run a command,
@@ -1384,7 +1422,10 @@ pub(super) fn op_config_hash(step: &crate::manifest::Step, source_dir: &Path) ->
 pub(super) enum HashCheck {
     /// Config, local artifacts and remote validators all match the prior successful run.
     Fresh,
-    /// At least one input, output, config or remote validator changed or could not be
+    /// Config, prior status and remote validators match, and only `produced_artifact_hash`
+    /// differed or could not be computed.
+    ArtifactStale,
+    /// At least one config, prior status or remote validator changed or could not be
     /// certified.
     Stale,
     /// Config and local artifacts match and prior remote validators exist, but network
@@ -1499,20 +1540,18 @@ pub(super) fn is_hash_stale(
             // answerable for still hold. This is the check that catches a produced
             // file being edited, truncated or deleted underneath an unchanged
             // manifest, which config hashing alone structurally cannot see.
-            match produced_artifact_hash(
+            let artifact_stale = match produced_artifact_hash(
                 step,
                 dir,
                 asset_graph,
                 all_produced,
                 Unreadable::for_step(step),
             ) {
-                None => return Ok(HashCheck::Stale),
-                Some(current_artifact_hash)
-                    if current_artifact_hash != prior_state.artifact_hash =>
-                {
-                    return Ok(HashCheck::Stale);
-                }
-                Some(_) => {}
+                None => true,
+                Some(current_artifact_hash) => current_artifact_hash != prior_state.artifact_hash,
+            };
+            if artifact_stale && !allow_network {
+                return Ok(HashCheck::Stale);
             }
 
             // Config and local artifacts hold — now check any remote assets this step
@@ -1536,7 +1575,11 @@ pub(super) fn is_hash_stale(
                 }
             };
             match freshness {
-                remote_freshness::RemoteFreshness::Fresh => Ok(HashCheck::Fresh),
+                remote_freshness::RemoteFreshness::Fresh => Ok(if artifact_stale {
+                    HashCheck::ArtifactStale
+                } else {
+                    HashCheck::Fresh
+                }),
                 remote_freshness::RemoteFreshness::Stale => Ok(HashCheck::Stale),
                 remote_freshness::RemoteFreshness::Undecided => Ok(HashCheck::Undecided),
             }
@@ -2256,21 +2299,25 @@ pub(super) fn missed_upstream(read: &UpstreamInputs, read_at: &str, now: &Upstre
 ///
 /// For each asset it reads that another step produces:
 ///
-/// - a FILE, DIRECTORY or PATTERN whose raw name is absent from `all_produced` (for
-///   example a read fed only by earlier steps that partly cover it, or a single producer
-///   spelled differently such as `./build/out.csv` vs `build/out.csv`), with at most one
-///   exact producer and no produced directory containing it, and read but not also written
-///   by this step, is already hashed on disk by [`produced_artifact_hash`], which
-///   [`upstream_unchanged`] compares first. It adds no entry here, preserving 0.3.0 state
-///   compatibility on upgrade while still re-running whenever matching bytes change.
-/// - a FILE, DIRECTORY or PATTERN whose raw name is in `all_produced`, with one exact
-///   producer (and any number of earlier steps that only partly cover it, with no produced
-///   directory containing it), read but not also written by this step, enters by its
-///   content, hashed as [`produced_artifact_hash`] hashes a name. Its spelling and kind
-///   are the exact producer's, and `runs` keeps the latest run across all linked producers.
+/// - when one or more earlier steps produce a `Directory` containing (or naming the same
+///   folder as) the read, those directory producers (and any exact producers) enter by
+///   `last_run_at`. If additional earlier steps only partly cover the read (such as a step
+///   writing one file into a read glob), those partial producers enter by the read's
+///   content hash (with their latest run in `runs`) so unchanged rewrites stay skipped.
+/// - otherwise, a FILE, DIRECTORY or PATTERN whose raw name is absent from `all_produced`
+///   (for example a read fed only by partial producers, or a single non-directory producer
+///   of the same kind spelled differently such as `./build/out.csv` vs `build/out.csv`),
+///   with at most one exact producer, read but not also written by this step, is already
+///   hashed on disk by [`produced_artifact_hash`], which [`upstream_unchanged`] compares
+///   first. It adds no entry here, preserving 0.3.0 state compatibility on upgrade while
+///   still re-running whenever matching bytes change.
+/// - otherwise, a FILE, DIRECTORY or PATTERN with one exact producer (and any number of
+///   partial producers), read but not also written by this step, enters by its content,
+///   hashed as [`produced_artifact_hash`] hashes a name. Its spelling and kind are the
+///   exact producer's, and `runs` keeps the latest run across all linked producers.
 /// - anything else (a table or remote object, which has no bytes arc reads; a name
-///   more than one step produces exactly; a file inside a produced directory; a file this
-///   step also rewrites in place) enters by the identity of each producer's last execution
+///   more than one step produces exactly; a file this step also rewrites in place) enters
+///   by the identity of each producer's last execution
 ///   ([`StepState::last_run_at`](crate::state::StepState::last_run_at)), so it matches
 ///   only while none of them has run since this step last read it. So does a name a
 ///   `command:` step declares with no file behind it: such a step may declare a table it
@@ -2329,35 +2376,92 @@ pub(super) fn upstream_inputs(
             })
             .collect();
         let self_produces = assets.produces_matching(read, read_kind).is_some();
-        let exact_producers: Vec<(&String, &StepAssets, &String)> = producers
-            .iter()
-            .filter_map(|(name, sa)| {
-                sa.produces_matching(read, read_kind)
-                    .map(|prod_asset| (*name, *sa, prod_asset))
-            })
-            .collect();
-        let has_containing_dir = producers.iter().any(|(_, sa)| {
-            sa.produces_matching(read, read_kind).is_none()
-                && sa.produces_or_contains(read, read_kind)
-        });
-        if !producers.is_empty()
+        let mut dir_producers: Vec<&String> = Vec::new();
+        let mut exact_non_dir: Vec<(&String, &StepAssets, &String)> = Vec::new();
+        let mut partial_producers: Vec<&String> = Vec::new();
+        for (name, sa) in &producers {
+            if sa.produces_containing_directory(read, read_kind) {
+                dir_producers.push(*name);
+            } else if let Some(prod_asset) = sa.produces_matching(read, read_kind) {
+                exact_non_dir.push((*name, *sa, prod_asset));
+            } else {
+                partial_producers.push(*name);
+            }
+        }
+        let latest_run_of = |names: &[&String]| -> Result<String> {
+            let mut latest = NEVER_RAN.to_string();
+            for name in names {
+                let ran = last_run(name)?;
+                if ran != NEVER_RAN && (latest == NEVER_RAN || ran > latest) {
+                    latest = ran;
+                }
+            }
+            Ok(latest)
+        };
+        if !dir_producers.is_empty() {
+            for name in &dir_producers {
+                entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
+            }
+            for (name, _, _) in &exact_non_dir {
+                entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
+            }
+            if !partial_producers.is_empty() && !self_produces && is_hashable_kind(assets, read) {
+                let raw = match assets.declared_case.get(read) {
+                    Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
+                    Some(raws) if raws.len() > 1 => return Ok(None),
+                    _ => read,
+                };
+                let digest = hash_asset_for_step(
+                    step,
+                    read,
+                    dir,
+                    raw,
+                    read_kind,
+                    home.as_deref(),
+                    step_expands_tilde(step),
+                );
+                match digest {
+                    Some(digest) => {
+                        let key = format!("read\u{1f}{read}");
+                        runs.insert(key.clone(), latest_run_of(&partial_producers)?);
+                        entries.insert(key, digest);
+                    }
+                    None if partial_producers.iter().all(|name| {
+                        steps
+                            .iter()
+                            .any(|s| &s.name == *name && s.command.is_some())
+                    }) =>
+                    {
+                        for name in &partial_producers {
+                            entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
+                        }
+                    }
+                    None => return Ok(None),
+                }
+            } else {
+                for name in &partial_producers {
+                    entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
+                }
+            }
+        } else if !producers.is_empty()
             && !self_produces
-            && !has_containing_dir
-            && exact_producers.len() <= 1
+            && exact_non_dir.len() <= 1
+            && exact_non_dir
+                .iter()
+                .all(|(_, sa, p)| declared_kind_of(sa, p) == read_kind)
             && is_hashable_kind(assets, read)
             && !all_produced.contains(read.as_str())
         {
             // Already hashed on disk by `produced_artifact_hash`, which `upstream_unchanged`
             // compares before `upstream_inputs`. Leaving it out keeps 0.3.0 state rows
             // matching on upgrade (both for partial-only reads and for single-producer
-            // reads under a different path spelling) while still re-running whenever bytes
-            // change.
+            // reads of the same kind under a different path spelling) while still
+            // re-running whenever bytes change.
         } else if !self_produces
-            && !has_containing_dir
-            && exact_producers.len() == 1
-            && is_hashable_kind(exact_producers[0].1, exact_producers[0].2)
+            && exact_non_dir.len() == 1
+            && is_hashable_kind(exact_non_dir[0].1, exact_non_dir[0].2)
         {
-            let (producer_name, producer, prod_asset) = exact_producers[0];
+            let (producer_name, producer, prod_asset) = exact_non_dir[0];
             let raw = match producer.declared_case.get(prod_asset) {
                 Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
                 Some(raws) if raws.len() > 1 => return Ok(None),
@@ -2377,14 +2481,8 @@ pub(super) fn upstream_inputs(
             match digest {
                 Some(digest) => {
                     let key = format!("read\u{1f}{read}");
-                    let mut latest_run = NEVER_RAN.to_string();
-                    for (name, _) in &producers {
-                        let ran = last_run(name)?;
-                        if ran != NEVER_RAN && (latest_run == NEVER_RAN || ran > latest_run) {
-                            latest_run = ran;
-                        }
-                    }
-                    runs.insert(key.clone(), latest_run);
+                    let all_names: Vec<&String> = producers.iter().map(|(n, _)| *n).collect();
+                    runs.insert(key.clone(), latest_run_of(&all_names)?);
                     entries.insert(key, digest);
                 }
                 None if producer_step.is_some_and(|s| s.command.is_some()) => {
@@ -2589,6 +2687,7 @@ mod tests {
         std::fs::write(p.join("build/mixed/a.csv"), "id\n1\n").unwrap();
         std::fs::write(p.join("build/mixed/extra.csv"), "id\n2\n").unwrap();
         std::fs::write(p.join("build/dir/a.csv"), "id\n1\n").unwrap();
+        std::fs::write(p.join("build/dir/extra.csv"), "id\n2\n").unwrap();
         std::fs::write(
             p.join("models/read_out.sql"),
             "INSERT INTO t SELECT * FROM read_csv('build/out.csv');\n",
@@ -2607,6 +2706,11 @@ mod tests {
         std::fs::write(
             p.join("models/read_in_dir.sql"),
             "INSERT INTO d SELECT * FROM read_csv('build/dir/a.csv');\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/read_dir_glob.sql"),
+            "INSERT INTO dg SELECT * FROM read_csv('build/dir/*.csv');\n",
         )
         .unwrap();
         std::fs::write(
@@ -2631,7 +2735,7 @@ mod tests {
         .unwrap();
 
         let manifest = Manifest::from_yaml_str(
-            "name: up_inputs\nengine: duckdb\nconnections:\n  side:\n    type: duckdb\n    path: ./build/side.db\nsteps:\n  - name: emit\n    command: true\n    produces: [./build/out.csv]\n  - name: read_out\n    sql: models/read_out.sql\n  - name: emit_part_a\n    command: true\n    produces: [build/raw/a.csv]\n  - name: emit_part_b\n    command: true\n    produces: [build/raw/b.csv]\n  - name: read_glob\n    sql: models/read_glob.sql\n  - name: emit_mixed_glob\n    command: true\n    produces: [build/mixed/*.csv]\n  - name: emit_mixed_extra\n    command: true\n    produces: [build/mixed/extra.csv]\n  - name: read_mixed\n    sql: models/read_mixed.sql\n  - name: emit_dir\n    command: true\n    produces: [build/dir/]\n  - name: read_in_dir\n    sql: models/read_in_dir.sql\n  - name: make_side\n    command: true\n    produces: [build/side.db]\n  - name: init_if_absent\n    sql: models/init_if_absent.sql\n  - name: make_t\n    sql: models/make_t.sql\n  - name: bump_t\n    sql: models/bump_t.sql\n  - name: insert_t\n    sql: models/insert_t.sql\n",
+            "name: up_inputs\nengine: duckdb\nconnections:\n  side:\n    type: duckdb\n    path: ./build/side.db\nsteps:\n  - name: emit\n    command: true\n    produces: [./build/out.csv]\n  - name: read_out\n    sql: models/read_out.sql\n  - name: emit_part_a\n    command: true\n    produces: [build/raw/a.csv]\n  - name: emit_part_b\n    command: true\n    produces: [build/raw/b.csv]\n  - name: read_glob\n    sql: models/read_glob.sql\n  - name: emit_mixed_glob\n    command: true\n    produces: [build/mixed/*.csv]\n  - name: emit_mixed_extra\n    command: true\n    produces: [build/mixed/extra.csv]\n  - name: read_mixed\n    sql: models/read_mixed.sql\n  - name: emit_dir\n    command: true\n    produces: [build/dir/]\n  - name: emit_dir_extra\n    command: true\n    produces: [build/dir/extra.csv]\n  - name: read_in_dir\n    sql: models/read_in_dir.sql\n  - name: read_dir_bare\n    command: true\n    depends_on: [build/dir]\n  - name: read_dir_glob\n    sql: models/read_dir_glob.sql\n  - name: make_side\n    command: true\n    produces: [build/side.db]\n  - name: init_if_absent\n    sql: models/init_if_absent.sql\n  - name: make_t\n    sql: models/make_t.sql\n  - name: bump_t\n    sql: models/bump_t.sql\n  - name: insert_t\n    sql: models/insert_t.sql\n",
         )
         .unwrap();
         let graph = AssetGraph::build(&manifest, p);
@@ -2649,6 +2753,7 @@ mod tests {
             "emit_mixed_glob",
             "emit_mixed_extra",
             "emit_dir",
+            "emit_dir_extra",
             "make_side",
             "init_if_absent",
             "make_t",
@@ -2712,7 +2817,8 @@ mod tests {
             .unwrap();
         assert_ne!(mixed_first.all, mixed_second.all);
 
-        // File read inside a produced directory still compares by producer last_run_at.
+        // File read inside a produced directory, and a folder read without trailing slash
+        // (`build/dir` vs `build/dir/`), compare by producer `last_run_at`.
         let dir_step = leaves.iter().find(|s| s.name == "read_in_dir").unwrap();
         let dir_inputs = upstream_inputs(dir_step, &leaves, p, &state, &graph, &all_produced)
             .unwrap()
@@ -2722,6 +2828,48 @@ mod tests {
             "{:?}",
             dir_inputs.before
         );
+        let bare_dir_step = leaves.iter().find(|s| s.name == "read_dir_bare").unwrap();
+        let bare_dir_inputs =
+            upstream_inputs(bare_dir_step, &leaves, p, &state, &graph, &all_produced)
+                .unwrap()
+                .unwrap();
+        assert!(
+            bare_dir_inputs.before.contains_key("ran\u{1f}emit_dir"),
+            "{:?}",
+            bare_dir_inputs.before
+        );
+
+        // Glob read fed by a containing directory producer (`emit_dir`) plus a partial file
+        // producer (`emit_dir_extra`) tracks `emit_dir` by `ran` and hashes the glob bytes
+        // for `emit_dir_extra` (not `ran\x1femit_dir_extra`).
+        let dir_glob_step = leaves.iter().find(|s| s.name == "read_dir_glob").unwrap();
+        let dir_glob_first =
+            upstream_inputs(dir_glob_step, &leaves, p, &state, &graph, &all_produced)
+                .unwrap()
+                .unwrap();
+        assert!(
+            dir_glob_first.before.contains_key("ran\u{1f}emit_dir"),
+            "{:?}",
+            dir_glob_first.before
+        );
+        assert!(
+            dir_glob_first
+                .before
+                .contains_key("read\u{1f}build/dir/*.csv"),
+            "{:?}",
+            dir_glob_first.before
+        );
+        assert!(
+            !dir_glob_first
+                .before
+                .contains_key("ran\u{1f}emit_dir_extra")
+        );
+        std::fs::write(p.join("build/dir/extra.csv"), "id\n3\n").unwrap();
+        let dir_glob_second =
+            upstream_inputs(dir_glob_step, &leaves, p, &state, &graph, &all_produced)
+                .unwrap()
+                .unwrap();
+        assert_ne!(dir_glob_first.all, dir_glob_second.all);
 
         // `insert_t` tracks `make_side` (via `creates_matching` across `./build/side.db` vs
         // `build/side.db`) and `make_t` (via `through_replaces`), but neither

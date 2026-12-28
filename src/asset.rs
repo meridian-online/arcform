@@ -99,6 +99,9 @@ pub struct StepAssets {
     pub(crate) through_replaces: BTreeSet<String>,
     pub(crate) through_changes: BTreeSet<String>,
     pub(crate) through_destroys: BTreeSet<String>,
+    /// Whether this check or measure step's parsed SQL reads arc's reserved `measures` or
+    /// `measure_history` tables (which are left out of `reads` because no step makes them).
+    pub(crate) reads_measures: bool,
 }
 
 impl StepAssets {
@@ -676,6 +679,7 @@ impl AssetGraph {
                             if (step.is_check() || step.is_measure())
                                 && crate::check::is_reserved_table(asset)
                             {
+                                step_assets.reads_measures = true;
                                 continue;
                             }
                             let base_kind = sql_assets
@@ -1406,9 +1410,10 @@ impl AssetGraph {
     }
 
     /// Whether a strictly earlier step in `self.step_order` produces a `Directory` asset
-    /// containing `read_asset` (for example `EXPORT DATABASE 'dir'` producing `dir` while
-    /// a later step reads `dir/t.csv`). Scoped to earlier steps so a file read before a
-    /// later step overwrites its directory still hashes as an external input.
+    /// containing (or naming the same folder as) `read_asset` (for example `EXPORT DATABASE
+    /// 'dir'` producing `dir` while a later step reads `dir/t.csv`, or `produces: [dir/]`
+    /// read as `depends_on: [dir]`). Scoped to earlier steps so a file read before a later
+    /// step overwrites its directory still hashes as an external input.
     pub(crate) fn is_under_earlier_produced_directory(
         &self,
         step_name: &str,
@@ -1420,10 +1425,9 @@ impl AssetGraph {
             .position(|s| s == step_name)
             .is_some_and(|step_pos| {
                 self.step_order[..step_pos].iter().any(|earlier| {
-                    self.steps.get(earlier).is_some_and(|sa| {
-                        sa.produces_matching(read_asset, read_kind).is_none()
-                            && sa.produces_or_contains(read_asset, read_kind)
-                    })
+                    self.steps
+                        .get(earlier)
+                        .is_some_and(|sa| sa.produces_containing_directory(read_asset, read_kind))
                 })
             })
     }
@@ -1556,6 +1560,25 @@ impl StepAssets {
                 .copied()
                 .unwrap_or(AssetKind::Table);
             assets_match(produced, prod_kind, asset, kind)
+        })
+    }
+
+    /// Whether this step produces a `Directory` asset containing (or equal to) `read_asset`.
+    pub(crate) fn produces_containing_directory(
+        &self,
+        read_asset: &str,
+        read_kind: AssetKind,
+    ) -> bool {
+        if !matches!(
+            read_kind,
+            AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+        ) {
+            return false;
+        }
+        let read_norm = normalize_fs_key(read_asset);
+        self.produces.iter().any(|made| {
+            self.declared_kind.get(made) == Some(&AssetKind::Directory)
+                && asset_under_directory(&read_norm, &normalize_fs_key(made))
         })
     }
 
@@ -4246,11 +4269,17 @@ steps:
         );
 
         // A file produced under another spelling (`build/side.db` vs `./build/side.db`)
-        // is not "under an earlier produced directory".
+        // is not "under an earlier produced directory", while a folder produced with a
+        // trailing slash (`build/raw_dir/`) IS a containing directory for `build/raw_dir`.
         assert!(!graph.is_under_earlier_produced_directory(
             "insert_t",
             "./build/side.db",
             AssetKind::File
         ));
+        let mut dir_sa = StepAssets::default();
+        dir_sa.record_created("build/raw_dir/", AssetKind::Directory);
+        assert!(dir_sa.produces_containing_directory("build/raw_dir", AssetKind::File));
+        assert!(dir_sa.produces_containing_directory("build/raw_dir/*.csv", AssetKind::Pattern));
+        assert!(!dir_sa.produces_containing_directory("build/raw_dir", AssetKind::Table));
     }
 }

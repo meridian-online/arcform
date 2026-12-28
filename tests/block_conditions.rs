@@ -4534,6 +4534,19 @@ steps:
     );
     assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["1"]]);
 
+    // Deleting build/out.csv before an unchanged re-run must still leave append_t
+    // hash_clean once emit_csv restores identical bytes (propagated, not directly stale).
+    std::fs::remove_file(dir.path().join("build/out.csv")).unwrap();
+    let (code, stdout, stderr) = run_params(dir.path(), &[("val", "1")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l_del = log(dir.path());
+    assert_eq!(
+        entry(&l_del, "append_t")["status"]["skip_reason"],
+        "hash_clean",
+        "{l_del}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["1"]]);
+
     // Changing the file after the 0.3.0-shaped row still re-runs append_t.
     let (code, stdout, stderr) = run_params(dir.path(), &[("val", "2")]);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
@@ -4734,6 +4747,145 @@ steps:
 
     // Run 2 (unchanged): both ungated commands rewrite identical bytes; append_glob stays
     // hash_clean and t still has 2 rows.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("extra_val", "2")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "append_glob")["status"]["skip_reason"],
+        "hash_clean",
+        "{l2}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["2"]]);
+
+    // Run 3 (extra.csv bytes change): append_glob re-runs and appends 2 updated rows (total 4).
+    let (code, stdout, stderr) = run_params(dir.path(), &[("extra_val", "3")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    assert_eq!(
+        entry(&l3, "append_glob")["status"]["state"],
+        "success",
+        "{l3}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["4"]]);
+}
+
+#[test]
+fn folder_producer_without_trailing_slash_reader_skips_unchanged_and_reruns_on_change() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+hooks:
+  on_init:
+    name: init_t
+    sql: init_t.sql
+params:
+  ver:
+    type: string
+    default: "1"
+steps:
+  - name: make_dir
+    command: "mkdir -p build/raw && printf 'id\\n%s\\n' \"$ARC_PARAM_VER\" > build/raw/a.csv"
+    produces: [build/raw/]
+    preconditions:
+      - command: "test -f build/raw/a.csv"
+  - name: sql_reader
+    sql: sql_reader.sql
+    depends_on: [build/raw]
+  - name: cmd_reader
+    command: "cat build/raw/a.csv > build/copied.txt"
+    depends_on: [build/raw]
+    produces: [build/copied.txt]
+    preconditions:
+      - command: "test -f build/copied.txt"
+"#,
+        ),
+        ("init_t.sql", "CREATE TABLE IF NOT EXISTS t (id INT);"),
+        ("sql_reader.sql", "INSERT INTO t VALUES (1);"),
+    ]);
+
+    // Run 1: makes build/raw/ (ver=1), runs sql_reader (1 row) and cmd_reader (copied.txt=1).
+    let (code, stdout, stderr) = run_params(dir.path(), &[("ver", "1")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["1"]]);
+    assert!(
+        std::fs::read_to_string(dir.path().join("build/copied.txt"))
+            .unwrap()
+            .contains('1')
+    );
+
+    // Run 2 (unchanged): make_dir skips, sql_reader stays hash_clean (still 1 row, not 2),
+    // and cmd_reader stays skipped.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("ver", "1")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "sql_reader")["status"]["skip_reason"],
+        "hash_clean",
+        "{l2}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["1"]]);
+
+    // Run 3 (ver=2): make_dir rewrites build/raw/a.csv, so cmd_reader (and sql_reader)
+    // must re-run rather than skipping on stale input.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("ver", "2")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    assert_eq!(
+        entry(&l3, "cmd_reader")["status"]["state"],
+        "success",
+        "{l3}"
+    );
+    assert!(
+        std::fs::read_to_string(dir.path().join("build/copied.txt"))
+            .unwrap()
+            .contains('2')
+    );
+}
+
+#[test]
+fn folder_producer_plus_partial_file_producer_skips_appending_glob_reader_until_bytes_change() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+hooks:
+  on_init:
+    name: init_t
+    sql: init_t.sql
+params:
+  extra_val:
+    type: string
+    default: "2"
+steps:
+  - name: emit_extra
+    command: "mkdir -p build/raw && printf 'id\\n%s\\n' \"$ARC_PARAM_EXTRA_VAL\" > build/raw/extra.csv"
+    produces: [build/raw/extra.csv]
+  - name: emit_dir
+    command: "mkdir -p build/raw && printf 'id\\n1\\n' > build/raw/a.csv"
+    produces: [build/raw/]
+    preconditions:
+      - command: "test -f build/raw/a.csv"
+  - name: append_glob
+    sql: append_glob.sql
+"#,
+        ),
+        ("init_t.sql", "CREATE TABLE IF NOT EXISTS t (id INT);"),
+        (
+            "append_glob.sql",
+            "INSERT INTO t SELECT id FROM read_csv_auto('build/raw/*.csv');",
+        ),
+    ]);
+
+    // Run 1: emits build/raw/a.csv (1) and build/raw/extra.csv (2), appends 2 rows.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("extra_val", "2")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["2"]]);
+
+    // Run 2 (unchanged): emit_dir stays clean, ungated emit_extra rewrites identical bytes,
+    // and append_glob stays hash_clean (still 2 rows).
     let (code, stdout, stderr) = run_params(dir.path(), &[("extra_val", "2")]);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     let l2 = log(dir.path());

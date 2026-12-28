@@ -921,11 +921,8 @@ pub(crate) fn refuse_conditional_check_reads_outer(
     graph: &AssetGraph,
 ) -> Result<()> {
     let placed = placed_block_assets_from_env()?;
-    let all_measures: Vec<&Step> = manifest
-        .leaves()
-        .into_iter()
-        .filter(|s| s.is_measure())
-        .collect();
+    let leaves = manifest.leaves();
+    let all_measures: Vec<&Step> = leaves.iter().copied().filter(|s| s.is_measure()).collect();
     for block in manifest.blocks() {
         if block.only_if.is_none() {
             continue;
@@ -938,7 +935,8 @@ pub(crate) fn refuse_conditional_check_reads_outer(
         }
         for step in inner {
             if step.is_check() {
-                if let Some(check_assets) = graph.steps.get(&step.name) {
+                let check_assets = graph.steps.get(&step.name);
+                if let Some(check_assets) = check_assets {
                     for asset in &check_assets.reads {
                         let read_kind = check_assets
                             .declared_kind
@@ -999,24 +997,28 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                         }
                     }
                 }
-                if let Some(sql_lower) = step
-                    .sql_file()
-                    .and_then(|f| std::fs::read_to_string(dir.join(f)).ok())
-                    .map(|s| s.to_lowercase())
+                if check_assets.is_some_and(|sa| sa.reads_measures)
+                    && let Some(sql_lower) = step
+                        .sql_file()
+                        .and_then(|f| std::fs::read_to_string(dir.join(f)).ok())
+                        .map(|s| s.to_lowercase())
                 {
+                    let mut named_any = false;
                     for measure in &all_measures {
-                        if !earlier_measures.contains(measure.name.as_str())
-                            && names_a_measure(measure, graph, &sql_lower)
-                        {
-                            return Err(Error::ManifestValidation(format!(
-                                "check '{}' reads measure '{}', which block '{}' doesn't take, so \
-                                 the block's condition would decide whether it is tested: move the \
-                                 check after the block",
-                                step.name, measure.name, block.name
-                            )));
+                        if names_a_measure(measure, graph, &sql_lower) {
+                            named_any = true;
+                            if !earlier_measures.contains(measure.name.as_str()) {
+                                return Err(Error::ManifestValidation(format!(
+                                    "check '{}' reads measure '{}', which block '{}' doesn't take, so \
+                                     the block's condition would decide whether it is tested: move the \
+                                     check after the block",
+                                    step.name, measure.name, block.name
+                                )));
+                            }
                         }
                     }
                     for table in named_table_measures(&sql_lower) {
+                        named_any = true;
                         let made_in_block = earlier_steps
                             .iter()
                             .any(|sa| sa.creates_or_contains(table, AssetKind::Table));
@@ -1024,6 +1026,33 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                             return Err(Error::ManifestValidation(format!(
                                 "check '{}' reads 'table:{table}.*' in measures, which block '{}' \
                                  doesn't make, so the block's condition would decide whether it is \
+                                 tested: move the check after the block",
+                                step.name, block.name
+                            )));
+                        }
+                    }
+                    if !named_any {
+                        let has_outer_measured_before = leaves
+                            .iter()
+                            .take_while(|other| other.name != step.name)
+                            .any(|other| {
+                                let in_this_block = manifest
+                                    .block_of(&other.name)
+                                    .is_some_and(|b| b.name == block.name);
+                                if in_this_block {
+                                    return false;
+                                }
+                                other.is_measure()
+                                    || graph.steps.get(&other.name).is_some_and(|sa| {
+                                        sa.produces.iter().any(|t| {
+                                            sa.declared_kind.get(t) == Some(&AssetKind::Table)
+                                        })
+                                    })
+                            });
+                        if has_outer_measured_before {
+                            return Err(Error::ManifestValidation(format!(
+                                "check '{}' reads measures without naming one from block '{}', so \
+                                 the block's condition would decide whether outside measures are \
                                  tested: move the check after the block",
                                 step.name, block.name
                             )));
@@ -1042,20 +1071,24 @@ pub(crate) fn refuse_conditional_check_reads_outer(
     Ok(())
 }
 
-/// Table names referenced as built-in table measures (`'table:<table>.<metric>'`) in
-/// lowercased SQL.
+/// Table names referenced as built-in table measures (`'table:<table>.<metric>'`) inside a
+/// single SQL string literal in lowercased SQL.
 fn named_table_measures(sql_lower: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = sql_lower;
     while let Some(pos) = rest.find("'table:") {
         let after = &rest[pos + "'table:".len()..];
-        if let Some(dot) = after.find('.') {
-            let table = &after[..dot];
+        let Some(quote) = after.find('\'') else {
+            break;
+        };
+        let literal = &after[..quote];
+        if let Some(dot) = literal.find('.') {
+            let table = &literal[..dot];
             if !table.is_empty() && !out.contains(&table) {
                 out.push(table);
             }
         }
-        rest = after;
+        rest = &after[quote + 1..];
     }
     out
 }
@@ -2547,5 +2580,52 @@ mod tests {
         .unwrap();
         let ok_graph = AssetGraph::build(&ok, p);
         refuse_conditional_check_reads_outer(&ok, p, &ok_graph).unwrap();
+
+        // Non-measures check quoting `'m_outer.csv'` or `'table:' || 'inner_t' || '.row_count'`
+        // must not trigger the measure guard.
+        std::fs::write(
+            p.join("models/chk_plain_literal.sql"),
+            "SELECT * FROM inner_t WHERE id = 0 AND 'm_outer.csv' <> '' AND 'table:' || 'inner_t' || '.row_count' <> '';\n",
+        )
+        .unwrap();
+        let plain = Manifest::from_yaml_str(
+            "name: plain_lit\nengine: duckdb\nsteps:\n  - name: m_outer\n    measure: models/m_outer.sql\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      - name: make_inner\n        sql: models/make_inner.sql\n      - name: chk\n        check: models/chk_plain_literal.sql\n        risk: bad inner\n",
+        )
+        .unwrap();
+        let plain_graph = AssetGraph::build(&plain, p);
+        refuse_conditional_check_reads_outer(&plain, p, &plain_graph).unwrap();
+
+        // Unfiltered `measures` read is refused when an outer table or measure precedes it,
+        // and allowed when nothing outside the block has been measured before it.
+        std::fs::write(
+            p.join("models/chk_unfiltered.sql"),
+            "SELECT * FROM measures WHERE name LIKE '%.row_count' AND value = 0;\n",
+        )
+        .unwrap();
+        let bad_unfiltered = Manifest::from_yaml_str(
+            "name: bad_u\nengine: duckdb\nsteps:\n  - name: make_orders\n    sql: models/make_orders.sql\n  - name: b\n    only_if: \"SELECT false\"\n    steps:\n      - name: chk\n        check: models/chk_unfiltered.sql\n        risk: empty table\n",
+        )
+        .unwrap();
+        let bad_unfiltered_graph = AssetGraph::build(&bad_unfiltered, p);
+        let err = refuse_conditional_check_reads_outer(&bad_unfiltered, p, &bad_unfiltered_graph)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("move the check after the block"), "{err}");
+
+        let ok_unfiltered = Manifest::from_yaml_str(
+            "name: ok_u\nengine: duckdb\nsteps:\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      - name: make_inner\n        sql: models/make_inner.sql\n      - name: chk\n        check: models/chk_unfiltered.sql\n        risk: empty inner\n",
+        )
+        .unwrap();
+        let ok_unfiltered_graph = AssetGraph::build(&ok_unfiltered, p);
+        refuse_conditional_check_reads_outer(&ok_unfiltered, p, &ok_unfiltered_graph).unwrap();
+
+        // `named_table_measures` stops at the closing quote and ignores literals without `.`.
+        assert!(
+            named_table_measures("where name = 'table:' || 'inner_t' || '.row_count'").is_empty()
+        );
+        assert_eq!(
+            named_table_measures("where name = 'table:orders.row_count'"),
+            vec!["orders"]
+        );
     }
 }
