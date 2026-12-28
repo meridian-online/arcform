@@ -979,6 +979,26 @@ fn a_file_in_an_input_folder_is_not_written_to_through_a_hard_link() {
     assert_eq!(tables, ["{'table_name': kept}"], "{said}");
 }
 
+/// A key that is not a column of the step's table is refused by name, and a key
+/// spelt in another case is the column it names.
+#[test]
+fn a_key_that_is_not_a_column_is_refused() {
+    let shop = Shop::new(Kind::Duckdb, "      mode: add_new\n      key: [branch]\n");
+    let said = shop.run_fails();
+    assert!(
+        said.contains("`key` names branch, which is not a column of `region_summary`"),
+        "{said}"
+    );
+    assert!(
+        shop.read("SELECT table_name FROM duckdb_tables() WHERE database_name = 'app_db'")
+            .is_empty()
+    );
+
+    let shop = Shop::new(Kind::Duckdb, "      mode: add_new\n      key: [REGION]\n");
+    let (report, _) = shop.run();
+    assert_eq!(report["inserted"], 2, "{report}");
+}
+
 /// The same step against a SQLite file.
 mod sqlite {
     use super::*;
