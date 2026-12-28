@@ -963,19 +963,39 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                     let made_in_block = earlier_steps
                         .iter()
                         .any(|sa| sa.creates_or_contains(asset, read_kind));
-                    let partial_only_in_block = !made_in_block
+                    let partial_in_block = !made_in_block
                         && matches!(read_kind, AssetKind::Pattern | AssetKind::Directory)
                         && earlier_steps
                             .iter()
-                            .any(|sa| !sa.creates_covered_by(asset, read_kind).is_empty())
-                        && !outer_creates_covered_by(
+                            .any(|sa| !sa.creates_covered_by(asset, read_kind).is_empty());
+                    // Even when the block's own glob or folder covers the check's read,
+                    // refuse if an unconditional outer step or declared input also makes
+                    // a file the check reads: otherwise the block's condition would decide
+                    // whether that outer file is tested. For partial matches (block writes
+                    // only one file inside a glob/folder check), refuse if ANY step outside
+                    // this block also makes a covered file.
+                    let outer_conflict = if made_in_block {
+                        outer_creates_overlapping(
                             manifest,
                             graph,
                             &block.name,
                             asset,
                             read_kind,
-                        );
-                    if !made_in_block && !partial_only_in_block {
+                            true,
+                        )
+                    } else if partial_in_block {
+                        outer_creates_overlapping(
+                            manifest,
+                            graph,
+                            &block.name,
+                            asset,
+                            read_kind,
+                            false,
+                        )
+                    } else {
+                        false
+                    };
+                    if (!made_in_block && !partial_in_block) || outer_conflict {
                         return Err(Error::ManifestValidation(format!(
                             "check '{}' reads '{asset}', which block '{}' doesn't make, so the \
                              block's condition would decide whether it is tested: move the check \
@@ -993,20 +1013,34 @@ pub(crate) fn refuse_conditional_check_reads_outer(
     Ok(())
 }
 
-/// Whether any step outside `block_name` (or any declared `inputs:` slot) creates an asset
-/// that matches or falls inside `read_asset` (`Pattern` or `Directory`).
-fn outer_creates_covered_by(
+/// Whether any outer step (or declared `inputs:` slot) creates a filesystem asset that
+/// overlaps `read_asset` (`File`, `Directory`, or `Pattern`). When `unconditional_only` is
+/// `true`, only steps outside any `only_if:` block (and declared inputs) are checked so
+/// opposite conditional blocks making the same asset remain allowed.
+fn outer_creates_overlapping(
     manifest: &Manifest,
     graph: &AssetGraph,
     block_name: &str,
     read_asset: &str,
     read_kind: AssetKind,
+    unconditional_only: bool,
 ) -> bool {
+    if !matches!(
+        read_kind,
+        AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+    ) {
+        return false;
+    }
     let read_norm = crate::manifest::normalize_declared_path(read_asset).to_lowercase();
     let pat_parts: Vec<&str> = read_norm.split('/').collect();
     for spec in manifest.inputs.values() {
         let input_norm = crate::manifest::normalize_declared_path(&spec.path).to_lowercase();
         let covered = match read_kind {
+            AssetKind::File => {
+                input_norm == read_norm
+                    || (spec.kind == crate::manifest::InputKind::Directory
+                        && read_norm.starts_with(&format!("{input_norm}/")))
+            }
             AssetKind::Directory => {
                 input_norm == read_norm
                     || input_norm.starts_with(&format!("{read_norm}/"))
@@ -1017,7 +1051,8 @@ fn outer_creates_covered_by(
                 let path_parts: Vec<&str> = input_norm.split('/').collect();
                 crate::runner::pattern_matches(&pat_parts, &path_parts)
                     || (spec.kind == crate::manifest::InputKind::Directory
-                        && read_norm.starts_with(&format!("{input_norm}/")))
+                        && (read_norm.starts_with(&format!("{input_norm}/"))
+                            || crate::contract::pattern_can_match_under(&read_norm, &input_norm)))
             }
             _ => false,
         };
@@ -1026,7 +1061,11 @@ fn outer_creates_covered_by(
         }
     }
     for step in manifest.leaves() {
-        if manifest.block_of(&step.name).map(|b| b.name.as_str()) == Some(block_name) {
+        let enclosing = manifest.block_of(&step.name);
+        if enclosing.map(|b| b.name.as_str()) == Some(block_name) {
+            continue;
+        }
+        if unconditional_only && enclosing.is_some_and(|b| b.only_if.is_some()) {
             continue;
         }
         let Some(sa) = graph.steps.get(&step.name) else {

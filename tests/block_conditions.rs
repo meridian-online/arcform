@@ -3538,3 +3538,283 @@ steps:
         "leftover api_part.csv from skipped whole-folder maker must be omitted: {parts_out}"
     );
 }
+
+#[test]
+fn run_protocol_hands_back_only_child_record_files_omitting_leftover_from_failed_yes_run() {
+    let dir = folder(&[
+        (
+            "child/arcform.yaml",
+            r#"name: child
+db: build/child.duckdb
+params:
+  add_extra:
+    type: string
+    default: "no"
+  fail_after:
+    type: string
+    default: "no"
+outputs:
+  - build/site
+steps:
+  - name: build_index
+    command: "mkdir -p build/site && printf '<h1>ok</h1>' > build/site/index.html"
+  - name: maybe_extra
+    only_if: "SELECT getenv('ARC_PARAM_ADD_EXTRA') = 'yes'"
+    steps:
+      - name: write_extra
+        sql: write_extra.sql
+  - name: gate
+    only_if: "SELECT getenv('ARC_PARAM_FAIL_AFTER') = 'yes'"
+    steps:
+      - name: boom
+        command: "exit 1"
+"#,
+        ),
+        (
+            "child/write_extra.sql",
+            "COPY (SELECT 1 AS id) TO 'build/site/extra.parquet' (FORMAT PARQUET);",
+        ),
+        (
+            "parent/arcform.yaml",
+            r#"name: parent
+db: build/parent.duckdb
+steps:
+  - name: run_child
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      params:
+        add_extra: "yes"
+        fail_after: "yes"
+      outputs:
+        build/site: build/child_site/
+"#,
+        ),
+    ]);
+
+    let parent = dir.path().join("parent");
+    // Run 1 (yes + fail_after=yes): child writes build/site/index.html and extra.parquet,
+    // then fails before hand-back so extra.parquet stays in the child's persistent workspace.
+    let (code, stdout, stderr) = run(&parent);
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // Run 2 (no + fail_after=no): child succeeds and omits leftover extra.parquet from its
+    // record; parent must receive index.html and NOT the leftover extra.parquet.
+    std::fs::write(
+        parent.join("arcform.yaml"),
+        r#"name: parent
+db: build/parent.duckdb
+steps:
+  - name: run_child
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      params:
+        add_extra: "no"
+        fail_after: "no"
+      outputs:
+        build/site: build/child_site/
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(&parent);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        parent.join("build/child_site/index.html").is_file(),
+        "expected index.html handed back to parent"
+    );
+    assert!(
+        !parent.join("build/child_site/extra.parquet").exists(),
+        "leftover extra.parquet from failed run must not be handed back to parent"
+    );
+}
+
+#[test]
+fn conditional_block_glob_check_and_file_check_are_refused_when_unconditional_outer_step_overlaps()
+{
+    // 1. Block declares `produces: [build/raw/*.csv]` and inner check reads `build/raw/*.csv`,
+    //    while an ordinary outer step writes `build/raw/outer.csv`.
+    let dir_glob = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: write_outer
+    command: "mkdir -p build/raw && printf 'id\\n1\\n' > build/raw/outer.csv"
+    produces:
+      - build/raw/outer.csv
+  - name: if_extra
+    only_if: "SELECT true"
+    steps:
+      - name: write_inner
+        command: "mkdir -p build/raw && printf 'id\\n2\\n' > build/raw/inner.csv"
+        produces:
+          - build/raw/*.csv
+      - name: check_glob
+        check: check_glob.sql
+        risk: negative id in raw csvs
+"#,
+        ),
+        (
+            "check_glob.sql",
+            "SELECT * FROM read_csv_auto('build/raw/*.csv') WHERE id <= 0;",
+        ),
+    ]);
+    let (code, stdout, stderr) = run_params(dir_glob.path(), &[]);
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("check_glob") && combined.contains("if_extra"),
+        "expected refusal for glob check overlapping outer step, got:\n{combined}"
+    );
+
+    // 2. Same block glob, inner check reads exact file `build/raw/outer.csv` made outside.
+    let dir_file = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: write_outer
+    command: "mkdir -p build/raw && printf 'id\\n1\\n' > build/raw/outer.csv"
+    produces:
+      - build/raw/outer.csv
+  - name: if_extra
+    only_if: "SELECT true"
+    steps:
+      - name: write_inner
+        command: "mkdir -p build/raw && printf 'id\\n2\\n' > build/raw/inner.csv"
+        produces:
+          - build/raw/*.csv
+      - name: check_outer_file
+        check: check_outer_file.sql
+        risk: negative id in outer csv
+"#,
+        ),
+        (
+            "check_outer_file.sql",
+            "SELECT * FROM read_csv_auto('build/raw/outer.csv') WHERE id <= 0;",
+        ),
+    ]);
+    let (code, stdout, stderr) = run_params(dir_file.path(), &[]);
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("check_outer_file") && combined.contains("if_extra"),
+        "expected refusal for exact file check overlapping outer step, got:\n{combined}"
+    );
+}
+
+#[test]
+fn skipped_subfolder_and_partitioned_subfolder_drive_upstream_skips_for_folder_and_recursive_glob_reads()
+ {
+    // 1. Skipped `produces: [build/raw/sub/]` with downstream `depends_on: [build/raw/]`
+    //    across yes -> no: on the no run, leftover files under build/raw/sub/ are still
+    //    accounted for by the skipped step, so the downstream step is upstream_skipped.
+    let dir_sub = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+params:
+  make_sub:
+    type: string
+    default: "yes"
+steps:
+  - name: if_sub
+    only_if: "SELECT getenv('ARC_PARAM_MAKE_SUB') = 'yes'"
+    steps:
+      - name: write_sub
+        command: "mkdir -p build/raw/sub && printf 'id\\n1\\n' > build/raw/sub/a.csv"
+        produces:
+          - build/raw/sub/
+  - name: consume_raw
+    command: "cat build/raw/sub/a.csv > build/seen.txt"
+    depends_on:
+      - build/raw/
+    produces:
+      - build/seen.txt
+"#,
+    )]);
+    let (code, stdout, stderr) = run_params(dir_sub.path(), &[("make_sub", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    let (code, stdout, stderr) = run_params(dir_sub.path(), &[("make_sub", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir_sub.path());
+    assert_eq!(
+        entry(&l2, "consume_raw")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l2}"
+    );
+
+    // 2. Partitioned subfolder `build/parts/prices` created by COPY ... PARTITION_BY inside
+    //    a conditional block, with an inner check and downstream reader using
+    //    `build/parts/**/*.parquet`: skips cleanly on no (first run), and runs & passes on yes.
+    let dir_part = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  make_parts:
+    type: string
+    default: "no"
+steps:
+  - name: if_parts
+    only_if: "SELECT getenv('ARC_PARAM_MAKE_PARTS') = 'yes'"
+    steps:
+      - name: write_parts
+        sql: write_parts.sql
+      - name: check_parts
+        check: check_parts.sql
+        risk: non-positive price in partitioned subfolder
+  - name: read_parts
+    sql: read_parts.sql
+"#,
+        ),
+        (
+            "write_parts.sql",
+            "COPY (SELECT 'us' AS region, 10 AS price) TO 'build/parts/prices' (FORMAT PARQUET, PARTITION_BY (region), OVERWRITE_OR_IGNORE);",
+        ),
+        (
+            "check_parts.sql",
+            "SELECT * FROM read_parquet('build/parts/**/*.parquet') WHERE price <= 0;",
+        ),
+        (
+            "read_parts.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT count(*) AS n FROM read_parquet('build/parts/**/*.parquet');",
+        ),
+    ]);
+    let (code, stdout, stderr) = run_params(dir_part.path(), &[("make_parts", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let lp1 = log(dir_part.path());
+    assert_eq!(
+        entry(&lp1, "check_parts")["status"]["skip_reason"],
+        "condition_no",
+        "{lp1}"
+    );
+    assert_eq!(
+        entry(&lp1, "read_parts")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{lp1}"
+    );
+
+    let (code, stdout, stderr) = run_params(dir_part.path(), &[("make_parts", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let lp2 = log(dir_part.path());
+    assert_eq!(
+        entry(&lp2, "check_parts")["status"]["state"],
+        "success",
+        "{lp2}"
+    );
+    assert_eq!(
+        entry(&lp2, "read_parts")["status"]["state"],
+        "success",
+        "{lp2}"
+    );
+    assert_eq!(
+        rows(dir_part.path(), "SELECT n FROM summary"),
+        vec![vec!["1"]]
+    );
+}

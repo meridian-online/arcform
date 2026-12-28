@@ -1483,19 +1483,19 @@ impl StepAssets {
                     let Some(made_kind) = self.declared_kind.get(made).copied() else {
                         continue;
                     };
+                    let made_norm = crate::manifest::normalize_declared_path(made);
                     let matches = match made_kind {
                         AssetKind::File | AssetKind::Directory => {
                             asset_under_directory(made, read_asset)
                         }
                         AssetKind::Pattern => {
-                            let made_norm = crate::manifest::normalize_declared_path(made);
                             asset_under_directory(made, read_asset)
                                 || crate::contract::pattern_can_match_under(&made_norm, &read_norm)
                         }
                         AssetKind::Table | AssetKind::Remote => false,
                     };
                     if matches {
-                        covered.push((made.clone(), made_kind));
+                        covered.push((made_norm, made_kind));
                     }
                 }
             }
@@ -1510,9 +1510,17 @@ impl StepAssets {
                         .unwrap_or(AssetKind::Table);
                     let made_norm = crate::manifest::normalize_declared_path(made);
                     match made_kind {
-                        AssetKind::File | AssetKind::Directory => {
+                        AssetKind::File => {
                             let path_parts: Vec<&str> = made_norm.split('/').collect();
                             if crate::runner::pattern_matches(&pat_parts, &path_parts) {
+                                covered.push((made_norm, made_kind));
+                            }
+                        }
+                        AssetKind::Directory => {
+                            let path_parts: Vec<&str> = made_norm.split('/').collect();
+                            if crate::runner::pattern_matches(&pat_parts, &path_parts)
+                                || crate::contract::pattern_can_match_under(&read_norm, &made_norm)
+                            {
                                 covered.push((made_norm, made_kind));
                             }
                         }

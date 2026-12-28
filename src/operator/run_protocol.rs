@@ -1468,14 +1468,117 @@ fn hand_back_requested_outputs(
         let dst = ctx.dir.join(parent_dest.trim_end_matches('/'));
         canonicalize_inside(canon_work_dir, &src)?;
         canonicalize_inside(ctx.dir, &dst)?;
-        planned.push((src, dst, is_dir));
+        planned.push((src, dst, is_dir, entry.path.clone(), entry.files.clone()));
     }
 
-    for (src, dst, is_dir) in planned {
-        hand_back_output_zero_copy(canon_work_dir, &src, ctx.dir, &dst, is_dir)?;
+    for (src, dst, is_dir, entry_rel, entry_files) in planned {
+        if is_dir && dir_has_unlisted_files(canon_work_dir, &src, &entry_files)? {
+            let staged = stage_listed_output_dir(canon_work_dir, &entry_rel, &entry_files)?;
+            let res = hand_back_output_zero_copy(canon_work_dir, &staged, ctx.dir, &dst, true);
+            if res.is_err() {
+                let _ = std::fs::remove_dir_all(&staged);
+            }
+            res?;
+        } else {
+            hand_back_output_zero_copy(canon_work_dir, &src, ctx.dir, &dst, is_dir)?;
+        }
     }
 
     Ok(())
+}
+
+/// Whether `src` (a directory output inside `canon_work_dir`) contains any file on disk that
+/// is not listed in `entry_files` (for example a leftover from a failed run of a skipped
+/// conditional block).
+fn dir_has_unlisted_files(
+    canon_work_dir: &Path,
+    src: &Path,
+    entry_files: &[crate::contract::OutputFile],
+) -> Result<bool> {
+    let listed: std::collections::BTreeSet<String> = entry_files
+        .iter()
+        .map(|f| normalize_declared_path(&f.path))
+        .collect();
+    fn walk(root: &Path, dir: &Path, listed: &std::collections::BTreeSet<String>) -> Result<bool> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                if walk(root, &path, listed)? {
+                    return Ok(true);
+                }
+            } else if ft.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                if !listed.contains(&normalize_declared_path(&rel)) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+    walk(canon_work_dir, src, &listed)
+}
+
+/// Stage a temporary directory inside `canon_work_dir` holding only the files listed in
+/// `entry_files` (hard-linking when possible, falling back to copying), so handing it over
+/// via [`hand_back_output_zero_copy`] leaves out any unlisted leftover files.
+fn stage_listed_output_dir(
+    canon_work_dir: &Path,
+    entry_rel: &str,
+    entry_files: &[crate::contract::OutputFile],
+) -> Result<PathBuf> {
+    let prefix = format!("{}/", normalize_declared_path(entry_rel));
+    let staged = {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        loop {
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = canon_work_dir.join(format!(".arc-handback-{pid}-{n}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+    };
+    let stage_result: Result<()> = (|| {
+        for file in entry_files {
+            let norm = normalize_declared_path(&file.path);
+            let Some(sub_rel) = norm.strip_prefix(&prefix) else {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: child output file '{}' is not inside '{}'",
+                    file.path, entry_rel
+                )));
+            };
+            let file_src = canon_work_dir.join(&norm);
+            let meta = std::fs::symlink_metadata(&file_src)?;
+            if !meta.is_file() {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: child output file '{}' is not a regular file",
+                    file.path
+                )));
+            }
+            canonicalize_inside(canon_work_dir, &file_src)?;
+            let file_dst = staged.join(sub_rel);
+            if let Some(parent) = file_dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if std::fs::hard_link(&file_src, &file_dst).is_err() {
+                std::fs::copy(&file_src, &file_dst)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = stage_result {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(e);
+    }
+    Ok(staged)
 }
 
 /// Find the conditional block whose condition caused declared output `norm_output` (already
