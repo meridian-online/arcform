@@ -1032,6 +1032,7 @@ mod tests {
             ("archive_create", Stage::Publish),
             ("stata_write", Stage::Publish),
             ("google_sheets_write", Stage::Publish),
+            ("database_write", Stage::Publish),
         ];
         assert_eq!(
             expected_operators.len(),

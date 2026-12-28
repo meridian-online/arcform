@@ -132,6 +132,7 @@ fn a_transport_operator_is_described_in_every_build_and_runs_only_with_its_featu
                 strip_env: no_strip_env(),
                 scrubber: no_scrubber(),
                 parent_inputs: no_parent_inputs(),
+                connection: None,
             };
             let err = op.run(&with, &ctx).expect_err(name).to_string();
             assert!(

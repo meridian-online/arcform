@@ -32,6 +32,7 @@ mod sample;
 pub(crate) mod serve;
 pub(crate) mod types;
 
+pub(crate) use catalog::{Destination, resolved_name};
 pub(crate) use types::{
     DatabaseError, DatabaseErrorCode, Limit, Limits, QueryIn, Sample, SampleFile, TableDescription,
     TableEntry, TableKind, TableRef,
@@ -85,6 +86,18 @@ const TIMEOUT_SLACK_MS: u64 = 1_000;
 fn read_as_held(kind: Kind) -> &'static str {
     match kind {
         Kind::Mysql => "SET mysql_tinyint1_as_boolean = false; SET mysql_bit1_as_boolean = false;",
+        _ => "",
+    }
+}
+
+/// The settings a step that writes to `connection` gives its extension. MySQL's
+/// `TINYINT(1)` is held as the number it is, as in [`read_as_held`], so a value sent and
+/// a key compared reach the server whole. Its `BIT(1)` stays true or false: read as held
+/// it is a blob, which neither a number nor a boolean can be written to, and it holds
+/// nothing but 0 and 1 to lose.
+pub(crate) fn settings_before_write(connection: &Connection) -> &'static str {
+    match connection.r#type {
+        ConnectionType::Mysql => "SET mysql_tinyint1_as_boolean = false;",
         _ => "",
     }
 }
@@ -240,6 +253,36 @@ pub(super) fn open_attached(
     seconds: u64,
     application_name: Option<String>,
 ) -> Result<Attached, DatabaseError> {
+    open_attached_with(
+        name,
+        connection,
+        secrets.connection_env_map(),
+        dir,
+        seconds,
+        application_name,
+    )
+}
+
+/// Open `connection`, read-only, for a step that is about to write to it and first
+/// needs to know what is there. `env` is where its credentials are read from.
+pub(crate) fn open_before_write(
+    name: &str,
+    connection: &Connection,
+    env: &HashMap<String, String>,
+    dir: &Path,
+    seconds: u64,
+) -> Result<Attached, DatabaseError> {
+    open_attached_with(name, connection, env.clone(), dir, seconds, None)
+}
+
+fn open_attached_with(
+    name: &str,
+    connection: &Connection,
+    env: HashMap<String, String>,
+    dir: &Path,
+    seconds: u64,
+    application_name: Option<String>,
+) -> Result<Attached, DatabaseError> {
     let kind = match connection.r#type {
         ConnectionType::Postgres => Kind::Postgres,
         ConnectionType::Mysql => Kind::Mysql,
@@ -261,7 +304,6 @@ pub(super) fn open_attached(
             .entry("connect_timeout".to_string())
             .or_insert_with(|| seconds.clamp(1, CONNECT_TIMEOUT).to_string());
     }
-    let env = secrets.connection_env_map();
     // Said before the address is tried: a credential that is not set is the same
     // mistake whether or not the server is up.
     if let Some((slot, variable)) = connection.credentials.iter().find(|(_, variable)| {
@@ -631,7 +673,8 @@ impl Attached {
                 }
             })
         };
-        let result = work(&self.conn);
+        // DuckDB plans a nested query by recursion, on the stack it is called on.
+        let result = crate::sql_tree::on_deep_stack(|| work(&self.conn));
         // Dropping the sender wakes the watcher, which is joined so that no interrupt
         // can land on the statement after this one.
         drop(done);
@@ -1022,14 +1065,14 @@ pub(super) fn query_duckdb_many(
             }
         })
     };
-    let written = (|| -> duckdb::Result<i64> {
+    let written = crate::sql_tree::on_deep_stack(|| -> duckdb::Result<i64> {
         conn.execute_batch(&format!("COPY ({select}) TO {file} (FORMAT parquet)"))?;
         conn.query_row(
             &format!("SELECT count(*) FROM read_parquet({file})"),
             [],
             |r| r.get::<_, i64>(0),
         )
-    })();
+    });
     drop(done);
     let _ = watcher.join();
 

@@ -695,7 +695,7 @@ impl ConnectionSession {
         resolver: &crate::secrets::SecretResolver,
         engine_version: Option<&semver::Version>,
     ) -> Self {
-        let names = if manifest.has_sql_to_run() {
+        let names = if manifest.has_sql_to_run() || manifest.has_connection_operators() {
             crate::connection::all_connection_names(manifest)
         } else {
             std::collections::BTreeSet::new()
@@ -771,6 +771,13 @@ impl ConnectionSession {
         // A block is walked too: its condition is SQL the engine runs, as a wait's query
         // is, and each connects to the databases it names.
         for step in manifest.in_run_order() {
+            // An operator that reaches a connection needs that one attached, and its
+            // credentials checked before the first step.
+            if let Some(uses) = crate::operator::step_connection(step) {
+                let needs = operator_needs(manifest, &uses, &self.names, &defs);
+                steps.insert(step.name.clone(), needs);
+                continue;
+            }
             let list = step
                 .for_each
                 .as_ref()
@@ -977,6 +984,56 @@ impl ConnectionSession {
                 crate::connection::needed(sql_text, Some(&parsed), names, defs)
             },
         )
+    }
+
+    /// What attaches the one connection an operator step named, and what to scrub from
+    /// what DuckDB says of it: the step's own prelude, vetted as a SQL step's is.
+    fn for_operator(
+        &mut self,
+        manifest: &Manifest,
+        uses: &crate::operator::ConnectionUse<'_>,
+        engine: &dyn Engine,
+        extensions: &mut ExtensionRecheck,
+    ) -> Result<OperatorPreludes> {
+        use crate::connection::{PreludeMode, PreludeOptions, prelude_for};
+        let needs = operator_needs(manifest, uses, &self.names, &self.definitions);
+        let mut own = crate::connection::Needs::none();
+        own.insert(uses.name);
+        // The other connections the step's table is made from: read, never written.
+        // The other connections the step's table is made from: read, never written.
+        let mut others = crate::connection::Needs::none();
+        for name in manifest.connections.keys() {
+            if needs.includes(name) && !name.eq_ignore_ascii_case(uses.name) {
+                others.insert(name);
+            }
+        }
+        let statically_linked = extensions.statically_linked(engine).clone();
+        let mut build = |needs: &crate::connection::Needs, force_read_only: bool| {
+            let prelude = prelude_for(
+                manifest,
+                needs,
+                &self.dir,
+                &self.lookup,
+                &PreludeOptions {
+                    mode: PreludeMode::Strict,
+                    force_read_only,
+                    include_install: true,
+                    statically_linked: statically_linked.clone(),
+                    installed_extensions: None,
+                },
+            )?;
+            self.check_extensions(manifest, &prelude, engine, extensions)?;
+            Ok::<_, Error>(prelude)
+        };
+        let prelude = build(&own, false)?;
+        let sources = build(&others, true)?;
+        let mut scrub = connection_scrub_list(manifest, &self.lookup, &prelude);
+        scrub.extend(connection_scrub_list(manifest, &self.lookup, &sources));
+        Ok(OperatorPreludes {
+            prelude,
+            sources,
+            scrub,
+        })
     }
 
     fn for_sql(
@@ -1888,8 +1945,10 @@ pub(crate) fn run_with_request(
     // Validate SQL hook path containment before any SQL file is read, tokenised, or run.
     crate::asset::validate_hook_sql_paths(&manifest, dir)?;
 
-    // If there are SQL steps, verify the engine is available and check its version.
-    if manifest.has_sql_steps() {
+    // If there are SQL steps, verify the engine is available and check its version. A
+    // step whose operator reaches a connection needs it too: the engine is asked which
+    // extensions it holds.
+    if manifest.has_sql_steps() || manifest.has_connection_operators() {
         let info = engine.preflight()?;
         engine_version = info.version.clone();
         let allow_untested = crate::engine::untested_engine_allowed();
@@ -3514,6 +3573,75 @@ fn stage_inputs_inner(
         }
     }
     Ok(())
+}
+
+/// What attaches an operator step's connections, and what to scrub from what DuckDB
+/// says of them.
+struct OperatorPreludes {
+    /// Attaches the connection the step names, and no other.
+    prelude: crate::connection::ConnectionPrelude,
+    /// Attaches, read-only, the other connections the table the step reads is made from.
+    sources: crate::connection::ConnectionPrelude,
+    scrub: Vec<String>,
+}
+
+/// The connections an operator step needs attached: the one it names, and any that the
+/// table or view it reads is itself made from, as a SQL step reading that view needs.
+fn operator_needs(
+    manifest: &Manifest,
+    uses: &crate::operator::ConnectionUse<'_>,
+    names: &std::collections::BTreeSet<String>,
+    defs: &crate::connection::Definitions,
+) -> crate::connection::Needs {
+    let mut needs = crate::connection::Needs::none();
+    needs.insert(uses.name);
+    if let Some(table) = uses.reads {
+        let sql = crate::operator::preview_table(table);
+        let catalog = crate::connection::connection_catalog(manifest);
+        let parsed = crate::introspect::read_sql_with_connections(&sql, "duckdb", None, &catalog);
+        // Where what the table is made from cannot be read, the step is given no
+        // source, as a plain table needs none: an unrelated connection's missing
+        // credential then neither stops the run before its first step nor the step.
+        let sources = crate::connection::needed(&sql, Some(&parsed), names, defs);
+        if sources != crate::connection::Needs::All {
+            needs.merge(sources);
+        }
+    }
+    needs
+}
+
+#[cfg(test)]
+mod operator_needs_tests {
+    use super::*;
+
+    /// What is checked before the first step is what the step is then given: the
+    /// connection it names, and no other where its table's sources cannot be read.
+    #[test]
+    fn an_unreadable_source_asks_for_the_destination_alone() {
+        let manifest = Manifest::from_yaml_str(
+            "name: shop\nconnections:\n  app_db:\n    type: duckdb\n    path: app.duckdb\n  \
+             other:\n    type: duckdb\n    path: other.duckdb\n",
+        )
+        .unwrap();
+        let names = ["app_db", "other"]
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        let uses = crate::operator::ConnectionUse {
+            name: "app_db",
+            writes: true,
+            reads: Some("region_summary"),
+        };
+        let needs = operator_needs(
+            &manifest,
+            &uses,
+            &names,
+            &crate::connection::Definitions::unknown(),
+        );
+        assert!(needs.includes("app_db"));
+        assert!(!needs.includes("other"));
+        assert_ne!(needs, crate::connection::Needs::All);
+    }
 }
 
 /// Whether `step` is a publishing operator (`Operator::publishes`).

@@ -280,13 +280,15 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 226] = [
+const MODULE_FILES: [&str; 229] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
     "author.rs",
     // Blocks of steps and waits: their types and the rules on what a block may hold.
     "block.rs",
+    // A folder held open while a file in it is replaced. Private to the crate.
+    "bound_dir.rs",
     "bridge.rs",
     "chart_check.rs",
     // Has Brightfield draw a chart or dashboard to a PNG. Private to the crate.
@@ -412,6 +414,9 @@ const MODULE_FILES: [&str; 226] = [
     // `convert_charset`, character-set transcoding over `encoding_rs`. Private to the
     // crate: it exports nothing.
     "operator/convert_charset.rs",
+    // `database_write`, a table written to a declared connection in one transaction.
+    // Private to the crate: it exports nothing.
+    "operator/database_write.rs",
     // `datapackage_describe`, over the `finetype` command. Private to the crate: it exports
     // nothing.
     "operator/datapackage_describe.rs",
@@ -652,6 +657,7 @@ const MODULE_FILES: [&str; 226] = [
     // Private to the crate.
     "skills.rs",
     "spec.rs",
+    "sql_tree.rs",
     "state.rs",
     // What a step an operator makes is given: `arc step describe`. Private to the
     // crate, and compiled only with the CLI.

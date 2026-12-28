@@ -40,6 +40,7 @@ mod asset;
 mod asset_kind;
 mod author;
 mod block;
+mod bound_dir;
 mod bridge;
 mod chart_check;
 mod chart_render;
@@ -92,6 +93,7 @@ mod secrets;
 mod sftp;
 mod shell;
 mod skills;
+mod sql_tree;
 mod state;
 #[cfg(feature = "cli")]
 mod step_describe;

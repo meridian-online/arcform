@@ -591,6 +591,19 @@ fn extensions_rewrite_sql_syncs_for_operations_and_preserves_for_arbitrary_sql()
         outputs: None,
     }];
     let edited_multi = "LOAD webbed;\nLOAD fts;\nCREATE OR REPLACE TABLE \"parsed\" AS\nSELECT 'd' AS fmt FROM orders;";
+    // A spec that cannot be written puts the model back as it was.
+    #[cfg(unix)]
+    {
+        let refused = super::rewriting::with_folder_closed(&dir, || {
+            rewrite_sql_with_catalogue(&dir, "parsed", edited_multi, &history, &multi_catalogue)
+                .is_err()
+        });
+        assert!(refused.unwrap_or(true));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("models/02_parsed.sql")).unwrap(),
+            format!("{user_script}\n")
+        );
+    }
     let r_multi =
         rewrite_sql_with_catalogue(&dir, "parsed", edited_multi, &history, &multi_catalogue)
             .unwrap();

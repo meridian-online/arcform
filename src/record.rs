@@ -402,7 +402,9 @@ fn spliced(
 /// instead), or when the provenance note spans lines;
 /// [`Error::SqlFileNotFound`] when the manifest cites a file that is not
 /// there; [`Error::HandAuthoredSql`] when the file lacks the marker — the
-/// ownership refusal, with the downstream-step remedy in its message.
+/// ownership refusal, with the downstream-step remedy in its message. A file
+/// outside `dir`, a spec, a version log or anything but a regular file is
+/// refused before it is read.
 pub fn amend_step_sql(dir: &Path, step_name: &str, sql: &str, provenance: &str) -> Result<PathBuf> {
     one_line(provenance)?;
 
@@ -423,11 +425,7 @@ pub fn amend_step_sql(dir: &Path, step_name: &str, sql: &str, provenance: &str) 
         });
     };
 
-    let sql_abs = dir.join(sql_rel);
-    let current = std::fs::read_to_string(&sql_abs).map_err(|_| Error::SqlFileNotFound {
-        step: step_name.to_string(),
-        path: sql_abs.clone(),
-    })?;
+    let (sql_abs, current) = read_step_sql_for_update(dir, step_name, sql_rel)?;
     if !sql_is_generated(&current) {
         return Err(Error::HandAuthoredSql {
             step: step_name.to_string(),
@@ -436,7 +434,7 @@ pub fn amend_step_sql(dir: &Path, step_name: &str, sql: &str, provenance: &str) 
     }
 
     checkpoint(dir);
-    write_atomic(&sql_abs, model_contents(provenance, sql).as_bytes())?;
+    crate::protocol_files::replace_file(dir, &sql_abs, model_contents(provenance, sql).as_bytes())?;
     Ok(PathBuf::from(sql_rel))
 }
 
@@ -2155,6 +2153,14 @@ fn read_as_operation_until(
     catalogue: &[Operation],
     stopped: &dyn Fn() -> bool,
 ) -> Result<Option<(&'static str, Reading)>> {
+    crate::sql_tree::on_deep_stack(|| read_on_deep_stack(sql, catalogue, stopped))
+}
+
+fn read_on_deep_stack(
+    sql: &str,
+    catalogue: &[Operation],
+    stopped: &dyn Fn() -> bool,
+) -> Result<Option<(&'static str, Reading)>> {
     let ended = || refused("the reading of the statement was stopped".to_string());
     if stopped() {
         return Err(ended());
@@ -2227,11 +2233,10 @@ impl<'a> Statement<'a> {
         };
         let con = crate::scratch_duckdb::open_in_memory()
             .map_err(|e| refused_by(format!("opened no in-memory database ({e})")))?;
-        let Some(tree) = tree(&con, text) else {
-            return Err(refused_by(
-                "gave no tree from `json_serialize_sql`".to_string(),
-            ));
-        };
+        let json = tree_json(&con, text)
+            .map_err(|e| refused_by(format!("gave no tree from `json_serialize_sql` ({e})")))?;
+        let tree = crate::sql_tree::parse(&json)
+            .map_err(|reason| refused(format!("arc cannot read the statement: {reason}")))?;
         Ok(Statement {
             text: text.to_string(),
             shape: unlocated(&tree),
@@ -2258,20 +2263,23 @@ pub(crate) fn duckdb_sql_tree(text: &str) -> Option<serde_json::Value> {
 }
 
 /// DuckDB's tree of `text`, from `json_serialize_sql` on `con`, or `None` when
-/// the query fails or answers something other than JSON. The function takes a
-/// `VARCHAR` and refuses a parameter of no type, and answers DuckDB's `JSON`
-/// type, so each side is cast.
+/// the query fails or answers something [`crate::sql_tree::parse`] refuses.
 fn tree(con: &duckdb::Connection, text: &str) -> Option<serde_json::Value> {
+    crate::sql_tree::parse(&tree_json(con, text).ok()?).ok()
+}
+
+/// The JSON of [`tree`], as DuckDB wrote it. The function takes a `VARCHAR` and
+/// refuses a parameter of no type, and answers DuckDB's `JSON` type, so each side
+/// is cast.
+fn tree_json(con: &duckdb::Connection, text: &str) -> duckdb::Result<String> {
     let query = "SELECT json_serialize_sql(?::VARCHAR)::VARCHAR";
-    con.query_row(query, [text], |row| row.get::<_, String>(0))
-        .ok()
-        .and_then(|tree| serde_json::from_str(&tree).ok())
+    con.query_row(query, [text], |row| row.get(0))
 }
 
 /// `tree` with each `query_location` and `query_location_length` key left out, at
 /// every depth: DuckDB 2.0 gives a node the length of its text as well as where it
 /// starts, and `"order"` is longer than `order`, or `*` than nothing.
-fn unlocated(tree: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn unlocated(tree: &serde_json::Value) -> serde_json::Value {
     match tree {
         serde_json::Value::Object(node) => node
             .iter()
@@ -2783,6 +2791,19 @@ impl Operation {
         arguments: &serde_json::Map<String, serde_json::Value>,
         mode: database_ops::ManifestMode<'_>,
     ) -> Result<BuiltModel> {
+        crate::sql_tree::on_deep_stack(|| {
+            self.model_on_deep_stack(on, reads, name, arguments, mode)
+        })
+    }
+
+    fn model_on_deep_stack(
+        &self,
+        on: Option<&str>,
+        reads: &serde_json::Map<String, serde_json::Value>,
+        name: &str,
+        arguments: &serde_json::Map<String, serde_json::Value>,
+        mode: database_ops::ManifestMode<'_>,
+    ) -> Result<BuiltModel> {
         self.admit_with_mode(arguments, name, mode)?;
         let reads = self.admit_reads(on, reads)?;
         if let Some(reads_checks) = self.reads_checks {
@@ -3161,7 +3182,7 @@ fn read_step_sql_for_update(
     step_name: &str,
     sql_rel: &str,
 ) -> Result<(PathBuf, String)> {
-    use crate::protocol_files::{resolves_inside_for_replace, stays_inside_by_name};
+    use crate::protocol_files::{ReplaceFault, replace_fault, stays_inside_by_name};
 
     let outside = || {
         refused(format!(
@@ -3174,14 +3195,15 @@ fn read_step_sql_for_update(
         return Err(outside());
     }
     let sql_abs = dir.join(sql_rel);
-    if !resolves_inside_for_replace(dir, &sql_abs)? {
-        return Err(outside());
-    }
-    if let Some(own) = protected_destination(dir, &sql_abs) {
-        return Err(refused(format!(
-            "step `{step_name}` cites {sql_rel}, which is a Protocol's {own}; arc does not \
-             write SQL over a spec or a version log"
-        )));
+    match replace_fault(dir, &sql_abs) {
+        None => {}
+        Some(ReplaceFault::Outside) => return Err(outside()),
+        Some(ReplaceFault::Protected(own)) => {
+            return Err(refused(format!(
+                "step `{step_name}` cites {sql_rel}, which is a Protocol's {own}; arc does not \
+                 write SQL over a spec or a version log"
+            )));
+        }
     }
     if std::fs::metadata(&sql_abs).is_ok_and(|m| !m.is_file()) {
         return Err(refused(format!(
@@ -3525,13 +3547,13 @@ fn update_operation_with_catalogue(
     let sql_changed = built.contents != current;
     let manifest_changed = !manifest_edits.is_empty();
     if sql_changed {
-        replace_file_with_history(&sql_abs, &built.contents, history)?;
+        replace_file_with_history(dir, &sql_abs, &built.contents, history)?;
     }
     if manifest_changed
         && let Err(e) = crate::history::edit_spec_with_history(dir, &manifest_edits, history)
     {
         if sql_changed
-            && let Err(restore_err) = replace_file_with_history(&sql_abs, &current, history)
+            && let Err(restore_err) = replace_file_with_history(dir, &sql_abs, &current, history)
         {
             return Err(Error::Io(std::io::Error::other(format!(
                 "{e}; rollback of {} also failed: {restore_err}",
@@ -4244,7 +4266,7 @@ fn rewrite_sql_with_catalogue(
     catalogue: &[Operation],
 ) -> Result<SqlRewritten> {
     use crate::protocol_files::{
-        replace_file_with_history, resolves_inside_for_replace, stays_inside_by_name,
+        ReplaceFault, replace_fault, replace_file, replace_file_with_history, stays_inside_by_name,
     };
 
     let manifest = Manifest::load(dir)?;
@@ -4284,14 +4306,15 @@ fn rewrite_sql_with_catalogue(
         return Err(outside());
     }
     let sql_abs = dir.join(sql_rel);
-    if !resolves_inside_for_replace(dir, &sql_abs)? {
-        return Err(outside());
-    }
-    if let Some(own) = protected_destination(dir, &sql_abs) {
-        return Err(refused(format!(
-            "step `{step_name}` cites {sql_rel}, which is a Protocol's {own}; arc does not \
-             write SQL over a spec or a version log"
-        )));
+    match replace_fault(dir, &sql_abs) {
+        None => {}
+        Some(ReplaceFault::Outside) => return Err(outside()),
+        Some(ReplaceFault::Protected(own)) => {
+            return Err(refused(format!(
+                "step `{step_name}` cites {sql_rel}, which is a Protocol's {own}; arc does not \
+                 write SQL over a spec or a version log"
+            )));
+        }
     }
     // Only a regular file is read: a FIFO or a device could block the read forever.
     if std::fs::metadata(&sql_abs).is_ok_and(|m| !m.is_file()) {
@@ -4330,7 +4353,7 @@ fn rewrite_sql_with_catalogue(
                 "step `{step_name}` is a {what}: {why}, so arc does not write it"
             )));
         }
-        replace_file_with_history(&sql_abs, sql, history)?;
+        replace_file_with_history(dir, &sql_abs, sql, history)?;
         return Ok(SqlRewritten {
             model: PathBuf::from(sql_rel),
             operation: None,
@@ -4382,7 +4405,7 @@ fn rewrite_sql_with_catalogue(
     };
 
     if sql_changed {
-        replace_file_with_history(&sql_abs, &contents, history)?;
+        replace_file_with_history(dir, &sql_abs, &contents, history)?;
     }
     let extensions_changed = !manifest_edits.is_empty();
     if extensions_changed
@@ -4391,7 +4414,7 @@ fn rewrite_sql_with_catalogue(
         // Restore the SQL file if the manifest write failed so the step's
         // model and `step.extensions` stay consistent.
         if sql_changed {
-            let _ = write_atomic(&sql_abs, current.as_bytes());
+            let _ = replace_file(dir, &sql_abs, current.as_bytes());
         }
         return Err(e);
     }
@@ -4400,38 +4423,6 @@ fn rewrite_sql_with_catalogue(
         operation,
         changed: sql_changed || extensions_changed,
         query_kind,
-    })
-}
-
-/// The name of the spec or version log `path` would write over, if any: by the
-/// name the step cites, by the name it resolves to, or by being the same file as
-/// the spec or a version log of `dir` or of the Protocol nearest `path` (which may
-/// be one nested in `dir`), under any name.
-fn protected_destination(dir: &Path, path: &Path) -> Option<&'static str> {
-    const PROTECTED: [&str; 3] = [
-        MANIFEST_FILENAME,
-        crate::history::VERSIONS_FILENAME,
-        crate::history::OLD_VERSIONS_FILENAME,
-    ];
-    let named = |p: &Path| {
-        let name = p.file_name()?.to_str()?;
-        PROTECTED.into_iter().find(|own| *own == name)
-    };
-    if let Some(own) = named(path) {
-        return Some(own);
-    }
-    let file = std::fs::canonicalize(path).ok()?;
-    if let Some(own) = named(&file) {
-        return Some(own);
-    }
-    let mut folders = vec![dir.to_path_buf()];
-    if let Some(place) = crate::history::version_place(path) {
-        folders.push(place.folder);
-    }
-    folders.iter().find_map(|folder| {
-        PROTECTED
-            .into_iter()
-            .find(|own| std::fs::canonicalize(folder.join(own)).is_ok_and(|kept| kept == file))
     })
 }
 

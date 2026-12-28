@@ -63,6 +63,7 @@ mod mcp_protocol_create;
 mod mcp_stdout;
 mod mcp_step_describe;
 mod model_operations;
+mod nested_statements;
 mod operation_catalogue;
 mod operation_model;
 mod operation_read;

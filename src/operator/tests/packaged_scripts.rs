@@ -229,6 +229,140 @@ fn ydf_refuses_a_write_a_symbolic_link_carries_outside_the_protocol() {
     assert!(argv.ends_with(&["--model".to_string(), "proto/new/m".to_string()]));
 }
 
+/// A script renames its file over the path it is given, so a path the spec links to
+/// is refused by every operator that runs one, before a folder is made or `uv` starts.
+#[cfg(unix)]
+#[test]
+fn a_packaged_script_does_not_write_over_a_file_the_spec_links_to() {
+    let protocol = tempfile::tempdir().unwrap();
+    std::fs::write(protocol.path().join("spec.parquet"), "name: p\n").unwrap();
+    std::os::unix::fs::symlink("spec.parquet", protocol.path().join("arcform.yaml")).unwrap();
+    for (key, path) in [("out", "spec.parquet"), ("predictions", "arcform.yaml")] {
+        let files = [("out", "new/out.parquet"), (key, path)];
+        let err = refuse_file_writes_outside("surprise", &files, protocol.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("`{key}: {path}` is a Protocol's arcform.yaml")),
+            "{err}"
+        );
+    }
+    assert!(!protocol.path().join("new").exists());
+}
+
+/// A saved model is a folder, and one made where a spec or a version log goes, or where
+/// one links to, would stand in the way of it.
+#[cfg(unix)]
+#[test]
+fn ydf_saves_no_model_where_a_spec_or_a_version_log_goes() {
+    let protocol = tempfile::tempdir().unwrap();
+    std::fs::write(protocol.path().join("arcform.yaml"), "name: p\n").unwrap();
+    std::fs::create_dir(protocol.path().join("child")).unwrap();
+    let spec = protocol.path().join("child/arcform.yaml");
+    std::os::unix::fs::symlink("../saved", &spec).unwrap();
+    for (model, own) in [
+        ("arcform.yaml", "arcform.yaml"),
+        ("protocol-versions.jsonl", "protocol-versions.jsonl"),
+        ("saved", "arcform.yaml"),
+    ] {
+        let with = format!("train: t.parquet\nlabel: kind\nout: new/out.parquet\nmodel: {model}");
+        let cfg = YdfConfig::parse(&serde_yaml::from_str(&with).unwrap()).unwrap();
+        let err = ydf_refuse_writes_outside(&cfg, protocol.path())
+            .expect_err(model)
+            .to_string();
+        let says = format!("ydf: `model: {model}` is a Protocol's {own}");
+        assert!(err.contains(&says), "{err}");
+    }
+}
+
+/// The operators that may write outside the folder still leave the spec alone, and
+/// refuse before a folder is made or `uv` starts.
+#[test]
+fn no_packaged_script_writes_over_the_spec() {
+    let protocol = tempfile::tempdir().unwrap();
+    let spec = protocol.path().join("arcform.yaml");
+    std::fs::write(&spec, "name: p\n").unwrap();
+    let env = HashMap::new();
+    let ctx = test_ctx(protocol.path(), &env);
+    for (op, key, with) in [
+        (
+            "splink",
+            "out",
+            "inputs: [{role: a, path: a.parquet}]\nmodel: m.json\nout: arcform.yaml",
+        ),
+        (
+            "ydf_apply",
+            "out",
+            "model: m\nscore: t.parquet\nout: arcform.yaml",
+        ),
+        (
+            "hmmlearn",
+            "parameters",
+            "input: t.parquet\norder_by: t\nvalues: [v]\nstates: 2\nout: new/o.parquet\nparameters: arcform.yaml",
+        ),
+        (
+            "umap_project",
+            "out",
+            "input: t.parquet\ncolumns: [a, b]\nout: arcform.yaml",
+        ),
+        (
+            "umap_project",
+            "fit",
+            "input: t.parquet\ncolumns: [a, b]\nout: new/o.parquet\nfit: ./arcform.yaml",
+        ),
+        (
+            "dlt",
+            "out",
+            "source: {client: {base_url: 'https://api.example.org/'}, resources: [items]}\nout: arcform.yaml",
+        ),
+    ] {
+        let with: Value = serde_yaml::from_str(with).unwrap();
+        let err = resolve(op).unwrap().run(&with, &ctx).unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains(&format!("{op}: `{key}: ")), "{err}");
+        assert!(err.contains("is a Protocol's arcform.yaml"), "{err}");
+        assert_eq!(std::fs::read_to_string(&spec).unwrap(), "name: p\n");
+        assert_eq!(std::fs::read_dir(protocol.path()).unwrap().count(), 1);
+    }
+    let away = [("out", "../elsewhere.parquet")];
+    refuse_protected_writes("splink", &away, protocol.path()).unwrap();
+}
+
+/// A spec may be kept behind a link that leads outside the folder, or in a nested
+/// Protocol a path reaches by stepping back out of a linked folder.
+#[cfg(unix)]
+#[test]
+fn a_packaged_script_does_not_write_over_a_spec_reached_through_a_link() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("p");
+    let shared = root.path().join("shared");
+    std::fs::create_dir_all(dir.join("nested/child")).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("spec.yaml"), "name: p\n").unwrap();
+    symlink("../shared/spec.yaml", dir.join("arcform.yaml")).unwrap();
+    symlink("../shared", dir.join("linked")).unwrap();
+    std::fs::write(dir.join("nested/target.parquet"), "name: n\n").unwrap();
+    symlink("target.parquet", dir.join("nested/arcform.yaml")).unwrap();
+    symlink("nested/child", dir.join("sub")).unwrap();
+    for path in [
+        "arcform.yaml",
+        "../shared/spec.yaml",
+        "linked/spec.yaml",
+        "linked/arcform.yaml",
+        "sub/../target.parquet",
+    ] {
+        let err = refuse_protected_writes("splink", &[("out", path)], &dir)
+            .expect_err(path)
+            .to_string();
+        assert!(err.contains("is a Protocol's arcform.yaml"), "{err}");
+    }
+    for path in ["linked/other.parquet", "target.parquet"] {
+        refuse_protected_writes("splink", &[("out", path)], &dir).expect(path);
+    }
+}
+
 #[test]
 fn ydf_resolves_by_semver() {
     assert!(resolve("ydf").is_ok());
@@ -585,6 +719,7 @@ fn dlt_refusal(yaml: &str) -> String {
         strip_env: no_strip_env(),
         scrubber: no_scrubber(),
         parent_inputs: no_parent_inputs(),
+        connection: None,
     };
     match Dlt.run(&with, &ctx) {
         Err(Error::ManifestValidation(m)) => assert_eq!(m, at_load),

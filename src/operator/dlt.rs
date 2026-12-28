@@ -24,7 +24,7 @@ use serde_yaml::Value;
 use crate::engine::StepOutput;
 use crate::error::{Answer, Error, Result};
 
-use super::packaged_script::{materialize_frozen_script_as, uv_run_args};
+use super::packaged_script::{materialize_frozen_script_as, refuse_protected_writes, uv_run_args};
 use super::process::{OutputMode, run_process};
 use super::{OpAssets, OpContext, Operator, source_answered};
 
@@ -477,6 +477,7 @@ impl Operator for Dlt {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = DltConfig::parse(with)?;
         cfg.validate_source()?;
+        refuse_protected_writes("dlt", &[("out", &cfg.out)], ctx.dir)?;
         let (_answer_dir, auth_file) = if let Some(ref auth) = cfg.auth {
             let bytes = auth.resolved_json(ctx)?;
             let dir = crate::engine::AnswerDir::new().ok_or_else(|| Error::StepExecution {

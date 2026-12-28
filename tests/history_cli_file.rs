@@ -515,25 +515,36 @@ fn what_a_history_does_not_hold_is_refused() {
     assert_eq!(fs::read(&fx.a).unwrap(), a_before);
 }
 
-// The human listing refuses a file outside the Protocol, by relative and by
-// absolute path, naming the Protocol folder rather than failing some other way.
+// Each verb refuses a file outside the Protocol, by relative and by absolute path,
+// naming the file and the Protocol folder rather than failing some other way.
 #[test]
-fn the_human_listing_refuses_a_file_outside_the_protocol() {
+fn every_verb_refuses_a_file_outside_the_protocol() {
     let fx = setup();
     let outside = fx.root.join("x.yaml");
     fs::write(&outside, "kept\n").unwrap();
     let absolute = outside.display().to_string();
+    let id = fx.a_ids[0].as_str();
     for file in ["../x.yaml", absolute.as_str()] {
-        let out = fx.arc_in(&fx.dir, &["history", "list", "--file", file]);
-        assert_ne!(out.status.code(), Some(0), "{file} was not refused");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("outside the Protocol folder"),
-            "{file}: {stderr}"
-        );
-        assert!(!stderr.contains("invalid manifest"), "{file}: {stderr}");
-        assert!(out.stdout.is_empty(), "{file} printed a listing");
+        for args in [
+            &["history", "list", "--file", file][..],
+            &["history", "show", id, "--file", file],
+            &["history", "restore", id, "--file", file],
+        ] {
+            let out = fx.arc_in(&fx.dir, args);
+            assert_ne!(out.status.code(), Some(0), "arc {args:?} was not refused");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(&format!("--file {file} is outside the Protocol folder")),
+                "arc {args:?}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("invalid manifest"),
+                "arc {args:?}: {stderr}"
+            );
+            assert!(out.stdout.is_empty(), "arc {args:?} printed something");
+        }
     }
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "kept\n");
 }
 
 // A show whose text cannot be written fails rather than exiting as though it

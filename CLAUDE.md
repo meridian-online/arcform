@@ -47,6 +47,8 @@ Reviews of this repository fail on the same few defects again and again. Get the
 
 **Before changing blocks of steps (`for_each`, `only_if`, a block's `retry`), `wait:` steps, how a list's steps are checked before its items are known, or which steps a reader of the manifest sees:** Read the "Blocks of steps and waits" section of `docs/ARCHITECTURE.md`.
 
+**Before changing `database_write@1`, how an operator is handed a connection (`Operator::connection`, `OpConnection`), or the record of a table a step made in another database:** Read the "`database_write@1`" section of `docs/ARCHITECTURE.md`.
+
 **Before changing manifest `secrets:`, secret resolution, DuckDB secret preludes, `SecretScrubber`, or operator authentication:** Read the "Local secrets management" section of `docs/ARCHITECTURE.md`.
 
 **Before changing targets, retries, or what a run records for a scheduler:** Read `docs/PRODUCTION.md`.

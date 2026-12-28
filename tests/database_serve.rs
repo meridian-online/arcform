@@ -389,6 +389,42 @@ fn a_duckdb_query_joins_the_database_to_the_protocols_tables() {
     assert!(serve.wait_exit().success());
 }
 
+/// 900 subtractions are some 2,700 levels of JSON: past the 128 `serde_json` reads by
+/// default, at which the gate refused a query, and the 256 DuckDB writes back.
+#[test]
+fn a_deeply_nested_query_is_answered_and_the_session_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    make_duckdb_shop(dir.path(), "shop.duckdb");
+    let mut serve = ServeChild::spawn(dir.path());
+    serve.send(&json!({
+        "connections": { "shop_db": { "type": "duckdb", "path": "shop.duckdb" } }
+    }));
+    assert_eq!(serve.recv(), json!({ "ready": true }));
+
+    let sql = format!("SELECT 1000{} AS n", " - 1".repeat(900));
+    for (id, place) in [(1, "duckdb"), (2, "database")] {
+        serve.send(&json!({
+            "id": id,
+            "do": "query",
+            "in": place,
+            "sql": sql,
+            "into": dir.path().join(place).to_str().unwrap()
+        }));
+        let reply = serve.recv();
+        assert_eq!(reply["id"], id, "{reply:#}");
+        assert!(reply.get("ok").is_some(), "in {place}: {reply:#}");
+        let parquet = reply["ok"]["files"][0]["path"].as_str().unwrap();
+        assert_eq!(
+            run_duckdb(
+                dir.path(),
+                &format!("SELECT n FROM read_parquet('{parquet}')")
+            ),
+            "100"
+        );
+    }
+    assert!(serve.wait_exit().success());
+}
+
 #[test]
 fn closing_stdin_ends_the_process() {
     let dir = tempfile::tempdir().unwrap();

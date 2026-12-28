@@ -652,6 +652,60 @@ impl StepRun<'_> {
                                 )
                             };
                         let op_env = step_env_owned.as_ref().unwrap_or(&progress.env_map);
+                        // The connection the operator named, attached for this step
+                        // alone, with what arc remembers the step to have made there.
+                        let connection = match op.connection(&with) {
+                            Some(uses) => {
+                                let Some(declared) = self.manifest.connections.get(uses.name)
+                                else {
+                                    return Err(Error::ManifestValidation(format!(
+                                        "step '{}': connection '{}' is not declared under \
+                                         connections:",
+                                        step.name, uses.name
+                                    )));
+                                };
+                                // A file the step writes is not one of the Protocol's
+                                // inputs, by whatever links its path reaches it.
+                                if uses.writes
+                                    && let Some(path) = declared.path.as_deref()
+                                    && declared.r#type.is_local_file(Some(path))
+                                {
+                                    let file = operator::canonical_path(&self.dir.join(path));
+                                    for (input, spec) in &self.manifest.inputs {
+                                        let theirs =
+                                            operator::canonical_path(&self.dir.join(&spec.path));
+                                        if file.starts_with(&theirs)
+                                            || operator::same_file_within(&file, &theirs)
+                                        {
+                                            return Err(Error::ManifestValidation(format!(
+                                                "step '{}': connection '{}' writes to \
+                                                 '{path}', which is the declared input \
+                                                 inputs.{input} ('{}') (an input comes from \
+                                                 outside the Protocol)",
+                                                step.name, uses.name, spec.path
+                                            )));
+                                        }
+                                    }
+                                }
+                                let attaches = self.session.for_operator(
+                                    self.manifest,
+                                    &uses,
+                                    self.engine,
+                                    self.extensions,
+                                )?;
+                                Some(operator::OpConnection {
+                                    name: uses.name.to_string(),
+                                    connection: declared.clone(),
+                                    prelude: attaches.prelude,
+                                    sources: attaches.sources,
+                                    made: self.state.made_table(&step.name)?,
+                                    made_now: std::sync::Mutex::new(None),
+                                    env: self.session.lookup.clone(),
+                                    scrub: attaches.scrub,
+                                })
+                            }
+                            None => None,
+                        };
                         // The dotenv variables ride separately, for an operator
                         // that asks for a credential by name; `env` is the run's
                         // own (plus declared `step.secrets` for a carried script), and
@@ -678,8 +732,35 @@ impl StepRun<'_> {
                             strip_env: self.all_declared_secret_vars,
                             scrubber: self.scrubber,
                             parent_inputs: &self.manifest.inputs,
+                            connection,
                         };
-                        op.run(&with, &ctx)
+                        let ran = op.run(&with, &ctx);
+                        // A table the step made is remembered once its write has
+                        // committed, whether or not the step then went on to fail: the
+                        // table is there either way.
+                        let made = ctx.connection.as_ref().and_then(|handed| {
+                            handed
+                                .made_now
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take()
+                        });
+                        match made {
+                            Some(made) => {
+                                let recorded = self.state.record_made_table(&step.name, &made);
+                                match (ran, recorded) {
+                                    (Ok(output), Ok(())) => Ok(output),
+                                    (Err(e), _) => Err(e),
+                                    (Ok(_), Err(e)) => Err(Error::StateBackend(format!(
+                                        "step '{}' wrote {}, but arc could not record that \
+                                         it made that table, so its next run will refuse \
+                                         it unless the step says existing: true: {e}",
+                                        step.name, made.table
+                                    ))),
+                                }
+                            }
+                            None => ran,
+                        }
                     })
             } else if let Some(ref command) = step.command {
                 let step_env =

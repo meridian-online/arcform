@@ -116,7 +116,8 @@ pub(super) fn refuse_unsafe_writes(op: &str, reads: &[&String], writes: &[&Strin
 /// Refuse a file (as `(key, path)`) that resolves outside the Protocol's folder on
 /// disk, before anything is created: a symbolic link inside the folder could carry a
 /// write out of it, which [`refuse_unsafe_writes`] cannot see. A dangling link at the
-/// path itself is allowed, since each script renames its file over the link.
+/// path itself is allowed, since each script renames its file over the link. A spec or
+/// a version log, or a file one links to, is refused too.
 pub(super) fn refuse_file_writes_outside(
     op: &str,
     files: &[(&str, &str)],
@@ -126,6 +127,23 @@ pub(super) fn refuse_file_writes_outside(
         let at = dir.join(crate::manifest::normalize_declared_path(path));
         if !crate::protocol_files::resolves_inside_for_replace(dir, &at)? {
             return Err(write_resolves_outside(op, key, path));
+        }
+    }
+    refuse_protected_writes(op, files, dir)
+}
+
+/// Refuse a file (as `(key, path)`) that is a spec or a version log of the Protocol or
+/// of one nested in it, or that one links to, before anything is created. Any other path
+/// outside the Protocol's folder passes: an operator that keeps its writes inside asks
+/// [`refuse_file_writes_outside`]. The path is joined as it was given, as the script gets
+/// it, since a `..` after a linked folder leads out of where the link does.
+pub(super) fn refuse_protected_writes(op: &str, files: &[(&str, &str)], dir: &Path) -> Result<()> {
+    for (key, path) in files {
+        if let Some(own) = crate::protocol_files::protected_destination(dir, &dir.join(path)) {
+            return Err(Error::ManifestValidation(format!(
+                "{op}: `{key}: {path}` is a Protocol's {own}, and the step does not write over \
+                 a spec or a version log"
+            )));
         }
     }
     Ok(())

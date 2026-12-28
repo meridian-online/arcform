@@ -2318,6 +2318,14 @@ impl Manifest {
         .any(|h| h.as_ref().is_some_and(|s| s.sql_file().is_some()));
         self.leaves().iter().any(|s| s.sql_file().is_some()) || hook_has_sql
     }
+
+    /// Whether any step is an operator that reaches a declared connection, so the run
+    /// attaches connections though it may hold no SQL step.
+    pub(crate) fn has_connection_operators(&self) -> bool {
+        self.leaves()
+            .iter()
+            .any(|s| crate::operator::step_connection(s).is_some())
+    }
 }
 
 /// Shared refusal wording for an invalid pack slug, used by both manifest validation
