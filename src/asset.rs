@@ -155,6 +155,7 @@ impl StepAssets {
 pub(crate) struct BuiltAssetGraph {
     pub(crate) graph: AssetGraph,
     pub(crate) sql_steps: BTreeMap<String, introspect::StepSql>,
+    pub(crate) condition_sqls: BTreeMap<String, introspect::StepSql>,
 }
 
 /// Read one step's SQL file, `sql`, the way the step runs.
@@ -262,7 +263,7 @@ fn read_inline_query(
     connections: &ConnectionCatalog,
     graph: &mut AssetGraph,
     step_assets: &mut StepAssets,
-) {
+) -> introspect::StepSql {
     let reading = if engine_is_runnable(&manifest.engine) {
         introspect::read_sql_with_connections(query, "duckdb", duckdb, connections)
     } else {
@@ -294,6 +295,7 @@ fn read_inline_query(
             kind,
         );
     }
+    reading
 }
 
 /// The tables a query on connection `alias` names there, without the alias: the remote
@@ -449,6 +451,7 @@ impl AssetGraph {
             passthrough_refusals: Vec::new(),
         };
         let mut sql_steps = BTreeMap::new();
+        let mut condition_sqls = BTreeMap::new();
         let connections = connection_catalog(manifest);
 
         // Map declared top-level `inputs:` paths (normalised and lowercased) to their
@@ -496,16 +499,18 @@ impl AssetGraph {
                     // connection is that connection's and not a table of the Protocol's.
                     if let Some(table) = &list.table {
                         match crate::block::list_table_query(table) {
-                            Some(query) => read_inline_query(
-                                manifest,
-                                written,
-                                "for_each",
-                                &query,
-                                duckdb,
-                                &connections,
-                                &mut graph,
-                                &mut step_assets,
-                            ),
+                            Some(query) => {
+                                read_inline_query(
+                                    manifest,
+                                    written,
+                                    "for_each",
+                                    &query,
+                                    duckdb,
+                                    &connections,
+                                    &mut graph,
+                                    &mut step_assets,
+                                );
+                            }
                             None => StepAssets::record(
                                 &mut step_assets.reads,
                                 &mut step_assets.declared_case,
@@ -530,7 +535,7 @@ impl AssetGraph {
                     );
                 }
                 if let Some(query) = &written.only_if {
-                    read_inline_query(
+                    let reading = read_inline_query(
                         manifest,
                         written,
                         "only_if",
@@ -540,6 +545,7 @@ impl AssetGraph {
                         &mut graph,
                         &mut step_assets,
                     );
+                    condition_sqls.insert(written.name.clone(), reading);
                 }
                 graph.steps.insert(written.name.clone(), step_assets);
                 continue;
@@ -911,7 +917,11 @@ impl AssetGraph {
             }
         }
 
-        BuiltAssetGraph { graph, sql_steps }
+        BuiltAssetGraph {
+            graph,
+            sql_steps,
+            condition_sqls,
+        }
     }
 
     /// Refuse a step whose query runs on a connection and names, unqualified, a table an

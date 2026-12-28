@@ -217,17 +217,66 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
     let in_order = manifest.in_run_order();
     let leaves = manifest.leaves();
     for step in in_order.iter().copied() {
-        // A block's list and its condition are read when the run reaches the block, so
-        // before then nothing says whether its steps would run: a run starts the block,
-        // and a question asked without running leaves it and its steps undecided. A wait
-        // asks on each run.
-        if step.is_block() || step.wait.is_some() || manifest.block_of(&step.name).is_some() {
+        // A block's list and its condition are read when the run reaches the block.
+        // Without an environment (`would_run`), a block and its steps stay undecided;
+        // a wait asks on each run.
+        if step.is_block() || step.wait.is_some() {
             if env.is_some() || step.wait.is_some() {
                 stale.insert(step.name.clone());
             } else {
                 undecided.insert(step.name.clone());
             }
             continue;
+        }
+        if let Some(block) = manifest.block_of(&step.name) {
+            if env.is_none() {
+                undecided.insert(step.name.clone());
+                continue;
+            }
+            if block.for_each.is_some() || block.retry.is_some() {
+                stale.insert(step.name.clone());
+                continue;
+            }
+            // A conditional block whose last answer wasn't yes runs all its steps when it
+            // next says yes, and a step inside one runs when another step that makes the
+            // same asset has run since it last did.
+            let last_was_yes = state.get_step_state(&block.name)?.is_some_and(|prior| {
+                prior.status == StepStatus::Success
+                    && prior.sql_hash == super::block_run::CONDITION_YES
+            });
+            if !last_was_yes {
+                stale.insert(step.name.clone());
+                continue;
+            }
+            let my_last_run = state
+                .get_step_state(&step.name)?
+                .map(|prior| prior.last_run_at);
+            let mut overwritten_since = false;
+            if let Some(sa) = asset_graph.steps.get(&step.name) {
+                'check_overwritten: for asset in &sa.produces {
+                    for other in &leaves {
+                        if other.name == step.name {
+                            continue;
+                        }
+                        if asset_graph
+                            .steps
+                            .get(&other.name)
+                            .is_some_and(|other_sa| other_sa.produces.contains(asset))
+                            && let Some(other_state) = state.get_step_state(&other.name)?
+                            && my_last_run
+                                .as_deref()
+                                .is_none_or(|mine| other_state.last_run_at.as_str() > mine)
+                        {
+                            overwritten_since = true;
+                            break 'check_overwritten;
+                        }
+                    }
+                }
+            }
+            if overwritten_since {
+                stale.insert(step.name.clone());
+                continue;
+            }
         }
         // A `command:` step with no `preconditions:` has no skip path at all, so
         // there is nothing for a hash to decide. This is the one branch that reaches
@@ -403,13 +452,13 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
         }
     }
 
-    // Which earlier steps capture a value each step that can run in this run names. A
-    // publishing step skipped by `no_publish` will not run, so it does not pull its
-    // capturers in. A source that cannot be read has already made a skippable step stale.
+    // Which earlier steps capture a value each step or block that can run in this run
+    // names. A publishing step skipped by `no_publish` will not run, so it does not pull
+    // its capturers in. A source that cannot be read has already made a skippable step stale.
     let captures: HashMap<&str, std::collections::BTreeMap<String, &crate::manifest::Step>> =
-        manifest
-            .leaves()
-            .into_iter()
+        in_order
+            .iter()
+            .copied()
             .filter(|s| !(no_publish && super::step_publishes(s)))
             .filter_map(|s| {
                 let named = step_captures(s, &leaves, dir)?;
@@ -500,7 +549,7 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
     // is added.
     loop {
         let mut pulled: Vec<String> = Vec::new();
-        for reader in leaves.iter().copied() {
+        for reader in in_order.iter().copied() {
             if !stale.contains(&reader.name) {
                 continue;
             }
@@ -757,6 +806,8 @@ fn step_env_texts(step: &crate::manifest::Step, dir: &Path) -> Option<Vec<String
     if let Some(sql) = step.sql_file() {
         let bytes = std::fs::read(dir.join(sql)).ok()?;
         texts.push(sql_file_outside_comments(&bytes));
+    } else if let Some(query) = &step.only_if {
+        texts.push(sql_file_outside_comments(query.as_bytes()));
     } else if let Some(cmd) = &step.command {
         texts.push(cmd.clone());
     } else if let Some(op) = &step.op

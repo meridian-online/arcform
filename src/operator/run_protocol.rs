@@ -1435,6 +1435,23 @@ fn hand_back_requested_outputs(
                 retryable: false,
             });
         };
+        if entry.not_made {
+            let block = skipped_output_block(child_contract, &norm);
+            let why = match block {
+                Some(name) => format!("block '{name}' was skipped by its condition"),
+                None => "its block was skipped by its condition".to_string(),
+            };
+            return Err(Error::ChildRunFailed {
+                step: ctx.step_name.to_string(),
+                code: 2,
+                message: format!(
+                    "child protocol '{child_protocol_name}' did not make requested output '{child_out}': {why} (log: {})",
+                    info.log_path
+                ),
+                child_run: Some(Box::new(info.clone())),
+                retryable: false,
+            });
+        }
         let is_dir = entry.kind == "directory";
         let parent_is_dir = parent_dest.ends_with('/');
         if is_dir != parent_is_dir {
@@ -1463,6 +1480,76 @@ fn hand_back_requested_outputs(
     }
 
     Ok(())
+}
+
+/// Find the conditional block whose condition caused declared output `norm_output` (already
+/// normalised via `normalize_declared_path`) not to be made in `child_contract`.
+fn skipped_output_block(child_contract: &Contract, norm_output: &str) -> Option<String> {
+    let key = norm_output.to_lowercase();
+    let prefix = format!("{key}/");
+    let steps_by_name: BTreeMap<&str, &crate::contract::StepEntry> = child_contract
+        .steps
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+
+    let mut frontier: Vec<String> = Vec::new();
+    let mut visited: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for asset in &child_contract.assets {
+        let asset_key =
+            normalize_declared_path(asset.path.as_deref().unwrap_or(&asset.name)).to_lowercase();
+        let matches = asset_key == key
+            || asset_key.starts_with(&prefix)
+            || (asset.kind == "directory" && key.starts_with(&format!("{asset_key}/")));
+        if matches
+            && let Some(producer) = &asset.produced_by
+            && visited.insert(producer.clone())
+        {
+            frontier.push(producer.clone());
+        }
+    }
+
+    while let Some(step_name) = frontier.pop() {
+        let Some(step) = steps_by_name.get(step_name.as_str()) else {
+            continue;
+        };
+        if step.status.skip_reason == Some(crate::state::SkipReason::ConditionNo) {
+            if let Some(block) = &step.block {
+                return Some(block.clone());
+            }
+            if step.kind == crate::contract::StepKind::Block {
+                return Some(step.name.clone());
+            }
+        }
+        if step.status.skip_reason == Some(crate::state::SkipReason::UpstreamSkipped) {
+            for asset in &child_contract.assets {
+                if asset.consumed_by.iter().any(|c| c == &step_name)
+                    && let Some(producer) = &asset.produced_by
+                    && visited.insert(producer.clone())
+                {
+                    frontier.push(producer.clone());
+                }
+            }
+        }
+    }
+
+    let skipped_blocks: Vec<&str> = child_contract
+        .steps
+        .iter()
+        .filter(|s| {
+            s.kind == crate::contract::StepKind::Block
+                && s.block_info
+                    .as_ref()
+                    .and_then(|bi| bi.condition.as_ref())
+                    .is_some_and(|c| c.answer == Some(false))
+        })
+        .map(|s| s.name.as_str())
+        .collect();
+    if skipped_blocks.len() == 1 {
+        Some(skipped_blocks[0].to_string())
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -2863,6 +2950,8 @@ allow_publish: false
             packs: Vec::new(),
             connection: None,
             child_run: None,
+            block: None,
+            block_info: None,
         };
         let fail_contract = sample_contract(
             "20260101-000001-fail",
@@ -2873,6 +2962,7 @@ allow_publish: false
                 passed: 2,
                 warned: 0,
                 failed: 1,
+                not_run: 0,
             },
         );
         contract::write_contract_scrubbed(
@@ -2931,11 +3021,13 @@ allow_publish: false
                     bytes: 13,
                     sha256: "0".repeat(64),
                 }],
+                not_made: false,
             }],
             ChecksSummary {
                 passed: 2,
                 warned: 0,
                 failed: 0,
+                not_run: 0,
             },
         );
         contract::write_contract_scrubbed(
@@ -3024,6 +3116,8 @@ allow_publish: false
             packs: Vec::new(),
             connection: None,
             child_run: None,
+            block: None,
+            block_info: None,
         };
         let export_step = StepEntry {
             name: "export".to_string(),
@@ -3050,6 +3144,8 @@ allow_publish: false
             packs: Vec::new(),
             connection: None,
             child_run: None,
+            block: None,
+            block_info: None,
         };
         let fail_contract = sample_contract(
             "20260101-000010-export-fail",
@@ -3060,6 +3156,7 @@ allow_publish: false
                 passed: 0,
                 warned: 1,
                 failed: 0,
+                not_run: 0,
             },
         );
         contract::write_contract_scrubbed(
@@ -3199,11 +3296,13 @@ allow_publish: false
                     bytes: 6,
                     sha256: "0".repeat(64),
                 }],
+                not_made: false,
             }],
             ChecksSummary {
                 passed: 1,
                 warned: 0,
                 failed: 0,
+                not_run: 0,
             },
         );
         contract::write_contract_scrubbed(

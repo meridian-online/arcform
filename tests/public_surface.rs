@@ -280,7 +280,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 227] = [
+const MODULE_FILES: [&str; 228] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -615,6 +615,9 @@ const MODULE_FILES: [&str; 227] = [
     // Validator, offline RunSummary, and resolver for Protocol-bound Markdown reports.
     "report_resolve.rs",
     "runner.rs",
+    // Runs a block of steps (its condition, and later its list and retries); private to
+    // the crate.
+    "runner/block_run.rs",
     "runner/run_log.rs",
     "runner/run_log_upload_tests.rs",
     "runner/staleness.rs",

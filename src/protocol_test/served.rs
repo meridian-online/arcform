@@ -494,7 +494,9 @@ pub(crate) fn run_over_served(
     let mut params = params.clone();
     params.retain(|name, _| manifest.params.contains_key(name));
     crate::connection::refuse_unrunnable_engine(&manifest, false).map_err(|e| e.to_string())?;
-    let BuiltAssetGraph { graph, sql_steps } = AssetGraph::build_with_sql(&manifest, dir, None);
+    let BuiltAssetGraph {
+        graph, sql_steps, ..
+    } = AssetGraph::build_with_sql(&manifest, dir, None);
     if !graph.passthrough_refusals.is_empty() {
         return Err(graph.passthrough_refusals.join("\n"));
     }
@@ -755,7 +757,9 @@ mod tests {
             serde_yaml::from_str("name: p\nengine: duckdb\nsteps: []").unwrap();
         *manifest.top_level_steps_mut() = vec![step];
         let dir = Path::new("no-such-folder");
-        let BuiltAssetGraph { graph, sql_steps } = AssetGraph::build_with_sql(&manifest, dir, None);
+        let BuiltAssetGraph {
+            graph, sql_steps, ..
+        } = AssetGraph::build_with_sql(&manifest, dir, None);
         let placed = Placed {
             path: "build/a.parquet".into(),
             file: Ok("a.parquet".into()),

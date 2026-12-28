@@ -1,0 +1,1006 @@
+//! End to end: a block of steps runs only when its `only_if` condition says yes, skips its
+//! steps and downstream consumers when it says no, and writes the `b6/1` run log.
+
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::Value;
+
+use crate::common;
+use common::blocks::{entry, folder, has_log, log, rows, run};
+
+/// One `arc` command in `dir` with extra arguments and environment variables.
+fn arc_cmd(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_arc"));
+    cmd.current_dir(dir)
+        .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+        .args(args);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("spawn arc");
+    (
+        out.status.code(),
+        common::strip_ansi(&String::from_utf8_lossy(&out.stdout)),
+        common::strip_ansi(&String::from_utf8_lossy(&out.stderr)),
+    )
+}
+
+/// One `arc run` with `--param` pairs.
+fn run_params(dir: &Path, params: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let mut args: Vec<String> = vec!["run".to_string()];
+    for (k, v) in params {
+        args.push("--param".to_string());
+        args.push(format!("{k}={v}"));
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    arc_cmd(dir, &refs, &[])
+}
+
+/// The asset entry named `name` of a run log's `assets`.
+fn asset<'a>(log: &'a Value, name: &str) -> &'a Value {
+    log["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == name)
+        .unwrap_or_else(|| panic!("no asset {name} in {log}"))
+}
+
+/// The conditional prices Protocol used across condition-skip and check tests.
+fn prices_protocol() -> tempfile::TempDir {
+    folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  n:
+    type: int
+    default: "3"
+steps:
+  - name: seed
+    sql: seed.sql
+  - name: if_prices
+    only_if: "SELECT count(*) > 0 FROM new_prices"
+    steps:
+      - name: prices
+        sql: prices.sql
+      - name: prices_ok
+        check: prices_ok.sql
+        risk: negative prices would be published
+  - name: report
+    sql: report.sql
+  - name: headline
+    sql: headline.sql
+"#,
+        ),
+        (
+            "seed.sql",
+            "CREATE OR REPLACE TABLE new_prices AS \
+             SELECT i AS id, i * 10 AS price FROM range(CAST(getenv('ARC_PARAM_N') AS INT)) t(i);",
+        ),
+        (
+            "prices.sql",
+            "CREATE OR REPLACE TABLE prices AS SELECT * FROM new_prices;",
+        ),
+        ("prices_ok.sql", "SELECT * FROM prices WHERE price < 0;"),
+        (
+            "report.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT count(*) AS n FROM prices;",
+        ),
+        (
+            "headline.sql",
+            "CREATE OR REPLACE TABLE headline AS SELECT n * 2 AS doubled FROM summary;",
+        ),
+    ])
+}
+
+#[test]
+fn a_no_skips_the_block_and_what_uses_it() {
+    let dir = prices_protocol();
+
+    // Run 1: n=3 -> condition says yes, every step runs.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("n", "3")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let log1 = log(dir.path());
+    assert_eq!(log1["contract_version"], "b6/1");
+    assert_eq!(entry(&log1, "if_prices")["kind"], "block");
+    assert_eq!(
+        entry(&log1, "if_prices")["block_info"]["condition"]["answer"],
+        true
+    );
+    assert_eq!(entry(&log1, "prices")["block"], "if_prices");
+    assert_eq!(entry(&log1, "prices_ok")["block"], "if_prices");
+    assert_eq!(log1["run"]["checks"]["passed"], 1);
+    assert!(log1["run"]["checks"].get("not_run").is_none());
+    assert!(asset(&log1, "prices").get("from_earlier_run").is_none());
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM prices"), [["3"]]);
+    assert_eq!(rows(dir.path(), "SELECT doubled FROM headline"), [["6"]]);
+
+    // Run 2: n=0 -> condition says no, block and downstream chain skip, earlier rows stay.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("n", "0")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let log2 = log(dir.path());
+    assert_eq!(
+        entry(&log2, "if_prices")["block_info"]["condition"]["answer"],
+        false
+    );
+    assert_eq!(entry(&log2, "if_prices")["status"]["state"], "skipped");
+    assert_eq!(
+        entry(&log2, "if_prices")["status"]["skip_reason"],
+        "condition_no"
+    );
+    assert_eq!(
+        entry(&log2, "prices")["status"]["skip_reason"],
+        "condition_no"
+    );
+    assert_eq!(
+        entry(&log2, "report")["status"]["skip_reason"],
+        "upstream_skipped"
+    );
+    assert_eq!(
+        entry(&log2, "headline")["status"]["skip_reason"],
+        "upstream_skipped"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM prices"), [["3"]]);
+    assert!(asset(&log2, "prices")["from_earlier_run"].is_string());
+    assert!(asset(&log2, "summary")["from_earlier_run"].is_string());
+    assert!(asset(&log2, "headline")["from_earlier_run"].is_string());
+
+    // Run 3: n=2 -> condition says yes again; block's last answer was no, so its steps run.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("n", "2")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let log3 = log(dir.path());
+    assert_eq!(
+        entry(&log3, "if_prices")["block_info"]["condition"]["answer"],
+        true
+    );
+    assert_eq!(entry(&log3, "prices")["status"]["state"], "success");
+    assert_eq!(entry(&log3, "report")["status"]["state"], "success");
+    assert_eq!(entry(&log3, "headline")["status"]["state"], "success");
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM prices"), [["2"]]);
+    assert_eq!(rows(dir.path(), "SELECT doubled FROM headline"), [["4"]]);
+    assert!(asset(&log3, "prices").get("from_earlier_run").is_none());
+}
+
+#[test]
+fn a_check_that_was_skipped_isnt_recorded_as_passed() {
+    let dir = prices_protocol();
+    let (code, _, stderr) = run_params(dir.path(), &[("n", "3")]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, _, stderr) = run_params(dir.path(), &[("n", "0")]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let run_log = log(dir.path());
+
+    assert_eq!(entry(&run_log, "prices_ok")["status"]["state"], "skipped");
+    assert_eq!(
+        entry(&run_log, "prices_ok")["status"]["skip_reason"],
+        "condition_no"
+    );
+    assert!(entry(&run_log, "prices_ok").get("check").is_none());
+    assert_eq!(run_log["run"]["checks"]["passed"], 0);
+    assert_eq!(run_log["run"]["checks"]["not_run"], 1);
+
+    // `arc runs show --json` reports the same not_run count.
+    let (show_code, show_out, show_err) = arc_cmd(dir.path(), &["runs", "show", "--json"], &[]);
+    assert_eq!(show_code, Some(0), "{show_err}");
+    let shown: Value = serde_json::from_str(&show_out).unwrap();
+    assert_eq!(shown["checks_summary"]["passed"], 0);
+    assert_eq!(shown["checks_summary"]["not_run"], 1);
+    assert_eq!(shown["checks"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn an_unclear_answer_fails_the_block() {
+    let cases = [
+        ("SELECT true WHERE false", "it gave no row"),
+        ("SELECT unnest([true, false])", "it gave 2 rows"),
+        ("SELECT NULL::BOOLEAN", "it gave an empty value"),
+        ("SELECT 3", "it gave 3"),
+    ];
+    for (query, expected_tail) in cases {
+        let manifest = format!(
+            "name: p\ndb: build/p.duckdb\nsteps:\n  - name: if_prices\n    only_if: \"{query}\"\n    steps:\n      - name: prices\n        sql: prices.sql\n"
+        );
+        let dir = folder(&[
+            ("arcform.yaml", &manifest),
+            (
+                "prices.sql",
+                "CREATE OR REPLACE TABLE prices AS SELECT 1 AS n;",
+            ),
+        ]);
+        let (code, stdout, stderr) = run(dir.path());
+        assert_eq!(
+            code,
+            Some(1),
+            "query `{query}`:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let expected =
+            format!("block 'if_prices': only_if must answer yes or no in one row; {expected_tail}");
+        assert!(
+            stderr.contains(&expected),
+            "query `{query}`: expected `{expected}` in:\n{stderr}"
+        );
+        // Nothing in the block ran.
+        let run_log = log(dir.path());
+        assert_eq!(entry(&run_log, "if_prices")["status"]["state"], "failed");
+        assert!(
+            entry(&run_log, "if_prices")["block_info"]["condition"]["answer"].is_null(),
+            "{run_log}"
+        );
+        assert_eq!(entry(&run_log, "prices")["attempts"], 0);
+        assert_eq!(entry(&run_log, "prices")["status"]["state"], "skipped");
+    }
+}
+
+#[test]
+fn a_conditions_sql_is_checked_before_the_run() {
+    // Only SQL in the Protocol is `only_if` over a `command` step: an unvetted extension
+    // install in `only_if` is refused before any step runs.
+    let dir = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+steps:
+  - name: gate
+    only_if: "INSTALL x FROM community; SELECT true"
+    steps:
+      - name: ran_marker
+        command: "touch build/ran.txt"
+"#,
+    )]);
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("x") && stderr.contains("community"),
+        "expected extension refusal naming x/community:\n{stderr}"
+    );
+    assert!(!dir.path().join("build/ran.txt").exists());
+    assert!(!has_log(dir.path()));
+
+    // An engine arc can't run is also refused when the only SQL is `only_if`.
+    let dir = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+engine: custom
+db: build/p.duckdb
+steps:
+  - name: gate
+    only_if: "SELECT true"
+    steps:
+      - name: ran_marker
+        command: "touch build/ran.txt"
+"#,
+    )]);
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("arc cannot run SQL on this engine"),
+        "{stderr}"
+    );
+    assert!(!dir.path().join("build/ran.txt").exists());
+    assert!(!has_log(dir.path()));
+}
+
+#[test]
+fn a_condition_only_reads() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: gate
+    only_if: "CREATE TABLE x AS SELECT 1"
+    steps:
+      - name: s
+        sql: s.sql
+"#,
+        ),
+        ("s.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS n;"),
+    ]);
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("not a query") && stderr.contains("only_if"),
+        "{stderr}"
+    );
+    assert!(!has_log(dir.path()));
+}
+
+/// Two opposite conditional blocks making table `t` (with a check in each), followed by
+/// `use_t` and a local `ducklake_write` step `out`.
+fn opposite_table_protocol(
+    api_cond: &str,
+    file_cond: &str,
+    api_check_sql: &str,
+) -> tempfile::TempDir {
+    let manifest = format!(
+        r#"name: p
+db: build/p.duckdb
+params:
+  mode:
+    type: string
+    default: api
+steps:
+  - name: from_api
+    only_if: "{api_cond}"
+    steps:
+      - name: make_api
+        sql: make_api.sql
+      - name: check_api
+        check: check_api.sql
+        risk: api rows invalid
+  - name: from_file
+    only_if: "{file_cond}"
+    steps:
+      - name: make_file
+        sql: make_file.sql
+      - name: check_file
+        check: check_file.sql
+        risk: file rows invalid
+  - name: use_t
+    sql: use_t.sql
+  - name: export_t
+    op: parquet_export@1
+    with:
+      input: t
+      dest: build/t_out.parquet
+  - name: out
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/test.ducklake
+      data_path: lake/
+      local_catalog: build/lake/test.ducklake
+      tables:
+        - table: demo.t
+          from: build/t_out.parquet
+          descriptor: t.datapackage.json
+          readable_copy: demo/t.parquet
+      credential:
+        type: r2
+        bucket: test-bucket
+        env:
+          key_id: ARC_TEST_COND_LAKE_KEY_ID
+          secret: ARC_TEST_COND_LAKE_SECRET
+          account_id: ARC_TEST_COND_LAKE_ACCOUNT_ID
+"#
+    );
+    folder(&[
+        ("arcform.yaml", &manifest),
+        (
+            "make_api.sql",
+            "CREATE OR REPLACE TABLE t AS SELECT 'api' AS src, 1 AS val;",
+        ),
+        ("check_api.sql", api_check_sql),
+        (
+            "make_file.sql",
+            "CREATE OR REPLACE TABLE t AS SELECT 'file' AS src, 2 AS val;",
+        ),
+        ("check_file.sql", "SELECT * FROM t WHERE val < 0;"),
+        (
+            "use_t.sql",
+            "CREATE OR REPLACE TABLE used AS SELECT src, val * 10 AS scaled FROM t;",
+        ),
+        (
+            "t.datapackage.json",
+            r#"{
+  "name": "t",
+  "description": "Test table.",
+  "resources": [
+    {
+      "name": "t",
+      "path": "build/t_out.parquet",
+      "format": "parquet",
+      "schema": {
+        "fields": [
+          { "name": "src", "type": "string", "description": "Source." },
+          { "name": "val", "type": "integer", "description": "Value." }
+        ],
+        "primaryKey": ["src"]
+      }
+    }
+  ]
+}"#,
+        ),
+    ])
+}
+
+#[test]
+fn two_opposite_blocks_make_one_table() {
+    let dir = opposite_table_protocol(
+        "SELECT getenv('ARC_PARAM_MODE') = 'api'",
+        "SELECT getenv('ARC_PARAM_MODE') = 'file'",
+        "SELECT * FROM t WHERE val < 0;",
+    );
+
+    // Run 1: api
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "api")]);
+    assert_eq!(code, Some(0), "run 1 stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT src, val FROM t"), [["api", "1"]]);
+    assert_eq!(
+        rows(dir.path(), "SELECT src, scaled FROM used"),
+        [["api", "10"]]
+    );
+    let log1 = log(dir.path());
+    assert_eq!(asset(&log1, "t")["produced_by"], "make_api");
+    assert!(asset(&log1, "t").get("from_earlier_run").is_none());
+
+    // Run 2: file
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "file")]);
+    assert_eq!(code, Some(0), "run 2 stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT src, val FROM t"), [["file", "2"]]);
+    assert_eq!(
+        rows(dir.path(), "SELECT src, scaled FROM used"),
+        [["file", "20"]]
+    );
+    let log2 = log(dir.path());
+    assert_eq!(asset(&log2, "t")["produced_by"], "make_file");
+    assert!(asset(&log2, "t").get("from_earlier_run").is_none());
+
+    // Run 3: back to api -> must rebuild t and used since last answer was no.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "api")]);
+    assert_eq!(code, Some(0), "run 3 stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT src, val FROM t"), [["api", "1"]]);
+    assert_eq!(
+        rows(dir.path(), "SELECT src, scaled FROM used"),
+        [["api", "10"]]
+    );
+    let log3 = log(dir.path());
+    assert_eq!(asset(&log3, "t")["produced_by"], "make_api");
+    assert!(asset(&log3, "t").get("from_earlier_run").is_none());
+
+    // Run 4: api again -> use_t skips with hash_clean.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "api")]);
+    assert_eq!(code, Some(0), "run 4 stdout:\n{stdout}\nstderr:\n{stderr}");
+    let log4 = log(dir.path());
+    assert_eq!(
+        entry(&log4, "make_api")["status"]["skip_reason"],
+        "hash_clean"
+    );
+    assert_eq!(entry(&log4, "use_t")["status"]["state"], "skipped");
+    assert_eq!(entry(&log4, "use_t")["status"]["skip_reason"], "hash_clean");
+    assert_eq!(asset(&log4, "t")["produced_by"], "make_api");
+    assert!(asset(&log4, "t").get("from_earlier_run").is_none());
+
+    // Same holds for two opposite conditional blocks writing `build/t.parquet`.
+    let file_dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  mode:
+    type: string
+    default: api
+steps:
+  - name: from_api
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'api'"
+    steps:
+      - name: make_api
+        sql: make_api.sql
+      - name: check_api
+        check: check_api.sql
+        risk: api parquet invalid
+  - name: from_file
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'file'"
+    steps:
+      - name: make_file
+        sql: make_file.sql
+      - name: check_file
+        check: check_file.sql
+        risk: file parquet invalid
+  - name: use_t
+    sql: use_t.sql
+"#,
+        ),
+        (
+            "make_api.sql",
+            "COPY (SELECT 'api' AS src, 1 AS val) TO 'build/t.parquet' (FORMAT parquet);",
+        ),
+        (
+            "check_api.sql",
+            "SELECT * FROM read_parquet('build/t.parquet') WHERE val < 0;",
+        ),
+        (
+            "make_file.sql",
+            "COPY (SELECT 'file' AS src, 2 AS val) TO 'build/t.parquet' (FORMAT parquet);",
+        ),
+        (
+            "check_file.sql",
+            "SELECT * FROM read_parquet('build/t.parquet') WHERE val < 0;",
+        ),
+        (
+            "use_t.sql",
+            "CREATE OR REPLACE TABLE used AS SELECT src, val * 10 AS scaled FROM read_parquet('build/t.parquet');",
+        ),
+    ]);
+
+    for (mode, expected_src, expected_scaled, producer) in [
+        ("api", "api", "10", "make_api"),
+        ("file", "file", "20", "make_file"),
+        ("api", "api", "10", "make_api"),
+    ] {
+        let (code, stdout, stderr) = run_params(file_dir.path(), &[("mode", mode)]);
+        assert_eq!(
+            code,
+            Some(0),
+            "file mode={mode}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert_eq!(
+            rows(file_dir.path(), "SELECT src, scaled FROM used"),
+            [[expected_src, expected_scaled]]
+        );
+        let l = log(file_dir.path());
+        assert_eq!(asset(&l, "build/t.parquet")["produced_by"], producer);
+        assert!(
+            asset(&l, "build/t.parquet")
+                .get("from_earlier_run")
+                .is_none()
+        );
+    }
+    let (code, stdout, stderr) = run_params(file_dir.path(), &[("mode", "api")]);
+    assert_eq!(
+        code,
+        Some(0),
+        "file run 4 stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let l4 = log(file_dir.path());
+    assert_eq!(entry(&l4, "use_t")["status"]["skip_reason"], "hash_clean");
+}
+
+#[test]
+fn a_switch_that_failed_partway_is_noticed() {
+    let dir = opposite_table_protocol(
+        "SELECT getenv('ARC_PARAM_MODE') = 'api'",
+        "SELECT getenv('ARC_PARAM_MODE') = 'file'",
+        // Always fails when `from_api` runs, AFTER `make_api` already overwrote `t`.
+        "SELECT * FROM t WHERE src = 'api';",
+    );
+
+    // Run 1: file succeeds.
+    let (code, _, stderr) = run_params(dir.path(), &[("mode", "file")]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT src FROM t"), [["file"]]);
+    assert_eq!(rows(dir.path(), "SELECT src FROM used"), [["file"]]);
+
+    // Run 2: api makes `t` with api rows, then fails its check; `from_file` is never asked.
+    let (code, _, stderr) = run_params(dir.path(), &[("mode", "api")]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT src FROM t"), [["api"]]);
+    let fail_log = log(dir.path());
+    assert_eq!(entry(&fail_log, "from_file")["attempts"], 0);
+
+    // Run 3: back to file -> notices `make_api` ran since `make_file`, so `make_file`
+    // rebuilds `t` and `use_t` rebuilds `used` with file rows.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "file")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT src FROM t"), [["file"]]);
+    assert_eq!(rows(dir.path(), "SELECT src FROM used"), [["file"]]);
+}
+
+#[test]
+fn two_blocks_that_both_say_yes_are_stopped() {
+    let dir = opposite_table_protocol(
+        "SELECT true",
+        "SELECT true",
+        "SELECT * FROM t WHERE val < 0;",
+    );
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains(
+            "blocks 'from_api' and 'from_file' both said yes, and both make 't': make their conditions opposites"
+        ),
+        "{stderr}"
+    );
+    // `t` holds the first block's rows, and nothing was published.
+    assert_eq!(rows(dir.path(), "SELECT src, val FROM t"), [["api", "1"]]);
+    assert!(!dir.path().join("build/lake/test.ducklake").exists());
+
+    // Two conditional blocks writing `build/t.parquet` loads, while two steps outside
+    // conditional blocks writing `build/t.parquet` are refused at load as today.
+    let outside = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: a
+    sql: a.sql
+    produces: [build/t.parquet]
+  - name: b
+    sql: b.sql
+    produces: [build/t.parquet]
+"#,
+        ),
+        (
+            "a.sql",
+            "COPY (SELECT 1 AS n) TO 'build/t.parquet' (FORMAT parquet);",
+        ),
+        (
+            "b.sql",
+            "COPY (SELECT 2 AS n) TO 'build/t.parquet' (FORMAT parquet);",
+        ),
+    ]);
+    let (code, _, stderr) = run(outside.path());
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("written by more than one step"), "{stderr}");
+}
+
+#[test]
+fn a_check_of_something_else_is_refused() {
+    // 1. Check reading `other` alone inside conditional block `b`.
+    let alone = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: make_other
+    sql: other.sql
+  - name: b
+    only_if: "SELECT true"
+    steps:
+      - name: make_t
+        sql: t.sql
+      - name: c
+        check: c.sql
+        risk: bad other
+"#,
+        ),
+        (
+            "other.sql",
+            "CREATE OR REPLACE TABLE other AS SELECT 1 AS n;",
+        ),
+        ("t.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS n;"),
+        ("c.sql", "SELECT * FROM other WHERE n < 0;"),
+    ]);
+    let expected = "check 'c' reads 'other', which block 'b' doesn't make, so the block's condition would decide whether it is tested: move the check after the block";
+    let (code, _, stderr) = run(alone.path());
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains(expected),
+        "expected `{expected}`:\n{stderr}"
+    );
+
+    // 2. Check reading `other` beside `t` (which `b` makes) is also refused.
+    std::fs::write(
+        alone.path().join("c.sql"),
+        "SELECT t.n FROM t JOIN other ON t.n = other.n WHERE t.n < 0;",
+    )
+    .unwrap();
+    let (code, _, stderr) = run(alone.path());
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains(expected),
+        "expected `{expected}`:\n{stderr}"
+    );
+
+    // 3. Moved after the block, `c` is recorded as not run when the block is skipped.
+    let after = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: make_other
+    sql: other.sql
+  - name: b
+    only_if: "SELECT false"
+    steps:
+      - name: make_t
+        sql: t.sql
+  - name: c
+    check: c.sql
+    risk: bad joined rows
+"#,
+        ),
+        (
+            "other.sql",
+            "CREATE OR REPLACE TABLE other AS SELECT 1 AS n;",
+        ),
+        ("t.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS n;"),
+        (
+            "c.sql",
+            "SELECT t.n FROM t JOIN other ON t.n = other.n WHERE t.n < 0;",
+        ),
+    ]);
+    let (code, stdout, stderr) = run(after.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l = log(after.path());
+    assert_eq!(entry(&l, "c")["status"]["state"], "skipped");
+    assert_eq!(entry(&l, "c")["status"]["skip_reason"], "upstream_skipped");
+    assert!(entry(&l, "c").get("check").is_none());
+    assert_eq!(l["run"]["checks"]["passed"], 0);
+    assert_eq!(l["run"]["checks"]["not_run"], 1);
+}
+
+#[test]
+fn an_output_of_a_skipped_block_isnt_this_runs() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  run_it:
+    type: string
+    default: "no"
+outputs:
+  - build/always.parquet
+  - build/p.parquet
+steps:
+  - name: make_always
+    sql: always.sql
+  - name: maybe
+    only_if: "SELECT getenv('ARC_PARAM_RUN_IT') = 'yes'"
+    steps:
+      - name: make_p
+        sql: p.sql
+"#,
+        ),
+        (
+            "always.sql",
+            "COPY (SELECT 1 AS a) TO 'build/always.parquet' (FORMAT parquet);",
+        ),
+        (
+            "p.sql",
+            "COPY (SELECT 2 AS b) TO 'build/p.parquet' (FORMAT parquet);",
+        ),
+    ]);
+
+    // 1. First run: condition says no, `build/p.parquet` doesn't even exist on disk -> exit 0.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("run_it", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    assert_eq!(l1["outputs"][0]["path"], "build/always.parquet");
+    assert!(l1["outputs"][0].get("not_made").is_none());
+    assert_eq!(l1["outputs"][0]["files"].as_array().unwrap().len(), 1);
+    assert_eq!(l1["outputs"][1]["path"], "build/p.parquet");
+    assert_eq!(l1["outputs"][1]["not_made"], true);
+    assert_eq!(l1["outputs"][1]["files"], serde_json::json!([]));
+
+    // 2. Run with yes -> creates `build/p.parquet` on disk.
+    let (code, _, stderr) = run_params(dir.path(), &[("run_it", "yes")]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(dir.path().join("build/p.parquet").is_file());
+    let l2 = log(dir.path());
+    assert!(l2["outputs"][1].get("not_made").is_none());
+    assert_eq!(l2["outputs"][1]["files"].as_array().unwrap().len(), 1);
+
+    // 3. Run with no again, while old `build/p.parquet` is STILL on disk -> still not_made
+    //    and files: [] (not hashed as this run's work).
+    let (code, stdout, stderr) = run_params(dir.path(), &[("run_it", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    assert_eq!(l3["outputs"][1]["path"], "build/p.parquet");
+    assert_eq!(l3["outputs"][1]["not_made"], true);
+    assert_eq!(l3["outputs"][1]["files"], serde_json::json!([]));
+
+    // 4. Verify `runner/entrypoint.sh`'s jq listing and summary line against this run log.
+    let entrypoint =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("runner/entrypoint.sh"))
+            .unwrap();
+    assert!(entrypoint.contains("not made this time"), "{entrypoint}");
+    if Command::new("jq").arg("--version").output().is_ok() {
+        let log_file = dir.path().join("test-run.json");
+        std::fs::write(&log_file, serde_json::to_string(&l3).unwrap()).unwrap();
+        let script = r#"
+set -euo pipefail
+record="$1"
+listing=$(jq -r '
+    (.outputs // []) as $o
+    | if ($o | type) != "array" then error("outputs is not a list") else . end
+    | $o[]
+    | if has("not_made") and (.not_made | type) != "boolean"
+      then error("not_made is not a boolean")
+      elif (.not_made // false)
+      then if ((.files // []) | length) != 0
+           then error("a not_made output lists files")
+           else empty end
+      else (.files // error("an output has no files"))[]
+           | "\(.sha256)\t\(.bytes)\t\(.path)"
+      end
+  ' "$record")
+made=$(jq '[(.outputs // [])[] | select((.not_made // false) | not)] | length' "$record")
+not_made=$(jq '[(.outputs // [])[] | select(.not_made == true)] | length' "$record")
+files=$(printf '%s\n' "$listing" | sed '/^$/d' | wc -l | tr -d ' ')
+output_noun="outputs"
+((made == 1)) && output_noun="output"
+printf '%s\n' "$listing"
+printf 'wrote %s %s, %s not made this time: %s files\n' "$made" "$output_noun" "$not_made" "$files"
+"#;
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .arg("_")
+            .arg(&log_file)
+            .output()
+            .expect("run jq check");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("build/always.parquet"), "{text}");
+        assert!(!text.contains("build/p.parquet"), "{text}");
+        assert!(
+            text.contains("wrote 1 output, 1 not made this time: 1 files"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_childs_skipped_output_isnt_handed_over() {
+    let dir = folder(&[
+        (
+            "child/arcform.yaml",
+            r#"name: child
+db: build/child.duckdb
+params:
+  make:
+    type: string
+    default: "yes"
+outputs:
+  - build/out.parquet
+steps:
+  - name: maybe_make
+    only_if: "SELECT getenv('ARC_PARAM_MAKE') = 'yes'"
+    steps:
+      - name: write_out
+        sql: write_out.sql
+"#,
+        ),
+        (
+            "child/write_out.sql",
+            "COPY (SELECT 1 AS n) TO 'build/out.parquet' (FORMAT parquet);",
+        ),
+        (
+            "parent/arcform.yaml",
+            r#"name: parent
+db: build/parent.duckdb
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      params:
+        make: "yes"
+      outputs:
+        build/out.parquet: build/from_child.parquet
+"#,
+        ),
+    ]);
+
+    let parent = dir.path().join("parent");
+    // First run with make=yes succeeds and hands back build/from_child.parquet.
+    let (code, stdout, stderr) = run(&parent);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(parent.join("build/from_child.parquet").is_file());
+    // Leave an earlier copy in the child workspace too, and remove parent copy so we can
+    // verify no earlier copy is handed over when the child's condition says no.
+    std::fs::remove_file(parent.join("build/from_child.parquet")).unwrap();
+
+    // Switch parent to pass make=no to the child: child succeeds with not_made=true,
+    // parent MUST fail naming both the output and the skipped block, and hand over nothing.
+    std::fs::write(
+        parent.join("arcform.yaml"),
+        r#"name: parent
+db: build/parent.duckdb
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      params:
+        make: "no"
+      outputs:
+        build/out.parquet: build/from_child.parquet
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(&parent);
+    assert_eq!(code, Some(2), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("build/out.parquet") && stderr.contains("maybe_make"),
+        "expected output and block name in stderr:\n{stderr}"
+    );
+    assert!(!parent.join("build/from_child.parquet").exists());
+}
+
+#[test]
+fn the_version_tag_says_whether_a_block_is_there() {
+    // Without a block (with a check and a declared output): b5/1, and none of the new keys
+    // appear anywhere in the JSON.
+    let plain = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: plain
+db: build/p.duckdb
+outputs:
+  - build/out.parquet
+steps:
+  - name: make
+    sql: make.sql
+  - name: ok
+    check: ok.sql
+    risk: bad data
+"#,
+        ),
+        (
+            "make.sql",
+            "CREATE OR REPLACE TABLE t AS SELECT 1 AS n;\n\
+             COPY t TO 'build/out.parquet' (FORMAT parquet);",
+        ),
+        ("ok.sql", "SELECT * FROM t WHERE n < 0;"),
+    ]);
+    let (code, stdout, stderr) = run(plain.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let plain_log = log(plain.path());
+    assert_eq!(plain_log["contract_version"], "b5/1");
+
+    fn contains_key(value: &Value, forbidden: &str) -> bool {
+        match value {
+            Value::Object(map) => {
+                map.contains_key(forbidden) || map.values().any(|v| contains_key(v, forbidden))
+            }
+            Value::Array(items) => items.iter().any(|v| contains_key(v, forbidden)),
+            _ => false,
+        }
+    }
+    for key in [
+        "block",
+        "block_info",
+        "not_made",
+        "from_earlier_run",
+        "not_run",
+    ] {
+        assert!(
+            !contains_key(&plain_log, key),
+            "b5/1 log must not contain key `{key}`:\n{plain_log}"
+        );
+    }
+
+    // With a block: b6/1.
+    let blocked = prices_protocol();
+    let (code, stdout, stderr) = run_params(blocked.path(), &[("n", "3")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let blocked_log = log(blocked.path());
+    assert_eq!(blocked_log["contract_version"], "b6/1");
+}
+
+#[test]
+fn condition_secret_is_scrubbed_from_run_log() {
+    let secret = "super-secret-cond-value-42";
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+dotenv: [.env]
+steps:
+  - name: gate
+    only_if: "SELECT 'super-secret-cond-value-42' = 'super-secret-cond-value-42'"
+    steps:
+      - name: s
+        sql: s.sql
+"#,
+        ),
+        (".env", &format!("API_KEY={secret}\n")),
+        ("s.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS n;"),
+    ]);
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let run_log = log(dir.path());
+    let text = serde_json::to_string(&run_log).unwrap();
+    assert!(
+        !text.contains(secret),
+        "secret leaked into run log:\n{text}"
+    );
+    assert!(text.contains("***REDACTED***"), "{text}");
+}

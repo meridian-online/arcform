@@ -643,25 +643,35 @@ stop_if_interrupted
 say "uploading the run's outputs"
 
 # Each file as "<sha256>\t<bytes>\t<path>", one per line, tab-separated so a
-# path keeps any leading or trailing space. Paths with a control
-# character, an absolute path or a '.', '..' or empty segment are refused here,
-# so a key never leaves the run's prefix.
+# path keeps any leading or trailing space. Outputs marked not_made by a skipped
+# condition list no files and are not uploaded. Paths with a control character,
+# an absolute path or a '.', '..' or empty segment are refused here, so a key
+# never leaves the run's prefix.
 listing="$STATE/outputs.txt"
 if ! jq -r '
     (.outputs // []) as $o
     | if ($o | type) != "array" then error("outputs is not a list") else . end
-    | $o[] | (.files // error("an output has no files"))[]
-    | if (.path | type) != "string" or (.path | explode | any(. < 32 or . == 127))
-         or (.path | startswith("/")) or ("/" + .path + "/" | test("/(\\.\\.?)?/"))
-      then error("a file path is not a plain relative path")
-      elif (.sha256 | type) != "string" or (.sha256 | test("^[0-9a-f]{64}$") | not)
-      then error("a sha256 is malformed")
-      elif (.bytes | type) != "number" then error("a size is not a number")
-      else "\(.sha256)\t\(.bytes)\t\(.path)" end
+    | $o[]
+    | if has("not_made") and (.not_made | type) != "boolean"
+      then error("not_made is not a boolean")
+      elif (.not_made // false)
+      then if ((.files // []) | length) != 0
+           then error("a not_made output lists files")
+           else empty end
+      else (.files // error("an output has no files"))[]
+           | if (.path | type) != "string" or (.path | explode | any(. < 32 or . == 127))
+                or (.path | startswith("/")) or ("/" + .path + "/" | test("/(\\.\\.?)?/"))
+             then error("a file path is not a plain relative path")
+             elif (.sha256 | type) != "string" or (.sha256 | test("^[0-9a-f]{64}$") | not)
+             then error("a sha256 is malformed")
+             elif (.bytes | type) != "number" then error("a size is not a number")
+             else "\(.sha256)\t\(.bytes)\t\(.path)" end
+      end
   ' "$record" >"$listing" 2>"$STATE/outputs.err"; then
   finish 14 outputs "the run log's outputs are malformed: $(head -c 200 "$STATE/outputs.err")"
 fi
-declared=$(jq '(.outputs // []) | length' "$record")
+made=$(jq '[(.outputs // [])[] | select((.not_made // false) | not)] | length' "$record")
+not_made=$(jq '[(.outputs // [])[] | select(.not_made == true)] | length' "$record")
 
 files=0
 total=0
@@ -695,5 +705,11 @@ if ! upload_file run.json "$record" application/json "$record_hash"; then
   finish 14 outputs "could not upload the run log"
 fi
 uploading_outputs=0
-say "wrote $declared outputs: $files files, $total bytes"
+if ((not_made > 0)); then
+  output_noun="outputs"
+  ((made == 1)) && output_noun="output"
+  say "wrote $made $output_noun, $not_made not made this time: $files files, $total bytes"
+else
+  say "wrote $made outputs: $files files, $total bytes"
+fi
 finish 0 outputs

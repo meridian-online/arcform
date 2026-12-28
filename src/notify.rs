@@ -58,11 +58,19 @@ pub(crate) fn write_flagged(out: &mut impl Write, contract: &Contract) -> std::i
         return Ok(());
     }
     let summary = contract.run.checks;
-    writeln!(
-        out,
-        "\nChecks: {} passed, {} warned, {} failed",
-        summary.passed, summary.warned, summary.failed
-    )?;
+    if summary.not_run > 0 {
+        writeln!(
+            out,
+            "\nChecks: {} passed, {} warned, {} failed, {} not run",
+            summary.passed, summary.warned, summary.failed, summary.not_run
+        )?;
+    } else {
+        writeln!(
+            out,
+            "\nChecks: {} passed, {} warned, {} failed",
+            summary.passed, summary.warned, summary.failed
+        )?;
+    }
     for check in &flagged {
         write_check(out, check, PRINTED_SAMPLE_ROWS)?;
     }
@@ -167,11 +175,19 @@ pub(crate) fn write_run(
     let when = |t: &Option<String>| t.clone().unwrap_or_else(|| "-".to_string());
     writeln!(out, "started   {}", when(&run.started_at))?;
     writeln!(out, "finished  {}", when(&run.finished_at))?;
-    writeln!(
-        out,
-        "checks    {} passed, {} warned, {} failed",
-        run.checks.passed, run.checks.warned, run.checks.failed
-    )?;
+    if run.checks.not_run > 0 {
+        writeln!(
+            out,
+            "checks    {} passed, {} warned, {} failed, {} not run",
+            run.checks.passed, run.checks.warned, run.checks.failed, run.checks.not_run
+        )?;
+    } else {
+        writeln!(
+            out,
+            "checks    {} passed, {} warned, {} failed",
+            run.checks.passed, run.checks.warned, run.checks.failed
+        )?;
+    }
     if let Some(notify) = &run.notify {
         let answer = notify
             .status
@@ -596,6 +612,7 @@ mod tests {
             passed,
             warned,
             failed,
+            not_run: 0,
         };
         assert_eq!(status("success", &checks(2, 0, 0)), NotifyOn::Pass);
         assert_eq!(status("success", &checks(2, 1, 0)), NotifyOn::Warn);
@@ -714,6 +731,8 @@ mod tests {
             packs: Vec::new(),
             connection: None,
             child_run,
+            block: None,
+            block_info: None,
         };
 
         let child_warn = make_check("warn_dates", false, "warn", "stale child dates", 3);
@@ -731,6 +750,7 @@ mod tests {
                 passed: 1,
                 warned: 1,
                 failed: 1,
+                not_run: 0,
             },
             flagged_checks: vec![child_warn, child_fail],
             failed_step: Some("fail_keys".to_string()),
@@ -770,6 +790,7 @@ mod tests {
                     passed: 2,
                     warned: 2,
                     failed: 1,
+                    not_run: 0,
                 },
                 notify: None,
             },
@@ -914,6 +935,7 @@ mod tests {
                 passed: 2,
                 warned: 0,
                 failed: 0,
+                not_run: 0,
             };
             cr.flagged_checks.clear();
         }
@@ -922,6 +944,7 @@ mod tests {
             passed: 3,
             warned: 0,
             failed: 0,
+            not_run: 0,
         };
         let mut empty_buf = Vec::new();
         write_flagged(&mut empty_buf, &passing_only).unwrap();

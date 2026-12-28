@@ -1903,6 +1903,7 @@ mod diagnostic_tests {
                 passed: 0,
                 warned: 0,
                 failed: 1,
+                not_run: 0,
             },
             flagged_checks: Vec::new(),
             failed_step: Some("c".into()),

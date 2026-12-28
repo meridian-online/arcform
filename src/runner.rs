@@ -25,6 +25,7 @@ use crate::remote_freshness;
 use crate::state::{RanWith, SkipReason, StateBackend, StepStatus};
 use crate::terminal::{self, VerbTone};
 
+mod block_run;
 mod run_log;
 mod staleness;
 mod step_run;
@@ -305,6 +306,18 @@ impl<'a> StepSqlSession<'a> {
     ) -> Result<Self> {
         let conn = session.for_hook_sql(context.manifest, sql_path, context.engine, extensions)?;
         Self::with_connection(hook, conn, context, extensions)
+    }
+
+    fn for_inline_sql(
+        step: &'a crate::manifest::Step,
+        sql_text: &str,
+        context: &StepContext<'a>,
+        session: &mut ConnectionSession,
+        extensions: &mut ExtensionRecheck,
+    ) -> Result<Self> {
+        let conn =
+            session.for_inline_sql(context.manifest, sql_text, context.engine, extensions)?;
+        Self::with_connection(step, conn, context, extensions)
     }
 
     fn with_connection(
@@ -1036,6 +1049,28 @@ impl ConnectionSession {
         })
     }
 
+    /// Build the filtered connection prelude for one inline SQL query (a block's `only_if`
+    /// or a wait's `query`).
+    fn for_inline_sql(
+        &mut self,
+        manifest: &Manifest,
+        sql_text: &str,
+        engine: &dyn Engine,
+        extensions: &mut ExtensionRecheck,
+    ) -> Result<StepConnectionPrelude> {
+        self.for_sql_text(
+            manifest,
+            sql_text,
+            engine,
+            extensions,
+            |sql_text, catalog, names, defs| {
+                let parsed =
+                    crate::introspect::read_sql_with_connections(sql_text, "duckdb", None, catalog);
+                crate::connection::needed(sql_text, Some(&parsed), names, defs)
+            },
+        )
+    }
+
     fn for_sql(
         &mut self,
         manifest: &Manifest,
@@ -1049,13 +1084,32 @@ impl ConnectionSession {
             &crate::connection::Definitions,
         ) -> crate::connection::Needs,
     ) -> Result<StepConnectionPrelude> {
-        use crate::connection::{PreludeMode, PreludeOptions, prelude_for};
         if !self.has_connections() {
             return Ok(StepConnectionPrelude::default());
         }
         let sql_text = read_sql_file(sql_path)?;
+        self.for_sql_text(manifest, &sql_text, engine, extensions, compute_needs)
+    }
+
+    fn for_sql_text(
+        &mut self,
+        manifest: &Manifest,
+        sql_text: &str,
+        engine: &dyn Engine,
+        extensions: &mut ExtensionRecheck,
+        compute_needs: impl FnOnce(
+            &str,
+            &crate::connection::ConnectionCatalog,
+            &std::collections::BTreeSet<String>,
+            &crate::connection::Definitions,
+        ) -> crate::connection::Needs,
+    ) -> Result<StepConnectionPrelude> {
+        use crate::connection::{PreludeMode, PreludeOptions, prelude_for};
+        if !self.has_connections() {
+            return Ok(StepConnectionPrelude::default());
+        }
         let catalog = crate::connection::connection_catalog(manifest);
-        let needs = compute_needs(&sql_text, &catalog, &self.names, &self.definitions);
+        let needs = compute_needs(sql_text, &catalog, &self.names, &self.definitions);
         if needs.is_empty() {
             return Ok(StepConnectionPrelude {
                 needs: Some(needs),
@@ -1948,7 +2002,7 @@ pub(crate) fn run_with_request(
     // If there are SQL steps, verify the engine is available and check its version. A
     // step whose operator reaches a connection needs it too: the engine is asked which
     // extensions it holds.
-    if manifest.has_sql_steps() || manifest.has_connection_operators() {
+    if manifest.has_sql_to_run() || manifest.has_connection_operators() {
         let info = engine.preflight()?;
         engine_version = info.version.clone();
         let allow_untested = crate::engine::untested_engine_allowed();
@@ -2085,6 +2139,7 @@ pub(crate) fn run_with_request(
     let built_graph = AssetGraph::build_with_sql(&manifest, dir, None);
     let base_asset_graph = built_graph.graph;
     let step_sqls = built_graph.sql_steps;
+    let condition_sqls = built_graph.condition_sqls;
     if !base_asset_graph.unreadable.is_empty() {
         let refusals: Vec<String> = base_asset_graph
             .unreadable
@@ -2100,8 +2155,15 @@ pub(crate) fn run_with_request(
             base_asset_graph.passthrough_refusals.join("\n"),
         ));
     }
-    crate::check::refuse_check_shapes(&manifest, dir, &base_asset_graph)?;
+    crate::check::refuse_check_shapes_with_sql(
+        &manifest,
+        dir,
+        &base_asset_graph,
+        Some(&step_sqls),
+        Some(&condition_sqls),
+    )?;
     crate::check::refuse_publish_before_error_check(&manifest, &base_asset_graph)?;
+    crate::check::refuse_conditional_check_reads_outer(&manifest, &base_asset_graph)?;
     crate::block::refuse_publishing_sql(&manifest, &base_asset_graph)?;
     base_asset_graph.validate_no_input_writes(&manifest, dir, None)?;
 
@@ -2310,6 +2372,7 @@ pub(crate) fn run_with_request(
     // discovered through stored views/macros enforce publish-before-check, case-collision,
     // and step-order invariants identically to direct SQL reads.
     crate::check::refuse_publish_before_error_check(&manifest, &asset_graph).map_err(refuse)?;
+    crate::check::refuse_conditional_check_reads_outer(&manifest, &asset_graph).map_err(refuse)?;
     asset_graph.validate_no_case_collisions().map_err(refuse)?;
     asset_graph.validate_order(&step_order).map_err(refuse)?;
 
@@ -2446,6 +2509,7 @@ pub(crate) fn run_with_request(
         run_history,
         run_written: Vec::new(),
         live_stale: std::collections::HashSet::new(),
+        yes_blocks: Vec::new(),
         executed: 0,
         succeeded: 0,
         skipped: 0,
@@ -2487,12 +2551,15 @@ pub(crate) fn run_with_request(
                 pipeline_timeout,
                 stdout_style,
             };
-            // top level: each entry is run as one. No run reaches here with a block, whose
-            // steps are run by the change that runs a block.
-            let result = manifest
-                .top_level_steps()
-                .iter()
-                .try_for_each(|step| step_run.run(step, &mut progress));
+            // top level: each block runs its own steps through `run_block`, and each other
+            // entry runs through `StepRun::run`.
+            let result = manifest.top_level_steps().iter().try_for_each(|step| {
+                if step.is_block() {
+                    block_run::run_block(&mut step_run, step, &mut progress)
+                } else {
+                    step_run.run(step, &mut progress)
+                }
+            });
             let status = result.as_ref().err().map_or("success", run_status);
             settle_finish_run(
                 state,
@@ -2539,10 +2606,15 @@ pub(crate) fn run_with_request(
 
     // --- Declared outputs, checked before the hooks ---
     // A run whose steps succeeded but left a declared output missing fails here, so
-    // `on_failure` runs rather than `on_success`. The files are hashed after the hooks.
+    // `on_failure` runs rather than `on_success`. Outputs whose makers were all skipped
+    // by a condition are left out rather than checked or hashed. The files are hashed
+    // after the hooks.
+    let skipped_outputs =
+        contract::skipped_outputs_for_run(&manifest, &asset_graph, &step_outcomes);
     if step_loop_result.is_ok()
         && !manifest.outputs.is_empty()
-        && let Err(e) = contract::list_outputs(dir, &manifest.outputs)
+        && let Err(e) =
+            contract::list_outputs_with_skipped(dir, &manifest.outputs, &skipped_outputs)
     {
         step_loop_result = Err(e);
         refused_after_success = true;
@@ -2666,7 +2738,7 @@ pub(crate) fn run_with_request(
         if result.is_err() || manifest.outputs.is_empty() {
             return Vec::new();
         }
-        match contract::record_outputs(dir, &manifest.outputs) {
+        match contract::record_outputs_with_skipped(dir, &manifest.outputs, &skipped_outputs) {
             Ok(outputs) => outputs,
             Err(e) => {
                 *result = Err(e);
@@ -2689,7 +2761,7 @@ pub(crate) fn run_with_request(
             Err(_) => "error",
         };
         let error = result.as_ref().err().map(|e| step_error_text(e, &scrubber));
-        let steps_engine = manifest.has_sql_steps().then(|| {
+        let steps_engine = manifest.has_sql_to_run().then(|| {
             contract::steps_engine(
                 engine.report(extensions.recorded()),
                 extensions.recorded(),

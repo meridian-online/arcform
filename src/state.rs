@@ -105,6 +105,11 @@ pub enum SkipReason {
     PreconditionTool,
     /// A publishing operator step was skipped because `--no-publish` disabled publishing.
     ChildPublishDisabled,
+    /// The block's `only_if` condition answered no, so this step did not run.
+    ConditionNo,
+    /// Every step making an asset this step reads was skipped with `condition_no` or
+    /// `upstream_skipped`, so this step did not run either.
+    UpstreamSkipped,
 }
 
 impl SkipReason {
@@ -115,6 +120,8 @@ impl SkipReason {
             SkipReason::PreconditionModifiedAfter => "precondition_modified_after",
             SkipReason::PreconditionTool => "precondition_tool",
             SkipReason::ChildPublishDisabled => "child_publish_disabled",
+            SkipReason::ConditionNo => "condition_no",
+            SkipReason::UpstreamSkipped => "upstream_skipped",
         }
     }
 }

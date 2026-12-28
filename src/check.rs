@@ -473,6 +473,110 @@ pub(crate) fn run_check(
     })
 }
 
+/// What a block's condition answer reads from `answer.json`: row count, columns and the
+/// first row's values as text (cut just past [`SAMPLE_CELL_CHARS`] so a large value never
+/// blows up an error message).
+const CONDITION_ANSWER: &str = "SELECT\n  \
+     (SELECT count(*) FROM __arc_rows) AS rows_returned,\n  \
+     (SELECT list({'name': column_name, 'type': column_type}) FROM (DESCRIBE __arc_rows)) AS columns,\n  \
+     (SELECT coalesce(list(r), []) FROM (SELECT [*COLUMNS(*)] AS r FROM \
+     (SELECT left(COLUMNS(*)::VARCHAR, 201) FROM __arc_rows LIMIT 1))) AS first\n";
+
+/// Run the `only_if` condition of `block`, whose one query is `query`, and return its
+/// boolean answer. An answer other than one row of one non-null BOOLEAN fails the block
+/// with [`Error::ManifestValidation`] (exit 1), never taken as yes or no.
+pub(crate) fn run_condition(
+    block: &Step,
+    query: &CheckQuery,
+    ctx: &mut QueryContext,
+) -> Result<bool> {
+    let text = run_wrapped(block, query, ctx, CONDITION_ANSWER)?;
+    let answer: MeasureAnswer = serde_json::from_str(text.trim()).map_err(|e| {
+        step_failed(
+            block,
+            format!("arc could not read the condition's answer: {e}"),
+        )
+    })?;
+    condition_value(block, answer)
+}
+
+/// Interpret a condition's answer as a single boolean, or fail with a clear refusal naming
+/// the block and what the query gave.
+fn condition_value(block: &Step, answer: MeasureAnswer) -> Result<bool> {
+    let refuse = |why: String| {
+        Err(Error::ManifestValidation(format!(
+            "block '{}': only_if must answer yes or no in one row; {why}",
+            block.name
+        )))
+    };
+    if answer.rows_returned == 0 {
+        return refuse("it gave no row".to_string());
+    }
+    if answer.rows_returned > 1 {
+        return refuse(format!("it gave {} rows", answer.rows_returned));
+    }
+    if answer.columns.len() != 1 {
+        return refuse(format!("it gave {} columns", answer.columns.len()));
+    }
+    let cell = answer
+        .first
+        .into_iter()
+        .next()
+        .and_then(|row| row.into_iter().next())
+        .flatten();
+    let Some(raw) = cell else {
+        return refuse("it gave an empty value".to_string());
+    };
+    if answer.columns[0].kind == "BOOLEAN" {
+        match raw.as_str() {
+            "true" => return Ok(true),
+            "false" => return Ok(false),
+            _ => {}
+        }
+    }
+    refuse(format!("it gave {}", truncate_cell(raw)))
+}
+
+/// Read and validate `block`'s `only_if` query as one read-only SQL query.
+pub(crate) fn condition_query(manifest: &Manifest, block: &Step) -> Result<CheckQuery> {
+    let sql = block.only_if.as_deref().unwrap_or_default();
+    let catalog = crate::connection::connection_catalog(manifest);
+    let read = if crate::connection::engine_is_runnable(&manifest.engine) {
+        crate::introspect::read_sql_with_connections(sql, "duckdb", None, &catalog)
+    } else {
+        crate::introspect::read_sql_for_engine(sql, &manifest.engine)
+    };
+    let (start, end) = check_condition_shape(block, &read)?;
+    Ok(CheckQuery {
+        query: query_at(sql, start, end),
+        before: String::new(),
+        after: String::new(),
+    })
+}
+
+fn check_condition_shape(
+    block: &Step,
+    read: &crate::introspect::StepSql,
+) -> Result<(usize, usize)> {
+    let refuse = |why: String| {
+        Err(Error::ManifestValidation(format!(
+            "block '{}': only_if {why}; only_if holds exactly one query",
+            block.name
+        )))
+    };
+    let count = read.statements.len();
+    if count != 1 {
+        return refuse(format!("holds {count} statements"));
+    }
+    if !read.is_query[0] {
+        return refuse("holds a statement that is not a query".to_string());
+    }
+    let Some((start, end)) = read.byte_ranges[0] else {
+        return refuse("holds a statement arc cannot place in the query".to_string());
+    };
+    Ok((start, end))
+}
+
 /// Run the measure `step`, whose one query is `query`, and give its values, each named
 /// `<step>.<column>`, in the query's column order. Refused, failing the step, unless the
 /// query returns exactly one row whose every column is a number with a name free of `.`.
@@ -626,7 +730,9 @@ fn what(step: &Step) -> &'static str {
 
 /// What a step is called in a message about its query.
 fn what_step(step: &Step) -> &'static str {
-    if step.is_measure() {
+    if step.is_block() {
+        "the condition"
+    } else if step.is_measure() {
         "the measure"
     } else {
         "the check"
@@ -635,12 +741,13 @@ fn what_step(step: &Step) -> &'static str {
 
 /// Refuse a Protocol whose check or measure files are not one query each, and one in which a
 /// step produces a table arc keeps for itself. Nothing has run when this answers.
+#[cfg(test)]
 pub(crate) fn refuse_check_shapes(
     manifest: &Manifest,
     dir: &Path,
     graph: &AssetGraph,
 ) -> Result<()> {
-    refuse_check_shapes_with_sql(manifest, dir, graph, None)
+    refuse_check_shapes_with_sql(manifest, dir, graph, None, None)
 }
 
 /// [`refuse_check_shapes`], reusing pre-parsed `StepSql` readings when already built.
@@ -649,6 +756,7 @@ pub(crate) fn refuse_check_shapes_with_sql(
     dir: &Path,
     graph: &AssetGraph,
     sql_steps: Option<&BTreeMap<String, crate::introspect::StepSql>>,
+    condition_sqls: Option<&BTreeMap<String, crate::introspect::StepSql>>,
 ) -> Result<()> {
     // A Protocol with no check or measure may keep any table it likes, `measures` included.
     let has_checks = manifest
@@ -677,6 +785,70 @@ pub(crate) fn refuse_check_shapes_with_sql(
         } else if dir.join(file).exists() {
             // A file that is not there is the run's own refusal, as for any SQL step.
             read_check_query(dir, manifest, step)?;
+        }
+    }
+    for block in manifest.blocks() {
+        if block.only_if.is_some() {
+            if let Some(read) = condition_sqls.and_then(|map| map.get(&block.name)) {
+                check_condition_shape(block, read)?;
+            } else {
+                condition_query(manifest, block)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a `check:` step inside a conditional block when it reads an asset that the block
+/// itself does not create before the check: otherwise the block's condition would decide
+/// whether an outside table or file is tested.
+pub(crate) fn refuse_conditional_check_reads_outer(
+    manifest: &Manifest,
+    graph: &AssetGraph,
+) -> Result<()> {
+    for block in manifest.blocks() {
+        if block.only_if.is_none() {
+            continue;
+        }
+        let inner = block.steps.as_deref().unwrap_or_default();
+        let mut earlier_steps: Vec<&crate::asset::StepAssets> = Vec::new();
+        for step in inner {
+            if step.is_check()
+                && let Some(check_assets) = graph.steps.get(&step.name)
+            {
+                for asset in &check_assets.reads {
+                    let read_kind = check_assets
+                        .declared_kind
+                        .get(asset)
+                        .copied()
+                        .unwrap_or(AssetKind::Table);
+                    let made_in_block = earlier_steps.iter().any(|sa| {
+                        sa.creates.contains(asset)
+                            || (matches!(read_kind, AssetKind::File | AssetKind::Directory)
+                                && sa.creates.iter().any(|dir| {
+                                    sa.declared_kind.get(dir) == Some(&AssetKind::Directory)
+                                        && crate::manifest::normalize_declared_path(asset)
+                                            .to_lowercase()
+                                            .starts_with(&format!(
+                                                "{}/",
+                                                crate::manifest::normalize_declared_path(dir)
+                                                    .to_lowercase()
+                                            ))
+                                }))
+                    });
+                    if !made_in_block {
+                        return Err(Error::ManifestValidation(format!(
+                            "check '{}' reads '{asset}', which block '{}' doesn't make, so the \
+                             block's condition would decide whether it is tested: move the check \
+                             after the block",
+                            step.name, block.name
+                        )));
+                    }
+                }
+            }
+            if let Some(sa) = graph.steps.get(&step.name) {
+                earlier_steps.push(sa);
+            }
         }
     }
     Ok(())

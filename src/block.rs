@@ -10,8 +10,9 @@
 //! an item's value goes, and [`stand_in`] puts a value the step's operator accepts in its
 //! place so the step can be checked and its files named.
 //!
-//! This version of arc reads and checks blocks and waits and does not run them yet:
-//! [`refuse_unbuilt`] stops a run that holds one, naming the setting it can't run.
+//! This version of arc runs `only_if:` blocks and reads and checks `for_each:`, block
+//! `retry:` and `wait:`: [`refuse_unbuilt`] stops a run that holds an unbuilt setting,
+//! naming the setting it can't run yet.
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1056,9 +1057,9 @@ pub(crate) fn refuse_publishing_sql(
     Ok(())
 }
 
-/// Refuse to run a Protocol that holds a block or a wait, naming the first setting this
-/// version of arc reads and can't run. It is the last check before a run is started, so a
-/// Protocol another check refuses still gets that check's words.
+/// Refuse to run a Protocol that holds a block setting or wait this version of arc reads
+/// and can't run yet. It is the last check before a run is started, so a Protocol another
+/// check refuses still gets that check's words.
 pub(crate) fn refuse_unbuilt(manifest: &Manifest) -> Result<()> {
     let unbuilt = |subject: String, setting: &str| {
         Err(Error::ManifestValidation(format!(
@@ -1067,14 +1068,12 @@ pub(crate) fn refuse_unbuilt(manifest: &Manifest) -> Result<()> {
     };
     for step in manifest.in_run_order() {
         if step.is_block() {
-            let setting = if step.for_each.is_some() {
-                "for_each"
-            } else if step.only_if.is_some() {
-                "only_if"
-            } else {
-                "retry"
-            };
-            return unbuilt(format!("block '{}'", step.name), setting);
+            if step.for_each.is_some() {
+                return unbuilt(format!("block '{}'", step.name), "for_each");
+            }
+            if step.retry.is_some() {
+                return unbuilt(format!("block '{}'", step.name), "retry");
+            }
         }
         if step.wait.is_some() {
             return unbuilt(format!("step '{}'", step.name), "wait");

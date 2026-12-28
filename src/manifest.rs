@@ -1845,9 +1845,22 @@ impl Manifest {
             }
         }
 
+        // Two blocks with conditions may write the same file (if both say yes in one run,
+        // the second fails before its steps start). Two steps outside such blocks, or two
+        // inside the same block, are still refused at load.
+        let all_in_distinct_conditional_blocks = |writers: &[String]| {
+            let mut blocks = std::collections::HashSet::new();
+            writers.iter().all(|name| {
+                self.block_of(name)
+                    .filter(|b| b.only_if.is_some())
+                    .is_some_and(|b| blocks.insert(b.name.as_str()))
+            })
+        };
         let shared_writers: Vec<(&str, &[String])> = declared_writers
             .iter()
-            .filter(|(_, writers)| writers.len() > 1)
+            .filter(|(_, writers)| {
+                writers.len() > 1 && !all_in_distinct_conditional_blocks(writers)
+            })
             .map(|(path, writers)| (path.as_str(), writers.as_slice()))
             .collect();
         if !shared_writers.is_empty() {

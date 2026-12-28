@@ -1292,16 +1292,18 @@ pub(super) fn scan_tokens(toks: &[(Tok, usize)]) -> Vec<(ExtensionSql, usize)> {
     found
 }
 
-/// One SQL file a Protocol runs, and the step or hook that runs it.
+/// One SQL file or inline query a Protocol runs, and the step, block or hook that runs it.
 pub(crate) struct ProtocolSql {
-    /// `step 'load'`, or `hook on_init 'setup'`.
+    /// `step 'load'`, `block 'if_prices'`, or `hook on_init 'setup'`.
     pub(crate) place: String,
-    /// The step's name, or `None` for a hook: what `ARC_FAILED_STEP` names when the check
-    /// just before it runs refuses it.
+    /// The step's or block's name, or `None` for a hook: what `ARC_FAILED_STEP` names when
+    /// the check just before it runs refuses it.
     pub(crate) step: Option<String>,
-    /// The file as the manifest names it.
+    /// The file as the manifest names it, or `"only_if"` / `"wait.for.query"` for inline SQL.
     pub(crate) file: String,
     pub(crate) path: PathBuf,
+    /// Inline SQL text for a block's `only_if` or a wait's `query`; `None` for a file on disk.
+    pub(crate) inline: Option<String>,
 }
 
 impl ProtocolSql {
@@ -1315,6 +1317,31 @@ impl ProtocolSql {
         )
     }
 
+    /// The inline `only_if` query of `block`, or `None` when the block has no condition.
+    pub(crate) fn condition(block: &Step) -> Option<Self> {
+        block.only_if.as_ref().map(|sql| ProtocolSql {
+            place: format!("block '{}'", block.name),
+            step: Some(block.name.clone()),
+            file: "only_if".to_string(),
+            path: PathBuf::from("only_if"),
+            inline: Some(sql.clone()),
+        })
+    }
+
+    /// The inline `wait.for.query` of `step`, or `None` when the step has none.
+    pub(crate) fn wait_query(step: &Step) -> Option<Self> {
+        step.wait
+            .as_ref()
+            .and_then(|w| w.r#for.query.as_ref())
+            .map(|sql| ProtocolSql {
+                place: format!("step '{}'", step.name),
+                step: Some(step.name.clone()),
+                file: "wait.for.query".to_string(),
+                path: PathBuf::from("wait.for.query"),
+                inline: Some(sql.clone()),
+            })
+    }
+
     /// The SQL file the hook in `slot` runs, or `None` when it runs a command.
     pub(crate) fn hook(slot: &str, hook: &Step, dir: &Path) -> Option<Self> {
         Self::new(format!("hook {slot} '{}'", hook.name), None, hook, dir)
@@ -1326,11 +1353,21 @@ impl ProtocolSql {
             step: name,
             file: file.to_string(),
             path: dir.join(file),
+            inline: None,
         })
+    }
+
+    /// The SQL bytes of this source: its inline text when present, otherwise the file on disk.
+    fn read_bytes(&self) -> Option<Vec<u8>> {
+        match &self.inline {
+            Some(sql) => Some(sql.as_bytes().to_vec()),
+            None => std::fs::read(&self.path).ok(),
+        }
     }
 }
 
-/// Every SQL file a Protocol's steps and hooks run: the steps in order, then the hooks.
+/// Every SQL file or inline query a Protocol's blocks, steps and hooks run: in run order,
+/// then the hooks.
 pub(crate) fn protocol_sql(manifest: &Manifest, dir: &Path) -> Vec<ProtocolSql> {
     let hooks = [
         ("on_init", &manifest.hooks.on_init),
@@ -1338,10 +1375,15 @@ pub(crate) fn protocol_sql(manifest: &Manifest, dir: &Path) -> Vec<ProtocolSql> 
         ("on_failure", &manifest.hooks.on_failure),
         ("on_exit", &manifest.hooks.on_exit),
     ];
-    let steps = manifest
-        .leaves()
-        .into_iter()
-        .filter_map(|step| ProtocolSql::step(step, dir));
+    let steps = manifest.in_run_order().into_iter().filter_map(|step| {
+        if step.is_block() {
+            ProtocolSql::condition(step)
+        } else if step.wait.is_some() {
+            ProtocolSql::wait_query(step)
+        } else {
+            ProtocolSql::step(step, dir)
+        }
+    });
     let hooks = hooks
         .into_iter()
         .filter_map(|(slot, hook)| ProtocolSql::hook(slot, hook.as_ref()?, dir));
@@ -1589,7 +1631,7 @@ pub(crate) fn check_extension_installs_with_secrets(
     for source in sql {
         // A file that is not there before the run is checked just before the step or hook
         // that runs it.
-        let Ok(bytes) = std::fs::read(&source.path) else {
+        let Some(bytes) = source.read_bytes() else {
             continue;
         };
         let found = match tokens.get(&bytes, |file| engine.tokenize(file)) {
@@ -2277,7 +2319,7 @@ impl ExtensionRecheck {
         engine: &dyn Engine,
         source: &ProtocolSql,
     ) -> Result<Vec<String>> {
-        let Ok(bytes) = std::fs::read(&source.path) else {
+        let Some(bytes) = source.read_bytes() else {
             return Ok(Vec::new());
         };
         self.check_bytes(engine, source, &bytes)
@@ -2292,7 +2334,7 @@ impl ExtensionRecheck {
         engine: &dyn Engine,
         source: &ProtocolSql,
     ) -> Result<(Vec<String>, PreparedSql)> {
-        let Ok(bytes) = std::fs::read(&source.path) else {
+        let Some(bytes) = source.read_bytes() else {
             self.skipped_installs
                 .retain(|entry| entry.place != source.place);
             return Ok((Vec::new(), PreparedSql::original(&source.path)));
@@ -2335,7 +2377,7 @@ impl ExtensionRecheck {
     ) -> Result<()> {
         let mut refusals = Vec::new();
         for source in sql {
-            let Ok(bytes) = std::fs::read(&source.path) else {
+            let Some(bytes) = source.read_bytes() else {
                 continue;
             };
             let file_tokens = self
