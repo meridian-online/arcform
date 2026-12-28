@@ -92,7 +92,7 @@ pub(super) fn run(cfg: &ReduceColumnsConfig, dir: &Path) -> Outcome<String> {
             None => {
                 let fit = Fit::make(cfg.method, &table, k)?;
                 if let Some((name, path)) = &kept {
-                    fit.write(path)
+                    fit.write(dir, path)
                         .map_err(|e| format!("write the fit {name}: {e}"))?;
                 }
                 (fit, String::new())
@@ -113,7 +113,7 @@ pub(super) fn run(cfg: &ReduceColumnsConfig, dir: &Path) -> Outcome<String> {
     };
 
     table
-        .write(&at(&cfg.out), &parts, &fit_id)
+        .write(dir, &at(&cfg.out), &parts, &fit_id)
         .map_err(|e| format!("write {}: {e}", cfg.out))?;
     Ok(said)
 }
@@ -284,9 +284,9 @@ impl Table {
         })
     }
 
-    /// Write every input column, then `parts` and `fit_id`, to `out`, which is replaced
-    /// only by a file written in full.
-    fn write(&self, out: &Path, parts: &Array2<f64>, fit_id: &str) -> Outcome<()> {
+    /// Write every input column, then `parts` and `fit_id`, to `out`, a place in the
+    /// Protocol at `dir`, which is replaced only by a file written in full.
+    fn write(&self, dir: &Path, out: &Path, parts: &Array2<f64>, fit_id: &str) -> Outcome<()> {
         let shown = |e: duckdb::Error| e.to_string();
         let names: Vec<String> = (0..parts.ncols()).map(component).collect();
         self.conn
@@ -307,12 +307,11 @@ impl Table {
             }
             appender.flush().map_err(shown)?;
         }
-        let folder = out.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-        // Beside `out`, so the rename stays on one file system.
-        let part = tempfile_beside(out);
-        let written = self
-            .conn
+        // DuckDB writes by path, so it writes to a private folder, and the bytes are put in
+        // place by the writer that holds the checked folder open.
+        let scratch = crate::inspect::ScratchDir::new().map_err(|e| e.to_string())?;
+        let part = scratch.path().join("out.parquet");
+        self.conn
             .execute_batch(&format!(
                 "COPY (SELECT s.* EXCLUDE ({ROW}), p.{}, '{}' AS {FIT_ID} \
                  FROM arc_src s JOIN arc_parts p ON s.{ROW} = p.{ROW} ORDER BY s.{ROW}) \
@@ -321,19 +320,10 @@ impl Table {
                 sql_lit(fit_id),
                 sql_lit(&part.display().to_string())
             ))
-            .map_err(shown)
-            .and_then(|()| std::fs::rename(&part, out).map_err(|e| e.to_string()));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&part);
-        }
-        written
+            .map_err(shown)?;
+        let bytes = std::fs::read(&part).map_err(|e| e.to_string())?;
+        crate::protocol_files::replace_file(dir, out, &bytes).map_err(|e| e.to_string())
     }
-}
-
-/// A name in `out`'s folder that no other step of the run, or other run, uses.
-fn tempfile_beside(out: &Path) -> std::path::PathBuf {
-    let name = out.file_name().unwrap_or_default().to_string_lossy();
-    out.with_file_name(format!(".{name}.{}.tmp", std::process::id()))
 }
 
 // ── PCA and SVD ──────────────────────────────────────────────────────────────
@@ -504,13 +494,10 @@ impl Fit {
         Ok(())
     }
 
-    fn write(&self, path: &Path) -> Outcome<()> {
-        if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-        }
+    fn write(&self, dir: &Path, path: &Path) -> Outcome<()> {
         let mut text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         text.push('\n');
-        crate::edit::write_atomic(path, text.as_bytes()).map_err(|e| e.to_string())
+        crate::protocol_files::replace_file(dir, path, text.as_bytes()).map_err(|e| e.to_string())
     }
 
     /// Each row's components. A row's answer depends on that row alone, added up in one
@@ -899,7 +886,7 @@ mod tests {
         }));
         assert_eq!(Fit::read(&path).unwrap(), None);
         let fit = Fit::make(Method::Pca, &given, 2).unwrap();
-        fit.write(&path).unwrap();
+        fit.write(dir.path(), &path).unwrap();
         assert_eq!(Fit::read(&path).unwrap().as_ref(), Some(&fit));
         fit.describes(Method::Pca, &given, 2).unwrap();
 

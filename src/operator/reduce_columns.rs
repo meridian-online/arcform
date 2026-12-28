@@ -160,23 +160,15 @@ impl ReduceColumnsConfig {
         Ok(())
     }
 
-    /// Refuse an `out` or `fit` that resolves outside the Protocol's folder on disk,
-    /// before anything is created: [`Self::validate`] reads the paths by name, and a
-    /// symbolic link inside the folder could still carry a write out of it.
+    /// Refuse an `out` or `fit` arc may not replace, before anything is read or created:
+    /// [`Self::validate`] reads the paths by name, and a symbolic link inside the folder
+    /// could still carry a write out of it, or onto a spec or a version log.
     #[cfg(feature = "reduce-columns")]
-    fn refuse_writes_outside(&self, dir: &std::path::Path) -> Result<()> {
-        for (key, path) in
-            std::iter::once(("out", &self.out)).chain(self.fit.iter().map(|f| ("fit", f)))
-        {
-            let at = dir.join(normalize_declared_path(path));
-            if !crate::protocol_files::resolves_inside_for_replace(dir, &at)? {
-                return Err(refused(format!(
-                    "`{key}: {path}` resolves outside the Protocol's folder through a \
-                     symbolic link, and the step writes only inside it"
-                )));
-            }
-        }
-        Ok(())
+    fn refuse_writes(&self, dir: &std::path::Path) -> Result<()> {
+        let files: Vec<(&str, &str)> = std::iter::once(("out", self.out.as_str()))
+            .chain(self.fit.iter().map(|fit| ("fit", fit.as_str())))
+            .collect();
+        super::packaged_script::refuse_file_writes_outside(NAME, &files, dir)
     }
 }
 
@@ -218,7 +210,7 @@ impl Operator for ReduceColumns {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = ReduceColumnsConfig::parse(with)?;
         cfg.validate()?;
-        cfg.refuse_writes_outside(ctx.dir)?;
+        cfg.refuse_writes(ctx.dir)?;
         let said = solve::run(&cfg, ctx.dir).map_err(|why| Error::StepFailed {
             step: String::new(), // the runner fills in the step's name
             code: 1,

@@ -320,3 +320,22 @@ fn a_link_that_leaves_the_protocol_is_not_written_through() {
     );
     assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn a_spec_or_a_version_log_is_not_written_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_input(root, 20);
+    std::fs::create_dir_all(root.join("child")).unwrap();
+    for kept in ["child/arcform.yaml", "child/protocol-versions.jsonl"] {
+        std::fs::write(root.join(kept), "kept").unwrap();
+        write_protocol(root, &format!("columns: [a, b]\nmethod: pca\nfit: {kept}"));
+        let (ok, said) = run(root);
+        assert!(
+            !ok && said.contains("does not write over"),
+            "{kept}\n{said}"
+        );
+        assert_eq!(std::fs::read_to_string(root.join(kept)).unwrap(), "kept");
+        assert!(!root.join("build/out.parquet").exists(), "{kept}");
+    }
+}
