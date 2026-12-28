@@ -2773,6 +2773,9 @@ params:
   make_part:
     type: string
     default: "no"
+  val:
+    type: string
+    default: "1"
 steps:
   - name: if_part
     only_if: "SELECT getenv('ARC_PARAM_MAKE_PART') = 'yes'"
@@ -2788,7 +2791,7 @@ steps:
         ),
         (
             "write_part.sql",
-            "COPY (SELECT 1 AS id) TO 'build/raw/a.parquet' (FORMAT PARQUET);",
+            "COPY (SELECT CAST(getenv('ARC_PARAM_VAL') AS INT) AS id) TO 'build/raw/a.parquet' (FORMAT PARQUET);",
         ),
         (
             "check_parts.sql",
@@ -2796,13 +2799,13 @@ steps:
         ),
         (
             "read_parts.sql",
-            "CREATE OR REPLACE TABLE summary AS SELECT count(*) AS n FROM read_parquet('build/raw/*.parquet');",
+            "CREATE OR REPLACE TABLE summary AS SELECT sum(id) AS total FROM read_parquet('build/raw/*.parquet');",
         ),
     ]);
 
     // Run 1 (no): check_parts skips condition_no and read_parts skips upstream_skipped
     // rather than failing on an unmatched glob.
-    let (code, stdout, stderr) = run_params(dir.path(), &[("make_part", "no")]);
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_part", "no"), ("val", "1")]);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     let l1 = log(dir.path());
     assert_eq!(
@@ -2817,8 +2820,8 @@ steps:
     );
     assert_eq!(l1["run"]["checks"]["not_run"], 1, "{l1}");
 
-    // Run 2 (yes): inner glob check is allowed and passes; downstream glob reader runs.
-    let (code, stdout, stderr) = run_params(dir.path(), &[("make_part", "yes")]);
+    // Run 2 (yes, val=1): inner glob check is allowed and passes; downstream glob reader runs.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_part", "yes"), ("val", "1")]);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     let l2 = log(dir.path());
     assert_eq!(
@@ -2831,7 +2834,35 @@ steps:
         "success",
         "{l2}"
     );
-    assert_eq!(rows(dir.path(), "SELECT n FROM summary"), vec![vec!["1"]]);
+    assert_eq!(
+        rows(dir.path(), "SELECT total FROM summary"),
+        vec![vec!["1"]]
+    );
+
+    // Run 3 (no): read_parts is upstream_skipped.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_part", "no"), ("val", "1")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    assert_eq!(
+        entry(&l3, "read_parts")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l3}"
+    );
+
+    // Run 4 (yes, val=2): block resumes and rewrites build/raw/a.parquet with id=2;
+    // read_parts must re-run (not skip as hash_clean) and update summary to 2.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_part", "yes"), ("val", "2")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l4 = log(dir.path());
+    assert_eq!(
+        entry(&l4, "read_parts")["status"]["state"],
+        "success",
+        "{l4}"
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT total FROM summary"),
+        vec![vec!["2"]]
+    );
 }
 
 #[test]
@@ -3370,12 +3401,15 @@ params:
   make_files:
     type: string
     default: "no"
+  val:
+    type: string
+    default: "1"
 steps:
   - name: if_files
     only_if: "SELECT getenv('ARC_PARAM_MAKE_FILES') = 'yes'"
     steps:
       - name: write_glob
-        command: "mkdir -p build/raw && printf 'id\\n1\\n' > build/raw/a.csv"
+        command: "mkdir -p build/raw && printf 'id\\n%s\\n' \"$ARC_PARAM_VAL\" > build/raw/a.csv"
         produces:
           - build/raw/*.csv
       - name: check_a
@@ -3391,13 +3425,13 @@ steps:
         ),
         (
             "read_a.sql",
-            "CREATE OR REPLACE TABLE summary AS SELECT count(*) AS n FROM read_csv_auto('build/raw/a.csv');",
+            "CREATE OR REPLACE TABLE summary AS SELECT sum(id) AS total FROM read_csv_auto('build/raw/a.csv');",
         ),
     ]);
 
     // Run 1 (no): check_a is allowed at load and skips condition_no; read_a skips
     // upstream_skipped rather than failing on missing build/raw/a.csv.
-    let (code, stdout, stderr) = run_params(dir.path(), &[("make_files", "no")]);
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_files", "no"), ("val", "1")]);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     let l1 = log(dir.path());
     assert_eq!(
@@ -3412,14 +3446,49 @@ steps:
     );
     assert_eq!(l1["run"]["checks"]["not_run"], 1, "{l1}");
 
-    // Run 2 (yes): check_a runs and passes; read_a loads build/raw/a.csv.
-    let (code, stdout, stderr) = run_params(dir.path(), &[("make_files", "yes")]);
+    // Run 2 (yes, val=1): check_a runs and passes; read_a loads build/raw/a.csv.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_files", "yes"), ("val", "1")]);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     let l2 = log(dir.path());
     assert_eq!(entry(&l2, "check_a")["status"]["state"], "success", "{l2}");
     assert_eq!(entry(&l2, "read_a")["status"]["state"], "success", "{l2}");
     assert_eq!(l2["run"]["checks"]["passed"], 1, "{l2}");
-    assert_eq!(rows(dir.path(), "SELECT n FROM summary"), vec![vec!["1"]]);
+    assert_eq!(
+        rows(dir.path(), "SELECT total FROM summary"),
+        vec![vec!["1"]]
+    );
+
+    // Run 3 (no): read_a is upstream_skipped.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_files", "no"), ("val", "1")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    assert_eq!(
+        entry(&l3, "read_a")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l3}"
+    );
+
+    // Run 4 (yes, val=2): write_glob rewrites build/raw/a.csv with id=2; read_a must
+    // re-run and load total=2.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_files", "yes"), ("val", "2")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l4 = log(dir.path());
+    assert_eq!(entry(&l4, "read_a")["status"]["state"], "success", "{l4}");
+    assert_eq!(
+        rows(dir.path(), "SELECT total FROM summary"),
+        vec![vec!["2"]]
+    );
+
+    // Run 5 (yes, val=2 again): ungated write_glob rewrites identical bytes; read_a skips
+    // as hash_clean via upstream_unchanged.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_files", "yes"), ("val", "2")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l5 = log(dir.path());
+    assert_eq!(
+        entry(&l5, "read_a")["status"]["skip_reason"],
+        "hash_clean",
+        "{l5}"
+    );
 }
 
 #[test]
@@ -4434,4 +4503,60 @@ steps:
         "{l2}"
     );
     assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["1"]]);
+}
+
+#[test]
+fn local_connection_create_if_not_exists_does_not_duplicate_downstream_insert_on_rerun() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+connections:
+  side:
+    type: duckdb
+    path: build/side.db
+    read_only: false
+steps:
+  - name: make_t
+    sql: make_t.sql
+  - name: insert_t
+    sql: insert_t.sql
+"#,
+        ),
+        ("make_t.sql", "CREATE TABLE IF NOT EXISTS side.t (id INT);"),
+        ("insert_t.sql", "INSERT INTO side.t VALUES (1);"),
+    ]);
+
+    let side_count = || -> String {
+        let out = std::process::Command::new("duckdb")
+            .args([
+                "-csv",
+                "-noheader",
+                dir.path().join("build/side.db").to_str().unwrap(),
+                "SELECT count(*) FROM t;",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+
+    // Run 1: creates side.t and inserts 1 row.
+    let (code, stdout, stderr) = run_params(dir.path(), &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(side_count(), "1");
+
+    // Run 2 (nothing changed): even though make_t's whole-file hash changed after insert_t,
+    // CREATE TABLE IF NOT EXISTS does not replace side.t, so insert_t stays hash_clean and
+    // does not append a duplicate row.
+    let (code, stdout, stderr) = run_params(dir.path(), &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "insert_t")["status"]["skip_reason"],
+        "hash_clean",
+        "{l2}"
+    );
+    assert_eq!(side_count(), "1");
 }

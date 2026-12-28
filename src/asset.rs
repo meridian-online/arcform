@@ -91,6 +91,12 @@ pub struct StepAssets {
     /// Qualified tables (`<alias>.<table>`, lowercased) created, changed, or destroyed
     /// through a local file-backed connection.
     pub(crate) through_creates: BTreeSet<String>,
+    /// Subset of `through_creates` whose contents this step replaces when it runs
+    /// (`CREATE OR REPLACE`, `DROP` + `CREATE` in the same step, or `database_write`
+    /// with `mode: replace`). Used for mutation staleness propagation so non-replacing
+    /// creates (`CREATE TABLE IF NOT EXISTS`, `database_write` `mode: add_new`) do not
+    /// force later mutators to repeat on unchanged re-runs.
+    pub(crate) through_replaces: BTreeSet<String>,
     pub(crate) through_changes: BTreeSet<String>,
     pub(crate) through_destroys: BTreeSet<String>,
 }
@@ -697,12 +703,26 @@ impl AssetGraph {
                         step_assets
                             .through_creates
                             .extend(sql_assets.through_creates.values().flatten().cloned());
+                        for stmt in &step_sql.statements {
+                            if stmt.form == crate::protocol_reading::StatementForm::CreateOrReplace
+                            {
+                                step_assets
+                                    .through_replaces
+                                    .extend(stmt.through_creates.values().flatten().cloned());
+                            }
+                        }
                         step_assets
                             .through_changes
                             .extend(sql_assets.through_changes.values().flatten().cloned());
                         step_assets
                             .through_destroys
                             .extend(sql_assets.through_destroys.values().flatten().cloned());
+                        for table in step_assets
+                            .through_creates
+                            .intersection(&step_assets.through_destroys)
+                        {
+                            step_assets.through_replaces.insert(table.clone());
+                        }
                         step_assets.internal.extend(sql_assets.internal);
                         step_assets.destroys.extend(sql_assets.destroys);
                         step_assets.tracks_creates.extend(sql_assets.tracks_creates);
@@ -765,7 +785,17 @@ impl AssetGraph {
                                     Some(ConnectionAssetTarget::LocalFile(_))
                                 )
                             {
-                                step_assets.through_creates.insert(asset.to_lowercase());
+                                let table = asset.to_lowercase();
+                                step_assets.through_creates.insert(table.clone());
+                                let is_add_new = step
+                                    .with
+                                    .as_ref()
+                                    .and_then(|w| w.get("mode"))
+                                    .and_then(|v| v.as_str())
+                                    == Some("add_new");
+                                if !is_add_new {
+                                    step_assets.through_replaces.insert(table);
+                                }
                             }
                         }
                         for asset in &op_assets.reads {
@@ -1280,8 +1310,9 @@ impl AssetGraph {
                 if affected.contains(step_name) {
                     continue;
                 }
-                // Check if this step reads any asset produced by an affected step (directly
-                // or as a file/path inside an earlier affected step's produced directory).
+                // Check if this step reads any asset produced by an affected step (directly,
+                // as a file inside an earlier produced directory or pattern, or via a
+                // glob/directory read covering an earlier created asset).
                 let reads_affected = step_assets.reads.iter().any(|read_asset| {
                     let read_kind = step_assets
                         .declared_kind
@@ -1295,7 +1326,7 @@ impl AssetGraph {
                                     .get(step_name.as_str())
                                     .zip(index_of.get(s.as_str()))
                                     .is_some_and(|(&step_pos, &p)| p < step_pos)
-                                    && sa.produces_or_contains(read_asset, read_kind))
+                                    && sa.feeds_read(read_asset, read_kind))
                         })
                     })
                 });
@@ -1313,7 +1344,8 @@ impl AssetGraph {
                     });
                 // Or if it runs later and mutates, destroys, or tracks an asset created/rebuilt
                 // by an earlier affected step (matching filesystem path spellings via
-                // `creates_matching`, and local-connection tables via `through_creates`).
+                // `creates_matching`, and replacing local-connection table creates via
+                // `through_replaces`).
                 let mutates_earlier_affected =
                     index_of.get(step_name.as_str()).is_some_and(|&step_pos| {
                         let direct = step_assets
@@ -1345,7 +1377,7 @@ impl AssetGraph {
                                         && self
                                             .steps
                                             .get(s)
-                                            .is_some_and(|sa| sa.through_creates.contains(table))
+                                            .is_some_and(|sa| sa.through_replaces.contains(table))
                                 })
                             });
                         direct || through
@@ -1516,6 +1548,16 @@ impl StepAssets {
                 .unwrap_or(AssetKind::Table);
             assets_match(produced, prod_kind, asset, kind)
         })
+    }
+
+    /// Whether this step (running earlier than the reader) feeds `read_asset`:
+    /// produces/contains it directly (`produces_or_contains`), creates a `Pattern`
+    /// matching a `File` read (`creates_or_contains`), or creates an asset covered by a
+    /// `Pattern` or `Directory` read (`creates_covered_by`).
+    pub(crate) fn feeds_read(&self, read_asset: &str, read_kind: AssetKind) -> bool {
+        self.produces_or_contains(read_asset, read_kind)
+            || self.creates_or_contains(read_asset, read_kind)
+            || !self.creates_covered_by(read_asset, read_kind).is_empty()
     }
 
     /// Whether this step produces `read_asset` directly (normalising filesystem paths so
@@ -4066,6 +4108,21 @@ steps:
         let p = dir.path();
         std::fs::create_dir_all(p.join("models")).unwrap();
         std::fs::write(
+            p.join("models/init_if_absent.sql"),
+            "CREATE TABLE IF NOT EXISTS side.t (id INT);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/drop_and_create.sql"),
+            "DROP TABLE IF EXISTS side.u;\nCREATE TABLE side.u (id INT);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/insert_u.sql"),
+            "INSERT INTO side.u VALUES (1);\n",
+        )
+        .unwrap();
+        std::fs::write(
             p.join("models/make_t.sql"),
             "CREATE OR REPLACE TABLE side.t AS SELECT 1 AS id;\n",
         )
@@ -4080,12 +4137,24 @@ steps:
             "INSERT INTO side.t VALUES (3);\n",
         )
         .unwrap();
+        std::fs::write(
+            p.join("models/write_part.sql"),
+            "COPY (SELECT 1 AS id) TO 'build/raw/a.parquet' (FORMAT PARQUET);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/read_glob.sql"),
+            "CREATE OR REPLACE TABLE summary AS SELECT * FROM read_parquet('build/raw/*.parquet');\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/read_csv_file.sql"),
+            "CREATE OR REPLACE TABLE csv_summary AS SELECT * FROM read_csv('build/glob/a.csv');\n",
+        )
+        .unwrap();
 
-        // Command step creates `build/side.db`, connection path is `./build/side.db`,
-        // `make_t` creates `side.t` (`through_creates`), `bump_t` and `insert_t` insert
-        // into `side.t` (`through_changes`).
         let manifest = Manifest::from_yaml_str(
-            "name: mut_prop\nengine: duckdb\nconnections:\n  side:\n    type: duckdb\n    path: ./build/side.db\nsteps:\n  - name: make_side\n    command: true\n    produces: [build/side.db]\n  - name: make_t\n    sql: models/make_t.sql\n  - name: bump_t\n    sql: models/bump_t.sql\n  - name: insert_t\n    sql: models/insert_t.sql\n",
+            "name: mut_prop\nengine: duckdb\nconnections:\n  side:\n    type: duckdb\n    path: ./build/side.db\nsteps:\n  - name: make_side\n    command: true\n    produces: [build/side.db]\n  - name: init_if_absent\n    sql: models/init_if_absent.sql\n  - name: make_t\n    sql: models/make_t.sql\n  - name: bump_t\n    sql: models/bump_t.sql\n  - name: insert_t\n    sql: models/insert_t.sql\n  - name: drop_and_create\n    sql: models/drop_and_create.sql\n  - name: insert_u\n    sql: models/insert_u.sql\n  - name: write_part\n    sql: models/write_part.sql\n  - name: read_glob\n    sql: models/read_glob.sql\n  - name: write_glob\n    command: true\n    produces: [build/glob/*.csv]\n  - name: read_csv_file\n    sql: models/read_csv_file.sql\n  - name: dw_replace\n    op: database_write@1\n    with:\n      table: summary\n      connection: side\n      into: r\n      mode: replace\n  - name: dw_add_new\n    op: database_write@1\n    with:\n      table: summary\n      connection: side\n      into: a\n      mode: add_new\n      key: [id]\n",
         )
         .unwrap();
         let graph = AssetGraph::build(&manifest, p);
@@ -4100,11 +4169,51 @@ steps:
             "{from_table:?}"
         );
 
+        // `DROP` + `CREATE` in one step replaces the table and propagates to `insert_u`.
+        let from_drop_create = graph.downstream_steps(&["drop_and_create".to_string()]);
+        assert!(
+            from_drop_create.contains(&"insert_u".to_string()),
+            "{from_drop_create:?}"
+        );
+
+        // `CREATE TABLE IF NOT EXISTS` does not replace existing rows, so it does not
+        // force `bump_t` / `insert_t` to repeat.
+        let from_if_absent = graph.downstream_steps(&["init_if_absent".to_string()]);
+        assert!(
+            !from_if_absent.contains(&"insert_t".to_string()),
+            "{from_if_absent:?}"
+        );
+
         // An earlier in-place mutator (`bump_t`) does not force a later mutator (`insert_t`).
         let from_bump = graph.downstream_steps(&["bump_t".to_string()]);
         assert!(
             !from_bump.contains(&"insert_t".to_string()),
             "{from_bump:?}"
+        );
+
+        // `database_write` mode `replace` records `through_replaces`, while `add_new` does not.
+        assert!(
+            graph.steps["dw_replace"]
+                .through_replaces
+                .contains("side.r")
+        );
+        assert!(
+            !graph.steps["dw_add_new"]
+                .through_replaces
+                .contains("side.a")
+        );
+        assert!(graph.steps["dw_add_new"].through_creates.contains("side.a"));
+
+        // Glob reader links to file maker, and file reader links to glob maker.
+        assert!(
+            graph
+                .downstream_steps(&["write_part".to_string()])
+                .contains(&"read_glob".to_string())
+        );
+        assert!(
+            graph
+                .downstream_steps(&["write_glob".to_string()])
+                .contains(&"read_csv_file".to_string())
         );
     }
 }
