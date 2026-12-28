@@ -3475,3 +3475,66 @@ steps:
         "{l2}"
     );
 }
+
+#[test]
+fn folder_output_omits_leftovers_from_skipped_whole_folder_maker_when_active_file_maker_runs() {
+    let dir = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+params:
+  mode:
+    type: string
+    default: api
+outputs:
+  - build/parts
+steps:
+  - name: from_api
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'api'"
+    steps:
+      - name: write_api_parts
+        command: "mkdir -p build/parts && printf 'api\\n' > build/parts/api_part.csv"
+        produces:
+          - build/parts/
+  - name: from_file
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'file'"
+    steps:
+      - name: write_file_part
+        command: "mkdir -p build/parts && printf 'file\\n' > build/parts/all.csv"
+        produces:
+          - build/parts/all.csv
+"#,
+    )]);
+
+    // Run 1 (api): creates build/parts/api_part.csv via whole-folder producer `build/parts/`.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "api")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // Run 2 (file): from_api is skipped (leaving api_part.csv on disk), while from_file
+    // writes build/parts/all.csv. The declared output must keep all.csv and omit the
+    // leftover api_part.csv from the skipped whole-folder maker.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("mode", "file")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    let parts_out = l2["outputs"]
+        .as_array()
+        .expect("outputs array")
+        .iter()
+        .find(|o| o["path"] == "build/parts")
+        .unwrap_or_else(|| panic!("missing build/parts output in {l2}"));
+    assert!(
+        parts_out.get("not_made").is_none() || parts_out["not_made"] == false,
+        "{parts_out}"
+    );
+    let paths: Vec<&str> = parts_out["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        vec!["build/parts/all.csv"],
+        "leftover api_part.csv from skipped whole-folder maker must be omitted: {parts_out}"
+    );
+}

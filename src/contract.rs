@@ -1440,6 +1440,7 @@ pub(crate) fn skipped_outputs_for_run(
         let prefix = format!("{key}/");
         let mut whole_creators: Vec<&str> = Vec::new();
         let mut all_creators: Vec<&str> = Vec::new();
+        let mut whole_dir_creators: BTreeMap<(String, AssetKind), Vec<&str>> = BTreeMap::new();
         let mut inner_creators: BTreeMap<(String, AssetKind), Vec<&str>> = BTreeMap::new();
         let mut active_assets: Vec<(String, AssetKind)> = Vec::new();
         let declared_meta =
@@ -1491,8 +1492,14 @@ pub(crate) fn skipped_outputs_for_run(
                     }
                     if is_whole {
                         matched_whole = true;
-                        if prod_norm == key && prod_kind == AssetKind::Directory {
-                            dir_kind = true;
+                        if prod_kind == AssetKind::Directory {
+                            if prod_norm == key {
+                                dir_kind = true;
+                            }
+                            whole_dir_creators
+                                .entry((prod_norm, prod_kind))
+                                .or_default()
+                                .push(step.name.as_str());
                         }
                     } else {
                         dir_kind = true;
@@ -1511,7 +1518,7 @@ pub(crate) fn skipped_outputs_for_run(
                 all_creators.push(step.name.as_str());
             }
         }
-        let skipped_inner: Vec<(String, AssetKind)> = inner_creators
+        let mut skipped_inner: Vec<(String, AssetKind)> = inner_creators
             .into_iter()
             .filter(|(_, steps)| {
                 !steps.is_empty() && steps.iter().all(|c| is_condition_skipped(outcomes, c))
@@ -1527,6 +1534,19 @@ pub(crate) fn skipped_outputs_for_run(
                 .whole
                 .insert(key, if dir_kind { "directory" } else { "file" }.to_string());
             continue;
+        }
+        if !all_skipped {
+            // When at least one creator is active alongside a condition-skipped whole-folder
+            // creator (`Directory` at or above the declared output), treat the skipped folder
+            // asset like a skipped `/**` glob: omit leftover files from the skipped folder
+            // creator while `active_assets` keeps everything the active creator(s) cover.
+            // (Any undeclared file in that shared folder is indistinguishable from a leftover
+            // of the skipped folder maker and is omitted unless covered by an active creator.)
+            for (asset, steps) in whole_dir_creators {
+                if !steps.is_empty() && steps.iter().all(|c| is_condition_skipped(outcomes, c)) {
+                    skipped_inner.push(asset);
+                }
+            }
         }
         if all_skipped {
             // Only inner paths inside this declared folder were created by skipped steps.
