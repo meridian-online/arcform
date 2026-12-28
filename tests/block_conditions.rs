@@ -1906,3 +1906,172 @@ steps:
         "{l}"
     );
 }
+
+#[test]
+fn arc_test_keeps_emptied_conditional_block_condition_for_skip_and_two_yes_checks() {
+    // 1. Two opposite blocks where the fixtured block says no too (`mode: none`): loader
+    //    must be upstream_skipped rather than running against the placed fixture, and
+    //    when both blocks say yes (`mode: both`), the two-yes collision must still fire.
+    let two_blocks = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  mode:
+    type: string
+    default: api
+steps:
+  - name: from_api
+    only_if: "SELECT getenv('ARC_PARAM_MODE') IN ('api', 'both')"
+    steps:
+      - name: fetch_api
+        op: http_fetch@1
+        with:
+          url: https://example.com/raw.csv
+          out: build/raw.csv
+  - name: from_file
+    only_if: "SELECT getenv('ARC_PARAM_MODE') IN ('file', 'both')"
+    steps:
+      - name: make_file
+        sql: make_file.sql
+  - name: load
+    sql: load.sql
+"#,
+        ),
+        (
+            "make_file.sql",
+            "COPY (SELECT 1 AS id, 99 AS price) TO 'build/raw.csv' (HEADER, DELIMITER ',');",
+        ),
+        (
+            "load.sql",
+            "CREATE OR REPLACE TABLE prices AS SELECT * FROM read_csv('build/raw.csv', header = true);",
+        ),
+        ("testdata/good.csv", "id,price\n1,10\n"),
+        (
+            "tests.yaml",
+            r#"- name: both_no_skips_loader
+  risk: loader must skip when both blocks say no even with a fixture
+  params:
+    mode: none
+  fixtures:
+    fetch_api: testdata/good.csv
+  checks:
+    - SELECT * FROM prices WHERE price < 0
+- name: both_yes_fails_collision
+  risk: two-yes collision must still fail when one block is fixtured
+  params:
+    mode: both
+  fixtures:
+    fetch_api: testdata/good.csv
+  expect:
+    fails_with: both said yes
+"#,
+        ),
+    ]);
+
+    let (code, stdout, stderr) = arc_cmd(two_blocks.path(), &["test", "both_no_skips_loader"], &[]);
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("check 1 did not run") && combined.contains("from_api"),
+        "expected skipped inline check naming from_api, got:\n{combined}"
+    );
+
+    let (code, stdout, stderr) = arc_cmd(
+        two_blocks.path(),
+        &["test", "both_yes_fails_collision"],
+        &[],
+    );
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // 2. Single conditional block emptied by a fixture whose condition says no: downstream
+    //    loader must be upstream_skipped rather than running against the fixture.
+    let single_block = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  mode:
+    type: string
+    default: "no"
+steps:
+  - name: only_api
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'yes'"
+    steps:
+      - name: fetch_api
+        op: http_fetch@1
+        with:
+          url: https://example.com/raw.csv
+          out: build/raw.csv
+  - name: load
+    sql: load.sql
+"#,
+        ),
+        (
+            "load.sql",
+            "CREATE OR REPLACE TABLE prices AS SELECT * FROM read_csv('build/raw.csv', header = true);",
+        ),
+        ("testdata/good.csv", "id,price\n1,10\n"),
+        (
+            "tests.yaml",
+            r#"- name: single_no_skips_loader
+  risk: loader must skip when sole fixtured block says no
+  params:
+    mode: "no"
+  fixtures:
+    fetch_api: testdata/good.csv
+  checks:
+    - SELECT * FROM prices WHERE price < 0
+"#,
+        ),
+    ]);
+    let (code, stdout, stderr) = arc_cmd(
+        single_block.path(),
+        &["test", "single_no_skips_loader"],
+        &[],
+    );
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("check 1 did not run") && combined.contains("only_api"),
+        "expected skipped inline check naming only_api, got:\n{combined}"
+    );
+}
+
+#[test]
+fn skipped_table_with_same_name_as_file_output_does_not_mark_output_not_made() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: write_file
+    command: "printf 'ok\n' > results"
+  - name: maybe_table
+    only_if: "SELECT false"
+    steps:
+      - name: make_table
+        sql: make_table.sql
+outputs:
+  - results
+"#,
+        ),
+        (
+            "make_table.sql",
+            "CREATE OR REPLACE TABLE results AS SELECT 1 AS id;",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l = log(dir.path());
+    let outputs = l["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 1, "{l}");
+    assert_eq!(outputs[0]["path"], "results", "{l}");
+    assert_eq!(outputs[0]["kind"], "file", "{l}");
+    assert!(outputs[0].get("not_made").is_none(), "{l}");
+    assert_eq!(outputs[0]["files"].as_array().unwrap().len(), 1, "{l}");
+}

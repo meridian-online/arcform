@@ -574,7 +574,11 @@ pub(crate) fn plan_test(
         }
     }
 
-    let placed_block_assets = placed_block_assets(manifest, graph, &removed_steps);
+    let fixtured_steps: BTreeSet<&str> = placements.iter().map(|p| p.step_name.as_str()).collect();
+    let placed_block_assets = placed_block_assets(manifest, graph, |block, step| {
+        let _ = block;
+        removed_steps.iter().any(|r| r == &step.name) && fixtured_steps.contains(step.name.as_str())
+    });
     Ok(TestPlan {
         removed_steps,
         placements,
@@ -585,12 +589,12 @@ pub(crate) fn plan_test(
     })
 }
 
-/// Assets created by steps inside conditional blocks (`only_if:`) that were removed from
-/// the test or served copy (replaced by fixtures or served files), keyed by block name.
+/// Assets created by steps inside conditional blocks (`only_if:`) that were replaced by
+/// fixtures or served files in the test or served copy, keyed by block name.
 pub(super) fn placed_block_assets(
     manifest: &Manifest,
     graph: &AssetGraph,
-    removed_steps: &[String],
+    mut include_step: impl FnMut(&Step, &Step) -> bool,
 ) -> BTreeMap<String, Vec<(String, AssetKind)>> {
     let mut out: BTreeMap<String, Vec<(String, AssetKind)>> = BTreeMap::new();
     for block in manifest.blocks() {
@@ -598,7 +602,7 @@ pub(super) fn placed_block_assets(
             continue;
         }
         for step in block.steps.as_deref().unwrap_or_default() {
-            if !removed_steps.iter().any(|r| r == &step.name) {
+            if !include_step(block, step) {
                 continue;
             }
             if let Some(sa) = graph.steps.get(&step.name) {

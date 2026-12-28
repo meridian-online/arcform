@@ -1492,6 +1492,9 @@ fn skipped_output_block(child_contract: &Contract, norm_output: &str) -> Option<
     let mut frontier: Vec<String> = Vec::new();
     let mut visited: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for asset in &child_contract.assets {
+        if !matches!(asset.kind.as_str(), "file" | "directory") {
+            continue;
+        }
         let asset_key =
             normalize_declared_path(asset.path.as_deref().unwrap_or(&asset.name)).to_lowercase();
         let matches = asset_key == key

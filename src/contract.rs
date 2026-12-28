@@ -1410,12 +1410,18 @@ pub(crate) fn skipped_outputs_for_run(
                 continue;
             };
             for produced in &sa.produces {
-                let prod_norm = crate::manifest::normalize_declared_path(produced).to_lowercase();
                 let prod_kind = sa
                     .declared_kind
                     .get(produced)
                     .copied()
                     .unwrap_or_else(|| default_kind_for_declared_name(produced));
+                if !matches!(
+                    prod_kind,
+                    AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+                ) {
+                    continue;
+                }
+                let prod_norm = crate::manifest::normalize_declared_path(produced).to_lowercase();
                 let matches = prod_norm == key
                     || prod_norm.starts_with(&prefix)
                     || (prod_kind == AssetKind::Directory

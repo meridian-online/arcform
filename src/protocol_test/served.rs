@@ -547,7 +547,15 @@ fn inspect(
             .leaves()
             .into_iter()
             .any(|s| keep(&s.name) && resolved_step_connection(manifest, s).is_some());
-    let placed_block_assets = super::plan::placed_block_assets(manifest, graph, &removed_steps);
+    let placed_block_assets = super::plan::placed_block_assets(manifest, graph, |block, step| {
+        removed_steps.iter().any(|r| r == &step.name)
+            && block
+                .steps
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|s| keep(&s.name))
+    });
     Ok(TestPlan {
         removed_steps,
         placements: Vec::new(),

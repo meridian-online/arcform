@@ -601,11 +601,23 @@ fn rewrite_manifest(
     let Some(steps) = map.get_mut("steps").and_then(Value::as_sequence_mut) else {
         return Err(cannot("it has no list of steps".into()));
     };
-    // A removed step goes wherever it is written, and a block left with no step goes too.
+    // A removed step goes wherever it is written, and a block left with no step goes too,
+    // except a conditional (`only_if:`) block whose steps were replaced by fixtures: keep
+    // it with a no-op placeholder step so its `only_if:` still runs in place, driving
+    // `upstream_skipped` on a `false` answer and `yes_blocks` collision checks on `true`.
     let removed = |step: &Value| {
         let name = step.get("name").and_then(Value::as_str);
         name.is_some_and(|name| plan.removed_steps.iter().any(|r| r == name))
     };
+    let mut existing_names: std::collections::HashSet<String> = steps
+        .iter()
+        .flat_map(|entry| {
+            let inner = entry.get("steps").and_then(Value::as_sequence);
+            std::iter::once(entry).chain(inner.into_iter().flatten())
+        })
+        .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let mut placeholder_seq = 0usize;
     let emptied = |entry: &Value| {
         entry
             .get("steps")
@@ -613,8 +625,30 @@ fn rewrite_manifest(
             .is_some_and(|inner| inner.is_empty())
     };
     for entry in steps.iter_mut() {
+        let block_name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let retain_placed_cond = entry.get("only_if").is_some()
+            && entry.get("for_each").is_none()
+            && block_name
+                .as_deref()
+                .is_some_and(|name| plan.placed_block_assets.contains_key(name));
         if let Some(inner) = entry.get_mut("steps").and_then(Value::as_sequence_mut) {
             inner.retain(|step| !removed(step));
+            if inner.is_empty() && retain_placed_cond {
+                let placeholder_name = loop {
+                    placeholder_seq += 1;
+                    let candidate = format!("arc-test-placed-{placeholder_seq}");
+                    if existing_names.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                };
+                let mut placeholder = serde_yaml::Mapping::new();
+                placeholder.insert("name".into(), placeholder_name.into());
+                placeholder.insert("command".into(), "true".into());
+                inner.push(Value::Mapping(placeholder));
+            }
         }
     }
     steps.retain(|entry| !removed(entry) && !emptied(entry));

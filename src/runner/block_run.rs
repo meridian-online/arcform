@@ -78,15 +78,21 @@ pub(super) fn is_upstream_skipped(
                     .is_some_and(|sa| sa.creates_or_contains(read, read_kind))
             })
             .collect();
-        let placed_by_active_block = placed_block_assets.iter().any(|(block_name, placed_sa)| {
-            placed_sa.creates_or_contains(read, read_kind)
-                && !contract::is_condition_skipped(step_outcomes, block_name)
-        });
-        if !producers.is_empty()
-            && !placed_by_active_block
+        let placed_blocks: Vec<&String> = placed_block_assets
+            .iter()
+            .filter(|(block_name, placed_sa)| {
+                earlier.iter().any(|name| name == *block_name)
+                    && placed_sa.creates_or_contains(read, read_kind)
+            })
+            .map(|(block_name, _)| block_name)
+            .collect();
+        if (!producers.is_empty() || !placed_blocks.is_empty())
             && producers
                 .iter()
                 .all(|p| contract::is_condition_skipped(step_outcomes, p))
+            && placed_blocks
+                .iter()
+                .all(|b| contract::is_condition_skipped(step_outcomes, b))
         {
             return true;
         }
@@ -549,6 +555,13 @@ pub(super) fn run_block(
                     .entry(created.clone())
                     .or_insert_with(|| sa.as_written(created).to_string());
             }
+        }
+    }
+    if let Some(placed_sa) = check::placed_block_assets_from_env().get(&block.name) {
+        for created in &placed_sa.creates {
+            block_assets
+                .entry(created.clone())
+                .or_insert_with(|| placed_sa.as_written(created).to_string());
         }
     }
     for (earlier_block, earlier_assets) in &progress.yes_blocks {
