@@ -461,6 +461,11 @@ fn run_wrapped(
         )
         .map_err(|e| match e {
             // The engine names the file it ran, which is arc's wrapper, not the check.
+            Error::StepFailed { code, stderr, .. } => Error::StepFailed {
+                step: step.name.clone(),
+                code,
+                stderr,
+            },
             Error::StepTimeout { .. } => Error::StepTimeout {
                 step: step.name.clone(),
             },

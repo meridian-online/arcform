@@ -1857,3 +1857,52 @@ outputs:
     assert_eq!(outputs[0]["not_made"], true, "{l}");
     assert_eq!(outputs[0]["files"].as_array().unwrap().len(), 0, "{l}");
 }
+
+#[test]
+fn runtime_sql_error_in_condition_names_the_block_in_error_log_and_hook() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+hooks:
+  on_failure:
+    name: record_fail
+    command: "printf '%s:%s' \"$ARC_FAILED_STEP\" \"$ARC_EXIT_CODE\" > build/hook.txt"
+steps:
+  - name: bad_gate
+    only_if: "SELECT CAST('not_a_number' AS INT) > 0"
+    steps:
+      - name: make_t
+        sql: make_t.sql
+"#,
+        ),
+        ("make_t.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS id;"),
+    ]);
+
+    let (code, _, stderr) = run(dir.path());
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("step 'bad_gate' failed") && !stderr.contains("step '' failed"),
+        "expected block name in stderr, got:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("build/hook.txt")).unwrap(),
+        "bad_gate:1"
+    );
+    let l = log(dir.path());
+    assert!(
+        l["run"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("step 'bad_gate' failed"),
+        "{l}"
+    );
+    assert!(
+        entry(&l, "bad_gate")["status"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("step 'bad_gate' failed"),
+        "{l}"
+    );
+}
