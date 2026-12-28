@@ -2591,8 +2591,8 @@ fn mongodb_is_browsed_and_read_with_nesting_kept() {
     let coll = unique("mongo_browse");
     server.eval(&format!(
         "db.getCollection({coll:?}).insertMany([\
-           {{ sku: 'A', created: ISODate('2026-01-15T00:00:00Z'), customer: {{ name: 'Ann', city: 'Sydney' }}, tags: ['vip', 'early'], score: 42 }},\
-           {{ sku: 'B', created: ISODate('2026-06-20T00:00:00Z'), customer: {{ name: 'Bo', city: 'Melbourne' }}, tags: ['new'], score: 'pending' }}\
+           {{ sku: 'A', total: 10, date_text: '2026-01-15', created: ISODate('2026-01-15T00:00:00Z'), customer: {{ name: 'Ann', city: 'Sydney' }}, tags: ['vip', 'early'], score: 42 }},\
+           {{ sku: 'B', total: 50, date_text: '2026-06-20', created: ISODate('2026-06-20T00:00:00Z'), customer: {{ name: 'Bo', city: 'Melbourne' }}, tags: ['new'], score: 'pending' }}\
          ]);"
     ));
 
@@ -2604,7 +2604,10 @@ fn mongodb_is_browsed_and_read_with_nesting_kept() {
            collection: {coll}\n      output: projected\n      fields: [sku, customer]\n  \
          - name: read_pipe\n    op: mongodb_read@1\n    with:\n      connection: docs\n      \
            collection: {coll}\n      output: filtered\n      \
-           pipeline: '[{{\"$match\": {{\"created\": {{\"$gte\": {{\"$date\": \"2026-05-01T00:00:00Z\"}}}}}}}}, {{\"$project\": {{\"_id\": 0, \"sku\": 1, \"city\": \"$customer.city\"}}}}]'\n",
+           pipeline: '[{{\"$sort\": {{\"total\": -1, \"sku\": 1}}}}, {{\"$limit\": 1}}, {{\"$project\": {{\"_id\": 0, \"sku\": 1, \"city\": \"$customer.city\"}}}}]'\n  \
+         - name: read_extjson\n    op: mongodb_read@1\n    with:\n      connection: docs\n      \
+           collection: {coll}\n      output: after_may\n      \
+           pipeline: '[{{\"$match\": {{\"created\": {{\"$gte\": {{\"$date\": \"2026-05-01T00:00:00Z\"}}}}}}}}, {{\"$project\": {{\"_id\": 0, \"sku\": 1}}}}]'\n",
         server.connection_yaml("docs", true),
     )));
 
@@ -2804,10 +2807,12 @@ fn mongodb_is_browsed_and_read_with_nesting_kept() {
     drop(stdin);
     assert!(serve.wait().unwrap().success());
 
-    // 3. `mongodb_read@1` via `arc run`: embedded doc -> STRUCT, array -> LIST, mixed -> JSON.
+    // 3. `mongodb_read@1` via `arc run`: embedded doc -> STRUCT, array -> LIST,
+    // mixed -> JSON, BSON date -> TIMESTAMPTZ, date-shaped BSON string -> VARCHAR.
     p.arc(&["run"]);
     let types = p.rows(
-        "SELECT typeof(customer), typeof(tags), typeof(score) FROM all_orders ORDER BY sku LIMIT 1",
+        "SELECT typeof(customer), typeof(tags), typeof(score), typeof(created), typeof(date_text) \
+         FROM all_orders ORDER BY sku LIMIT 1",
     );
     let row = types[0].as_array().unwrap();
     assert!(
@@ -2822,6 +2827,14 @@ fn mongodb_is_browsed_and_read_with_nesting_kept() {
         row[2], "JSON",
         "expected JSON for mixed-type field: {row:?}"
     );
+    assert_eq!(
+        row[3], "TIMESTAMP WITH TIME ZONE",
+        "expected TIMESTAMPTZ for BSON date: {row:?}"
+    );
+    assert_eq!(
+        row[4], "VARCHAR",
+        "expected VARCHAR for date-shaped BSON string: {row:?}"
+    );
 
     assert_eq!(
         p.rows("SELECT sku, customer.name, len(tags), score::VARCHAR FROM all_orders ORDER BY sku"),
@@ -2831,10 +2844,12 @@ fn mongodb_is_browsed_and_read_with_nesting_kept() {
         p.rows("SELECT sku, customer.city FROM projected ORDER BY sku"),
         json!([["A", "Sydney"], ["B", "Melbourne"]])
     );
+    // Multi-key `$sort: {"total": -1, "sku": 1}` must sort by `total` first (returning B, not A).
     assert_eq!(
         p.rows("SELECT sku, city FROM filtered"),
         json!([["B", "Melbourne"]])
     );
+    assert_eq!(p.rows("SELECT sku FROM after_may"), json!([["B"]]));
 
     // 4. `arc database query --in duckdb` against a Protocol with a MongoDB connection
     // succeeds when reading only Protocol tables, and refuses SQL naming `docs`.
@@ -3135,6 +3150,7 @@ fn mongodb_write_preserves_bson_types_and_matches_date_keys() {
            TIMESTAMP '2026-12-28 10:30:00' AS at_ts, \
            DATE '2026-12-28' AS at_date, \
            CAST('12345678901234.5678' AS DECIMAL(18, 4)) AS amount, \
+           [CAST('19.95' AS DECIMAL(10, 2)), CAST('20.00' AS DECIMAL(10, 2))] AS amounts, \
            '\\x01\\x02\\xFF'::BLOB AS payload, \
            '2026-12-28' AS plain_text;\n",
     );
@@ -3146,6 +3162,7 @@ fn mongodb_write_preserves_bson_types_and_matches_date_keys() {
            at_ts: {{ $type: '$at_ts' }}, \
            at_date: {{ $type: '$at_date' }}, \
            amount: {{ $type: '$amount' }}, \
+           amounts_elem: {{ $type: {{ $arrayElemAt: ['$amounts', 0] }} }}, \
            payload: {{ $type: '$payload' }}, \
            plain_text: {{ $type: '$plain_text' }} \
          }} }}]).toArray()[0])"
@@ -3156,6 +3173,7 @@ fn mongodb_write_preserves_bson_types_and_matches_date_keys() {
             "at_ts": "date",
             "at_date": "date",
             "amount": "decimal",
+            "amounts_elem": "decimal",
             "payload": "binData",
             "plain_text": "string",
         })

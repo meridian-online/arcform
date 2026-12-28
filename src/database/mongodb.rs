@@ -331,10 +331,10 @@ fn run_script_with_program(
             if let Some(ScriptError::Unsure(msg)) = parse_script_error_line(&stdout_text, secrets) {
                 return Err(ScriptError::Unsure(msg));
             }
-            if saw_finalizing_progress(&stdout_text) {
+            if saw_unconfirmed_write(&stdout_text) {
                 return Err(ScriptError::Unsure(
-                    "the write was interrupted while finalizing on MongoDB; check the collection \
-                     before running again"
+                    "the write was interrupted while finalizing or rolling back on MongoDB; \
+                     check the collection before running again"
                         .to_string(),
                 ));
             }
@@ -346,9 +346,9 @@ fn run_script_with_program(
                 if let Some(end) = deadline {
                     if Instant::now() >= end {
                         crate::engine::stop_with_descendants(&mut child);
-                        // If Python had already written an `unsure` verdict or signaled it
-                        // had entered the final rename/commit, preserve `Unsure` so the
-                        // runner never auto-retries.
+                        // If Python had already written an `unsure` verdict or signaled an
+                        // unconfirmed write/finalization, preserve `Unsure` so the runner
+                        // never auto-retries.
                         let stdout_bytes = stdout_pipe.finish_failed();
                         let stdout_text = String::from_utf8_lossy(&stdout_bytes);
                         if let Some(ScriptError::Unsure(msg)) =
@@ -356,10 +356,10 @@ fn run_script_with_program(
                         {
                             return Err(ScriptError::Unsure(msg));
                         }
-                        if saw_finalizing_progress(&stdout_text) {
+                        if saw_unconfirmed_write(&stdout_text) {
                             return Err(ScriptError::Unsure(
-                                "the write timed out while finalizing on MongoDB; check the \
-                                 collection before running again"
+                                "the write timed out while finalizing or rolling back on MongoDB; \
+                                 check the collection before running again"
                                     .to_string(),
                             ));
                         }
@@ -392,10 +392,10 @@ fn run_script_with_program(
         if let Some(ScriptError::Unsure(msg)) = parse_script_error_line(&stdout_text, secrets) {
             return Err(ScriptError::Unsure(msg));
         }
-        if saw_finalizing_progress(&stdout_text) {
+        if saw_unconfirmed_write(&stdout_text) {
             return Err(ScriptError::Unsure(
-                "the write was interrupted while finalizing on MongoDB; check the collection \
-                 before running again"
+                "the write was interrupted while finalizing or rolling back on MongoDB; check the \
+                 collection before running again"
                     .to_string(),
             ));
         }
@@ -419,10 +419,10 @@ fn run_script_with_program(
         }
     }
 
-    if saw_finalizing_progress(&stdout_text) {
+    if saw_unconfirmed_write(&stdout_text) {
         return Err(ScriptError::Unsure(
-            "the write exited without confirming after finalizing on MongoDB; check the \
-             collection before running again"
+            "the write exited without confirming after writing or finalizing on MongoDB; check \
+             the collection before running again"
                 .to_string(),
         ));
     }
@@ -441,20 +441,75 @@ fn run_script_with_program(
     )))
 }
 
-fn saw_finalizing_progress(stdout_text: &str) -> bool {
-    stdout_text.lines().any(|line| {
+/// Returns `true` when `mongodb.py` emitted a write milestone whose outcome could no
+/// longer be assumed clean on timeout/cancel: either it entered `finalizing` (rename or
+/// commit), or standalone `add_new` started writing without confirming `rollback_complete`.
+fn saw_unconfirmed_write(stdout_text: &str) -> bool {
+    let mut saw_finalizing = false;
+    let mut saw_standalone_writing = false;
+    let mut saw_rollback_complete = false;
+    for line in stdout_text.lines() {
         let trimmed = line.trim();
-        !trimmed.is_empty()
-            && serde_json::from_str::<Value>(trimmed)
-                .ok()
-                .and_then(|v| {
-                    v.get("progress")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .as_deref()
-                == Some("finalizing")
-    })
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+            && let Some(stage) = v.get("progress").and_then(Value::as_str)
+        {
+            match stage {
+                "finalizing" => saw_finalizing = true,
+                "standalone_writing" => saw_standalone_writing = true,
+                "rollback_complete" => saw_rollback_complete = true,
+                _ => {}
+            }
+        }
+    }
+    saw_finalizing || (saw_standalone_writing && !saw_rollback_complete)
+}
+
+/// Extract the `column_types` map returned by `mongodb.py`'s `sample` or `read` action.
+pub(crate) fn extract_column_types(payload: &Value) -> HashMap<String, String> {
+    payload
+        .get("column_types")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Build a `SELECT` projection that turns raw DuckDB `read_json` columns (read with
+/// `dateformat='none', timestampformat='none'`) into DuckDB types matching the actual
+/// BSON types observed by `mongodb.py`:
+/// - BSON `date` -> `TIMESTAMPTZ`
+/// - BSON `varchar` (string, ObjectId, Decimal128, Binary, UUID, etc.) -> `VARCHAR`
+/// - BSON `mixed` -> `JSON`
+/// - BSON `object` / `array` / `bool` / `int` / `double` -> keep DuckDB's inferred type.
+pub(crate) fn build_bson_typed_select(
+    raw_cols: &[(String, String)],
+    bson_types: &HashMap<String, String>,
+) -> String {
+    raw_cols
+        .iter()
+        .map(|(col, raw_ty)| {
+            let q = crate::contract::quote_ident(col);
+            match bson_types.get(col).map(String::as_str) {
+                Some("date") => format!("CAST({q} AS TIMESTAMPTZ) AS {q}"),
+                Some("varchar") => format!("CAST({q} AS VARCHAR) AS {q}"),
+                Some("mixed") => {
+                    if raw_ty.eq_ignore_ascii_case("JSON") {
+                        q
+                    } else {
+                        format!("to_json({q}) AS {q}")
+                    }
+                }
+                _ => q,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn parse_script_error_line(stdout_text: &str, secrets: &[String]) -> Option<ScriptError> {
@@ -498,12 +553,14 @@ fn parse_error_code(code: &str) -> DatabaseErrorCode {
 }
 
 /// Convert a JSON Lines file written by `mongodb.py` into a Parquet file using DuckDB,
-/// preserving embedded documents as `STRUCT`, arrays as `LIST`, and mixed-type fields as
+/// preserving embedded documents as `STRUCT`, arrays as `LIST`, BSON dates as
+/// `TIMESTAMPTZ`, BSON strings/UUIDs/ObjectIds as `VARCHAR`, and mixed-type fields as
 /// `JSON`.
 pub(crate) fn jsonl_to_parquet(
     jsonl_path: &Path,
     parquet_path: &Path,
     expected_rows: u64,
+    column_types: &HashMap<String, String>,
     secrets: &[String],
 ) -> Result<u64, DatabaseError> {
     let config = duckdb::Config::default()
@@ -521,10 +578,23 @@ pub(crate) fn jsonl_to_parquet(
         return Ok(0);
     }
     let in_str = sample::path_text(jsonl_path)?;
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE __arc_mongo_raw AS \
+         SELECT * FROM read_json({}, format='newline_delimited', auto_detect=true, \
+         sample_size=-1, dateformat='none', timestampformat='none');",
+        literal(in_str)
+    ))
+    .map_err(|e| failed(&e.to_string(), secrets))?;
+    let raw_cols: Vec<(String, String)> = conn
+        .prepare("DESCRIBE __arc_mongo_raw")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<duckdb::Result<Vec<_>>>()
+        })
+        .map_err(|e| failed(&e.to_string(), secrets))?;
+    let select = build_bson_typed_select(&raw_cols, column_types);
     let sql = format!(
-        "COPY (SELECT * FROM read_json({}, format='newline_delimited', auto_detect=true, \
-         sample_size=-1)) TO {} (FORMAT parquet)",
-        literal(in_str),
+        "COPY (SELECT {select} FROM __arc_mongo_raw) TO {} (FORMAT parquet)",
         literal(out_str)
     );
     conn.execute_batch(&sql)
@@ -755,12 +825,19 @@ impl Remote for MongoDb {
         };
 
         let expected_rows = payload.get("rows").and_then(Value::as_u64).unwrap_or(0);
+        let column_types = extract_column_types(&payload);
         let method = payload
             .get("method")
             .and_then(Value::as_str)
             .unwrap_or("$sample")
             .to_string();
-        let rows = jsonl_to_parquet(&jsonl_path, &parquet_path, expected_rows, &self.secrets)?;
+        let rows = jsonl_to_parquet(
+            &jsonl_path,
+            &parquet_path,
+            expected_rows,
+            &column_types,
+            &self.secrets,
+        )?;
         Ok(Sample {
             files: vec![SampleFile {
                 table: collection,
@@ -776,7 +853,9 @@ impl Remote for MongoDb {
     }
 
     fn query(&self, sql: &str, into: &Path, limits: &Limits) -> Result<Sample, DatabaseError> {
-        let (collection, pipeline) = self.parse_query_spec(sql)?;
+        // Validate in Rust first, then forward the raw `sql` text as `query_json` so
+        // object key order inside `$sort` / `$match` is preserved verbatim by Python.
+        let _ = self.parse_query_spec(sql)?;
         let into = sample::prepare(into)?;
         let scratch = crate::inspect::ScratchDir::new()
             .map_err(|e| DatabaseError::new(DatabaseErrorCode::Failed, e.to_string()))?;
@@ -786,8 +865,7 @@ impl Remote for MongoDb {
         let payload = match self.call(
             json!({
                 "action": "read",
-                "collection": collection,
-                "pipeline": pipeline,
+                "query_json": sql,
                 "out_path": jsonl_path.to_string_lossy(),
                 "limit": limits.rows.max(1),
             }),
@@ -804,7 +882,14 @@ impl Remote for MongoDb {
             Err(e) => return Err(e),
         };
         let expected_rows = payload.get("rows").and_then(Value::as_u64).unwrap_or(0);
-        let rows = jsonl_to_parquet(&jsonl_path, &parquet_path, expected_rows, &self.secrets)?;
+        let column_types = extract_column_types(&payload);
+        let rows = jsonl_to_parquet(
+            &jsonl_path,
+            &parquet_path,
+            expected_rows,
+            &column_types,
+            &self.secrets,
+        )?;
         Ok(Sample {
             files: vec![SampleFile {
                 table: "query".to_string(),
@@ -893,6 +978,58 @@ mod tests {
         assert!(
             matches!(err, ScriptError::Unsure(ref msg) if msg.contains("finalizing")),
             "expected Unsure after finalizing"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_script_distinguishes_unconfirmed_and_rolled_back_standalone_writes_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Timeout after `standalone_writing` with SIGTERM ignored (no rollback_complete)
+        // must return `Unsure` so the runner never auto-retries.
+        let hung_rollback = dir.path().join("hung_rollback.sh");
+        std::fs::write(
+            &hung_rollback,
+            "#!/bin/sh\ntrap '' TERM\nprintf '{\"progress\":\"standalone_writing\"}\\n'\nsleep 30\n",
+        )
+        .unwrap();
+        let err = run_script_with_program(
+            "/bin/sh",
+            &[hung_rollback.to_string_lossy().into_owned()],
+            &json!({"action": "write"}),
+            &[],
+            Some(Duration::from_millis(250)),
+            None,
+            None,
+        )
+        .expect_err("hung standalone rollback must return Unsure");
+        assert!(
+            matches!(err, ScriptError::Unsure(_)),
+            "expected Unsure when rollback did not confirm"
+        );
+
+        // 2. Timeout after `standalone_writing` followed by `rollback_complete` stays TimeLimit.
+        let clean_rollback = dir.path().join("clean_rollback.sh");
+        std::fs::write(
+            &clean_rollback,
+            "#!/bin/sh\nprintf '{\"progress\":\"standalone_writing\"}\\n'\n\
+             printf '{\"progress\":\"rollback_complete\"}\\n'\nsleep 30\n",
+        )
+        .unwrap();
+        let err2 = run_script_with_program(
+            "/bin/sh",
+            &[clean_rollback.to_string_lossy().into_owned()],
+            &json!({"action": "write"}),
+            &[],
+            Some(Duration::from_millis(250)),
+            None,
+            None,
+        )
+        .expect_err("confirmed rollback should return TimeLimit");
+        assert!(
+            matches!(err2, ScriptError::Database(ref e) if e.code == DatabaseErrorCode::TimeLimit),
+            "expected TimeLimit after confirmed rollback"
         );
     }
 

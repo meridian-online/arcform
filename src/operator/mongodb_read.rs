@@ -3,7 +3,7 @@
 //! database, keeping embedded documents as `STRUCT`, arrays as `LIST`, and mixed-type
 //! fields as `JSON`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -14,7 +14,10 @@ use crate::asset_kind::AssetKind;
 use crate::connection::ConnectionType;
 use crate::contract::quote_ident;
 use crate::database::DatabaseErrorCode;
-use crate::database::mongodb::{connection_payload, run_script, validate_pipeline_json};
+use crate::database::mongodb::{
+    build_bson_typed_select, connection_payload, extract_column_types, run_script,
+    validate_pipeline_json,
+};
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 use crate::operator::column_transform::{quote_table_ref, split_table_ref, validate_table_ref};
@@ -146,7 +149,7 @@ impl Operator for MongodbRead {
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = MongodbReadConfig::parse(with)?;
-        let pipeline = cfg.parsed_pipeline()?;
+        let _ = cfg.parsed_pipeline()?;
         let Some(handed) = ctx.connection.as_ref() else {
             return Err(failed(
                 NAME,
@@ -179,19 +182,7 @@ impl Operator for MongodbRead {
             .timeout
             .map(|limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX).max(1));
 
-        let mut req = json!({
-            "action": "read",
-            "connection": conn_payload,
-            "collection": cfg.collection,
-            "out_path": jsonl_path.to_string_lossy(),
-            "timeout_ms": timeout_ms,
-        });
-        if let Some(fields) = &cfg.fields {
-            req["fields"] = json!(fields);
-        }
-        if let Some(pipeline) = &pipeline {
-            req["pipeline"] = pipeline.clone();
-        }
+        let req = build_read_request(&cfg, conn_payload, &jsonl_path, timeout_ms);
 
         let payload =
             run_script(&req, &secrets, ctx.timeout, None, Some(ctx.strip_env)).map_err(|e| {
@@ -205,12 +196,14 @@ impl Operator for MongodbRead {
             })?;
 
         let expected_rows = payload.get("rows").and_then(Json::as_u64).unwrap_or(0);
+        let column_types = extract_column_types(&payload);
         let loaded = load_jsonl_into_table(
             ctx.db_path,
             &cfg.output,
             &jsonl_path,
             expected_rows,
             cfg.fields.as_deref(),
+            &column_types,
         )?;
 
         let stderr = format!(
@@ -231,6 +224,31 @@ impl Operator for MongodbRead {
     }
 }
 
+/// Build the JSON request sent to `mongodb.py`. Passes `pipeline_json` as the raw text
+/// the author wrote so `serde_json`'s alphabetical key sorting never reorders `$sort` or
+/// embedded-document `$match` keys.
+fn build_read_request(
+    cfg: &MongodbReadConfig,
+    conn_payload: Json,
+    jsonl_path: &Path,
+    timeout_ms: Option<u64>,
+) -> Json {
+    let mut req = json!({
+        "action": "read",
+        "connection": conn_payload,
+        "collection": cfg.collection,
+        "out_path": jsonl_path.to_string_lossy(),
+        "timeout_ms": timeout_ms,
+    });
+    if let Some(fields) = &cfg.fields {
+        req["fields"] = json!(fields);
+    }
+    if let Some(pipeline_json) = &cfg.pipeline {
+        req["pipeline_json"] = json!(pipeline_json);
+    }
+    req
+}
+
 /// Deduplicated top-level field names for a `fields:` projection (`customer.city` ->
 /// `customer`), preserving first-seen order.
 fn top_level_fields(fields: &[String]) -> Vec<String> {
@@ -246,9 +264,11 @@ fn top_level_fields(fields: &[String]) -> Vec<String> {
 }
 
 /// Load a JSON Lines file written by `mongodb.py` into `output` in `db_path` inside one
-/// transaction. DuckDB's `read_json` keeps embedded documents as `STRUCT`, arrays as
-/// `LIST`, and mixed-type fields as `JSON`. Any top-level field requested in `fields`
-/// that appeared in no returned document is added as a nullable `VARCHAR` column so
+/// transaction. Uses the top-level BSON types observed by `mongodb.py` (`column_types`)
+/// so BSON strings (including date-like or UUID-like strings) stay `VARCHAR`, BSON dates
+/// become `TIMESTAMPTZ`, embedded documents stay `STRUCT`, arrays stay `LIST`, and
+/// mixed-type fields become `JSON`. Any top-level field requested in `fields` that
+/// appeared in no returned document is added as a nullable `VARCHAR` column so
 /// downstream SQL referencing it still resolves.
 fn load_jsonl_into_table(
     db_path: &Path,
@@ -256,6 +276,7 @@ fn load_jsonl_into_table(
     jsonl_path: &Path,
     expected_rows: u64,
     fields: Option<&[String]>,
+    column_types: &HashMap<String, String>,
 ) -> Result<u64> {
     let conn = crate::scratch_duckdb::open(db_path)
         .map_err(|e| failed(NAME, format!("open db {}: {e}", db_path.display())))?;
@@ -286,11 +307,24 @@ fn load_jsonl_into_table(
         }
         let path_lit = format!("'{}'", jsonl_path.to_string_lossy().replace('\'', "''"));
         conn.execute_batch(&format!(
-            "CREATE OR REPLACE TABLE {target} AS \
+            "CREATE OR REPLACE TEMP TABLE __arc_mongo_raw AS \
              SELECT * FROM read_json({path_lit}, format='newline_delimited', \
-             auto_detect=true, sample_size=-1);"
+             auto_detect=true, sample_size=-1, dateformat='none', timestampformat='none');"
         ))
         .map_err(|e| failed(NAME, format!("load rows into '{output}': {e}")))?;
+        let raw_cols: Vec<(String, String)> = conn
+            .prepare("DESCRIBE __arc_mongo_raw")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<duckdb::Result<Vec<_>>>()
+            })
+            .map_err(|e| failed(NAME, format!("describe loaded rows for '{output}': {e}")))?;
+        let select = build_bson_typed_select(&raw_cols, column_types);
+        conn.execute_batch(&format!(
+            "CREATE OR REPLACE TABLE {target} AS SELECT {select} FROM __arc_mongo_raw; \
+             DROP TABLE __arc_mongo_raw;"
+        ))
+        .map_err(|e| failed(NAME, format!("materialize rows into '{output}': {e}")))?;
 
         if let Some(list) = fields {
             let existing: BTreeSet<String> = conn
@@ -412,8 +446,15 @@ mod tests {
             "customer.name".to_string(),
             "missing_note".to_string(),
         ];
-        let rows =
-            load_jsonl_into_table(&db_path, "orders", &jsonl_path, 1, Some(&requested)).unwrap();
+        let rows = load_jsonl_into_table(
+            &db_path,
+            "orders",
+            &jsonl_path,
+            1,
+            Some(&requested),
+            &HashMap::new(),
+        )
+        .unwrap();
         assert_eq!(rows, 1);
 
         let conn = crate::scratch_duckdb::open(&db_path).unwrap();
@@ -433,9 +474,15 @@ mod tests {
         // Empty JSONL with dotted fields produces the same deduplicated top-level columns.
         let empty_path = dir.path().join("empty.jsonl");
         std::fs::write(&empty_path, "").unwrap();
-        let empty_rows =
-            load_jsonl_into_table(&db_path, "empty_orders", &empty_path, 0, Some(&requested))
-                .unwrap();
+        let empty_rows = load_jsonl_into_table(
+            &db_path,
+            "empty_orders",
+            &empty_path,
+            0,
+            Some(&requested),
+            &HashMap::new(),
+        )
+        .unwrap();
         assert_eq!(empty_rows, 0);
         let conn = crate::scratch_duckdb::open(&db_path).unwrap();
         let cols: Vec<String> = conn
@@ -446,5 +493,82 @@ mod tests {
             .collect::<duckdb::Result<_>>()
             .unwrap();
         assert_eq!(cols, vec!["sku", "customer", "missing_note"]);
+    }
+
+    #[test]
+    fn load_jsonl_into_table_follows_bson_types_rather_than_guessing_from_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pipe.duckdb");
+        let jsonl_path = dir.path().join("rows.jsonl");
+        std::fs::write(
+            &jsonl_path,
+            concat!(
+                "{\"date_str\":\"2026-01-15\",\"offset_str\":\"2026-01-15T09:00:00+10:00\",",
+                "\"uuid_str\":\"12345678-1234-5678-1234-567812345678\",",
+                "\"bson_dt\":\"2026-01-15T00:00:00+00:00\",\"mix_dt\":\"2026-01-15T00:00:00+00:00\"}\n",
+                "{\"date_str\":\"2026-01-16\",\"offset_str\":\"2026-01-16T09:00:00+10:00\",",
+                "\"uuid_str\":\"12345678-1234-5678-1234-567812345679\",",
+                "\"bson_dt\":\"2026-06-20T00:00:00+00:00\",\"mix_dt\":\"not-a-date\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let column_types: HashMap<String, String> = [
+            ("date_str", "varchar"),
+            ("offset_str", "varchar"),
+            ("uuid_str", "varchar"),
+            ("bson_dt", "date"),
+            ("mix_dt", "mixed"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+
+        let loaded =
+            load_jsonl_into_table(&db_path, "typed", &jsonl_path, 2, None, &column_types).unwrap();
+        assert_eq!(loaded, 2);
+
+        let conn = crate::scratch_duckdb::open(&db_path).unwrap();
+        let row: (String, String, String, String, String, String) = conn
+            .query_row(
+                "SELECT typeof(date_str), typeof(offset_str), typeof(uuid_str), \
+                 typeof(bson_dt), typeof(mix_dt), offset_str FROM typed LIMIT 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row.0, "VARCHAR");
+        assert_eq!(row.1, "VARCHAR");
+        assert_eq!(row.2, "VARCHAR");
+        assert_eq!(row.3, "TIMESTAMP WITH TIME ZONE");
+        assert_eq!(row.4, "JSON");
+        assert_eq!(row.5, "2026-01-15T09:00:00+10:00");
+    }
+
+    #[test]
+    fn build_read_request_preserves_pipeline_key_order() {
+        let yaml: Value = serde_yaml::from_str(
+            "connection: docs\ncollection: orders\noutput: out\n\
+             pipeline: '[{\"$sort\": {\"total\": -1, \"name\": 1}}, {\"$limit\": 10}]'\n",
+        )
+        .unwrap();
+        let cfg = MongodbReadConfig::parse(&yaml).unwrap();
+        let req = build_read_request(&cfg, json!({}), Path::new("/tmp/rows.jsonl"), None);
+        let serialized = serde_json::to_string(&req).unwrap();
+        let total_pos = serialized.find("total").expect("total present");
+        let name_pos = serialized.find("name").expect("name present");
+        assert!(
+            total_pos < name_pos,
+            "pipeline key order must keep `total` before `name`: {serialized}"
+        );
     }
 }

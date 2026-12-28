@@ -381,8 +381,17 @@ class FakeCollection:
     def delete_many(self, flt: dict) -> None:
         if self.fail_delete:
             raise RuntimeError("server still unreachable")
-        to_remove = set(flt["_id"]["$in"])
+        to_remove = list(flt["_id"]["$in"])
         self.docs = [d for d in self.docs if d.get("_id") not in to_remove]
+
+
+class FakeBulkWriteError(Exception):
+    def __init__(self, message: str, upserted: list[dict]) -> None:
+        super().__init__(message)
+        self.details = {"upserted": upserted}
+
+
+FakeBulkWriteError.__name__ = "BulkWriteError"
 
 
 class StandaloneAddNewRollbackTests(unittest.TestCase):
@@ -390,6 +399,7 @@ class StandaloneAddNewRollbackTests(unittest.TestCase):
         existing = {"_id": "pre-existing", "sku": "A"}
         coll = FakeCollection([existing], fail_after_inserts=1)
         counter = iter(["gen-1", "gen-2"])
+        progress: list[str] = []
         with self.assertRaises(RuntimeError):
             mongodb._add_new_standalone(
                 coll,
@@ -399,13 +409,16 @@ class StandaloneAddNewRollbackTests(unittest.TestCase):
                 "orders",
                 make_object_id=lambda: next(counter),
                 make_update_one=FakeUpdateOne,
+                emit_progress=progress.append,
             )
         # Generated doc from the interrupted in-flight batch was deleted; pre-existing kept.
         self.assertEqual(coll.docs, [existing])
+        self.assertEqual(progress, ["standalone_writing", "rollback_complete"])
 
     def test_failed_rollback_raises_unsure(self) -> None:
         coll = FakeCollection([], fail_after_inserts=1, fail_delete=True)
         counter = iter(["gen-1"])
+        progress: list[str] = []
         with self.assertRaises(mongodb.MongoOpError) as ctx:
             mongodb._add_new_standalone(
                 coll,
@@ -415,12 +428,15 @@ class StandaloneAddNewRollbackTests(unittest.TestCase):
                 "orders",
                 make_object_id=lambda: next(counter),
                 make_update_one=FakeUpdateOne,
+                emit_progress=progress.append,
             )
         self.assertEqual(ctx.exception.code, "unsure")
+        self.assertEqual(progress, ["standalone_writing"])
 
     def test_user_supplied_id_interrupt_raises_unsure_and_does_not_delete_existing(self) -> None:
         existing = {"_id": "user-1", "sku": "A"}
         coll = FakeCollection([existing], fail_after_inserts=1)
+        progress: list[str] = []
         with self.assertRaises(mongodb.MongoOpError) as ctx:
             mongodb._add_new_standalone(
                 coll,
@@ -430,10 +446,87 @@ class StandaloneAddNewRollbackTests(unittest.TestCase):
                 "orders",
                 make_object_id=lambda: "unused",
                 make_update_one=FakeUpdateOne,
+                emit_progress=progress.append,
             )
         self.assertEqual(ctx.exception.code, "unsure")
         # Pre-existing doc with user-supplied `_id` was never blindly deleted.
         self.assertIn(existing, coll.docs)
+        self.assertEqual(progress, ["standalone_writing"])
+
+    def test_unhashable_dict_ids_roll_back_cleanly_on_bulk_write_error(self) -> None:
+        existing = {"_id": {"part": 0}, "sku": "A"}
+        inserted_dict_id = {"part": 1}
+
+        class DictIdCollection:
+            def __init__(self) -> None:
+                self.docs = [dict(existing)]
+
+            def bulk_write(self, ops: list[FakeUpdateOne], ordered: bool = True) -> object:
+                # Insert first doc with unhashable dict `_id`, then fail second doc with BulkWriteError.
+                self.docs.append(dict(ops[0].update["$setOnInsert"]))
+                raise FakeBulkWriteError(
+                    "E11000 duplicate key",
+                    upserted=[{"index": 0, "_id": inserted_dict_id}],
+                )
+
+            def delete_many(self, flt: dict) -> None:
+                to_remove = list(flt["_id"]["$in"])
+                self.docs = [d for d in self.docs if d.get("_id") not in to_remove]
+
+        coll = DictIdCollection()
+        progress: list[str] = []
+        with self.assertRaises(FakeBulkWriteError):
+            mongodb._add_new_standalone(
+                coll,
+                [{"_id": inserted_dict_id, "sku": "B"}, {"_id": {"part": 2}, "sku": "C"}],
+                ["sku"],
+                None,
+                "orders",
+                make_object_id=lambda: "unused",
+                make_update_one=FakeUpdateOne,
+                emit_progress=progress.append,
+            )
+        self.assertEqual(coll.docs, [existing])
+        self.assertEqual(progress, ["standalone_writing", "rollback_complete"])
+
+
+class PipelineOrderAndSignalTests(unittest.TestCase):
+    def test_parse_read_target_preserves_key_order_from_raw_json(self) -> None:
+        raw_pipe = '[{"$sort": {"total": -1, "name": 1}}, {"$match": {"addr": {"zip": "2000", "city": "Sydney"}}}]'
+        coll, pipe = mongodb.parse_read_target({"collection": "orders", "pipeline_json": raw_pipe})
+        self.assertEqual(coll, "orders")
+        assert pipe is not None
+        self.assertEqual(list(pipe[0]["$sort"].keys()), ["total", "name"])
+        self.assertEqual(list(pipe[1]["$match"]["addr"].keys()), ["zip", "city"])
+
+        raw_query = json.dumps({"collection": "orders", "pipeline": [{"$sort": {"z": -1, "a": 1}}]})
+        coll2, pipe2 = mongodb.parse_read_target({"query_json": raw_query})
+        self.assertEqual(coll2, "orders")
+        assert pipe2 is not None
+        self.assertEqual(list(pipe2[0]["$sort"].keys()), ["z", "a"])
+
+    def test_decimal_list_converts_elements_to_decimals(self) -> None:
+        converted = mongodb.convert_value_by_type(
+            ["12345678901234.5678", "0.0001"],
+            "DECIMAL(18,4)[]",
+            top_level=True,
+        )
+        self.assertEqual([str(x) for x in converted], ["12345678901234.5678", "0.0001"])
+
+    def test_sigterm_handler_ignores_subsequent_sigterms(self) -> None:
+        import signal
+
+        prev = signal.getsignal(signal.SIGTERM)
+        try:
+            mongodb._install_sigterm_handler()
+            handler = signal.getsignal(signal.SIGTERM)
+            self.assertTrue(callable(handler))
+            with self.assertRaises(SystemExit) as ctx:
+                handler(signal.SIGTERM, None)
+            self.assertEqual(ctx.exception.code, 143)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGTERM, prev)
 
 
 if __name__ == "__main__":

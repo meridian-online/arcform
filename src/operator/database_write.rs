@@ -443,6 +443,37 @@ fn resolve_mongodb_keys(keys: &[String], source: &[(String, String)]) -> Vec<Str
         .collect()
 }
 
+/// Build the DuckDB `SELECT` expression for one column exported to JSON Lines for
+/// `mongodb.py`: scalar `DECIMAL`/`NUMERIC` casts to `VARCHAR` and list/array decimals
+/// (`DECIMAL(p,s)[]`, `DECIMAL(p,s)[N]`, etc.) cast to `VARCHAR[]` so every digit
+/// survives JSON without float rounding; scalar `BLOB` base64-encodes raw bytes.
+fn mongodb_export_select_expr(col: &str, ty: &str) -> String {
+    let q = ident(col);
+    let trimmed = ty.trim();
+    // Separate trailing `[...]` list/array suffixes from the base element type.
+    let mut base = trimmed;
+    while base.ends_with(']') {
+        let Some(open) = base.rfind('[') else {
+            break;
+        };
+        base = base[..open].trim_end();
+    }
+    let suffix = &trimmed[base.len()..];
+    let base_upper = base.to_ascii_uppercase();
+    if base_upper.starts_with("DECIMAL") || base_upper.starts_with("NUMERIC") {
+        format!("CAST({q} AS VARCHAR{suffix}) AS {q}")
+    } else if suffix.is_empty()
+        && matches!(
+            base_upper.as_str(),
+            "BLOB" | "BYTEA" | "BINARY" | "VARBINARY"
+        )
+    {
+        format!("base64({q}) AS {q}")
+    } else {
+        q
+    }
+}
+
 /// A quoted identifier, as DuckDB reads one.
 fn ident(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
@@ -651,25 +682,12 @@ impl Write<'_> {
                     .map_err(|e| Stop::Failed(format!("create scratch dir: {e}")))?;
                 let jsonl_path = scratch.path().join("rows.jsonl");
                 let out_lit = format!("'{}'", jsonl_path.to_string_lossy().replace('\'', "''"));
-                // Cast top-level DECIMAL to VARCHAR (so every digit survives JSON without float
-                // rounding) and BLOB to base64 (so raw bytes survive JSON); mongodb.py restores
-                // native BSON types (date, Decimal128, Binary, UUID) from `columns`.
+                // Cast scalar and list DECIMAL to VARCHAR / VARCHAR[] (so every digit
+                // survives JSON without float rounding) and scalar BLOB to base64 (so
+                // raw bytes survive JSON); mongodb.py restores native BSON types.
                 let select = source
                     .iter()
-                    .map(|(col, ty)| {
-                        let q = ident(col);
-                        let upper = ty.trim().to_ascii_uppercase();
-                        if upper.starts_with("DECIMAL") || upper.starts_with("NUMERIC") {
-                            format!("CAST({q} AS VARCHAR) AS {q}")
-                        } else if matches!(
-                            upper.as_str(),
-                            "BLOB" | "BYTEA" | "BINARY" | "VARBINARY"
-                        ) {
-                            format!("base64({q}) AS {q}")
-                        } else {
-                            q
-                        }
-                    })
+                    .map(|(col, ty)| mongodb_export_select_expr(col, ty))
                     .collect::<Vec<_>>()
                     .join(", ");
                 conn.execute_batch(&format!(
@@ -1960,5 +1978,51 @@ mod tests {
 
         let resolved = resolve_mongodb_keys(&["SKU".to_string(), "Amount".to_string()], &ok);
         assert_eq!(resolved, vec!["sku", "amount"]);
+    }
+
+    #[test]
+    fn mongodb_export_preserves_scalar_and_list_decimals_as_exact_json_strings() {
+        assert_eq!(
+            mongodb_export_select_expr("price", "DECIMAL(18,4)"),
+            "CAST(\"price\" AS VARCHAR) AS \"price\""
+        );
+        assert_eq!(
+            mongodb_export_select_expr("prices", "DECIMAL(18,4)[]"),
+            "CAST(\"prices\" AS VARCHAR[]) AS \"prices\""
+        );
+        assert_eq!(
+            mongodb_export_select_expr("raw", "BLOB"),
+            "base64(\"raw\") AS \"raw\""
+        );
+        assert_eq!(mongodb_export_select_expr("blobs", "BLOB[]"), "\"blobs\"");
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("rows.jsonl");
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t AS SELECT \
+               CAST('12345678901234.5678' AS DECIMAL(18,4)) AS price, \
+               [CAST('19.95' AS DECIMAL(10,2)), CAST('20.00' AS DECIMAL(10,2))] AS prices;",
+        )
+        .unwrap();
+        let select = format!(
+            "{}, {}",
+            mongodb_export_select_expr("price", "DECIMAL(18,4)"),
+            mongodb_export_select_expr("prices", "DECIMAL(10,2)[]"),
+        );
+        let lit = format!("'{}'", jsonl.to_string_lossy().replace('\'', "''"));
+        conn.execute_batch(&format!(
+            "COPY (SELECT {select} FROM t) TO {lit} (FORMAT json);"
+        ))
+        .unwrap();
+        let text = std::fs::read_to_string(&jsonl).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "price": "12345678901234.5678",
+                "prices": ["19.95", "20.00"],
+            })
+        );
     }
 }

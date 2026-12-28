@@ -492,16 +492,32 @@ def convert_doc_by_types(doc: dict[str, Any], column_types: dict[str, str]) -> d
     return out
 
 
-def write_jsonl_atomic(docs_iter: Any, out_path: str) -> int:
-    """Stream documents as JSON Lines to `<out_path>.part`, then rename atomically."""
+def _write_jsonl_atomic_core(
+    docs_iter: Any,
+    out_path: str,
+) -> tuple[int, dict[str, str]]:
+    """Stream documents as JSON Lines to `<out_path>.part`, tracking top-level BSON
+    types in one pass, then rename atomically to `<out_path>`.
+    """
     parent = os.path.dirname(os.path.abspath(out_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
     part_path = f"{out_path}.part"
     count = 0
+    seen_types: dict[str, set[str]] = {}
     try:
         with open(part_path, "w", encoding="utf-8") as fh:
             for doc in docs_iter:
+                if isinstance(doc, dict):
+                    for key, val in doc.items():
+                        name = str(key)
+                        bucket = seen_types.get(name)
+                        if bucket is None:
+                            bucket = set()
+                            seen_types[name] = bucket
+                        if val is not None:
+                            type_name, _ = classify_bson_type(val)
+                            bucket.add(type_name)
                 line = json.dumps(
                     bson_to_json(doc),
                     ensure_ascii=False,
@@ -520,6 +536,27 @@ def write_jsonl_atomic(docs_iter: Any, out_path: str) -> int:
         except OSError:
             pass
         raise
+
+    column_types: dict[str, str] = {}
+    for name, types in seen_types.items():
+        if not types:
+            column_types[name] = "varchar"
+        elif len(types) == 1:
+            only = next(iter(types))
+            if only in ("date", "bool", "int", "double", "object", "array"):
+                column_types[name] = only
+            else:
+                column_types[name] = "varchar"
+        elif types == {"int", "double"}:
+            column_types[name] = "double"
+        else:
+            column_types[name] = "mixed"
+    return count, column_types
+
+
+def write_jsonl_atomic(docs_iter: Any, out_path: str) -> int:
+    """Stream documents as JSON Lines to `<out_path>.part`, then rename atomically."""
+    count, _ = _write_jsonl_atomic_core(docs_iter, out_path)
     return count
 
 
@@ -885,12 +922,54 @@ def action_sample(
         [{"$sample": {"size": rows}}],
         **_max_time_kw(deadline),
     )
-    count = write_jsonl_atomic(cursor, out_path)
+    count, column_types = _write_jsonl_atomic_core(cursor, out_path)
     return {
         "rows": count,
         "method": "$sample",
         "out_path": out_path,
+        "column_types": column_types,
     }
+
+
+def parse_read_target(req: dict[str, Any]) -> tuple[str, list[dict[str, Any]] | None]:
+    """Extract `(collection, validated_pipeline_or_none)` preserving original JSON key order.
+
+    Rust serializes `serde_json::Value` with sorted object keys, which changes the
+    meaning of multi-key `$sort` and embedded-document `$match` objects in MongoDB.
+    Callers therefore send `query_json` or `pipeline_json` as raw JSON text, which
+    Python's `json.loads` parses into insertion-ordered dicts.
+    """
+    query_json = req.get("query_json")
+    if query_json is not None:
+        if not isinstance(query_json, str):
+            raise MongoOpError("refused", "`query_json` must be a JSON string")
+        try:
+            parsed_q = json.loads(query_json)
+        except json.JSONDecodeError as exc:
+            raise MongoOpError("refused", f"`query_json` is not valid JSON: {exc}") from exc
+        if not isinstance(parsed_q, dict):
+            raise MongoOpError("refused", "`query_json` must be a JSON object")
+        collection = parsed_q.get("collection")
+        if not isinstance(collection, str) or not collection.strip():
+            raise MongoOpError("refused", "collection name must not be empty")
+        raw_pipe = parsed_q.get("pipeline", [])
+        return collection, validate_pipeline(raw_pipe)
+
+    collection = req.get("collection") or ""
+    pipeline_json = req.get("pipeline_json")
+    if pipeline_json is not None:
+        if not isinstance(pipeline_json, str):
+            raise MongoOpError("refused", "`pipeline_json` must be a JSON string")
+        try:
+            parsed_pipe = json.loads(pipeline_json)
+        except json.JSONDecodeError as exc:
+            raise MongoOpError("refused", f"`pipeline` is not valid JSON: {exc}") from exc
+        return collection, validate_pipeline(parsed_pipe)
+
+    pipeline = req.get("pipeline")
+    if pipeline is not None:
+        return collection, validate_pipeline(pipeline)
+    return collection, None
 
 
 def action_read(
@@ -899,11 +978,10 @@ def action_read(
     req: dict[str, Any],
     deadline: float | None,
 ) -> dict[str, Any]:
-    collection = req.get("collection") or ""
     out_path = req.get("out_path") or ""
     fields = req.get("fields")
-    pipeline = req.get("pipeline")
     limit = req.get("limit")
+    collection, pipeline = parse_read_target(req)
 
     if not collection or not out_path:
         raise MongoOpError("refused", "read requires collection and out_path")
@@ -912,8 +990,6 @@ def action_read(
             "refused",
             "specify either `fields` or `pipeline`, not both",
         )
-    if pipeline is not None:
-        pipeline = validate_pipeline(pipeline)
 
     info = _find_collection_info(db, collection, deadline)
     if info is None:
@@ -941,10 +1017,11 @@ def action_read(
         if limit is not None:
             cursor = cursor.limit(max(1, int(limit)))
 
-    count = write_jsonl_atomic(cursor, out_path)
+    count, column_types = _write_jsonl_atomic_core(cursor, out_path)
     return {
         "rows": count,
         "out_path": out_path,
+        "column_types": column_types,
     }
 
 
@@ -987,10 +1064,15 @@ def _drop_staging_quietly(db: Any, staging: str) -> None:
         pass
 
 
+def _emit_progress(stage: str) -> None:
+    """Tell the host process about a write milestone on stdout."""
+    sys.stdout.write(json.dumps({"progress": stage}) + "\n")
+    sys.stdout.flush()
+
+
 def _emit_finalizing() -> None:
     """Tell the host process that an irreversible rename or commit is starting."""
-    sys.stdout.write(json.dumps({"progress": "finalizing"}) + "\n")
-    sys.stdout.flush()
+    _emit_progress("finalizing")
 
 
 def _add_new_standalone(
@@ -1001,15 +1083,18 @@ def _add_new_standalone(
     collection: str,
     make_object_id: Any = None,
     make_update_one: Any = None,
+    emit_progress: Any = None,
 ) -> tuple[int, int]:
     """Run `add_new` on a standalone MongoDB server with best-effort rollback.
 
     Documents without an explicit `_id` receive a client-generated ObjectId recorded
     BEFORE calling `bulk_write`, so even if a disconnect or interrupt hits mid-batch,
     rollback deletes every generated document from the in-flight batch without risking
-    pre-existing documents. If an in-flight batch contained user-supplied `_id`s and
-    failed without a server `BulkWriteError` summary, or if rollback `delete_many`
-    fails, raises `MongoOpError("unsure", ...)` so the runner never auto-retries.
+    pre-existing documents. Emits `standalone_writing` before the first `bulk_write` and
+    `rollback_complete` once rollback deletes finish so a hard kill during rollback is
+    reported as `unsure`. If an in-flight batch contained user-supplied `_id`s and
+    failed without a server `BulkWriteError` summary, or if rollback preparation or
+    `delete_many` fails, raises `MongoOpError("unsure", ...)`.
     """
     if make_object_id is None:
         from bson.objectid import ObjectId
@@ -1019,12 +1104,15 @@ def _add_new_standalone(
         from pymongo import UpdateOne
 
         make_update_one = UpdateOne
+    if emit_progress is None:
+        emit_progress = _emit_progress
 
     inserted = 0
     already_present = 0
     confirmed_inserted_ids: list[Any] = []
     sent_generated_ids: list[Any] = []
     batch_has_user_ids = False
+    writing_started = False
 
     try:
         for start in range(0, len(docs), BATCH_SIZE):
@@ -1049,9 +1137,12 @@ def _add_new_standalone(
                         upsert=True,
                     )
                 )
-            # Record generated IDs BEFORE sending the batch so an interruption or
-            # disconnect mid-batch can still clean up any rows that landed.
+            # Record generated IDs and notify host BEFORE sending the batch so an
+            # interruption or disconnect mid-batch can clean up or report `unsure`.
             sent_generated_ids.extend(batch_generated)
+            if not writing_started:
+                writing_started = True
+                emit_progress("standalone_writing")
             res = coll.bulk_write(batch_ops, ordered=True)
             inserted += int(res.upserted_count)
             already_present += int(res.matched_count)
@@ -1060,28 +1151,25 @@ def _add_new_standalone(
             batch_has_user_ids = False
     except BaseException as exc:
         is_bulk_write_err = type(exc).__name__ == "BulkWriteError"
-        if is_bulk_write_err:
-            details = getattr(exc, "details", None) or {}
-            for up in details.get("upserted") or []:
-                if "_id" in up:
-                    confirmed_inserted_ids.append(up["_id"])
-
-        ids_to_delete: list[Any] = []
-        seen_ids: set[Any] = set()
-        for doc_id in confirmed_inserted_ids + sent_generated_ids:
-            if doc_id not in seen_ids:
-                seen_ids.add(doc_id)
-                ids_to_delete.append(doc_id)
-
         rollback_error: BaseException | None = None
-        if ids_to_delete:
-            try:
+        ids_to_delete: list[Any] = []
+        try:
+            if is_bulk_write_err:
+                details = getattr(exc, "details", None) or {}
+                for up in details.get("upserted") or []:
+                    if "_id" in up:
+                        confirmed_inserted_ids.append(up["_id"])
+
+            # Do not hash `_id` values into a set: STRUCT `_id`s (dict) and
+            # Decimal128 are unhashable in Python, and MongoDB `$in` accepts duplicates.
+            ids_to_delete = list(confirmed_inserted_ids) + list(sent_generated_ids)
+            if ids_to_delete:
                 for pos in range(0, len(ids_to_delete), BATCH_SIZE):
                     coll.delete_many(
                         {"_id": {"$in": ids_to_delete[pos : pos + BATCH_SIZE]}}
                     )
-            except BaseException as r_exc:
-                rollback_error = r_exc
+        except BaseException as r_exc:
+            rollback_error = r_exc
 
         if rollback_error is not None:
             raise MongoOpError(
@@ -1097,6 +1185,9 @@ def _add_new_standalone(
                 f"adding rows to {collection} was interrupted mid-batch with user-supplied "
                 f"`_id` values ({exc}); check the collection before running again",
             ) from exc
+
+        if writing_started:
+            emit_progress("rollback_complete")
 
         raise
 
@@ -1380,8 +1471,8 @@ def dispatch(req: dict[str, Any]) -> dict[str, Any]:
 
     # Validate pipelines before opening a network connection so invalid pipelines
     # fail immediately even offline.
-    if action == "read" and req.get("pipeline") is not None:
-        validate_pipeline(req["pipeline"])
+    if action == "read":
+        parse_read_target(req)
 
     raw_timeout = req.get("timeout_ms")
     timeout_ms: int | None = int(raw_timeout) if raw_timeout is not None else None
@@ -1402,6 +1493,10 @@ def dispatch(req: dict[str, Any]) -> dict[str, Any]:
 
 def _install_sigterm_handler() -> None:
     def _handle(_signum: int, _frame: Any) -> None:
+        # Ignore any second SIGTERM (e.g. forwarded by uv after arc already signalled
+        # this process) so staging drop or standalone rollback runs to completion within
+        # the grace period before SIGKILL.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         raise SystemExit(143)
 
     signal.signal(signal.SIGTERM, _handle)
