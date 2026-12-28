@@ -857,8 +857,16 @@ pub(crate) struct PlacedBlockAssets {
 /// [`BLOCK_ASSETS_FILE_ENV`], returning an empty map for an ordinary `arc run`.
 pub(crate) fn placed_block_assets_from_env() -> Result<PlacedBlockAssets> {
     #[derive(Deserialize)]
+    struct WirePlacedBlockEntry {
+        #[serde(default)]
+        creates: Vec<(String, String)>,
+        #[serde(default)]
+        through_creates: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
     struct WirePlacedBlockAssets {
-        blocks: std::collections::BTreeMap<String, Vec<(String, String)>>,
+        blocks: std::collections::BTreeMap<String, WirePlacedBlockEntry>,
         #[serde(default)]
         drive_skips: bool,
     }
@@ -883,9 +891,9 @@ pub(crate) fn placed_block_assets_from_env() -> Result<PlacedBlockAssets> {
         ))
     })?;
     let mut blocks = std::collections::BTreeMap::new();
-    for (block, assets) in wire.blocks {
+    for (block, entry) in wire.blocks {
         let mut sa = crate::asset::StepAssets::default();
-        for (name, kind_str) in assets {
+        for (name, kind_str) in entry.creates {
             let kind = match kind_str.as_str() {
                 "file" => AssetKind::File,
                 "directory" => AssetKind::Directory,
@@ -895,6 +903,7 @@ pub(crate) fn placed_block_assets_from_env() -> Result<PlacedBlockAssets> {
             };
             sa.record_created(&name, kind);
         }
+        sa.through_creates.extend(entry.through_creates);
         blocks.insert(block, sa);
     }
     Ok(PlacedBlockAssets {

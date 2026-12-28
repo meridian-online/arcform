@@ -60,6 +60,31 @@ pub(super) fn is_upstream_skipped(
     };
     let earlier = &asset_graph.step_order[..pos];
     let placed_block_assets = check::placed_block_assets_from_env()?;
+    let all_makers_skipped = |matches: &dyn Fn(&crate::asset::StepAssets) -> bool| -> bool {
+        let makers: Vec<&String> = earlier
+            .iter()
+            .filter(|name| asset_graph.steps.get(*name).is_some_and(matches))
+            .collect();
+        let placed_blocks: Vec<&String> = if placed_block_assets.drive_skips {
+            placed_block_assets
+                .blocks
+                .iter()
+                .filter(|(block_name, placed_sa)| {
+                    earlier.iter().any(|name| name == *block_name) && matches(placed_sa)
+                })
+                .map(|(block_name, _)| block_name)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (!makers.is_empty() || !placed_blocks.is_empty())
+            && makers
+                .iter()
+                .all(|p| contract::is_condition_skipped(step_outcomes, p))
+            && placed_blocks
+                .iter()
+                .all(|b| contract::is_condition_skipped(step_outcomes, b))
+    };
     for read in &assets.reads {
         if assets.produces.contains(read) {
             continue;
@@ -69,36 +94,7 @@ pub(super) fn is_upstream_skipped(
             .get(read)
             .copied()
             .unwrap_or(AssetKind::Table);
-        let producers: Vec<&String> = earlier
-            .iter()
-            .filter(|name| {
-                asset_graph
-                    .steps
-                    .get(*name)
-                    .is_some_and(|sa| sa.creates_or_contains(read, read_kind))
-            })
-            .collect();
-        let placed_blocks: Vec<&String> = if placed_block_assets.drive_skips {
-            placed_block_assets
-                .blocks
-                .iter()
-                .filter(|(block_name, placed_sa)| {
-                    earlier.iter().any(|name| name == *block_name)
-                        && placed_sa.creates_or_contains(read, read_kind)
-                })
-                .map(|(block_name, _)| block_name)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if (!producers.is_empty() || !placed_blocks.is_empty())
-            && producers
-                .iter()
-                .all(|p| contract::is_condition_skipped(step_outcomes, p))
-            && placed_blocks
-                .iter()
-                .all(|b| contract::is_condition_skipped(step_outcomes, b))
-        {
+        if all_makers_skipped(&|sa| sa.creates_or_contains(read, read_kind)) {
             return Ok(true);
         }
     }
@@ -107,20 +103,7 @@ pub(super) fn is_upstream_skipped(
             if assets.through_creates.contains(table) {
                 continue;
             }
-            let table_makers: Vec<&String> = earlier
-                .iter()
-                .filter(|name| {
-                    asset_graph
-                        .steps
-                        .get(*name)
-                        .is_some_and(|sa| sa.through_creates.contains(table))
-                })
-                .collect();
-            if !table_makers.is_empty()
-                && table_makers
-                    .iter()
-                    .all(|p| contract::is_condition_skipped(step_outcomes, p))
-            {
+            if all_makers_skipped(&|sa| sa.through_creates.contains(table)) {
                 return Ok(true);
             }
         }
@@ -134,20 +117,7 @@ pub(super) fn is_upstream_skipped(
         if assets.creates.contains(target) {
             continue;
         }
-        let creators: Vec<&String> = earlier
-            .iter()
-            .filter(|name| {
-                asset_graph
-                    .steps
-                    .get(*name)
-                    .is_some_and(|sa| sa.creates.contains(target))
-            })
-            .collect();
-        if !creators.is_empty()
-            && creators
-                .iter()
-                .all(|c| contract::is_condition_skipped(step_outcomes, c))
-        {
+        if all_makers_skipped(&|sa| sa.creates.contains(target)) {
             return Ok(true);
         }
     }
@@ -159,20 +129,7 @@ pub(super) fn is_upstream_skipped(
         if assets.through_creates.contains(table) {
             continue;
         }
-        let creators: Vec<&String> = earlier
-            .iter()
-            .filter(|name| {
-                asset_graph
-                    .steps
-                    .get(*name)
-                    .is_some_and(|sa| sa.through_creates.contains(table))
-            })
-            .collect();
-        if !creators.is_empty()
-            && creators
-                .iter()
-                .all(|c| contract::is_condition_skipped(step_outcomes, c))
-        {
+        if all_makers_skipped(&|sa| sa.through_creates.contains(table)) {
             return Ok(true);
         }
     }
@@ -623,6 +580,11 @@ pub(super) fn run_block(
             block_assets
                 .entry(created.clone())
                 .or_insert_with(|| placed_sa.as_written(created).to_string());
+        }
+        for table in &placed_sa.through_creates {
+            block_assets
+                .entry(table.clone())
+                .or_insert_with(|| table.clone());
         }
     }
     for (earlier_block, earlier_assets) in &progress.yes_blocks {

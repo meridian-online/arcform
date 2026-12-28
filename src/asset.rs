@@ -750,7 +750,16 @@ impl AssetGraph {
                                 .copied()
                                 .unwrap_or_else(|| default_kind_for_declared_name(asset));
                             let (asset, kind) = over_items(asset, kind);
-                            step_assets.record_created(&asset, kind);
+                            if kind == AssetKind::Remote
+                                && let Some((alias, _)) = asset.split_once('.')
+                                && let Some(ConnectionAssetTarget::LocalFile(path)) =
+                                    connections.get(&alias.to_lowercase())
+                            {
+                                step_assets.through_creates.insert(asset.to_lowercase());
+                                step_assets.record_changed(path, AssetKind::File);
+                            } else {
+                                step_assets.record_created(&asset, kind);
+                            }
                         }
                         for asset in &op_assets.reads {
                             let base_kind = op_assets
@@ -1429,11 +1438,39 @@ impl StepAssets {
         self.set_or_contains(&self.produces, read_asset, read_kind)
     }
 
-    /// Whether this step creates `read_asset` directly, or creates a `Directory` asset
-    /// containing `read_asset` (covering `File`, `Directory`, and `Pattern` reads while
-    /// excluding in-place `changes`).
+    /// Whether this step creates `read_asset` directly, creates a `Directory` asset
+    /// containing `read_asset`, or (for `Pattern` and `Directory` reads) creates a file or
+    /// subfolder covered by `read_asset` (excluding in-place `changes`).
     pub(crate) fn creates_or_contains(&self, read_asset: &str, read_kind: AssetKind) -> bool {
-        self.set_or_contains(&self.creates, read_asset, read_kind)
+        if self.set_or_contains(&self.creates, read_asset, read_kind) {
+            return true;
+        }
+        match read_kind {
+            AssetKind::Directory => self.creates.iter().any(|made| {
+                matches!(
+                    self.declared_kind.get(made).copied(),
+                    Some(AssetKind::File | AssetKind::Directory | AssetKind::Pattern)
+                ) && asset_under_directory(made, read_asset)
+            }),
+            AssetKind::Pattern => {
+                let read_norm = crate::manifest::normalize_declared_path(read_asset);
+                let pat_parts: Vec<&str> = read_norm.split('/').collect();
+                self.creates.iter().any(|made| {
+                    let made_kind = self
+                        .declared_kind
+                        .get(made)
+                        .copied()
+                        .unwrap_or(AssetKind::Table);
+                    if !matches!(made_kind, AssetKind::File | AssetKind::Directory) {
+                        return false;
+                    }
+                    let made_norm = crate::manifest::normalize_declared_path(made);
+                    let path_parts: Vec<&str> = made_norm.split('/').collect();
+                    crate::runner::pattern_matches(&pat_parts, &path_parts)
+                })
+            }
+            _ => false,
+        }
     }
 
     fn set_or_contains(

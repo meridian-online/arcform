@@ -2672,3 +2672,211 @@ steps:
         "{raw_out2}"
     );
 }
+
+#[test]
+fn conditional_block_database_write_to_local_connection_supports_inner_check_and_skips_reader() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  send_crm:
+    type: string
+    default: "no"
+connections:
+  crm:
+    type: duckdb
+    path: build/crm.duckdb
+    read_only: false
+steps:
+  - name: stage_prices
+    sql: stage_prices.sql
+  - name: if_crm
+    only_if: "SELECT getenv('ARC_PARAM_SEND_CRM') = 'yes'"
+    steps:
+      - name: write_prices
+        op: database_write@1
+        with:
+          table: staged_prices
+          connection: crm
+          into: prices
+          mode: replace
+      - name: check_prices
+        check: check_prices.sql
+        risk: non-positive crm price
+  - name: read_prices
+    sql: read_prices.sql
+"#,
+        ),
+        (
+            "stage_prices.sql",
+            "CREATE OR REPLACE TABLE staged_prices AS SELECT 1 AS id, 10 AS price;",
+        ),
+        (
+            "check_prices.sql",
+            "SELECT * FROM crm.prices WHERE price <= 0;",
+        ),
+        (
+            "read_prices.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT count(*) AS n FROM crm.prices;",
+        ),
+    ]);
+    std::fs::create_dir_all(dir.path().join("build")).unwrap();
+    let _crm_conn = duckdb::Connection::open(dir.path().join("build/crm.duckdb")).unwrap();
+    drop(_crm_conn);
+
+    // Run 1 (no): write_prices and check_prices skip as condition_no, and read_prices skips
+    // as upstream_skipped (rather than failing on missing crm.prices).
+    let (code, stdout, stderr) = run_params(dir.path(), &[("send_crm", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    assert_eq!(
+        entry(&l1, "check_prices")["status"]["skip_reason"],
+        "condition_no",
+        "{l1}"
+    );
+    assert_eq!(
+        entry(&l1, "read_prices")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l1}"
+    );
+    assert_eq!(l1["run"]["checks"]["not_run"], 1, "{l1}");
+
+    // Run 2 (yes): check_prices inside if_crm is allowed, runs and passes, and read_prices
+    // builds summary from crm.prices.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("send_crm", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "check_prices")["status"]["state"],
+        "success",
+        "{l2}"
+    );
+    assert_eq!(
+        entry(&l2, "read_prices")["status"]["state"],
+        "success",
+        "{l2}"
+    );
+    assert_eq!(l2["run"]["checks"]["passed"], 1, "{l2}");
+    assert_eq!(rows(dir.path(), "SELECT n FROM summary"), vec![vec!["1"]]);
+}
+
+#[test]
+fn glob_reader_and_inner_glob_check_match_file_created_in_conditional_block() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  make_part:
+    type: string
+    default: "no"
+steps:
+  - name: if_part
+    only_if: "SELECT getenv('ARC_PARAM_MAKE_PART') = 'yes'"
+    steps:
+      - name: write_part
+        sql: write_part.sql
+      - name: check_parts
+        check: check_parts.sql
+        risk: non-positive id in written parquet
+  - name: read_parts
+    sql: read_parts.sql
+"#,
+        ),
+        (
+            "write_part.sql",
+            "COPY (SELECT 1 AS id) TO 'build/raw/a.parquet' (FORMAT PARQUET);",
+        ),
+        (
+            "check_parts.sql",
+            "SELECT * FROM read_parquet('build/raw/*.parquet') WHERE id <= 0;",
+        ),
+        (
+            "read_parts.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT count(*) AS n FROM read_parquet('build/raw/*.parquet');",
+        ),
+    ]);
+
+    // Run 1 (no): check_parts skips condition_no and read_parts skips upstream_skipped
+    // rather than failing on an unmatched glob.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_part", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    assert_eq!(
+        entry(&l1, "check_parts")["status"]["skip_reason"],
+        "condition_no",
+        "{l1}"
+    );
+    assert_eq!(
+        entry(&l1, "read_parts")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l1}"
+    );
+    assert_eq!(l1["run"]["checks"]["not_run"], 1, "{l1}");
+
+    // Run 2 (yes): inner glob check is allowed and passes; downstream glob reader runs.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_part", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "check_parts")["status"]["state"],
+        "success",
+        "{l2}"
+    );
+    assert_eq!(
+        entry(&l2, "read_parts")["status"]["state"],
+        "success",
+        "{l2}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT n FROM summary"), vec![vec!["1"]]);
+}
+
+#[test]
+fn arc_test_skips_downstream_mutator_when_fixtured_conditional_block_says_no() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+connections:
+  warehouse:
+    type: postgres
+    host: db.example.com
+    database: app
+steps:
+  - name: maybe_make
+    only_if: "SELECT false"
+    steps:
+      - name: make_t
+        sql: make_t.sql
+  - name: append_t
+    sql: append_t.sql
+"#,
+        ),
+        (
+            "make_t.sql",
+            "CREATE OR REPLACE TABLE t AS SELECT id FROM warehouse.t;",
+        ),
+        // Fails at runtime if executed; only changes `t` (no reads), so the test passes
+        // iff `append_t` is upstream_skipped because `maybe_make` said no.
+        (
+            "append_t.sql",
+            "INSERT INTO t VALUES (CAST('boom' AS INTEGER));",
+        ),
+        ("testdata/t.csv", "id\n1\n"),
+        (
+            "tests.yaml",
+            r#"- name: mutator_skipped_when_block_says_no
+  risk: downstream mutator must skip when fixtured conditional block says no
+  fixtures:
+    make_t: testdata/t.csv
+"#,
+        ),
+    ]);
+
+    let (code, stdout, stderr) = arc_cmd(dir.path(), &["test"], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+}

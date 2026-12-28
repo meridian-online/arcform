@@ -244,25 +244,30 @@ fn in_copy<T>(
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("could not write {BLOCK_ASSETS_FILE}: {e}"))?;
         }
-        let encoded: std::collections::BTreeMap<&str, Vec<(&str, &str)>> = plan
+        let encoded: std::collections::BTreeMap<&str, serde_json::Value> = plan
             .placed_block_assets
             .iter()
-            .map(|(block, assets)| {
+            .map(|(block, entry)| {
+                let creates: Vec<(&str, &str)> = entry
+                    .creates
+                    .iter()
+                    .map(|(name, kind)| {
+                        let kind_str = match kind {
+                            AssetKind::File => "file",
+                            AssetKind::Directory => "directory",
+                            AssetKind::Pattern => "pattern",
+                            AssetKind::Table => "table",
+                            AssetKind::Remote => "remote",
+                        };
+                        (name.as_str(), kind_str)
+                    })
+                    .collect();
                 (
                     block.as_str(),
-                    assets
-                        .iter()
-                        .map(|(name, kind)| {
-                            let kind_str = match kind {
-                                AssetKind::File => "file",
-                                AssetKind::Directory => "directory",
-                                AssetKind::Pattern => "pattern",
-                                AssetKind::Table => "table",
-                                AssetKind::Remote => "remote",
-                            };
-                            (name.as_str(), kind_str)
-                        })
-                        .collect(),
+                    serde_json::json!({
+                        "creates": creates,
+                        "through_creates": &entry.through_creates,
+                    }),
                 )
             })
             .collect();

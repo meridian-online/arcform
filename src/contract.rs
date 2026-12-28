@@ -14,7 +14,8 @@
 //!     `run_complete` line, one a run, written after any run-log upload. Append-only; a tailing reader takes the last complete
 //!     line per step.
 //!
-//! The `contract_version` tag (`"b5/1"`) versions the JSON shape. A field the run
+//! The `contract_version` tag (`"b5/1"` for a Protocol with no block and no wait,
+//! `"b6/1"` for one holding a block or a wait) versions the JSON shape. A field the run
 //! could not know (a skipped step's timing, a file's bytes it never measured) is
 //! present and `null`, so the shape is stable. A field added later defaults on read,
 //! so a record written before it still reads; such an addition keeps the tag, which

@@ -44,7 +44,7 @@ pub(crate) struct TestPlan {
     /// Assets created by steps removed from conditional blocks (replaced by fixtures or
     /// served files), keyed by block name, so the copy's `arc run` still counts them as
     /// made by the block.
-    pub placed_block_assets: BTreeMap<String, Vec<(String, AssetKind)>>,
+    pub placed_block_assets: BTreeMap<String, PlacedBlockEntry>,
     /// Whether `placed_block_assets` should also drive `upstream_skipped` and two-yes
     /// checks in the copy (`true` for `arc test`, where a fixtured conditional block's
     /// condition still decides whether downstream steps run; `false` for `arc lake check`,
@@ -622,14 +622,21 @@ pub(crate) fn plan_test(
     })
 }
 
+/// Assets created by replaced steps inside one conditional block (`only_if:`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlacedBlockEntry {
+    pub creates: Vec<(String, AssetKind)>,
+    pub through_creates: Vec<String>,
+}
+
 /// Assets created by steps inside conditional blocks (`only_if:`) that were replaced by
 /// fixtures or served files in the test or served copy, keyed by block name.
 pub(super) fn placed_block_assets(
     manifest: &Manifest,
     graph: &AssetGraph,
     mut include_step: impl FnMut(&Step, &Step) -> bool,
-) -> BTreeMap<String, Vec<(String, AssetKind)>> {
-    let mut out: BTreeMap<String, Vec<(String, AssetKind)>> = BTreeMap::new();
+) -> BTreeMap<String, PlacedBlockEntry> {
+    let mut out: BTreeMap<String, PlacedBlockEntry> = BTreeMap::new();
     for block in manifest.blocks() {
         if block.only_if.is_none() {
             continue;
@@ -646,12 +653,15 @@ pub(super) fn placed_block_assets(
                         .get(asset)
                         .copied()
                         .unwrap_or(AssetKind::Table);
-                    entry.push((asset.clone(), kind));
+                    entry.creates.push((asset.clone(), kind));
+                }
+                for table in &sa.through_creates {
+                    entry.through_creates.push(table.clone());
                 }
             }
         }
     }
-    out.retain(|_, assets| !assets.is_empty());
+    out.retain(|_, entry| !entry.creates.is_empty() || !entry.through_creates.is_empty());
     out
 }
 
