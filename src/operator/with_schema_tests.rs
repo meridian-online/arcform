@@ -483,6 +483,7 @@ fn configuration_fields_of(op: &str) -> BTreeMap<String, BTreeSet<String>> {
         "statsforecast" => configuration_fields::<StatsforecastConfig>(),
         "surprise" => configuration_fields::<SurpriseConfig>(),
         "hmmlearn" => configuration_fields::<hmmlearn::HmmlearnConfig>(),
+        "highs" => configuration_fields::<highs::HighsConfig>(),
         "dlt" => configuration_fields::<DltConfig>(),
         "umap_project" => configuration_fields::<UmapProjectConfig>(),
         "uv" => configuration_fields::<UvConfig>(),
@@ -988,7 +989,9 @@ fn every_operators_schema_names_the_keys_its_configuration_reads() {
 /// configuration admits holds it. Read by building every subset of an object's
 /// keys at their probe values and asking manifest load which it admits: removing
 /// one key from a full manifest is not the same question, and neither is the
-/// required keys alone, since `archive_extract` wants `members` or `pattern`.
+/// required keys alone, since `archive_extract` wants `members` or `pattern`. An object
+/// of 16 keys or more has too many subsets, so there it is every one within three keys
+/// of the full manifest or of the required keys alone.
 #[test]
 fn every_operators_schema_requires_the_keys_every_admitted_manifest_holds() {
     let mut faults = Vec::new();
@@ -998,8 +1001,8 @@ fn every_operators_schema_requires_the_keys_every_admitted_manifest_holds() {
         for (path, object) in schema_objects(&schema) {
             let keys = properties(object);
             assert!(
-                keys.len() < 16,
-                "{op}: `{path}` has too many keys to enumerate"
+                keys.len() < 32,
+                "{op}: `{path}` has more keys than a mask holds"
             );
             let declared = required(object);
             for key in &declared {
@@ -1018,7 +1021,25 @@ fn every_operators_schema_requires_the_keys_every_admitted_manifest_holds() {
                     .collect::<serde_json::Map<_, _>>()
                     .into()
             };
-            let admitted: Vec<u32> = (0..1u32 << keys.len())
+            let every = (1u32 << keys.len()) - 1;
+            let masks: Vec<u32> = if keys.len() < 16 {
+                (0..=every).collect()
+            } else {
+                let needed = keys
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (k, _))| declared.contains(*k))
+                    .fold(0, |mask, (i, _)| mask | 1 << i);
+                (0..=every)
+                    .filter(|mask| {
+                        [every, needed]
+                            .iter()
+                            .any(|from| (mask ^ from).count_ones() <= 3)
+                    })
+                    .collect()
+            };
+            let admitted: Vec<u32> = masks
+                .into_iter()
                 .filter(|&mask| admits(op, &with_object_at(&full, &path, subset(mask))).is_ok())
                 .collect();
             if admitted.is_empty() {
@@ -1548,7 +1569,7 @@ fn every_operators_schema_types_agree_with_what_its_configuration_admits() {
 /// The operators that run a frozen Python script and hand it their keys as options.
 /// `sklearn_linear` runs one too, but gives most of its keys to DuckDB, so [`plan_of`]
 /// builds its plan.
-const SCRIPT_OPERATORS: [&str; 10] = [
+const SCRIPT_OPERATORS: [&str; 11] = [
     "frictionless_validate",
     "splink",
     "ydf",
@@ -1556,6 +1577,7 @@ const SCRIPT_OPERATORS: [&str; 10] = [
     "statsforecast",
     "surprise",
     "hmmlearn",
+    "highs",
     "dlt",
     "umap_project",
     "find_topics",
@@ -1598,6 +1620,11 @@ fn script_invocation(op: &str, with: &Value, dir: &Path) -> Result<Vec<String>> 
             let cfg = hmmlearn::HmmlearnConfig::parse(with)?;
             cfg.validate()?;
             hmmlearn::invocation(&cfg, dir)
+        }
+        "highs" => {
+            let cfg = highs::HighsConfig::parse(with)?;
+            cfg.validate()?;
+            highs::invocation(&cfg, dir)
         }
         "dlt" => {
             let cfg = DltConfig::parse(with)?;
@@ -3115,6 +3142,7 @@ fn configured(op: &str, with: &Json) -> std::result::Result<String, String> {
         "statsforecast" => read_as::<StatsforecastConfig>(with),
         "surprise" => read_as::<SurpriseConfig>(with),
         "hmmlearn" => read_as::<hmmlearn::HmmlearnConfig>(with),
+        "highs" => read_as::<highs::HighsConfig>(with),
         "dlt" => read_as::<DltConfig>(with),
         "umap_project" => read_as::<UmapProjectConfig>(with),
         "uv" => read_as::<UvConfig>(with),

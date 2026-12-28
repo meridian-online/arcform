@@ -82,6 +82,7 @@ mod ml_ops;
 mod model_ops;
 mod reader_ops;
 mod row_ops;
+mod simulate_ops;
 mod sink_ops;
 mod spatial_ops;
 mod table_ops;
@@ -1205,6 +1206,7 @@ const CATALOGUE: &[Operation] = &[
     ml_ops::TEST_MEANS_OP,
     ml_ops::TEST_GROUPS_OP,
     ml_ops::TEST_COUNTS_OP,
+    simulate_ops::SIMULATE_ROWS_OP,
     extension_ops::PARSE_ADDRESS_OP,
     text_ops::EMBED_TEXT_OP,
     text_ops::TRAIN_TEXT_CLASSIFIER_OP,

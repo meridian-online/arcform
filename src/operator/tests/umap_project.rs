@@ -574,6 +574,18 @@ fn a_script_cache_that_cannot_be_written_stops_the_step() {
                     hmmlearn::CACHE_DIR,
                 )
             }
+            "highs" => {
+                let with: Value = serde_yaml::from_str(
+                    "variables: v.parquet\nvariable: product\nsense: maximise\nout: out.parquet\nsummary: s.parquet",
+                )
+                .unwrap();
+                (
+                    highs::Highs
+                        .run(&with, &ctx)
+                        .expect_err("a script cache that cannot be written must stop the step"),
+                    highs::CACHE_DIR,
+                )
+            }
             "dlt" => {
                 let with: Value = serde_yaml::from_str(
                     "source: {client: {base_url: 'https://api.example.org/'}, resources: [r]}\nout: out.jsonl",
@@ -635,6 +647,7 @@ fn a_script_cache_that_cannot_be_written_stops_the_step() {
         ),
         ("surprise", SURPRISE_CACHE_DIR, SURPRISE_SCRIPT_FILE),
         ("hmmlearn", hmmlearn::CACHE_DIR, hmmlearn::SCRIPT_FILE),
+        ("highs", highs::CACHE_DIR, "highs.py"),
         ("dlt", DLT_CACHE_DIR, DLT_SCRIPT_FILE),
         (
             "frictionless_validate",

@@ -669,6 +669,7 @@ mod tests {
                 | "test-means"
                 | "test-groups"
                 | "test-counts"
+                | "simulate-rows"
                 | "embed-text"
                 | "train-text-classifier"
                 | "classify-text"
@@ -760,6 +761,7 @@ mod tests {
             ("forecast", "statsforecast", 2, Matched::Title),
             ("recommend", "surprise", 2, Matched::Title),
             ("hidden states", "hmmlearn", 2, Matched::Title),
+            ("optimisation", "highs", 2, Matched::Title),
             ("keep only", "filter-rows", 3, alias("Keep Only")),
             ("kee", "filter-rows", 4, alias("Keep")),
             ("keep on", "filter-rows", 4, alias("Keep Only")),
@@ -1018,6 +1020,7 @@ mod tests {
             ("statsforecast", Stage::Model),
             ("surprise", Stage::Model),
             ("hmmlearn", Stage::Model),
+            ("highs", Stage::Model),
             ("umap_project", Stage::Model),
             ("image_embed", Stage::Model),
             ("analyse_text", Stage::Model),
@@ -1072,6 +1075,7 @@ mod tests {
             "FineType",
             "Frictionless",
             "HTTP",
+            "HiGHS",
             "Ibis",
             "KNIME",
             "OpenRefine",

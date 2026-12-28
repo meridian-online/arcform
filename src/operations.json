@@ -5510,6 +5510,25 @@
   {
    "aliases": [
     {
+     "word": "Monte Carlo"
+    },
+    {
+     "word": "Random numbers"
+    },
+    {
+     "word": "Random samples"
+    },
+    {
+     "word": "Simulation"
+    }
+   ],
+   "long_name": "simulate-rows",
+   "sentence": "Draw random samples from named distributions such as normal, triangular or Poisson, with a seed that repeats, to simulate uncertain outcomes.",
+   "title": "Simulate random samples"
+  },
+  {
+   "aliases": [
+    {
      "word": "Address parser"
     },
     {
@@ -7569,6 +7588,36 @@
    "long_name": "hmmlearn",
    "sentence": "Fit a hidden Markov model to the sequences in a Parquet file and write the most likely state of each row, and the model and each sequence's log-likelihood when asked.",
    "title": "Find hidden states in sequences with hmmlearn"
+  },
+  {
+   "aliases": [
+    {
+     "source": "HiGHS",
+     "word": "HiGHS"
+    },
+    {
+     "word": "Integer programming"
+    },
+    {
+     "word": "Linear programming"
+    },
+    {
+     "word": "Operations research"
+    },
+    {
+     "word": "Optimizer"
+    },
+    {
+     "word": "Quadratic programming"
+    },
+    {
+     "word": "Solver"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "highs",
+   "sentence": "Find the best values for a set of decisions under limits, as a linear, mixed-integer or quadratic problem held in Parquet files.",
+   "title": "Solve an optimisation problem with HiGHS"
   },
   {
    "aliases": [

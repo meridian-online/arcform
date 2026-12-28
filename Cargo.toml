@@ -25,6 +25,7 @@ include = [
     "/operators/dlt/rest_fetch.py",
     "/operators/find_topics/find_topics.py",
     "/operators/frictionless_validate/frictionless_validate.py",
+    "/operators/highs/highs.py",
     "/operators/hmmlearn/hmmlearn_states.py",
     "/operators/statsforecast/statsforecast_series.py",
     "/operators/surprise/surprise_ratings.py",
