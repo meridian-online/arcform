@@ -3553,11 +3553,14 @@ params:
   fail_after:
     type: string
     default: "no"
+  title:
+    type: string
+    default: "ok"
 outputs:
   - build/site
 steps:
   - name: build_index
-    command: "mkdir -p build/site && printf '<h1>ok</h1>' > build/site/index.html"
+    command: "mkdir -p build/site && printf '<h1>%s</h1>' \"$ARC_PARAM_TITLE\" > build/site/index.html"
   - name: maybe_extra
     only_if: "SELECT getenv('ARC_PARAM_ADD_EXTRA') = 'yes'"
     steps:
@@ -3623,9 +3626,42 @@ steps:
         parent.join("build/child_site/index.html").is_file(),
         "expected index.html handed back to parent"
     );
+    assert_eq!(
+        std::fs::read_to_string(parent.join("build/child_site/index.html")).unwrap(),
+        "<h1>ok</h1>"
+    );
     assert!(
         !parent.join("build/child_site/extra.parquet").exists(),
         "leftover extra.parquet from failed run must not be handed back to parent"
+    );
+
+    // Run 3 (rewrite index.html in place with a shell redirect, then fail): parent's
+    // previously handed-back build/child_site/index.html must keep run 2's content
+    // (proving it is not hard-linked to the child's workspace file).
+    std::fs::write(
+        parent.join("arcform.yaml"),
+        r#"name: parent
+db: build/parent.duckdb
+steps:
+  - name: run_child
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      params:
+        add_extra: "no"
+        fail_after: "yes"
+        title: "broken"
+      outputs:
+        build/site: build/child_site/
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(&parent);
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(parent.join("build/child_site/index.html")).unwrap(),
+        "<h1>ok</h1>",
+        "failed child run must not mutate parent's handed-back index.html in place"
     );
 }
 

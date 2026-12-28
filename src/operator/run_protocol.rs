@@ -1524,9 +1524,10 @@ fn dir_has_unlisted_files(
     walk(canon_work_dir, src, &listed)
 }
 
-/// Stage a temporary directory inside `canon_work_dir` holding only the files listed in
-/// `entry_files` (hard-linking when possible, falling back to copying), so handing it over
-/// via [`hand_back_output_zero_copy`] leaves out any unlisted leftover files.
+/// Stage a temporary directory inside `canon_work_dir` holding independent copies of only the
+/// files listed in `entry_files`, so handing it over via [`hand_back_output_zero_copy`]
+/// leaves out any unlisted leftover files and keeps the parent's files independent of the
+/// child's persistent workspace.
 fn stage_listed_output_dir(
     canon_work_dir: &Path,
     entry_rel: &str,
@@ -1568,9 +1569,7 @@ fn stage_listed_output_dir(
             if let Some(parent) = file_dst.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            if std::fs::hard_link(&file_src, &file_dst).is_err() {
-                std::fs::copy(&file_src, &file_dst)?;
-            }
+            std::fs::copy(&file_src, &file_dst)?;
         }
         Ok(())
     })();
