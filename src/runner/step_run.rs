@@ -118,7 +118,7 @@ impl StepRun<'_> {
             self.dir,
             self.asset_graph,
             &progress.step_outcomes,
-        ) {
+        )? {
             super::block_run::skip_leaf(self, step, SkipReason::UpstreamSkipped, progress);
             return Ok(());
         }

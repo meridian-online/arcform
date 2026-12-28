@@ -36,7 +36,7 @@ pub(super) fn is_upstream_skipped(
     dir: &Path,
     asset_graph: &AssetGraph,
     step_outcomes: &HashMap<String, StepOutcome>,
-) -> bool {
+) -> Result<bool> {
     let in_order = manifest.in_run_order();
     if let Some(named) = super::staleness::step_captures(step, &in_order, dir)
         && named.values().any(|capturers| {
@@ -46,20 +46,20 @@ pub(super) fn is_upstream_skipped(
                     .all(|capturer| contract::is_condition_skipped(step_outcomes, &capturer.name))
         })
     {
-        return true;
+        return Ok(true);
     }
     let Some(assets) = asset_graph.steps.get(&step.name) else {
-        return false;
+        return Ok(false);
     };
     let Some(pos) = asset_graph
         .step_order
         .iter()
         .position(|name| name == &step.name)
     else {
-        return false;
+        return Ok(false);
     };
     let earlier = &asset_graph.step_order[..pos];
-    let placed_block_assets = check::placed_block_assets_from_env();
+    let placed_block_assets = check::placed_block_assets_from_env()?;
     for read in &assets.reads {
         if assets.produces.contains(read) {
             continue;
@@ -99,7 +99,7 @@ pub(super) fn is_upstream_skipped(
                 .iter()
                 .all(|b| contract::is_condition_skipped(step_outcomes, b))
         {
-            return true;
+            return Ok(true);
         }
     }
     for conn_tables in assets.through_reads.values() {
@@ -121,7 +121,7 @@ pub(super) fn is_upstream_skipped(
                     .iter()
                     .all(|p| contract::is_condition_skipped(step_outcomes, p))
             {
-                return true;
+                return Ok(true);
             }
         }
     }
@@ -148,7 +148,7 @@ pub(super) fn is_upstream_skipped(
                 .iter()
                 .all(|c| contract::is_condition_skipped(step_outcomes, c))
         {
-            return true;
+            return Ok(true);
         }
     }
     for table in assets
@@ -173,7 +173,7 @@ pub(super) fn is_upstream_skipped(
                 .iter()
                 .all(|c| contract::is_condition_skipped(step_outcomes, c))
         {
-            return true;
+            return Ok(true);
         }
     }
     // A check, measure, or conditional block that names a measure taken by earlier steps
@@ -203,7 +203,7 @@ pub(super) fn is_upstream_skipped(
                     && check::names_a_measure(earlier_step, asset_graph, &sql_lower)
                     && contract::is_condition_skipped(step_outcomes, &earlier_step.name)
                 {
-                    return true;
+                    return Ok(true);
                 }
             }
             // 2. Built-in table measures (`'table:<table>.'`): skip only when every
@@ -227,11 +227,11 @@ pub(super) fn is_upstream_skipped(
                         .iter()
                         .all(|m| contract::is_condition_skipped(step_outcomes, m))
             }) {
-                return true;
+                return Ok(true);
             }
         }
     }
-    false
+    Ok(false)
 }
 
 /// Skip one leaf step with `reason` (`ConditionNo` or `UpstreamSkipped`), leaving its state
@@ -305,7 +305,7 @@ pub(super) fn run_block(
         run.dir,
         run.asset_graph,
         &progress.step_outcomes,
-    ) {
+    )? {
         if let Err(err) = run.state.record_step(
             &block.name,
             RanWith {
@@ -615,7 +615,7 @@ pub(super) fn run_block(
             }
         }
     }
-    let placed = check::placed_block_assets_from_env();
+    let placed = check::placed_block_assets_from_env()?;
     if placed.drive_skips
         && let Some(placed_sa) = placed.blocks.get(&block.name)
     {

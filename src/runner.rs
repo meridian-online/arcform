@@ -2614,7 +2614,7 @@ pub(crate) fn run_with_request(
     // by a condition are left out rather than checked or hashed. The files are hashed
     // after the hooks.
     let skipped_outputs =
-        contract::skipped_outputs_for_run(&manifest, &asset_graph, &step_outcomes);
+        contract::skipped_outputs_for_run(dir, &manifest, &asset_graph, &step_outcomes);
     if step_loop_result.is_ok()
         && !manifest.outputs.is_empty()
         && let Err(e) =

@@ -855,7 +855,7 @@ pub(crate) struct PlacedBlockAssets {
 
 /// Read placed block assets written by `arc test` or `arc lake check` from
 /// [`BLOCK_ASSETS_FILE_ENV`], returning an empty map for an ordinary `arc run`.
-pub(crate) fn placed_block_assets_from_env() -> PlacedBlockAssets {
+pub(crate) fn placed_block_assets_from_env() -> Result<PlacedBlockAssets> {
     #[derive(Deserialize)]
     struct WirePlacedBlockAssets {
         blocks: std::collections::BTreeMap<String, Vec<(String, String)>>,
@@ -864,15 +864,24 @@ pub(crate) fn placed_block_assets_from_env() -> PlacedBlockAssets {
     }
 
     let Some(path) = std::env::var_os(BLOCK_ASSETS_FILE_ENV) else {
-        return PlacedBlockAssets::default();
+        return Ok(PlacedBlockAssets::default());
     };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return PlacedBlockAssets::default();
-    };
-    let Ok(wire): std::result::Result<WirePlacedBlockAssets, _> = serde_json::from_str(&text)
-    else {
-        return PlacedBlockAssets::default();
-    };
+    if path.is_empty() {
+        return Ok(PlacedBlockAssets::default());
+    }
+    let path = std::path::PathBuf::from(path);
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        Error::ManifestValidation(format!(
+            "could not read {BLOCK_ASSETS_FILE_ENV} ({}): {e}",
+            path.display()
+        ))
+    })?;
+    let wire: WirePlacedBlockAssets = serde_json::from_str(&text).map_err(|e| {
+        Error::ManifestValidation(format!(
+            "could not parse {BLOCK_ASSETS_FILE_ENV} ({}): {e}",
+            path.display()
+        ))
+    })?;
     let mut blocks = std::collections::BTreeMap::new();
     for (block, assets) in wire.blocks {
         let mut sa = crate::asset::StepAssets::default();
@@ -888,10 +897,10 @@ pub(crate) fn placed_block_assets_from_env() -> PlacedBlockAssets {
         }
         blocks.insert(block, sa);
     }
-    PlacedBlockAssets {
+    Ok(PlacedBlockAssets {
         blocks,
         drive_skips: wire.drive_skips,
-    }
+    })
 }
 
 /// Refuse a `check:` step inside a conditional block when it reads an asset that the block
@@ -901,7 +910,7 @@ pub(crate) fn refuse_conditional_check_reads_outer(
     manifest: &Manifest,
     graph: &AssetGraph,
 ) -> Result<()> {
-    let placed = placed_block_assets_from_env();
+    let placed = placed_block_assets_from_env()?;
     for block in manifest.blocks() {
         if block.only_if.is_none() {
             continue;

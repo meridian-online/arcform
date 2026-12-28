@@ -2512,3 +2512,78 @@ steps:
         "expected sha256 in {crm_out}"
     );
 }
+
+#[test]
+fn declared_folder_output_with_other_step_file_and_skipped_block_file_is_hashed_not_skipped() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  add_extra:
+    type: string
+    default: "no"
+outputs:
+  - build/site
+steps:
+  - name: build_index
+    command: "mkdir -p build/site && printf '<h1>ok</h1>' > build/site/index.html"
+  - name: maybe_extra
+    only_if: "SELECT getenv('ARC_PARAM_ADD_EXTRA') = 'yes'"
+    steps:
+      - name: write_extra
+        sql: write_extra.sql
+"#,
+        ),
+        (
+            "write_extra.sql",
+            "COPY (SELECT 1 AS id) TO 'build/site/extra.parquet' (FORMAT PARQUET);",
+        ),
+    ]);
+
+    // Run 1 (no): build_index wrote build/site/index.html, while write_extra was skipped.
+    // The declared folder output must NOT be marked not_made and must hash index.html.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("add_extra", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    let site_out = l1["outputs"]
+        .as_array()
+        .expect("outputs array")
+        .iter()
+        .find(|o| o["path"] == "build/site")
+        .unwrap_or_else(|| panic!("missing build/site output in {l1}"));
+    assert!(
+        site_out.get("not_made").is_none() || site_out["not_made"] == false,
+        "folder populated by build_index must not be marked not_made: {site_out}"
+    );
+    let files = site_out["files"].as_array().expect("files array");
+    assert_eq!(files.len(), 1, "expected index.html hashed in {site_out}");
+    assert_eq!(files[0]["path"], "build/site/index.html", "{site_out}");
+    assert!(
+        files[0]["sha256"].as_str().is_some_and(|h| !h.is_empty()),
+        "{site_out}"
+    );
+
+    // Run 2 (yes): both index.html and extra.parquet are hashed.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("add_extra", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    let site_out2 = l2["outputs"]
+        .as_array()
+        .expect("outputs array")
+        .iter()
+        .find(|o| o["path"] == "build/site")
+        .unwrap_or_else(|| panic!("missing build/site output in {l2}"));
+    let paths2: Vec<&str> = site_out2["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert_eq!(
+        paths2,
+        vec!["build/site/extra.parquet", "build/site/index.html"],
+        "{site_out2}"
+    );
+}
