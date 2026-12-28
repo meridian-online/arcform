@@ -2320,49 +2320,50 @@ pub(super) fn upstream_inputs(
                 earlier && sa.produces_or_contains(read, read_kind)
             })
             .collect();
-        match producers.as_slice() {
-            // Only this step produces it: its own artifact hash covers it.
-            [] => {}
-            [(producer_name, producer)]
-                if producer.produces.contains(read)
-                    && is_hashable_kind(producer, read)
-                    && !assets.produces.contains(read) =>
-            {
-                let raw = match producer.declared_case.get(read) {
-                    Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
-                    Some(raws) if raws.len() > 1 => return Ok(None),
-                    _ => read,
-                };
-                let producer_step = steps.iter().copied().find(|s| &s.name == *producer_name);
-                let producer_expands_tilde = producer_step.is_some_and(step_expands_tilde);
-                let digest = hash_asset_for_step(
-                    step,
-                    read,
-                    dir,
-                    raw,
-                    declared_kind_of(producer, read),
-                    home.as_deref(),
-                    producer_expands_tilde,
-                );
-                match digest {
-                    Some(digest) => {
-                        let key = format!("read\u{1f}{read}");
-                        runs.insert(key.clone(), last_run(producer_name)?);
-                        entries.insert(key, digest);
-                    }
-                    None if producer_step.is_some_and(|s| s.command.is_some()) => {
-                        entries.insert(
-                            format!("ran\u{1f}{producer_name}"),
-                            last_run(producer_name)?,
-                        );
-                    }
-                    None => return Ok(None),
+        let single_hashable = match producers.as_slice() {
+            [(producer_name, producer)] => producer
+                .produces_matching(read, read_kind)
+                .filter(|prod_asset| {
+                    is_hashable_kind(producer, prod_asset)
+                        && assets.produces_matching(read, read_kind).is_none()
+                })
+                .map(|prod_asset| (*producer_name, *producer, prod_asset)),
+            _ => None,
+        };
+        if let Some((producer_name, producer, prod_asset)) = single_hashable {
+            let raw = match producer.declared_case.get(prod_asset) {
+                Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
+                Some(raws) if raws.len() > 1 => return Ok(None),
+                _ => prod_asset,
+            };
+            let producer_step = steps.iter().copied().find(|s| &s.name == producer_name);
+            let producer_expands_tilde = producer_step.is_some_and(step_expands_tilde);
+            let digest = hash_asset_for_step(
+                step,
+                read,
+                dir,
+                raw,
+                declared_kind_of(producer, prod_asset),
+                home.as_deref(),
+                producer_expands_tilde,
+            );
+            match digest {
+                Some(digest) => {
+                    let key = format!("read\u{1f}{read}");
+                    runs.insert(key.clone(), last_run(producer_name)?);
+                    entries.insert(key, digest);
                 }
+                None if producer_step.is_some_and(|s| s.command.is_some()) => {
+                    entries.insert(
+                        format!("ran\u{1f}{producer_name}"),
+                        last_run(producer_name)?,
+                    );
+                }
+                None => return Ok(None),
             }
-            _ => {
-                for (name, _) in &producers {
-                    entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
-                }
+        } else {
+            for (name, _) in &producers {
+                entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
             }
         }
     }
@@ -2381,11 +2382,30 @@ pub(super) fn upstream_inputs(
             .chain(&assets.destroys)
             .chain(&assets.tracks_creates)
         {
+            let kind = declared_kind_of(assets, mutated);
             for earlier in &steps[..step_pos] {
                 if asset_graph
                     .steps
                     .get(&earlier.name)
-                    .is_some_and(|sa| sa.creates.contains(mutated))
+                    .is_some_and(|sa| sa.creates_matching(mutated, kind))
+                {
+                    entries.insert(
+                        format!("ran\u{1f}{}", earlier.name),
+                        last_run(&earlier.name)?,
+                    );
+                }
+            }
+        }
+        for table in assets
+            .through_changes
+            .iter()
+            .chain(&assets.through_destroys)
+        {
+            for earlier in &steps[..step_pos] {
+                if asset_graph
+                    .steps
+                    .get(&earlier.name)
+                    .is_some_and(|sa| sa.through_creates.contains(table))
                 {
                     entries.insert(
                         format!("ran\u{1f}{}", earlier.name),
@@ -2514,4 +2534,104 @@ pub(super) fn upstream_unchanged(
         upstream_inputs(step, steps, dir, state, asset_graph, all_produced)?
             .is_some_and(|now| now.all == read),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::mock::MockStateBackend;
+    use crate::state::{RanWith, StepStatus};
+
+    #[test]
+    fn upstream_inputs_hashes_differently_spelled_file_and_tracks_mutated_creators() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("models")).unwrap();
+        std::fs::create_dir_all(p.join("build")).unwrap();
+        std::fs::write(p.join("build/out.csv"), "id\n1\n").unwrap();
+        std::fs::write(
+            p.join("models/read_out.sql"),
+            "INSERT INTO t SELECT * FROM read_csv('build/out.csv');\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/make_t.sql"),
+            "CREATE OR REPLACE TABLE side.t AS SELECT 1 AS id;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/bump_t.sql"),
+            "INSERT INTO side.t VALUES (2);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/insert_t.sql"),
+            "INSERT INTO side.t VALUES (3);\n",
+        )
+        .unwrap();
+
+        let manifest = Manifest::from_yaml_str(
+            "name: up_inputs\nengine: duckdb\nconnections:\n  side:\n    type: duckdb\n    path: ./build/side.db\nsteps:\n  - name: emit\n    command: true\n    produces: [./build/out.csv]\n  - name: read_out\n    sql: models/read_out.sql\n  - name: make_side\n    command: true\n    produces: [build/side.db]\n  - name: make_t\n    sql: models/make_t.sql\n  - name: bump_t\n    sql: models/bump_t.sql\n  - name: insert_t\n    sql: models/insert_t.sql\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, p);
+        let leaves = manifest.leaves();
+        let all_produced: std::collections::HashSet<String> = graph
+            .steps
+            .values()
+            .flat_map(|sa| sa.produces.iter().cloned())
+            .collect();
+        let state = MockStateBackend::new();
+        for name in ["emit", "make_side", "make_t", "bump_t"] {
+            state
+                .record_step(name, RanWith::default(), StepStatus::Success)
+                .unwrap();
+        }
+
+        // Single producer `./build/out.csv` matched by reader `build/out.csv`: compared by
+        // content hash (`read\x1fbuild/out.csv`), not producer `last_run_at`.
+        let read_step = leaves.iter().find(|s| s.name == "read_out").unwrap();
+        let first = upstream_inputs(read_step, &leaves, p, &state, &graph, &all_produced)
+            .unwrap()
+            .unwrap();
+        assert!(
+            first.before.contains_key("read\u{1f}build/out.csv"),
+            "{:?}",
+            first.before
+        );
+        assert!(
+            !first.before.contains_key("ran\u{1f}emit"),
+            "{:?}",
+            first.before
+        );
+
+        // Changing file bytes changes the upstream input digest.
+        std::fs::write(p.join("build/out.csv"), "id\n2\n").unwrap();
+        let second = upstream_inputs(read_step, &leaves, p, &state, &graph, &all_produced)
+            .unwrap()
+            .unwrap();
+        assert_ne!(first.all, second.all);
+
+        // `insert_t` tracks `make_side` (via `creates_matching` across `./build/side.db` vs
+        // `build/side.db`) and `make_t` (via `through_creates`), but not earlier mutator `bump_t`.
+        let insert_step = leaves.iter().find(|s| s.name == "insert_t").unwrap();
+        let mut_inputs = upstream_inputs(insert_step, &leaves, p, &state, &graph, &all_produced)
+            .unwrap()
+            .unwrap();
+        assert!(
+            mut_inputs.before.contains_key("ran\u{1f}make_side"),
+            "{:?}",
+            mut_inputs.before
+        );
+        assert!(
+            mut_inputs.before.contains_key("ran\u{1f}make_t"),
+            "{:?}",
+            mut_inputs.before
+        );
+        assert!(
+            !mut_inputs.before.contains_key("ran\u{1f}bump_t"),
+            "{:?}",
+            mut_inputs.before
+        );
+    }
 }

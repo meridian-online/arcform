@@ -1311,23 +1311,44 @@ impl AssetGraph {
                                     .is_some_and(StepAssets::mutates_local_database)
                         })
                     });
-                // Or if it runs later and mutates, destroys, or tracks an asset created/rebuilt by an earlier affected step.
+                // Or if it runs later and mutates, destroys, or tracks an asset created/rebuilt
+                // by an earlier affected step (matching filesystem path spellings via
+                // `creates_matching`, and local-connection tables via `through_creates`).
                 let mutates_earlier_affected =
                     index_of.get(step_name.as_str()).is_some_and(|&step_pos| {
-                        step_assets
+                        let direct = step_assets
                             .changes
                             .iter()
                             .chain(&step_assets.destroys)
                             .chain(&step_assets.tracks_creates)
                             .any(|mutated| {
+                                let kind = step_assets
+                                    .declared_kind
+                                    .get(mutated)
+                                    .copied()
+                                    .unwrap_or(AssetKind::Table);
                                 affected.iter().any(|s| {
                                     index_of.get(s.as_str()).is_some_and(|&p| p < step_pos)
                                         && self
                                             .steps
                                             .get(s)
-                                            .is_some_and(|sa| sa.creates.contains(mutated))
+                                            .is_some_and(|sa| sa.creates_matching(mutated, kind))
                                 })
-                            })
+                            });
+                        let through = step_assets
+                            .through_changes
+                            .iter()
+                            .chain(&step_assets.through_destroys)
+                            .any(|table| {
+                                affected.iter().any(|s| {
+                                    index_of.get(s.as_str()).is_some_and(|&p| p < step_pos)
+                                        && self
+                                            .steps
+                                            .get(s)
+                                            .is_some_and(|sa| sa.through_creates.contains(table))
+                                })
+                            });
+                        direct || through
                     });
                 if reads_affected || whole_db_affected || mutates_earlier_affected {
                     affected.insert(step_name.clone());
@@ -1482,6 +1503,18 @@ impl StepAssets {
                 .copied()
                 .unwrap_or(AssetKind::Table);
             assets_match(made, made_kind, asset, kind)
+        })
+    }
+
+    /// The entry in `self.produces` matching `(asset, kind)` by [`assets_match`], if any.
+    pub(crate) fn produces_matching(&self, asset: &str, kind: AssetKind) -> Option<&String> {
+        self.produces.iter().find(|produced| {
+            let prod_kind = self
+                .declared_kind
+                .get(*produced)
+                .copied()
+                .unwrap_or(AssetKind::Table);
+            assets_match(produced, prod_kind, asset, kind)
         })
     }
 
@@ -4010,11 +4043,68 @@ steps:
         assert!(!sa.creates_matching("tbl", AssetKind::Directory));
 
         assert!(sa.produces_or_contains("build/out.csv", AssetKind::File));
+        assert_eq!(
+            sa.produces_matching("build/out.csv", AssetKind::File)
+                .map(String::as_str),
+            Some("./build/out.csv")
+        );
+        assert_eq!(
+            sa.produces_matching("build/dir/sub.csv", AssetKind::File),
+            None
+        );
         assert!(sa.creates_or_contains("build/out.csv", AssetKind::File));
         assert!(sa.creates_or_contains("build/dir/sub.csv", AssetKind::File));
         assert!(sa.creates_or_contains("build/raw/a.csv", AssetKind::File));
         assert!(!sa.creates_or_contains("./tbl", AssetKind::File));
         assert!(!sa.creates_or_contains("build/other.csv", AssetKind::File));
         assert!(!sa.creates_or_contains("missing_tbl", AssetKind::Table));
+    }
+
+    #[test]
+    fn downstream_steps_propagates_mutations_across_path_spellings_and_through_creates() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("models")).unwrap();
+        std::fs::write(
+            p.join("models/make_t.sql"),
+            "CREATE OR REPLACE TABLE side.t AS SELECT 1 AS id;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/bump_t.sql"),
+            "INSERT INTO side.t VALUES (2);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/insert_t.sql"),
+            "INSERT INTO side.t VALUES (3);\n",
+        )
+        .unwrap();
+
+        // Command step creates `build/side.db`, connection path is `./build/side.db`,
+        // `make_t` creates `side.t` (`through_creates`), `bump_t` and `insert_t` insert
+        // into `side.t` (`through_changes`).
+        let manifest = Manifest::from_yaml_str(
+            "name: mut_prop\nengine: duckdb\nconnections:\n  side:\n    type: duckdb\n    path: ./build/side.db\nsteps:\n  - name: make_side\n    command: true\n    produces: [build/side.db]\n  - name: make_t\n    sql: models/make_t.sql\n  - name: bump_t\n    sql: models/bump_t.sql\n  - name: insert_t\n    sql: models/insert_t.sql\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, p);
+
+        let from_file = graph.downstream_steps(&["make_side".to_string()]);
+        assert!(from_file.contains(&"insert_t".to_string()), "{from_file:?}");
+
+        let from_table = graph.downstream_steps(&["make_t".to_string()]);
+        assert!(
+            from_table.contains(&"bump_t".to_string())
+                && from_table.contains(&"insert_t".to_string()),
+            "{from_table:?}"
+        );
+
+        // An earlier in-place mutator (`bump_t`) does not force a later mutator (`insert_t`).
+        let from_bump = graph.downstream_steps(&["bump_t".to_string()]);
+        assert!(
+            !from_bump.contains(&"insert_t".to_string()),
+            "{from_bump:?}"
+        );
     }
 }

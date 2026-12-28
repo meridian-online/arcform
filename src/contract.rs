@@ -1756,9 +1756,10 @@ fn build_assets(
 ) -> Vec<AssetEntry> {
     // Walk steps in declared order so producer selection is deterministic.
     // Normalise filesystem paths (`./build/out.csv` and `build/out.csv` share one entry)
-    // while keeping path-shaped filesystem assets (`./sales`) distinct from tables of the
-    // same name (`sales`), and keeping bare `produces: [orders]` tokens joined with table
-    // `orders`.
+    // while keeping tables distinct from same-named directories and explicitly path-shaped
+    // files. When a step declares a bare `File` token matching a SQL table name (such as a
+    // `command:` step's `produces: [orders]`), every `File` spelling of that name joins
+    // the same entry so asset IDs stay unique and match `assets_match`.
     type AssetKey = (String, bool);
     let table_names: BTreeSet<&str> = manifest
         .in_run_order()
@@ -1770,6 +1771,18 @@ fn build_assets(
                 .filter(|(_, k)| **k == AssetKind::Table)
                 .map(|(name, _)| name.as_str())
         })
+        .collect();
+    let bare_table_files: BTreeSet<&str> = manifest
+        .in_run_order()
+        .into_iter()
+        .filter_map(|step| graph.steps.get(&step.name))
+        .flat_map(|sa| sa.declared_kind.iter())
+        .filter(|(raw, kind)| {
+            **kind == AssetKind::File
+                && table_names.contains(raw.as_str())
+                && raw.as_str() == crate::manifest::normalize_declared_path(raw).to_lowercase()
+        })
+        .map(|(raw, _)| raw.as_str())
         .collect();
     let mut producers_by_asset: BTreeMap<AssetKey, Vec<String>> = BTreeMap::new();
     let mut creators_by_asset: BTreeMap<AssetKey, Vec<String>> = BTreeMap::new();
@@ -1790,10 +1803,9 @@ fn build_assets(
             let key = match kind {
                 AssetKind::File | AssetKind::Directory | AssetKind::Pattern => {
                     let norm = crate::manifest::normalize_declared_path(raw).to_lowercase();
-                    let matches_table = kind == AssetKind::File
-                        && raw == norm
-                        && table_names.contains(norm.as_str());
-                    (norm, !matches_table)
+                    let joins_table =
+                        kind == AssetKind::File && bare_table_files.contains(norm.as_str());
+                    (norm, !joins_table)
                 }
                 AssetKind::Table | AssetKind::Remote => (raw.to_string(), false),
             };
@@ -2678,9 +2690,14 @@ steps:
             "CREATE OR REPLACE TABLE order_count AS SELECT count(*) AS n FROM orders;\n",
         )
         .unwrap();
+        std::fs::write(
+            p.join("models/make_items.sql"),
+            "CREATE OR REPLACE TABLE items AS SELECT 1 AS id;\n",
+        )
+        .unwrap();
 
         let manifest = Manifest::from_yaml_str(
-            "name: norm_assets\nengine: duckdb\nsteps:\n  - name: make_sales\n    sql: models/make_sales.sql\n  - name: export_sales\n    op: archive_extract\n    with:\n      archive: build/in.zip\n      pattern: '\\.csv$'\n      dest: sales\n  - name: a_block\n    only_if: \"SELECT true\"\n    steps:\n      - name: write_a\n        sql: models/write_a.sql\n  - name: b_block\n    only_if: \"SELECT false\"\n    steps:\n      - name: write_b\n        sql: models/write_b.sql\n  - name: read_out\n    sql: models/read_out.sql\n  - name: seed_orders\n    command: true\n    produces: [orders]\n  - name: read_orders\n    sql: models/read_orders.sql\n  - name: read_orders_file\n    command: true\n    depends_on: [./orders]\n  - name: dup_paths\n    command: true\n    produces: [./build/dup.csv, build/dup.csv]\n    depends_on: [./build/in.csv, build/in.csv]\n",
+            "name: norm_assets\nengine: duckdb\nsteps:\n  - name: make_sales\n    sql: models/make_sales.sql\n  - name: export_sales\n    op: archive_extract\n    with:\n      archive: build/in.zip\n      pattern: '\\.csv$'\n      dest: sales\n  - name: a_block\n    only_if: \"SELECT true\"\n    steps:\n      - name: write_a\n        sql: models/write_a.sql\n  - name: b_block\n    only_if: \"SELECT false\"\n    steps:\n      - name: write_b\n        sql: models/write_b.sql\n  - name: read_out\n    sql: models/read_out.sql\n  - name: seed_orders\n    command: true\n    produces: [orders]\n  - name: read_orders\n    sql: models/read_orders.sql\n  - name: read_orders_file\n    command: true\n    depends_on: [./orders]\n  - name: make_items\n    sql: models/make_items.sql\n  - name: read_items_file\n    command: true\n    depends_on: [./items]\n  - name: dup_paths\n    command: true\n    produces: [./build/dup.csv, build/dup.csv]\n    depends_on: [./build/in.csv, build/in.csv]\n",
         )
         .unwrap();
         let graph = AssetGraph::build(&manifest, p);
@@ -2704,6 +2721,10 @@ steps:
         );
         let assets = build_assets(&manifest, p, &graph, &outcomes, None);
 
+        // Every run-log asset entry must carry a unique id.
+        let unique_ids: BTreeSet<&str> = assets.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(unique_ids.len(), assets.len(), "{assets:?}");
+
         // Table `sales` and bare-named directory `sales` stay two distinct entries.
         let sales_entries: Vec<&AssetEntry> = assets.iter().filter(|a| a.name == "sales").collect();
         assert_eq!(sales_entries.len(), 2, "{sales_entries:?}");
@@ -2718,6 +2739,19 @@ steps:
                 .any(|a| a.kind == "directory" && a.produced_by.as_deref() == Some("export_sales"))
         );
 
+        // Table `items` and explicitly path-shaped `./items` (with no bare File token) stay
+        // two distinct entries with distinct ids (`table:items` vs `file:items`).
+        let item_entries: Vec<&AssetEntry> = assets.iter().filter(|a| a.name == "items").collect();
+        assert_eq!(item_entries.len(), 2, "{item_entries:?}");
+        assert!(
+            item_entries
+                .iter()
+                .any(|a| a.kind == "table" && a.produced_by.as_deref() == Some("make_items"))
+        );
+        assert!(item_entries.iter().any(|a| {
+            a.kind == "file" && a.produced_by.is_none() && a.consumed_by == vec!["read_items_file"]
+        }));
+
         // Opposite blocks with `./build/out.csv` and `build/out.csv` merge into one entry
         // crediting the active producer with no `from_earlier_run`.
         let out_entries: Vec<&AssetEntry> = assets
@@ -2729,17 +2763,17 @@ steps:
         assert_eq!(out_entries[0].consumed_by, vec!["read_out"]);
         assert!(out_entries[0].from_earlier_run.is_none());
 
-        // Bare `produces: [orders]` joins with SQL table `orders`, while explicitly
-        // path-shaped `./orders` stays a separate file entry.
+        // Bare `produces: [orders]` joins with SQL table `orders` and `./orders` into one
+        // entry with unique id `file:orders` and full producer/consumer lineage.
         let order_entries: Vec<&AssetEntry> =
             assets.iter().filter(|a| a.name == "orders").collect();
-        assert_eq!(order_entries.len(), 2, "{order_entries:?}");
-        assert!(order_entries.iter().any(|a| {
-            a.produced_by.as_deref() == Some("seed_orders") && a.consumed_by == vec!["read_orders"]
-        }));
-        assert!(order_entries.iter().any(|a| {
-            a.kind == "file" && a.produced_by.is_none() && a.consumed_by == vec!["read_orders_file"]
-        }));
+        assert_eq!(order_entries.len(), 1, "{order_entries:?}");
+        assert_eq!(order_entries[0].id, "file:orders");
+        assert_eq!(order_entries[0].produced_by.as_deref(), Some("seed_orders"));
+        assert_eq!(
+            order_entries[0].consumed_by,
+            vec!["read_orders", "read_orders_file"]
+        );
 
         // Duplicate spellings on one step deduplicate in consumers and producers.
         let in_entry = assets.iter().find(|a| a.name == "build/in.csv").unwrap();

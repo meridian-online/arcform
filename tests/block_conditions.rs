@@ -4214,7 +4214,7 @@ steps:
     only_if: "SELECT getenv('ARC_PARAM_MAKE_SIDE') = 'yes'"
     steps:
       - name: init_side
-        command: "mkdir -p build && duckdb build/side.db \"CREATE TABLE IF NOT EXISTS t (id INT);\""
+        command: "mkdir -p build && rm -f build/side.db && duckdb build/side.db \"CREATE TABLE t (id INT);\""
         produces: [build/side.db]
         preconditions:
           - tool:
@@ -4227,6 +4227,20 @@ steps:
         ("insert_side.sql", "INSERT INTO side.t VALUES (1);"),
     ]);
 
+    let side_count = || -> String {
+        let out = std::process::Command::new("duckdb")
+            .args([
+                "-csv",
+                "-noheader",
+                dir.path().join("build/side.db").to_str().unwrap(),
+                "SELECT count(*) FROM t;",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+
     // Run 1 (yes): creates build/side.db and inserts into side.t via path ./build/side.db.
     let (code, stdout, stderr) = run_params(dir.path(), &[("make_side", "yes")]);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
@@ -4236,6 +4250,7 @@ steps:
         "success",
         "{l1}"
     );
+    assert_eq!(side_count(), "1");
 
     // Run 2 (no): even with build/side.db still on disk from run 1, insert_side must be
     // upstream_skipped across the path spelling difference.
@@ -4252,4 +4267,171 @@ steps:
         "upstream_skipped",
         "{l2}"
     );
+
+    // Run 3 (yes again): init_side recreates build/side.db with an empty table t, so
+    // insert_side must re-run (not skip as hash_clean) and repopulate side.t.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_side", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    assert_eq!(
+        entry(&l3, "insert_side")["status"]["state"],
+        "success",
+        "{l3}"
+    );
+    assert_eq!(side_count(), "1");
+}
+
+#[test]
+fn conditional_block_local_connection_table_rebuild_reruns_downstream_insert_on_resume() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+connections:
+  side:
+    type: duckdb
+    path: build/side.db
+    read_only: false
+params:
+  rebuild:
+    type: string
+    default: yes
+steps:
+  - name: table_block
+    only_if: "SELECT getenv('ARC_PARAM_REBUILD') = 'yes'"
+    steps:
+      - name: build_t
+        sql: build_t.sql
+      - name: build_local
+        sql: build_local.sql
+  - name: insert_t
+    sql: insert_t.sql
+  - name: insert_local
+    sql: insert_local.sql
+"#,
+        ),
+        (
+            "build_t.sql",
+            "CREATE OR REPLACE TABLE side.t AS SELECT 1 AS id;",
+        ),
+        (
+            "build_local.sql",
+            "CREATE OR REPLACE TABLE local_t AS SELECT 1 AS id;",
+        ),
+        ("insert_t.sql", "INSERT INTO side.t VALUES (2);"),
+        ("insert_local.sql", "INSERT INTO local_t VALUES (2);"),
+    ]);
+
+    let side_count = || -> String {
+        let out = std::process::Command::new("duckdb")
+            .args([
+                "-csv",
+                "-noheader",
+                dir.path().join("build/side.db").to_str().unwrap(),
+                "SELECT count(*) FROM t;",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+
+    // Run 1 (yes): creates side.t and local_t with 1 row each, then inserts row 2 (total 2).
+    let (code, stdout, stderr) = run_params(dir.path(), &[("rebuild", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(side_count(), "2");
+    assert_eq!(
+        rows(dir.path(), "SELECT count(*) FROM local_t"),
+        vec![vec!["2"]]
+    );
+
+    // Run 2 (no): inner steps are condition_no, both inserts are upstream_skipped.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("rebuild", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "insert_t")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l2}"
+    );
+    assert_eq!(
+        entry(&l2, "insert_local")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l2}"
+    );
+
+    // Run 3 (yes): block resumes and rebuilds side.t and local_t, so both inserts must
+    // re-run and bring each table back to 2 rows.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("rebuild", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    assert_eq!(entry(&l3, "insert_t")["status"]["state"], "success", "{l3}");
+    assert_eq!(
+        entry(&l3, "insert_local")["status"]["state"],
+        "success",
+        "{l3}"
+    );
+    assert_eq!(side_count(), "2");
+    assert_eq!(
+        rows(dir.path(), "SELECT count(*) FROM local_t"),
+        vec![vec!["2"]]
+    );
+
+    // Run 4 (warm yes): build_local is clean, so insert_local skips as hash_clean and does
+    // not add duplicate rows (still 2 rows).
+    let (code, stdout, stderr) = run_params(dir.path(), &[("rebuild", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l4 = log(dir.path());
+    assert_eq!(
+        entry(&l4, "insert_local")["status"]["skip_reason"],
+        "hash_clean",
+        "{l4}"
+    );
+    assert_eq!(
+        rows(dir.path(), "SELECT count(*) FROM local_t"),
+        vec![vec!["2"]]
+    );
+}
+
+#[test]
+fn ungated_command_producing_constant_file_under_different_spelling_skips_appending_reader() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: init_t
+    sql: init_t.sql
+  - name: emit_csv
+    command: "mkdir -p build && printf 'id\\n1\\n' > build/out.csv"
+    produces: [./build/out.csv]
+  - name: append_t
+    sql: append_t.sql
+"#,
+        ),
+        ("init_t.sql", "CREATE TABLE IF NOT EXISTS t (id INT);"),
+        (
+            "append_t.sql",
+            "INSERT INTO t SELECT id FROM read_csv_auto('build/out.csv');",
+        ),
+    ]);
+
+    // Run 1: emits ./build/out.csv and appends 1 row to t.
+    let (code, stdout, stderr) = run_params(dir.path(), &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["1"]]);
+
+    // Run 2: ungated emit_csv re-runs and writes identical bytes; append_t reads
+    // build/out.csv, hashes its bytes, and stays hash_clean so t still has 1 row.
+    let (code, stdout, stderr) = run_params(dir.path(), &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "append_t")["status"]["skip_reason"],
+        "hash_clean",
+        "{l2}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["1"]]);
 }
