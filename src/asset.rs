@@ -1390,7 +1390,23 @@ impl StepAssets {
     /// Whether this step produces `read_asset` directly, or produces a `Directory` asset
     /// containing `read_asset`.
     pub(crate) fn produces_or_contains(&self, read_asset: &str, read_kind: AssetKind) -> bool {
-        if self.produces.contains(read_asset) {
+        self.set_or_contains(&self.produces, read_asset, read_kind)
+    }
+
+    /// Whether this step creates `read_asset` directly, or creates a `Directory` asset
+    /// containing `read_asset` (covering `File`, `Directory`, and `Pattern` reads while
+    /// excluding in-place `changes`).
+    pub(crate) fn creates_or_contains(&self, read_asset: &str, read_kind: AssetKind) -> bool {
+        self.set_or_contains(&self.creates, read_asset, read_kind)
+    }
+
+    fn set_or_contains(
+        &self,
+        set: &BTreeSet<String>,
+        read_asset: &str,
+        read_kind: AssetKind,
+    ) -> bool {
+        if set.contains(read_asset) {
             return true;
         }
         if !matches!(
@@ -1399,9 +1415,9 @@ impl StepAssets {
         ) {
             return false;
         }
-        self.produces.iter().any(|produced| {
-            self.declared_kind.get(produced) == Some(&AssetKind::Directory)
-                && asset_under_directory(read_asset, produced)
+        set.iter().any(|made| {
+            self.declared_kind.get(made) == Some(&AssetKind::Directory)
+                && asset_under_directory(read_asset, made)
         })
     }
 

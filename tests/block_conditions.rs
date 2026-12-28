@@ -772,67 +772,15 @@ steps:
     assert_eq!(l2["outputs"][1]["files"].as_array().unwrap().len(), 1);
 
     // 3. Run with no again, while old `build/p.parquet` is STILL on disk -> still not_made
-    //    and files: [] (not hashed as this run's work).
+    //    and files: [] (not hashed as this run's work). The hosted runner's own suite
+    //    (`runner/tests/run.sh`: `skips_an_output_whose_block_said_no`) exercises
+    //    `runner/entrypoint.sh` end to end against a skipped output.
     let (code, stdout, stderr) = run_params(dir.path(), &[("run_it", "no")]);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     let l3 = log(dir.path());
     assert_eq!(l3["outputs"][1]["path"], "build/p.parquet");
     assert_eq!(l3["outputs"][1]["not_made"], true);
     assert_eq!(l3["outputs"][1]["files"], serde_json::json!([]));
-
-    // 4. Verify `runner/entrypoint.sh`'s jq listing and summary line against this run log.
-    let entrypoint =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("runner/entrypoint.sh"))
-            .unwrap();
-    assert!(entrypoint.contains("not made this time"), "{entrypoint}");
-    if Command::new("jq").arg("--version").output().is_ok() {
-        let log_file = dir.path().join("test-run.json");
-        std::fs::write(&log_file, serde_json::to_string(&l3).unwrap()).unwrap();
-        let script = r#"
-set -euo pipefail
-record="$1"
-listing=$(jq -r '
-    (.outputs // []) as $o
-    | if ($o | type) != "array" then error("outputs is not a list") else . end
-    | $o[]
-    | if has("not_made") and (.not_made | type) != "boolean"
-      then error("not_made is not a boolean")
-      elif (.not_made // false)
-      then if ((.files // []) | length) != 0
-           then error("a not_made output lists files")
-           else empty end
-      else (.files // error("an output has no files"))[]
-           | "\(.sha256)\t\(.bytes)\t\(.path)"
-      end
-  ' "$record")
-made=$(jq '[(.outputs // [])[] | select((.not_made // false) | not)] | length' "$record")
-not_made=$(jq '[(.outputs // [])[] | select(.not_made == true)] | length' "$record")
-files=$(printf '%s\n' "$listing" | sed '/^$/d' | wc -l | tr -d ' ')
-output_noun="outputs"
-((made == 1)) && output_noun="output"
-printf '%s\n' "$listing"
-printf 'wrote %s %s, %s not made this time: %s files\n' "$made" "$output_noun" "$not_made" "$files"
-"#;
-        let out = Command::new("bash")
-            .arg("-c")
-            .arg(script)
-            .arg("_")
-            .arg(&log_file)
-            .output()
-            .expect("run jq check");
-        assert!(
-            out.status.success(),
-            "stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains("build/always.parquet"), "{text}");
-        assert!(!text.contains("build/p.parquet"), "{text}");
-        assert!(
-            text.contains("wrote 1 output, 1 not made this time: 1 files"),
-            "{text}"
-        );
-    }
 }
 
 #[test]
@@ -1003,4 +951,135 @@ steps:
         "secret leaked into run log:\n{text}"
     );
     assert!(text.contains("***REDACTED***"), "{text}");
+}
+
+#[test]
+fn a_create_and_insert_inside_one_conditional_block_skips_when_unchanged() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: load_block
+    only_if: "SELECT true"
+    steps:
+      - name: create_t
+        sql: create_t.sql
+      - name: append_t
+        sql: append_t.sql
+"#,
+        ),
+        (
+            "create_t.sql",
+            "CREATE TABLE IF NOT EXISTS t AS SELECT 1 AS n;",
+        ),
+        ("append_t.sql", "INSERT INTO t VALUES (2);"),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 1 stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), [["2"]]);
+
+    // Second unchanged yes run: neither step is overwritten by another conditional block,
+    // so both skip with hash_clean and the INSERT does not append duplicate rows.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "run 2 stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "create_t")["status"]["skip_reason"],
+        "hash_clean"
+    );
+    assert_eq!(
+        entry(&l2, "append_t")["status"]["skip_reason"],
+        "hash_clean"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), [["2"]]);
+}
+
+#[test]
+fn alter_index_and_captured_output_after_skipped_block_are_upstream_skipped() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: maybe
+    only_if: "SELECT false"
+    steps:
+      - name: make_t
+        sql: make_t.sql
+      - name: emit_tag
+        command: "printf 'v1'"
+        output: tag
+  - name: alter_t
+    sql: alter_t.sql
+  - name: index_t
+    sql: index_t.sql
+  - name: use_tag
+    command: "printf '%s' \"$ARC_PARAM_TAG\" > build/tag.txt"
+"#,
+        ),
+        ("make_t.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS id;"),
+        (
+            "alter_t.sql",
+            "ALTER TABLE t ADD COLUMN extra INT DEFAULT 0;",
+        ),
+        ("index_t.sql", "CREATE INDEX idx_t_id ON t(id);"),
+    ]);
+
+    // First run (table `t` does not exist and `tag` was never captured): all three
+    // downstream steps must be skipped as `upstream_skipped` rather than failing.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l = log(dir.path());
+    for step in ["alter_t", "index_t", "use_tag"] {
+        assert_eq!(
+            entry(&l, step)["status"]["state"],
+            "skipped",
+            "{step} should be skipped: {l}"
+        );
+        assert_eq!(
+            entry(&l, step)["status"]["skip_reason"],
+            "upstream_skipped",
+            "{step} should be upstream_skipped: {l}"
+        );
+    }
+    assert!(!dir.path().join("build/tag.txt").exists());
+}
+
+#[test]
+fn a_check_in_a_conditional_block_can_read_its_partitioned_directory_with_a_glob() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: export_parts
+    only_if: "SELECT true"
+    steps:
+      - name: write_parts
+        sql: write_parts.sql
+      - name: check_parts
+        check: check_parts.sql
+        risk: negative partitioned value
+"#,
+        ),
+        (
+            "write_parts.sql",
+            "COPY (SELECT 2026 AS y, 10 AS v) TO 'build/parts' (FORMAT parquet, PARTITION_BY (y), OVERWRITE_OR_IGNORE);",
+        ),
+        (
+            "check_parts.sql",
+            "SELECT * FROM read_parquet('build/parts/**/*.parquet') WHERE v < 0;",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l = log(dir.path());
+    assert_eq!(l["run"]["checks"]["passed"], 1);
+    assert_eq!(entry(&l, "check_parts")["status"]["state"], "success");
 }

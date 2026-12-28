@@ -822,20 +822,9 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                         .get(asset)
                         .copied()
                         .unwrap_or(AssetKind::Table);
-                    let made_in_block = earlier_steps.iter().any(|sa| {
-                        sa.creates.contains(asset)
-                            || (matches!(read_kind, AssetKind::File | AssetKind::Directory)
-                                && sa.creates.iter().any(|dir| {
-                                    sa.declared_kind.get(dir) == Some(&AssetKind::Directory)
-                                        && crate::manifest::normalize_declared_path(asset)
-                                            .to_lowercase()
-                                            .starts_with(&format!(
-                                                "{}/",
-                                                crate::manifest::normalize_declared_path(dir)
-                                                    .to_lowercase()
-                                            ))
-                                }))
-                    });
+                    let made_in_block = earlier_steps
+                        .iter()
+                        .any(|sa| sa.creates_or_contains(asset, read_kind));
                     if !made_in_block {
                         return Err(Error::ManifestValidation(format!(
                             "check '{}' reads '{asset}', which block '{}' doesn't make, so the \

@@ -146,6 +146,7 @@ fails_second=$(state | jq -r '.commits["fails-second"][0]')
 prints_env=$(state | jq -r '.commits["prints-env"][0]')
 slow=$(state | jq -r '.commits.slow[0]')
 with_outputs=$(state | jq -r '.commits["with-outputs"][0]')
+skipped_output=$(state | jq -r '.commits["skipped-output"][0]')
 output_symlink=$(state | jq -r '.commits["output-symlink"][0]')
 output_rewritten=$(state | jq -r '.commits["output-rewritten"][0]')
 output_space=$(state | jq -r '.commits["output-space"][0]')
@@ -349,6 +350,22 @@ expect "the uploads run in the record's order, run.json after the outputs, the c
   "$(state | jq -r --arg p "sub_test/runs/$run/" '[.puts[].key | ltrimstr($p)] | join(" ")')" \
   "checks.json outputs/build/out.parquet outputs/build/parts/ edge .txt outputs/build/parts/a.txt outputs/build/parts/sub/b.txt run.json run.log"
 expect "the console output counts the outputs" contains "$log" "wrote 2 outputs: 4 files"
+end
+
+# ---------------------------------------------------------------------------
+begin skips_an_output_whose_block_said_no
+run="run-skipped-output-1"
+token=$(openssl rand -hex 24)
+start_stub "$run" "$token" 900
+code=$(run_image "$run" "$token" "test/skipped-output@$skipped_output")
+log=$(uploaded_log "$run")
+record=$(state | jq -r --arg k "sub_test/runs/$run/run.json" '.objects[$k].text // empty')
+expect "exit code 0, not $code" equals "$code" 0
+expect "no upload refused" equals "$(state | jq '.rejected_puts | length')" 0
+expect "only the made output is uploaded" equals "$(keys_under "$run")" $'checks.json\noutputs/build/always.parquet\nrun.json\nrun.log'
+expect "run.json marks the skipped output not_made with no files" equals \
+  "$(jq -r '.outputs[] | select(.path == "build/skipped.parquet") | "\(.not_made):\(.files | length)"' <<<"$record")" "true:0"
+expect "the console output counts the made and skipped outputs apart" contains "$log" "wrote 1 output, 1 not made this time: 1 files"
 end
 
 # ---------------------------------------------------------------------------

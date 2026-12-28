@@ -1,0 +1,13 @@
+name: skipped_output
+db: skipped_output.duckdb
+steps:
+  - name: make_always
+    sql: models/always.sql
+  - name: maybe
+    only_if: "SELECT false"
+    steps:
+      - name: make_skipped
+        sql: models/skipped.sql
+outputs:
+  - build/always.parquet
+  - build/skipped.parquet

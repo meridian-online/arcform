@@ -258,6 +258,17 @@ pub(super) fn compute_staleness(inputs: &mut StalenessInputs<'_>) -> Result<Stal
                         if other.name == step.name {
                             continue;
                         }
+                        // Only an alternative maker in a different conditional block can
+                        // overwrite this asset out of band; steps in the same block and
+                        // ordinary steps outside are already covered by upstream_inputs
+                        // and downstream propagation.
+                        let in_other_cond_block =
+                            manifest.block_of(&other.name).is_some_and(|other_block| {
+                                other_block.only_if.is_some() && other_block.name != block.name
+                            });
+                        if !in_other_cond_block {
+                            continue;
+                        }
                         if asset_graph
                             .steps
                             .get(&other.name)
@@ -848,7 +859,7 @@ pub(super) fn captured_hash(value: &str, scrubber: &crate::secrets::SecretScrubb
 /// [`step_referenced_params`] finds a parameter: each upper-cased name, with the step that
 /// captures it. When several earlier steps capture one name the last is the one read.
 /// `None` when the step's source cannot be read.
-fn step_captures<'a>(
+pub(super) fn step_captures<'a>(
     step: &crate::manifest::Step,
     steps: &[&'a crate::manifest::Step],
     dir: &Path,

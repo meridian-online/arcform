@@ -112,7 +112,13 @@ impl StepRun<'_> {
         step: &crate::manifest::Step,
         progress: &mut Progress,
     ) -> Result<()> {
-        if super::block_run::is_upstream_skipped(step, self.asset_graph, &progress.step_outcomes) {
+        if super::block_run::is_upstream_skipped(
+            step,
+            self.manifest,
+            self.dir,
+            self.asset_graph,
+            &progress.step_outcomes,
+        ) {
             super::block_run::skip_leaf(self, step, SkipReason::UpstreamSkipped, progress);
             return Ok(());
         }

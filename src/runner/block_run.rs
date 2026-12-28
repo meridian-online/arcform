@@ -17,14 +17,29 @@ pub(super) const CONDITION_YES: &str = "condition:yes";
 /// State-row marker recorded on a block when its condition answered no.
 pub(super) const CONDITION_NO: &str = "condition:no";
 
-/// Whether `step` must be skipped with `upstream_skipped`: for some asset `step` reads,
-/// there is at least one other step in the graph that makes it, and every such step was
-/// skipped in this run with `condition_no` or `upstream_skipped`.
+/// Whether `step` must be skipped with `upstream_skipped`:
+/// - for some asset `step` reads, at least one other step makes it and every such step was
+///   skipped in this run with `condition_no` or `upstream_skipped`;
+/// - for some asset `step` changes, destroys, or tracks (`tracks_creates`, such as
+///   `CREATE INDEX`), at least one earlier step creates it and every such earlier creator
+///   was skipped in this run with `condition_no` or `upstream_skipped`; or
+/// - `step` names a captured `output:` value (`ARC_PARAM_<NAME>`) whose capturing step was
+///   skipped in this run with `condition_no` or `upstream_skipped`.
 pub(super) fn is_upstream_skipped(
     step: &crate::manifest::Step,
+    manifest: &Manifest,
+    dir: &Path,
     asset_graph: &AssetGraph,
     step_outcomes: &HashMap<String, StepOutcome>,
 ) -> bool {
+    let leaves = manifest.leaves();
+    if let Some(named) = super::staleness::step_captures(step, &leaves, dir)
+        && named
+            .values()
+            .any(|capturer| contract::is_condition_skipped(step_outcomes, &capturer.name))
+    {
+        return true;
+    }
     let Some(assets) = asset_graph.steps.get(&step.name) else {
         return false;
     };
@@ -66,6 +81,35 @@ pub(super) fn is_upstream_skipped(
                 .all(|p| contract::is_condition_skipped(step_outcomes, p))
         {
             return true;
+        }
+    }
+    if let Some(pos) = in_order_pos {
+        let earlier = &asset_graph.step_order[..pos];
+        for target in assets
+            .changes
+            .iter()
+            .chain(&assets.destroys)
+            .chain(&assets.tracks_creates)
+        {
+            if assets.creates.contains(target) {
+                continue;
+            }
+            let creators: Vec<&String> = earlier
+                .iter()
+                .filter(|name| {
+                    asset_graph
+                        .steps
+                        .get(*name)
+                        .is_some_and(|sa| sa.creates.contains(target))
+                })
+                .collect();
+            if !creators.is_empty()
+                && creators
+                    .iter()
+                    .all(|c| contract::is_condition_skipped(step_outcomes, c))
+            {
+                return true;
+            }
         }
     }
     false
@@ -136,7 +180,13 @@ pub(super) fn run_block(
 
     // If an asset the block's condition reads was skipped by an earlier condition, skip
     // the block and every step inside it without running the condition query.
-    if is_upstream_skipped(block, run.asset_graph, &progress.step_outcomes) {
+    if is_upstream_skipped(
+        block,
+        run.manifest,
+        run.dir,
+        run.asset_graph,
+        &progress.step_outcomes,
+    ) {
         let detail = run
             .stdout_style
             .dimmed(format!("({})", SkipReason::UpstreamSkipped.as_str()));
