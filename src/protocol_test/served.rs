@@ -14,7 +14,7 @@ use indexmap::IndexMap;
 
 use crate::asset::{AssetGraph, BuiltAssetGraph, StepAssets};
 use crate::asset_kind::{AssetKind, is_remote};
-use crate::check::is_reserved_table;
+use crate::check::{is_reserved_table, names_a_measure};
 use crate::connection::{engine_is_runnable, resolved_step_connection};
 use crate::contract::Contract;
 use crate::engine::DuckDbEngine;
@@ -179,18 +179,6 @@ fn makes_the_unseen(step: &Step, sql: Option<&StepSql>, dir: &Path) -> String {
     made.collect::<Vec<_>>().join("\n")
 }
 
-/// Whether `text`, lowercased SQL, names a measure `step` takes, at the start of a string:
-/// `'<step>.<column>'`, or arc's own `'table:<table>.` of a table it makes.
-fn names_a_measure(step: &Step, graph: &AssetGraph, text: &str) -> bool {
-    if step.is_measure() {
-        return text.contains(&format!("'{}.", step.name.to_lowercase()));
-    }
-    graph.steps.get(&step.name).is_some_and(|assets| {
-        let mut made = assets.produces.iter();
-        made.any(|table| text.contains(&format!("'table:{table}.")))
-    })
-}
-
 /// Give `standing` what the step `maker` before it reads, and what keeps that from running.
 fn inherit(standing: &mut Standing, why: &mut Vec<String>, before: &[Standing], maker: usize) {
     let earlier = &before[maker];
@@ -219,6 +207,10 @@ fn standings(
         .iter()
         .rposition(|s| operator(s).is_some_and(|op| op.publishes()))
         .unwrap_or(steps.len());
+    let has_checks = manifest
+        .leaves()
+        .into_iter()
+        .any(|s| s.is_check() || s.is_measure());
     let mut makers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut out: Vec<Standing> = Vec::with_capacity(before);
     for (at, step) in steps[..before].iter().copied().enumerate() {
@@ -275,14 +267,18 @@ fn standings(
                     reach.describe(&alias)
                 ));
             }
-            let cond_reserved: BTreeSet<String> = condition_sqls
-                .get(&block.name)
-                .map(|s| s.merged().inputs)
-                .into_iter()
-                .flatten()
-                .map(|t| key(&t))
-                .filter(|t| is_reserved_table(t))
-                .collect();
+            let cond_reserved: BTreeSet<String> = if has_checks {
+                condition_sqls
+                    .get(&block.name)
+                    .map(|s| s.merged().inputs)
+                    .into_iter()
+                    .flatten()
+                    .map(|t| key(&t))
+                    .filter(|t| is_reserved_table(t))
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
             if cond_reserved.contains("measure_history") {
                 why.push("read measure_history, and a copy has no earlier runs".to_string());
             }
@@ -695,9 +691,18 @@ pub(crate) fn run_over_served(
                     })
                 {
                     if is_gate(step, graph.steps.get(&step.name).unwrap_or(&none)) {
+                        let why = match reason {
+                            crate::state::SkipReason::ConditionNo => {
+                                "are in a block whose condition said no"
+                            }
+                            crate::state::SkipReason::UpstreamSkipped => {
+                                "depend on a block whose condition said no"
+                            }
+                            _ => reason.as_str(),
+                        };
                         served
                             .left_out
-                            .entry(reason.as_str().to_string())
+                            .entry(why.to_string())
                             .or_default()
                             .push(step.name.clone());
                     }
@@ -1114,7 +1119,10 @@ steps:
             served.ran
         );
         assert_eq!(
-            served.left_out.get("condition_no").map(Vec::as_slice),
+            served
+                .left_out
+                .get("are in a block whose condition said no")
+                .map(Vec::as_slice),
             Some(["check_no".to_string()].as_slice()),
             "{:?}",
             served.left_out

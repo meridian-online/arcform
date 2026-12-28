@@ -103,6 +103,14 @@ fn judge(
         if let Some((n, check)) = &run.failed_check {
             return Err(check_failure(test, *n, check));
         }
+        if let Some((n, reason)) = &run.skipped_check {
+            let query = test
+                .checks
+                .get(n - 1)
+                .map(|q| q.split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
+            return Err(format!("check {n} did not run ({reason}): {query}"));
+        }
         return match &run.failure {
             Some(message) => Err(format!(
                 "expected the run to succeed; it failed with: {message}"
@@ -162,6 +170,9 @@ struct ChildOutcome {
     failure: Option<String>,
     /// The first of the test's own checks that returned rows, with its number.
     failed_check: Option<(usize, CheckSection)>,
+    /// The first of the test's own inline checks that was skipped instead of running,
+    /// with its number and reason (naming the block whose condition said no when present).
+    skipped_check: Option<(usize, String)>,
 }
 
 /// Make a fresh copy of the Protocol, set it up for `test` as `plan` says, run it, and
@@ -184,6 +195,7 @@ fn run_in_copy(
         |copy, failure| ChildOutcome {
             failure,
             failed_check: failed_test_check(copy),
+            skipped_check: skipped_test_check(copy),
         },
     )
 }
@@ -873,6 +885,39 @@ fn failed_test_check(copy: &Path) -> Option<(usize, CheckSection)> {
         let n = step.name.strip_prefix(CHECK_STEP_PREFIX)?.parse().ok()?;
         let check = step.check?;
         (!check.success && check.error.is_none() && check.rows_returned > 0).then_some((n, check))
+    })
+}
+
+/// The first of the test's own inline checks the copy's run log shows skipped instead of
+/// running, with its number and a reason naming the skipped conditional block(s).
+fn skipped_test_check(copy: &Path) -> Option<(usize, String)> {
+    let path = crate::contract::newest_contract(&crate::contract::runs_dir(copy))?;
+    let record: Contract = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let skipped_blocks: Vec<String> = record
+        .steps
+        .iter()
+        .filter(|s| {
+            s.kind == crate::contract::StepKind::Block
+                && s.status.skip_reason == Some(crate::state::SkipReason::ConditionNo)
+        })
+        .map(|s| format!("'{}'", s.name))
+        .collect();
+    record.steps.iter().find_map(|step| {
+        let n = step.name.strip_prefix(CHECK_STEP_PREFIX)?.parse().ok()?;
+        if step.status.state != "skipped" {
+            return None;
+        }
+        let why = match skipped_blocks.as_slice() {
+            [one] => format!("skipped because block {one} answered no"),
+            many if !many.is_empty() => {
+                format!("skipped because blocks {} answered no", many.join(", "))
+            }
+            _ => match step.status.skip_reason {
+                Some(reason) => format!("skipped ({})", reason.as_str()),
+                None => "skipped".to_string(),
+            },
+        };
+        Some((n, why))
     })
 }
 

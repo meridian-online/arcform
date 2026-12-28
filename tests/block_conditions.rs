@@ -1475,3 +1475,120 @@ steps:
     let (code, stdout, stderr) = arc_cmd(dir.path(), &["test"], &[]);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
 }
+
+#[test]
+fn condition_in_protocol_without_checks_reads_protocols_own_measures_table() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: make_measures
+    sql: make_measures.sql
+  - name: gate
+    only_if: "SELECT count(*) > 0 FROM measures"
+    steps:
+      - name: ran
+        sql: ran.sql
+"#,
+        ),
+        (
+            "make_measures.sql",
+            "CREATE OR REPLACE TABLE measures AS SELECT 42 AS val;",
+        ),
+        (
+            "ran.sql",
+            "CREATE OR REPLACE TABLE out_t AS SELECT 1 AS ok;",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l = log(dir.path());
+    assert_eq!(entry(&l, "gate")["status"]["state"], "success", "{l}");
+    assert_eq!(entry(&l, "ran")["status"]["state"], "success", "{l}");
+    assert_eq!(rows(dir.path(), "SELECT ok FROM out_t"), vec![vec!["1"]]);
+}
+
+#[test]
+fn arc_test_fails_when_an_inline_check_is_skipped_by_a_no_condition() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  run_it:
+    type: string
+    default: "yes"
+steps:
+  - name: gate
+    only_if: "SELECT getenv('ARC_PARAM_RUN_IT') = 'yes'"
+    steps:
+      - name: make_t
+        sql: make_t.sql
+"#,
+        ),
+        ("make_t.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS id;"),
+        (
+            "tests.yaml",
+            r#"- name: skipped_inline_check
+  risk: inline check silently skipped when block says no
+  params:
+    run_it: "no"
+  checks:
+    - SELECT * FROM t WHERE id < 0
+"#,
+        ),
+    ]);
+
+    let (code, stdout, stderr) = arc_cmd(dir.path(), &["test"], &[]);
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("check 1 did not run") && combined.contains("gate"),
+        "expected skipped inline check naming block 'gate', got:\n{combined}"
+    );
+}
+
+#[test]
+fn check_reading_measure_from_skipped_block_is_upstream_skipped_and_not_run() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: gate
+    only_if: "SELECT false"
+    steps:
+      - name: make_t
+        sql: make_t.sql
+      - name: m
+        measure: m.sql
+  - name: check_m
+    check: check_m.sql
+    risk: total dropped below threshold
+"#,
+        ),
+        ("make_t.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS id;"),
+        ("m.sql", "SELECT count(*) AS total FROM t;"),
+        (
+            "check_m.sql",
+            "SELECT * FROM measures WHERE name = 'm.total' AND value < 100;",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l = log(dir.path());
+    assert_eq!(entry(&l, "check_m")["status"]["state"], "skipped", "{l}");
+    assert_eq!(
+        entry(&l, "check_m")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l}"
+    );
+    assert_eq!(l["run"]["checks"]["not_run"], 1, "{l}");
+    assert_eq!(l["run"]["checks"]["passed"], 0, "{l}");
+}

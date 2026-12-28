@@ -107,6 +107,61 @@ pub(super) fn is_upstream_skipped(
             return true;
         }
     }
+    // A check, measure, or conditional block that names a measure taken by earlier steps
+    // whose takers were all condition-skipped must be skipped as `upstream_skipped` rather
+    // than silently reading an empty `measures` row.
+    let has_checks = manifest
+        .leaves()
+        .into_iter()
+        .any(|s| s.is_check() || s.is_measure());
+    if has_checks && (step.is_check() || step.is_measure() || step.only_if.is_some()) {
+        let sql_text = if let Some(cond) = step.only_if.as_deref() {
+            Some(cond.to_lowercase())
+        } else {
+            step.sql_file()
+                .and_then(|f| std::fs::read_to_string(dir.join(f)).ok())
+                .map(|s| s.to_lowercase())
+        };
+        if let Some(sql_lower) = sql_text {
+            let earlier_steps: Vec<&crate::manifest::Step> = in_order
+                .iter()
+                .copied()
+                .take_while(|s| s.name != step.name)
+                .collect();
+            // 1. Named `measure:` steps (unique step names across the Protocol).
+            for earlier_step in &earlier_steps {
+                if earlier_step.is_measure()
+                    && check::names_a_measure(earlier_step, asset_graph, &sql_lower)
+                    && contract::is_condition_skipped(step_outcomes, &earlier_step.name)
+                {
+                    return true;
+                }
+            }
+            // 2. Built-in table measures (`'table:<table>.'`): skip only when every
+            // earlier producer of `<table>` was condition-skipped.
+            let mut table_makers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+            for earlier_step in &earlier_steps {
+                if let Some(sa) = asset_graph.steps.get(&earlier_step.name) {
+                    for table in &sa.produces {
+                        if sql_lower.contains(&format!("'table:{table}.")) {
+                            table_makers
+                                .entry(table.as_str())
+                                .or_default()
+                                .push(earlier_step.name.as_str());
+                        }
+                    }
+                }
+            }
+            if table_makers.values().any(|makers| {
+                !makers.is_empty()
+                    && makers
+                        .iter()
+                        .all(|m| contract::is_condition_skipped(step_outcomes, m))
+            }) {
+                return true;
+            }
+        }
+    }
     false
 }
 
@@ -300,7 +355,12 @@ pub(super) fn run_block(
                     history: &progress.run_history,
                     extra,
                 };
-                check::run_condition(block, &query, &mut ctx).map_err(|e| {
+                let include_reserved = run
+                    .manifest
+                    .leaves()
+                    .into_iter()
+                    .any(|s| s.is_check() || s.is_measure());
+                check::run_condition(block, &query, &mut ctx, include_reserved).map_err(|e| {
                     let e = crate::engine::scrub_error(e, extra.secrets_to_scrub);
                     run.scrubber.scrub_error(e)
                 })

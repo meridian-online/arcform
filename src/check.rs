@@ -267,34 +267,43 @@ pub(crate) struct CheckQuery {
 /// write one.
 #[cfg(test)]
 fn wrapper(dir: &Path, query: &StepQuery, answer: &str) -> String {
-    wrapper_around(dir, query, "", "", answer)
+    wrapper_around(dir, query, "", "", answer, true)
 }
 
 /// [`wrapper`], with `before` run just before the statement that keeps the query's rows and
 /// `after` just after it. A failing query stops the process there, so nothing else runs in
-/// a session `after` has not restored.
+/// a session `after` has not restored. When `include_reserved` is false (a condition in a
+/// Protocol with no checks or measures), arc's temporary `measures` and `measure_history`
+/// tables are omitted so they never shadow a Protocol's own table of that name.
 fn wrapper_around(
     dir: &Path,
     query: &StepQuery,
     before: &str,
     after: &str,
     answer: &str,
+    include_reserved: bool,
 ) -> String {
-    let measures = sql_path(&dir.join("measures.json"));
-    let history = sql_path(&dir.join("history.json"));
     let answer_file = sql_path(&dir.join("answer.json"));
     // DuckDB's `LINE n` counts from the start of the statement, so the query sits as many
     // lines below the `CREATE` as it sits below the top of its file, and `LINE n` is the
     // file's own line n. The `;` stays on a line of its own after any trailing `--` comment.
     let lines_before = "\n".repeat(query.lines_before);
     let sql = &query.sql;
+    let reserved = if include_reserved {
+        let measures = sql_path(&dir.join("measures.json"));
+        let history = sql_path(&dir.join("history.json"));
+        format!(
+            "CREATE TEMP TABLE measures AS\n  \
+             SELECT * FROM read_json({measures}, columns = {{name: 'VARCHAR', value: 'DOUBLE'}});\n\
+             CREATE TEMP TABLE measure_history AS\n  \
+             SELECT * FROM read_json({history},\n    \
+             columns = {{run_id: 'VARCHAR', run_at: 'TIMESTAMP', name: 'VARCHAR', value: 'DOUBLE'}});\n"
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "CREATE TEMP TABLE measures AS\n  \
-         SELECT * FROM read_json({measures}, columns = {{name: 'VARCHAR', value: 'DOUBLE'}});\n\
-         CREATE TEMP TABLE measure_history AS\n  \
-         SELECT * FROM read_json({history},\n    \
-         columns = {{run_id: 'VARCHAR', run_at: 'TIMESTAMP', name: 'VARCHAR', value: 'DOUBLE'}});\n\
-         {before}CREATE TEMP TABLE __arc_rows AS {lines_before}{sql}\n\
+        "{reserved}{before}CREATE TEMP TABLE __arc_rows AS {lines_before}{sql}\n\
          ;\n\
          {after}COPY ({answer}) TO {answer_file} (FORMAT json);\n",
         before = line(before),
@@ -396,6 +405,7 @@ fn run_wrapped(
     query: &CheckQuery,
     ctx: &mut QueryContext,
     answer: &str,
+    include_reserved: bool,
 ) -> Result<String> {
     let failed = |source: std::io::Error| Error::StepExecution {
         step: step.name.clone(),
@@ -411,23 +421,32 @@ fn run_wrapped(
         )
     })?;
     let dir = answer_dir.path();
-    let measures: Vec<serde_json::Value> = ctx
-        .measures
-        .iter()
-        .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
-        .collect();
     let write = |file: &str, text: String| std::fs::write(dir.join(file), text).map_err(failed);
-    write(
-        "measures.json",
-        serde_json::Value::from(measures).to_string(),
-    )?;
-    write(
-        "history.json",
-        serde_json::to_string(ctx.history).map_err(|e| failed(std::io::Error::other(e)))?,
-    )?;
+    if include_reserved {
+        let measures: Vec<serde_json::Value> = ctx
+            .measures
+            .iter()
+            .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+            .collect();
+        write(
+            "measures.json",
+            serde_json::Value::from(measures).to_string(),
+        )?;
+        write(
+            "history.json",
+            serde_json::to_string(ctx.history).map_err(|e| failed(std::io::Error::other(e)))?,
+        )?;
+    }
     write(
         "wrapper.sql",
-        wrapper_around(dir, &query.query, &query.before, &query.after, answer),
+        wrapper_around(
+            dir,
+            &query.query,
+            &query.before,
+            &query.after,
+            answer,
+            include_reserved,
+        ),
     )?;
     let mut answer = None;
     let result = ctx
@@ -460,7 +479,7 @@ pub(crate) fn run_check(
     query: &CheckQuery,
     ctx: &mut QueryContext,
 ) -> Result<CheckSection> {
-    let text = run_wrapped(step, query, ctx, &check_answer())?;
+    let text = run_wrapped(step, query, ctx, &check_answer(), true)?;
     let answer: Answer = serde_json::from_str(text.trim())
         .map_err(|e| step_failed(step, format!("arc could not read the check's answer: {e}")))?;
     Ok(CheckSection {
@@ -495,8 +514,9 @@ pub(crate) fn run_condition(
     block: &Step,
     query: &CheckQuery,
     ctx: &mut QueryContext,
+    include_reserved: bool,
 ) -> Result<bool> {
-    let text = run_wrapped(block, query, ctx, CONDITION_ANSWER)?;
+    let text = run_wrapped(block, query, ctx, CONDITION_ANSWER, include_reserved)?;
     let answer: MeasureAnswer = serde_json::from_str(text.trim()).map_err(|e| {
         step_failed(
             block,
@@ -594,7 +614,7 @@ pub(crate) fn run_measure(
     query: &CheckQuery,
     ctx: &mut QueryContext,
 ) -> Result<IndexMap<String, Option<f64>>> {
-    let text = run_wrapped(step, query, ctx, MEASURE_ANSWER)?;
+    let text = run_wrapped(step, query, ctx, MEASURE_ANSWER, true)?;
     let answer: MeasureAnswer = serde_json::from_str(text.trim()).map_err(|e| {
         step_failed(
             step,
@@ -726,6 +746,19 @@ pub(crate) fn is_reserved_table(name: &str) -> bool {
     RESERVED_TABLES
         .iter()
         .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+/// Whether `text`, lowercased SQL, names a measure `step` takes, at the start of a SQL
+/// string literal: `'<step>.<column>'` for a measure step, or arc's own `'table:<table>.`
+/// of a table `step` produces.
+pub(crate) fn names_a_measure(step: &Step, graph: &AssetGraph, text: &str) -> bool {
+    if step.is_measure() {
+        return text.contains(&format!("'{}.", step.name.to_lowercase()));
+    }
+    graph.steps.get(&step.name).is_some_and(|assets| {
+        let mut made = assets.produces.iter();
+        made.any(|table| text.contains(&format!("'table:{table}.")))
+    })
 }
 
 /// What a step's file is called in a refusal.
@@ -1291,6 +1324,7 @@ mod tests {
             &remote.before,
             &remote.after,
             "SELECT 1",
+            true,
         );
         assert!(
             sql.contains(
@@ -1329,6 +1363,7 @@ mod tests {
             &q.before,
             &q.after,
             "SELECT 1",
+            true,
         );
         assert!(
             sql.contains(
@@ -1362,6 +1397,7 @@ mod tests {
             &q.before,
             &q.after,
             "SELECT 1",
+            true,
         );
         assert!(!sql.contains("-- none expected"), "{sql}");
         assert!(

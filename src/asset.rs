@@ -281,9 +281,13 @@ fn read_inline_query(
             .warnings
             .push(introspect::unread_warning(&step.name, setting, unread));
     }
+    let has_checks = manifest
+        .leaves()
+        .into_iter()
+        .any(|s| s.is_check() || s.is_measure());
     let assets = reading.merged();
     for asset in &assets.inputs {
-        if crate::check::is_reserved_table(asset) {
+        if has_checks && crate::check::is_reserved_table(asset) {
             continue;
         }
         let kind = assets.kinds.get(asset).copied().unwrap_or(AssetKind::Table);
