@@ -101,27 +101,27 @@ pub(super) fn is_upstream_skipped(
         {
             return true;
         }
-        if let Some(conn_tables) = assets.through_reads.get(read) {
-            for table in conn_tables {
-                if assets.through_creates.contains(table) {
-                    continue;
-                }
-                let table_makers: Vec<&String> = earlier
+    }
+    for conn_tables in assets.through_reads.values() {
+        for table in conn_tables {
+            if assets.through_creates.contains(table) {
+                continue;
+            }
+            let table_makers: Vec<&String> = earlier
+                .iter()
+                .filter(|name| {
+                    asset_graph
+                        .steps
+                        .get(*name)
+                        .is_some_and(|sa| sa.through_creates.contains(table))
+                })
+                .collect();
+            if !table_makers.is_empty()
+                && table_makers
                     .iter()
-                    .filter(|name| {
-                        asset_graph
-                            .steps
-                            .get(*name)
-                            .is_some_and(|sa| sa.through_creates.contains(table))
-                    })
-                    .collect();
-                if !table_makers.is_empty()
-                    && table_makers
-                        .iter()
-                        .all(|p| contract::is_condition_skipped(step_outcomes, p))
-                {
-                    return true;
-                }
+                    .all(|p| contract::is_condition_skipped(step_outcomes, p))
+            {
+                return true;
             }
         }
     }

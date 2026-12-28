@@ -1403,25 +1403,25 @@ pub(crate) fn skipped_outputs_for_run(
         let norm = crate::manifest::normalize_declared_path(declared);
         let key = norm.to_lowercase();
         let prefix = format!("{key}/");
-        let mut producers = Vec::new();
+        let mut creators = Vec::new();
         let mut dir_kind = declared.ends_with('/');
         for step in &in_order {
             let Some(sa) = graph.steps.get(&step.name) else {
                 continue;
             };
-            for produced in &sa.produces {
+            for created in &sa.creates {
                 let prod_kind = sa
                     .declared_kind
-                    .get(produced)
+                    .get(created)
                     .copied()
-                    .unwrap_or_else(|| default_kind_for_declared_name(produced));
+                    .unwrap_or_else(|| default_kind_for_declared_name(created));
                 if !matches!(
                     prod_kind,
                     AssetKind::File | AssetKind::Directory | AssetKind::Pattern
                 ) {
                     continue;
                 }
-                let prod_norm = crate::manifest::normalize_declared_path(produced).to_lowercase();
+                let prod_norm = crate::manifest::normalize_declared_path(created).to_lowercase();
                 let matches = prod_norm == key
                     || prod_norm.starts_with(&prefix)
                     || (prod_kind == AssetKind::Directory
@@ -1432,12 +1432,12 @@ pub(crate) fn skipped_outputs_for_run(
                     {
                         dir_kind = true;
                     }
-                    producers.push(step.name.as_str());
+                    creators.push(step.name.as_str());
                     break;
                 }
             }
         }
-        if !producers.is_empty() && producers.iter().all(|p| is_condition_skipped(outcomes, p)) {
+        if !creators.is_empty() && creators.iter().all(|c| is_condition_skipped(outcomes, c)) {
             skipped.insert(key, if dir_kind { "directory" } else { "file" }.to_string());
         }
     }

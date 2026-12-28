@@ -2336,3 +2336,179 @@ steps:
     assert_eq!(l2["run"]["checks"]["passed"], 1, "{l2}");
     assert_eq!(rows(dir.path(), "SELECT n FROM summary"), vec![vec!["1"]]);
 }
+
+#[test]
+fn downstream_step_reading_and_writing_same_local_connection_is_upstream_skipped() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  run_crm:
+    type: string
+    default: "no"
+connections:
+  crm:
+    type: duckdb
+    path: build/crm.duckdb
+    read_only: false
+steps:
+  - name: if_crm
+    only_if: "SELECT getenv('ARC_PARAM_RUN_CRM') = 'yes'"
+    steps:
+      - name: make_prices
+        sql: make_prices.sql
+  - name: summarise_in_crm
+    sql: summarise_in_crm.sql
+  - name: independent_in_crm
+    sql: independent_in_crm.sql
+"#,
+        ),
+        (
+            "make_prices.sql",
+            "CREATE OR REPLACE TABLE crm.prices AS SELECT 1 AS id, 10 AS price;",
+        ),
+        (
+            "summarise_in_crm.sql",
+            "CREATE OR REPLACE TABLE crm.summary AS SELECT count(*) AS n FROM crm.prices;",
+        ),
+        (
+            "independent_in_crm.sql",
+            "CREATE OR REPLACE TABLE crm.independent AS SELECT count(*) AS n FROM crm.base;",
+        ),
+    ]);
+    std::fs::create_dir_all(dir.path().join("build")).unwrap();
+    let crm_conn = duckdb::Connection::open(dir.path().join("build/crm.duckdb")).unwrap();
+    crm_conn
+        .execute_batch("CREATE TABLE base AS SELECT 1 AS id;")
+        .unwrap();
+    drop(crm_conn);
+
+    // Condition false on a first run: summarise_in_crm writes to crm.summary while reading
+    // crm.prices (from the skipped block), so it must be upstream_skipped rather than failing.
+    // independent_in_crm reads only crm.base (not made by the block), so it still runs.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("run_crm", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    assert_eq!(
+        entry(&l1, "summarise_in_crm")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l1}"
+    );
+    assert_eq!(
+        entry(&l1, "independent_in_crm")["status"]["state"],
+        "success",
+        "{l1}"
+    );
+}
+
+#[test]
+fn conditional_block_check_over_view_of_local_connection_table_runs_and_passes() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+connections:
+  crm:
+    type: duckdb
+    path: build/crm.duckdb
+    read_only: false
+steps:
+  - name: if_crm
+    only_if: "SELECT true"
+    steps:
+      - name: make_prices
+        sql: make_prices.sql
+      - name: make_view
+        sql: make_view.sql
+      - name: check_view
+        check: check_view.sql
+        risk: non-positive crm price via view
+"#,
+        ),
+        (
+            "make_prices.sql",
+            "CREATE OR REPLACE TABLE crm.prices AS SELECT 1 AS id, 10 AS price;",
+        ),
+        (
+            "make_view.sql",
+            "CREATE OR REPLACE VIEW prices_v AS SELECT id, price FROM crm.prices;",
+        ),
+        ("check_view.sql", "SELECT * FROM prices_v WHERE price <= 0;"),
+    ]);
+    std::fs::create_dir_all(dir.path().join("build")).unwrap();
+    let _crm_conn = duckdb::Connection::open(dir.path().join("build/crm.duckdb")).unwrap();
+    drop(_crm_conn);
+
+    let (code, stdout, stderr) = run_params(dir.path(), &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    assert_eq!(
+        entry(&l1, "check_view")["status"]["state"],
+        "success",
+        "{l1}"
+    );
+    assert_eq!(l1["run"]["checks"]["passed"], 1, "{l1}");
+}
+
+#[test]
+fn output_rebuilt_by_on_init_hook_and_only_changed_by_skipped_block_is_not_marked_not_made() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+hooks:
+  on_init:
+    name: init_crm
+    command: "mkdir -p build && cp seed.duckdb build/crm.duckdb"
+connections:
+  crm:
+    type: duckdb
+    path: build/crm.duckdb
+    read_only: false
+outputs:
+  - build/crm.duckdb
+steps:
+  - name: if_crm
+    only_if: "SELECT false"
+    steps:
+      - name: add_prices
+        sql: add_prices.sql
+"#,
+        ),
+        (
+            "add_prices.sql",
+            "CREATE OR REPLACE TABLE crm.prices AS SELECT 1 AS id, 10 AS price;",
+        ),
+    ]);
+    let seed = duckdb::Connection::open(dir.path().join("seed.duckdb")).unwrap();
+    seed.execute_batch("CREATE TABLE base AS SELECT 1 AS id;")
+        .unwrap();
+    drop(seed);
+
+    let (code, stdout, stderr) = run_params(dir.path(), &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    let outputs = l1["outputs"].as_array().expect("outputs array");
+    let crm_out = outputs
+        .iter()
+        .find(|o| o["path"] == "build/crm.duckdb")
+        .unwrap_or_else(|| panic!("missing build/crm.duckdb output in {l1}"));
+    assert!(
+        crm_out.get("not_made").is_none() || crm_out["not_made"] == false,
+        "output built by on_init hook must not be marked not_made: {crm_out}"
+    );
+    let files = crm_out["files"].as_array().expect("files array");
+    assert_eq!(files.len(), 1, "expected hashed file entry in {crm_out}");
+    assert!(
+        files[0]["bytes"].as_u64().unwrap_or(0) > 0,
+        "expected non-zero size in {crm_out}"
+    );
+    assert!(
+        files[0]["sha256"].as_str().is_some_and(|h| !h.is_empty()),
+        "expected sha256 in {crm_out}"
+    );
+}

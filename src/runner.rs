@@ -2371,10 +2371,12 @@ pub(crate) fn run_with_request(
 
     // Re-run graph validations on the reconciled asset graph so local-connection reads
     // discovered through stored views/macros enforce publish-before-check, case-collision,
-    // and step-order invariants identically to direct SQL reads.
+    // and step-order invariants identically to direct SQL reads. Conditional-block check
+    // and outer-write rules already ran on `base_asset_graph` before `state.start_run`,
+    // where direct connection-table reads carry `through_reads`; running them again on
+    // `asset_graph` would misclassify local connection files added by planning (such as
+    // via a block's own view or a `Needs::All` fallback) as outside assets.
     crate::check::refuse_publish_before_error_check(&manifest, &asset_graph).map_err(refuse)?;
-    crate::check::refuse_conditional_check_reads_outer(&manifest, &asset_graph).map_err(refuse)?;
-    crate::block::refuse_conditional_outer_asset_writes(&manifest, &asset_graph).map_err(refuse)?;
     asset_graph.validate_no_case_collisions().map_err(refuse)?;
     asset_graph.validate_order(&step_order).map_err(refuse)?;
 
