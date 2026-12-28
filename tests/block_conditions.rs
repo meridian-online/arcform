@@ -3028,3 +3028,107 @@ steps:
         "expected refusal for inner glob check covering outer file, got:\n{combined}"
     );
 }
+
+#[test]
+fn folder_output_keeps_files_from_active_folder_or_file_maker_even_when_skipped_block_overlaps() {
+    // 1. Active folder maker (`produces: [build/raw/]`) alongside a skipped block creating
+    //    `build/raw/a.csv` inside that folder: `a.csv` written by the active folder maker
+    //    must still be hashed in the declared output.
+    let dir_folder = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+outputs:
+  - build/raw
+steps:
+  - name: skipped_file_block
+    only_if: "SELECT false"
+    steps:
+      - name: write_single
+        command: "mkdir -p build/raw && printf 'from_single\\n' > build/raw/a.csv"
+        produces:
+          - build/raw/a.csv
+  - name: active_folder_block
+    only_if: "SELECT true"
+    steps:
+      - name: write_folder
+        command: "mkdir -p build/raw && printf 'from_folder\\n' > build/raw/a.csv"
+        produces:
+          - build/raw/
+"#,
+    )]);
+    let (code, stdout, stderr) = run_params(dir_folder.path(), &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir_folder.path());
+    let raw_out1 = l1["outputs"]
+        .as_array()
+        .expect("outputs array")
+        .iter()
+        .find(|o| o["path"] == "build/raw")
+        .unwrap_or_else(|| panic!("missing build/raw output in {l1}"));
+    let paths1: Vec<&str> = raw_out1["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert_eq!(
+        paths1,
+        vec!["build/raw/a.csv"],
+        "active folder maker's a.csv must be kept: {raw_out1}"
+    );
+
+    // 2. Skipped glob maker (`produces: [build/raw/*.csv]`) alongside an active block
+    //    making `build/raw/a.csv`: `a.csv` must be kept while a leftover `old.csv` from a
+    //    prior glob run is omitted.
+    let dir_glob = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+params:
+  mode:
+    type: string
+    default: glob
+outputs:
+  - build/raw
+steps:
+  - name: glob_block
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'glob'"
+    steps:
+      - name: write_glob
+        command: "mkdir -p build/raw && printf 'old\\n' > build/raw/old.csv"
+        produces:
+          - build/raw/*.csv
+  - name: file_block
+    only_if: "SELECT getenv('ARC_PARAM_MODE') = 'file'"
+    steps:
+      - name: write_file
+        command: "mkdir -p build/raw && printf 'active\\n' > build/raw/a.csv"
+        produces:
+          - build/raw/a.csv
+"#,
+    )]);
+    let (code, stdout, stderr) = run_params(dir_glob.path(), &[("mode", "glob")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    let (code, stdout, stderr) = run_params(dir_glob.path(), &[("mode", "file")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir_glob.path());
+    let raw_out2 = l2["outputs"]
+        .as_array()
+        .expect("outputs array")
+        .iter()
+        .find(|o| o["path"] == "build/raw")
+        .unwrap_or_else(|| panic!("missing build/raw output in {l2}"));
+    let paths2: Vec<&str> = raw_out2["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert_eq!(
+        paths2,
+        vec!["build/raw/a.csv"],
+        "active a.csv must be kept and leftover old.csv omitted: {raw_out2}"
+    );
+}

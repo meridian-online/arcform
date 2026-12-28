@@ -1282,7 +1282,10 @@ pub(crate) fn list_outputs_with_skipped(
             let mut files = Vec::new();
             walk_output_dir(&full, &path, &mut files)?;
             if let Some(omitted) = skipped.omitted_inner.get(&key) {
-                files.retain(|rel| !file_covered_by_skipped_inner(rel, omitted));
+                files.retain(|rel| {
+                    !file_covered_by_skipped_inner(rel, &omitted.skipped)
+                        || file_covered_by_skipped_inner(rel, &omitted.active)
+                });
             }
             files.sort_by(|a: &String, b: &String| a.as_bytes().cmp(b.as_bytes()));
             listed.push((path, "directory".to_string(), files));
@@ -1393,17 +1396,26 @@ pub(crate) fn record_outputs_with_skipped(
     Ok(recorded)
 }
 
+/// Inner-asset omission rules for a declared directory output that is NOT wholly `not_made`.
+#[derive(Debug, Default)]
+pub(crate) struct OmittedInner {
+    /// Inner assets inside the directory whose own creators were all condition-skipped.
+    pub(crate) skipped: Vec<(String, AssetKind)>,
+    /// Assets (a directory at or above the declared output, or inner files, directories, and
+    /// patterns) created by steps that were NOT condition-skipped; any file covered by one of
+    /// these is kept even when `skipped` also covers it.
+    pub(crate) active: Vec<(String, AssetKind)>,
+}
+
 /// Declared `outputs:` skipped by a condition in this run.
 #[derive(Debug, Default)]
 pub(crate) struct SkippedOutputs {
     /// Whole declared outputs recorded with `not_made: true` and `files: []`, mapped from
     /// lower-cased normalised path to kind (`"file"` or `"directory"`).
     pub(crate) whole: BTreeMap<String, String>,
-    /// For declared directory outputs that are NOT wholly `not_made`, inner assets inside the
-    /// directory whose creators were all condition-skipped (mapped from lower-cased normalised
-    /// declared directory path to `(asset_norm, kind)`). Leftover copies of those files (and
-    /// their `.arcmeta` sidecars) from earlier runs are left out of the folder's `files`.
-    pub(crate) omitted_inner: BTreeMap<String, Vec<(String, AssetKind)>>,
+    /// For declared directory outputs that are NOT wholly `not_made`, inner assets to omit
+    /// alongside active creator assets that must still be kept.
+    pub(crate) omitted_inner: BTreeMap<String, OmittedInner>,
 }
 
 /// Compute which declared `outputs:` are wholly `not_made` and which inner files inside
@@ -1429,11 +1441,13 @@ pub(crate) fn skipped_outputs_for_run(
         let mut whole_creators: Vec<&str> = Vec::new();
         let mut all_creators: Vec<&str> = Vec::new();
         let mut inner_creators: BTreeMap<(String, AssetKind), Vec<&str>> = BTreeMap::new();
+        let mut active_assets: Vec<(String, AssetKind)> = Vec::new();
         let mut dir_kind = declared.ends_with('/');
         for step in &in_order {
             let Some(sa) = graph.steps.get(&step.name) else {
                 continue;
             };
+            let step_active = !is_condition_skipped(outcomes, &step.name);
             let mut matched_whole = false;
             let mut matched_any = false;
             for created in &sa.creates {
@@ -1454,6 +1468,9 @@ pub(crate) fn skipped_outputs_for_run(
                         && key.starts_with(&format!("{prod_norm}/")));
                 let is_inner = prod_norm.starts_with(&prefix);
                 if is_whole || is_inner {
+                    if step_active {
+                        active_assets.push((prod_norm.clone(), prod_kind));
+                    }
                     if is_whole {
                         matched_whole = true;
                         if prod_norm == key && prod_kind == AssetKind::Directory {
@@ -1528,7 +1545,13 @@ pub(crate) fn skipped_outputs_for_run(
             }
         }
         if !skipped_inner.is_empty() {
-            skipped.omitted_inner.insert(key, skipped_inner);
+            skipped.omitted_inner.insert(
+                key,
+                OmittedInner {
+                    skipped: skipped_inner,
+                    active: active_assets,
+                },
+            );
         }
     }
     skipped
