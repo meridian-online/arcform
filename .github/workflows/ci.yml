@@ -704,12 +704,12 @@ jobs:
           echo "$HOME/duckdb" >> "$GITHUB_PATH"
       # arc installs these itself; staged first so a registry that serves nothing is a red
       # step here, and the tests do not each download one at once.
-      - name: Stage the postgres, mysql, ducklake, httpfs and webbed DuckDB extensions
+      - name: Stage the postgres, mysql, mssql, ducklake, httpfs and webbed DuckDB extensions
         run: |
           set -euo pipefail
-          "$HOME/duckdb/duckdb" -c "INSTALL postgres; INSTALL mysql; INSTALL ducklake; INSTALL httpfs; INSTALL webbed FROM community;"
+          "$HOME/duckdb/duckdb" -c "INSTALL postgres; INSTALL mysql; INSTALL mssql FROM community; INSTALL ducklake; INSTALL httpfs; INSTALL webbed FROM community;"
           dir="$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64"
-          for name in postgres_scanner mysql_scanner ducklake httpfs webbed; do
+          for name in postgres_scanner mysql_scanner mssql ducklake httpfs webbed; do
             test -f "$dir/$name.duckdb_extension"
           done
       - name: Install uv

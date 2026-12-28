@@ -454,6 +454,7 @@ pub(crate) fn step_needs(
             }
             ConnectionType::Postgres
             | ConnectionType::Mysql
+            | ConnectionType::Mssql
             | ConnectionType::Bigquery
             | ConnectionType::Snowflake
             | ConnectionType::Athena

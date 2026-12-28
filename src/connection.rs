@@ -41,6 +41,7 @@ pub(crate) use prelude::{ambient_secret_env_vars, ambient_secret_slot};
 pub enum ConnectionType {
     Postgres,
     Mysql,
+    Mssql,
     Sqlite,
     Duckdb,
     Ducklake,
@@ -98,6 +99,7 @@ impl ConnectionType {
         Some(match name.trim().to_ascii_lowercase().as_str() {
             "postgres" | "postgresql" => Self::Postgres,
             "mysql" => Self::Mysql,
+            "mssql" | "sqlserver" => Self::Mssql,
             "sqlite" | "sqlite3" => Self::Sqlite,
             "duckdb" => Self::Duckdb,
             "ducklake" => Self::Ducklake,
@@ -115,6 +117,7 @@ impl ConnectionType {
         match self {
             Self::Postgres => "postgres",
             Self::Mysql => "mysql",
+            Self::Mssql => "mssql",
             Self::Sqlite => "sqlite",
             Self::Duckdb => "duckdb",
             Self::Ducklake => "ducklake",
@@ -132,6 +135,7 @@ impl ConnectionType {
         match self {
             Self::Postgres => "postgres",
             Self::Mysql => "mysql",
+            Self::Mssql => "mssql",
             Self::Sqlite => "sqlite",
             Self::Duckdb | Self::Ducklake | Self::Motherduck => "duckdb",
             Self::Bigquery => "bigquery",
@@ -170,7 +174,7 @@ impl ConnectionType {
     pub(crate) fn credential_slots(self) -> &'static [&'static str] {
         match self {
             Self::Postgres => &["user", "password", "oauth_token"],
-            Self::Mysql => &["user", "password"],
+            Self::Mysql | Self::Mssql => &["user", "password"],
             Self::Sqlite | Self::Duckdb => &[],
             Self::Ducklake | Self::Athena | Self::Redshift => {
                 &["key_id", "secret", "session_token"]
@@ -194,6 +198,7 @@ impl ConnectionType {
         match self {
             Self::Postgres => &["sslmode", "connect_timeout"],
             Self::Mysql => &["ssl_mode", "ssl_ca"],
+            Self::Mssql => &["encrypt", "trust_server_certificate"],
             Self::Sqlite | Self::Duckdb | Self::Motherduck => &[],
             Self::Ducklake => &["data_path"],
             Self::Bigquery => &["billing_project"],
@@ -201,6 +206,50 @@ impl ConnectionType {
             Self::Athena => &["workgroup", "region"],
             Self::Redshift => &["region"],
         }
+    }
+
+    /// A plain human-readable name for the database, used in user-facing messages.
+    pub(crate) fn display_name(self) -> &'static str {
+        match self {
+            Self::Postgres => "PostgreSQL",
+            Self::Mysql => "MySQL",
+            Self::Mssql => "SQL Server",
+            Self::Sqlite => "SQLite",
+            Self::Duckdb => "DuckDB",
+            Self::Ducklake => "DuckLake",
+            Self::Motherduck => "MotherDuck",
+            Self::Bigquery => "BigQuery",
+            Self::Snowflake => "Snowflake",
+            Self::Athena => "Athena",
+            Self::Redshift => "Redshift",
+        }
+    }
+}
+
+/// Whether a connection of `kind` has no DuckDB extension build for Intel Macs, and
+/// therefore requires a Mac with Apple silicon on macOS.
+pub fn needs_apple_silicon(kind: ConnectionType) -> bool {
+    matches!(kind, ConnectionType::Mssql)
+}
+
+/// Refusal message when `kind` requires Apple silicon and `intel_mac` is true.
+pub(crate) fn apple_silicon_refusal_for(kind: ConnectionType, intel_mac: bool) -> Option<String> {
+    (intel_mac && needs_apple_silicon(kind))
+        .then(|| format!("{} needs a Mac with Apple silicon", kind.display_name()))
+}
+
+/// Refusal message on this host when `kind` requires Apple silicon on macOS.
+pub(crate) fn apple_silicon_refusal(kind: ConnectionType) -> Option<String> {
+    apple_silicon_refusal_for(kind, cfg!(all(target_os = "macos", target_arch = "x86_64")))
+}
+
+/// Parse a boolean option string (`true`/`false`, `yes`/`no`, `1`/`0`, any case) for
+/// `mssql` options such as `encrypt` and `trust_server_certificate`.
+pub(crate) fn parse_bool_option(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" => Some(true),
+        "false" | "no" | "0" => Some(false),
+        _ => None,
     }
 }
 
@@ -264,7 +313,7 @@ pub(crate) fn engine_is_runnable(engine: &str) -> bool {
 }
 
 /// The engines arc can run, as a refusal lists them.
-const RUNNABLE_ENGINES: &str = "duckdb, postgres, mysql, sqlite, ducklake, motherduck, \
+const RUNNABLE_ENGINES: &str = "duckdb, postgres, mysql, mssql, sqlite, ducklake, motherduck, \
                                 bigquery, snowflake, athena, redshift";
 
 /// Refuse to run a Protocol that holds SQL and whose `engine:` is not one arc can run
@@ -590,6 +639,15 @@ fn validate_connection(manifest: &Manifest, name: &str, conn: &Connection) -> Re
                 "{at}: a motherduck connection needs database: or path: to say which \
                  database to attach"
             )));
+        }
+        ConnectionType::Mssql => {
+            for key in ["encrypt", "trust_server_certificate"] {
+                if let Some(value) = conn.options.get(key)
+                    && parse_bool_option(value).is_none()
+                {
+                    return Err(refuse(format!("{at}.options.{key}: must be true or false")));
+                }
+            }
         }
         _ => {}
     }
@@ -1098,6 +1156,8 @@ steps:
             " DuckDB ",
             "postgres",
             "postgresql",
+            "mssql",
+            "sqlserver",
             "sqlite3",
             "bigquery",
         ] {
@@ -1106,5 +1166,43 @@ steps:
         for engine in ["custom", "oracle", ""] {
             assert!(!engine_is_runnable(engine), "{engine}");
         }
+    }
+
+    #[test]
+    fn mssql_connection_validates_options_and_apple_silicon_requirement() {
+        let yaml = with_connection(
+            "  sqlsrv:\n    type: mssql\n    host: db.internal\n    port: 1433\n    \
+             database: sales\n    options:\n      encrypt: \"true\"\n      \
+             trust_server_certificate: \"false\"\n    credentials:\n      user: MSSQL_USER\n      \
+             password: MSSQL_PASSWORD\n",
+        );
+        let manifest = load(&yaml).expect("valid mssql connection loads");
+        let conn = &manifest.connections["sqlsrv"];
+        assert_eq!(conn.r#type, ConnectionType::Mssql);
+        assert_eq!(conn.r#type.canonical_name(), "mssql");
+        assert_eq!(conn.r#type.dialect_name(), "mssql");
+
+        let bad_opt = with_connection(
+            "  sqlsrv:\n    type: mssql\n    host: h\n    database: d\n    \
+             options:\n      encrypt: maybe\n",
+        );
+        let err = refused(&bad_opt);
+        assert!(err.contains("connections.sqlsrv.options.encrypt"), "{err}");
+
+        assert!(needs_apple_silicon(ConnectionType::Mssql));
+        assert!(!needs_apple_silicon(ConnectionType::Postgres));
+        assert!(!needs_apple_silicon(ConnectionType::Mysql));
+        assert_eq!(
+            apple_silicon_refusal_for(ConnectionType::Mssql, true).as_deref(),
+            Some("SQL Server needs a Mac with Apple silicon")
+        );
+        assert_eq!(
+            apple_silicon_refusal_for(ConnectionType::Mssql, false),
+            None
+        );
+        assert_eq!(
+            apple_silicon_refusal_for(ConnectionType::Postgres, true),
+            None
+        );
     }
 }

@@ -274,8 +274,9 @@ pub(crate) fn address(
 ) -> Option<String> {
     let kind = connection.r#type;
     let (usual, variable) = match kind {
-        ConnectionType::Postgres => (5432, "PGPORT"),
-        ConnectionType::Mysql => (3306, "MYSQL_TCP_PORT"),
+        ConnectionType::Postgres => (5432, Some("PGPORT")),
+        ConnectionType::Mysql => (3306, Some("MYSQL_TCP_PORT")),
+        ConnectionType::Mssql => (1433, None),
         ConnectionType::Sqlite | ConnectionType::Duckdb => {
             let path = connection.path.as_deref()?;
             return kind
@@ -294,7 +295,7 @@ pub(crate) fn address(
         return None;
     }
     let database = named(&connection.database)?;
-    let port = match (connection.port, ambient(variable)) {
+    let port = match (connection.port, variable.and_then(ambient)) {
         (Some(port), _) => port,
         (None, Some(set)) if !set.trim().is_empty() => set.trim().parse().ok()?,
         (None, _) => usual,

@@ -39,11 +39,12 @@ pub(super) enum ManifestMode<'a> {
     ReadBack,
 }
 
-const ALL_PASSTHROUGH_DIALECTS: [ConnectionType; 7] = [
+const ALL_PASSTHROUGH_DIALECTS: [ConnectionType; 8] = [
     ConnectionType::Athena,
     ConnectionType::Duckdb,
     ConnectionType::Postgres,
     ConnectionType::Mysql,
+    ConnectionType::Mssql,
     ConnectionType::Bigquery,
     ConnectionType::Snowflake,
     ConnectionType::Redshift,

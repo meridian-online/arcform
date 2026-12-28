@@ -1,6 +1,6 @@
 # database_write
 
-Writes a table of the Protocol to a table in a database: a PostgreSQL or MySQL server, or a SQLite or DuckDB file. Its code lives in arc itself (`src/operator/database_write.rs`).
+Writes a table of the Protocol to a table in a database: a PostgreSQL, MySQL or SQL Server server, or a SQLite or DuckDB file. Its code lives in arc itself (`src/operator/database_write.rs`).
 
 ## Which database
 
@@ -34,7 +34,7 @@ Each is checked before anything is written, and the step fails naming the cause:
 
 arc remembers the table a step created, beside the step's run state in the Protocol's own database. In such a table a new column of the step is added to the end with `ALTER TABLE ... ADD COLUMN`. A column that has gone from the step or from the table, or whose type in the step has changed, is refused with the difference named (a column someone has retyped in the table itself takes the value or refuses the row, which undoes the write): pick a new table name, or change the table yourself. arc never drops a table to change its shape.
 
-The record is kept on the computer that ran the step, and counts only for the same table at the same address: a connection pointed at another host, port, database or file names another table. A PostgreSQL or MySQL connection has an address only when it names its `host` and `database` itself; one that leaves them to the environment (`PGHOST`, `PGDATABASE`) or names a socket's folder is never taken to hold a table the step made, and needs `existing: true`. So the run that creates a table prints the line to add, `existing: true`, which lets a run on another computer, or a scheduled one, write to it.
+The record is kept on the computer that ran the step, and counts only for the same table at the same address: a connection pointed at another host, port, database or file names another table. A PostgreSQL, MySQL or SQL Server connection has an address only when it names its `host` and `database` itself; one that leaves them to the environment (`PGHOST`, `PGDATABASE`) or names a socket's folder is never taken to hold a table the step made, and needs `existing: true`. So the run that creates a table prints the line to add, `existing: true`, which lets a run on another computer, or a scheduled one, write to it.
 
 ## What to know
 
@@ -62,7 +62,7 @@ Writes a table to a table in a database: replaces its rows, or adds the rows it 
 
 ### What it wraps
 
-- [DuckDB](https://duckdb.org): Reads the table and, through its postgres, mysql and sqlite extensions, writes it to the database in one transaction.
+- [DuckDB](https://duckdb.org): Reads the table and, through its postgres, mysql, mssql and sqlite extensions, writes it to the database in one transaction.
 
 ### Reads
 
@@ -80,7 +80,7 @@ Writes a table to a table in a database: replaces its rows, or adds the rows it 
 
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `connection` | string | yes | none | The connection to write to, declared under `connections:` with `read_only: false`: a `postgres`, `mysql`, `sqlite` or `duckdb` one. |
+| `connection` | string | yes | none | The connection to write to, declared under `connections:` with `read_only: false`: a `postgres`, `mysql`, `mssql`, `sqlite` or `duckdb` one. |
 | `existing` | boolean | no | `false` | Set `true` to write to a table that was there before this step: one someone else made, or one this step made on another computer. Left `false`, the step writes only to a table it created itself, as arc's record of its runs on this computer shows. |
 | `key` | list of string | no | none | With `mode: add_new` only, and required there: the columns that say whether a row is already in the table. No row of the step may hold NULL in one, and no two rows may share a key. |
 | `mode` | one of `replace`, `add_new` | yes | none | `replace` makes the table hold exactly the step's rows: its rows are deleted and the step's inserted in one transaction, and the table itself is never dropped. `add_new` inserts the rows whose `key` is not in the table yet and leaves every row already there as it is. |

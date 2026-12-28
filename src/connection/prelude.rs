@@ -217,6 +217,7 @@ fn extension_for(kind: ConnectionType) -> Option<ExtensionSpec> {
             ext("postgres", "core", None, &["postgres", "postgres_scanner"])
         }
         ConnectionType::Mysql => ext("mysql", "core", None, &["mysql", "mysql_scanner"]),
+        ConnectionType::Mssql => ext("mssql", "community", None, &["mssql"]),
         ConnectionType::Sqlite => ext(
             "sqlite",
             "core",
@@ -272,7 +273,10 @@ pub(crate) fn ambient_secret_env_vars(conn_type: ConnectionType) -> &'static [&'
             "AWS_SECRET_ACCESS_KEY",
             "AWS_SESSION_TOKEN",
         ],
-        ConnectionType::Sqlite | ConnectionType::Duckdb | ConnectionType::Bigquery => &[],
+        ConnectionType::Sqlite
+        | ConnectionType::Duckdb
+        | ConnectionType::Bigquery
+        | ConnectionType::Mssql => &[],
     }
 }
 
@@ -570,12 +574,13 @@ fn implicit_engine_connection(
                 None
             }
         }
-        ConnectionType::Duckdb | ConnectionType::Ducklake | ConnectionType::Motherduck => {
-            Some(format!(
-                "engine: {engine} has no settings arc can take from the environment; \
+        ConnectionType::Duckdb
+        | ConnectionType::Ducklake
+        | ConnectionType::Motherduck
+        | ConnectionType::Mssql => Some(format!(
+            "engine: {engine} has no settings arc can take from the environment; \
                  declare connections.{engine}"
-            ))
-        }
+        )),
     };
     Some((conn, missing))
 }
@@ -664,6 +669,9 @@ fn attach(
     if motherduck_field(conn).is_some() {
         return Err(MOTHERDUCK_ELSEWHERE.into());
     }
+    if let Some(reason) = super::apple_silicon_refusal(kind) {
+        return Err(reason);
+    }
 
     match kind {
         ConnectionType::Postgres | ConnectionType::Mysql => {
@@ -751,6 +759,83 @@ fn attach(
             }
             if postgres && let Some(schema) = &conn.schema {
                 attach_options.push(format!("SCHEMA {}", sql_lit(schema)));
+            }
+        }
+        ConnectionType::Mssql => {
+            let Some(host) = conn
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            else {
+                return Err("a mssql connection needs host: the server's address".into());
+            };
+            let Some(database) = conn
+                .database
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            else {
+                return Err("a mssql connection needs database: the database to attach".into());
+            };
+            let encrypt = option("encrypt")
+                .map(|v| {
+                    super::parse_bool_option(v)
+                        .ok_or_else(|| "options.encrypt must be true or false".to_string())
+                })
+                .transpose()?;
+            let trust_cert = option("trust_server_certificate")
+                .map(|v| {
+                    super::parse_bool_option(v).ok_or_else(|| {
+                        "options.trust_server_certificate must be true or false".to_string()
+                    })
+                })
+                .transpose()?;
+            if conn.credentials.is_empty() {
+                let server = match conn.port {
+                    Some(port) => format!("{host},{port}"),
+                    None => host.to_string(),
+                };
+                let mut pairs = vec![("Server", server), ("Database", database.to_string())];
+                if let Some(encrypt) = encrypt {
+                    pairs.push(("Encrypt", if encrypt { "yes" } else { "no" }.into()));
+                }
+                if let Some(trust) = trust_cert {
+                    pairs.push((
+                        "TrustServerCertificate",
+                        if trust { "yes" } else { "no" }.into(),
+                    ));
+                }
+                attach_target = mssql_connstr(&pairs);
+            } else {
+                let password = creds.get("password");
+                secret.push("TYPE mssql".into());
+                push_param(&mut secret, "HOST", Some(host));
+                if let Some(port) = conn.port {
+                    secret.push(format!("PORT {port}"));
+                }
+                push_param(&mut secret, "DATABASE", Some(database));
+                push_param(&mut secret, "USER", creds.get("user").map(String::as_str));
+                push_param(&mut secret, "PASSWORD", password.map(String::as_str));
+                if let Some(encrypt) = encrypt {
+                    secret.push(format!("USE_ENCRYPT {encrypt}"));
+                }
+                if let Some(trust) = trust_cert {
+                    secret.push(format!("TRUST_SERVER_CERTIFICATE {trust}"));
+                }
+                if let Some(schema) = &conn.schema {
+                    push_param(&mut secret, "DEFAULT_SCHEMA", Some(schema));
+                    push_param(
+                        &mut secret,
+                        "SCHEMA_FILTER",
+                        Some(&format!("^{}$", regex::escape(schema))),
+                    );
+                }
+                secrets.extend(password.cloned());
+            }
+            attach_options.push("TYPE mssql".into());
+            if !secret.is_empty() {
+                attach_options.push(format!("SECRET {secret_name}"));
             }
         }
         ConnectionType::Sqlite | ConnectionType::Duckdb => {
@@ -1098,6 +1183,27 @@ fn conninfo(pairs: &[(&str, String)]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// An ADO.NET `Key=Value;Key=Value` connection string for SQL Server. Values holding
+/// `;`, `=`, `{`, `}` or leading/trailing whitespace are wrapped in `{...}` with `}`
+/// doubled, as ADO.NET reads them.
+fn mssql_connstr(pairs: &[(&str, String)]) -> String {
+    pairs
+        .iter()
+        .map(|(key, value)| {
+            let needs_braces = value.is_empty()
+                || value.starts_with(char::is_whitespace)
+                || value.ends_with(char::is_whitespace)
+                || value.contains([';', '=', '{', '}', '\'', '"']);
+            if needs_braces {
+                format!("{key}={{{}}}", value.replace('}', "}}"))
+            } else {
+                format!("{key}={value}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// A SQL string literal, `'` doubled.
@@ -2425,5 +2531,53 @@ steps:
         assert!(reason(&p).contains("aws extension"), "{:?}", p.skipped);
         let p = prelude(&yaml, &[], &offline).expect("skips");
         assert!(reason(&p).contains("httpfs"), "{:?}", p.skipped);
+    }
+
+    #[test]
+    fn mssql_prelude_builds_secret_options_and_community_install() {
+        let yaml = with_connection(
+            "  sqlsrv:\n    type: mssql\n    host: 127.0.0.1\n    port: 14333\n    \
+             database: arc_test\n    schema: sales\n    options:\n      encrypt: \"true\"\n      \
+             trust_server_certificate: \"true\"\n    credentials:\n      user: MS_USER\n      \
+             password: MS_PW\n",
+        );
+        let p = prelude(
+            &yaml,
+            &[("MS_USER", "arc"), ("MS_PW", "s3cr'et")],
+            &strict(),
+        )
+        .expect("builds");
+        assert_eq!(p.install_statements, ["INSTALL mssql FROM community;"]);
+        assert_eq!(
+            p.required_extensions
+                .iter()
+                .map(|r| (r.name.as_str(), r.repository.as_str()))
+                .collect::<Vec<_>>(),
+            [("mssql", "community")]
+        );
+        assert_eq!(p.attach_statements[0], "LOAD mssql;");
+        assert!(
+            p.attach_statements[1].contains("TYPE mssql")
+                && p.attach_statements[1].contains("HOST '127.0.0.1'")
+                && p.attach_statements[1].contains("PORT 14333")
+                && p.attach_statements[1].contains("DATABASE 'arc_test'")
+                && p.attach_statements[1].contains("USER 'arc'")
+                && p.attach_statements[1].contains("PASSWORD 's3cr''et'")
+                && p.attach_statements[1].contains("USE_ENCRYPT true")
+                && p.attach_statements[1].contains("TRUST_SERVER_CERTIFICATE true")
+                && p.attach_statements[1].contains("DEFAULT_SCHEMA 'sales'")
+                && p.attach_statements[1].contains("SCHEMA_FILTER '^sales$'"),
+            "{}",
+            p.attach_statements[1]
+        );
+        assert_eq!(
+            p.attach_statements[2],
+            "ATTACH '' AS \"sqlsrv\" (TYPE mssql, SECRET __arc_conn_sqlsrv, READ_ONLY);"
+        );
+        assert_eq!(
+            p.attach_statements[3],
+            "DROP TEMP SECRET __arc_conn_sqlsrv;"
+        );
+        assert_eq!(p.secret_values, ["s3cr'et"]);
     }
 }

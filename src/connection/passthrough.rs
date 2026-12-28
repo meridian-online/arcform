@@ -546,6 +546,7 @@ fn passthrough_call(
     Some(match conn_type {
         ConnectionType::Postgres => format!("postgres_query({alias}, {sql})"),
         ConnectionType::Mysql => format!("mysql_query({alias}, {sql})"),
+        ConnectionType::Mssql => format!("mssql_scan({alias}, {sql})"),
         ConnectionType::Bigquery => format!("bigquery_query({alias}, {sql})"),
         // The snowflake extension takes the query first and names the secret, not the
         // attached database; the prelude names each connection's secret `__arc_conn_<name>`.
@@ -1401,5 +1402,35 @@ mod tests {
                 "{kind:?}: {single_err}"
             );
         }
+    }
+
+    #[test]
+    fn mssql_passthrough_uses_mssql_scan_and_reads_tsql_syntax() {
+        let query = extract(
+            "SELECT TOP 10 [id], [amount] FROM [dbo].[Order Items] WHERE [amount] > 5;",
+            ConnectionType::Mssql,
+        );
+        assert_eq!(
+            query.remote_sql,
+            "SELECT TOP 10 [id], [amount] FROM [dbo].[Order Items] WHERE [amount] > 5"
+        );
+        let rendered =
+            render_passthrough_sql("sqlsrv", ConnectionType::Mssql, &query, None).unwrap();
+        assert_eq!(
+            rendered,
+            "CREATE OR REPLACE TABLE \"recent_orders\" AS SELECT * FROM mssql_scan('sqlsrv', \
+             'SELECT TOP 10 [id], [amount] FROM [dbo].[Order Items] WHERE [amount] > 5');"
+        );
+        assert!(
+            refusal(
+                "SELECT * INTO [dbo].[copy] FROM [dbo].[Order Items];",
+                ConnectionType::Mssql
+            )
+            .contains("SELECT ... INTO")
+        );
+        assert!(
+            extract_single_select("DELETE FROM [dbo].[Order Items]", ConnectionType::Mssql)
+                .is_err()
+        );
     }
 }

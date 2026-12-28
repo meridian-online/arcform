@@ -26,6 +26,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use super::catalog::{Facts, my_ident, my_literal, pg_literal};
+use super::mssql::{mssql_ident, mssql_literal};
 use super::{
     Attached, Clock, DatabaseError, DatabaseErrorCode, Kind, Limit, Limits, Sample, SampleFile,
     TableKind, TableRef, ident, literal,
@@ -187,6 +188,7 @@ impl Attached {
                 Ok((taken, "limit"))
             }
             Kind::Mysql => self.take_mysql(clock, facts, rows, path),
+            Kind::Mssql => self.take_mssql(clock, facts, rows, path),
         }
     }
 
@@ -305,7 +307,7 @@ impl Attached {
                 )?
             }
             // The server is sent the keys themselves, so that it reads only their rows.
-            Kind::Postgres | Kind::Mysql => {
+            Kind::Postgres | Kind::Mysql | Kind::Mssql => {
                 // Which keys the sample holds as bytes. Those are read as hexadecimal,
                 // since their text form is not what a server reads back; `hex` takes no
                 // UUID, date or decimal, so it is written for those columns alone.
@@ -350,56 +352,121 @@ impl Attached {
                 if values.is_empty() {
                     return Ok(None);
                 }
-                let mysql = self.kind == Kind::Mysql;
-                let written: Vec<String> = values
-                    .iter()
-                    .map(|key| {
-                        row(key
-                            .iter()
-                            .zip(&link.columns)
-                            .zip(&bytes)
-                            .map(|((value, column), bytes)| {
-                                let value = value.as_deref().unwrap_or_default();
-                                if *bytes && mysql {
-                                    format!("X'{value}'")
-                                } else if *bytes {
-                                    format!("decode('{value}', 'hex')")
-                                // MySQL finds a whole number through an index only
-                                // when it is written as one.
-                                } else if mysql
-                                    && facts.whole_numbers.contains(column)
-                                    && whole(value)
-                                {
-                                    value.to_string()
-                                } else if mysql {
-                                    my_literal(value)
-                                } else {
-                                    pg_literal(value)
-                                }
-                            })
-                            .collect())
-                    })
-                    .collect();
-                let (table, references) = if mysql {
-                    (
-                        format!("{}.{}", my_ident(schema), my_ident(&link.parent.name)),
-                        link.references.iter().map(|c| my_ident(c)).collect(),
-                    )
-                } else {
-                    (
-                        format!("{}.{}", ident(schema), ident(&link.parent.name)),
-                        from(&link.references),
-                    )
+                let kind = self.kind;
+                let format_val = |value: &str, column: &str, is_bytes: bool| -> String {
+                    match kind {
+                        Kind::Mysql => {
+                            if is_bytes {
+                                format!("X'{value}'")
+                            } else if facts.whole_numbers.contains(column) && whole(value) {
+                                value.to_string()
+                            } else {
+                                my_literal(value)
+                            }
+                        }
+                        Kind::Mssql => {
+                            if is_bytes {
+                                format!("0x{value}")
+                            } else if facts.whole_numbers.contains(column) && whole(value) {
+                                value.to_string()
+                            } else {
+                                mssql_literal(value)
+                            }
+                        }
+                        _ => {
+                            if is_bytes {
+                                format!("decode('{value}', 'hex')")
+                            } else {
+                                pg_literal(value)
+                            }
+                        }
+                    }
                 };
-                self.copy_remote(
-                    clock,
-                    &format!(
-                        "SELECT * FROM {table} WHERE {} IN ({})",
-                        row(references),
-                        written.join(", ")
-                    ),
-                    file,
-                )?
+                if kind == Kind::Mssql {
+                    let table =
+                        format!("{}.{}", mssql_ident(schema), mssql_ident(&link.parent.name));
+                    let refs: Vec<String> =
+                        link.references.iter().map(|c| mssql_ident(c)).collect();
+                    let predicate = if refs.len() == 1 {
+                        let vals: Vec<String> = values
+                            .iter()
+                            .map(|key| {
+                                format_val(
+                                    key[0].as_deref().unwrap_or_default(),
+                                    &link.columns[0],
+                                    bytes[0],
+                                )
+                            })
+                            .collect();
+                        format!("{} IN ({})", refs[0], vals.join(", "))
+                    } else {
+                        values
+                            .iter()
+                            .map(|key| {
+                                let terms: Vec<String> = refs
+                                    .iter()
+                                    .zip(key.iter())
+                                    .zip(&link.columns)
+                                    .zip(&bytes)
+                                    .map(|(((ref_col, value), column), is_bytes)| {
+                                        let v = format_val(
+                                            value.as_deref().unwrap_or_default(),
+                                            column,
+                                            *is_bytes,
+                                        );
+                                        format!("{ref_col} = {v}")
+                                    })
+                                    .collect();
+                                format!("({})", terms.join(" AND "))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" OR ")
+                    };
+                    self.copy_remote(
+                        clock,
+                        &format!("SELECT * FROM {table} WHERE {predicate}"),
+                        file,
+                    )?
+                } else {
+                    let mysql = kind == Kind::Mysql;
+                    let written: Vec<String> = values
+                        .iter()
+                        .map(|key| {
+                            row(key
+                                .iter()
+                                .zip(&link.columns)
+                                .zip(&bytes)
+                                .map(|((value, column), is_bytes)| {
+                                    format_val(
+                                        value.as_deref().unwrap_or_default(),
+                                        column,
+                                        *is_bytes,
+                                    )
+                                })
+                                .collect())
+                        })
+                        .collect();
+                    let (table, references) = if mysql {
+                        (
+                            format!("{}.{}", my_ident(schema), my_ident(&link.parent.name)),
+                            link.references.iter().map(|c| my_ident(c)).collect(),
+                        )
+                    } else {
+                        (
+                            format!("{}.{}", ident(schema), ident(&link.parent.name)),
+                            from(&link.references),
+                        )
+                    };
+                    self.copy_remote(
+                        clock,
+                        &format!(
+                            "SELECT * FROM {table} WHERE {} IN ({})",
+                            row(references),
+                            written.join(", ")
+                        ),
+                        file,
+                    )?
+                }
             }
         };
         Ok(Some(taken))
@@ -559,8 +626,13 @@ pub(super) fn prepare(into: &Path) -> Result<PathBuf, DatabaseError> {
 fn without_parent(error: DatabaseError) -> Result<(), DatabaseError> {
     let lower = error.message.to_lowercase();
     let says = |signs: &[&str]| signs.iter().any(|sign| lower.contains(sign));
-    let forbidden = says(&["permission denied", "command denied"]);
-    let gone = says(&["relation \"", "table"]) && says(&["does not exist", "doesn't exist"]);
+    let forbidden = says(&[
+        "permission denied",
+        "command denied",
+        "permission was denied",
+    ]);
+    let gone = (says(&["relation \"", "table"]) && says(&["does not exist", "doesn't exist"]))
+        || says(&["invalid object name"]);
     if forbidden || gone {
         Ok(())
     } else {

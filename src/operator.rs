@@ -1915,8 +1915,8 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         "database_write" => object(
             json!({
                 "table": { "type": "string", "description": "Table or view in the pipeline database (`table` or `schema.table`) whose rows are written." },
-                "connection": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "description": "The connection to write to, declared under `connections:` with `read_only: false`: a `postgres`, `mysql`, `sqlite` or `duckdb` one." },
-                "into": { "type": "string", "description": "The table to write, as `name` or `schema.name`; a part that holds anything but letters, digits and `_` goes in double quotes. With no schema it is the connection's own: its `schema:`, else `public` in PostgreSQL, the connection's `database:` in MySQL, and `main` in a file. A table that is not there is created." },
+                "connection": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "description": "The connection to write to, declared under `connections:` with `read_only: false`: a `postgres`, `mysql`, `mssql`, `sqlite` or `duckdb` one." },
+                "into": { "type": "string", "description": "The table to write, as `name` or `schema.name`; a part that holds anything but letters, digits and `_` goes in double quotes. With no schema it is the connection's own: its `schema:`, else `public` in PostgreSQL, `dbo` in SQL Server, the connection's `database:` in MySQL, and `main` in a file. A table that is not there is created." },
                 "mode": { "type": "string", "enum": ["replace", "add_new"], "description": "`replace` makes the table hold exactly the step's rows: its rows are deleted and the step's inserted in one transaction, and the table itself is never dropped. `add_new` inserts the rows whose `key` is not in the table yet and leaves every row already there as it is." },
                 "key": { "type": "array", "items": { "type": "string" }, "x-required-for": "add_new", "description": "With `mode: add_new` only, and required there: the columns that say whether a row is already in the table. No row of the step may hold NULL in one, and no two rows may share a key." },
                 "existing": { "type": "boolean", "default": false, "description": "Set `true` to write to a table that was there before this step: one someone else made, or one this step made on another computer. Left `false`, the step writes only to a table it created itself, as arc's record of its runs on this computer shows." }
@@ -4309,7 +4309,7 @@ const DESCRIBED: &[Described] = &[
             id: "duckdb",
             name: "DuckDB",
             url: "https://duckdb.org",
-            use_: "Reads the table and, through its postgres, mysql and sqlite extensions, writes it to the database in one transaction.",
+            use_: "Reads the table and, through its postgres, mysql, mssql and sqlite extensions, writes it to the database in one transaction.",
         }],
         example: r#"- name: send_region_summary
   op: database_write@1
