@@ -1421,7 +1421,9 @@ pub(crate) fn skipped_outputs_for_run(
                     || (prod_kind == AssetKind::Directory
                         && key.starts_with(&format!("{prod_norm}/")));
                 if matches {
-                    if prod_norm == key && prod_kind == AssetKind::Directory {
+                    if prod_norm.starts_with(&prefix)
+                        || (prod_norm == key && prod_kind == AssetKind::Directory)
+                    {
                         dir_kind = true;
                     }
                     producers.push(step.name.as_str());

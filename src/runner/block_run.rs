@@ -17,6 +17,10 @@ pub(super) const CONDITION_YES: &str = "condition:yes";
 /// State-row marker recorded on a block when its condition answered no.
 pub(super) const CONDITION_NO: &str = "condition:no";
 
+/// State-row marker recorded on a block when it was skipped because an upstream
+/// condition answered no, so a later run where it resumes runs all its inner steps.
+pub(super) const CONDITION_UPSTREAM_SKIPPED: &str = "condition:upstream_skipped";
+
 /// Whether `step` must be skipped with `upstream_skipped`:
 /// - for some asset `step` reads, at least one earlier step makes it and every such
 ///   earlier step was skipped in this run with `condition_no` or `upstream_skipped`;
@@ -243,6 +247,46 @@ pub(super) fn run_block(
         run.asset_graph,
         &progress.step_outcomes,
     ) {
+        if let Err(err) = run.state.record_step(
+            &block.name,
+            RanWith {
+                sql_hash: CONDITION_UPSTREAM_SKIPPED,
+                ..RanWith::default()
+            },
+            StepStatus::Success,
+        ) {
+            let err = run.scrubber.scrub_error(err);
+            println!(
+                "{}",
+                terminal::format_verb_line(
+                    run.stdout_style,
+                    VerbTone::Fail,
+                    "Failed",
+                    &block.name,
+                    None,
+                    None,
+                )
+            );
+            run.stream.step(&block.name, "failed");
+            progress.step_outcomes.insert(
+                block.name.clone(),
+                StepOutcome {
+                    state: "failed".to_string(),
+                    attempts: 0,
+                    skip_reason: None,
+                    error: Some(step_error_text(&err, run.scrubber)),
+                    start_sec: None,
+                    duration_sec: None,
+                    report: None,
+                    check: None,
+                    measure: None,
+                    packs: Vec::new(),
+                    child_run: None,
+                    block_info: condition_block_info(sql_text, None),
+                },
+            );
+            return Err(err);
+        }
         let detail = run
             .stdout_style
             .dimmed(format!("({})", SkipReason::UpstreamSkipped.as_str()));

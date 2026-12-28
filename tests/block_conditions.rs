@@ -1762,3 +1762,98 @@ steps:
     assert!(l["run"]["checks"].get("not_run").is_none(), "{l}");
     assert_eq!(rows(dir.path(), "SELECT n FROM summary"), vec![vec!["1"]]);
 }
+
+#[test]
+fn upstream_skipped_block_reruns_its_inner_steps_when_it_resumes() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  run_a:
+    type: string
+    default: "yes"
+steps:
+  - name: block_a
+    only_if: "SELECT getenv('ARC_PARAM_RUN_A') = 'yes'"
+    steps:
+      - name: make_a
+        sql: make_a.sql
+  - name: block_b
+    only_if: "SELECT count(*) > 0 FROM a"
+    steps:
+      - name: make_b
+        sql: make_b.sql
+"#,
+        ),
+        ("make_a.sql", "CREATE OR REPLACE TABLE a AS SELECT 1 AS id;"),
+        (
+            "make_b.sql",
+            "CREATE OR REPLACE TABLE b AS SELECT 42 AS val;",
+        ),
+    ]);
+
+    // Run 1 (yes): both blocks run.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("run_a", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    assert_eq!(entry(&l1, "make_b")["status"]["state"], "success", "{l1}");
+
+    // Run 2 (no): block_a says no, so block_b and make_b are upstream_skipped.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("run_a", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "block_b")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l2}"
+    );
+    assert_eq!(
+        entry(&l2, "make_b")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l2}"
+    );
+
+    // Run 3 (yes again): block_b resumes after being skipped, so make_b must run rather
+    // than skipping as hash_clean even though make_b does not directly read `a`.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("run_a", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    assert_eq!(entry(&l3, "block_b")["status"]["state"], "success", "{l3}");
+    assert_eq!(entry(&l3, "make_b")["status"]["state"], "success", "{l3}");
+}
+
+#[test]
+fn skipped_directory_output_without_trailing_slash_records_directory_kind() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: maybe
+    only_if: "SELECT false"
+    steps:
+      - name: write_part
+        sql: write_part.sql
+outputs:
+  - build/parts
+"#,
+        ),
+        (
+            "write_part.sql",
+            "COPY (SELECT 1 AS id) TO 'build/parts/a.parquet' (FORMAT parquet);",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l = log(dir.path());
+    let outputs = l["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 1, "{l}");
+    assert_eq!(outputs[0]["path"], "build/parts", "{l}");
+    assert_eq!(outputs[0]["kind"], "directory", "{l}");
+    assert_eq!(outputs[0]["not_made"], true, "{l}");
+    assert_eq!(outputs[0]["files"].as_array().unwrap().len(), 0, "{l}");
+}
