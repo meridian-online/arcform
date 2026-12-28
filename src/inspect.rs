@@ -1051,8 +1051,9 @@ const SELECT_NODES: [&str; 4] = [
 /// and URLs it names (see [`open_read_only`]); the database is never written.
 ///
 /// **Each statement.** The statements are the ones DuckDB's parse split the text
-/// into for the gate, each turned back into SQL by `json_deserialize_sql`: DuckDB
-/// gives no other way to have a statement's text from its split. Each statement's
+/// into for the gate, each turned back into SQL by `json_deserialize_sql`. One nested
+/// past the 256 levels that function reads runs as typed instead, once DuckDB reads
+/// its text as the tree the gate admitted (see [`as_typed`]). Each statement's
 /// columns and types come from `DESCRIBE`, and its rows from the statement wrapped
 /// as a subquery whose columns are renamed by position, so a column name cannot
 /// shadow another, each value read as [`describe_table`]'s sample is. The statement
@@ -1104,7 +1105,11 @@ pub(crate) fn query(dir: &Path, sql: &str, limit: usize, target: Option<&str>) -
         .iter()
         .enumerate()
         .map(|(index, statement)| {
-            run_statement(conn, index + 1, statement, limit, &explain).unwrap_or_else(|e| {
+            // DuckDB plans a nested statement by recursion too, on the stack it is called on.
+            crate::sql_tree::on_deep_stack(|| {
+                run_statement(conn, index + 1, statement, limit, &explain)
+            })
+            .unwrap_or_else(|e| {
                 json!({
                     "statement": index + 1,
                     "error": explain(&e.to_string()),
@@ -1193,12 +1198,15 @@ fn connection_call(node: &Value) -> Option<String> {
 /// sends SQL to a connection is refused too: the connections are attached read-only,
 /// and such a call would reach their databases past that.
 fn gate(conn: &Connection, sql: &str, connections: bool) -> Result<Vec<String>> {
+    crate::sql_tree::on_deep_stack(|| gate_on_deep_stack(conn, sql, connections))
+}
+
+fn gate_on_deep_stack(conn: &Connection, sql: &str, connections: bool) -> Result<Vec<String>> {
     let serialised: String = conn
         .query_row("SELECT json_serialize_sql(?::VARCHAR)", [sql], |r| r.get(0))
         .map_err(db_error)?;
-    let parsed: Value = serde_json::from_str(&serialised)
-        .map_err(|e| refusal(format!("database: json_serialize_sql gave no JSON: {e}")))?;
     let refuse = |why: String| refusal(format!("{GATE_REFUSAL}: {why}"));
+    let parsed = crate::sql_tree::parse(&serialised).map_err(refuse)?;
     if parsed["error"] != Value::Bool(false) {
         let message = parsed["error_message"]
             .as_str()
@@ -1232,15 +1240,76 @@ fn gate(conn: &Connection, sql: &str, connections: bool) -> Result<Vec<String>> 
         }
     }
     statements
-        .into_iter()
+        .iter()
         .map(|statement| {
             let one = json!({ "error": false, "statements": [statement] }).to_string();
             conn.query_row("SELECT json_deserialize_sql(?::JSON)", [one], |r| {
                 r.get::<_, String>(0)
             })
-            .map_err(db_error)
+            .or_else(|e| as_typed(conn, sql, statement).ok_or_else(|| db_error(e)))
         })
         .collect()
+}
+
+/// The text in `sql` of the statement whose tree is `gated`, for one `json_deserialize_sql`
+/// cannot write back: it stops at 256 levels of JSON, which 84 subtractions pass.
+///
+/// DuckDB's tree says where its nodes start in `sql`, so the text runs from a `;` before the
+/// first of them to a `;` after the last. A `;` may be inside a comment there, so the pairs
+/// are tried nearest first, and only a text DuckDB reads as `gated`, the tree the gate admitted, is
+/// answered: nothing runs that the gate did not read. Found without `sql_tokenize`, which the
+/// DuckDB compiled into a release build does not have.
+fn as_typed(conn: &Connection, sql: &str, gated: &Value) -> Option<String> {
+    /// The most texts tried, so that text full of `;` is not parsed without end.
+    const TRIED: usize = 64;
+    let (first, last) = located(gated)?;
+    let semicolons = || sql.match_indices(';').map(|(at, _)| at);
+    let mut starts: Vec<usize> = semicolons().map(|at| at + 1).collect();
+    starts.retain(|at| *at <= first);
+    starts.insert(0, 0);
+    starts.reverse();
+    let ends: Vec<usize> = semicolons()
+        .filter(|at| *at > last)
+        .chain([sql.len()])
+        .collect();
+    let shape = crate::record::unlocated(gated);
+    let text = (0..starts.len() + ends.len())
+        .flat_map(|away| (0..=away).map(move |back| (back, away - back)))
+        .filter_map(|(start, end)| sql.get(*starts.get(start)?..*ends.get(end)?))
+        .take(TRIED)
+        .find(|text| {
+            conn.query_row("SELECT json_serialize_sql(?::VARCHAR)", [text], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok()
+            .and_then(|json| crate::sql_tree::parse(&json).ok())
+            .is_some_and(|tree| {
+                tree["statements"].as_array().is_some_and(|statements| {
+                    matches!(statements.as_slice(), [one] if crate::record::unlocated(one) == shape)
+                })
+            })
+        })?;
+    // The new line ends a comment the text closes with, which would hide what follows it.
+    Some(format!("{}\n", text.trim()))
+}
+
+/// Where the first and the last node of `tree` that has a place start, in bytes of the text
+/// DuckDB parsed. DuckDB gives a node with no place the largest 64-bit number.
+fn located(tree: &Value) -> Option<(usize, usize)> {
+    let widest = |a: (usize, usize), b: (usize, usize)| (a.0.min(b.0), a.1.max(b.1));
+    match tree {
+        Value::Object(node) => {
+            let own = node
+                .get("query_location")
+                .and_then(Value::as_u64)
+                .filter(|at| *at != u64::MAX)
+                .and_then(|at| usize::try_from(at).ok())
+                .map(|at| (at, at));
+            node.values().filter_map(located).chain(own).reduce(widest)
+        }
+        Value::Array(items) => items.iter().filter_map(located).reduce(widest),
+        _ => None,
+    }
 }
 
 /// Gate `sql` as a single read-only DuckDB `SELECT` statement: refuses anything that is
@@ -1742,6 +1811,40 @@ mod tests {
             .unwrap()
             .collect::<std::result::Result<_, _>>()
             .unwrap()
+    }
+
+    /// A nested statement is planned on the stack arc gives it, not the caller's: `arc mcp`
+    /// must outlive a query that would overflow a thread's.
+    #[test]
+    fn a_nested_query_runs_from_a_thread_with_a_small_stack() {
+        let dir = protocol("steps: []\n", "CREATE TABLE t AS SELECT 1 AS a;");
+        let sql = format!(
+            "{}SELECT a FROM t{}",
+            "WITH a AS (".repeat(990),
+            ") SELECT * FROM a".repeat(990)
+        );
+        let answer = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || query(dir.path(), &sql, 10, None).unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(answer["results"][0]["rows"], json!([[1]]), "{answer}");
+    }
+
+    /// The `;` in the comment is the nearest before the nested expression, and more `;`
+    /// follow it than texts are tried, so each start has to be tried with the nearest ends.
+    #[test]
+    fn a_nested_statement_is_found_among_many_semicolons() {
+        let dir = protocol("steps: []\n", "CREATE TABLE t AS SELECT 1 AS a;");
+        let sql = format!(
+            "SELECT 7; SELECT /* ; */ 1{}; SELECT '{}'",
+            " - 1".repeat(100),
+            ";".repeat(200)
+        );
+        let answer = query(dir.path(), &sql, 10, None).unwrap();
+        assert_eq!(answer["results"][1]["rows"], json!([[-99]]), "{answer}");
+        assert_eq!(answer["results"].as_array().unwrap().len(), 3);
     }
 
     #[test]

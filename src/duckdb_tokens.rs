@@ -148,10 +148,7 @@ impl Process {
     pub(crate) fn run(&self, script: &str) -> Result<(Vec<Value>, String), Refusal> {
         let output = self.output(&["-json"], script)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let answers = serde_json::Deserializer::from_str(&stdout)
-            .into_iter::<Value>()
-            .map_while(Result::ok)
-            .collect();
+        let answers = crate::sql_tree::parse_each(&stdout).map_err(Refusal::Unreadable)?;
         Ok((
             answers,
             String::from_utf8_lossy(&output.stderr).into_owned(),

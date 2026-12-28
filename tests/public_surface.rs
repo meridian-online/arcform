@@ -280,7 +280,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 225] = [
+const MODULE_FILES: [&str; 226] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -651,6 +651,7 @@ const MODULE_FILES: [&str; 225] = [
     // Private to the crate.
     "skills.rs",
     "spec.rs",
+    "sql_tree.rs",
     "state.rs",
     // What a step an operator makes is given: `arc step describe`. Private to the
     // crate, and compiled only with the CLI.
