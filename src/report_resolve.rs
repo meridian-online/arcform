@@ -709,15 +709,12 @@ fn ensure_run_green(summary: &RunSummary, contract: Option<&Contract>) -> Result
 }
 
 fn run_not_green_detail(summary: &RunSummary, contract: Option<&Contract>) -> String {
-    if let Some(step) = summary.steps.iter().find(|s| s.state == "failed") {
+    if let Some(c) = contract
+        && let Some(step) = c.failed_step()
+    {
         if let Some(check) = summary.checks.get(&step.name) {
             return format_failed_check_reason(&step.name, check);
         }
-        return format!(": step '{}' failed", step.name);
-    }
-    if let Some(c) = contract
-        && let Some(step) = c.steps.iter().find(|s| s.status.state == "failed")
-    {
         if let Some(check) = &step.check {
             let sc = SummaryCheck {
                 name: check.name.clone(),
@@ -728,6 +725,15 @@ fn run_not_green_detail(summary: &RunSummary, contract: Option<&Contract>) -> St
                 error: check.error.clone(),
             };
             return format_failed_check_reason(&step.name, &sc);
+        }
+        return format!(": step '{}' failed", step.name);
+    }
+    // Without the full contract (offline run-summary.json), a block whose inner step
+    // failed precedes that step in `summary.steps`, so taking the last failed step
+    // prefers the inner step while falling back to the block when no inner step failed.
+    if let Some(step) = summary.steps.iter().rev().find(|s| s.state == "failed") {
+        if let Some(check) = summary.checks.get(&step.name) {
+            return format_failed_check_reason(&step.name, check);
         }
         return format!(": step '{}' failed", step.name);
     }

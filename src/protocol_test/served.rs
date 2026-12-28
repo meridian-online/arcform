@@ -590,6 +590,28 @@ pub(crate) fn run_over_served(
                 .ok_or("the run of its checks left no run log".to_string())?;
             for at in &kept {
                 let step = steps[*at];
+                if let Some(reason) = log
+                    .steps
+                    .iter()
+                    .find(|s| s.name == step.name)
+                    .and_then(|s| s.status.skip_reason)
+                    .filter(|r| {
+                        matches!(
+                            r,
+                            crate::state::SkipReason::ConditionNo
+                                | crate::state::SkipReason::UpstreamSkipped
+                        )
+                    })
+                {
+                    if is_gate(step, graph.steps.get(&step.name).unwrap_or(&none)) {
+                        served
+                            .left_out
+                            .entry(reason.as_str().to_string())
+                            .or_default()
+                            .push(step.name.clone());
+                    }
+                    continue;
+                }
                 served.ran.push(step.name.clone());
                 if !step.is_check() {
                     continue;
@@ -605,7 +627,7 @@ pub(crate) fn run_over_served(
             break;
         };
         let failed = run.log.as_ref().and_then(|log| {
-            let entry = log.steps.iter().find(|s| s.status.state == "failed")?;
+            let entry = log.failed_step()?;
             let at = kept
                 .iter()
                 .copied()
@@ -865,6 +887,187 @@ mod tests {
             &graph,
             "select rows.code from rows"
         ));
+    }
+
+    fn write_test_parquet(path: &Path, sql_select: &str) {
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        let literal = path.display().to_string().replace('\'', "''");
+        conn.execute_batch(&format!(
+            "COPY ({sql_select}) TO '{literal}' (FORMAT parquet);"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn served_check_in_skipped_conditional_block_is_left_out_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let served_file = dir.path().join("served_t.parquet");
+        write_test_parquet(&served_file, "SELECT 1 AS id, 10 AS val");
+
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: export
+    sql: export.sql
+  - name: no_branch
+    only_if: "SELECT false"
+    steps:
+      - name: stage_no
+        sql: stage_no.sql
+      - name: check_no
+        check: check_no.sql
+        risk: negative value in skipped branch
+  - name: outer_check
+    check: outer_check.sql
+    risk: negative value in served table
+  - name: publish
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/open.ducklake
+      data_path: lake/
+      local_catalog: build/lake/open.ducklake
+      tables:
+        - table: main.t
+          from: build/t.parquet
+          descriptor: t.datapackage.json
+          readable_copy: main/t.parquet
+      credential:
+        type: r2
+        bucket: lake
+        env: { key_id: K, secret: S, account_id: A }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("export.sql"),
+            "COPY (SELECT 1 AS id, 10 AS val) TO 'build/t.parquet' (FORMAT parquet);",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("stage_no.sql"),
+            "CREATE OR REPLACE TABLE staged_no AS SELECT * FROM read_parquet('build/t.parquet');",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("check_no.sql"),
+            "SELECT * FROM staged_no WHERE val < 0;",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("outer_check.sql"),
+            "SELECT * FROM read_parquet('build/t.parquet') WHERE val < 0;",
+        )
+        .unwrap();
+
+        let placed = [Placed {
+            path: "build/t.parquet".to_string(),
+            file: Ok(served_file),
+            table: Some("main.t".to_string()),
+            others: false,
+        }];
+        let served = run_over_served(dir.path(), &placed, &IndexMap::new())
+            .expect("a skipped check in a conditional block must not fail run_over_served");
+        assert!(served.found.is_empty(), "{:?}", served.found);
+        assert!(
+            served.ran.contains(&"outer_check".to_string()),
+            "{:?}",
+            served.ran
+        );
+        assert!(
+            !served.ran.contains(&"check_no".to_string()),
+            "skipped check must not be listed in ran: {:?}",
+            served.ran
+        );
+        assert_eq!(
+            served.left_out.get("condition_no").map(Vec::as_slice),
+            Some(["check_no".to_string()].as_slice()),
+            "{:?}",
+            served.left_out
+        );
+    }
+
+    #[test]
+    fn served_failing_step_inside_conditional_block_reports_inner_step_and_runs_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let served_file = dir.path().join("served_t.parquet");
+        write_test_parquet(&served_file, "SELECT 1 AS id, 10 AS val");
+
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: export
+    sql: export.sql
+  - name: yes_branch
+    only_if: "SELECT true"
+    steps:
+      - name: bad_stage
+        sql: bad_stage.sql
+      - name: check_yes
+        check: check_yes.sql
+        risk: negative value
+  - name: outer_check
+    check: outer_check.sql
+    risk: negative value in served table
+  - name: publish
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/open.ducklake
+      data_path: lake/
+      local_catalog: build/lake/open.ducklake
+      tables:
+        - table: main.t
+          from: build/t.parquet
+          descriptor: t.datapackage.json
+          readable_copy: main/t.parquet
+      credential:
+        type: r2
+        bucket: lake
+        env: { key_id: K, secret: S, account_id: A }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("export.sql"),
+            "COPY (SELECT 1 AS id, 10 AS val) TO 'build/t.parquet' (FORMAT parquet);",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("bad_stage.sql"),
+            "CREATE OR REPLACE TABLE staged_yes AS SELECT CAST('not_a_number' AS INT) AS val FROM read_parquet('build/t.parquet');",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("check_yes.sql"),
+            "SELECT * FROM staged_yes WHERE val < 0;",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("outer_check.sql"),
+            "SELECT * FROM read_parquet('build/t.parquet') WHERE val < 0;",
+        )
+        .unwrap();
+
+        let placed = [Placed {
+            path: "build/t.parquet".to_string(),
+            file: Ok(served_file),
+            table: Some("main.t".to_string()),
+            others: false,
+        }];
+        let served = run_over_served(dir.path(), &placed, &IndexMap::new())
+            .expect("failing step inside block should be filed rather than failing the whole run");
+        assert_eq!(served.found.len(), 1, "{:?}", served.found);
+        assert_eq!(served.found[0].step, "bad_stage");
+        assert!(
+            served.ran.contains(&"outer_check".to_string()),
+            "independent check should still run: {:?}",
+            served.ran
+        );
     }
 
     #[test]

@@ -1057,6 +1057,85 @@ pub(crate) fn refuse_publishing_sql(
     Ok(())
 }
 
+/// Refuse a conditional block (`only_if:`) that makes an asset an ordinary step outside
+/// conditional blocks also makes, or that changes/destroys an asset created outside that
+/// block. When a block flips from yes to no on a later run, the outer creator has already
+/// been passed and skipped as clean, so the block's rows or table would stay behind in
+/// place. Two conditional blocks may still both create the same table or file (if both say
+/// yes in one run, the second fails before its steps start).
+pub(crate) fn refuse_conditional_outer_asset_writes(
+    manifest: &Manifest,
+    graph: &crate::asset::AssetGraph,
+) -> Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut creators: BTreeMap<String, Vec<(&str, Option<&str>)>> = BTreeMap::new();
+    for leaf in manifest.leaves() {
+        let Some(sa) = graph.steps.get(&leaf.name) else {
+            continue;
+        };
+        let cond_block = manifest
+            .block_of(&leaf.name)
+            .filter(|b| b.only_if.is_some())
+            .map(|b| b.name.as_str());
+        for asset in &sa.creates {
+            creators
+                .entry(asset.clone())
+                .or_default()
+                .push((leaf.name.as_str(), cond_block));
+        }
+    }
+
+    for block in manifest.blocks() {
+        if block.only_if.is_none() {
+            continue;
+        }
+        let mut created_in_block: BTreeSet<String> = BTreeSet::new();
+        for inner in block.steps.as_deref().unwrap_or_default() {
+            let Some(sa) = graph.steps.get(&inner.name) else {
+                continue;
+            };
+            for asset in &sa.creates {
+                if let Some((outer_step, _)) = creators
+                    .get(asset)
+                    .into_iter()
+                    .flatten()
+                    .find(|(_, owner_block)| owner_block.is_none())
+                {
+                    let written = sa.as_written(asset);
+                    return Err(Error::ManifestValidation(format!(
+                        "block '{}': step '{}' makes '{written}', which step '{outer_step}' \
+                         also makes outside a conditional block; put '{outer_step}' in an \
+                         opposite conditional block or write a separate table or file",
+                        block.name, inner.name
+                    )));
+                }
+                created_in_block.insert(asset.clone());
+            }
+            for asset in sa.changes.iter().chain(&sa.destroys) {
+                if created_in_block.contains(asset) {
+                    continue;
+                }
+                if let Some((outer_step, _)) = creators
+                    .get(asset)
+                    .into_iter()
+                    .flatten()
+                    .find(|(_, owner_block)| *owner_block != Some(block.name.as_str()))
+                {
+                    let written = sa.as_written(asset);
+                    return Err(Error::ManifestValidation(format!(
+                        "block '{}': step '{}' changes '{written}', which step '{outer_step}' \
+                         makes outside the block; build a new table in the block instead of \
+                         modifying '{written}' in place",
+                        block.name, inner.name
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuse to run a Protocol that holds a block setting or wait this version of arc reads
 /// and can't run yet. It is the last check before a run is started, so a Protocol another
 /// check refuses still gets that check's words.

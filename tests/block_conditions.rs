@@ -1083,3 +1083,241 @@ steps:
     assert_eq!(l["run"]["checks"]["passed"], 1);
     assert_eq!(entry(&l, "check_parts")["status"]["state"], "success");
 }
+
+#[test]
+fn failed_check_inside_conditional_block_is_named_by_child_run_and_report() {
+    let dir = folder(&[
+        (
+            "child/arcform.yaml",
+            r#"name: child
+db: build/child.duckdb
+steps:
+  - name: gate
+    only_if: "SELECT true"
+    steps:
+      - name: make_t
+        sql: make_t.sql
+      - name: no_negatives
+        check: no_negatives.sql
+        risk: negative balance in child table
+"#,
+        ),
+        (
+            "child/make_t.sql",
+            "CREATE OR REPLACE TABLE t AS SELECT -1 AS bal;",
+        ),
+        ("child/no_negatives.sql", "SELECT * FROM t WHERE bal < 0;"),
+        (
+            "child/report.md",
+            "# Child Report\n\nRows: {{ tables.t.row_count }}\n",
+        ),
+        (
+            "parent/arcform.yaml",
+            r#"name: parent
+db: build/parent.duckdb
+steps:
+  - name: run_child
+    op: run_protocol@1
+    with:
+      protocol: ../child
+"#,
+        ),
+    ]);
+
+    // Running child directly fails on `no_negatives`, and `arc report check` reports the
+    // check's name, row count, and risk (not just the enclosing block name).
+    let (code, stdout, stderr) = run(&dir.path().join("child"));
+    assert_eq!(code, Some(2), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    let (report_code, report_stdout, report_stderr) =
+        arc_cmd(&dir.path().join("child"), &["report", "check"], &[]);
+    assert_ne!(report_code, Some(0));
+    let report_out = format!("{report_stdout}\n{report_stderr}");
+    assert!(
+        report_out.contains("no_negatives")
+            && report_out.contains("1 rows returned")
+            && report_out.contains("negative balance in child table"),
+        "expected inner check detail in report refusal, got:\n{report_out}"
+    );
+
+    // Running parent records `child_run.failed_step == "no_negatives"` (not "gate").
+    let (code, stdout, stderr) = run(&dir.path().join("parent"));
+    assert_eq!(code, Some(2), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l = log(&dir.path().join("parent"));
+    assert_eq!(
+        entry(&l, "run_child")["child_run"]["failed_step"],
+        "no_negatives",
+        "{l}"
+    );
+}
+
+#[test]
+fn two_conditional_blocks_inserting_into_hook_table_both_run_and_skip_cleanly() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+hooks:
+  on_init:
+    name: init_audit
+    sql: init_audit.sql
+steps:
+  - name: branch_a
+    only_if: "SELECT true"
+    steps:
+      - name: add_a
+        sql: add_a.sql
+  - name: branch_b
+    only_if: "SELECT true"
+    steps:
+      - name: add_b
+        sql: add_b.sql
+"#,
+        ),
+        (
+            "init_audit.sql",
+            "CREATE TABLE IF NOT EXISTS audit (tag VARCHAR);",
+        ),
+        ("add_a.sql", "INSERT INTO audit VALUES ('a');"),
+        ("add_b.sql", "INSERT INTO audit VALUES ('b');"),
+    ]);
+
+    // First run: both blocks say yes and insert into `audit` without colliding as makers.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        rows(dir.path(), "SELECT count(*) FROM audit"),
+        vec![vec!["2"]]
+    );
+
+    // Second unchanged run: neither marks the other overwritten, so both skip cleanly.
+    let (code, stdout, stderr) = run(dir.path());
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l = log(dir.path());
+    assert_eq!(entry(&l, "add_a")["status"]["state"], "skipped", "{l}");
+    assert_eq!(entry(&l, "add_b")["status"]["state"], "skipped", "{l}");
+    assert_eq!(
+        rows(dir.path(), "SELECT count(*) FROM audit"),
+        vec![vec!["2"]]
+    );
+}
+
+#[test]
+fn conditional_block_making_or_changing_outer_step_table_is_refused_at_load() {
+    let replace = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: base
+    sql: base.sql
+  - name: override_t
+    only_if: "SELECT true"
+    steps:
+      - name: replace_t
+        sql: replace_t.sql
+"#,
+        ),
+        ("base.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS id;"),
+        (
+            "replace_t.sql",
+            "CREATE OR REPLACE TABLE t AS SELECT 2 AS id;",
+        ),
+    ]);
+    let (code, _, stderr) = run(replace.path());
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("override_t") && stderr.contains("base") && stderr.contains("'t'"),
+        "expected block, outer step, and table in refusal, got:\n{stderr}"
+    );
+
+    let mutate = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: base
+    sql: base.sql
+  - name: extra
+    only_if: "SELECT true"
+    steps:
+      - name: add_extra
+        sql: add_extra.sql
+"#,
+        ),
+        ("base.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS id;"),
+        ("add_extra.sql", "INSERT INTO t VALUES (2);"),
+    ]);
+    let (code, _, stderr) = run(mutate.path());
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("extra") && stderr.contains("base") && stderr.contains("'t'"),
+        "expected block, outer step, and table in refusal, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn on_failure_hook_receives_block_name_and_exit_code_1_when_block_fails() {
+    // Unclear condition answer.
+    let unclear = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+hooks:
+  on_failure:
+    name: record_fail
+    command: "printf '%s:%s' \"$ARC_FAILED_STEP\" \"$ARC_EXIT_CODE\" > build/hook.txt"
+steps:
+  - name: if_prices
+    only_if: "SELECT true WHERE false"
+    steps:
+      - name: make_t
+        sql: make_t.sql
+"#,
+        ),
+        ("make_t.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS id;"),
+    ]);
+    let (code, _, stderr) = run(unclear.path());
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(unclear.path().join("build/hook.txt")).unwrap(),
+        "if_prices:1"
+    );
+
+    // Two conditional blocks both saying yes for the same table.
+    let both_yes = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+hooks:
+  on_failure:
+    name: record_fail
+    command: "printf '%s:%s' \"$ARC_FAILED_STEP\" \"$ARC_EXIT_CODE\" > build/hook.txt"
+steps:
+  - name: from_api
+    only_if: "SELECT true"
+    steps:
+      - name: api_t
+        sql: api_t.sql
+  - name: from_file
+    only_if: "SELECT true"
+    steps:
+      - name: file_t
+        sql: file_t.sql
+"#,
+        ),
+        ("api_t.sql", "CREATE OR REPLACE TABLE t AS SELECT 1 AS id;"),
+        ("file_t.sql", "CREATE OR REPLACE TABLE t AS SELECT 2 AS id;"),
+    ]);
+    let (code, _, stderr) = run(both_yes.path());
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(both_yes.path().join("build/hook.txt")).unwrap(),
+        "from_file:1"
+    );
+}

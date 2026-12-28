@@ -484,7 +484,7 @@ const CONDITION_ANSWER: &str = "SELECT\n  \
 
 /// Run the `only_if` condition of `block`, whose one query is `query`, and return its
 /// boolean answer. An answer other than one row of one non-null BOOLEAN fails the block
-/// with [`Error::ManifestValidation`] (exit 1), never taken as yes or no.
+/// with [`Error::BlockFailed`] (exit 1), never taken as yes or no.
 pub(crate) fn run_condition(
     block: &Step,
     query: &CheckQuery,
@@ -504,10 +504,13 @@ pub(crate) fn run_condition(
 /// the block and what the query gave.
 fn condition_value(block: &Step, answer: MeasureAnswer) -> Result<bool> {
     let refuse = |why: String| {
-        Err(Error::ManifestValidation(format!(
-            "block '{}': only_if must answer yes or no in one row; {why}",
-            block.name
-        )))
+        Err(Error::BlockFailed {
+            step: block.name.clone(),
+            reason: format!(
+                "block '{}': only_if must answer yes or no in one row; {why}",
+                block.name
+            ),
+        })
     };
     if answer.rows_returned == 0 {
         return refuse("it gave no row".to_string());

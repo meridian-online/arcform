@@ -1995,6 +1995,10 @@ impl SecretScrubber {
                 code,
                 stderr: self.scrub(&stderr),
             },
+            Error::BlockFailed { step, reason } => Error::BlockFailed {
+                step,
+                reason: self.scrub(&reason),
+            },
             Error::SourceAnswered {
                 step,
                 answer,

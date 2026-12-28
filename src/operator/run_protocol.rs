@@ -1115,11 +1115,7 @@ fn build_child_run_info(
     child_contract: &Contract,
 ) -> ChildRunInfo {
     let flagged_checks = contract::extract_flagged_checks(child_contract);
-    let failed_step = child_contract
-        .steps
-        .iter()
-        .find(|s| s.status.state == "failed")
-        .map(|s| s.name.clone());
+    let failed_step = child_contract.failed_step().map(|s| s.name.clone());
     ChildRunInfo {
         protocol: protocol.to_string(),
         protocol_name: protocol_name.to_string(),

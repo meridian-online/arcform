@@ -88,6 +88,18 @@ pub struct Contract {
     pub outputs: Vec<OutputEntry>,
 }
 
+impl Contract {
+    /// The failed step entry that actually ran: prefer a failed non-block step, falling
+    /// back to a failed block only when no non-block step failed (for example when its
+    /// condition failed or two blocks both said yes).
+    pub(crate) fn failed_step(&self) -> Option<&StepEntry> {
+        self.steps
+            .iter()
+            .find(|s| s.status.state == "failed" && s.kind != StepKind::Block)
+            .or_else(|| self.steps.iter().find(|s| s.status.state == "failed"))
+    }
+}
+
 /// A declared output: a file, or a directory with every file under it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputEntry {

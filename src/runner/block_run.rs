@@ -433,14 +433,16 @@ pub(super) fn run_block(
 
     // Two blocks with conditions may make the same table or file, and if both say yes in
     // one run, the second fails before its steps start, naming both blocks and what they
-    // share.
+    // share. Only created assets (`creates`, which includes tables created, `COPY ... TO`
+    // files, and declared/operator outputs) count as makers; in-place mutations (`changes`)
+    // are not makers.
     let mut block_assets: BTreeMap<String, String> = BTreeMap::new();
     for inner in block.steps.as_deref().unwrap_or_default() {
         if let Some(sa) = run.asset_graph.steps.get(&inner.name) {
-            for produced in &sa.produces {
+            for created in &sa.creates {
                 block_assets
-                    .entry(produced.clone())
-                    .or_insert_with(|| sa.as_written(produced).to_string());
+                    .entry(created.clone())
+                    .or_insert_with(|| sa.as_written(created).to_string());
             }
         }
     }
@@ -449,11 +451,14 @@ pub(super) fn run_block(
             .iter()
             .find(|(key, _)| earlier_assets.contains(*key))
         {
-            let err = Error::ManifestValidation(format!(
-                "blocks '{earlier_block}' and '{}' both said yes, and both make '{shared}': \
-                 make their conditions opposites",
-                block.name
-            ));
+            let err = Error::BlockFailed {
+                step: block.name.clone(),
+                reason: format!(
+                    "blocks '{earlier_block}' and '{}' both said yes, and both make '{shared}': \
+                     make their conditions opposites",
+                    block.name
+                ),
+            };
             let elapsed = block_start.elapsed();
             println!(
                 "{}",

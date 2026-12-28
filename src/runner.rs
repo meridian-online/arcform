@@ -2164,6 +2164,7 @@ pub(crate) fn run_with_request(
     )?;
     crate::check::refuse_publish_before_error_check(&manifest, &base_asset_graph)?;
     crate::check::refuse_conditional_check_reads_outer(&manifest, &base_asset_graph)?;
+    crate::block::refuse_conditional_outer_asset_writes(&manifest, &base_asset_graph)?;
     crate::block::refuse_publishing_sql(&manifest, &base_asset_graph)?;
     base_asset_graph.validate_no_input_writes(&manifest, dir, None)?;
 
@@ -2373,6 +2374,7 @@ pub(crate) fn run_with_request(
     // and step-order invariants identically to direct SQL reads.
     crate::check::refuse_publish_before_error_check(&manifest, &asset_graph).map_err(refuse)?;
     crate::check::refuse_conditional_check_reads_outer(&manifest, &asset_graph).map_err(refuse)?;
+    crate::block::refuse_conditional_outer_asset_writes(&manifest, &asset_graph).map_err(refuse)?;
     asset_graph.validate_no_case_collisions().map_err(refuse)?;
     asset_graph.validate_order(&step_order).map_err(refuse)?;
 
@@ -3060,7 +3062,7 @@ fn inject_failure_env(env: &mut HashMap<String, String>, err: &Error) {
             env.insert("ARC_FAILED_STEP".to_string(), step.clone());
             env.insert("ARC_EXIT_CODE".to_string(), code.to_string());
         }
-        Error::SourceAnswered { step, .. } => {
+        Error::SourceAnswered { step, .. } | Error::BlockFailed { step, .. } => {
             env.insert("ARC_FAILED_STEP".to_string(), step.clone());
             env.insert("ARC_EXIT_CODE".to_string(), "1".to_string());
         }
