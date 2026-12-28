@@ -418,6 +418,40 @@ pub(super) fn public_record(
                     }
                 }
             }
+            if let Some(block_info) = step.get_mut("block_info").and_then(|b| b.as_object_mut()) {
+                if !check_samples {
+                    block_info.remove("items");
+                } else if let Some(items) =
+                    block_info.get_mut("items").and_then(|i| i.as_array_mut())
+                {
+                    for item in items {
+                        if let Some(item) = item.as_object_mut() {
+                            item.remove("values");
+                            item.remove("message");
+                            if let Some(item_steps) =
+                                item.get_mut("steps").and_then(|s| s.as_array_mut())
+                            {
+                                for item_step in item_steps {
+                                    if let Some(check) =
+                                        item_step.get_mut("check").and_then(|c| c.as_object_mut())
+                                    {
+                                        scrub_check(check);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(tries) = block_info.get_mut("tries").and_then(|t| t.as_array_mut()) {
+                    for try_entry in tries {
+                        if let Some(check) =
+                            try_entry.get_mut("check").and_then(|c| c.as_object_mut())
+                        {
+                            scrub_check(check);
+                        }
+                    }
+                }
+            }
         }
     }
     let secrets: Vec<&str> = secrets

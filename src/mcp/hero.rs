@@ -2,7 +2,8 @@
 //! FineType proxy.
 //!
 //! - `protocol_run` runs a Protocol and returns its live **Protocol+Run contract**
-//!   (`contract_version` `b5/1`): the run's protocol, engine, params, assets and
+//!   (`contract_version` `b5/1`, or `b6/1` when the Protocol holds a block or a wait): the
+//!   run's protocol, engine, params, assets and
 //!   per-step outcome (a check's findings among them), the same JSON `arc run` writes under
 //!   `build/.arcform/runs/`.
 //!   A file beside `arcform.yaml` that may be a copy a synced drive set aside is named

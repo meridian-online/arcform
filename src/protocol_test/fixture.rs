@@ -136,6 +136,7 @@ fn rewrite(
         step: None,
         file: format!("{WORK_DIR}/break.sql"),
         path: sql_path.clone(),
+        inline: None,
     };
     let installs = match check_extension_installs(std::slice::from_ref(&source), None, engine) {
         Ok(installs) => installs,

@@ -434,8 +434,16 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
     if !graph.passthrough_refusals.is_empty() {
         return Err(Error::SqlReader(graph.passthrough_refusals.join("\n")));
     }
-    crate::check::refuse_check_shapes_with_sql(&manifest, dir, &graph, Some(&built.sql_steps))?;
+    crate::check::refuse_check_shapes_with_sql(
+        &manifest,
+        dir,
+        &graph,
+        Some(&built.sql_steps),
+        Some(&built.condition_sqls),
+    )?;
     crate::check::refuse_publish_before_error_check(&manifest, &graph)?;
+    crate::check::refuse_conditional_check_reads_outer(&manifest, dir, &graph)?;
+    crate::block::refuse_conditional_outer_asset_writes(&manifest, &graph)?;
     crate::block::refuse_publishing_sql(&manifest, &graph)?;
     graph.validate_no_input_writes(&manifest, dir, options.duckdb.as_deref())?;
     graph.validate_no_case_collisions()?;

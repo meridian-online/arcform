@@ -1052,6 +1052,7 @@ fn sources(dir: &Path, files: &[(&str, &str)]) -> Vec<ProtocolSql> {
                 step: None,
                 path: dir.join(&file),
                 file,
+                inline: None,
             }
         })
         .collect()
@@ -1180,6 +1181,7 @@ fn check_passes_core_installs_and_a_missing_file_without_a_word() {
         step: Some("later".into()),
         file: "later.sql".into(),
         path: dir.path().join("later.sql"),
+        inline: None,
     });
     assert_eq!(
         check_extension_installs(&sql, Some(&v("2.0.2")))
@@ -1457,12 +1459,14 @@ fn loaded_extensions_records_unreported_steps_once_in_order() {
         step: Some("a".into()),
         file: "models/a.sql".into(),
         path: PathBuf::from("models/a.sql"),
+        inline: None,
     };
     let hook = ProtocolSql {
         place: "hook on_exit 'bye'".into(),
         step: None,
         file: "models/bye.sql".into(),
         path: PathBuf::from("models/bye.sql"),
+        inline: None,
     };
     loaded.record(&step_a, Some(Vec::new()));
     assert!(loaded.unreported().is_empty());
@@ -2114,6 +2118,7 @@ fn skips_core_installs_of_statically_linked_extensions_and_preserves_lines() {
             step: Some(format!("s{i}")),
             file: file.clone(),
             path: path.clone(),
+            inline: None,
         };
         let mut recheck = ExtensionRecheck::default();
         let (warnings, prepared) = recheck.check_and_prepare(&engine, &source).unwrap();
@@ -2192,6 +2197,7 @@ fn does_not_skip_force_other_repo_version_non_builtin_or_runtime_installs() {
             step: Some(format!("k{i}")),
             file,
             path: path.clone(),
+            inline: None,
         };
         let mut recheck = ExtensionRecheck::default();
         let (_, prepared) = recheck.check_and_prepare(&engine, &source).unwrap();
@@ -3015,6 +3021,7 @@ fn real_duckdb_install_and_load_guard_and_static_skip() {
         step: Some("s".into()),
         file: "models/s.sql".into(),
         path: PathBuf::from("models/s.sql"),
+        inline: None,
     };
 
     for (label, sql, needle) in [

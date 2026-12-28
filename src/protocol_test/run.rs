@@ -10,7 +10,8 @@ use indexmap::IndexMap;
 use serde_yaml::Value;
 
 use crate::asset::AssetGraph;
-use crate::check::{ERROR_FILE_ENV, MEASURE_HISTORY_ENV};
+use crate::asset_kind::AssetKind;
+use crate::check::{BLOCK_ASSETS_FILE_ENV, ERROR_FILE_ENV, MEASURE_HISTORY_ENV};
 use crate::contract::{CheckSection, Contract};
 use crate::engine::Engine;
 use crate::manifest::{MANIFEST_FILENAME, Manifest};
@@ -44,6 +45,10 @@ const CHECK_STEP_PREFIX: &str = "arc-test-check-";
 
 /// Where in the copy the child `arc run` writes its error, through [`ERROR_FILE_ENV`].
 const ERROR_FILE: &str = ".arc-test/error.txt";
+
+/// Where in the copy the placed conditional-block assets map is written for
+/// [`BLOCK_ASSETS_FILE_ENV`].
+const BLOCK_ASSETS_FILE: &str = ".arc-test/block-assets.json";
 
 /// The folder in the copy that holds the test's inline checks as files.
 const CHECKS_DIR: &str = ".arc-test/checks";
@@ -98,12 +103,20 @@ fn judge(
         if let Some((n, check)) = &run.failed_check {
             return Err(check_failure(test, *n, check));
         }
-        return match &run.failure {
-            Some(message) => Err(format!(
+        if let Some(message) = &run.failure {
+            return Err(format!(
                 "expected the run to succeed; it failed with: {message}"
-            )),
-            None => Ok(()),
-        };
+            ));
+        }
+        if let Some((n, reason)) = &run.skipped_check {
+            let query = test
+                .checks
+                .get(n - 1)
+                .map(|q| q.split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
+            return Err(format!("check {n} did not run ({reason}): {query}"));
+        }
+        return Ok(());
     };
     let text = &expect.fails_with;
     match &run.failure {
@@ -157,6 +170,9 @@ struct ChildOutcome {
     failure: Option<String>,
     /// The first of the test's own checks that returned rows, with its number.
     failed_check: Option<(usize, CheckSection)>,
+    /// The first of the test's own inline checks that was skipped instead of running,
+    /// with its number and reason (naming the block whose condition said no when present).
+    skipped_check: Option<(usize, String)>,
 }
 
 /// Make a fresh copy of the Protocol, set it up for `test` as `plan` says, run it, and
@@ -179,6 +195,7 @@ fn run_in_copy(
         |copy, failure| ChildOutcome {
             failure,
             failed_check: failed_test_check(copy),
+            skipped_check: skipped_test_check(copy),
         },
     )
 }
@@ -219,8 +236,59 @@ fn in_copy<T>(
         place(copy.path(), placement, &dir, engine, round_trip)?;
     }
     prepare(copy.path())?;
+    let block_assets_file = if plan.placed_block_assets.is_empty() {
+        None
+    } else {
+        let file = copy.path().join(BLOCK_ASSETS_FILE);
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("could not write {BLOCK_ASSETS_FILE}: {e}"))?;
+        }
+        let encoded: std::collections::BTreeMap<&str, serde_json::Value> = plan
+            .placed_block_assets
+            .iter()
+            .map(|(block, entry)| {
+                let creates: Vec<(&str, &str)> = entry
+                    .creates
+                    .iter()
+                    .map(|(name, kind)| {
+                        let kind_str = match kind {
+                            AssetKind::File => "file",
+                            AssetKind::Directory => "directory",
+                            AssetKind::Pattern => "pattern",
+                            AssetKind::Table => "table",
+                            AssetKind::Remote => "remote",
+                        };
+                        (name.as_str(), kind_str)
+                    })
+                    .collect();
+                (
+                    block.as_str(),
+                    serde_json::json!({
+                        "creates": creates,
+                        "through_creates": &entry.through_creates,
+                    }),
+                )
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "blocks": encoded,
+            "drive_skips": plan.placed_assets_drive_skips,
+        });
+        let json = serde_json::to_string(&payload)
+            .map_err(|e| format!("could not encode {BLOCK_ASSETS_FILE}: {e}"))?;
+        std::fs::write(&file, json)
+            .map_err(|e| format!("could not write {BLOCK_ASSETS_FILE}: {e}"))?;
+        Some(file)
+    };
     let history = test.measure_history.as_ref().map(|h| dir.join(h));
-    let failure = run_child(copy.path(), &dir, test, history.as_deref())?;
+    let failure = run_child(
+        copy.path(),
+        &dir,
+        test,
+        history.as_deref(),
+        block_assets_file.as_deref(),
+    )?;
     Ok(read(copy.path(), failure))
 }
 
@@ -542,11 +610,23 @@ fn rewrite_manifest(
     let Some(steps) = map.get_mut("steps").and_then(Value::as_sequence_mut) else {
         return Err(cannot("it has no list of steps".into()));
     };
-    // A removed step goes wherever it is written, and a block left with no step goes too.
+    // A removed step goes wherever it is written, and a block left with no step goes too,
+    // except a conditional (`only_if:`) block whose steps were replaced by fixtures: keep
+    // it with a no-op placeholder step so its `only_if:` still runs in place, driving
+    // `upstream_skipped` on a `false` answer and `yes_blocks` collision checks on `true`.
     let removed = |step: &Value| {
         let name = step.get("name").and_then(Value::as_str);
         name.is_some_and(|name| plan.removed_steps.iter().any(|r| r == name))
     };
+    let mut existing_names: std::collections::HashSet<String> = steps
+        .iter()
+        .flat_map(|entry| {
+            let inner = entry.get("steps").and_then(Value::as_sequence);
+            std::iter::once(entry).chain(inner.into_iter().flatten())
+        })
+        .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let mut placeholder_seq = 0usize;
     let emptied = |entry: &Value| {
         entry
             .get("steps")
@@ -554,8 +634,30 @@ fn rewrite_manifest(
             .is_some_and(|inner| inner.is_empty())
     };
     for entry in steps.iter_mut() {
+        let block_name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let retain_placed_cond = entry.get("only_if").is_some()
+            && entry.get("for_each").is_none()
+            && block_name
+                .as_deref()
+                .is_some_and(|name| plan.placed_block_assets.contains_key(name));
         if let Some(inner) = entry.get_mut("steps").and_then(Value::as_sequence_mut) {
             inner.retain(|step| !removed(step));
+            if inner.is_empty() && retain_placed_cond {
+                let placeholder_name = loop {
+                    placeholder_seq += 1;
+                    let candidate = format!("arc-test-placed-{placeholder_seq}");
+                    if existing_names.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                };
+                let mut placeholder = serde_yaml::Mapping::new();
+                placeholder.insert("name".into(), placeholder_name.into());
+                placeholder.insert("command".into(), "true".into());
+                inner.push(Value::Mapping(placeholder));
+            }
         }
     }
     steps.retain(|entry| !removed(entry) && !emptied(entry));
@@ -672,6 +774,7 @@ fn build_child_command(
     protocol_dir: &Path,
     test: &ProtocolTest,
     history: Option<&Path>,
+    block_assets: Option<&Path>,
     error_file: &Path,
 ) -> std::process::Command {
     use std::process::{Command, Stdio};
@@ -696,11 +799,15 @@ fn build_child_command(
         .env_remove(PUBLISH_ENV)
         .env_remove(crate::manifest::TARGET_ENV)
         .env_remove(MEASURE_HISTORY_ENV)
+        .env_remove(BLOCK_ASSETS_FILE_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     if let Some(history) = history {
         command.env(MEASURE_HISTORY_ENV, history);
+    }
+    if let Some(block_assets) = block_assets {
+        command.env(BLOCK_ASSETS_FILE_ENV, block_assets);
     }
     command
 }
@@ -713,6 +820,7 @@ fn run_child(
     protocol_dir: &Path,
     test: &ProtocolTest,
     history: Option<&Path>,
+    block_assets: Option<&Path>,
 ) -> std::result::Result<Option<String>, String> {
     use std::io::Read;
 
@@ -723,8 +831,15 @@ fn run_child(
     }
     let _ = std::fs::remove_file(&error_file);
     let executable = crate::shell::arc_executable();
-    let mut command =
-        build_child_command(&executable, copy, protocol_dir, test, history, &error_file);
+    let mut command = build_child_command(
+        &executable,
+        copy,
+        protocol_dir,
+        test,
+        history,
+        block_assets,
+        &error_file,
+    );
     let mut child = command.spawn().map_err(cannot)?;
 
     // A process the run left behind, such as a step's `sleep 30 &`, inherits the pipe and
@@ -813,6 +928,47 @@ fn failed_test_check(copy: &Path) -> Option<(usize, CheckSection)> {
         let n = step.name.strip_prefix(CHECK_STEP_PREFIX)?.parse().ok()?;
         let check = step.check?;
         (!check.success && check.error.is_none() && check.rows_returned > 0).then_some((n, check))
+    })
+}
+
+/// The first of the test's own inline checks the copy's run log shows skipped instead of
+/// running, with its number and a reason naming the skipped conditional block(s).
+fn skipped_test_check(copy: &Path) -> Option<(usize, String)> {
+    let path = crate::contract::newest_contract(&crate::contract::runs_dir(copy))?;
+    let record: Contract = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let skipped_blocks: Vec<String> = record
+        .steps
+        .iter()
+        .filter(|s| {
+            s.kind == crate::contract::StepKind::Block
+                && s.status.skip_reason == Some(crate::state::SkipReason::ConditionNo)
+        })
+        .map(|s| format!("'{}'", s.name))
+        .collect();
+    record.steps.iter().find_map(|step| {
+        let n = step.name.strip_prefix(CHECK_STEP_PREFIX)?.parse().ok()?;
+        if step.status.state != "skipped"
+            || !matches!(
+                step.status.skip_reason,
+                Some(
+                    crate::state::SkipReason::ConditionNo
+                        | crate::state::SkipReason::UpstreamSkipped
+                )
+            )
+        {
+            return None;
+        }
+        let why = match skipped_blocks.as_slice() {
+            [one] => format!("skipped because block {one} answered no"),
+            many if !many.is_empty() => {
+                format!("skipped because blocks {} answered no", many.join(", "))
+            }
+            _ => match step.status.skip_reason {
+                Some(reason) => format!("skipped ({})", reason.as_str()),
+                None => "skipped".to_string(),
+            },
+        };
+        Some((n, why))
     })
 }
 
@@ -917,6 +1073,8 @@ LINE 1: SELECT error('x')\n         ^\n";
             writes: Vec::new(),
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
+            placed_block_assets: Default::default(),
+            placed_assets_drive_skips: false,
         };
         let test = ProtocolTest {
             name: "n".into(),
@@ -971,6 +1129,8 @@ LINE 1: SELECT error('x')\n         ^\n";
             writes: Vec::new(),
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
+            placed_block_assets: Default::default(),
+            placed_assets_drive_skips: false,
         };
         let test = ProtocolTest {
             name: "n".into(),
@@ -1011,6 +1171,8 @@ LINE 1: SELECT error('x')\n         ^\n";
             writes: Vec::new(),
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
+            placed_block_assets: Default::default(),
+            placed_assets_drive_skips: false,
         };
         rewrite_manifest(dir.path(), &test, &plan).unwrap();
         let manifest = Manifest::load(dir.path()).unwrap();
@@ -1052,6 +1214,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             &copy,
             &protocol_dir,
             &test,
+            None,
             None,
             &error_file,
         );
@@ -1136,6 +1299,8 @@ LINE 1: SELECT error('x')\n         ^\n";
             writes: Vec::new(),
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
+            placed_block_assets: Default::default(),
+            placed_assets_drive_skips: false,
         };
         rewrite_manifest(dir.path(), &plain_test(vec!["SELECT 1".into()]), &plan).unwrap();
         assert_eq!(
@@ -1176,6 +1341,8 @@ LINE 1: SELECT error('x')\n         ^\n";
             writes: Vec::new(),
             removed_connections: vec!["app_db".into()],
             engine_to_duckdb: true,
+            placed_block_assets: Default::default(),
+            placed_assets_drive_skips: false,
         };
         rewrite_manifest(dir.path(), &plain_test(Vec::new()), &plan).unwrap();
         assert_eq!(
@@ -1244,6 +1411,8 @@ LINE 1: SELECT error('x')\n         ^\n";
             writes: Vec::new(),
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
+            placed_block_assets: Default::default(),
+            placed_assets_drive_skips: false,
         };
         let err = rewrite_manifest(dir.path(), &plain_test(Vec::new()), &plan).unwrap_err();
         assert_eq!(
@@ -1278,6 +1447,8 @@ LINE 1: SELECT error('x')\n         ^\n";
             writes: Vec::new(),
             removed_connections: Vec::new(),
             engine_to_duckdb: false,
+            placed_block_assets: Default::default(),
+            placed_assets_drive_skips: false,
         };
         let err = rewrite_manifest(dir.path(), &plain_test(Vec::new()), &plan).unwrap_err();
         assert!(err.contains("could not be rewritten"), "{err}");

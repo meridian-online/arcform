@@ -1926,6 +1926,35 @@ impl SecretScrubber {
                     self.scrub_check_section(check);
                 }
             }
+            if let Some(ref mut block_info) = step.block_info {
+                if let Some(ref mut condition) = block_info.condition {
+                    condition.sql_text = self.scrub(&condition.sql_text);
+                }
+                if let Some(ref mut list) = block_info.list {
+                    list.source = self.scrub(&list.source);
+                    list.key = self.scrub(&list.key);
+                }
+                for item in &mut block_info.items {
+                    item.key = self.scrub(&item.key);
+                    for val in item.values.values_mut() {
+                        self.scrub_json_values(val);
+                    }
+                    if let Some(ref mut msg) = item.message {
+                        *msg = self.scrub(msg);
+                    }
+                    for item_step in &mut item.steps {
+                        if let Some(ref mut check) = item_step.check {
+                            self.scrub_check_section(check);
+                        }
+                    }
+                }
+                for try_entry in &mut block_info.tries {
+                    if let Some(ref mut item) = try_entry.item {
+                        *item = self.scrub(item);
+                    }
+                    self.scrub_check_section(&mut try_entry.check);
+                }
+            }
         }
     }
 
@@ -1965,6 +1994,10 @@ impl SecretScrubber {
                 step,
                 code,
                 stderr: self.scrub(&stderr),
+            },
+            Error::BlockFailed { step, reason } => Error::BlockFailed {
+                step,
+                reason: self.scrub(&reason),
             },
             Error::SourceAnswered {
                 step,

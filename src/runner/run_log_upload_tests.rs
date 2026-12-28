@@ -675,6 +675,221 @@ fn public_record_scrubs_child_flagged_checks_and_forwarded_secrets() {
     assert!(home_err.contains("home directory"), "{home_err}");
 }
 
+#[test]
+fn nothing_in_a_block_escapes_scrubbing() {
+    use crate::contract::{
+        BLOCK_CONTRACT_VERSION, BlockInfo, CheckSection, ChecksSummary, ConditionInfo, Contract,
+        EngineInfo, IoInfo, ItemCounts, ItemEntry, ItemStep, ListInfo, Narrative, ProtocolInfo,
+        RunInfo, StatusInfo, StepEntry, StepKind, TryEntry,
+    };
+    use crate::secrets::SecretScrubber;
+
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "block-secret-value-98765";
+    let scrubber = SecretScrubber::new(vec![secret.to_string()]);
+
+    let make_check = |name: &str| CheckSection {
+        name: name.to_string(),
+        risk: format!("risk naming {secret}"),
+        severity: "error".to_string(),
+        success: false,
+        rows_returned: 1,
+        sample: vec![vec![Some(format!("sample-{secret}"))]],
+        sample_columns: vec!["col".to_string()],
+        error: Some(format!("duckdb error naming {secret}")),
+    };
+
+    let mut values = serde_json::Map::new();
+    values.insert(
+        "ticker".to_string(),
+        serde_json::json!(format!("val-{secret}")),
+    );
+    values.insert(
+        "nested".to_string(),
+        serde_json::json!({"note": format!("inner-{secret}")}),
+    );
+
+    let contract = Contract {
+        contract_version: BLOCK_CONTRACT_VERSION.to_string(),
+        run: RunInfo {
+            run_id: "20261228-010203-block".to_string(),
+            attempt_id: "20261228-010203-block".to_string(),
+            protocol: ProtocolInfo {
+                name: "block_proto".to_string(),
+                manifest_sha256: Some("a".repeat(64)),
+                dir: dir.path().display().to_string(),
+                possible_copies: Vec::new(),
+                git: None,
+                reference: None,
+            },
+            engine: EngineInfo {
+                arc: "0.3.0".to_string(),
+                arc_git: None,
+                duckdb: Some("v2.0.1".to_string()),
+                duckdb_cli: Some("v2.0.1".to_string()),
+                platform: Some("osx_arm64".to_string()),
+                extensions: Some(Vec::new()),
+                skipped_installs: Vec::new(),
+                extensions_unreported: Vec::new(),
+                connections: Vec::new(),
+            },
+            params: Vec::new(),
+            target: None,
+            started_at: Some("2026-12-28T01:02:03Z".to_string()),
+            finished_at: Some("2026-12-28T01:02:04Z".to_string()),
+            outcome: "success".to_string(),
+            error: None,
+            checks: ChecksSummary::default(),
+            notify: None,
+        },
+        assets: Vec::new(),
+        steps: vec![StepEntry {
+            name: "company_files".to_string(),
+            kind: StepKind::Block,
+            op_ref: None,
+            resolved_with: None,
+            sql: None,
+            status: StatusInfo {
+                state: "success".to_string(),
+                skip_reason: None,
+                error: None,
+            },
+            attempts: 1,
+            start_sec: Some(0.0),
+            duration_sec: Some(0.1),
+            retry: None,
+            timeout_sec: None,
+            io: IoInfo::default(),
+            ingress_meta: None,
+            report: None,
+            narrative: Narrative::default(),
+            check: None,
+            measure: None,
+            packs: Vec::new(),
+            child_run: None,
+            connection: None,
+            block: None,
+            block_info: Some(BlockInfo {
+                condition: Some(ConditionInfo {
+                    sql_text: format!("SELECT '{secret}' = '{secret}'"),
+                    answer: Some(true),
+                }),
+                list: Some(ListInfo {
+                    source: format!("table:{secret}"),
+                    key: format!("key_{secret}"),
+                    items: 1,
+                }),
+                counts: Some(ItemCounts {
+                    done: 1,
+                    not_found: 0,
+                    failed: 0,
+                    not_run: 0,
+                }),
+                items: vec![ItemEntry {
+                    key: format!("ACME-{secret}"),
+                    values,
+                    outcome: "done".to_string(),
+                    message: Some(format!("message carrying {secret}")),
+                    steps: vec![ItemStep {
+                        step: "item_check".to_string(),
+                        state: "failed".to_string(),
+                        attempts: 1,
+                        start_sec: Some(0.01),
+                        duration_sec: Some(0.02),
+                        check: Some(make_check("item_check")),
+                    }],
+                }],
+                tries: vec![TryEntry {
+                    number: 1,
+                    item: Some(format!("ACME-{secret}")),
+                    check: make_check("retry_check"),
+                }],
+            }),
+        }],
+        outputs: Vec::new(),
+    };
+
+    // 1. Local scrub_contract removes the secret from every field of BlockInfo.
+    let mut local = contract.clone();
+    scrubber.scrub_contract(&mut local);
+    let local_json = serde_json::to_string_pretty(&local).unwrap();
+    assert!(
+        !local_json.contains(secret),
+        "secret escaped scrub_contract:\n{local_json}"
+    );
+    let _: Contract = serde_json::from_str(&local_json).expect("scrubbed Contract deserialises");
+
+    // 2. public_record with check_samples=true hashes condition.sql_text, keeps item key
+    //    and outcome, drops item values and message, and scrubs item & try checks.
+    let pub_samples = public_record(
+        local_json.as_bytes(),
+        dir.path(),
+        &[secret.to_string()],
+        true,
+    )
+    .unwrap();
+    let pub_samples_text = String::from_utf8(pub_samples).unwrap();
+    assert!(!pub_samples_text.contains(secret), "{pub_samples_text}");
+    let v: serde_json::Value = serde_json::from_str(&pub_samples_text).unwrap();
+    let bi = &v["steps"][0]["block_info"];
+    assert!(
+        bi["condition"]["sql_text"]["sha256"].is_string(),
+        "condition.sql_text must be hashed in public_record: {bi}"
+    );
+    assert_eq!(bi["items"].as_array().unwrap().len(), 1);
+    let item = &bi["items"][0];
+    assert!(item["key"].is_string());
+    assert_eq!(item["outcome"], "done");
+    assert!(
+        item.get("values").is_none(),
+        "published log drops item values"
+    );
+    assert!(
+        item.get("message").is_none(),
+        "published log drops item message"
+    );
+    assert_eq!(
+        item["steps"][0]["check"]["error"],
+        "the check's query did not run; the local run log holds DuckDB's message"
+    );
+    assert_eq!(
+        bi["tries"][0]["check"]["error"],
+        "the check's query did not run; the local run log holds DuckDB's message"
+    );
+
+    // 3. public_record with check_samples=false drops items completely (keeping counts) and
+    //    empties try check samples.
+    let pub_no_samples = public_record(
+        local_json.as_bytes(),
+        dir.path(),
+        &[secret.to_string()],
+        false,
+    )
+    .unwrap();
+    let pub_no_samples_text = String::from_utf8(pub_no_samples).unwrap();
+    assert!(
+        !pub_no_samples_text.contains(secret),
+        "{pub_no_samples_text}"
+    );
+    let v2: serde_json::Value = serde_json::from_str(&pub_no_samples_text).unwrap();
+    let bi2 = &v2["steps"][0]["block_info"];
+    assert!(
+        bi2.get("items").is_none(),
+        "published log drops items when check_samples=false: {bi2}"
+    );
+    assert_eq!(bi2["counts"]["done"], 1);
+    assert_eq!(bi2["tries"][0]["check"]["sample"], serde_json::json!([]));
+
+    // 4. Unscrubbed secret in raw JSON (before scrub_contract): public_record strips item
+    //    values and message, hashes condition.sql_text, and refuses a secret surviving in
+    //    item.key.
+    let raw_json = serde_json::to_string(&contract).unwrap();
+    let err =
+        public_record(raw_json.as_bytes(), dir.path(), &[secret.to_string()], true).unwrap_err();
+    assert!(err.contains("credential"), "{err}");
+    assert!(!err.contains(secret), "{err}");
+}
+
 // ---- One outcome in every record of a run whose upload fails ----
 
 /// A directory store that can lose the reply to its first write, or refuse every

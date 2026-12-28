@@ -1115,11 +1115,7 @@ fn build_child_run_info(
     child_contract: &Contract,
 ) -> ChildRunInfo {
     let flagged_checks = contract::extract_flagged_checks(child_contract);
-    let failed_step = child_contract
-        .steps
-        .iter()
-        .find(|s| s.status.state == "failed")
-        .map(|s| s.name.clone());
+    let failed_step = child_contract.failed_step().map(|s| s.name.clone());
     ChildRunInfo {
         protocol: protocol.to_string(),
         protocol_name: protocol_name.to_string(),
@@ -1435,6 +1431,23 @@ fn hand_back_requested_outputs(
                 retryable: false,
             });
         };
+        if entry.not_made {
+            let block = skipped_output_block(child_contract, &norm);
+            let why = match block {
+                Some(name) => format!("block '{name}' was skipped by its condition"),
+                None => "its block was skipped by its condition".to_string(),
+            };
+            return Err(Error::ChildRunFailed {
+                step: ctx.step_name.to_string(),
+                code: 2,
+                message: format!(
+                    "child protocol '{child_protocol_name}' did not make requested output '{child_out}': {why} (log: {})",
+                    info.log_path
+                ),
+                child_run: Some(Box::new(info.clone())),
+                retryable: false,
+            });
+        }
         let is_dir = entry.kind == "directory";
         let parent_is_dir = parent_dest.ends_with('/');
         if is_dir != parent_is_dir {
@@ -1455,14 +1468,197 @@ fn hand_back_requested_outputs(
         let dst = ctx.dir.join(parent_dest.trim_end_matches('/'));
         canonicalize_inside(canon_work_dir, &src)?;
         canonicalize_inside(ctx.dir, &dst)?;
-        planned.push((src, dst, is_dir));
+        planned.push((src, dst, is_dir, entry.path.clone(), entry.files.clone()));
     }
 
-    for (src, dst, is_dir) in planned {
-        hand_back_output_zero_copy(canon_work_dir, &src, ctx.dir, &dst, is_dir)?;
+    for (src, dst, is_dir, entry_rel, entry_files) in planned {
+        if is_dir && dir_has_unlisted_files(canon_work_dir, &src, &entry_files)? {
+            let staged = stage_listed_output_dir(canon_work_dir, &entry_rel, &entry_files)?;
+            let res = hand_back_output_zero_copy(canon_work_dir, &staged, ctx.dir, &dst, true);
+            if res.is_err() {
+                let _ = std::fs::remove_dir_all(&staged);
+            }
+            res?;
+        } else {
+            hand_back_output_zero_copy(canon_work_dir, &src, ctx.dir, &dst, is_dir)?;
+        }
     }
 
     Ok(())
+}
+
+/// Whether `src` (a directory output inside `canon_work_dir`) contains any file on disk that
+/// is not listed in `entry_files` (for example a leftover from a failed run of a skipped
+/// conditional block).
+fn dir_has_unlisted_files(
+    canon_work_dir: &Path,
+    src: &Path,
+    entry_files: &[crate::contract::OutputFile],
+) -> Result<bool> {
+    let listed: std::collections::BTreeSet<String> = entry_files
+        .iter()
+        .map(|f| normalize_declared_path(&f.path))
+        .collect();
+    fn walk(root: &Path, dir: &Path, listed: &std::collections::BTreeSet<String>) -> Result<bool> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                if walk(root, &path, listed)? {
+                    return Ok(true);
+                }
+            } else if ft.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                if !listed.contains(&normalize_declared_path(&rel)) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+    walk(canon_work_dir, src, &listed)
+}
+
+/// Stage a temporary directory inside `canon_work_dir` holding independent copies of only the
+/// files listed in `entry_files`, so handing it over via [`hand_back_output_zero_copy`]
+/// leaves out any unlisted leftover files and keeps the parent's files independent of the
+/// child's persistent workspace.
+fn stage_listed_output_dir(
+    canon_work_dir: &Path,
+    entry_rel: &str,
+    entry_files: &[crate::contract::OutputFile],
+) -> Result<PathBuf> {
+    let prefix = format!("{}/", normalize_declared_path(entry_rel));
+    let staged = {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        loop {
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = canon_work_dir.join(format!(".arc-handback-{pid}-{n}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+    };
+    let stage_result: Result<()> = (|| {
+        for file in entry_files {
+            let norm = normalize_declared_path(&file.path);
+            let Some(sub_rel) = norm.strip_prefix(&prefix) else {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: child output file '{}' is not inside '{}'",
+                    file.path, entry_rel
+                )));
+            };
+            let file_src = canon_work_dir.join(&norm);
+            let meta = std::fs::symlink_metadata(&file_src)?;
+            if !meta.is_file() {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: child output file '{}' is not a regular file",
+                    file.path
+                )));
+            }
+            canonicalize_inside(canon_work_dir, &file_src)?;
+            let file_dst = staged.join(sub_rel);
+            if let Some(parent) = file_dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(&file_src, &file_dst)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = stage_result {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(e);
+    }
+    Ok(staged)
+}
+
+/// Find the conditional block whose condition caused declared output `norm_output` (already
+/// normalised via `normalize_declared_path`) not to be made in `child_contract`.
+fn skipped_output_block(child_contract: &Contract, norm_output: &str) -> Option<String> {
+    let key = norm_output.to_lowercase();
+    let prefix = format!("{key}/");
+    let steps_by_name: BTreeMap<&str, &crate::contract::StepEntry> = child_contract
+        .steps
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+
+    let mut frontier: Vec<String> = Vec::new();
+    let mut visited: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let key_parts: Vec<&str> = key.split('/').collect();
+    for asset in &child_contract.assets {
+        let asset_key =
+            normalize_declared_path(asset.path.as_deref().unwrap_or(&asset.name)).to_lowercase();
+        let is_pattern = asset_key.contains(['*', '?', '[']);
+        if !matches!(asset.kind.as_str(), "file" | "directory") && !is_pattern {
+            continue;
+        }
+        let matches = if is_pattern {
+            let pat_parts: Vec<&str> = asset_key.split('/').collect();
+            crate::runner::pattern_matches(&pat_parts, &key_parts)
+                || crate::contract::pattern_can_match_under(&asset_key, &key)
+        } else {
+            asset_key == key
+                || asset_key.starts_with(&prefix)
+                || (asset.kind == "directory" && key.starts_with(&format!("{asset_key}/")))
+        };
+        if matches
+            && let Some(producer) = &asset.produced_by
+            && visited.insert(producer.clone())
+        {
+            frontier.push(producer.clone());
+        }
+    }
+
+    while let Some(step_name) = frontier.pop() {
+        let Some(step) = steps_by_name.get(step_name.as_str()) else {
+            continue;
+        };
+        if step.status.skip_reason == Some(crate::state::SkipReason::ConditionNo) {
+            if let Some(block) = &step.block {
+                return Some(block.clone());
+            }
+            if step.kind == crate::contract::StepKind::Block {
+                return Some(step.name.clone());
+            }
+        }
+        if step.status.skip_reason == Some(crate::state::SkipReason::UpstreamSkipped) {
+            for asset in &child_contract.assets {
+                if asset.consumed_by.iter().any(|c| c == &step_name)
+                    && let Some(producer) = &asset.produced_by
+                    && visited.insert(producer.clone())
+                {
+                    frontier.push(producer.clone());
+                }
+            }
+        }
+    }
+
+    let skipped_blocks: Vec<&str> = child_contract
+        .steps
+        .iter()
+        .filter(|s| {
+            s.kind == crate::contract::StepKind::Block
+                && s.block_info
+                    .as_ref()
+                    .and_then(|bi| bi.condition.as_ref())
+                    .is_some_and(|c| c.answer == Some(false))
+        })
+        .map(|s| s.name.as_str())
+        .collect();
+    if skipped_blocks.len() == 1 {
+        Some(skipped_blocks[0].to_string())
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -2863,6 +3059,8 @@ allow_publish: false
             packs: Vec::new(),
             connection: None,
             child_run: None,
+            block: None,
+            block_info: None,
         };
         let fail_contract = sample_contract(
             "20260101-000001-fail",
@@ -2873,6 +3071,7 @@ allow_publish: false
                 passed: 2,
                 warned: 0,
                 failed: 1,
+                not_run: 0,
             },
         );
         contract::write_contract_scrubbed(
@@ -2931,11 +3130,13 @@ allow_publish: false
                     bytes: 13,
                     sha256: "0".repeat(64),
                 }],
+                not_made: false,
             }],
             ChecksSummary {
                 passed: 2,
                 warned: 0,
                 failed: 0,
+                not_run: 0,
             },
         );
         contract::write_contract_scrubbed(
@@ -3024,6 +3225,8 @@ allow_publish: false
             packs: Vec::new(),
             connection: None,
             child_run: None,
+            block: None,
+            block_info: None,
         };
         let export_step = StepEntry {
             name: "export".to_string(),
@@ -3050,6 +3253,8 @@ allow_publish: false
             packs: Vec::new(),
             connection: None,
             child_run: None,
+            block: None,
+            block_info: None,
         };
         let fail_contract = sample_contract(
             "20260101-000010-export-fail",
@@ -3060,6 +3265,7 @@ allow_publish: false
                 passed: 0,
                 warned: 1,
                 failed: 0,
+                not_run: 0,
             },
         );
         contract::write_contract_scrubbed(
@@ -3199,11 +3405,13 @@ allow_publish: false
                     bytes: 6,
                     sha256: "0".repeat(64),
                 }],
+                not_made: false,
             }],
             ChecksSummary {
                 passed: 1,
                 warned: 0,
                 failed: 0,
+                not_run: 0,
             },
         );
         contract::write_contract_scrubbed(
@@ -3565,5 +3773,73 @@ steps:
         write_file(&conn_ok_dir.join("arcform.yaml"), conn_ok_yaml);
         let conn_ok_m = Manifest::from_yaml_str(conn_ok_yaml).unwrap();
         validate_child_containment(&conn_ok_m, &conn_ok_dir, "call_child").unwrap();
+    }
+
+    #[test]
+    fn stage_listed_output_dir_copies_listed_files_and_detects_unlisted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        write_file(&root.join("build/site/index.html"), "<h1>ok</h1>");
+        write_file(&root.join("build/site/sub/extra.txt"), "extra");
+        let listed = vec![crate::contract::OutputFile {
+            path: "build/site/index.html".to_string(),
+            bytes: 11,
+            sha256: "abc".to_string(),
+        }];
+        assert!(dir_has_unlisted_files(&root, &root.join("build/site"), &listed).unwrap());
+        let all_listed = vec![
+            listed[0].clone(),
+            crate::contract::OutputFile {
+                path: "build/site/sub/extra.txt".to_string(),
+                bytes: 5,
+                sha256: "def".to_string(),
+            },
+        ];
+        assert!(!dir_has_unlisted_files(&root, &root.join("build/site"), &all_listed).unwrap());
+
+        let staged = stage_listed_output_dir(&root, "build/site", &listed).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(staged.join("index.html")).unwrap(),
+            "<h1>ok</h1>"
+        );
+        assert!(!staged.join("sub/extra.txt").exists());
+        std::fs::remove_dir_all(&staged).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_listed_output_dir_returns_err_and_cleans_up_when_copy_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let src = root.join("build/site/index.html");
+        write_file(&src, "<h1>ok</h1>");
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let listed = vec![crate::contract::OutputFile {
+            path: "build/site/index.html".to_string(),
+            bytes: 11,
+            sha256: "abc".to_string(),
+        }];
+        let res = stage_listed_output_dir(&root, "build/site", &listed);
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(
+            res.is_err(),
+            "unreadable source file must fail stage_listed_output_dir"
+        );
+        let leftover_temp = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".arc-handback-")
+            });
+        assert!(
+            !leftover_temp,
+            "failed stage_listed_output_dir must remove its temporary directory"
+        );
     }
 }

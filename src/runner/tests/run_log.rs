@@ -1345,6 +1345,7 @@ steps:
             passed: 2,
             warned: 1,
             failed: 0,
+            not_run: 0,
         },
         flagged_checks: vec![contract::CheckSection {
             name: "warn_rows".to_string(),

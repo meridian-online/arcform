@@ -216,12 +216,6 @@ fn a_block_setting_that_isnt_built_is_refused_at_run() {
     let inner = "    steps:\n      - name: s\n        sql: s.sql\n";
     unbuilt(
         &protocol(&format!(
-            "  - name: gate\n    only_if: \"SELECT true\"\n{inner}"
-        )),
-        "block 'gate': this version of arc reads only_if but can't run it yet",
-    );
-    unbuilt(
-        &protocol(&format!(
             "  - name: again\n    retry: {{ max_attempts: 2 }}\n{inner}      - name: c\n        check: c.sql\n        risk: a wrong table\n"
         )),
         "block 'again': this version of arc reads retry but can't run it yet",

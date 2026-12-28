@@ -14,7 +14,8 @@
 //!     `run_complete` line, one a run, written after any run-log upload. Append-only; a tailing reader takes the last complete
 //!     line per step.
 //!
-//! The `contract_version` tag (`"b5/1"`) versions the JSON shape. A field the run
+//! The `contract_version` tag (`"b5/1"` for a Protocol with no block and no wait,
+//! `"b6/1"` for one holding a block or a wait) versions the JSON shape. A field the run
 //! could not know (a skipped step's timing, a file's bytes it never measured) is
 //! present and `null`, so the shape is stable. A field added later defaults on read,
 //! so a record written before it still reads; such an addition keeps the tag, which
@@ -32,10 +33,15 @@ use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
 use crate::ingress_meta::FetchMeta;
 use crate::manifest::{Manifest, Param, Step};
 
-/// The JSON contract shape version. An opaque tag — bump it when the shape changes.
+/// The JSON contract shape version for a Protocol with no block and no wait.
 /// `b5/1` added each check step's `check` section and the run's `checks` counts; a `b4/1`
 /// record reads with neither.
 pub const CONTRACT_VERSION: &str = "b5/1";
+
+/// The JSON contract shape version for a Protocol that holds a block or a wait.
+/// Kept apart from `b5/1` because released readers treat step kinds and skip reasons as
+/// closed lists.
+pub const BLOCK_CONTRACT_VERSION: &str = "b6/1";
 
 /// The commit this `arc` was built from, as `run.engine.arc_git` records it: the full commit
 /// and whether the source compiled differed from it, or `None` when the build could not tell.
@@ -83,6 +89,18 @@ pub struct Contract {
     pub outputs: Vec<OutputEntry>,
 }
 
+impl Contract {
+    /// The failed step entry that actually ran: prefer a failed non-block step, falling
+    /// back to a failed block only when no non-block step failed (for example when its
+    /// condition failed or two blocks both said yes).
+    pub(crate) fn failed_step(&self) -> Option<&StepEntry> {
+        self.steps
+            .iter()
+            .find(|s| s.status.state == "failed" && s.kind != StepKind::Block)
+            .or_else(|| self.steps.iter().find(|s| s.status.state == "failed"))
+    }
+}
+
 /// A declared output: a file, or a directory with every file under it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputEntry {
@@ -91,8 +109,13 @@ pub struct OutputEntry {
     /// `"file"` or `"directory"`.
     pub kind: String,
     /// The output's files: for a file, itself; for a directory, every file under it,
-    /// sorted by the bytes of their paths.
+    /// sorted by the bytes of their paths. Empty when `not_made` is true.
     pub files: Vec<OutputFile>,
+    /// True when every step making this output was skipped by a condition (directly or
+    /// upstream), so the output was not made in this run and is left out of uploads.
+    /// Omitted when false so a `b5/1` record is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_made: bool,
 }
 
 /// One file of a declared output.
@@ -150,13 +173,21 @@ pub struct NotifyDelivery {
     pub error: Option<String>,
 }
 
-/// How many of a run's checks passed, warned and failed. A check that failed to run counts
-/// as failed whatever its severity.
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+/// How many of a run's checks passed, warned, failed, and were skipped by a condition
+/// (`not_run`). A check that failed to run counts as failed whatever its severity.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChecksSummary {
     pub passed: u32,
     pub warned: u32,
     pub failed: u32,
+    /// Checks skipped because a block's condition said no (directly or upstream).
+    /// Omitted when zero so a `b5/1` record is unchanged.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub not_run: u32,
 }
 
 impl ChecksSummary {
@@ -460,6 +491,11 @@ pub struct AssetEntry {
     pub produced_by: Option<String>,
     /// Steps whose read-set contains this asset.
     pub consumed_by: Vec<String>,
+    /// When this asset was last made, set when every step that makes it was skipped in this
+    /// run with `condition_no` or `upstream_skipped` and an earlier run had made it.
+    /// Omitted when `None` so a `b5/1` record is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_earlier_run: Option<String>,
 }
 
 /// The step arm: how the step does its work.
@@ -471,6 +507,84 @@ pub enum StepKind {
     Command,
     Check,
     Measure,
+    Block,
+    Wait,
+}
+
+/// What a block's own entry records: its condition, its list, its item counts and outcomes,
+/// and any failed checks that triggered a retry.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<ConditionInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<ListInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<ItemCounts>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<ItemEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tries: Vec<TryEntry>,
+}
+
+/// A block's `only_if` query and what it answered (`None` if the condition did not yield a
+/// yes or no, or was not reached). `sql_text` uses the field name the published log already
+/// hashes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConditionInfo {
+    pub sql_text: String,
+    pub answer: Option<bool>,
+}
+
+/// A block's `for_each` list summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListInfo {
+    pub source: String,
+    pub key: String,
+    pub items: usize,
+}
+
+/// Counts of item outcomes across a `for_each` block.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemCounts {
+    pub done: usize,
+    pub not_found: usize,
+    pub failed: usize,
+    pub not_run: usize,
+}
+
+/// One item's outcome inside a `for_each` block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemEntry {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub values: serde_json::Map<String, serde_json::Value>,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<ItemStep>,
+}
+
+/// One step's execution within one item of a `for_each` block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemStep {
+    pub step: String,
+    pub state: String,
+    pub attempts: u32,
+    pub start_sec: Option<f64>,
+    pub duration_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckSection>,
+}
+
+/// One failed check that caused a block (or an item in a list) to try again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TryEntry {
+    pub number: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    pub check: CheckSection,
 }
 
 /// A declared step and how it fared.
@@ -529,6 +643,12 @@ pub struct StepEntry {
     /// that ran on the Protocol's own database.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
+    /// The block that holds this step, when it sits inside one. Omitted outside a block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+    /// On a block's own entry: its condition, list, counts, items and tries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_info: Option<BlockInfo>,
 }
 
 /// A resolved `op:` reference.
@@ -907,6 +1027,8 @@ pub struct StepOutcome {
     pub packs: Vec<PackUsage>,
     /// Child Protocol run summary captured from a `run_protocol` step, if any.
     pub child_run: Option<ChildRunInfo>,
+    /// On a block's own entry: its condition, list, counts, items and tries.
+    pub block_info: Option<BlockInfo>,
 }
 
 /// What a run records of the DuckDB its SQL steps ran on: [`EngineInfo`]'s `duckdb_cli`,
@@ -1015,19 +1137,27 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
             .ok()
     });
 
-    let assets = build_assets(inp.manifest, inp.dir, inp.graph, conn.as_ref());
-    // The entries a block and its steps get in the run log come with the change that runs
-    // a block.
-    // top level: no run reaches here with a block, so each entry is a step that ran.
-    let steps = inp
-        .manifest
-        .top_level_steps()
+    let assets = build_assets(
+        inp.manifest,
+        inp.dir,
+        inp.graph,
+        inp.step_outcomes,
+        conn.as_ref(),
+    );
+    let in_order = inp.manifest.in_run_order();
+    let has_block_or_wait = in_order.iter().any(|s| s.is_block() || s.wait.is_some());
+    let contract_version = if has_block_or_wait {
+        BLOCK_CONTRACT_VERSION
+    } else {
+        CONTRACT_VERSION
+    };
+    let steps = in_order
         .iter()
         .map(|s| build_step(s, inp.dir, inp.graph, inp.manifest, inp.step_outcomes))
         .collect();
 
     Contract {
-        contract_version: CONTRACT_VERSION.to_string(),
+        contract_version: contract_version.to_string(),
         run: RunInfo {
             run_id: inp.run_id.to_string(),
             attempt_id: inp.run_id.to_string(),
@@ -1073,6 +1203,15 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
                 let mut checks = ChecksSummary::count(
                     inp.step_outcomes.values().filter_map(|o| o.check.as_ref()),
                 );
+                for step in inp.manifest.leaves() {
+                    if step.is_check()
+                        && inp.step_outcomes.get(&step.name).is_some_and(|o| {
+                            o.check.is_none() && is_condition_skipped(inp.step_outcomes, &step.name)
+                        })
+                    {
+                        checks.not_run += 1;
+                    }
+                }
                 for child_run in inp
                     .step_outcomes
                     .values()
@@ -1081,6 +1220,7 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
                     checks.passed += child_run.checks.passed;
                     checks.warned += child_run.checks.warned;
                     checks.failed += child_run.checks.failed;
+                    checks.not_run += child_run.checks.not_run;
                 }
                 checks
             },
@@ -1093,17 +1233,23 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
 }
 
 /// Each declared output's files, without reading their bytes: for each path in `outputs`,
-/// its kind and its files' paths relative to `dir`, sorted by the bytes of their paths.
-/// Fails naming the first output that is missing, and anything that is neither a regular
-/// file nor a directory (a symlink, at the top, inside a directory or as a folder on the
-/// declared path, among them), since nothing but a regular file inside the Protocol is
-/// uploaded.
-pub fn list_outputs(
+/// its kind and its files' paths relative to `dir`, sorted by the bytes of their paths,
+/// leaving out any declared output whose producers were all skipped by a condition (named
+/// in `skipped` by lower-cased normalised path). Fails naming the first output that is
+/// missing, and anything that is neither a regular file nor a directory (a symlink, at the
+/// top, inside a directory or as a folder on the declared path, among them), since nothing
+/// but a regular file inside the Protocol is uploaded.
+pub(crate) fn list_outputs_with_skipped(
     dir: &Path,
     outputs: &[String],
+    skipped: &SkippedOutputs,
 ) -> crate::error::Result<Vec<(String, String, Vec<String>)>> {
     let mut listed = Vec::new();
     for declared in outputs {
+        let key = crate::manifest::normalize_declared_path(declared).to_lowercase();
+        if skipped.whole.contains_key(&key) {
+            continue;
+        }
         let path = declared.trim_end_matches('/').to_string();
         // A folder on the way that is a symlink could lead out of the Protocol.
         let mut parent = dir.to_path_buf();
@@ -1135,6 +1281,12 @@ pub fn list_outputs(
         } else if meta.is_dir() {
             let mut files = Vec::new();
             walk_output_dir(&full, &path, &mut files)?;
+            if let Some(omitted) = skipped.omitted_inner.get(&key) {
+                files.retain(|rel| {
+                    !file_covered_by_skipped_inner(rel, &omitted.skipped)
+                        || file_covered_by_skipped_inner(rel, &omitted.active)
+                });
+            }
             files.sort_by(|a: &String, b: &String| a.as_bytes().cmp(b.as_bytes()));
             listed.push((path, "directory".to_string(), files));
         } else {
@@ -1186,32 +1338,327 @@ fn walk_output_dir(full: &Path, rel: &str, files: &mut Vec<String>) -> crate::er
     Ok(())
 }
 
-/// Each declared output with its files' sizes and SHA-256, read as the run left them.
-/// Fails as [`list_outputs`] does, and when a listed file cannot be read.
-pub fn record_outputs(dir: &Path, outputs: &[String]) -> crate::error::Result<Vec<OutputEntry>> {
-    list_outputs(dir, outputs)?
-        .into_iter()
-        .map(|(path, kind, rels)| {
-            let files = rels
-                .into_iter()
-                .map(|rel| {
-                    let full = dir.join(&rel);
-                    let unreadable = |e: std::io::Error| crate::error::Error::OutputMissing {
-                        path: rel.clone(),
-                        why: format!("it could not be read: {e}"),
-                    };
-                    let bytes = std::fs::symlink_metadata(&full).map_err(unreadable)?.len();
-                    let sha256 = crate::fetch_cache::hash_file(&full).map_err(unreadable)?;
-                    Ok(OutputFile {
-                        path: rel.clone(),
-                        bytes,
-                        sha256,
-                    })
+/// Each declared output with its files' sizes and SHA-256, read as the run left them,
+/// recording any declared output in `skipped` (whose producers were all skipped by a
+/// condition) with `not_made: true` and `files: []`, without reading or requiring the path
+/// on disk. Fails as [`list_outputs_with_skipped`] does, and when a listed file cannot be
+/// read.
+pub(crate) fn record_outputs_with_skipped(
+    dir: &Path,
+    outputs: &[String],
+    skipped: &SkippedOutputs,
+) -> crate::error::Result<Vec<OutputEntry>> {
+    let mut made_by_path: BTreeMap<String, (String, Vec<String>)> =
+        list_outputs_with_skipped(dir, outputs, skipped)?
+            .into_iter()
+            .map(|(path, kind, rels)| (path, (kind, rels)))
+            .collect();
+    let mut recorded = Vec::with_capacity(outputs.len());
+    for declared in outputs {
+        let path = declared.trim_end_matches('/').to_string();
+        let key = crate::manifest::normalize_declared_path(declared).to_lowercase();
+        if let Some(kind) = skipped.whole.get(&key) {
+            recorded.push(OutputEntry {
+                path,
+                kind: kind.clone(),
+                files: Vec::new(),
+                not_made: true,
+            });
+            continue;
+        }
+        let Some((kind, rels)) = made_by_path.remove(&path) else {
+            continue;
+        };
+        let files = rels
+            .into_iter()
+            .map(|rel| {
+                let full = dir.join(&rel);
+                let unreadable = |e: std::io::Error| crate::error::Error::OutputMissing {
+                    path: rel.clone(),
+                    why: format!("it could not be read: {e}"),
+                };
+                let bytes = std::fs::symlink_metadata(&full).map_err(unreadable)?.len();
+                let sha256 = crate::fetch_cache::hash_file(&full).map_err(unreadable)?;
+                Ok(OutputFile {
+                    path: rel.clone(),
+                    bytes,
+                    sha256,
                 })
-                .collect::<crate::error::Result<Vec<_>>>()?;
-            Ok(OutputEntry { path, kind, files })
-        })
-        .collect()
+            })
+            .collect::<crate::error::Result<Vec<_>>>()?;
+        recorded.push(OutputEntry {
+            path,
+            kind,
+            files,
+            not_made: false,
+        });
+    }
+    Ok(recorded)
+}
+
+/// Inner-asset omission rules for a declared directory output that is NOT wholly `not_made`.
+#[derive(Debug, Default)]
+pub(crate) struct OmittedInner {
+    /// Inner assets inside the directory whose own creators were all condition-skipped.
+    pub(crate) skipped: Vec<(String, AssetKind)>,
+    /// Assets (a directory at or above the declared output, or inner files, directories, and
+    /// patterns) created by steps that were NOT condition-skipped; any file covered by one of
+    /// these is kept even when `skipped` also covers it.
+    pub(crate) active: Vec<(String, AssetKind)>,
+}
+
+/// Declared `outputs:` skipped by a condition in this run.
+#[derive(Debug, Default)]
+pub(crate) struct SkippedOutputs {
+    /// Whole declared outputs recorded with `not_made: true` and `files: []`, mapped from
+    /// lower-cased normalised path to kind (`"file"` or `"directory"`).
+    pub(crate) whole: BTreeMap<String, String>,
+    /// For declared directory outputs that are NOT wholly `not_made`, inner assets to omit
+    /// alongside active creator assets that must still be kept.
+    pub(crate) omitted_inner: BTreeMap<String, OmittedInner>,
+}
+
+/// Compute which declared `outputs:` are wholly `not_made` and which inner files inside
+/// populated directory outputs belong only to condition-skipped steps.
+///
+/// When skipped steps only create files or subpaths inside a declared directory output (never
+/// the whole directory or a containing directory), disk is checked: the folder is marked
+/// `not_made` only if it is absent or holds only files (and `.arcmeta` sidecars) accounted
+/// for by those skipped steps. Otherwise the folder is hashed with any leftover files from
+/// condition-skipped inner creators left out.
+pub(crate) fn skipped_outputs_for_run(
+    dir: &Path,
+    manifest: &Manifest,
+    graph: &AssetGraph,
+    outcomes: &HashMap<String, StepOutcome>,
+) -> SkippedOutputs {
+    let mut skipped = SkippedOutputs::default();
+    let in_order = manifest.in_run_order();
+    for declared in &manifest.outputs {
+        let norm = crate::manifest::normalize_declared_path(declared);
+        let key = norm.to_lowercase();
+        let prefix = format!("{key}/");
+        let mut whole_creators: Vec<&str> = Vec::new();
+        let mut all_creators: Vec<&str> = Vec::new();
+        let mut whole_dir_creators: BTreeMap<(String, AssetKind), Vec<&str>> = BTreeMap::new();
+        let mut inner_creators: BTreeMap<(String, AssetKind), Vec<&str>> = BTreeMap::new();
+        let mut active_assets: Vec<(String, AssetKind)> = Vec::new();
+        let declared_meta =
+            std::fs::symlink_metadata(dir.join(declared.trim_end_matches('/'))).ok();
+        let declared_is_dir =
+            declared.ends_with('/') || declared_meta.as_ref().is_some_and(|m| m.is_dir());
+        let declared_is_file =
+            !declared.ends_with('/') && declared_meta.as_ref().is_some_and(|m| m.is_file());
+        let mut dir_kind = declared_is_dir;
+        for step in &in_order {
+            let Some(sa) = graph.steps.get(&step.name) else {
+                continue;
+            };
+            let step_active = !is_condition_skipped(outcomes, &step.name);
+            let mut matched_whole = false;
+            let mut matched_any = false;
+            for created in &sa.creates {
+                let prod_kind = sa
+                    .declared_kind
+                    .get(created)
+                    .copied()
+                    .unwrap_or_else(|| default_kind_for_declared_name(created));
+                if !matches!(
+                    prod_kind,
+                    AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+                ) {
+                    continue;
+                }
+                let prod_norm = crate::manifest::normalize_declared_path(created).to_lowercase();
+                let pattern_is_inner = prod_kind == AssetKind::Pattern
+                    && !declared_is_file
+                    && (prod_norm.starts_with(&prefix)
+                        || (declared_is_dir && pattern_can_match_under(&prod_norm, &key)));
+                let is_whole = prod_norm == key
+                    || (prod_kind == AssetKind::Directory
+                        && key.starts_with(&format!("{prod_norm}/")))
+                    || (prod_kind == AssetKind::Pattern
+                        && !declared_is_dir
+                        && !pattern_is_inner
+                        && file_covered_by_asset(&key, &prod_norm, AssetKind::Pattern));
+                let is_inner = !is_whole
+                    && !declared_is_file
+                    && (prod_norm.starts_with(&prefix)
+                        || (prod_kind == AssetKind::Pattern
+                            && pattern_can_match_under(&prod_norm, &key)));
+                if is_whole || is_inner {
+                    if step_active {
+                        active_assets.push((prod_norm.clone(), prod_kind));
+                    }
+                    if is_whole {
+                        matched_whole = true;
+                        if prod_kind == AssetKind::Directory {
+                            if prod_norm == key {
+                                dir_kind = true;
+                            }
+                            whole_dir_creators
+                                .entry((prod_norm, prod_kind))
+                                .or_default()
+                                .push(step.name.as_str());
+                        }
+                    } else {
+                        dir_kind = true;
+                        inner_creators
+                            .entry((prod_norm, prod_kind))
+                            .or_default()
+                            .push(step.name.as_str());
+                    }
+                    matched_any = true;
+                }
+            }
+            if matched_whole {
+                whole_creators.push(step.name.as_str());
+            }
+            if matched_any {
+                all_creators.push(step.name.as_str());
+            }
+        }
+        let mut skipped_inner: Vec<(String, AssetKind)> = inner_creators
+            .into_iter()
+            .filter(|(_, steps)| {
+                !steps.is_empty() && steps.iter().all(|c| is_condition_skipped(outcomes, c))
+            })
+            .map(|(asset, _)| asset)
+            .collect();
+        let all_skipped = !all_creators.is_empty()
+            && all_creators
+                .iter()
+                .all(|c| is_condition_skipped(outcomes, c));
+        if all_skipped && !whole_creators.is_empty() {
+            skipped
+                .whole
+                .insert(key, if dir_kind { "directory" } else { "file" }.to_string());
+            continue;
+        }
+        if !all_skipped {
+            // When at least one creator is active alongside a condition-skipped whole-folder
+            // creator (`Directory` at or above the declared output), treat the skipped folder
+            // asset like a skipped `/**` glob: omit leftover files from the skipped folder
+            // creator while `active_assets` keeps everything the active creator(s) cover.
+            // (Any undeclared file in that shared folder is indistinguishable from a leftover
+            // of the skipped folder maker and is omitted unless covered by an active creator.)
+            for (asset, steps) in whole_dir_creators {
+                if !steps.is_empty() && steps.iter().all(|c| is_condition_skipped(outcomes, c)) {
+                    skipped_inner.push(asset);
+                }
+            }
+        }
+        if all_skipped {
+            // Only inner paths inside this declared folder were created by skipped steps.
+            // Mark the whole folder `not_made` only when it is absent or holds only files
+            // (and their `.arcmeta` sidecars) accounted for by those skipped steps; if other
+            // work populated the folder, hash the folder while omitting leftover skipped files.
+            let path = declared.trim_end_matches('/');
+            let mut parent = dir.to_path_buf();
+            let parts: Vec<&str> = path.split('/').collect();
+            let parent_has_symlink = parts[..parts.len().saturating_sub(1)].iter().any(|part| {
+                parent.push(part);
+                std::fs::symlink_metadata(&parent).is_ok_and(|m| m.file_type().is_symlink())
+            });
+            if !parent_has_symlink {
+                let full = dir.join(path);
+                match std::fs::symlink_metadata(&full) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        skipped.whole.insert(key, "directory".to_string());
+                        continue;
+                    }
+                    Ok(meta) if meta.is_dir() => {
+                        let mut files = Vec::new();
+                        if walk_output_dir(&full, path, &mut files).is_ok()
+                            && files
+                                .iter()
+                                .all(|rel| file_covered_by_skipped_inner(rel, &skipped_inner))
+                        {
+                            skipped.whole.insert(key, "directory".to_string());
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !skipped_inner.is_empty() {
+            skipped.omitted_inner.insert(
+                key,
+                OmittedInner {
+                    skipped: skipped_inner,
+                    active: active_assets,
+                },
+            );
+        }
+    }
+    skipped
+}
+
+pub(crate) fn file_covered_by_skipped_inner(
+    rel: &str,
+    skipped_inner: &[(String, AssetKind)],
+) -> bool {
+    let rel_norm = crate::manifest::normalize_declared_path(rel).to_lowercase();
+    let covered = |candidate: &str| {
+        skipped_inner
+            .iter()
+            .any(|(asset, kind)| file_covered_by_asset(candidate, asset, *kind))
+    };
+    covered(&rel_norm) || rel_norm.strip_suffix(".arcmeta").is_some_and(covered)
+}
+
+fn file_covered_by_asset(rel_norm: &str, asset_norm: &str, kind: AssetKind) -> bool {
+    match kind {
+        AssetKind::File => rel_norm == asset_norm,
+        AssetKind::Directory => {
+            rel_norm == asset_norm || rel_norm.starts_with(&format!("{asset_norm}/"))
+        }
+        AssetKind::Pattern => {
+            let pat_parts: Vec<&str> = asset_norm.split('/').collect();
+            let path_parts: Vec<&str> = rel_norm.split('/').collect();
+            crate::runner::pattern_matches(&pat_parts, &path_parts)
+        }
+        AssetKind::Table | AssetKind::Remote => false,
+    }
+}
+
+/// Whether a glob pattern `pat_norm` can match files inside declared folder `dir_norm`
+/// (for example `build/**/*.csv` matching files under `build/raw`).
+pub(crate) fn pattern_can_match_under(pat_norm: &str, dir_norm: &str) -> bool {
+    let pat_parts: Vec<&str> = pat_norm.split('/').collect();
+    let dir_parts: Vec<&str> = dir_norm.split('/').collect();
+    pattern_parts_can_match_under(&pat_parts, &dir_parts)
+}
+
+fn pattern_parts_can_match_under(pat: &[&str], dir: &[&str]) -> bool {
+    match (pat.split_first(), dir.split_first()) {
+        (Some(_), None) => true,
+        (None, _) => false,
+        (Some((&"**", rest)), Some((_, dir_below))) => {
+            pattern_parts_can_match_under(rest, dir)
+                || pattern_parts_can_match_under(pat, dir_below)
+        }
+        (Some((head, rest)), Some((dir_head, dir_below))) => {
+            crate::runner::component_matches(head, dir_head)
+                && pattern_parts_can_match_under(rest, dir_below)
+        }
+    }
+}
+
+/// Whether `step_name` was skipped in this run because a condition answered no (directly or
+/// upstream).
+pub(crate) fn is_condition_skipped(
+    outcomes: &HashMap<String, StepOutcome>,
+    step_name: &str,
+) -> bool {
+    outcomes.get(step_name).is_some_and(|o| {
+        matches!(
+            o.skip_reason,
+            Some(crate::state::SkipReason::ConditionNo)
+                | Some(crate::state::SkipReason::UpstreamSkipped)
+        )
+    })
 }
 
 /// The `.json` files in `runs_dir`, newest first by modified time (empty if the directory is
@@ -1281,6 +1728,19 @@ pub(crate) fn contract_json_scrubbed(
 /// They are recorded as kind `file`.
 const LIST_FILES: &str = "list files";
 
+/// When `step_name` last succeeded in `_arcform_state`, or `None` if it has never succeeded
+/// or the database is not open.
+fn last_made_at(conn: Option<&duckdb::Connection>, step_name: &str) -> Option<String> {
+    let conn = conn?;
+    conn.query_row(
+        "SELECT CAST(last_run_at AS VARCHAR) FROM _arcform_state \
+         WHERE step_name = ?1 AND status = 'success'",
+        [step_name],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+}
+
 /// Build the deduplicated asset list from the graph, measuring each asset where possible.
 ///
 /// Each asset is measured net-new at run end: `file` assets are stat'd + hashed on disk
@@ -1291,29 +1751,90 @@ fn build_assets(
     manifest: &Manifest,
     dir: &Path,
     graph: &AssetGraph,
+    outcomes: &HashMap<String, StepOutcome>,
     conn: Option<&duckdb::Connection>,
 ) -> Vec<AssetEntry> {
     // Walk steps in declared order so producer selection is deterministic.
-    let mut producer: BTreeMap<String, String> = BTreeMap::new();
-    let mut consumers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut universe: BTreeSet<String> = BTreeSet::new();
+    // Normalise filesystem paths (`./build/out.csv` and `build/out.csv` share one entry)
+    // while keeping tables distinct from same-named directories and explicitly path-shaped
+    // files. When a step declares a bare `File` token matching a SQL table name (such as a
+    // `command:` step's `produces: [orders]`), every `File` spelling of that name joins
+    // the same entry so asset IDs stay unique and match `assets_match`.
+    type AssetKey = (String, bool);
+    let table_names: BTreeSet<&str> = manifest
+        .in_run_order()
+        .into_iter()
+        .filter_map(|step| graph.steps.get(&step.name))
+        .flat_map(|sa| {
+            sa.declared_kind
+                .iter()
+                .filter(|(_, k)| **k == AssetKind::Table)
+                .map(|(name, _)| name.as_str())
+        })
+        .collect();
+    let bare_table_files: BTreeSet<&str> = manifest
+        .in_run_order()
+        .into_iter()
+        .filter_map(|step| graph.steps.get(&step.name))
+        .flat_map(|sa| sa.declared_kind.iter())
+        .filter(|(raw, kind)| {
+            **kind == AssetKind::File
+                && table_names.contains(raw.as_str())
+                && raw.as_str() == crate::manifest::normalize_declared_path(raw).to_lowercase()
+        })
+        .map(|(raw, _)| raw.as_str())
+        .collect();
+    let mut producers_by_asset: BTreeMap<AssetKey, Vec<String>> = BTreeMap::new();
+    let mut creators_by_asset: BTreeMap<AssetKey, Vec<String>> = BTreeMap::new();
+    let mut consumers: BTreeMap<AssetKey, Vec<String>> = BTreeMap::new();
+    let mut universe: BTreeSet<AssetKey> = BTreeSet::new();
+    let mut raw_for_step: BTreeMap<(&str, AssetKey), (String, AssetKind)> = BTreeMap::new();
 
     for step in manifest.in_run_order() {
         let Some(sa) = graph.steps.get(&step.name) else {
             continue;
         };
+        let key_and_kind = |raw: &str| {
+            let kind = sa
+                .declared_kind
+                .get(raw)
+                .copied()
+                .unwrap_or_else(|| default_kind_for_declared_name(raw));
+            let key = match kind {
+                AssetKind::File | AssetKind::Directory | AssetKind::Pattern => {
+                    let norm = crate::manifest::normalize_declared_path(raw).to_lowercase();
+                    let joins_table =
+                        kind == AssetKind::File && bare_table_files.contains(norm.as_str());
+                    (norm, !joins_table)
+                }
+                AssetKind::Table | AssetKind::Remote => (raw.to_string(), false),
+            };
+            (key, kind)
+        };
         for produced in &sa.produces {
-            universe.insert(produced.clone());
-            producer
-                .entry(produced.clone())
-                .or_insert_with(|| step.name.clone());
-        }
-        for read in &sa.reads {
-            universe.insert(read.clone());
-            consumers
-                .entry(read.clone())
+            let (key, kind) = key_and_kind(produced);
+            universe.insert(key.clone());
+            raw_for_step.insert((step.name.as_str(), key.clone()), (produced.clone(), kind));
+            producers_by_asset
+                .entry(key)
                 .or_default()
                 .push(step.name.clone());
+        }
+        for created in &sa.creates {
+            let (key, _) = key_and_kind(created);
+            creators_by_asset
+                .entry(key)
+                .or_default()
+                .push(step.name.clone());
+        }
+        for read in &sa.reads {
+            let (key, kind) = key_and_kind(read);
+            universe.insert(key.clone());
+            raw_for_step.insert((step.name.as_str(), key.clone()), (read.clone(), kind));
+            let list = consumers.entry(key).or_default();
+            if !list.contains(&step.name) {
+                list.push(step.name.clone());
+            }
         }
     }
 
@@ -1327,12 +1848,46 @@ fn build_assets(
 
     universe
         .iter()
-        .map(|name| {
-            let produced_by = producer.get(name).cloned();
-            let consumed_by = consumers.get(name).cloned().unwrap_or_default();
-            let expand_tilde = producer
-                .get(name)
-                .map(|step_name| tilde_steps.contains(step_name.as_str()))
+        .map(|key| {
+            let name = &key.0;
+            let (produced_by, from_earlier_run) = match producers_by_asset.get(key) {
+                None => (None, None),
+                Some(producers) => {
+                    if let Some(active) = producers
+                        .iter()
+                        .find(|p| !is_condition_skipped(outcomes, p))
+                    {
+                        (Some(active.clone()), None)
+                    } else {
+                        // Every step touching this asset was skipped with condition_no or
+                        // upstream_skipped. Only set `from_earlier_run` when at least one
+                        // step creates the asset (and every creator was skipped); an asset
+                        // that skipped steps only change (such as a hook-created table)
+                        // was not skipped from creation.
+                        let has_skipped_creator =
+                            creators_by_asset.get(key).is_some_and(|creators| {
+                                !creators.is_empty()
+                                    && creators.iter().all(|c| is_condition_skipped(outcomes, c))
+                            });
+                        if has_skipped_creator {
+                            let latest = creators_by_asset[key]
+                                .iter()
+                                .filter_map(|p| last_made_at(conn, p).map(|ts| (ts, p)))
+                                .max_by(|a, b| a.0.cmp(&b.0));
+                            match latest {
+                                Some((ts, p)) => (Some(p.clone()), Some(ts)),
+                                None => (producers.first().cloned(), None),
+                            }
+                        } else {
+                            (producers.first().cloned(), None)
+                        }
+                    }
+                }
+            };
+            let consumed_by = consumers.get(key).cloned().unwrap_or_default();
+            let expand_tilde = produced_by
+                .as_deref()
+                .map(|step_name| tilde_steps.contains(step_name))
                 .unwrap_or_else(|| {
                     consumed_by
                         .iter()
@@ -1346,19 +1901,15 @@ fn build_assets(
             // one case nothing in the graph can answer (an asset referenced only via
             // `assets:` with no matching producer or reader — a manifest defect the
             // load-time warning already reports separately).
-            let asset_kind = producer
-                .get(name)
-                .and_then(|step_name| graph.steps.get(step_name))
-                .and_then(|sa| sa.declared_kind.get(name))
-                .copied()
+            let asset_kind = produced_by
+                .as_deref()
+                .and_then(|step_name| raw_for_step.get(&(step_name, key.clone())).map(|(_, k)| *k))
                 .or_else(|| {
-                    consumers.get(name).and_then(|readers| {
+                    consumers.get(key).and_then(|readers| {
                         readers.iter().find_map(|step_name| {
-                            graph
-                                .steps
-                                .get(step_name)
-                                .and_then(|sa| sa.declared_kind.get(name))
-                                .copied()
+                            raw_for_step
+                                .get(&(step_name.as_str(), key.clone()))
+                                .map(|(_, k)| *k)
                         })
                     })
                 })
@@ -1389,8 +1940,14 @@ fn build_assets(
             let written = produced_by
                 .iter()
                 .chain(&consumed_by)
-                .find_map(|step_name| graph.steps.get(step_name))
-                .map_or(name.as_str(), |sa| sa.as_written(name));
+                .find_map(|step_name| {
+                    let sa = graph.steps.get(step_name)?;
+                    let raw = raw_for_step
+                        .get(&(step_name.as_str(), key.clone()))
+                        .map_or(name.as_str(), |(r, _)| r.as_str());
+                    Some(sa.as_written(raw))
+                })
+                .unwrap_or(name.as_str());
             // Measure the asset net-new. Files and directories are measured on disk;
             // relational assets (table/source) are measured through the engine.
             let (path, bytes, row_count, content_hash) = match kind {
@@ -1435,6 +1992,7 @@ fn build_assets(
                 content_hash,
                 produced_by,
                 consumed_by,
+                from_earlier_run,
             }
         })
         .collect()
@@ -1555,7 +2113,11 @@ fn build_step(
     manifest: &Manifest,
     outcomes: &HashMap<String, StepOutcome>,
 ) -> StepEntry {
-    let kind = if step.sql.is_some() {
+    let kind = if step.is_block() {
+        StepKind::Block
+    } else if step.wait.is_some() {
+        StepKind::Wait
+    } else if step.sql.is_some() {
         StepKind::Sql
     } else if step.is_check() {
         StepKind::Check
@@ -1655,13 +2217,18 @@ fn build_step(
         measure: None,
         packs: Vec::new(),
         child_run: None,
+        block_info: None,
     });
 
     // Effective retry policy: a step override wins, else the manifest default.
-    let effective_retry = step
-        .retry
-        .as_ref()
-        .or_else(|| manifest.defaults.as_ref().and_then(|d| d.retry.as_ref()));
+    // The Protocol's default `retry:` does not reach blocks.
+    let effective_retry = if step.is_block() {
+        step.retry.as_ref()
+    } else {
+        step.retry
+            .as_ref()
+            .or_else(|| manifest.defaults.as_ref().and_then(|d| d.retry.as_ref()))
+    };
     let retry = effective_retry.map(|r| RetryInfo {
         max_attempts: r.max_attempts,
         backoff_sec: r.backoff_sec,
@@ -1677,6 +2244,20 @@ fn build_step(
                 asked_unix: None,
                 ..meta
             })
+    });
+
+    let block_info = outcome.block_info.or_else(|| {
+        if step.is_block() {
+            step.only_if.as_ref().map(|sql_text| BlockInfo {
+                condition: Some(ConditionInfo {
+                    sql_text: sql_text.clone(),
+                    answer: None,
+                }),
+                ..BlockInfo::default()
+            })
+        } else {
+            None
+        }
     });
 
     StepEntry {
@@ -1705,6 +2286,8 @@ fn build_step(
         child_run: outcome.child_run,
         connection: crate::connection::resolved_step_connection(manifest, step)
             .map(|(name, _)| name.to_string()),
+        block: manifest.block_of(&step.name).map(|b| b.name.clone()),
+        block_info,
     }
 }
 
@@ -2055,7 +2638,7 @@ steps:
 ";
         let manifest = Manifest::from_yaml_str(yaml).unwrap();
         let graph = AssetGraph::build(&manifest, dir.path());
-        let assets = build_assets(&manifest, dir.path(), &graph, None);
+        let assets = build_assets(&manifest, dir.path(), &graph, &HashMap::new(), None);
         let by_name: BTreeMap<&str, &AssetEntry> =
             assets.iter().map(|a| (a.name.as_str(), a)).collect();
 
@@ -2075,6 +2658,128 @@ steps:
         // for a file because it happens to have no extension or because nothing
         // stats the filesystem to check.
         assert_eq!(by_name["build/out"].kind, "directory");
+    }
+
+    #[test]
+    fn build_assets_normalises_paths_and_separates_tables_from_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("models")).unwrap();
+        std::fs::write(
+            p.join("models/make_sales.sql"),
+            "CREATE OR REPLACE TABLE sales AS SELECT 'east' AS region, 1 AS amt;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/write_a.sql"),
+            "COPY (SELECT 1 AS n) TO './build/out.csv' (HEADER);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/write_b.sql"),
+            "COPY (SELECT 2 AS n) TO 'build/out.csv' (HEADER);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/read_out.sql"),
+            "CREATE OR REPLACE TABLE summary AS SELECT * FROM read_csv('build/out.csv');\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/read_orders.sql"),
+            "CREATE OR REPLACE TABLE order_count AS SELECT count(*) AS n FROM orders;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/make_items.sql"),
+            "CREATE OR REPLACE TABLE items AS SELECT 1 AS id;\n",
+        )
+        .unwrap();
+
+        let manifest = Manifest::from_yaml_str(
+            "name: norm_assets\nengine: duckdb\nsteps:\n  - name: make_sales\n    sql: models/make_sales.sql\n  - name: export_sales\n    op: archive_extract\n    with:\n      archive: build/in.zip\n      pattern: '\\.csv$'\n      dest: sales\n  - name: a_block\n    only_if: \"SELECT true\"\n    steps:\n      - name: write_a\n        sql: models/write_a.sql\n  - name: b_block\n    only_if: \"SELECT false\"\n    steps:\n      - name: write_b\n        sql: models/write_b.sql\n  - name: read_out\n    sql: models/read_out.sql\n  - name: seed_orders\n    command: true\n    produces: [orders]\n  - name: read_orders\n    sql: models/read_orders.sql\n  - name: read_orders_file\n    command: true\n    depends_on: [./orders]\n  - name: make_items\n    sql: models/make_items.sql\n  - name: read_items_file\n    command: true\n    depends_on: [./items]\n  - name: dup_paths\n    command: true\n    produces: [./build/dup.csv, build/dup.csv]\n    depends_on: [./build/in.csv, build/in.csv]\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, p);
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            "write_b".to_string(),
+            StepOutcome {
+                state: "skipped".to_string(),
+                attempts: 0,
+                skip_reason: Some(crate::state::SkipReason::ConditionNo),
+                error: None,
+                start_sec: None,
+                duration_sec: None,
+                report: None,
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: None,
+                block_info: None,
+            },
+        );
+        let assets = build_assets(&manifest, p, &graph, &outcomes, None);
+
+        // Every run-log asset entry must carry a unique id.
+        let unique_ids: BTreeSet<&str> = assets.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(unique_ids.len(), assets.len(), "{assets:?}");
+
+        // Table `sales` and bare-named directory `sales` stay two distinct entries.
+        let sales_entries: Vec<&AssetEntry> = assets.iter().filter(|a| a.name == "sales").collect();
+        assert_eq!(sales_entries.len(), 2, "{sales_entries:?}");
+        assert!(
+            sales_entries
+                .iter()
+                .any(|a| a.kind == "table" && a.produced_by.as_deref() == Some("make_sales"))
+        );
+        assert!(
+            sales_entries
+                .iter()
+                .any(|a| a.kind == "directory" && a.produced_by.as_deref() == Some("export_sales"))
+        );
+
+        // Table `items` and explicitly path-shaped `./items` (with no bare File token) stay
+        // two distinct entries with distinct ids (`table:items` vs `file:items`).
+        let item_entries: Vec<&AssetEntry> = assets.iter().filter(|a| a.name == "items").collect();
+        assert_eq!(item_entries.len(), 2, "{item_entries:?}");
+        assert!(
+            item_entries
+                .iter()
+                .any(|a| a.kind == "table" && a.produced_by.as_deref() == Some("make_items"))
+        );
+        assert!(item_entries.iter().any(|a| {
+            a.kind == "file" && a.produced_by.is_none() && a.consumed_by == vec!["read_items_file"]
+        }));
+
+        // Opposite blocks with `./build/out.csv` and `build/out.csv` merge into one entry
+        // crediting the active producer with no `from_earlier_run`.
+        let out_entries: Vec<&AssetEntry> = assets
+            .iter()
+            .filter(|a| a.name == "build/out.csv")
+            .collect();
+        assert_eq!(out_entries.len(), 1, "{out_entries:?}");
+        assert_eq!(out_entries[0].produced_by.as_deref(), Some("write_a"));
+        assert_eq!(out_entries[0].consumed_by, vec!["read_out"]);
+        assert!(out_entries[0].from_earlier_run.is_none());
+
+        // Bare `produces: [orders]` joins with SQL table `orders` and `./orders` into one
+        // entry with unique id `file:orders` and full producer/consumer lineage.
+        let order_entries: Vec<&AssetEntry> =
+            assets.iter().filter(|a| a.name == "orders").collect();
+        assert_eq!(order_entries.len(), 1, "{order_entries:?}");
+        assert_eq!(order_entries[0].id, "file:orders");
+        assert_eq!(order_entries[0].produced_by.as_deref(), Some("seed_orders"));
+        assert_eq!(
+            order_entries[0].consumed_by,
+            vec!["read_orders", "read_orders_file"]
+        );
+
+        // Duplicate spellings on one step deduplicate in consumers and producers.
+        let in_entry = assets.iter().find(|a| a.name == "build/in.csv").unwrap();
+        assert_eq!(in_entry.consumed_by, vec!["dup_paths"]);
+        let dup_entry = assets.iter().find(|a| a.name == "build/dup.csv").unwrap();
+        assert_eq!(dup_entry.produced_by.as_deref(), Some("dup_paths"));
     }
 
     /// The graph names an asset in lower case, and the file on disk has the name the step
@@ -2101,7 +2806,7 @@ steps:
         let step = &manifest.top_level_steps()[0];
         let entry = build_step(step, dir.path(), &graph, &manifest, &HashMap::new());
         assert_eq!(entry.ingress_meta.map(|m| m.url), Some(meta.url));
-        let assets = build_assets(&manifest, dir.path(), &graph, None);
+        let assets = build_assets(&manifest, dir.path(), &graph, &HashMap::new(), None);
         assert_eq!(assets.len(), 1);
         assert_eq!(assets[0].bytes, Some(3));
         assert_eq!(assets[0].content_hash, Some(meta.sha256));
@@ -2137,6 +2842,7 @@ steps:
             measure: None,
             packs,
             child_run: None,
+            block_info: None,
         };
 
         let with = HashMap::from([("export".to_string(), outcome(vec![usage.clone()]))]);
@@ -2677,7 +3383,8 @@ steps:
             ChecksSummary {
                 passed: 2,
                 warned: 1,
-                failed: 2
+                failed: 2,
+                not_run: 0,
             }
         );
     }
@@ -3083,6 +3790,8 @@ steps:
                 packs: Vec::new(),
                 child_run,
                 connection: None,
+                block: None,
+                block_info: None,
             };
         let make_contract = |proto: &str, steps: Vec<StepEntry>| Contract {
             contract_version: CONTRACT_VERSION.to_string(),
@@ -3163,6 +3872,7 @@ steps:
                 passed: 1,
                 warned: 1,
                 failed: 1,
+                not_run: 0,
             },
             flagged_checks: flagged_c,
             failed_step: Some("c_fail".to_string()),
@@ -3199,6 +3909,7 @@ steps:
                 passed: 1,
                 warned: 1,
                 failed: 2,
+                not_run: 0,
             },
             flagged_checks: flagged_b,
             failed_step: Some("b_fail".to_string()),
@@ -3296,6 +4007,7 @@ steps:
                 content_hash: None,
                 produced_by: Some("postgres_step".to_string()),
                 consumed_by: Vec::new(),
+                from_earlier_run: None,
             }],
             steps: vec![
                 StepEntry {
@@ -3336,6 +4048,8 @@ steps:
                     packs: Vec::new(),
                     child_run: None,
                     connection: Some("pg".to_string()),
+                    block: None,
+                    block_info: None,
                 },
                 StepEntry {
                     name: "postgres_check".to_string(),
@@ -3371,6 +4085,8 @@ steps:
                     packs: Vec::new(),
                     child_run: None,
                     connection: None,
+                    block: None,
+                    block_info: None,
                 },
                 StepEntry {
                     name: "fetch_op".to_string(),
@@ -3423,6 +4139,8 @@ steps:
                     packs: Vec::new(),
                     child_run: None,
                     connection: None,
+                    block: None,
+                    block_info: None,
                 },
             ],
             outputs: Vec::new(),
@@ -3703,6 +4421,7 @@ steps:
                 passed: 2,
                 warned: 1,
                 failed: 0,
+                not_run: 0,
             },
             flagged_checks: vec![child_warn.clone()],
             failed_step: None,
@@ -3723,6 +4442,7 @@ steps:
                 measure: None,
                 packs: Vec::new(),
                 child_run: None,
+                block_info: None,
             },
         );
         success_outcomes.insert(
@@ -3739,6 +4459,7 @@ steps:
                 measure: None,
                 packs: Vec::new(),
                 child_run: Some(success_child.clone()),
+                block_info: None,
             },
         );
         success_outcomes.insert(
@@ -3755,6 +4476,7 @@ steps:
                 measure: None,
                 packs: Vec::new(),
                 child_run: None,
+                block_info: None,
             },
         );
 
@@ -3783,6 +4505,7 @@ steps:
                 passed: 3,
                 warned: 1,
                 failed: 0,
+                not_run: 0,
             }
         );
         assert_eq!(
@@ -3820,6 +4543,7 @@ steps:
                 passed: 1,
                 warned: 1,
                 failed: 1,
+                not_run: 0,
             },
             flagged_checks: vec![child_warn, child_fail],
             failed_step: Some("child_fail".to_string()),
@@ -3839,6 +4563,7 @@ steps:
                 measure: None,
                 packs: Vec::new(),
                 child_run: Some(failed_child.clone()),
+                block_info: None,
             },
         );
         let fail_contract = build_contract(ContractInputs {
@@ -3866,6 +4591,7 @@ steps:
                 passed: 1,
                 warned: 1,
                 failed: 1,
+                not_run: 0,
             }
         );
         assert_eq!(
@@ -4002,7 +4728,7 @@ steps:
         std::fs::write(&op_file, b"op-bytes").unwrap();
 
         let graph = crate::asset::AssetGraph::build(&manifest, dir.path());
-        let assets = build_assets(&manifest, dir.path(), &graph, None);
+        let assets = build_assets(&manifest, dir.path(), &graph, &HashMap::new(), None);
 
         let op_asset = assets
             .iter()
@@ -4016,7 +4742,7 @@ steps:
         let literal_sql_file = dir.path().join("~/sql_out/orders.csv");
         std::fs::create_dir_all(literal_sql_file.parent().unwrap()).unwrap();
         std::fs::write(&literal_sql_file, b"stray-literal").unwrap();
-        let assets_after = build_assets(&manifest, dir.path(), &graph, None);
+        let assets_after = build_assets(&manifest, dir.path(), &graph, &HashMap::new(), None);
         let sql_asset = assets_after
             .iter()
             .find(|a| a.name == "~/sql_out/orders.csv")

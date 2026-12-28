@@ -1020,6 +1020,7 @@ steps:
             passed: 1,
             warned: 1,
             failed: 1,
+            not_run: 0,
         },
         flagged_checks: vec![child_check],
         failed_step: Some("no_dups".to_string()),
@@ -1071,6 +1072,7 @@ steps:
             passed: 1,
             warned: 1,
             failed: 1,
+            not_run: 0,
         },
         "parent.run.checks must fold child checks"
     );
@@ -1365,6 +1367,7 @@ steps:
             passed: 2,
             warned: 1,
             failed: 0,
+            not_run: 0,
         },
         flagged_checks: vec![warn_check],
         failed_step: None,
@@ -1468,6 +1471,7 @@ steps:
             passed: 2,
             warned: 1,
             failed: 0,
+            not_run: 0,
         }
     );
 

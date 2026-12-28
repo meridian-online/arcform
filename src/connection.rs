@@ -272,7 +272,7 @@ const RUNNABLE_ENGINES: &str = "duckdb, postgres, mysql, sqlite, ducklake, mothe
 /// whether there is SQL to run beyond the manifest's own, as a test's breaks and inline
 /// checks are. Checked before DuckDB is asked anything.
 pub(crate) fn refuse_unrunnable_engine(manifest: &Manifest, also_sql: bool) -> Result<()> {
-    if engine_is_runnable(&manifest.engine) || !(manifest.has_sql_steps() || also_sql) {
+    if engine_is_runnable(&manifest.engine) || !(manifest.has_sql_to_run() || also_sql) {
         return Ok(());
     }
     Err(Error::ManifestValidation(format!(

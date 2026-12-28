@@ -48,6 +48,11 @@ pub enum Error {
     #[error("invalid manifest: {0}")]
     ManifestValidation(String),
 
+    /// A block failed because its condition gave no clear yes or no, or two conditional
+    /// blocks both said yes and made the same asset. Exits 1.
+    #[error("{reason}")]
+    BlockFailed { step: String, reason: String },
+
     /// A bound report could not be parsed.
     #[error("report parse error at line {line}: {detail}")]
     ReportParse { line: usize, detail: String },
@@ -759,6 +764,7 @@ impl Error {
             Error::ManifestValidation(msg) => {
                 Diagnostic::new("invalid manifest").with_cause(msg.clone())
             }
+            Error::BlockFailed { reason, .. } => Diagnostic::new(reason.clone()),
             Error::ReportParse { line, detail } => {
                 Diagnostic::new(format!("report parse error at line {line}"))
                     .with_cause(detail.clone())
@@ -1588,6 +1594,11 @@ mod exit_code_tests {
             Error::ExtensionEnsureFailed {
                 refusals: vec!["fts is missing offline".into()],
             },
+            Error::BlockFailed {
+                step: "gate".into(),
+                reason: "block 'gate': only_if must answer yes or no in one row; it gave no row"
+                    .into(),
+            },
         ] {
             assert_eq!(e.exit_code(), 1, "expected 'cannot run' (1) for {e:?}");
         }
@@ -1903,6 +1914,7 @@ mod diagnostic_tests {
                 passed: 0,
                 warned: 0,
                 failed: 1,
+                not_run: 0,
             },
             flagged_checks: Vec::new(),
             failed_step: Some("c".into()),

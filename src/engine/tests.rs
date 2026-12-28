@@ -626,6 +626,7 @@ fn install_and_load_guard_refuses_unvetted_and_paths_and_admits_vetted() {
         step: Some("s".into()),
         file: "models/s.sql".into(),
         path: PathBuf::from("models/s.sql"),
+        inline: None,
     };
 
     // Refused INSTALL AND LOAD / FORCE INSTALL AND LOAD forms.
@@ -717,6 +718,7 @@ fn install_and_load_strip_statically_linked_blanks_only_install_and_prefix() {
         step: Some("s".into()),
         file: "models/s.sql".into(),
         path: PathBuf::from("models/s.sql"),
+        inline: None,
     };
     let statically_linked = BTreeSet::from(["spatial".to_string()]);
 

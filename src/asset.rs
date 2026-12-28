@@ -84,6 +84,24 @@ pub struct StepAssets {
     /// to a literal path (for example `COPY t TO (getvariable('p'))` or
     /// `EXPORT DATABASE dir_var`).
     pub(crate) has_unresolved_file_write: bool,
+    /// Qualified tables (`<alias>.<table>`, lowercased) read through each local
+    /// file-backed connection database file (lowercased file path -> tables). Keeps
+    /// table-level identity for conditional-block rules alongside the file-level `reads`.
+    pub(crate) through_reads: BTreeMap<String, BTreeSet<String>>,
+    /// Qualified tables (`<alias>.<table>`, lowercased) created, changed, or destroyed
+    /// through a local file-backed connection.
+    pub(crate) through_creates: BTreeSet<String>,
+    /// Subset of `through_creates` whose contents this step replaces when it runs
+    /// (`CREATE OR REPLACE`, `DROP` + `CREATE` in the same step or an earlier step, or
+    /// `database_write` with `mode: replace`). Used for mutation staleness propagation so
+    /// non-replacing creates (`CREATE TABLE IF NOT EXISTS`, `database_write` `mode: add_new`)
+    /// do not force later mutators to repeat on unchanged re-runs.
+    pub(crate) through_replaces: BTreeSet<String>,
+    pub(crate) through_changes: BTreeSet<String>,
+    pub(crate) through_destroys: BTreeSet<String>,
+    /// Whether this check or measure step's parsed SQL reads arc's reserved `measures` or
+    /// `measure_history` tables (which are left out of `reads` because no step makes them).
+    pub(crate) reads_measures: bool,
 }
 
 impl StepAssets {
@@ -142,7 +160,7 @@ impl StepAssets {
         self.produces.insert(raw.to_lowercase());
     }
 
-    fn record_created(&mut self, raw: &str, kind: AssetKind) {
+    pub(crate) fn record_created(&mut self, raw: &str, kind: AssetKind) {
         self.record_output(raw, kind, false);
     }
 
@@ -155,6 +173,7 @@ impl StepAssets {
 pub(crate) struct BuiltAssetGraph {
     pub(crate) graph: AssetGraph,
     pub(crate) sql_steps: BTreeMap<String, introspect::StepSql>,
+    pub(crate) condition_sqls: BTreeMap<String, introspect::StepSql>,
 }
 
 /// Read one step's SQL file, `sql`, the way the step runs.
@@ -262,7 +281,7 @@ fn read_inline_query(
     connections: &ConnectionCatalog,
     graph: &mut AssetGraph,
     step_assets: &mut StepAssets,
-) {
+) -> introspect::StepSql {
     let reading = if engine_is_runnable(&manifest.engine) {
         introspect::read_sql_with_connections(query, "duckdb", duckdb, connections)
     } else {
@@ -280,9 +299,14 @@ fn read_inline_query(
             .warnings
             .push(introspect::unread_warning(&step.name, setting, unread));
     }
+    let has_checks = manifest
+        .leaves()
+        .into_iter()
+        .any(|s| s.is_check() || s.is_measure());
     let assets = reading.merged();
     for asset in &assets.inputs {
-        if crate::check::is_reserved_table(asset) {
+        if has_checks && crate::check::is_reserved_table(asset) {
+            step_assets.reads_measures = true;
             continue;
         }
         let kind = assets.kinds.get(asset).copied().unwrap_or(AssetKind::Table);
@@ -294,6 +318,14 @@ fn read_inline_query(
             kind,
         );
     }
+    for (file, tables) in &assets.through_reads {
+        step_assets
+            .through_reads
+            .entry(file.to_lowercase())
+            .or_default()
+            .extend(tables.iter().cloned());
+    }
+    reading
 }
 
 /// The tables a query on connection `alias` names there, without the alias: the remote
@@ -404,7 +436,14 @@ impl AssetGraph {
                 continue;
             };
             for &(alias, path) in &local_files {
-                if needs.includes(alias) && !step_assets.produces.contains(&path.to_lowercase()) {
+                let writes_connection = step_assets.produces.contains(&path.to_lowercase())
+                    || step_assets
+                        .through_creates
+                        .iter()
+                        .chain(&step_assets.through_changes)
+                        .chain(&step_assets.through_destroys)
+                        .any(|t| t.split_once('.').is_some_and(|(a, _)| a == alias));
+                if needs.includes(alias) && !writes_connection {
                     StepAssets::record(
                         &mut step_assets.reads,
                         &mut step_assets.declared_case,
@@ -449,6 +488,7 @@ impl AssetGraph {
             passthrough_refusals: Vec::new(),
         };
         let mut sql_steps = BTreeMap::new();
+        let mut condition_sqls = BTreeMap::new();
         let connections = connection_catalog(manifest);
 
         // Map declared top-level `inputs:` paths (normalised and lowercased) to their
@@ -496,16 +536,18 @@ impl AssetGraph {
                     // connection is that connection's and not a table of the Protocol's.
                     if let Some(table) = &list.table {
                         match crate::block::list_table_query(table) {
-                            Some(query) => read_inline_query(
-                                manifest,
-                                written,
-                                "for_each",
-                                &query,
-                                duckdb,
-                                &connections,
-                                &mut graph,
-                                &mut step_assets,
-                            ),
+                            Some(query) => {
+                                read_inline_query(
+                                    manifest,
+                                    written,
+                                    "for_each",
+                                    &query,
+                                    duckdb,
+                                    &connections,
+                                    &mut graph,
+                                    &mut step_assets,
+                                );
+                            }
                             None => StepAssets::record(
                                 &mut step_assets.reads,
                                 &mut step_assets.declared_case,
@@ -530,7 +572,7 @@ impl AssetGraph {
                     );
                 }
                 if let Some(query) = &written.only_if {
-                    read_inline_query(
+                    let reading = read_inline_query(
                         manifest,
                         written,
                         "only_if",
@@ -540,6 +582,7 @@ impl AssetGraph {
                         &mut graph,
                         &mut step_assets,
                     );
+                    condition_sqls.insert(written.name.clone(), reading);
                 }
                 graph.steps.insert(written.name.clone(), step_assets);
                 continue;
@@ -637,6 +680,7 @@ impl AssetGraph {
                             if (step.is_check() || step.is_measure())
                                 && crate::check::is_reserved_table(asset)
                             {
+                                step_assets.reads_measures = true;
                                 continue;
                             }
                             let base_kind = sql_assets
@@ -654,6 +698,30 @@ impl AssetGraph {
                                 kind,
                             );
                         }
+                        for (file, tables) in &sql_assets.through_reads {
+                            step_assets
+                                .through_reads
+                                .entry(file.to_lowercase())
+                                .or_default()
+                                .extend(tables.iter().cloned());
+                        }
+                        step_assets
+                            .through_creates
+                            .extend(sql_assets.through_creates.values().flatten().cloned());
+                        for stmt in &step_sql.statements {
+                            if stmt.form == crate::protocol_reading::StatementForm::CreateOrReplace
+                            {
+                                step_assets
+                                    .through_replaces
+                                    .extend(stmt.through_creates.values().flatten().cloned());
+                            }
+                        }
+                        step_assets
+                            .through_changes
+                            .extend(sql_assets.through_changes.values().flatten().cloned());
+                        step_assets
+                            .through_destroys
+                            .extend(sql_assets.through_destroys.values().flatten().cloned());
                         step_assets.internal.extend(sql_assets.internal);
                         step_assets.destroys.extend(sql_assets.destroys);
                         step_assets.tracks_creates.extend(sql_assets.tracks_creates);
@@ -709,6 +777,25 @@ impl AssetGraph {
                                 .unwrap_or_else(|| default_kind_for_declared_name(asset));
                             let (asset, kind) = over_items(asset, kind);
                             step_assets.record_created(&asset, kind);
+                            if kind == AssetKind::Remote
+                                && let Some((alias, _)) = asset.split_once('.')
+                                && matches!(
+                                    connections.get(&alias.to_lowercase()),
+                                    Some(ConnectionAssetTarget::LocalFile(_))
+                                )
+                            {
+                                let table = asset.to_lowercase();
+                                step_assets.through_creates.insert(table.clone());
+                                let is_add_new = step
+                                    .with
+                                    .as_ref()
+                                    .and_then(|w| w.get("mode"))
+                                    .and_then(|v| v.as_str())
+                                    == Some("add_new");
+                                if !is_add_new {
+                                    step_assets.through_replaces.insert(table);
+                                }
+                            }
                         }
                         for asset in &op_assets.reads {
                             let base_kind = op_assets
@@ -812,6 +899,20 @@ impl AssetGraph {
             }
         }
 
+        // A step that creates a local-connection table after it was dropped (in the same
+        // step or an earlier step) replaces the table's contents.
+        let mut destroyed_through: BTreeSet<String> = BTreeSet::new();
+        for step_name in &graph.step_order {
+            if let Some(sa) = graph.steps.get_mut(step_name) {
+                destroyed_through.extend(sa.through_destroys.iter().cloned());
+                for table in &sa.through_creates {
+                    if destroyed_through.remove(table) {
+                        sa.through_replaces.insert(table.clone());
+                    }
+                }
+            }
+        }
+
         // A step that reads a file a list has made, by its own name, its folder's or another
         // pattern, reads the list's pattern: the name the list's step makes it under, so
         // each lookup by name finds the maker. Without this the file would be taken for
@@ -911,7 +1012,11 @@ impl AssetGraph {
             }
         }
 
-        BuiltAssetGraph { graph, sql_steps }
+        BuiltAssetGraph {
+            graph,
+            sql_steps,
+            condition_sqls,
+        }
     }
 
     /// Refuse a step whose query runs on a connection and names, unqualified, a table an
@@ -1218,8 +1323,9 @@ impl AssetGraph {
                 if affected.contains(step_name) {
                     continue;
                 }
-                // Check if this step reads any asset produced by an affected step (directly
-                // or as a file/path inside an earlier affected step's produced directory).
+                // Check if this step reads any asset produced by an affected step (directly,
+                // as a file inside an earlier produced directory or pattern, or via a
+                // glob/directory read covering an earlier created asset).
                 let reads_affected = step_assets.reads.iter().any(|read_asset| {
                     let read_kind = step_assets
                         .declared_kind
@@ -1233,7 +1339,7 @@ impl AssetGraph {
                                     .get(step_name.as_str())
                                     .zip(index_of.get(s.as_str()))
                                     .is_some_and(|(&step_pos, &p)| p < step_pos)
-                                    && sa.produces_or_contains(read_asset, read_kind))
+                                    && sa.feeds_read(read_asset, read_kind))
                         })
                     })
                 });
@@ -1249,23 +1355,45 @@ impl AssetGraph {
                                     .is_some_and(StepAssets::mutates_local_database)
                         })
                     });
-                // Or if it runs later and mutates, destroys, or tracks an asset created/rebuilt by an earlier affected step.
+                // Or if it runs later and mutates, destroys, or tracks an asset created/rebuilt
+                // by an earlier affected step (matching filesystem path spellings via
+                // `creates_matching`, and replacing local-connection table creates via
+                // `through_replaces`).
                 let mutates_earlier_affected =
                     index_of.get(step_name.as_str()).is_some_and(|&step_pos| {
-                        step_assets
+                        let direct = step_assets
                             .changes
                             .iter()
                             .chain(&step_assets.destroys)
                             .chain(&step_assets.tracks_creates)
                             .any(|mutated| {
+                                let kind = step_assets
+                                    .declared_kind
+                                    .get(mutated)
+                                    .copied()
+                                    .unwrap_or(AssetKind::Table);
                                 affected.iter().any(|s| {
                                     index_of.get(s.as_str()).is_some_and(|&p| p < step_pos)
                                         && self
                                             .steps
                                             .get(s)
-                                            .is_some_and(|sa| sa.creates.contains(mutated))
+                                            .is_some_and(|sa| sa.creates_matching(mutated, kind))
                                 })
-                            })
+                            });
+                        let through = step_assets
+                            .through_changes
+                            .iter()
+                            .chain(&step_assets.through_destroys)
+                            .any(|table| {
+                                affected.iter().any(|s| {
+                                    index_of.get(s.as_str()).is_some_and(|&p| p < step_pos)
+                                        && self
+                                            .steps
+                                            .get(s)
+                                            .is_some_and(|sa| sa.through_replaces.contains(table))
+                                })
+                            });
+                        direct || through
                     });
                 if reads_affected || whole_db_affected || mutates_earlier_affected {
                     affected.insert(step_name.clone());
@@ -1283,9 +1411,10 @@ impl AssetGraph {
     }
 
     /// Whether a strictly earlier step in `self.step_order` produces a `Directory` asset
-    /// containing `read_asset` (for example `EXPORT DATABASE 'dir'` producing `dir` while
-    /// a later step reads `dir/t.csv`). Scoped to earlier steps so a file read before a
-    /// later step overwrites its directory still hashes as an external input.
+    /// containing (or naming the same folder as) `read_asset` (for example `EXPORT DATABASE
+    /// 'dir'` producing `dir` while a later step reads `dir/t.csv`, or `produces: [dir/]`
+    /// read as `depends_on: [dir]`). Scoped to earlier steps so a file read before a later
+    /// step overwrites its directory still hashes as an external input.
     pub(crate) fn is_under_earlier_produced_directory(
         &self,
         step_name: &str,
@@ -1299,7 +1428,7 @@ impl AssetGraph {
                 self.step_order[..step_pos].iter().any(|earlier| {
                     self.steps
                         .get(earlier)
-                        .is_some_and(|sa| sa.produces_or_contains(read_asset, read_kind))
+                        .is_some_and(|sa| sa.produces_containing_directory(read_asset, read_kind))
                 })
             })
     }
@@ -1376,11 +1505,202 @@ fn check_written_path_against_inputs(
     Ok(())
 }
 
+fn normalize_fs_key(name: &str) -> String {
+    crate::manifest::normalize_declared_path(name).to_lowercase()
+}
+
+/// Whether `(a, a_kind)` and `(b, b_kind)` name the same asset.
+///
+/// Two filesystem assets (`File`, `Directory`, `Pattern`) compare by normalised
+/// lowercased path so `./build/out.csv` matches `build/out.csv` and `./sales` matches
+/// `sales/`. Two non-filesystem assets (`Table`, `Remote`) compare by lowercased name.
+/// A `Table` and a `File` match only when their raw lowercased names are identical, so a
+/// `command:` step's bare `produces: [orders]` (classified as `File`) matches SQL table
+/// `orders`, while an explicitly path-shaped `./orders` or a `Directory` like `./sales`
+/// stays distinct from table `orders` / `sales`.
+pub(crate) fn assets_match(a: &str, a_kind: AssetKind, b: &str, b_kind: AssetKind) -> bool {
+    let is_fs = |k: AssetKind| {
+        matches!(
+            k,
+            AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+        )
+    };
+    if is_fs(a_kind) && is_fs(b_kind) {
+        normalize_fs_key(a) == normalize_fs_key(b)
+    } else if a_kind == b_kind
+        || matches!(
+            (a_kind, b_kind),
+            (AssetKind::Table, AssetKind::File) | (AssetKind::File, AssetKind::Table)
+        )
+    {
+        a.to_lowercase() == b.to_lowercase()
+    } else {
+        false
+    }
+}
+
 impl StepAssets {
-    /// Whether this step produces `read_asset` directly, or produces a `Directory` asset
+    /// Whether this step creates an asset matching `(asset, kind)` by [`assets_match`].
+    pub(crate) fn creates_matching(&self, asset: &str, kind: AssetKind) -> bool {
+        self.creates.iter().any(|made| {
+            let made_kind = self
+                .declared_kind
+                .get(made)
+                .copied()
+                .unwrap_or(AssetKind::Table);
+            assets_match(made, made_kind, asset, kind)
+        })
+    }
+
+    /// The entry in `self.produces` matching `(asset, kind)` by [`assets_match`], if any.
+    pub(crate) fn produces_matching(&self, asset: &str, kind: AssetKind) -> Option<&String> {
+        self.produces.iter().find(|produced| {
+            let prod_kind = self
+                .declared_kind
+                .get(*produced)
+                .copied()
+                .unwrap_or(AssetKind::Table);
+            assets_match(produced, prod_kind, asset, kind)
+        })
+    }
+
+    /// Whether this step produces a `Directory` asset containing (or equal to) `read_asset`.
+    pub(crate) fn produces_containing_directory(
+        &self,
+        read_asset: &str,
+        read_kind: AssetKind,
+    ) -> bool {
+        if !matches!(
+            read_kind,
+            AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+        ) {
+            return false;
+        }
+        let read_norm = normalize_fs_key(read_asset);
+        self.produces.iter().any(|made| {
+            self.declared_kind.get(made) == Some(&AssetKind::Directory)
+                && asset_under_directory(&read_norm, &normalize_fs_key(made))
+        })
+    }
+
+    /// Whether this step (running earlier than the reader) feeds `read_asset`:
+    /// produces/contains it directly (`produces_or_contains`), creates a `Pattern`
+    /// matching a `File` read (`creates_or_contains`), or creates an asset covered by a
+    /// `Pattern` or `Directory` read (`creates_covered_by`).
+    pub(crate) fn feeds_read(&self, read_asset: &str, read_kind: AssetKind) -> bool {
+        self.produces_or_contains(read_asset, read_kind)
+            || self.creates_or_contains(read_asset, read_kind)
+            || !self.creates_covered_by(read_asset, read_kind).is_empty()
+    }
+
+    /// Whether this step produces `read_asset` directly (normalising filesystem paths so
+    /// `./build/out.csv` and `build/out.csv` match), or produces a `Directory` asset
     /// containing `read_asset`.
     pub(crate) fn produces_or_contains(&self, read_asset: &str, read_kind: AssetKind) -> bool {
-        if self.produces.contains(read_asset) {
+        self.set_or_contains(&self.produces, read_asset, read_kind)
+    }
+
+    /// Whether this step creates `read_asset` directly (normalising filesystem paths so
+    /// `./build/out.csv` and `build/out.csv` match), creates a `Directory` asset containing
+    /// `read_asset`, or creates a `Pattern` asset matching a `File` read (excluding in-place
+    /// `changes`).
+    pub(crate) fn creates_or_contains(&self, read_asset: &str, read_kind: AssetKind) -> bool {
+        if self.set_or_contains(&self.creates, read_asset, read_kind) {
+            return true;
+        }
+        if read_kind == AssetKind::File {
+            let read_norm = normalize_fs_key(read_asset);
+            let read_parts: Vec<&str> = read_norm.split('/').collect();
+            return self.creates.iter().any(|made| {
+                if self.declared_kind.get(made).copied() != Some(AssetKind::Pattern) {
+                    return false;
+                }
+                let made_norm = normalize_fs_key(made);
+                let pat_parts: Vec<&str> = made_norm.split('/').collect();
+                crate::runner::pattern_matches(&pat_parts, &read_parts)
+            });
+        }
+        false
+    }
+
+    /// Created file/directory/pattern assets of this step that fall inside or overlap a
+    /// `Pattern` or `Directory` read (`read_asset`) without matching the whole read via
+    /// [`Self::creates_or_contains`].
+    pub(crate) fn creates_covered_by(
+        &self,
+        read_asset: &str,
+        read_kind: AssetKind,
+    ) -> Vec<(String, AssetKind)> {
+        let mut covered = Vec::new();
+        match read_kind {
+            AssetKind::Directory => {
+                let read_norm = crate::manifest::normalize_declared_path(read_asset);
+                for made in &self.creates {
+                    let Some(made_kind) = self.declared_kind.get(made).copied() else {
+                        continue;
+                    };
+                    let made_norm = crate::manifest::normalize_declared_path(made);
+                    let matches = match made_kind {
+                        AssetKind::File | AssetKind::Directory => {
+                            asset_under_directory(made, read_asset)
+                        }
+                        AssetKind::Pattern => {
+                            asset_under_directory(made, read_asset)
+                                || crate::contract::pattern_can_match_under(&made_norm, &read_norm)
+                        }
+                        AssetKind::Table | AssetKind::Remote => false,
+                    };
+                    if matches {
+                        covered.push((made_norm, made_kind));
+                    }
+                }
+            }
+            AssetKind::Pattern => {
+                let read_norm = crate::manifest::normalize_declared_path(read_asset);
+                let pat_parts: Vec<&str> = read_norm.split('/').collect();
+                for made in &self.creates {
+                    let made_kind = self
+                        .declared_kind
+                        .get(made)
+                        .copied()
+                        .unwrap_or(AssetKind::Table);
+                    let made_norm = crate::manifest::normalize_declared_path(made);
+                    match made_kind {
+                        AssetKind::File => {
+                            let path_parts: Vec<&str> = made_norm.split('/').collect();
+                            if crate::runner::pattern_matches(&pat_parts, &path_parts) {
+                                covered.push((made_norm, made_kind));
+                            }
+                        }
+                        AssetKind::Directory => {
+                            let path_parts: Vec<&str> = made_norm.split('/').collect();
+                            if crate::runner::pattern_matches(&pat_parts, &path_parts)
+                                || crate::contract::pattern_can_match_under(&read_norm, &made_norm)
+                            {
+                                covered.push((made_norm, made_kind));
+                            }
+                        }
+                        AssetKind::Pattern => {
+                            if crate::block::may_meet(&made_norm, &read_norm, false) {
+                                covered.push((made_norm, made_kind));
+                            }
+                        }
+                        AssetKind::Table | AssetKind::Remote => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        covered
+    }
+
+    fn set_or_contains(
+        &self,
+        set: &BTreeSet<String>,
+        read_asset: &str,
+        read_kind: AssetKind,
+    ) -> bool {
+        if set.contains(read_asset) {
             return true;
         }
         if !matches!(
@@ -1389,9 +1709,23 @@ impl StepAssets {
         ) {
             return false;
         }
-        self.produces.iter().any(|produced| {
-            self.declared_kind.get(produced) == Some(&AssetKind::Directory)
-                && asset_under_directory(read_asset, produced)
+        let read_norm = normalize_fs_key(read_asset);
+        set.iter().any(|made| {
+            let made_kind = self
+                .declared_kind
+                .get(made)
+                .copied()
+                .unwrap_or(AssetKind::Table);
+            if !matches!(
+                made_kind,
+                AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+            ) {
+                return false;
+            }
+            let made_norm = normalize_fs_key(made);
+            made_norm == read_norm
+                || (made_kind == AssetKind::Directory
+                    && asset_under_directory(&read_norm, &made_norm))
         })
     }
 
@@ -3691,5 +4025,262 @@ steps:
                 .contains(&"export_db".to_string())
         );
         let _ = (dir, manifest);
+    }
+
+    #[test]
+    fn assets_match_and_step_assets_normalise_paths_without_colliding_tables() {
+        assert!(assets_match(
+            "./build/Out.csv",
+            AssetKind::File,
+            "build/out.csv",
+            AssetKind::File
+        ));
+        assert!(assets_match(
+            "./out.csv",
+            AssetKind::File,
+            "out.csv",
+            AssetKind::File
+        ));
+        assert!(assets_match(
+            "./sales",
+            AssetKind::Directory,
+            "sales/",
+            AssetKind::Directory
+        ));
+        assert!(assets_match(
+            "Sales",
+            AssetKind::Table,
+            "sales",
+            AssetKind::Table
+        ));
+        assert!(assets_match(
+            "https://Example.com/a",
+            AssetKind::Remote,
+            "https://example.com/a",
+            AssetKind::Remote
+        ));
+        // Bare `command:` `produces: [orders]` (File) matches SQL table `orders`, while
+        // explicitly path-shaped `./orders` or directory `./sales` / `sales` stays distinct.
+        assert!(assets_match(
+            "orders",
+            AssetKind::File,
+            "orders",
+            AssetKind::Table
+        ));
+        assert!(assets_match(
+            "orders",
+            AssetKind::Table,
+            "orders",
+            AssetKind::File
+        ));
+        assert!(!assets_match(
+            "./orders",
+            AssetKind::File,
+            "orders",
+            AssetKind::Table
+        ));
+        assert!(!assets_match(
+            "./sales",
+            AssetKind::Directory,
+            "sales",
+            AssetKind::Table
+        ));
+        assert!(!assets_match(
+            "sales",
+            AssetKind::Directory,
+            "sales",
+            AssetKind::Table
+        ));
+        assert!(!assets_match(
+            "orders",
+            AssetKind::Table,
+            "orders",
+            AssetKind::Remote
+        ));
+        assert!(!assets_match(
+            "https://example.com/a",
+            AssetKind::Remote,
+            "https://example.com/a",
+            AssetKind::File
+        ));
+
+        let mut sa = StepAssets::default();
+        sa.record_created("./build/out.csv", AssetKind::File);
+        sa.record_created("./build/dir/", AssetKind::Directory);
+        sa.record_created("./build/raw/*.csv", AssetKind::Pattern);
+        sa.record_created("tbl", AssetKind::Table);
+
+        assert!(sa.creates_matching("build/out.csv", AssetKind::File));
+        assert!(sa.creates_matching("build/dir", AssetKind::Directory));
+        assert!(sa.creates_matching("tbl", AssetKind::Table));
+        assert!(sa.creates_matching("tbl", AssetKind::File));
+        assert!(!sa.creates_matching("./tbl", AssetKind::File));
+        assert!(!sa.creates_matching("tbl", AssetKind::Directory));
+
+        assert!(sa.produces_or_contains("build/out.csv", AssetKind::File));
+        assert_eq!(
+            sa.produces_matching("build/out.csv", AssetKind::File)
+                .map(String::as_str),
+            Some("./build/out.csv")
+        );
+        assert_eq!(
+            sa.produces_matching("build/dir/sub.csv", AssetKind::File),
+            None
+        );
+        assert!(sa.creates_or_contains("build/out.csv", AssetKind::File));
+        assert!(sa.creates_or_contains("build/dir/sub.csv", AssetKind::File));
+        assert!(sa.creates_or_contains("build/raw/a.csv", AssetKind::File));
+        assert!(!sa.creates_or_contains("./tbl", AssetKind::File));
+        assert!(!sa.creates_or_contains("build/other.csv", AssetKind::File));
+        assert!(!sa.creates_or_contains("missing_tbl", AssetKind::Table));
+    }
+
+    #[test]
+    fn downstream_steps_propagates_mutations_across_path_spellings_and_through_creates() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("models")).unwrap();
+        std::fs::write(
+            p.join("models/init_if_absent.sql"),
+            "CREATE TABLE IF NOT EXISTS side.t (id INT);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/drop_and_create.sql"),
+            "DROP TABLE IF EXISTS side.u;\nCREATE TABLE side.u (id INT);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/insert_u.sql"),
+            "INSERT INTO side.u VALUES (1);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/drop_v.sql"),
+            "DROP TABLE IF EXISTS side.v;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/create_v.sql"),
+            "CREATE TABLE side.v (id INT);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/insert_v.sql"),
+            "INSERT INTO side.v VALUES (1);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/make_t.sql"),
+            "CREATE OR REPLACE TABLE side.t AS SELECT 1 AS id;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/bump_t.sql"),
+            "INSERT INTO side.t VALUES (2);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/insert_t.sql"),
+            "INSERT INTO side.t VALUES (3);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/write_part.sql"),
+            "COPY (SELECT 1 AS id) TO 'build/raw/a.parquet' (FORMAT PARQUET);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/read_glob.sql"),
+            "CREATE OR REPLACE TABLE summary AS SELECT * FROM read_parquet('build/raw/*.parquet');\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/read_csv_file.sql"),
+            "CREATE OR REPLACE TABLE csv_summary AS SELECT * FROM read_csv('build/glob/a.csv');\n",
+        )
+        .unwrap();
+
+        let manifest = Manifest::from_yaml_str(
+            "name: mut_prop\nengine: duckdb\nconnections:\n  side:\n    type: duckdb\n    path: ./build/side.db\nsteps:\n  - name: make_side\n    command: true\n    produces: [build/side.db]\n  - name: init_if_absent\n    sql: models/init_if_absent.sql\n  - name: make_t\n    sql: models/make_t.sql\n  - name: bump_t\n    sql: models/bump_t.sql\n  - name: insert_t\n    sql: models/insert_t.sql\n  - name: drop_and_create\n    sql: models/drop_and_create.sql\n  - name: insert_u\n    sql: models/insert_u.sql\n  - name: drop_v\n    sql: models/drop_v.sql\n  - name: create_v\n    sql: models/create_v.sql\n  - name: insert_v\n    sql: models/insert_v.sql\n  - name: write_part\n    sql: models/write_part.sql\n  - name: read_glob\n    sql: models/read_glob.sql\n  - name: write_glob\n    command: true\n    produces: [build/glob/*.csv]\n  - name: read_csv_file\n    sql: models/read_csv_file.sql\n  - name: dw_replace\n    op: database_write@1\n    with:\n      table: summary\n      connection: side\n      into: r\n      mode: replace\n  - name: dw_add_new\n    op: database_write@1\n    with:\n      table: summary\n      connection: side\n      into: a\n      mode: add_new\n      key: [id]\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, p);
+
+        let from_file = graph.downstream_steps(&["make_side".to_string()]);
+        assert!(from_file.contains(&"insert_t".to_string()), "{from_file:?}");
+
+        let from_table = graph.downstream_steps(&["make_t".to_string()]);
+        assert!(
+            from_table.contains(&"bump_t".to_string())
+                && from_table.contains(&"insert_t".to_string()),
+            "{from_table:?}"
+        );
+
+        // `DROP` + `CREATE` in one step or split across steps replaces the table.
+        let from_drop_create = graph.downstream_steps(&["drop_and_create".to_string()]);
+        assert!(
+            from_drop_create.contains(&"insert_u".to_string()),
+            "{from_drop_create:?}"
+        );
+        let from_split_create = graph.downstream_steps(&["create_v".to_string()]);
+        assert!(
+            from_split_create.contains(&"insert_v".to_string()),
+            "{from_split_create:?}"
+        );
+
+        // `CREATE TABLE IF NOT EXISTS` does not replace existing rows, so it does not
+        // force `bump_t` / `insert_t` to repeat.
+        let from_if_absent = graph.downstream_steps(&["init_if_absent".to_string()]);
+        assert!(
+            !from_if_absent.contains(&"insert_t".to_string()),
+            "{from_if_absent:?}"
+        );
+
+        // An earlier in-place mutator (`bump_t`) does not force a later mutator (`insert_t`).
+        let from_bump = graph.downstream_steps(&["bump_t".to_string()]);
+        assert!(
+            !from_bump.contains(&"insert_t".to_string()),
+            "{from_bump:?}"
+        );
+
+        // `database_write` mode `replace` records `through_replaces`, while `add_new` does not.
+        assert!(
+            graph.steps["dw_replace"]
+                .through_replaces
+                .contains("side.r")
+        );
+        assert!(
+            !graph.steps["dw_add_new"]
+                .through_replaces
+                .contains("side.a")
+        );
+        assert!(graph.steps["dw_add_new"].through_creates.contains("side.a"));
+
+        // Glob reader links to file maker, and file reader links to glob maker.
+        assert!(
+            graph
+                .downstream_steps(&["write_part".to_string()])
+                .contains(&"read_glob".to_string())
+        );
+        assert!(
+            graph
+                .downstream_steps(&["write_glob".to_string()])
+                .contains(&"read_csv_file".to_string())
+        );
+
+        // A file produced under another spelling (`build/side.db` vs `./build/side.db`)
+        // is not "under an earlier produced directory", while a folder produced with a
+        // trailing slash (`build/raw_dir/`) IS a containing directory for `build/raw_dir`.
+        assert!(!graph.is_under_earlier_produced_directory(
+            "insert_t",
+            "./build/side.db",
+            AssetKind::File
+        ));
+        let mut dir_sa = StepAssets::default();
+        dir_sa.record_created("build/raw_dir/", AssetKind::Directory);
+        assert!(dir_sa.produces_containing_directory("build/raw_dir", AssetKind::File));
+        assert!(dir_sa.produces_containing_directory("build/raw_dir/*.csv", AssetKind::Pattern));
+        assert!(!dir_sa.produces_containing_directory("build/raw_dir", AssetKind::Table));
     }
 }

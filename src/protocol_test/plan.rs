@@ -41,6 +41,15 @@ pub(crate) struct TestPlan {
     /// Whether the copy's top-level `engine:` becomes `duckdb`: the engine is another
     /// database's, and every step whose query ran on it has a table fixture.
     pub engine_to_duckdb: bool,
+    /// Assets created by steps removed from conditional blocks (replaced by fixtures or
+    /// served files), keyed by block name, so the copy's `arc run` still counts them as
+    /// made by the block.
+    pub placed_block_assets: BTreeMap<String, PlacedBlockEntry>,
+    /// Whether `placed_block_assets` should also drive `upstream_skipped` and two-yes
+    /// checks in the copy (`true` for `arc test`, where a fixtured conditional block's
+    /// condition still decides whether downstream steps run; `false` for `arc lake check`,
+    /// where the served file is already present on disk).
+    pub placed_assets_drive_skips: bool,
 }
 
 /// One path a test's run writes, and who writes it.
@@ -166,6 +175,10 @@ pub(crate) fn plan_test(
     dir: &Path,
     test: &ProtocolTest,
 ) -> std::result::Result<TestPlan, String> {
+    crate::check::refuse_conditional_check_reads_outer(manifest, dir, graph)
+        .map_err(|e| e.to_string())?;
+    crate::block::refuse_conditional_outer_asset_writes(manifest, graph)
+        .map_err(|e| e.to_string())?;
     let no_assets = StepAssets::default();
     let assets = |step: &Step| step_assets(graph, step, &no_assets);
     let declared = |step: &Step, lowered: &str| declared_case(assets(step), lowered);
@@ -568,13 +581,127 @@ pub(crate) fn plan_test(
         }
     }
 
+    let fixtured_steps: BTreeSet<&str> = placements.iter().map(|p| p.step_name.as_str()).collect();
+    let kept_reads: BTreeSet<String> = manifest
+        .leaves()
+        .into_iter()
+        .filter(|s| !removed_steps.contains(&s.name))
+        .filter_map(|s| graph.steps.get(&s.name))
+        .flat_map(|sa| {
+            sa.reads
+                .iter()
+                .chain(sa.through_reads.values().flatten())
+                .chain(sa.changes.iter())
+                .chain(sa.through_changes.iter())
+                .chain(sa.destroys.iter())
+                .chain(sa.through_destroys.iter())
+                .chain(sa.tracks_creates.iter())
+                .cloned()
+        })
+        .collect();
+    let placed_block_assets = placed_block_assets(manifest, graph, |block, step| {
+        if !removed_steps.iter().any(|r| r == &step.name) {
+            return false;
+        }
+        if fixtured_steps.contains(step.name.as_str()) {
+            return true;
+        }
+        // Removed publishing steps inside a conditional block (e.g. `database_write@1`
+        // writing a local connection table) still belong to the block whenever the block
+        // keeps another step (such as a check on that table) or a kept step reads/mutates
+        // what the publishing step creates.
+        let block_keeps_a_step = block
+            .steps
+            .iter()
+            .flatten()
+            .any(|inner| !removed_steps.contains(&inner.name));
+        if block_keeps_a_step {
+            return true;
+        }
+        graph.steps.get(&step.name).is_some_and(|sa| {
+            sa.creates
+                .iter()
+                .chain(&sa.through_creates)
+                .any(|asset| kept_reads.contains(asset))
+        })
+    });
+    // `rewrite_manifest` retains an emptied conditional block (`only_if:`, no `for_each:`)
+    // that appears in `placed_block_assets` so its condition still evaluates in the copy;
+    // enforce the same offline/remote refusal that `inspect_protocol` applies to blocks
+    // with unremoved steps.
+    for block in manifest.blocks() {
+        let retained_emptied = block.only_if.is_some()
+            && block.for_each.is_none()
+            && placed_block_assets.contains_key(&block.name)
+            && block
+                .steps
+                .iter()
+                .flatten()
+                .all(|inner| removed_steps.contains(&inner.name));
+        let Some(a) = graph.steps.get(&block.name).filter(|_| retained_emptied) else {
+            continue;
+        };
+        let kind = |name: &String| a.declared_kind.get(name).copied();
+        refuse_remote(
+            &reach,
+            &format!("block '{}'", block.name),
+            "a fixture cannot stand in for a block's list or condition",
+            a.reads.iter().map(|r| (declared_case(a, r), kind(r))),
+            a.produces.iter().map(|p| (declared_case(a, p), kind(p))),
+        )?;
+    }
     Ok(TestPlan {
         removed_steps,
         placements,
         writes,
         removed_connections,
         engine_to_duckdb,
+        placed_block_assets,
+        placed_assets_drive_skips: true,
     })
+}
+
+/// Assets created by replaced steps inside one conditional block (`only_if:`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlacedBlockEntry {
+    pub creates: Vec<(String, AssetKind)>,
+    pub through_creates: Vec<String>,
+}
+
+/// Assets created by steps inside conditional blocks (`only_if:`) that were replaced by
+/// fixtures or served files in the test or served copy, keyed by block name.
+pub(super) fn placed_block_assets(
+    manifest: &Manifest,
+    graph: &AssetGraph,
+    mut include_step: impl FnMut(&Step, &Step) -> bool,
+) -> BTreeMap<String, PlacedBlockEntry> {
+    let mut out: BTreeMap<String, PlacedBlockEntry> = BTreeMap::new();
+    for block in manifest.blocks() {
+        if block.only_if.is_none() {
+            continue;
+        }
+        for step in block.steps.as_deref().unwrap_or_default() {
+            if !include_step(block, step) {
+                continue;
+            }
+            if let Some(sa) = graph.steps.get(&step.name) {
+                let entry = out.entry(block.name.clone()).or_default();
+                for asset in &sa.creates {
+                    let kind = sa
+                        .declared_kind
+                        .get(asset)
+                        .copied()
+                        .unwrap_or(AssetKind::Table);
+                    entry.creates.push((asset.clone(), kind));
+                }
+                for table in &sa.through_creates {
+                    entry.through_creates.push(table.clone());
+                }
+            }
+        }
+    }
+    out.retain(|_, entry| !entry.creates.is_empty() || !entry.through_creates.is_empty());
+    out
 }
 
 fn step_assets<'a>(graph: &'a AssetGraph, step: &Step, empty: &'a StepAssets) -> &'a StepAssets {

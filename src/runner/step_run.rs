@@ -59,10 +59,22 @@ pub(super) struct Progress {
     pub(super) run_written: Vec<WrittenOutput>,
     /// Downstream steps made stale at runtime after an upstream step executed.
     pub(super) live_stale: std::collections::HashSet<String>,
+    /// Conditional blocks that already answered yes in this run, with the assets and
+    /// connection-table targets their inner steps create, so a second block saying yes
+    /// and sharing one is stopped before its steps start.
+    pub(super) yes_blocks: Vec<YesBlock>,
     pub(super) executed: usize,
     pub(super) succeeded: usize,
     pub(super) skipped: usize,
     pub(super) total_retries: usize,
+}
+
+/// A conditional block that answered yes in the current run, recording the created
+/// assets and connection-table targets its steps own.
+pub(super) struct YesBlock {
+    pub(super) name: String,
+    pub(super) assets: Vec<(String, crate::asset_kind::AssetKind)>,
+    pub(super) through_creates: std::collections::BTreeSet<String>,
 }
 
 /// The status the run's state row takes when a step ends the run with `err`.
@@ -108,6 +120,17 @@ impl StepRun<'_> {
         step: &crate::manifest::Step,
         progress: &mut Progress,
     ) -> Result<()> {
+        if super::block_run::is_upstream_skipped(
+            step,
+            self.manifest,
+            self.dir,
+            self.asset_graph,
+            &progress.step_outcomes,
+        )? {
+            super::block_run::skip_leaf(self, step, SkipReason::UpstreamSkipped, progress);
+            return Ok(());
+        }
+
         let (is_stale, skip_reason) = if self.overrides.no_publish && step_publishes(step) {
             (false, Some(SkipReason::ChildPublishDisabled))
         } else {
@@ -186,6 +209,7 @@ impl StepRun<'_> {
                     measure,
                     packs: Vec::new(),
                     child_run: None,
+                    block_info: None,
                 },
             );
             return Ok(());
@@ -231,6 +255,7 @@ impl StepRun<'_> {
                         measure: None,
                         packs: Vec::new(),
                         child_run: None,
+                        block_info: None,
                     },
                 );
                 return Err(err);
@@ -285,6 +310,7 @@ impl StepRun<'_> {
                             measure: None,
                             packs: Vec::new(),
                             child_run: None,
+                            block_info: None,
                         },
                     );
                     return Err(err);
@@ -1151,6 +1177,7 @@ impl StepRun<'_> {
                             measure,
                             packs: pack_usages,
                             child_run: output.child_run,
+                            block_info: None,
                         },
                     );
                     break;
@@ -1272,6 +1299,7 @@ impl StepRun<'_> {
                             measure: None,
                             packs: Vec::new(),
                             child_run: None,
+                            block_info: None,
                         },
                     );
                     return Err(e);
@@ -1320,6 +1348,7 @@ impl StepRun<'_> {
                     measure: None,
                     packs: Vec::new(),
                     child_run,
+                    block_info: None,
                 },
             );
             return Err(err);
@@ -1376,6 +1405,7 @@ impl StepRun<'_> {
                 measure: None,
                 packs: Vec::new(),
                 child_run,
+                block_info: None,
             },
         );
         err
