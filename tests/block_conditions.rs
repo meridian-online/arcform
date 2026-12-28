@@ -3132,3 +3132,71 @@ steps:
         "active a.csv must be kept and leftover old.csv omitted: {raw_out2}"
     );
 }
+
+#[test]
+fn declared_file_output_matched_by_skipped_glob_producer_is_not_made_when_absent_or_leftover() {
+    let dir = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+params:
+  make_files:
+    type: string
+    default: "no"
+outputs:
+  - build/raw/a.csv
+steps:
+  - name: if_files
+    only_if: "SELECT getenv('ARC_PARAM_MAKE_FILES') = 'yes'"
+    steps:
+      - name: write_glob
+        command: "mkdir -p build/raw && printf 'id\\n1\\n' > build/raw/a.csv"
+        produces:
+          - build/raw/*.csv
+"#,
+    )]);
+
+    // Run 1 (no): build/raw/a.csv is absent; skipped glob producer accounts for it, so the
+    // run succeeds with not_made: true and files: [].
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_files", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    let out1 = l1["outputs"]
+        .as_array()
+        .expect("outputs array")
+        .iter()
+        .find(|o| o["path"] == "build/raw/a.csv")
+        .unwrap_or_else(|| panic!("missing output in {l1}"));
+    assert_eq!(out1["not_made"], true, "{out1}");
+    assert_eq!(out1["files"].as_array().unwrap().len(), 0, "{out1}");
+
+    // Run 2 (yes): build/raw/a.csv is created and hashed.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_files", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    let out2 = l2["outputs"]
+        .as_array()
+        .expect("outputs array")
+        .iter()
+        .find(|o| o["path"] == "build/raw/a.csv")
+        .unwrap_or_else(|| panic!("missing output in {l2}"));
+    assert!(
+        out2.get("not_made").is_none() || out2["not_made"] == false,
+        "{out2}"
+    );
+    assert_eq!(out2["files"].as_array().unwrap().len(), 1, "{out2}");
+
+    // Run 3 (no after yes): build/raw/a.csv is still on disk from run 2, and must STILL be
+    // recorded as not_made: true with files: [] rather than hashing the stale copy.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_files", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    let out3 = l3["outputs"]
+        .as_array()
+        .expect("outputs array")
+        .iter()
+        .find(|o| o["path"] == "build/raw/a.csv")
+        .unwrap_or_else(|| panic!("missing output in {l3}"));
+    assert_eq!(out3["not_made"], true, "{out3}");
+    assert_eq!(out3["files"].as_array().unwrap().len(), 0, "{out3}");
+}

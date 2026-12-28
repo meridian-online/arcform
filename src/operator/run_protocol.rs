@@ -1491,15 +1491,23 @@ fn skipped_output_block(child_contract: &Contract, norm_output: &str) -> Option<
 
     let mut frontier: Vec<String> = Vec::new();
     let mut visited: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let key_parts: Vec<&str> = key.split('/').collect();
     for asset in &child_contract.assets {
-        if !matches!(asset.kind.as_str(), "file" | "directory") {
-            continue;
-        }
         let asset_key =
             normalize_declared_path(asset.path.as_deref().unwrap_or(&asset.name)).to_lowercase();
-        let matches = asset_key == key
-            || asset_key.starts_with(&prefix)
-            || (asset.kind == "directory" && key.starts_with(&format!("{asset_key}/")));
+        let is_pattern = asset_key.contains(['*', '?', '[']);
+        if !matches!(asset.kind.as_str(), "file" | "directory") && !is_pattern {
+            continue;
+        }
+        let matches = if is_pattern {
+            let pat_parts: Vec<&str> = asset_key.split('/').collect();
+            crate::runner::pattern_matches(&pat_parts, &key_parts)
+                || crate::contract::pattern_can_match_under(&asset_key, &key)
+        } else {
+            asset_key == key
+                || asset_key.starts_with(&prefix)
+                || (asset.kind == "directory" && key.starts_with(&format!("{asset_key}/")))
+        };
         if matches
             && let Some(producer) = &asset.produced_by
             && visited.insert(producer.clone())

@@ -1465,8 +1465,13 @@ pub(crate) fn skipped_outputs_for_run(
                 let prod_norm = crate::manifest::normalize_declared_path(created).to_lowercase();
                 let is_whole = prod_norm == key
                     || (prod_kind == AssetKind::Directory
-                        && key.starts_with(&format!("{prod_norm}/")));
-                let is_inner = prod_norm.starts_with(&prefix);
+                        && key.starts_with(&format!("{prod_norm}/")))
+                    || (prod_kind == AssetKind::Pattern
+                        && file_covered_by_asset(&key, &prod_norm, AssetKind::Pattern));
+                let is_inner = !is_whole
+                    && (prod_norm.starts_with(&prefix)
+                        || (prod_kind == AssetKind::Pattern
+                            && pattern_can_match_under(&prod_norm, &key)));
                 if is_whole || is_inner {
                     if step_active {
                         active_assets.push((prod_norm.clone(), prod_kind));
@@ -1582,6 +1587,29 @@ fn file_covered_by_asset(rel_norm: &str, asset_norm: &str, kind: AssetKind) -> b
             crate::runner::pattern_matches(&pat_parts, &path_parts)
         }
         AssetKind::Table | AssetKind::Remote => false,
+    }
+}
+
+/// Whether a glob pattern `pat_norm` can match files inside declared folder `dir_norm`
+/// (for example `build/**/*.csv` matching files under `build/raw`).
+pub(crate) fn pattern_can_match_under(pat_norm: &str, dir_norm: &str) -> bool {
+    let pat_parts: Vec<&str> = pat_norm.split('/').collect();
+    let dir_parts: Vec<&str> = dir_norm.split('/').collect();
+    pattern_parts_can_match_under(&pat_parts, &dir_parts)
+}
+
+fn pattern_parts_can_match_under(pat: &[&str], dir: &[&str]) -> bool {
+    match (pat.split_first(), dir.split_first()) {
+        (Some(_), None) => true,
+        (None, _) => false,
+        (Some((&"**", rest)), Some((_, dir_below))) => {
+            pattern_parts_can_match_under(rest, dir)
+                || pattern_parts_can_match_under(pat, dir_below)
+        }
+        (Some((head, rest)), Some((dir_head, dir_below))) => {
+            crate::runner::component_matches(head, dir_head)
+                && pattern_parts_can_match_under(rest, dir_below)
+        }
     }
 }
 
