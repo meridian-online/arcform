@@ -5388,10 +5388,14 @@
     },
     {
      "word": "Score"
+    },
+    {
+     "source": "KNIME",
+     "word": "SVM Predictor"
     }
    ],
    "long_name": "apply-model",
-   "sentence": "Score each row of a table with a model an earlier step trained, adding its prediction and, for a classifier, how probable it is.",
+   "sentence": "Score each row of a table with a model an earlier step trained, adding its prediction and, when the model gives one, how probable it is.",
    "title": "Apply a model"
   },
   {
@@ -7423,6 +7427,34 @@
   {
    "aliases": [
     {
+     "word": "Classification"
+    },
+    {
+     "source": "scikit-learn",
+     "word": "LinearSVC"
+    },
+    {
+     "word": "Multinomial logistic regression"
+    },
+    {
+     "word": "Softmax regression"
+    },
+    {
+     "word": "Support Vector Machine"
+    },
+    {
+     "source": "KNIME",
+     "word": "SVM Learner"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "sklearn_linear",
+   "sentence": "Train a softmax regression or a linear SVM with scikit-learn, and keep the model as a table to read or apply later.",
+   "title": "Train a softmax regression or linear SVM with scikit-learn"
+  },
+  {
+   "aliases": [
+    {
      "word": "Load model"
     },
     {
@@ -7507,6 +7539,36 @@
    "long_name": "surprise",
    "sentence": "Recommend the top items for each user from a Parquet file of their ratings, and write predicted ratings when asked.",
    "title": "Recommend items to users with Surprise"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Baum-Welch"
+    },
+    {
+     "word": "HMM"
+    },
+    {
+     "source": "hmmlearn",
+     "word": "hmmlearn"
+    },
+    {
+     "word": "Regime detection"
+    },
+    {
+     "word": "Sequence labelling"
+    },
+    {
+     "word": "State decoding"
+    },
+    {
+     "word": "Viterbi"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "hmmlearn",
+   "sentence": "Fit a hidden Markov model to the sequences in a Parquet file and write the most likely state of each row, and the model and each sequence's log-likelihood when asked.",
+   "title": "Find hidden states in sequences with hmmlearn"
   },
   {
    "aliases": [

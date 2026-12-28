@@ -544,12 +544,36 @@ fn a_script_cache_that_cannot_be_written_stops_the_step() {
                     ydf_apply::CACHE_DIR,
                 )
             }
+            "sklearn_linear" => {
+                let with: Value = serde_yaml::from_str(
+                    "table: t\ntarget_column: y\nfeatures: [x]\nalgorithm: linear_svm\nmodel: m",
+                )
+                .unwrap();
+                (
+                    sklearn_linear::SklearnLinear
+                        .run(&with, &ctx)
+                        .expect_err("a script cache that cannot be written must stop the step"),
+                    sklearn_linear::CACHE_DIR,
+                )
+            }
             "surprise" => (
                 Surprise
                     .run(&surprise_with(""), &ctx)
                     .expect_err("a script cache that cannot be written must stop the step"),
                 SURPRISE_CACHE_DIR,
             ),
+            "hmmlearn" => {
+                let with: Value = serde_yaml::from_str(
+                    "input: in.parquet\norder_by: step\nvalues: [x]\nstates: 2\nout: out.parquet",
+                )
+                .unwrap();
+                (
+                    hmmlearn::Hmmlearn
+                        .run(&with, &ctx)
+                        .expect_err("a script cache that cannot be written must stop the step"),
+                    hmmlearn::CACHE_DIR,
+                )
+            }
             "dlt" => {
                 let with: Value = serde_yaml::from_str(
                     "source: {client: {base_url: 'https://api.example.org/'}, resources: [r]}\nout: out.jsonl",
@@ -600,11 +624,17 @@ fn a_script_cache_that_cannot_be_written_stops_the_step() {
         ("ydf", YDF_CACHE_DIR, YDF_SCRIPT_FILE),
         ("ydf_apply", ydf_apply::CACHE_DIR, "ydf_apply.py"),
         (
+            "sklearn_linear",
+            sklearn_linear::CACHE_DIR,
+            "sklearn_linear.py",
+        ),
+        (
             "statsforecast",
             STATSFORECAST_CACHE_DIR,
             STATSFORECAST_SCRIPT_FILE,
         ),
         ("surprise", SURPRISE_CACHE_DIR, SURPRISE_SCRIPT_FILE),
+        ("hmmlearn", hmmlearn::CACHE_DIR, hmmlearn::SCRIPT_FILE),
         ("dlt", DLT_CACHE_DIR, DLT_SCRIPT_FILE),
         (
             "frictionless_validate",

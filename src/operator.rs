@@ -47,6 +47,7 @@ mod finetype_validate;
 mod frictionless_validate;
 mod google_sheets_write;
 mod headers_env;
+mod hmmlearn;
 mod html_link_discover;
 mod http_fetch;
 mod image_embed;
@@ -64,6 +65,7 @@ mod pdf_read;
 pub(crate) mod pinned_script;
 mod process;
 mod reconcile;
+mod sklearn_linear;
 // Only its test reads it: the generated README sections are checked, not built.
 #[cfg(test)]
 mod reference;
@@ -495,7 +497,9 @@ static SPLINK: Splink = Splink;
 static YDF: Ydf = Ydf;
 static STATSFORECAST: Statsforecast = Statsforecast;
 static SURPRISE: Surprise = Surprise;
+static HMMLEARN: hmmlearn::Hmmlearn = hmmlearn::Hmmlearn;
 static YDF_APPLY: ydf_apply::YdfApply = ydf_apply::YdfApply;
+static SKLEARN_LINEAR: sklearn_linear::SklearnLinear = sklearn_linear::SklearnLinear;
 static MODEL_STORE: model_store::ModelStore = model_store::ModelStore;
 static DLT: Dlt = Dlt;
 static UMAP_PROJECT: UmapProject = UmapProject;
@@ -547,9 +551,11 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &SPLINK,
         &YDF,
         &YDF_APPLY,
+        &SKLEARN_LINEAR,
         &MODEL_STORE,
         &STATSFORECAST,
         &SURPRISE,
+        &HMMLEARN,
         &DLT,
         &UMAP_PROJECT,
         &UV,
@@ -822,10 +828,9 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         | "encrypt_column"
         | "standardise_contact"
         | "parse_international_address" => Some("shape"),
-        "splink" | "ydf" | "ydf_apply" | "model_store" | "statsforecast" | "surprise"
-        | "umap_project" | "reconcile" | "image_embed" | "analyse_text" | "find_topics" => {
-            Some("model")
-        }
+        "splink" | "ydf" | "ydf_apply" | "sklearn_linear" | "model_store" | "statsforecast"
+        | "surprise" | "hmmlearn" | "umap_project" | "reconcile" | "image_embed"
+        | "analyse_text" | "find_topics" => Some("model"),
         "parquet_export"
         | "datapackage_describe"
         | "describe_write"
@@ -1089,13 +1094,24 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             }),
             &["model", "score", "out"],
         ),
+        "sklearn_linear" => object(
+            json!({
+                "table": { "type": "string", "description": "The table of rows to learn from. A row missing the target or a feature is left out." },
+                "target_column": { "type": "string", "description": "The column holding the class the model learns to predict, of two or more." },
+                "features": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The numeric columns the model learns from. Turn a category into numbers with `encode-column` first. The step scales them for training itself." },
+                "algorithm": { "type": "string", "enum": sklearn_linear::ALGORITHMS, "description": "`softmax_regression` gives each class a probability. `linear_svm` separates each class from the rest by the widest margin and gives no probability, so `apply-model` refuses `probability_column` for it." },
+                "regularisation": { "type": "number", "exclusiveMinimum": 0, "default": 1.0, "description": "How strongly large coefficients are held back: the inverse of scikit-learn's `C`. Raise it when the model does well on its own rows and badly on new ones." },
+                "model": { "type": "string", "description": "The table the model is written to, one row per parameter, as `train-linear-model` writes one. `apply-model` scores with it and `model_store` saves it." }
+            }),
+            &["table", "target_column", "features", "algorithm", "model"],
+        ),
         "model_store" => object(
             json!({
-                "table": { "type": "string", "description": "The model table to save, as `train-linear-model` made it. Set it with `store`." },
+                "table": { "type": "string", "description": "The model table to save, as `train-linear-model` or `sklearn_linear` made it. Set it with `store`." },
                 "store": { "type": "string", "description": "The folder the model is saved to, relative to the protocol directory. It is replaced on every run, so it must be absent, empty or a saved model already; the step refuses to replace any other folder." },
                 "from": { "type": "string", "description": "The folder of a saved model to load. Set it with `into`, `library` and `library_version`." },
                 "into": { "type": "string", "description": "The table the saved model is loaded into, which `apply-model` reads." },
-                "library": { "type": "string", "description": "The library the loaded model must have been trained with, as the model table's `library` column names it: `duckdb` or `stats_duck`. The step refuses a model of another." },
+                "library": { "type": "string", "description": "The library the loaded model must have been trained with, as the model table's `library` column names it: `duckdb`, `scikit-learn` or `stats_duck`. The step refuses a model of another." },
                 "library_version": { "type": "string", "description": "The version of `library` the loaded model must have been trained with, as the model table's `library_version` column holds it. The step refuses a model of another version." }
             }),
             &[],
@@ -1130,6 +1146,24 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "predictions": { "type": "string", "description": "A Parquet file to write predicted ratings to: the rows and columns of `pairs` plus `predicted_rating`, or, without `pairs`, every user and item in the table that have no rating together, which is close to users times items rows." }
             }),
             &["ratings", "user", "item", "rating", "out"],
+        ),
+        "hmmlearn" => object(
+            json!({
+                "input": { "type": "string", "description": "The Parquet file of observations, one row for each step of a sequence, relative to the protocol directory. A NULL in a column the step uses is refused: filter or fill it in a SQL step first." },
+                "sequence": { "type": "string", "description": "The column that says which sequence a row belongs to: text, an integer or another type that is not a floating-point number. Sequences may differ in length, and one model is fitted to them all. Leave it out when the whole table is one sequence." },
+                "order_by": { "type": "string", "description": "The column that orders the rows of a sequence: a number, a date or a time. Only the order counts, not the gap between two rows. Two rows of a sequence at the same place are refused." },
+                "values": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The observed columns: one or more numeric columns for `gaussian`, one or more columns of whole numbers of 0 or more for `poisson`, and exactly one column of text, integers or booleans for `categorical`. A column holding one value throughout is refused." },
+                "states": { "type": "integer", "minimum": 1, "description": "How many hidden states the model has." },
+                "emissions": { "type": "string", "enum": hmmlearn::EMISSIONS, "default": "gaussian", "description": "What a state gives off. `gaussian`: numbers around a mean, with a covariance. `poisson`: counts at a rate. `categorical`: symbols, each with a probability." },
+                "covariance": { "type": "string", "enum": hmmlearn::COVARIANCES, "description": "How `gaussian` columns vary together. `diag`, used when unset: each state has a variance for each column. `full`: each state has a whole covariance matrix. `tied`: every state shares one. Refused with other emissions." },
+                "restarts": { "type": "integer", "minimum": 1, "default": 10, "description": "How many starting points to fit from. Fitting finds the best model near where it starts, so the one with the highest log-likelihood of them all is kept." },
+                "iterations": { "type": "integer", "minimum": 1, "default": 1000, "description": "The most passes one fit makes. A fit stops sooner once a pass raises the log-likelihood by less than 0.0001; the step says so when the best fit never did." },
+                "seed": { "type": "integer", "minimum": 0, "exclusiveMaximum": 4294967296u64, "default": 123456, "description": "The random seed of the first restart; each later one takes the next number. The same seed and data write the same bytes, whatever order the rows are in." },
+                "out": { "type": "string", "description": "The Parquet file states are written to: every row and column of `input`, sorted by `sequence` and `order_by`, plus `state`, the row's state on the most likely path through its sequence. States count from 0, in order of the mean or rate of the first of `values`, or, for `categorical`, from the state likeliest to give the first symbol." },
+                "parameters": { "type": "string", "description": "A Parquet file to write the model to, one number to a row, as `parameter`, `state`, `to_state`, `value_column`, `other_column`, `symbol` and `value`. `parameter` is `initial` (the chance a sequence starts in the state), `transition` (the chance of moving on to `to_state`), and `mean` and `covariance`, `rate` or `emission` (the chance of `symbol`). A state no row was ever seen to follow has even odds of every next state." },
+                "log_likelihoods": { "type": "string", "description": "A Parquet file to write each sequence's log-likelihood under the model to: the sequence column, `rows` and `log_likelihood`. A sequence unlike the others has a low one for its length." }
+            }),
+            &["input", "order_by", "values", "states", "out"],
         ),
         "dlt" => object(
             json!({
@@ -2753,6 +2787,46 @@ const DESCRIBED: &[Described] = &[
         sources: &[],
     },
     Described {
+        name: "sklearn_linear",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Trains a softmax regression or a linear SVM on a table with scikit-learn, and keeps the model as a table.",
+        wraps: &[
+            Wraps {
+                id: "scikit-learn",
+                name: "scikit-learn",
+                url: "https://scikit-learn.org",
+                use_: "Scales the features and trains the model.",
+            },
+            Wraps {
+                id: "pyarrow",
+                name: "Apache Arrow (pyarrow)",
+                url: "https://arrow.apache.org/docs/python/",
+                use_: "Hands the rows to scikit-learn and the model's parameters back.",
+            },
+        ],
+        example: r#"- name: train_species_model
+  op: sklearn_linear@1
+  with:
+    table: iris
+    target_column: species
+    features: [petal_length, petal_width]
+    algorithm: softmax_regression
+    model: species_model
+"#,
+        reads: &[
+            role("table", "table", "The table of rows to learn from."),
+            column_of(
+                "target_column",
+                "table",
+                "The column holding the class to predict.",
+            ),
+            column_of("features", "table", "The columns the model learns from."),
+        ],
+        writes: &[role("model", "table", "The model, one row per parameter.")],
+        sources: &[],
+    },
+    Described {
         name: "model_store",
         stage: crate::words::Stage::Model,
         explorer_facing: true,
@@ -2881,6 +2955,70 @@ const DESCRIBED: &[Described] = &[
                 "predictions",
                 "file",
                 "The Parquet file of predicted ratings.",
+            ),
+        ],
+        sources: &[],
+    },
+    Described {
+        name: "hmmlearn",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Fits a hidden Markov model to the sequences in a Parquet file with hmmlearn and writes the most likely state of each row, and the model's parameters and each sequence's log-likelihood when asked.",
+        wraps: &[
+            Wraps {
+                id: "hmmlearn",
+                name: "hmmlearn",
+                url: "https://hmmlearn.readthedocs.io",
+                use_: "Fits the model, finds the most likely path of states and scores each sequence.",
+            },
+            Wraps {
+                id: "pyarrow",
+                name: "Apache Arrow (pyarrow)",
+                url: "https://arrow.apache.org/docs/python/",
+                use_: "Reads the Parquet input and writes the states, parameters and log-likelihoods.",
+            },
+        ],
+        example: r#"- name: find_machine_states
+  op: hmmlearn@1
+  with:
+    input: build/readings.parquet
+    sequence: machine
+    order_by: read_at
+    values: [temperature, vibration]
+    states: 3
+    out: build/machine_states.parquet
+    parameters: build/machine_model.parquet
+    log_likelihoods: build/machine_fit.parquet
+"#,
+        reads: &[
+            role("input", "file", "The Parquet file of observations."),
+            column_of(
+                "sequence",
+                "input",
+                "The column that says which sequence a row belongs to.",
+            ),
+            column_of(
+                "order_by",
+                "input",
+                "The column that orders the rows of a sequence.",
+            ),
+            column_of("values", "input", "The observed columns."),
+        ],
+        writes: &[
+            role(
+                "out",
+                "file",
+                "The Parquet file of the input's rows, each with its state.",
+            ),
+            role(
+                "parameters",
+                "file",
+                "The Parquet file of the model's parameters.",
+            ),
+            role(
+                "log_likelihoods",
+                "file",
+                "The Parquet file of each sequence's log-likelihood.",
             ),
         ],
         sources: &[],
