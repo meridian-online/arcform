@@ -26,7 +26,9 @@ use crate::error::{Error, Result};
 use crate::inspect::{self, ScratchDir};
 use crate::manifest::{MANIFEST_FILENAME, Manifest, normalize_declared_path};
 use crate::operator::column_transform::validate_table_ref;
-use crate::protocol_files::{resolves_inside_for_replace, stays_inside_by_name};
+use crate::protocol_files::{
+    ReplaceFault, replace_fault, replace_file, resolves_inside_for_replace, stays_inside_by_name,
+};
 use crate::protocol_reading::{ProtocolReading, ReadOptions, read_protocol};
 
 const NAME: &str = "describe_write";
@@ -191,9 +193,16 @@ impl Operator for DescribeWrite {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = DescribeWriteConfig::parse(with)?;
         for (key, path) in cfg.outputs() {
-            if !resolves_inside_for_replace(ctx.dir, &ctx.dir.join(path)).map_err(failed)? {
+            let at = ctx.dir.join(path);
+            if !resolves_inside_for_replace(ctx.dir, &at).map_err(failed)? {
                 return Err(failed(format!(
                     "`{key}` {path} resolves outside the Protocol folder"
+                )));
+            }
+            if let Some(ReplaceFault::Protected(own)) = replace_fault(ctx.dir, &at) {
+                return Err(failed(format!(
+                    "`{key}` {path} is a Protocol's {own}; the step does not write over a spec \
+                     or a version log"
                 )));
             }
         }
@@ -228,12 +237,7 @@ impl Operator for DescribeWrite {
         }
 
         for (path, text) in files {
-            let full = ctx.dir.join(path);
-            if let Some(parent) = full.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| failed(format!("make the folder of {path}: {e}")))?;
-            }
-            crate::edit::write_atomic(&full, text.as_bytes())
+            replace_file(ctx.dir, &ctx.dir.join(path), text.as_bytes())
                 .map_err(|e| failed(format!("write {path}: {e}")))?;
         }
         Ok(StepOutput {
@@ -955,10 +959,7 @@ mod tests {
         std::fs::write(dir.path().join("docs"), "a file, not a folder").unwrap();
         std::fs::create_dir(dir.path().join("l.json")).unwrap();
         for (path, why) in [
-            (
-                "docs/l.json",
-                "describe_write: make the folder of docs/l.json: ",
-            ),
+            ("docs/l.json", "describe_write: write docs/l.json: "),
             ("l.json", "describe_write: write l.json: "),
         ] {
             let said = failure(dir.path(), path);
@@ -969,6 +970,50 @@ mod tests {
             said.starts_with("describe_write: ") && !said.contains("outside"),
             "a folder that cannot be read is not one the path leaves: {said}"
         );
+    }
+
+    /// Asked of every file before the step does any work, so one that leaves the folder
+    /// keeps the others from being written.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_outside_the_folder_is_refused_before_any_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(root.path().join("away")).unwrap();
+        std::fs::write(
+            dir.join("arcform.yaml"),
+            "name: p\nengine: duckdb\nsteps: []\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../away", dir.join("docs")).unwrap();
+        let env = std::collections::HashMap::new();
+        let ctx = crate::operator::tests::test_ctx(&dir, &env);
+        let with = "{input: t, lineage: l.json, dictionary: docs/d.csv}";
+        let with = serde_yaml::from_str(with).unwrap();
+        let said = DescribeWrite.run(&with, &ctx).unwrap_err().to_string();
+        let why = "`dictionary` docs/d.csv resolves outside the Protocol folder";
+        assert!(said.contains(why), "{said}");
+        assert!(!dir.join("l.json").exists());
+        assert!(!root.path().join("away/d.csv").exists());
+    }
+
+    /// A spec kept as a link to a `.json` file is read through it, so a step that
+    /// wrote its lineage there would replace the Protocol's own spec.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_the_spec_links_to_is_not_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = "name: p\nengine: duckdb\nsteps: []\n";
+        std::fs::write(dir.path().join("spec.json"), spec).unwrap();
+        std::os::unix::fs::symlink("spec.json", dir.path().join("arcform.yaml")).unwrap();
+        let env = std::collections::HashMap::new();
+        let ctx = crate::operator::tests::test_ctx(dir.path(), &env);
+        let with = serde_yaml::from_str("{lineage: spec.json}").unwrap();
+        let said = DescribeWrite.run(&with, &ctx).unwrap_err().to_string();
+        assert!(said.contains("is a Protocol's arcform.yaml"), "{said}");
+        let kept = std::fs::read_to_string(dir.path().join("spec.json")).unwrap();
+        assert_eq!(kept, spec);
     }
 
     #[test]
