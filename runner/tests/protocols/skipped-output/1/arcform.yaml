@@ -8,6 +8,9 @@ steps:
     steps:
       - name: make_skipped
         sql: models/skipped.sql
+      - name: check_skipped
+        check: checks/skipped.sql
+        risk: negative value in skipped output
 outputs:
   - build/always.parquet
   - build/skipped.parquet

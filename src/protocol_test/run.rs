@@ -103,6 +103,11 @@ fn judge(
         if let Some((n, check)) = &run.failed_check {
             return Err(check_failure(test, *n, check));
         }
+        if let Some(message) = &run.failure {
+            return Err(format!(
+                "expected the run to succeed; it failed with: {message}"
+            ));
+        }
         if let Some((n, reason)) = &run.skipped_check {
             let query = test
                 .checks
@@ -111,12 +116,7 @@ fn judge(
                 .unwrap_or_default();
             return Err(format!("check {n} did not run ({reason}): {query}"));
         }
-        return match &run.failure {
-            Some(message) => Err(format!(
-                "expected the run to succeed; it failed with: {message}"
-            )),
-            None => Ok(()),
-        };
+        return Ok(());
     };
     let text = &expect.fails_with;
     match &run.failure {
@@ -904,7 +904,15 @@ fn skipped_test_check(copy: &Path) -> Option<(usize, String)> {
         .collect();
     record.steps.iter().find_map(|step| {
         let n = step.name.strip_prefix(CHECK_STEP_PREFIX)?.parse().ok()?;
-        if step.status.state != "skipped" {
+        if step.status.state != "skipped"
+            || !matches!(
+                step.status.skip_reason,
+                Some(
+                    crate::state::SkipReason::ConditionNo
+                        | crate::state::SkipReason::UpstreamSkipped
+                )
+            )
+        {
             return None;
         }
         let why = match skipped_blocks.as_slice() {

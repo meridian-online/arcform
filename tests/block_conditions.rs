@@ -1592,3 +1592,43 @@ steps:
     assert_eq!(l["run"]["checks"]["not_run"], 1, "{l}");
     assert_eq!(l["run"]["checks"]["passed"], 0, "{l}");
 }
+
+#[test]
+fn arc_test_with_inline_check_reports_earlier_step_failure_not_skipped_check() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: broken
+    sql: broken.sql
+"#,
+        ),
+        (
+            "broken.sql",
+            "CREATE OR REPLACE TABLE t AS SELECT CAST('not_a_number' AS INT) AS id;",
+        ),
+        (
+            "tests.yaml",
+            r#"- name: broken_step_before_check
+  risk: step fails before inline check
+  checks:
+    - SELECT * FROM t WHERE id < 0
+"#,
+        ),
+    ]);
+
+    let (code, stdout, stderr) = arc_cmd(dir.path(), &["test"], &[]);
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("expected the run to succeed; it failed with:")
+            && combined.contains("not_a_number"),
+        "expected step failure message, got:\n{combined}"
+    );
+    assert!(
+        !combined.contains("did not run"),
+        "unreached inline check must not mask step failure:\n{combined}"
+    );
+}

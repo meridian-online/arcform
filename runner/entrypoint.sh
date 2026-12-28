@@ -600,14 +600,15 @@ upload_checks() {
       outcome: .run.outcome,
       status: (if .run.outcome != "success" or (.run.checks.failed // 0) > 0 then "failed"
                elif (.run.checks.warned // 0) > 0 then "warned" else "passed" end),
-      checks: {passed: (.run.checks.passed // 0), warned: (.run.checks.warned // 0),
-               failed: (.run.checks.failed // 0)},
+      checks: ({passed: (.run.checks.passed // 0), warned: (.run.checks.warned // 0),
+                failed: (.run.checks.failed // 0)}
+               + (if (.run.checks.not_run // 0) > 0 then {not_run: .run.checks.not_run} else {} end)),
       failed_checks: [.steps[]?.check | select(. != null and .success == false)
                       | {name, severity, risk, rows_returned}]
     }' "$record" >"$summary" 2>/dev/null || return 1
   hash=$(sha256sum "$summary" | cut -d' ' -f1) || return 1
   upload_file checks.json "$summary" application/json "$hash" || return 1
-  say "wrote checks.json: $(jq -r '"\(.status); \(.checks.passed) passed, \(.checks.warned) warned, \(.checks.failed) failed"' "$summary")"
+  say "wrote checks.json: $(jq -r '"\(.status); \(.checks.passed) passed, \(.checks.warned) warned, \(.checks.failed) failed" + (if (.checks.not_run // 0) > 0 then ", \(.checks.not_run) not run" else "" end)' "$summary")"
 }
 
 if [[ $arc_status != 0 ]]; then

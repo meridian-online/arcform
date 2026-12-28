@@ -365,6 +365,9 @@ expect "no upload refused" equals "$(state | jq '.rejected_puts | length')" 0
 expect "only the made output is uploaded" equals "$(keys_under "$run")" $'checks.json\noutputs/build/always.parquet\nrun.json\nrun.log'
 expect "run.json marks the skipped output not_made with no files" equals \
   "$(jq -r '.outputs[] | select(.path == "build/skipped.parquet") | "\(.not_made):\(.files | length)"' <<<"$record")" "true:0"
+expect "checks.json records the skipped check under not_run" equals \
+  "$(uploaded "$run" checks.json | jq -r '.checks.not_run')" "1"
+expect "the console output reports skipped checks in checks.json" contains "$log" "0 passed, 0 warned, 0 failed, 1 not run"
 expect "the console output counts the made and skipped outputs apart" contains "$log" "wrote 1 output, 1 not made this time: 1 files"
 end
 
