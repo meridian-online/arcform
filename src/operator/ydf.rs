@@ -17,8 +17,8 @@ use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 
 use super::packaged_script::{
-    materialize_frozen_script_as, refuse_file_writes_outside, refuse_unsafe_writes, uv_run_args,
-    write_resolves_outside,
+    materialize_frozen_script_as, refuse_file_writes_outside, refuse_protected_writes,
+    refuse_unsafe_writes, uv_run_args, write_resolves_outside,
 };
 use super::process::{OutputMode, run_process};
 use super::{OpAssets, OpContext, Operator};
@@ -182,7 +182,8 @@ impl Operator for Ydf {
 /// before anything is created: [`YdfConfig::validate`] checks the paths by their
 /// names, and a symbolic link inside the folder (`build` pointing elsewhere) could
 /// still carry a write, or the model directory's replacement, out of it. A dangling
-/// link at `out` itself is allowed, since the script renames its file over the link.
+/// link at `out` itself is allowed, since the script renames its file over the link. A
+/// spec or a version log, or a place one links to, is refused for both.
 pub(super) fn ydf_refuse_writes_outside(cfg: &YdfConfig, dir: &Path) -> Result<()> {
     refuse_file_writes_outside("ydf", &[("out", &cfg.out)], dir)?;
     if let Some(model) = &cfg.model {
@@ -190,6 +191,7 @@ pub(super) fn ydf_refuse_writes_outside(cfg: &YdfConfig, dir: &Path) -> Result<(
         if !crate::protocol_files::resolves_inside(dir, &at)? {
             return Err(write_resolves_outside("ydf", "model", model));
         }
+        refuse_protected_writes("ydf", &[("model", model)], dir)?;
     }
     Ok(())
 }

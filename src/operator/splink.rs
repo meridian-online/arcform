@@ -13,7 +13,7 @@ use serde_yaml::Value;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 
-use super::packaged_script::{materialize_frozen_script, uv_run_args};
+use super::packaged_script::{materialize_frozen_script, refuse_protected_writes, uv_run_args};
 use super::process::{OutputMode, run_process};
 use super::{OpAssets, OpContext, Operator};
 
@@ -143,6 +143,7 @@ impl Operator for Splink {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = SplinkConfig::parse(with)?;
         cfg.validate()?;
+        refuse_protected_writes("splink", &[("out", &cfg.out)], ctx.dir)?;
         let out = ctx.dir.join(&cfg.out);
         if let Some(parent) = out.parent() {
             let _ = std::fs::create_dir_all(parent);

@@ -280,13 +280,15 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 224] = [
+const MODULE_FILES: [&str; 225] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
     "author.rs",
     // Blocks of steps and waits: their types and the rules on what a block may hold.
     "block.rs",
+    // A folder held open while a file in it is replaced. Private to the crate.
+    "bound_dir.rs",
     "bridge.rs",
     "chart_check.rs",
     // Has Brightfield draw a chart or dashboard to a PNG. Private to the crate.

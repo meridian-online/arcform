@@ -657,3 +657,150 @@ fn the_header_and_the_step_table_line_are_read_off_only_where_arc_writes_them() 
         None
     );
 }
+
+/// An update reads the model it is about to replace, and refuses the same files a
+/// rewrite does: a spec or a version log, by name or behind a link, and a file that a
+/// link puts outside the folder.
+#[cfg(unix)]
+#[test]
+fn an_update_refuses_a_spec_a_version_log_and_a_file_outside() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("p");
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    std::fs::write(dir.join("spec.sql"), "name: p\nsteps: []\n").unwrap();
+    std::os::unix::fs::symlink("spec.sql", dir.join(MANIFEST_FILENAME)).unwrap();
+    std::fs::write(dir.join("protocol-versions.jsonl"), "{}\n").unwrap();
+    let away = root.path().join("away.sql");
+    std::fs::write(&away, "SELECT 1;\n").unwrap();
+    std::os::unix::fs::symlink(&away, dir.join("models/away.sql")).unwrap();
+    std::fs::write(dir.join("models/q.sql"), "SELECT 1;\n").unwrap();
+
+    for (file, why) in [
+        (MANIFEST_FILENAME, "does not write SQL over a spec"),
+        ("spec.sql", "does not write SQL over a spec"),
+        ("protocol-versions.jsonl", "does not write SQL over a spec"),
+        ("models/away.sql", "outside the Protocol folder"),
+    ] {
+        let err = read_step_sql_for_update(&dir, "s", file)
+            .expect_err("refused")
+            .to_string();
+        let err = err.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(err.contains(why), "{file}: {err}");
+    }
+    let (_, text) = read_step_sql_for_update(&dir, "s", "models/q.sql").unwrap();
+    assert_eq!(text, "SELECT 1;\n");
+}
+
+/// Run `act` while nothing can be created in `folder`; `None` for a user its mode does
+/// not bind, for whom there is nothing to test.
+#[cfg(unix)]
+pub(super) fn with_folder_closed<T>(folder: &Path, act: impl FnOnce() -> T) -> Option<T> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |mode| {
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o555);
+    let bound = std::fs::write(folder.join("probe"), "").is_err();
+    let done = bound.then(act);
+    mode(0o755);
+    done
+}
+
+/// The request that makes the step `big` keep other orders and changes its description.
+#[cfg(unix)]
+fn update_of_big(
+    dir: &Path,
+    history: &crate::history::LocalHistory,
+    description: DescriptionUpdate<'_>,
+) -> Result<OperationUpdated> {
+    let arguments = arguments(serde_json::json!({ "where": "id > 7" }));
+    let request = OperationUpdateRequest {
+        step: "big",
+        long_name: None,
+        on: None,
+        reads: &serde_json::Map::new(),
+        arguments: &arguments,
+        secrets: SecretsUpdate::Keep,
+        description,
+    };
+    update_operation(dir, &request, history)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_model_that_cannot_be_written_fails_the_rewrite_and_the_update() {
+    let root = tempfile::tempdir().unwrap();
+    let (dir, history) = shop_with_a_filter(root.path());
+    let before = model_of(&dir);
+    let refused = with_folder_closed(&dir.join("models"), || {
+        [
+            rewrite_sql(&dir, "big", "SELECT 2 AS two", &history).is_err(),
+            update_of_big(&dir, &history, DescriptionUpdate::Keep).is_err(),
+        ]
+    });
+    assert_eq!(refused.unwrap_or([true; 2]), [true; 2]);
+    assert_eq!(model_of(&dir), before);
+    // The same update goes through once the folder takes files.
+    assert!(
+        update_of_big(&dir, &history, DescriptionUpdate::Keep)
+            .unwrap()
+            .changed
+    );
+    assert_ne!(model_of(&dir), before);
+
+    let root = tempfile::tempdir().unwrap();
+    let (dir, history) = shop_with_a_check_and_a_measure(root.path());
+    let refused = with_folder_closed(&dir.join("measures"), || {
+        rewrite_sql(&dir, "order_count", "SELECT 2 AS two", &history).is_err()
+    });
+    assert!(refused.unwrap_or(true));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_spec_that_cannot_be_written_puts_the_updated_model_back() {
+    let root = tempfile::tempdir().unwrap();
+    let (dir, history) = shop_with_a_filter(root.path());
+    let before = model_of(&dir);
+    let spec = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
+    let update = || update_of_big(&dir, &history, DescriptionUpdate::Set("Other orders."));
+    let refused = with_folder_closed(&dir, || update().is_err());
+    assert!(refused.unwrap_or(true));
+    assert_eq!(model_of(&dir), before);
+    assert_eq!(
+        std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap(),
+        spec
+    );
+    // Only the closed folder stopped it.
+    assert!(update().unwrap().changed);
+    assert_ne!(model_of(&dir), before);
+}
+
+/// Amending a step reads its file only once the file is known to be one arc may replace,
+/// so the refusal is about its place and not what it holds.
+#[test]
+fn an_amend_checks_a_file_before_reading_it() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("p");
+    std::fs::create_dir_all(dir.join("models/a_folder")).unwrap();
+    std::fs::write(root.path().join("away.sql"), "SELECT 1;\n").unwrap();
+    std::fs::write(dir.join(crate::history::VERSIONS_FILENAME), "{}\n").unwrap();
+    for (cited, says) in [
+        ("../away.sql", "outside the Protocol folder"),
+        ("../p/models/x.sql", "outside the Protocol folder"),
+        (
+            "protocol-versions.jsonl",
+            "is a Protocol's protocol-versions.jsonl",
+        ),
+        ("models/a_folder", "is not a regular file"),
+    ] {
+        let spec = format!("name: p\nsteps:\n  - name: x\n    sql: {cited}\n");
+        std::fs::write(dir.join(MANIFEST_FILENAME), spec).unwrap();
+        let err = amend_step_sql(&dir, "x", "SELECT 2;", "a test")
+            .expect_err(cited)
+            .to_string();
+        assert!(err.contains(says), "{cited}: {err}");
+    }
+    let away = std::fs::read_to_string(root.path().join("away.sql")).unwrap();
+    assert_eq!(away, "SELECT 1;\n");
+}
