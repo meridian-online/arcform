@@ -762,6 +762,7 @@ mod tests {
             strip_env: super::super::no_strip_env(),
             scrubber: super::super::no_scrubber(),
             parent_inputs: super::super::no_parent_inputs(),
+            connection: None,
         };
         DucklakePublish
             .run(&with(yaml), &ctx)
@@ -1316,6 +1317,7 @@ mod tests {
             strip_env: super::super::no_strip_env(),
             scrubber: super::super::no_scrubber(),
             parent_inputs: super::super::no_parent_inputs(),
+            connection: None,
         };
         let report = DucklakePublish
             .run(&with(&yaml), &ctx)

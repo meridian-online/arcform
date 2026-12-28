@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use super::{Method, NAME, ReduceColumnsConfig, USUAL_PERPLEXITY};
 use crate::contract::quote_ident;
 use crate::manifest::normalize_declared_path;
-use crate::operator::sql_lit;
+use crate::operator::finetype_validate::sql_lit;
 
 /// Why a step cannot go on, as one sentence.
 type Outcome<T> = std::result::Result<T, String>;

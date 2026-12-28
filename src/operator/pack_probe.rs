@@ -1,8 +1,8 @@
 //! `pack_probe`: a test-only operator that requires the local asset packs its `with:`
 //! names and writes, for each, the revision and `data/` directory the run resolved.
 //!
-//! No shipped operator needs a pack yet, so the run's pack handling (preflight,
-//! download policy, staleness, the run log) is tested end to end through this one.
+//! The run's pack handling (preflight, download policy, staleness, the run log) is
+//! tested end to end through this one, with packs of a few bytes.
 //! It is compiled into debug builds only, and is in the operator catalogue only when
 //! [`PACK_PROBE_ENV`] is `1`.
 //!

@@ -1,6 +1,6 @@
 //! Protocols run against real services, through the real `arc` binary: PostgreSQL, MySQL,
-//! MongoDB, an S3-compatible store, FTP and SFTP servers, and an HTTP server that echoes
-//! what it is sent.
+//! MongoDB, an S3-compatible store, an Azure Blob emulator, HDFS, FTP and SFTP servers, and
+//! an HTTP server that echoes what it is sent.
 //!
 //! `scripts/test-services.sh up` starts them in Docker at the addresses in
 //! `tests/services/services.env`, which these tests read too. Each test is `#[ignore]`d with
@@ -8,9 +8,8 @@
 //! `services` job starts them and runs every one. Asked to run with its service missing, a
 //! test fails rather than returning early.
 //!
-//! arc attaches PostgreSQL and MySQL, and reads and writes S3 and HTTP, itself. It has no
-//! operator for MongoDB, FTP or SFTP, so those tests reach the service the way a Protocol
-//! can today, from a `uv@1` step or a `command:`.
+//! arc reaches each of them itself save MongoDB, which it has no operator for, so that test
+//! goes through a `uv@1` step. FTP and SFTP are reached from a `command:` as well.
 //!
 //! The services outlive a test run, so every test names what it writes with [`unique`].
 
@@ -94,15 +93,37 @@ impl Protocol {
         std::fs::read_to_string(self.path(path)).unwrap()
     }
 
-    /// `arc <args>` in the Protocol's folder, which must succeed; its standard output.
-    fn arc(&self, args: &[&str]) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+    fn spawn(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_arc"))
             .current_dir(self.path(""))
             .args(args)
             .env("ARCFORM_DB_DIR", self.root.path().join("arc-db"))
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .output()
-            .expect("spawn arc");
+            .expect("spawn arc")
+    }
+
+    /// `arc run --publish`, which must fail; everything it printed.
+    fn run_fails(&self) -> String {
+        let out = self.spawn(&["run", "--publish"]);
+        let said = common::strip_ansi(&String::from_utf8_lossy(&out.stdout))
+            + &common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success(), "the run succeeded:\n{said}");
+        said
+    }
+
+    /// `arc run`, which must fail; everything it printed.
+    fn run_fails_plain(&self) -> String {
+        let out = self.spawn(&["run"]);
+        let said = common::strip_ansi(&String::from_utf8_lossy(&out.stdout))
+            + &common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success(), "the run succeeded:\n{said}");
+        said
+    }
+
+    /// `arc <args>` in the Protocol's folder, which must succeed; its standard output.
+    fn arc(&self, args: &[&str]) -> String {
+        let out = self.spawn(args);
         let stdout = common::strip_ansi(&String::from_utf8_lossy(&out.stdout));
         assert!(
             out.status.success(),
@@ -240,6 +261,930 @@ fn mysql_is_written_joined_and_queried() {
     );
 }
 
+/// The `duckdb` on PATH, which the `arc database` tests set a server up with.
+fn real_duckdb() -> PathBuf {
+    std::env::var_os("PATH")
+        .and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join("duckdb"))
+                .find(|c| c.is_file())
+        })
+        .expect("these tests set a server up with a real DuckDB, and found no `duckdb` on PATH")
+}
+
+/// A PostgreSQL or MySQL server of the test services, reached with the services' own
+/// user through the real `duckdb`, to set up what `arc database` is then asked about.
+struct Server {
+    kind: &'static str,
+    host: String,
+    port: String,
+}
+
+impl Server {
+    fn at(kind: &'static str) -> Self {
+        let at = address(&kind.to_uppercase());
+        let (host, port) = at.split_once(':').unwrap();
+        Server {
+            kind,
+            host: host.to_string(),
+            port: port.to_string(),
+        }
+    }
+
+    /// Run `sql` in a DuckDB that has the server attached read-write as `up`; what it
+    /// printed, as CSV with no header.
+    fn duckdb(&self, sql: &str) -> String {
+        let database = match self.kind {
+            "postgres" => "dbname",
+            _ => "database",
+        };
+        let attach = format!(
+            "LOAD {kind}; ATTACH 'host={} port={} {database}={} user={} password={}' AS up (TYPE {kind});",
+            self.host,
+            self.port,
+            setting("ARC_TEST_DATABASE"),
+            setting("ARC_TEST_USER"),
+            setting("ARC_TEST_PASSWORD"),
+            kind = self.kind,
+        );
+        let out = Command::new(real_duckdb())
+            .args(["-no-init", "-csv", "-noheader", "-c"])
+            .arg(format!("{attach}\n{sql}"))
+            .output()
+            .expect("run duckdb");
+        assert!(
+            out.status.success(),
+            "{sql}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Run each statement on the server, in its own SQL.
+    fn execute(&self, statements: &[&str]) {
+        let calls: String = statements
+            .iter()
+            .map(|sql| {
+                format!(
+                    "CALL {}_execute('up', '{}');\n",
+                    self.kind,
+                    sql.replace('\'', "''")
+                )
+            })
+            .collect();
+        self.duckdb(&calls);
+    }
+
+    /// What the server answers `sql` with, in its own SQL.
+    fn query(&self, sql: &str) -> String {
+        self.duckdb(&format!(
+            "SELECT * FROM {}_query('up', '{}');",
+            self.kind,
+            sql.replace('\'', "''")
+        ))
+    }
+
+    /// The `--connection-json` that names this server, signing in with the variables
+    /// [`Server::arc`] sets.
+    fn connection(&self) -> String {
+        json!({
+            "type": self.kind,
+            "host": self.host,
+            "port": self.port.parse::<u16>().unwrap(),
+            "database": setting("ARC_TEST_DATABASE"),
+            "credentials": {"user": "ARC_LIVE_USER", "password": "ARC_LIVE_PASSWORD"},
+        })
+        .to_string()
+    }
+
+    /// `arc database <args> --connection-json <this server> --json` signed in as `user`:
+    /// whether it succeeded, and the JSON it printed.
+    fn arc_as(&self, user: &str, password: &str, args: &[&str]) -> (bool, Value) {
+        let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .arg("database")
+            .args(args)
+            .args(["--connection-json", &self.connection(), "--json"])
+            .env("ARC_LIVE_USER", user)
+            .env("ARC_LIVE_PASSWORD", password)
+            .output()
+            .expect("spawn arc");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let said = format!(
+            "arc database {args:?}:\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !said.contains(password),
+            "the password was printed:\n{said}"
+        );
+        (
+            out.status.success(),
+            serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {said}")),
+        )
+    }
+
+    /// The same as the services' own user, which must succeed.
+    fn arc(&self, args: &[&str]) -> Value {
+        let (ok, answer) = self.arc_as(
+            &setting("ARC_TEST_USER"),
+            &setting("ARC_TEST_PASSWORD"),
+            args,
+        );
+        assert!(ok, "arc database {args:?} failed: {answer:#}");
+        answer
+    }
+}
+
+/// The entry of `named` whose `key` is `value`.
+fn one<'a>(named: &'a Value, key: &str, value: &str) -> &'a Value {
+    named
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry[key] == value)
+        .unwrap_or_else(|| panic!("nothing with {key} {value} in {named:#}"))
+}
+
+/// What a sample of `orders` and the parents it brought must hold: no more rows than
+/// asked for, spread through the table, and every customer an order names.
+fn assert_sample_joins(server: &Server, sample: &Value, orders: &str, customers: &str) {
+    assert_eq!(sample["stopped_by"], Value::Null, "{sample:#}");
+    let orders_file = one(&sample["files"], "table", orders);
+    let customers_file = one(&sample["files"], "table", customers);
+    assert_eq!(customers_file["parents_of"], orders);
+    let rows = orders_file["rows"].as_u64().unwrap();
+    assert!((1..=1000).contains(&rows), "{sample:#}");
+    let (orders_path, customers_path) = (
+        orders_file["path"].as_str().unwrap(),
+        customers_file["path"].as_str().unwrap(),
+    );
+    let checked = server.duckdb(&format!(
+        "SELECT count(*), max(id) > 5000,
+                (SELECT count(*) FROM read_parquet('{orders_path}') o WHERE o.customer_id
+                 NOT IN (SELECT id FROM read_parquet('{customers_path}'))),
+                (SELECT count(*) FROM read_parquet('{customers_path}') c WHERE c.id
+                 NOT IN (SELECT customer_id FROM read_parquet('{orders_path}')))
+         FROM read_parquet('{orders_path}')"
+    ));
+    assert_eq!(checked, format!("{rows},true,0,0"), "{sample:#}");
+}
+
+// `arc database` against a real PostgreSQL: the server's own row estimate and kept
+// statistics, a sample by `TABLESAMPLE` with the parents its keys name, types DuckDB has
+// no like for, a password of characters that mean something to SQL and to a connection
+// string, and a query the server is made to stop when its time runs out.
+#[test]
+#[ignore = "needs PostgreSQL: scripts/test-services.sh up"]
+fn postgres_is_listed_described_and_sampled() {
+    let server = Server::at("postgres");
+    let schema = unique("shop");
+    let reader = unique("reader");
+    let password = r#"it's;a"te\st"#;
+    server.execute(&[
+        &format!("CREATE SCHEMA {schema}"),
+        &format!(
+            "CREATE TABLE {schema}.customers(id bigint PRIMARY KEY, email text UNIQUE, tier text)"
+        ),
+        &format!(
+            "INSERT INTO {schema}.customers SELECT i, 'c' || i || '@example.com',
+             CASE WHEN i % 10 = 0 THEN NULL WHEN i % 2 = 0 THEN 'gold' ELSE 'basic' END
+             FROM generate_series(1, 5000) i"
+        ),
+        &format!(
+            "CREATE TABLE {schema}.orders(id bigint PRIMARY KEY,
+             customer_id bigint REFERENCES {schema}.customers(id), amount numeric(12, 2))"
+        ),
+        &format!(
+            "INSERT INTO {schema}.orders SELECT i, 1 + (i * 7) % 5000, i * 1.5
+             FROM generate_series(1, 20000) i"
+        ),
+        &format!("CREATE TYPE {schema}.mood AS ENUM ('glad', 'sad')"),
+        &format!(
+            "CREATE TABLE {schema}.odd(id uuid PRIMARY KEY, doc jsonb, tags text[],
+             feeling {schema}.mood, at inet)"
+        ),
+        &format!(
+            "INSERT INTO {schema}.odd VALUES
+             ('6f1c1f0e-8a4f-4c3b-9d0a-1b2c3d4e5f60', '{{\"a\": [1, 2]}}', '{{x,\"y z\"}}', 'glad', '10.0.0.1'),
+             ('6f1c1f0e-8a4f-4c3b-9d0a-1b2c3d4e5f61', NULL, NULL, NULL, NULL)"
+        ),
+        &format!(
+            "CREATE VIEW {schema}.\"Slow View\" AS SELECT pg_sleep(30)::text AS slept, 1 AS one"
+        ),
+        &format!("ANALYZE {schema}.customers"),
+        &format!("ANALYZE {schema}.orders"),
+        &format!(
+            "CREATE ROLE {reader} LOGIN PASSWORD '{}'",
+            password.replace('\'', "''")
+        ),
+        &format!("GRANT USAGE ON SCHEMA {schema} TO {reader}"),
+        &format!("GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {reader}"),
+    ]);
+    let (orders, customers) = (format!("{schema}.orders"), format!("{schema}.customers"));
+
+    // The list: the server's estimate, never a count.
+    let tables = server.arc(&["tables"]);
+    let listed = |name: &str| {
+        tables["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["schema"] == schema.as_str() && t["name"] == name)
+            .unwrap_or_else(|| panic!("no {schema}.{name} in {tables:#}"))
+    };
+    let estimate = listed("orders")["estimated_rows"].as_f64().unwrap();
+    assert!((18_000.0..=22_000.0).contains(&estimate), "{estimate}");
+    assert_eq!(listed("orders")["kind"], "table");
+    assert!(listed("orders")["estimated_bytes"].as_u64().unwrap() > 100_000);
+    assert_eq!(
+        listed("orders")["columns"],
+        json!(["id", "customer_id", "amount"])
+    );
+    assert_eq!(listed("Slow View")["kind"], "view");
+    assert_eq!(listed("Slow View")["estimated_rows"], Value::Null);
+    // The server's own catalogue is not listed.
+    assert!(
+        tables["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["schema"] != "pg_catalog" && t["schema"] != "information_schema")
+    );
+
+    // One table: its keys both ways, and the statistics ANALYZE left.
+    let described = server.arc(&["describe", &customers]);
+    assert_eq!(described["primary_key"], json!(["id"]));
+    assert_eq!(described["unique_keys"], json!([["email"]]));
+    let link = json!({
+        "from": orders, "columns": ["customer_id"], "to": customers, "references": ["id"],
+    });
+    assert_eq!(described["referenced_by"], json!([link]));
+    assert_eq!(
+        server.arc(&["describe", &orders])["foreign_keys"],
+        json!([link])
+    );
+    let tier = one(&described["columns"], "name", "tier");
+    assert_eq!(tier["type"], "text");
+    assert_eq!(tier["nullable"], true);
+    let empty = tier["stats"]["empty_share"].as_f64().unwrap();
+    assert!((0.05..=0.15).contains(&empty), "{tier:#}");
+    let common = tier["stats"]["common"].as_array().unwrap();
+    let share = |value: &str| {
+        common
+            .iter()
+            .find(|c| c[0] == value)
+            .unwrap_or_else(|| panic!("no {value} in {tier:#}"))[1]
+            .as_f64()
+            .unwrap()
+    };
+    assert!((0.45..=0.55).contains(&share("basic")), "{tier:#}");
+    assert!((0.35..=0.45).contains(&share("gold")), "{tier:#}");
+    assert_eq!(tier["stats"]["distinct"], 2.0, "{tier:#}");
+    assert_eq!(one(&described["columns"], "name", "id")["nullable"], false);
+
+    // A sample by the server's own sampling, with the customers its orders name.
+    let into = tempfile::tempdir().unwrap();
+    let dir = into.path().to_str().unwrap();
+    let sample = server.arc(&["sample", &orders, "--into", dir]);
+    assert_eq!(sample["method"], "tablesample system", "{sample:#}");
+    assert_eq!(sample["files"].as_array().unwrap().len(), 2, "{sample:#}");
+    assert_sample_joins(&server, &sample, &orders, &customers);
+
+    // `arc database <args> --json` on this server with one of its settings changed.
+    let with = |key: &str, value: &str, args: &[&str]| -> Value {
+        let mut connection: Value = serde_json::from_str(&server.connection()).unwrap();
+        connection[key] = json!(value);
+        let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .arg("database")
+            .args(args)
+            .args(["--json", "--connection-json", &connection.to_string()])
+            .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+            .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"))
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
+    };
+    // A database that is not there is told apart from a server that is not.
+    let refused = with("database", "no_such_database", &["tables"]);
+    assert_eq!(refused["error"], "not_found", "{refused:#}");
+    // A connection set to one schema lists and describes that schema, a name with no
+    // schema meaning one there, and says so when asked for a table in another.
+    let listed = with("schema", &schema, &["tables"]);
+    assert!(
+        listed["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["schema"] == schema.as_str()),
+        "{listed:#}"
+    );
+    let described = with("schema", &schema, &["describe", "odd"]);
+    assert_eq!(described["schema"], schema.as_str(), "{described:#}");
+    assert_eq!(one(&described["columns"], "name", "doc")["as_text"], true);
+    let other = with("schema", &schema, &["describe", "public.anything"]);
+    assert_eq!(other["error"], "not_found", "{other:#}");
+    assert!(
+        other["message"].as_str().unwrap().contains(&schema),
+        "{other:#}"
+    );
+
+    // Types DuckDB has no like for are described by the server's names, and sampled.
+    let odd = server.arc(&["describe", &format!("{schema}.odd")]);
+    let kind = |name: &str| one(&odd["columns"], "name", name)["type"].clone();
+    assert_eq!(kind("id"), "uuid");
+    assert_eq!(kind("doc"), "jsonb");
+    assert_eq!(kind("tags"), "text[]");
+    assert_eq!(kind("feeling"), format!("{schema}.mood"));
+    assert_eq!(one(&odd["columns"], "name", "doc")["as_text"], true);
+    assert_eq!(one(&odd["columns"], "name", "id")["as_text"], false);
+    let sample = server.arc(&["sample", &format!("{schema}.odd"), "--into", dir]);
+    assert_eq!(sample["files"][0]["rows"], 2, "{sample:#}");
+    assert_eq!(
+        server.duckdb(&format!(
+            "SELECT id::VARCHAR, doc::VARCHAR, tags::VARCHAR, feeling::VARCHAR, \"at\"::VARCHAR
+             FROM read_parquet('{}') WHERE doc IS NOT NULL",
+            sample["files"][0]["path"].as_str().unwrap()
+        )),
+        "6f1c1f0e-8a4f-4c3b-9d0a-1b2c3d4e5f60,\"{\"\"a\"\": [1, 2]}\",\"[x, y z]\",glad,10.0.0.1/32"
+    );
+
+    // A key of a type with no plain text form (a uuid) still finds its parents.
+    server.execute(&[
+        &format!(
+            "CREATE TABLE {schema}.notes(id int PRIMARY KEY,
+             odd_id uuid REFERENCES {schema}.odd(id), on_day date)"
+        ),
+        &format!(
+            "INSERT INTO {schema}.notes VALUES
+             (1, '6f1c1f0e-8a4f-4c3b-9d0a-1b2c3d4e5f60', '2024-02-29'), (2, NULL, NULL)"
+        ),
+    ]);
+    let sample = server.arc(&["sample", &format!("{schema}.notes"), "--into", dir]);
+    let parents = one(&sample["files"], "table", &format!("{schema}.odd"));
+    assert_eq!(parents["rows"], 1, "{sample:#}");
+    assert_eq!(parents["parents_of"], format!("{schema}.notes"));
+
+    // A partition asked for by name has the key it takes from its partitioned table,
+    // once, and that table has it once too, however many partitions there are.
+    server.execute(&[
+        &format!(
+            "CREATE TABLE {schema}.visits(id int, yr int,
+             note_id int REFERENCES {schema}.notes(id), PRIMARY KEY (id, yr))
+             PARTITION BY RANGE (yr)"
+        ),
+        &format!(
+            "CREATE TABLE {schema}.visits_2026 PARTITION OF {schema}.visits
+             FOR VALUES FROM (2026) TO (2027)"
+        ),
+        &format!(
+            "CREATE TABLE {schema}.visits_2027 PARTITION OF {schema}.visits
+             FOR VALUES FROM (2027) TO (2028)"
+        ),
+        &format!("INSERT INTO {schema}.visits VALUES (1, 2026, 1), (2, 2026, 2), (3, 2027, 1)"),
+    ]);
+    for (table, rows) in [("visits_2026", 2), ("visits", 3)] {
+        let table = format!("{schema}.{table}");
+        let described = server.arc(&["describe", &table]);
+        assert_eq!(
+            described["foreign_keys"],
+            json!([{
+                "from": table, "columns": ["note_id"],
+                "to": format!("{schema}.notes"), "references": ["id"],
+            }]),
+            "{described:#}"
+        );
+        let sample = server.arc(&["sample", &table, "--into", dir]);
+        assert_eq!(sample["files"][0]["rows"], rows, "{sample:#}");
+        let parents = one(&sample["files"], "table", &format!("{schema}.notes"));
+        assert_eq!(parents["columns"], json!(["note_id"]), "{sample:#}");
+    }
+    // The table pointed at sees the key from the partitioned table alone.
+    let notes = server.arc(&["describe", &format!("{schema}.notes")]);
+    assert_eq!(
+        notes["referenced_by"].as_array().unwrap().len(),
+        1,
+        "{notes:#}"
+    );
+
+    // A password that would end a SQL string, a statement and a quoted setting signs in.
+    let (ok, as_reader) = server.arc_as(&reader, password, &["describe", &orders]);
+    assert!(ok, "{as_reader:#}");
+    assert_eq!(as_reader["primary_key"], json!(["id"]));
+    // The wrong one is a sign-in error, and no table is written to through any of this.
+    let (ok, refused) = server.arc_as(&reader, "not-the-password", &["tables"]);
+    assert!(!ok);
+    assert_eq!(refused["error"], "sign_in", "{refused:#}");
+
+    // A query that would run for thirty seconds is stopped at its limit, by the server.
+    let started = std::time::Instant::now();
+    let slow = format!("{schema}.\"Slow View\"");
+    let stopped = server.arc(&["sample", &slow, "--into", dir, "--seconds", "3"]);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(15), "took {took:?}");
+    assert_eq!(stopped["stopped_by"], "time", "{stopped:#}");
+    assert_eq!(stopped["files"], json!([]));
+    assert_eq!(
+        server.query(&format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE state = 'active'
+             AND pid <> pg_backend_pid() AND query LIKE '%{schema}%'"
+        )),
+        "0",
+        "the server is still running the query"
+    );
+    // The view is still described, without being run.
+    let started = std::time::Instant::now();
+    let view = server.arc(&["describe", &slow]);
+    assert_eq!(view["columns"][0]["name"], "slept");
+    assert!(started.elapsed() < Duration::from_secs(15));
+
+    server.execute(&[
+        &format!("DROP SCHEMA {schema} CASCADE"),
+        &format!("DROP ROLE {reader}"),
+    ]);
+}
+
+/// Cancelling a running PostgreSQL query in `arc database serve` stops the query inside
+/// PostgreSQL via `pg_cancel_backend`, leaving no `pg_sleep` in `pg_stat_activity`.
+#[test]
+#[ignore = "needs PostgreSQL: scripts/test-services.sh up"]
+fn a_cancelled_postgres_query_stops_in_the_server() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let server = Server::at("postgres");
+    let tag = unique("cancel_sleep");
+    let into = tempfile::tempdir().unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["database", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn arc database serve");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut send = |val: &Value| {
+        writeln!(stdin, "{}", serde_json::to_string(val).unwrap()).unwrap();
+        stdin.flush().unwrap();
+    };
+    let mut recv = || -> Value {
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "arc database serve closed stdout");
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    };
+
+    let conn: Value = serde_json::from_str(&server.connection()).unwrap();
+    send(&json!({
+        "connections": { "pg": conn },
+        "secrets": {
+            "ARC_LIVE_USER": setting("ARC_TEST_USER"),
+            "ARC_LIVE_PASSWORD": setting("ARC_TEST_PASSWORD"),
+        }
+    }));
+    assert_eq!(recv(), json!({ "ready": true }));
+
+    send(&json!({
+        "id": 1,
+        "do": "query",
+        "in": "database",
+        "sql": format!("SELECT pg_sleep(30)::text AS slept, '{tag}' AS tag"),
+        "into": into.path().to_str().unwrap(),
+        "seconds": 30
+    }));
+
+    // Wait until PostgreSQL actually shows the sleep query as active.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let active = server.query(&format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' \
+             AND pid <> pg_backend_pid() AND query LIKE '%{tag}%'"
+        ));
+        if active.trim() != "0" || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let cancelled_at = std::time::Instant::now();
+    send(&json!({ "do": "cancel", "id": 1 }));
+    let reply = recv();
+    assert_eq!(reply["id"], 1, "{reply:#}");
+    assert_eq!(reply["error"]["code"], "cancelled", "{reply:#}");
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(5),
+        "cancel took too long: {:?}",
+        cancelled_at.elapsed()
+    );
+
+    // One second after cancel, `pg_stat_activity` must hold no `pg_sleep` for this query.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        server.query(&format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' \
+             AND pid <> pg_backend_pid() AND query LIKE '%{tag}%'"
+        )),
+        "0",
+        "PostgreSQL is still running the cancelled pg_sleep query"
+    );
+
+    // The session stays usable for subsequent requests.
+    send(&json!({ "id": 2, "do": "tables" }));
+    let next = recv();
+    assert_eq!(next["id"], 2, "{next:#}");
+    assert!(next.get("ok").is_some(), "{next:#}");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+/// A PostgreSQL connection terminated by the server is opened again once before the
+/// request fails; once the server stops answering, the session returns `unreachable`.
+#[test]
+#[ignore = "needs PostgreSQL: scripts/test-services.sh up"]
+fn a_dropped_connection_is_opened_again_once() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::process::Stdio;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let server = Server::at("postgres");
+    let upstream = format!("{}:{}", server.host, server.port);
+
+    // Local TCP proxy in front of PostgreSQL so we can simulate the server stopping
+    // without disturbing the shared PostgreSQL container.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let alive = Arc::new(AtomicBool::new(true));
+    let sockets: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let proxy_thread = {
+        let alive = Arc::clone(&alive);
+        let sockets = Arc::clone(&sockets);
+        std::thread::spawn(move || {
+            while alive.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let Ok(backend) = TcpStream::connect(&upstream) else {
+                            continue;
+                        };
+                        let _ = client.set_nonblocking(false);
+                        let _ = backend.set_nonblocking(false);
+                        {
+                            let mut list = sockets.lock().unwrap();
+                            if let Ok(c) = client.try_clone() {
+                                list.push(c);
+                            }
+                            if let Ok(b) = backend.try_clone() {
+                                list.push(b);
+                            }
+                        }
+                        if let (Ok(mut c_in), Ok(mut b_out)) =
+                            (client.try_clone(), backend.try_clone())
+                        {
+                            std::thread::spawn(move || {
+                                let _ = std::io::copy(&mut c_in, &mut b_out);
+                                let _ = b_out.shutdown(Shutdown::Write);
+                            });
+                        }
+                        std::thread::spawn(move || {
+                            let mut b_in = backend;
+                            let mut c_out = client;
+                            let _ = std::io::copy(&mut b_in, &mut c_out);
+                            let _ = c_out.shutdown(Shutdown::Write);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    };
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["database", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn arc database serve");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut send = |val: &Value| {
+        writeln!(stdin, "{}", serde_json::to_string(val).unwrap()).unwrap();
+        stdin.flush().unwrap();
+    };
+    let mut recv = || -> Value {
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "arc database serve closed stdout");
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    };
+
+    let conn = json!({
+        "type": "postgres",
+        "host": "127.0.0.1",
+        "port": proxy_port,
+        "database": setting("ARC_TEST_DATABASE"),
+        "credentials": { "user": "ARC_LIVE_USER", "password": "ARC_LIVE_PASSWORD" },
+    });
+    send(&json!({
+        "connections": { "pg": conn },
+        "secrets": {
+            "ARC_LIVE_USER": setting("ARC_TEST_USER"),
+            "ARC_LIVE_PASSWORD": setting("ARC_TEST_PASSWORD"),
+        }
+    }));
+    assert_eq!(recv(), json!({ "ready": true }));
+
+    // 1. Initial tables call works.
+    send(&json!({ "id": 1, "do": "tables" }));
+    let first = recv();
+    assert_eq!(first["id"], 1, "{first:#}");
+    assert!(first.get("ok").is_some(), "{first:#}");
+
+    // 2. Terminate only this child's backend(s) in PostgreSQL so parallel live tests are
+    // unaffected; the next `tables` reopens once and answers cleanly.
+    let _ = server.query(&format!(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE application_name LIKE 'arc_browse_{}_%' AND pid <> pg_backend_pid()",
+        child.id()
+    ));
+    send(&json!({ "id": 2, "do": "tables" }));
+    let reconnected = recv();
+    assert_eq!(reconnected["id"], 2, "{reconnected:#}");
+    assert!(
+        reconnected.get("ok").is_some(),
+        "expected reconnect after pg_terminate_backend: {reconnected:#}"
+    );
+
+    // 3. Stop the proxy so the server no longer answers; the next request returns `unreachable`.
+    alive.store(false, Ordering::SeqCst);
+    for sock in sockets.lock().unwrap().drain(..) {
+        let _ = sock.shutdown(Shutdown::Both);
+    }
+    let _ = proxy_thread.join();
+
+    send(&json!({ "id": 3, "do": "tables" }));
+    let down = recv();
+    assert_eq!(down["id"], 3, "{down:#}");
+    assert_eq!(down["error"]["code"], "unreachable", "{down:#}");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+// `arc database` against a real MySQL: the keys `information_schema` holds, a histogram
+// the server keeps, a sample at even intervals along the primary key with the parents its
+// keys name, and a query the server is made to stop when its time runs out.
+#[test]
+#[ignore = "needs MySQL: scripts/test-services.sh up"]
+fn mysql_is_listed_described_and_sampled() {
+    let server = Server::at("mysql");
+    let database = setting("ARC_TEST_DATABASE");
+    let (customers, orders, odd, slow) = (
+        unique("customers"),
+        unique("orders"),
+        unique("odd"),
+        unique("slow"),
+    );
+    server.execute(&[
+        &format!(
+            "CREATE TABLE {customers}(id BIGINT PRIMARY KEY, email VARCHAR(80) UNIQUE,
+             tier VARCHAR(10))"
+        ),
+        &format!(
+            "CREATE TABLE {orders}(id BIGINT PRIMARY KEY, customer_id BIGINT,
+             amount DECIMAL(12, 2), FOREIGN KEY (customer_id) REFERENCES {customers}(id))"
+        ),
+        &format!(
+            "CREATE TABLE {odd}(id INT PRIMARY KEY, doc JSON, feeling ENUM('glad', 'sad'),
+             place POINT, `select` VARCHAR(10))"
+        ),
+        &format!(
+            "INSERT INTO {odd} VALUES (1, '{{\"a\": [1, 2]}}', 'glad', POINT(1, 2), 'it''s'),
+             (2, NULL, NULL, NULL, NULL)"
+        ),
+        &format!("CREATE VIEW {slow} AS SELECT SLEEP(30) AS slept, 1 AS one"),
+    ]);
+    server.duckdb(&format!(
+        "INSERT INTO up.{database}.{customers} SELECT i, 'c' || i || '@example.com',
+         CASE WHEN i % 10 = 0 THEN NULL WHEN i % 2 = 0 THEN 'gold' ELSE 'basic' END
+         FROM range(1, 5001) t(i);
+         INSERT INTO up.{database}.{orders} SELECT i * 3, 1 + (i * 7) % 5000, i * 1.5
+         FROM range(1, 20001) t(i);"
+    ));
+    server.execute(&[
+        &format!("ANALYZE TABLE {customers}"),
+        &format!("ANALYZE TABLE {orders}"),
+        &format!("ANALYZE TABLE {customers} UPDATE HISTOGRAM ON tier"),
+    ]);
+    let named = |table: &str| format!("{database}.{table}");
+
+    // The list is the connection's database alone, with the server's loose estimate.
+    let tables = server.arc(&["tables"]);
+    assert!(
+        tables["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["schema"] == database.as_str()),
+        "{tables:#}"
+    );
+    let listed = one(&tables["tables"], "name", &orders);
+    assert_eq!(listed["kind"], "table");
+    let estimate = listed["estimated_rows"].as_f64().unwrap();
+    assert!((10_000.0..=30_000.0).contains(&estimate), "{estimate}");
+    assert_eq!(listed["columns"], json!(["id", "customer_id", "amount"]));
+    assert_eq!(one(&tables["tables"], "name", &slow)["kind"], "view");
+
+    // One table: its keys both ways, and the histogram the server keeps.
+    let described = server.arc(&["describe", &customers]);
+    assert_eq!(described["schema"], database.as_str());
+    assert_eq!(described["primary_key"], json!(["id"]));
+    assert_eq!(described["unique_keys"], json!([["email"]]));
+    assert_eq!(described["transactional"], true);
+    let link = json!({
+        "from": named(&orders), "columns": ["customer_id"],
+        "to": named(&customers), "references": ["id"],
+    });
+    assert_eq!(described["referenced_by"], json!([link]));
+    assert_eq!(
+        server.arc(&["describe", &named(&orders)])["foreign_keys"],
+        json!([link])
+    );
+    let tier = one(&described["columns"], "name", "tier");
+    assert_eq!(tier["type"], "varchar(10)");
+    let empty = tier["stats"]["empty_share"].as_f64().unwrap();
+    assert!((0.05..=0.15).contains(&empty), "{tier:#}");
+    let common = tier["stats"]["common"].as_array().unwrap();
+    let basic = common
+        .iter()
+        .find(|c| c[0] == "basic")
+        .unwrap_or_else(|| panic!("no basic in {tier:#}"))[1]
+        .as_f64()
+        .unwrap();
+    assert!((0.45..=0.55).contains(&basic), "{tier:#}");
+
+    // A sample at intervals along the key, with the customers its orders name.
+    let into = tempfile::tempdir().unwrap();
+    let dir = into.path().to_str().unwrap();
+    let sample = server.arc(&["sample", &orders, "--into", dir]);
+    assert_eq!(sample["method"], "key intervals", "{sample:#}");
+    assert_eq!(sample["files"].as_array().unwrap().len(), 2, "{sample:#}");
+    assert_eq!(sample["files"][0]["rows"], 1000, "{sample:#}");
+    assert_sample_joins(&server, &sample, &named(&orders), &named(&customers));
+
+    // Types DuckDB has no like for are described by the server's names, and sampled.
+    let described = server.arc(&["describe", &odd]);
+    let kind = |name: &str| one(&described["columns"], "name", name)["type"].clone();
+    assert_eq!(kind("doc"), "json");
+    assert_eq!(kind("feeling"), "enum('glad','sad')");
+    assert_eq!(kind("place"), "point");
+    assert_eq!(one(&described["columns"], "name", "doc")["as_text"], true);
+    let sample = server.arc(&["sample", &odd, "--into", dir]);
+    assert_eq!(sample["method"], "limit", "{sample:#}");
+    assert_eq!(sample["files"][0]["rows"], 2, "{sample:#}");
+    assert_eq!(
+        server.duckdb(&format!(
+            "SELECT feeling::VARCHAR, \"select\" FROM read_parquet('{}') WHERE id = 1",
+            sample["files"][0]["path"].as_str().unwrap()
+        )),
+        "glad,\"it's\""
+    );
+
+    // A key held as bytes still finds its parents: it is sent to the server as bytes.
+    let (devices, readings) = (unique("devices"), unique("readings"));
+    server.execute(&[
+        &format!("CREATE TABLE {devices}(id BINARY(16) PRIMARY KEY, label VARCHAR(10))"),
+        &format!(
+            "CREATE TABLE {readings}(id INT PRIMARY KEY, device_id BINARY(16),
+             FOREIGN KEY (device_id) REFERENCES {devices}(id))"
+        ),
+        &format!(
+            "INSERT INTO {devices} VALUES
+             (UNHEX('00112233445566778899AABBCCDDEEFF'), 'a'),
+             (UNHEX('FFEEDDCCBBAA99887766554433221100'), 'b'),
+             (UNHEX('27005C3B2D2D0A0D1A00FF80C3A9E282'), 'c'),
+             (UNHEX('0102030405060708090A0B0C0D0E0F10'), 'unused')"
+        ),
+        &format!(
+            "INSERT INTO {readings} VALUES
+             (1, UNHEX('00112233445566778899AABBCCDDEEFF')),
+             (2, UNHEX('FFEEDDCCBBAA99887766554433221100')),
+             (3, UNHEX('27005C3B2D2D0A0D1A00FF80C3A9E282')),
+             (4, UNHEX('00112233445566778899AABBCCDDEEFF')), (5, NULL)"
+        ),
+    ]);
+    let sample = server.arc(&["sample", &readings, "--into", dir]);
+    let parents = one(&sample["files"], "table", &named(&devices));
+    assert_eq!(parents["rows"], 3, "{sample:#}");
+    assert_eq!(
+        server.duckdb(&format!(
+            "SELECT string_agg(label, '+' ORDER BY label) FROM read_parquet('{}')",
+            parents["path"].as_str().unwrap()
+        )),
+        "a+b+c"
+    );
+
+    // A key held as TINYINT(1) is a number, not true or false: each value finds its own
+    // parent, and one past 1 is kept.
+    let (kinds, things) = (unique("kinds"), unique("things"));
+    server.execute(&[
+        &format!("CREATE TABLE {kinds}(id TINYINT(1) PRIMARY KEY, label VARCHAR(10))"),
+        &format!("INSERT INTO {kinds} VALUES (0, 'zero'), (1, 'one'), (2, 'two'), (5, 'five')"),
+        &format!(
+            "CREATE TABLE {things}(id INT PRIMARY KEY, kind TINYINT(1),
+             FOREIGN KEY (kind) REFERENCES {kinds}(id))"
+        ),
+        &format!("INSERT INTO {things} VALUES (1, 1), (2, 2), (3, 5), (4, 5)"),
+    ]);
+    let sample = server.arc(&["sample", &things, "--into", dir]);
+    let file_of = |table: &str| {
+        one(&sample["files"], "table", &named(table))["path"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        server.duckdb(&format!(
+            "SELECT string_agg(kind::VARCHAR, '+' ORDER BY id) FROM read_parquet('{}')",
+            file_of(&things)
+        )),
+        "1+2+5+5",
+        "{sample:#}"
+    );
+    assert_eq!(
+        server.duckdb(&format!(
+            "SELECT string_agg(label, '+' ORDER BY id) FROM read_parquet('{}')",
+            file_of(&kinds)
+        )),
+        "one+two+five",
+        "{sample:#}"
+    );
+
+    // A unique key and a foreign key that share a name are each described, and once.
+    let shared = unique("shared");
+    server.execute(&[&format!(
+        "CREATE TABLE {shared}(id INT PRIMARY KEY, code INT, customer_id BIGINT,
+         UNIQUE KEY same (code), KEY by_customer (customer_id),
+         CONSTRAINT same FOREIGN KEY (customer_id) REFERENCES {customers}(id))"
+    )]);
+    let described = server.arc(&["describe", &shared]);
+    assert_eq!(described["unique_keys"], json!([["code"]]), "{described:#}");
+    assert_eq!(
+        described["foreign_keys"],
+        json!([{
+            "from": named(&shared), "columns": ["customer_id"],
+            "to": named(&customers), "references": ["id"],
+        }]),
+        "{described:#}"
+    );
+
+    // The wrong password is a sign-in error.
+    let (ok, refused) = server.arc_as(&setting("ARC_TEST_USER"), "not-the-password", &["tables"]);
+    assert!(!ok);
+    assert_eq!(refused["error"], "sign_in", "{refused:#}");
+
+    // A query that would run for thirty seconds is stopped at its limit, by the server.
+    let started = std::time::Instant::now();
+    let stopped = server.arc(&["sample", &slow, "--into", dir, "--seconds", "3"]);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(15), "took {took:?}");
+    assert_eq!(stopped["stopped_by"], "time", "{stopped:#}");
+    assert_eq!(stopped["files"], json!([]));
+    assert_eq!(
+        server.query(&format!(
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST
+             WHERE ID <> CONNECTION_ID() AND INFO LIKE '%{slow}%'"
+        )),
+        "0",
+        "the server is still running the query"
+    );
+
+    server.execute(&[
+        &format!("DROP VIEW {slow}"),
+        &format!("DROP TABLE {shared}"),
+        &format!("DROP TABLE {things}"),
+        &format!("DROP TABLE {kinds}"),
+        &format!("DROP TABLE {readings}"),
+        &format!("DROP TABLE {devices}"),
+        &format!("DROP TABLE {odd}"),
+        &format!("DROP TABLE {orders}"),
+        &format!("DROP TABLE {customers}"),
+    ]);
+}
+
 /// Inserts the documents in the file named by its first argument into the collection named
 /// by its second, then writes what the server holds there, a nested field and a total it
 /// worked out, to the third.
@@ -300,6 +1245,489 @@ steps:
     assert_eq!(
         p.rows("SELECT name, total FROM orders ORDER BY name"),
         json!([["Ann", 10], ["Bo", 12]])
+    );
+}
+
+/// A Protocol whose `summary` step makes `region_summary` and whose `send` step writes
+/// it with `database_write@1` to `into` on `server`. `rest` is the rest of the step's
+/// `with:`, each line indented by six spaces.
+fn sends_to(server: &Server, into: &str, rest: &str) -> String {
+    format!(
+        "name: live
+connections:
+  app_db:
+    type: {kind}
+    host: {host}
+    port: {port}
+    database: {database}
+    read_only: false
+    credentials:
+      user: ARC_LIVE_USER
+      password: ARC_LIVE_PASSWORD
+steps:
+  - name: summary
+    sql: summary.sql
+  - name: send
+    op: database_write@1
+    with:
+      table: region_summary
+      connection: app_db
+      into: {into}
+{rest}",
+        kind = server.kind,
+        host = server.host,
+        port = server.port,
+        database = setting("ARC_TEST_DATABASE"),
+    )
+}
+
+/// [`sends_to`] as a Protocol that signs in as the services' own user, with `rows` as
+/// the query `summary` makes its table from.
+fn sender(server: &Server, into: &str, rest: &str, rows: &str) -> Protocol {
+    let p = Protocol::new(&sends_to(server, into, rest))
+        .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+        .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    p.write(
+        "summary.sql",
+        &format!("CREATE OR REPLACE TABLE region_summary AS {rows};\n"),
+    );
+    p
+}
+
+/// `database_write@1` against a server of type `kind`, whose default schema is `schema`:
+/// a table is created, replaced and added to, with values that are easy to lose read
+/// back as they were sent; columns the server fills are left out of the step; and the
+/// step is refused where a replace would break another table's rows. `epoch` is the
+/// server's own SQL for a timestamp column `seen` as seconds since 1970, which must be
+/// the moment that was sent whatever time zone the machine running the test is in.
+fn a_database_is_replaced_added_to_and_refused(kind: &'static str, schema: &str, epoch: &str) {
+    let server = Server::at(kind);
+    let password = setting("ARC_TEST_PASSWORD");
+    let (made, theirs, child) = (unique("made"), unique("theirs"), unique("child"));
+    let manifest = |into: &str, rest: &str| sends_to(&server, &format!("{schema}.{into}"), rest);
+    let p = Protocol::new(&manifest(&made, "      mode: replace\n"))
+        .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+        .env("ARC_LIVE_PASSWORD", &password);
+    let model = |select: &str| {
+        p.write(
+            "summary.sql",
+            &format!("CREATE OR REPLACE TABLE region_summary AS {select};\n"),
+        )
+    };
+    let report = || -> Value {
+        let newest = std::fs::read_dir(p.path("build/.arcform/runs"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .max()
+            .expect("a run log");
+        let log: Value = serde_json::from_slice(&std::fs::read(newest).unwrap()).unwrap();
+        one(&log["steps"], "name", "send")["report"].clone()
+    };
+
+    // Created, with values that are easy to lose on the way.
+    model(
+        "SELECT * FROM (VALUES \
+         ('north', 1234.5678::DECIMAL(18,4), TIMESTAMPTZ '2026-03-01 12:30:00+00', '🦆', '', NULL::VARCHAR), \
+         ('south', -0.0001::DECIMAL(18,4), TIMESTAMPTZ '2026-03-01 23:59:59+10', 'ok', 'x', 'y')) \
+         AS t(region, amount, seen, emoji, blank, missing)",
+    );
+    p.arc(&["run"]);
+    let made_report = report();
+    assert_eq!(made_report["created"], true, "{made_report}");
+    assert_eq!(made_report["inserted"], 2, "{made_report}");
+    let kept = server.query(&format!(
+        "SELECT region, CAST(amount AS CHAR(30)) AS amount, {epoch} AS seen, \
+         CASE WHEN emoji = '🦆' THEN 'duck' ELSE emoji END AS emoji, \
+         CASE WHEN blank = '' THEN 'empty' ELSE blank END AS blank, \
+         CASE WHEN missing IS NULL THEN 'null' ELSE missing END AS missing \
+         FROM {schema}.{made} ORDER BY region"
+    ));
+    assert_eq!(
+        kept,
+        "north,1234.5678,1772368200,duck,empty,null\nsouth,-0.0001,1772373599,ok,x,y"
+    );
+
+    // Replaced: the table this Protocol made needs no `existing: true` on this machine.
+    model(
+        "SELECT * FROM (VALUES \
+         ('north', 1::DECIMAL(18,4), TIMESTAMPTZ '2026-03-02 00:00:00+00', 'a', 'b', 'c'), \
+         ('west', 2::DECIMAL(18,4), TIMESTAMPTZ '2026-03-02 00:00:00+00', 'a', 'b', 'c'), \
+         ('east', 3::DECIMAL(18,4), TIMESTAMPTZ '2026-03-02 00:00:00+00', 'a', 'b', 'c')) \
+         AS t(region, amount, seen, emoji, blank, missing)",
+    );
+    p.arc(&["run"]);
+    let replaced = report();
+    assert_eq!(replaced["created"], false, "{replaced}");
+    assert_eq!(replaced["deleted"], 2, "{replaced}");
+    assert_eq!(replaced["inserted"], 3, "{replaced}");
+
+    // Added to: a row whose key is there is left, a value changed there included.
+    p.write(
+        "arcform.yaml",
+        &manifest(&made, "      mode: add_new\n      key: [region]\n"),
+    );
+    server.execute(&[&format!(
+        "UPDATE {schema}.{made} SET emoji = 'edited' WHERE region = 'north'"
+    )]);
+    model(
+        "SELECT * FROM (VALUES \
+         ('north', 9::DECIMAL(18,4), TIMESTAMPTZ '2026-03-03 00:00:00+00', 'z', 'z', 'z'), \
+         ('centre', 4::DECIMAL(18,4), TIMESTAMPTZ '2026-03-03 00:00:00+00', 'a', 'b', 'c')) \
+         AS t(region, amount, seen, emoji, blank, missing)",
+    );
+    p.arc(&["run"]);
+    let added = report();
+    assert_eq!(added["inserted"], 1, "{added}");
+    assert_eq!(added["already_present"], 1, "{added}");
+    assert_eq!(
+        server.query(&format!(
+            "SELECT region, emoji FROM {schema}.{made} ORDER BY region"
+        )),
+        "centre,a\neast,a\nnorth,edited\nwest,a"
+    );
+
+    // A table someone else made: a serial column and one with a default are left out
+    // of the step, and one that may not be empty and has no default may not be.
+    let serial = match kind {
+        "postgres" => "id SERIAL PRIMARY KEY",
+        _ => "id INT AUTO_INCREMENT PRIMARY KEY",
+    };
+    server.execute(&[&format!(
+        "CREATE TABLE {schema}.{theirs} ({serial}, region VARCHAR(50) NOT NULL, \
+         amount DECIMAL(18,4), source VARCHAR(20) NOT NULL DEFAULT 'app')"
+    )]);
+    p.write("arcform.yaml", &manifest(&theirs, "      mode: replace\n"));
+    model("SELECT * FROM (VALUES ('north', 1.5::DECIMAL(18,4))) AS t(region, amount)");
+    let said = p.run_fails_plain();
+    assert!(
+        said.contains("and this Protocol did not make it")
+            && said.contains("add existing: true to step 'send'"),
+        "{said}"
+    );
+    p.write(
+        "arcform.yaml",
+        &manifest(&theirs, "      mode: replace\n      existing: true\n"),
+    );
+    p.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!(
+            "SELECT region, source FROM {schema}.{theirs} WHERE id IS NOT NULL"
+        )),
+        "north,app"
+    );
+    model("SELECT * FROM (VALUES (1.5::DECIMAL(18,4))) AS t(amount)");
+    let said = p.run_fails_plain();
+    assert!(
+        said.contains(&format!("{schema}.{theirs} needs region, which send lacks")),
+        "{said}"
+    );
+
+    // Another table points at its rows: a replace would delete what they point at.
+    server.execute(&[&format!(
+        "CREATE TABLE {schema}.{child} (region_id INT, \
+         FOREIGN KEY (region_id) REFERENCES {schema}.{theirs} (id))"
+    )]);
+    model("SELECT * FROM (VALUES ('south', 2.5::DECIMAL(18,4))) AS t(region, amount)");
+    let said = p.run_fails_plain();
+    assert!(
+        said.contains(&format!(
+            "{schema}.{theirs} cannot be replaced: {schema}.{child} point to its rows"
+        )),
+        "{said}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT region FROM {schema}.{theirs}")),
+        "north"
+    );
+    assert!(
+        !p.run_logs().contains(&password),
+        "the password is in a run log"
+    );
+}
+
+/// Ending the server's session part way through a replace leaves the rows that were
+/// there. `rows` is the step's table, `writing` the server's own SQL that finds the
+/// session doing the write once it is under way, and `end` what ends the session it finds.
+fn a_session_ended_part_way_leaves_the_old_rows(
+    kind: &'static str,
+    schema: &str,
+    table: &str,
+    rows: &str,
+    writing: &str,
+    end: impl Fn(&str) -> String,
+) {
+    let server = Server::at(kind);
+    let p = sender(
+        &server,
+        &format!("{schema}.{table}"),
+        "      mode: replace\n      existing: true\n",
+        rows,
+    );
+    let said = std::thread::scope(|scope| {
+        let run = scope.spawn(|| p.spawn(&["run"]));
+        let limit = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let session = server.query(writing);
+            if let Some(session) = session.lines().next().filter(|line| !line.is_empty()) {
+                server.execute(&[&end(session)]);
+                break;
+            }
+            assert!(
+                !run.is_finished(),
+                "the run ended before its write was seen under way"
+            );
+            assert!(
+                std::time::Instant::now() < limit,
+                "the write was never seen under way"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = run.join().unwrap();
+        let said = common::strip_ansi(&String::from_utf8_lossy(&out.stdout))
+            + &common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success(), "the run succeeded:\n{said}");
+        said
+    });
+    assert!(said.contains("failed and was undone"), "{said}");
+    assert_eq!(
+        server.query(&format!(
+            "SELECT region FROM {schema}.{table} ORDER BY region"
+        )),
+        "old\nolder",
+        "the old rows are all there"
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: scripts/test-services.sh up"]
+fn postgres_is_replaced_added_to_and_refused() {
+    a_database_is_replaced_added_to_and_refused(
+        "postgres",
+        "public",
+        "CAST(EXTRACT(EPOCH FROM seen) AS BIGINT)",
+    );
+
+    // One partition of a table is not replaced: a table that refers to the whole table
+    // can lose rows with it, and is not among the keys read for the partition.
+    let server = Server::at("postgres");
+    let (whole, part) = (unique("whole"), unique("part"));
+    server.execute(&[
+        &format!(
+            "CREATE TABLE public.{whole} (region TEXT, amount INT) PARTITION BY RANGE (amount)"
+        ),
+        &format!(
+            "CREATE TABLE public.{part} PARTITION OF public.{whole} FOR VALUES FROM (0) TO (1000)"
+        ),
+        &format!("INSERT INTO public.{part} VALUES ('old', 1)"),
+    ]);
+    let p = sender(
+        &server,
+        &format!("public.{part}"),
+        "      mode: replace\n      existing: true\n",
+        "SELECT * FROM (VALUES ('north', 10)) AS t(region, amount)",
+    );
+    let said = p.run_fails_plain();
+    assert!(
+        said.contains(&format!("public.{part} is one partition of a table")),
+        "{said}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT region FROM public.{part}")),
+        "old"
+    );
+
+    // Nor is the whole table replaced while another table refers to one partition's
+    // rows, which a delete from the whole table reaches.
+    let child = unique("child");
+    server.execute(&[
+        &format!("ALTER TABLE public.{part} ADD UNIQUE (region)"),
+        &format!(
+            "CREATE TABLE public.{child} \
+             (region TEXT REFERENCES public.{part} (region) ON DELETE CASCADE)"
+        ),
+        &format!("INSERT INTO public.{child} VALUES ('old')"),
+    ]);
+    let p = sender(
+        &server,
+        &format!("public.{whole}"),
+        "      mode: replace\n      existing: true\n",
+        "SELECT * FROM (VALUES ('north', 10)) AS t(region, amount)",
+    );
+    let said = p.run_fails_plain();
+    assert!(
+        said.contains(&format!(
+            "public.{child} refers to the rows of a partition of public.{whole}"
+        )),
+        "{said}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT region FROM public.{child}")),
+        "old"
+    );
+
+    // A trigger holds the write at one row, after the old rows have been deleted.
+    let server = Server::at("postgres");
+    let table = unique("held");
+    server.execute(&[
+        &format!("CREATE TABLE public.{table} (region TEXT, amount INT)"),
+        &format!("INSERT INTO public.{table} VALUES ('old', 1), ('older', 2)"),
+        &format!(
+            "CREATE FUNCTION public.{table}_wait() RETURNS trigger AS \
+             $$ BEGIN PERFORM pg_sleep(60); RETURN NEW; END $$ LANGUAGE plpgsql"
+        ),
+        &format!(
+            "CREATE TRIGGER wait BEFORE INSERT ON public.{table} FOR EACH ROW \
+             WHEN (NEW.region = 'held') EXECUTE FUNCTION public.{table}_wait()"
+        ),
+    ]);
+    a_session_ended_part_way_leaves_the_old_rows(
+        "postgres",
+        "public",
+        &table,
+        "SELECT * FROM (VALUES ('north', 10), ('held', 20), ('south', 30)) AS t(region, amount)",
+        &format!(
+            "SELECT pid::text FROM pg_stat_activity WHERE wait_event = 'PgSleep' \
+             AND pid <> pg_backend_pid() AND query LIKE '%{table}%'"
+        ),
+        |pid| format!("SELECT pg_terminate_backend({pid})"),
+    );
+}
+
+#[test]
+#[ignore = "needs MySQL: scripts/test-services.sh up"]
+fn mysql_is_replaced_added_to_and_refused() {
+    let database = setting("ARC_TEST_DATABASE");
+    a_database_is_replaced_added_to_and_refused(
+        "mysql",
+        &database,
+        "CAST(UNIX_TIMESTAMP(seen) AS SIGNED)",
+    );
+
+    // A table whose storage cannot undo a failed write is refused before it is touched.
+    let server = Server::at("mysql");
+    let plain = unique("plain");
+    server.execute(&[
+        &format!(
+            "CREATE TABLE {database}.{plain} (region VARCHAR(50), amount INT) ENGINE = MyISAM"
+        ),
+        &format!("INSERT INTO {database}.{plain} VALUES ('old', 1)"),
+    ]);
+    let p = sender(
+        &server,
+        &plain,
+        "      mode: add_new\n      key: [region]\n      existing: true\n",
+        "SELECT * FROM (VALUES ('north', 10)) AS t(region, amount)",
+    );
+    let said = p.run_fails_plain();
+    assert!(
+        said.contains(&format!(
+            "{database}.{plain} uses MySQL's MyISAM storage, which cannot undo a failed write"
+        )),
+        "{said}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT region FROM {database}.{plain}")),
+        "old"
+    );
+
+    // A TINYINT(1) column holds small numbers, not only 0 and 1: each arrives as the
+    // number it is, and as a key it matches the row that holds that number. A BIT(1)
+    // column takes true and false, and a 1, as the 1 and 0 it holds.
+    let rated = unique("rated");
+    server.execute(&[
+        &format!(
+            "CREATE TABLE {database}.{rated} (region VARCHAR(50), stars TINYINT(1), open BIT(1))"
+        ),
+        &format!("INSERT INTO {database}.{rated} VALUES ('north', 5, 1)"),
+    ]);
+    let held = || {
+        server.query(&format!(
+            "SELECT region, CAST(stars AS SIGNED) AS stars, CAST(open AS UNSIGNED) AS open \
+             FROM {database}.{rated} ORDER BY region"
+        ))
+    };
+    let add = "      mode: add_new\n      key: [region, stars, open]\n      existing: true\n";
+    let p = sender(
+        &server,
+        &rated,
+        add,
+        "SELECT * FROM (VALUES ('north', 5::TINYINT, true), ('south', 2::TINYINT, false)) \
+         AS t(region, stars, open)",
+    );
+    for _ in 0..2 {
+        p.arc(&["run"]);
+        assert_eq!(
+            held(),
+            "north,5,1\nsouth,2,0",
+            "a row whose key is there is not added again"
+        );
+    }
+    let p = sender(
+        &server,
+        &rated,
+        "      mode: replace\n      existing: true\n",
+        "SELECT * FROM (VALUES ('east', 4::TINYINT, 1), ('west', 0::TINYINT, 0)) \
+         AS t(region, stars, open)",
+    );
+    p.arc(&["run"]);
+    assert_eq!(held(), "east,4,1\nwest,0,0");
+
+    // A view over a MySQL table gives the numbers a TINYINT(1) column holds, not true
+    // for each of them, to a step that adds its rows by that column.
+    let (scored, sent) = (unique("scored"), unique("sent"));
+    server.execute(&[
+        &format!("CREATE TABLE {database}.{scored} (region VARCHAR(50), stars TINYINT(1))"),
+        &format!("INSERT INTO {database}.{scored} VALUES ('north', 5), ('south', 2)"),
+        &format!("CREATE TABLE {database}.{sent} (region VARCHAR(50), stars TINYINT(1))"),
+    ]);
+    let manifest = sends_to(
+        &server,
+        &sent,
+        "      mode: add_new\n      key: [stars]\n      existing: true\n",
+    )
+    .replace(
+        "steps:\n",
+        &format!(
+            "  source_db:\n    type: mysql\n    host: {}\n    port: {}\n    database: {database}\n    \
+             credentials:\n      user: ARC_LIVE_USER\n      password: ARC_LIVE_PASSWORD\nsteps:\n",
+            server.host, server.port
+        ),
+    );
+    let p = Protocol::new(&manifest)
+        .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+        .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    p.write(
+        "summary.sql",
+        &format!(
+            "CREATE OR REPLACE VIEW region_summary AS \
+             SELECT region, stars FROM source_db.{database}.{scored};\n"
+        ),
+    );
+    p.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!(
+            "SELECT region, CAST(stars AS SIGNED) AS stars FROM {database}.{sent} ORDER BY region"
+        )),
+        "north,5\nsouth,2"
+    );
+
+    // Enough rows that the insert is still under way when its session is ended.
+    let table = unique("held");
+    server.execute(&[
+        &format!("CREATE TABLE {database}.{table} (region VARCHAR(50), amount INT)"),
+        &format!("INSERT INTO {database}.{table} VALUES ('old', 1), ('older', 2)"),
+    ]);
+    a_session_ended_part_way_leaves_the_old_rows(
+        "mysql",
+        &database,
+        &table,
+        "SELECT 'r' || i AS region, i::INTEGER AS amount FROM range(3000000) AS t(i)",
+        &format!(
+            "SELECT CAST(ID AS CHAR) FROM information_schema.PROCESSLIST \
+             WHERE ID <> CONNECTION_ID() AND INFO LIKE 'INSERT INTO%{table}%'"
+        ),
+        |id| format!("KILL {id}"),
     );
 }
 
@@ -416,7 +1844,389 @@ steps:
 }
 
 // ---------------------------------------------------------------------------------------
-// File servers
+// Every store: put, list and fetch
+// ---------------------------------------------------------------------------------------
+
+/// Sends three files to `base` with `opendal_put@1`, lists them with `opendal_list@1` and
+/// takes them back with `opendal_fetch@1`: a small one, an empty one in a folder of its
+/// own, and one large enough to go in parts. A second run sends a changed small file over
+/// the first. `credential` is the YAML of the steps' `credential:` block, and `env` what
+/// its variables hold; none of the values in `secrets` may reach a run log.
+fn a_store_takes_lists_and_gives_back(
+    base: &str,
+    credential: &str,
+    env: &[(&'static str, String)],
+    secrets: &[String],
+) {
+    let folder = format!("{base}/{}", unique("put"));
+    let step = |name: &str, op: &str, from: &str, to: &str, more: &str| {
+        format!(
+            "  - name: {name}\n    op: {op}@1\n    with:\n      from: {from}\n      to: {to}\n{more}      credential:\n        {credential}\n"
+        )
+    };
+    let manifest = [
+        "name: live\nsteps:\n".to_string(),
+        step(
+            "put_people",
+            "opendal_put",
+            "people.csv",
+            &format!("{folder}/people.csv"),
+            "",
+        ),
+        step(
+            "put_empty",
+            "opendal_put",
+            "empty.txt",
+            &format!("{folder}/deep/er/empty.txt"),
+            "",
+        ),
+        step(
+            "put_big",
+            "opendal_put",
+            "big.bin",
+            &format!("{folder}/big.bin"),
+            "",
+        ),
+        step(
+            "list_all",
+            "opendal_list",
+            &format!("{folder}/"),
+            "all.parquet",
+            "",
+        ),
+        step(
+            "list_top",
+            "opendal_list",
+            &format!("{folder}/"),
+            "top.parquet",
+            "      recursive: false\n",
+        ),
+        step(
+            "get_people",
+            "opendal_fetch",
+            &format!("{folder}/people.csv"),
+            "back/people.csv",
+            "",
+        ),
+        step(
+            "get_empty",
+            "opendal_fetch",
+            &format!("{folder}/deep/er/empty.txt"),
+            "back/empty.txt",
+            "",
+        ),
+        step(
+            "get_big",
+            "opendal_fetch",
+            &format!("{folder}/big.bin"),
+            "back/big.bin",
+            "",
+        ),
+        "  - name: listed\n    sql: listed.sql\n".to_string(),
+    ]
+    .concat();
+    let mut p = Protocol::new(&manifest);
+    for (key, value) in env {
+        p = p.env(key, value);
+    }
+    p.write(
+        "listed.sql",
+        "CREATE OR REPLACE TABLE listed AS
+SELECT *, uri IN (SELECT uri FROM read_parquet('top.parquet')) AS top,
+  abs(epoch(last_modified) - epoch(now())) < 86400 AS recent
+FROM read_parquet('all.parquet');\n",
+    );
+    p.write("empty.txt", "");
+    // Every eight bytes differ, so a part lost, repeated or out of order shows.
+    let big: Vec<u8> = (0..2_500_000u64).flat_map(u64::to_le_bytes).collect();
+    std::fs::write(p.path("big.bin"), &big).unwrap();
+
+    for people in ["id,name\n1,Ann\n", "id,name\n1,Ann\n2,Bo\n"] {
+        p.write("people.csv", people);
+        // An unchanged fetch step is otherwise left alone on the second run.
+        p.arc(&["run", "--publish", "--force"]);
+        assert_eq!(p.read("back/people.csv"), people);
+        assert_eq!(p.read("back/empty.txt"), "");
+        assert!(
+            std::fs::read(p.path("back/big.bin")).unwrap() == big,
+            "big.bin came back changed"
+        );
+        let row = |path: &str, name: &str, size: usize, top: bool| {
+            json!([format!("{folder}/{path}"), name, size, top, true])
+        };
+        assert_eq!(
+            p.rows("SELECT uri, name, size, top, recent FROM listed ORDER BY uri"),
+            json!([
+                row("big.bin", "big.bin", big.len(), true),
+                row("deep/er/empty.txt", "empty.txt", 0, false),
+                row("people.csv", "people.csv", people.len(), true),
+            ])
+        );
+    }
+    let logs = p.run_logs();
+    for secret in secrets {
+        assert!(!logs.contains(secret), "a secret is in a run log");
+    }
+
+    // A mistyped folder must not look like an empty one. A bucket has no folders to miss.
+    let mut missing = Protocol::new(&format!(
+        "name: live\nsteps:\n{}",
+        step(
+            "list_missing",
+            "opendal_list",
+            &format!("{folder}/nowhere/"),
+            "missing.parquet",
+            "",
+        )
+    ));
+    for (key, value) in env {
+        missing = missing.env(key, value);
+    }
+    if base.starts_with("s3://") || base.starts_with("azblob://") {
+        missing.arc(&["run", "--publish"]);
+        assert!(missing.path("missing.parquet").exists());
+
+        // There a path is the start of a key, which need not end at a `/`.
+        let mut starting = Protocol::new(&format!(
+            "name: live\nsteps:\n{}{}  - name: listed\n    sql: listed.sql\n",
+            step(
+                "list_pe",
+                "opendal_list",
+                &format!("{folder}/pe"),
+                "pe.parquet",
+                ""
+            ),
+            step(
+                "list_de",
+                "opendal_list",
+                &format!("{folder}/de"),
+                "de.parquet",
+                "      recursive: false\n",
+            ),
+        ));
+        for (key, value) in env {
+            starting = starting.env(key, value);
+        }
+        starting.write(
+            "listed.sql",
+            "CREATE OR REPLACE TABLE listed AS
+SELECT 'pe' AS start, name FROM read_parquet('pe.parquet')
+UNION ALL SELECT 'de', name FROM read_parquet('de.parquet');\n",
+        );
+        starting.arc(&["run", "--publish"]);
+        // `deep/` starts so too, and what it holds is below it.
+        assert_eq!(
+            starting.rows("SELECT start, name FROM listed"),
+            json!([["pe", "people.csv"]])
+        );
+    } else {
+        let said = missing.run_fails();
+        assert!(said.contains("nowhere"), "{said}");
+        assert!(!missing.path("missing.parquet").exists());
+    }
+}
+
+#[test]
+#[ignore = "needs an S3-compatible store and --features opendal: scripts/test-services.sh up"]
+fn s3_takes_lists_and_gives_back() {
+    let password = setting("ARC_TEST_PASSWORD");
+    a_store_takes_lists_and_gives_back(
+        &format!("s3://{}", setting("ARC_TEST_S3_BUCKET")),
+        "{ type: s3, env: { key_id: ARC_LIVE_ID, secret: ARC_LIVE_SECRET, region: ARC_LIVE_REGION, endpoint: ARC_LIVE_ENDPOINT } }",
+        &[
+            ("ARC_LIVE_ID", setting("ARC_TEST_USER")),
+            ("ARC_LIVE_SECRET", password.clone()),
+            ("ARC_LIVE_REGION", "us-east-1".to_string()),
+            ("ARC_LIVE_ENDPOINT", format!("http://{}", address("S3"))),
+        ],
+        &[password],
+    );
+}
+
+#[test]
+#[ignore = "needs Azurite and --features opendal: scripts/test-services.sh up"]
+fn azure_takes_lists_and_gives_back() {
+    let key = setting("ARC_TEST_AZURE_KEY");
+    let account = setting("ARC_TEST_USER");
+    a_store_takes_lists_and_gives_back(
+        &format!("azblob://{}", setting("ARC_TEST_AZURE_CONTAINER")),
+        "{ type: azure, env: { account_name: ARC_LIVE_ACCOUNT, account_key: ARC_LIVE_KEY, endpoint: ARC_LIVE_ENDPOINT } }",
+        &[
+            (
+                "ARC_LIVE_ENDPOINT",
+                format!("http://{}/{account}", address("AZURE")),
+            ),
+            ("ARC_LIVE_ACCOUNT", account),
+            ("ARC_LIVE_KEY", key.clone()),
+        ],
+        &[key],
+    );
+}
+
+#[test]
+#[ignore = "needs HDFS and --features opendal: scripts/test-services.sh up"]
+fn hdfs_takes_lists_and_gives_back() {
+    a_store_takes_lists_and_gives_back(
+        &format!("webhdfs://{}", address("HDFS")),
+        "{ type: webhdfs, env: { username: ARC_LIVE_USER } }",
+        &[("ARC_LIVE_USER", setting("ARC_TEST_USER"))],
+        &[],
+    );
+}
+
+#[test]
+#[ignore = "needs an FTP server and --features opendal: scripts/test-services.sh up"]
+fn ftp_takes_lists_and_gives_back() {
+    let (user, password) = (setting("ARC_TEST_USER"), setting("ARC_TEST_PASSWORD"));
+    a_store_takes_lists_and_gives_back(
+        &format!("ftp://{}/home/{user}", address("FTP")),
+        "{ type: ftp, env: { username: ARC_LIVE_USER, password: ARC_LIVE_PASSWORD } }",
+        &[
+            ("ARC_LIVE_USER", user),
+            ("ARC_LIVE_PASSWORD", password.clone()),
+        ],
+        &[password],
+    );
+}
+
+/// The SFTP server's keys, as lines of `known_hosts`.
+fn sftp_host_keys() -> String {
+    let at = address("SFTP");
+    let (host, port) = at.split_once(':').unwrap();
+    let out = Command::new("ssh-keyscan")
+        .args(["-p", port, host])
+        .output()
+        .expect("spawn ssh-keyscan");
+    let keys = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        keys.contains("ssh-ed25519"),
+        "ssh-keyscan found no key: {keys}"
+    );
+    keys
+}
+
+/// The fingerprint `ssh-keygen` gives the server's key of `kind`. arc prefers `ssh-ed25519`.
+fn sftp_fingerprint(kind: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    let keys = sftp_host_keys();
+    let line = keys.lines().find(|l| l.contains(kind)).unwrap();
+    std::fs::write(&key, format!("{line}\n")).unwrap();
+    let out = Command::new("ssh-keygen")
+        .arg("-lf")
+        .arg(&key)
+        .output()
+        .unwrap();
+    let said = String::from_utf8(out.stdout).unwrap();
+    said.split(' ')
+        .nth(1)
+        .unwrap_or_else(|| panic!("{said}"))
+        .to_string()
+}
+
+#[test]
+#[ignore = "needs an SFTP server and --features opendal: scripts/test-services.sh up"]
+fn sftp_takes_lists_and_gives_back() {
+    let (user, password) = (setting("ARC_TEST_USER"), setting("ARC_TEST_PASSWORD"));
+    a_store_takes_lists_and_gives_back(
+        &format!("sftp://{}/home/{user}", address("SFTP")),
+        &format!(
+            "{{ type: sftp, host_key: \"{}\", env: {{ username: ARC_LIVE_USER, password: ARC_LIVE_PASSWORD }} }}",
+            sftp_fingerprint("ssh-ed25519")
+        ),
+        &[
+            ("ARC_LIVE_USER", user),
+            ("ARC_LIVE_PASSWORD", password.clone()),
+        ],
+        &[password],
+    );
+}
+
+/// A Protocol of one step, which sends `a.txt` to `to` on the SFTP server, with a home
+/// folder of its own to hold `known_hosts`.
+fn sends_by_sftp(to: &str, credential: &str, known_hosts: &str) -> Protocol {
+    let p = Protocol::new(&format!(
+        "name: live\nsteps:\n  - name: send\n    op: opendal_put@1\n    with:\n      from: a.txt\n      to: sftp://{}/home/{}/{to}\n      credential: {credential}\n",
+        address("SFTP"),
+        setting("ARC_TEST_USER"),
+    ));
+    p.write("a.txt", "hello");
+    p.write("home/.ssh/known_hosts", known_hosts);
+    let home = p.path("home").display().to_string();
+    p.env("HOME", home)
+        .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+        .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"))
+}
+
+const SFTP_PASSWORD: &str =
+    "{ type: sftp, env: { username: ARC_LIVE_USER, password: ARC_LIVE_PASSWORD } }";
+
+/// A server is trusted by its line in `known_hosts`, and a private key signs in: the first
+/// step's password installs the public key, and the second Protocol uses the private one.
+#[test]
+#[ignore = "needs an SFTP server and --features opendal: scripts/test-services.sh up"]
+fn sftp_signs_in_with_a_key_to_a_known_host() {
+    let known = sftp_host_keys();
+    let install = sends_by_sftp(".ssh/authorized_keys", SFTP_PASSWORD, &known);
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "open sesame", "-f"])
+        .arg(install.path("key"))
+        .status()
+        .expect("spawn ssh-keygen");
+    assert!(made.success());
+    install.write("a.txt", &install.read("key.pub"));
+    install.arc(&["run", "--publish"]);
+
+    let with_key = |passphrase: &str| {
+        sends_by_sftp(
+            &unique("by_key"),
+            "{ type: sftp, env: { username: ARC_LIVE_USER, private_key_path: ARC_LIVE_KEY, passphrase: ARC_LIVE_PASSPHRASE } }",
+            &known,
+        )
+        .env("ARC_LIVE_KEY", install.path("key").display().to_string())
+        .env("ARC_LIVE_PASSPHRASE", passphrase)
+    };
+    with_key("open sesame").arc(&["run", "--publish"]);
+    let said = with_key("open barley").run_fails();
+    assert!(said.contains("passphrase is wrong"), "{said}");
+    assert!(!said.contains("open barley"), "{said}");
+}
+
+/// Nothing is sent, a password least of all, to a server that is not the one meant. The
+/// refusal gives the fingerprint offered, as `ssh-keygen` writes it, to check and set.
+#[test]
+#[ignore = "needs an SFTP server and --features opendal: scripts/test-services.sh up"]
+fn sftp_refuses_a_server_it_does_not_know() {
+    let to = unique("refused");
+    let fingerprint = sftp_fingerprint("ssh-ed25519");
+    let said = sends_by_sftp(&to, SFTP_PASSWORD, "").run_fails();
+    assert!(said.contains("not in ~/.ssh/known_hosts"), "{said}");
+    assert!(said.contains(&fingerprint), "{said}");
+
+    let other = format!("SHA256:{}", "A".repeat(43));
+    let pinned = SFTP_PASSWORD.replace("sftp,", &format!("sftp, host_key: \"{other}\","));
+    let said = sends_by_sftp(&to, &pinned, &sftp_host_keys()).run_fails();
+    assert!(
+        said.contains(&fingerprint) && said.contains(&other),
+        "{said}"
+    );
+
+    // A record of another of the server's keys does not get in the way of the one pinned,
+    // and a record of the one pinned has the server offer it.
+    let rsa: String = sftp_host_keys()
+        .lines()
+        .filter(|l| l.contains("ssh-rsa"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(!rsa.is_empty(), "the server has no RSA key to record");
+    for pin in [fingerprint, sftp_fingerprint("ssh-rsa")] {
+        let pinned = SFTP_PASSWORD.replace("sftp,", &format!("sftp, host_key: \"{pin}\","));
+        sends_by_sftp(&to, &pinned, &rsa).arc(&["run", "--publish"]);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// File servers, from a command
 // ---------------------------------------------------------------------------------------
 
 /// A Protocol whose first step sends `sent.csv` to a file server and fetches it back as
@@ -546,5 +2356,111 @@ steps:
     assert!(
         !p.run_logs().contains(secret),
         "the token is in the run log"
+    );
+}
+
+/// The echo server returns the method, headers and body a `POST` arrived with.
+#[test]
+#[ignore = "needs an HTTP echo server: scripts/test-services.sh up"]
+fn http_fetch_posts_a_body_and_keeps_the_reply() {
+    const ENVELOPE_BASE64: &str =
+        "PEVudmVsb3BlPjxCb2R5PjxHZXRQcmljZSBpdGVtPSJhbGUiLz48L0JvZHk-PC9FbnZlbG9wZT4=";
+    let envelope = "<Envelope><Body><GetPrice item=\"ale\"/></Body></Envelope>";
+    let at = address("HTTP");
+    let p = Protocol::new(&format!(
+        "name: live
+steps:
+  - name: inline
+    op: http_fetch@1
+    with:
+      url: http://{at}/post
+      out: inline.json
+      method: POST
+      headers: {{ Content-Type: text/xml, SOAPAction: GetPrice }}
+      body: '{envelope}'
+  - name: from_file
+    op: http_fetch@1
+    with:
+      url: http://{at}/put
+      out: from_file.json
+      method: PUT
+      headers: {{ Content-Type: application/json }}
+      body_file: ask.json
+"
+    ));
+    p.write("ask.json", r#"{"page": 2}"#);
+    p.arc(&["run"]);
+
+    let reply = |file: &str| -> Value { serde_json::from_str(&p.read(file)).unwrap() };
+    let inline = reply("inline.json");
+    assert_eq!(inline["method"], "POST", "{inline}");
+    assert_eq!(
+        inline["headers"]["Soapaction"],
+        json!(["GetPrice"]),
+        "{inline}"
+    );
+    // The server gives back a body that is not a form, JSON or plain text in base64.
+    let sent = format!("data:text/xml;base64,{ENVELOPE_BASE64}");
+    assert_eq!(inline["data"], sent, "{inline}");
+    let from_file = reply("from_file.json");
+    assert_eq!(from_file["method"], "PUT", "{from_file}");
+    assert_eq!(from_file["json"], json!({"page": 2}), "{from_file}");
+}
+
+/// A page and an XML document are fetched, and `read-elements` makes a table of each.
+#[test]
+#[ignore = "needs an HTTP echo server and DuckDB's webbed extension: scripts/test-services.sh up"]
+fn elements_are_read_from_a_fetched_page_and_document() {
+    let at = address("HTTP");
+    let p = Protocol::new(&format!(
+        "name: live
+steps:
+  - name: page
+    op: http_fetch@1
+    with: {{ url: \"http://{at}/html\", out: page.html }}
+  - name: slideshow
+    op: http_fetch@1
+    with: {{ url: \"http://{at}/xml\", out: slideshow.xml }}
+"
+    ));
+    let record = |name: &str, path: &str, format: &str, rows: &str, fields: Value| {
+        p.arc(&[
+            "operation",
+            "record",
+            "read-elements",
+            "--name",
+            name,
+            "--arg",
+            &format!("path={path}"),
+            "--arg",
+            &format!("format={format}"),
+            "--arg",
+            &format!("rows={rows}"),
+            "--arg",
+            &format!("fields={fields}"),
+        ]);
+    };
+    record(
+        "headings",
+        "page.html",
+        "html",
+        "//h1",
+        json!([{"name": "heading", "path": "."}]),
+    );
+    record(
+        "slides",
+        "slideshow.xml",
+        "xml",
+        "//slide",
+        json!([{"name": "title", "path": "title"}, {"name": "kind", "path": "@type"}]),
+    );
+    p.arc(&["run"]);
+    assert_eq!(
+        p.rows("SELECT heading FROM headings"),
+        json!([["Herman Melville - Moby-Dick"]])
+    );
+    assert_eq!(
+        p.rows("SELECT title, kind FROM slides"),
+        json!([["Wake up to WonderWidgets!", "all"], ["Overview", "all"]])
     );
 }

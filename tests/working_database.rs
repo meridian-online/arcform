@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 // This file reads `arc run`'s output with two of the shared helpers and drives the
 // binary itself, so the helpers that spawn `arc run` go unused here.
 #[allow(dead_code)]
-mod common;
+use crate::common;
 use common::{step_outcome, strip_ansi};
 
 /// A test's own directory, holding its Protocols, arc's data folder and arc's history.
@@ -639,6 +639,33 @@ fn arc_registry_run_records_the_entry_it_ran_and_does_not_publish() {
     let record: serde_json::Value =
         serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
     assert_eq!(record["run"]["protocol"]["reference"], "tally@v1.0");
+}
+
+// `--param` reaches the entry's steps, over the default its `arcform.yaml` gives.
+#[test]
+fn arc_registry_run_gives_the_entry_its_params() {
+    let fx = Fixture::new();
+    let (cache, entry) = registry_entry(
+        &fx,
+        "name: tally\nparams:\n  region:\n    default: vic\nsteps:\n  - name: write\n    command: echo \"$ARC_PARAM_REGION\" > region.txt\n",
+        &[],
+    );
+    ok(
+        fx.command(
+            fx.root.path(),
+            &["registry", "run", "tally", "--param", "region=nsw"],
+        )
+        .env("ARCFORM_REGISTRY_CACHE", &cache)
+        .env(
+            "ARCFORM_REGISTRY_INDEX",
+            "https://example.invalid/registry.yaml",
+        )
+        .output()
+        .expect("spawn arc"),
+        "arc registry run tally --param region=nsw",
+    );
+    let region = std::fs::read_to_string(entry.join("region.txt")).unwrap();
+    assert_eq!(region.trim(), "nsw");
 }
 
 // A registry run that fails part-way has already written files, so it names their folder too.

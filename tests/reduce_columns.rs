@@ -3,13 +3,10 @@
 //! scikit-learn's by the unit tests in `src/operator/reduce_columns/solve.rs`; these
 //! hold what a run leaves on disk.
 
-#![cfg(feature = "cli")]
-
 use std::path::Path;
 use std::process::Command;
 
-#[allow(dead_code)]
-mod common;
+use crate::common;
 
 /// Write `data/in.parquet`: `rows` rows of an id, a word, two related numbers and a
 /// vector of three.

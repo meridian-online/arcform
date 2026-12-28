@@ -16,7 +16,7 @@ use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 use crate::operator::column_transform::{
-    SourceColumnType, SourceValue, TargetColumnType, TargetValue, rewrite_column,
+    SourceColumnType, SourceValue, TableRewrite, TargetColumnType, TargetValue, rewrite_column,
     validate_column_name, validate_distinct_tables, validate_table_ref,
 };
 use crate::operator::{OpAssets, OpContext, Operator};
@@ -245,10 +245,12 @@ impl Operator for EncryptColumn {
         };
 
         rewrite_column(
-            NAME,
-            ctx.db_path,
-            &cfg.input,
-            &cfg.output,
+            TableRewrite {
+                op: NAME,
+                db_path: ctx.db_path,
+                input: &cfg.input,
+                output: &cfg.output,
+            },
             &cfg.column,
             cfg.as_col.as_deref(),
             |matched_col, duck_type| {

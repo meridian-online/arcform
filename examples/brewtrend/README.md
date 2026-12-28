@@ -43,8 +43,9 @@ rising and installed often. Raise the bar for what counts as "trending":
 arc run --param trend_threshold=1000
 ```
 
-Fetches are cached for 24h — re-running soon after skips the downloads and just
-recomputes. Force everything to re-run with `arc run --force`.
+Fetches are cached for 24h, and a SQL step whose SQL and inputs have not changed
+is skipped, so re-running soon after runs nothing. Force everything to re-run
+with `arc run --force`.
 
 ## Output
 
@@ -77,6 +78,5 @@ their real `produces`/`depends_on` wiring — not as one opaque step.
 - The `duckdb` CLI on your `PATH` (the SQL engine; ArcForm delegates to it).
 - Network access for the fetch steps, which download with arc's own `http_fetch` operator (no `curl` needed).
 
-> **Building `arc` on macOS:** if the build fails with `ld: library 'duckdb' not
-> found`, point the linker at Homebrew's copy:
-> `LIBRARY_PATH=/opt/homebrew/lib cargo build`.
+> **Building `arc` from source:** see [CONTRIBUTING.md](../../CONTRIBUTING.md)
+> for the DuckDB library the build links.

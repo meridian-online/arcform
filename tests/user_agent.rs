@@ -3,7 +3,7 @@
 //! value that cannot go in a header refuses the run before anything is sent.
 
 #[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

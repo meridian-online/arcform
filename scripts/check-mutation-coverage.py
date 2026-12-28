@@ -158,7 +158,8 @@ mutant instead runs with `CARGO_INCREMENTAL=1` (unless the caller overrides it)
 and in stages from cheapest to widest:
   1. the test that killed an earlier mutant in the same function or file,
   2. the mutated module's own `--lib` unit tests,
-  3. integration tests changed on this branch or matching the mutated file,
+  3. integration tests changed on this branch or matching the mutated file (a
+     whole target, or the matching modules of a target that groups many files),
   4. the remaining `--lib` unit tests (`--skip`ping what stage 2 already ran),
   5. the remaining integration tests in batches, plus doc tests and any other
      workspace packages.
@@ -180,16 +181,18 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # --------------------------------------------------------------------------- #
 # Constants
@@ -431,6 +434,41 @@ def cfg_regions(lines: list[str], masks: list[list[bool]]) -> dict[int, set[str]
 def test_region(lines: list[str], masks: list[list[bool]]) -> set[int]:
     """0-based line indices belonging to a test item, however its cfg is spelled."""
     return {i for i, conditions in cfg_regions(lines, masks).items() if "test" in conditions}
+
+
+def is_test_file(root: Path, path: str) -> bool:
+    """Whether a file under `src/` is compiled for tests alone.
+
+    A test module kept in a file of its own says nothing about it there: the
+    `#[cfg(test)]` sits on the `mod name;` that declares the file, in its parent, or
+    on a declaration further up.  Without following those, every line of a moved test
+    module reads as production code.  An `any(...)` does not count, since that module
+    is compiled for another reason too.
+    """
+    file = Path(path)
+    module = file.parent if file.name == "mod.rs" else file.with_suffix("")
+    while len(module.parts) > 1:
+        parent = module.parent
+        if len(parent.parts) == 1:
+            candidates = [parent / "lib.rs", parent / "main.rs"]
+        else:
+            candidates = [parent.with_suffix(".rs"), parent / "mod.rs"]
+        declaration = re.compile(rf"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+{re.escape(module.name)}\s*;")
+        for candidate in candidates:
+            if not (root / candidate).exists():
+                continue
+            lines = (root / candidate).read_text().splitlines()
+            for i, line in enumerate(lines):
+                if not declaration.match(line):
+                    continue
+                above = i - 1
+                while above >= 0 and lines[above].lstrip().startswith(("#[", "//")):
+                    m = CFG_ATTR.match(lines[above])
+                    if m and "any(" not in m.group("pred") and "test" in cfg_conditions(m.group("pred")):
+                        return True
+                    above -= 1
+        module = parent
+    return False
 
 
 def enclosing_function(lines: list[str], index: int) -> str:
@@ -2291,8 +2329,121 @@ def merge_base(root: Path, base: str) -> str:
 def diff_text(root: Path, base: str, paths: list[str] | None) -> str:
     """The unified-0 diff this check reads, from the branch point to the tree."""
     base = merge_base(root, base)
-    args = ["diff", "--unified=0", "--no-color", base, "--", *(paths or ["src"])]
+    # `--minimal`: on a large file git otherwise settles for a rough diff, which shows
+    # lines nobody touched as removed and added again.
+    # `--no-renames`: a renamed file otherwise shows no lines, so a test file renamed
+    # into production would pass unread; `moved_lines` leaves out the rest.
+    args = ["diff", "--unified=0", "--minimal", "--no-renames", "--no-color", base, "--", *(paths or ["src"])]
     return git(root, *args)
+
+
+# What a line may gain or lose when the item it opens moves to another module: its
+# visibility.  Its indentation counts, so a block wrapped in something new is not a move.
+VISIBILITY = re.compile(r"^(\s*)pub(?:\([^)]*\))? ")
+
+# The fewest lines with text on them that count as code moved, not as lines that
+# happen to match.
+MOVED_RUN = 5
+
+
+def test_lines_at(root: Path, base: str, paths: set[str]) -> dict[str, set[int]]:
+    """0-based lines of each of `paths` that were test code where the branch left `base`.
+
+    Read from that commit's own tree, since the branch may have deleted the file or the
+    `#[cfg(test)] mod name;` that declared it.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = Path(tmp) / "src.tar"
+        git(root, "archive", "--format=tar", "-o", str(archive), merge_base(root, base), "src")
+        with tarfile.open(archive) as tar:
+            tar.extractall(tmp, filter="data")
+        result = {}
+        for path in paths:
+            lines = (Path(tmp) / path).read_text().splitlines(keepends=True)
+            if is_test_file(Path(tmp), path):
+                result[path] = set(range(len(lines)))
+            else:
+                result[path] = test_region(lines, masks_for(lines))
+        return result
+
+
+def moved_lines(root: Path, base: str) -> dict[str, set[int]]:
+    """0-based line indices added since `base` that another file under `src/` lost.
+
+    Splitting a large file moves thousands of lines and changes none of them, and
+    every one is an added line in the diff.  Mutating them would ask whether old code
+    is tested, not whether the change is, and would use up the time budget before the
+    lines the branch did write.  So a run of added lines is left out when the same
+    lines, in the same order, were removed from a different file.  Only visibility may
+    differ, since a move between modules has to change it; an edited line inside moved
+    code ends the run and is mutated.  Each removed line accounts for one added line,
+    so a second copy is new code.  Lines that were test code do not count as moved:
+    nothing has ever mutated them, so in production code they are new.
+    """
+    taken: list[tuple[str, int, str]] = []
+    added: dict[str, list[tuple[int, str]]] = {}
+    old = new = None
+    at = was = 0
+    in_header = True
+    for line in diff_text(root, base, None).split("\n"):
+        m = HUNK.match(line)
+        if m:
+            at = int(m.group(1)) - 1
+            was = int(line.split()[1][1:].split(",")[0]) - 1
+            in_header = False
+            # Lines on either side of a hunk were not next to one another.
+            taken.append(("", 0, ""))
+        elif line.startswith("diff --git "):
+            old = new = None
+            in_header = True
+        elif in_header and line.startswith("--- "):
+            old = line[6:] if line.startswith("--- a/") and line.endswith(".rs") else None
+        elif in_header and line.startswith("+++ "):
+            new = line[6:] if line.startswith("+++ b/") and line.endswith(".rs") else None
+        elif line.startswith("-") and old:
+            taken.append((old, was, VISIBILITY.sub(r"\1", line[1:])))
+            was += 1
+        elif line.startswith("+") and new:
+            added.setdefault(new, []).append((at, VISIBILITY.sub(r"\1", line[1:])))
+            at += 1
+
+    if not added or not any(path for path, _, _ in taken):
+        return {}
+    tests = test_lines_at(root, base, {path for path, _, _ in taken if path})
+    removed = [
+        ("", "") if n in tests.get(path, ()) else (path, text) for path, n, text in taken
+    ]
+
+    places: dict[str, list[int]] = {}
+    for j, (path, text) in enumerate(removed):
+        if path and text.strip():
+            places.setdefault(text, []).append(j)
+    used: set[int] = set()
+    result: dict[str, set[int]] = {}
+    for path, lines in added.items():
+        i = 0
+        while i < len(lines):
+            best, best_at = 0, 0
+            for j in places.get(lines[i][1], []):
+                n = 0
+                while (
+                    i + n < len(lines)
+                    and j + n < len(removed)
+                    and lines[i + n][0] == lines[i][0] + n
+                    and removed[j + n] == (removed[j][0], lines[i + n][1])
+                    and removed[j][0] != path
+                    and j + n not in used
+                ):
+                    n += 1
+                if n > best:
+                    best, best_at = n, j
+            if sum(1 for _, text in lines[i : i + best] if text.strip()) >= MOVED_RUN:
+                result.setdefault(path, set()).update(n for n, _ in lines[i : i + best])
+                used.update(range(best_at, best_at + best))
+                i += best
+            else:
+                i += 1
+    return result
 
 
 def deleted_line_count(root: Path, base: str, paths: list[str] | None) -> int:
@@ -2540,6 +2691,15 @@ class PackageLayout:
     has_test_examples: bool
     integration_tests: list[tuple[str, str]]  # sorted (target_name, rel_src_path)
     lib_tests: set[str] = field(default_factory=set)
+    # For a target whose root file declares other test files as modules: the names of
+    # those modules. A target of one file is not in it.
+    test_modules: dict[str, list[str]] = field(default_factory=dict)
+
+    def single_file_tests(self) -> list[str]:
+        return [name for name, _ in self.integration_tests if name not in self.test_modules]
+
+    def grouped_tests(self) -> list[str]:
+        return [name for name, _ in self.integration_tests if name in self.test_modules]
 
     def test_names(self) -> set[str]:
         return {name for name, _ in self.integration_tests}
@@ -2569,6 +2729,31 @@ class WorkspaceLayout:
         if not matches:
             return None
         return max(matches, key=lambda pkg: len(pkg.rel_root))
+
+
+# `mod name;`, and the file a `#[path = "..."]` among its attributes names.
+MOD_DECLARATION = re.compile(
+    r'^[ \t]*(?:#\[(?:path\s*=\s*"(?P<path>[^"]+)"|[^\n]*?)\]\s*)*'
+    r"(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+(?P<name>[A-Za-z_]\w*)[ \t]*;",
+    re.M,
+)
+
+
+def test_files_declared_in(root: Path, rel_src: str) -> dict[str, str]:
+    """`{module: repo-relative path}` for each test file the target root `rel_src`
+    declares with `mod name;`: `name.rs` beside it, or the file its `#[path]` names.
+    A helper folder (`name/mod.rs`) holds no tests of its own, so it is not one."""
+    source = root / rel_src
+    try:
+        text = source.read_text(encoding="utf-8")
+    except OSError as err:
+        raise Harness(f"cannot read the test target {rel_src}: {err}") from err
+    beside = PurePosixPath(rel_src).parent
+    files = {
+        m["name"]: posixpath.normpath((beside / (m["path"] or f"{m['name']}.rs")).as_posix())
+        for m in MOD_DECLARATION.finditer(text)
+    }
+    return {name: path for name, path in files.items() if (root / path).is_file()}
 
 
 def _enabled_features_for(pkg_features: dict[str, list[str]], feature_args: list[str]) -> set[str]:
@@ -2697,10 +2882,15 @@ def discover_workspace_layout(
         return None
 
     changed = _changed_files(root, base)
+    # Targets of one file and modules of grouped targets alike, by name.
     changed_tests: set[str] = set()
     for pkg in packages:
         for name, rel_src in pkg.integration_tests:
-            if rel_src in changed:
+            declared = test_files_declared_in(root, rel_src)
+            if declared:
+                pkg.test_modules[name] = sorted(declared)
+                changed_tests.update(m for m, path in declared.items() if path in changed)
+            elif rel_src in changed:
                 changed_tests.add(name)
 
     layout = WorkspaceLayout(
@@ -2793,13 +2983,14 @@ def _test_matches_path(target_name: str, words: set[str], substrings: set[str]) 
 def matching_integration_tests(
     path: str, pkg: PackageLayout, changed_tests: set[str]
 ) -> list[str]:
-    """Integration test targets likely to exercise `path`, highest-signal first.
+    """Integration test files likely to exercise `path`, highest-signal first:
+    the names of targets of one file, and of modules of grouped targets.
 
     Order: branch-changed tests matching `path`'s name, other branch-changed
     tests in `pkg`, then unchanged tests matching `path`'s name (capped).
     """
     words, substrings = _path_match_tokens(path, pkg.rel_root)
-    all_names = [name for name, _ in pkg.integration_tests]
+    all_names = sorted({*pkg.single_file_tests(), *(m for ms in pkg.test_modules.values() for m in ms)})
     changed_matching = [
         n for n in all_names if n in changed_tests and _test_matches_path(n, words, substrings)
     ]
@@ -2900,12 +3091,16 @@ def run_staged(
         bins_fresh = True
         return None
 
-    def run_test_batches(names: list[str], batch_size: int) -> tuple[SuiteRun, str] | None:
+    def run_test_batches(
+        names: list[str], batch_size: int, harness_args: list[str] | None = None
+    ) -> tuple[SuiteRun, str] | None:
         nonlocal bins_fresh, total_passed, total_ignored
         for batch in _chunks(names, batch_size):
             cmd = [*pkg_base]
             for t in batch:
                 cmd.extend(["--test", t])
+            if harness_args:
+                cmd.extend(["--", *harness_args])
             run = exec_stage(cmd)
             bins_fresh = True
             if run.timed_out or run.compile_error or run.exit_code != 0:
@@ -2973,11 +3168,25 @@ def run_staged(
     targeted = [
         t for t in matching_integration_tests(mutant.path, pkg, layout.changed_tests) if t not in ran_tests
     ]
+    if remembered_test_target in pkg.test_modules:
+        # A grouped target holds most of the suite, so promote only the killer's file.
+        remembered_test_target = remembered[2].split("::", 1)[0]
+        if not any(remembered_test_target in ms for ms in pkg.test_modules.values()):
+            remembered_test_target = None
     if remembered_test_target is not None and remembered_test_target not in ran_tests:
         targeted = [remembered_test_target, *[t for t in targeted if t != remembered_test_target]]
-    failed = run_test_batches(targeted, TARGETED_BATCH_SIZE)
+    single = set(pkg.single_file_tests())
+    failed = run_test_batches([t for t in targeted if t in single], TARGETED_BATCH_SIZE)
     if failed is not None:
         return failed
+    # Every grouped target takes the same filters here and `--skip`s them in stage 4, so
+    # the two runs split the tests between them whatever else a filter happens to match.
+    grouped = pkg.grouped_tests()
+    module_filters = [f"{t}::" for t in targeted if t not in single]
+    if grouped and module_filters:
+        failed = run_test_batches(grouped, len(grouped), module_filters)
+        if failed is not None:
+            return failed
 
     # Stage 3: remaining `--lib` unit tests (and bin unit tests, if baseline had any).
     need_rest_lib = pkg.has_lib and (
@@ -3009,7 +3218,12 @@ def run_staged(
         total_ignored += run.ignored
 
     # Stage 4: all remaining integration tests in batches.
-    remaining = [name for name, _ in pkg.integration_tests if name not in ran_tests]
+    if grouped:
+        skips = [arg for f in module_filters for arg in ("--skip", f)]
+        failed = run_test_batches(grouped, len(grouped), skips)
+        if failed is not None:
+            return failed
+    remaining = [t for t in pkg.single_file_tests() if t not in ran_tests]
     failed = run_test_batches(remaining, TEST_BATCH_SIZE)
     if failed is not None:
         return failed
@@ -3616,6 +3830,20 @@ def main(argv: list[str] | None = None) -> int:
                 print("      is invisible here.  Code review is what catches that one.")
             print("(This check is scoped to the diff by design: it does not walk the crate.)")
             return 0
+
+        test_files = [path for path in changed if is_test_file(root, path)]
+        if test_files:
+            # Left out before the features are worked out as well: a test's own `cfg`
+            # does not say what the production code beside it needs.
+            print(f"test files        {len(test_files)} (compiled for tests alone, not mutated)")
+            changed = {path: lines for path, lines in changed.items() if path not in test_files}
+
+        moved = moved_lines(root, args.base)
+        kept = {path: lines - moved.get(path, set()) for path, lines in changed.items()}
+        moved_count = sum(len(v) for v in changed.values()) - sum(len(v) for v in kept.values())
+        if moved_count:
+            print(f"moved lines       {moved_count} (unchanged from another file, not mutated)")
+            changed = {path: lines for path, lines in kept.items() if lines}
 
         mutants: list[Mutant] = []
         for path, lines in sorted(changed.items()):
