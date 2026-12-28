@@ -2163,7 +2163,7 @@ pub(crate) fn run_with_request(
         Some(&condition_sqls),
     )?;
     crate::check::refuse_publish_before_error_check(&manifest, &base_asset_graph)?;
-    crate::check::refuse_conditional_check_reads_outer(&manifest, &base_asset_graph)?;
+    crate::check::refuse_conditional_check_reads_outer(&manifest, dir, &base_asset_graph)?;
     crate::block::refuse_conditional_outer_asset_writes(&manifest, &base_asset_graph)?;
     crate::block::refuse_publishing_sql(&manifest, &base_asset_graph)?;
     base_asset_graph.validate_no_input_writes(&manifest, dir, None)?;

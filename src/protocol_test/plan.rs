@@ -175,7 +175,7 @@ pub(crate) fn plan_test(
     dir: &Path,
     test: &ProtocolTest,
 ) -> std::result::Result<TestPlan, String> {
-    crate::check::refuse_conditional_check_reads_outer(manifest, graph)
+    crate::check::refuse_conditional_check_reads_outer(manifest, dir, graph)
         .map_err(|e| e.to_string())?;
     crate::block::refuse_conditional_outer_asset_writes(manifest, graph)
         .map_err(|e| e.to_string())?;

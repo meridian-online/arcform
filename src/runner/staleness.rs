@@ -2256,16 +2256,18 @@ pub(super) fn missed_upstream(read: &UpstreamInputs, read_at: &str, now: &Upstre
 ///
 /// For each asset it reads that another step produces:
 ///
-/// - a FILE, DIRECTORY or PATTERN with one exact producer (and any number of earlier steps
-///   that only partly cover it, with no produced directory containing it), read but not also
-///   written by this step, enters by its content, hashed as [`produced_artifact_hash`] hashes
-///   a name. Its spelling and kind are the exact producer's, and `runs` keeps the latest run
-///   across all linked producers.
-/// - a FILE, DIRECTORY or PATTERN fed only by earlier steps that partly cover it (none
-///   making the exact name or a containing directory) and absent from `all_produced` is
-///   already hashed on disk by [`produced_artifact_hash`], which [`upstream_unchanged`]
-///   compares first, so it adds no entry here (preserving 0.3.0 state compatibility on
-///   upgrade while still re-running when bytes change).
+/// - a FILE, DIRECTORY or PATTERN whose raw name is absent from `all_produced` (for
+///   example a read fed only by earlier steps that partly cover it, or a single producer
+///   spelled differently such as `./build/out.csv` vs `build/out.csv`), with at most one
+///   exact producer and no produced directory containing it, and read but not also written
+///   by this step, is already hashed on disk by [`produced_artifact_hash`], which
+///   [`upstream_unchanged`] compares first. It adds no entry here, preserving 0.3.0 state
+///   compatibility on upgrade while still re-running whenever matching bytes change.
+/// - a FILE, DIRECTORY or PATTERN whose raw name is in `all_produced`, with one exact
+///   producer (and any number of earlier steps that only partly cover it, with no produced
+///   directory containing it), read but not also written by this step, enters by its
+///   content, hashed as [`produced_artifact_hash`] hashes a name. Its spelling and kind
+///   are the exact producer's, and `runs` keeps the latest run across all linked producers.
 /// - anything else (a table or remote object, which has no bytes arc reads; a name
 ///   more than one step produces exactly; a file inside a produced directory; a file this
 ///   step also rewrites in place) enters by the identity of each producer's last execution
@@ -2338,7 +2340,19 @@ pub(super) fn upstream_inputs(
             sa.produces_matching(read, read_kind).is_none()
                 && sa.produces_or_contains(read, read_kind)
         });
-        if !self_produces
+        if !producers.is_empty()
+            && !self_produces
+            && !has_containing_dir
+            && exact_producers.len() <= 1
+            && is_hashable_kind(assets, read)
+            && !all_produced.contains(read.as_str())
+        {
+            // Already hashed on disk by `produced_artifact_hash`, which `upstream_unchanged`
+            // compares before `upstream_inputs`. Leaving it out keeps 0.3.0 state rows
+            // matching on upgrade (both for partial-only reads and for single-producer
+            // reads under a different path spelling) while still re-running whenever bytes
+            // change.
+        } else if !self_produces
             && !has_containing_dir
             && exact_producers.len() == 1
             && is_hashable_kind(exact_producers[0].1, exact_producers[0].2)
@@ -2380,16 +2394,6 @@ pub(super) fn upstream_inputs(
                 }
                 None => return Ok(None),
             }
-        } else if !producers.is_empty()
-            && !self_produces
-            && exact_producers.is_empty()
-            && !has_containing_dir
-            && is_hashable_kind(assets, read)
-            && !all_produced.contains(read.as_str())
-        {
-            // Already hashed on disk by `produced_artifact_hash`, which `upstream_unchanged`
-            // compares before `upstream_inputs`. Leaving it out keeps 0.3.0 state rows
-            // matching on upgrade while still re-running whenever matching bytes change.
         } else {
             for (name, _) in &producers {
                 entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
@@ -2655,29 +2659,20 @@ mod tests {
                 .unwrap();
         }
 
-        // Single producer `./build/out.csv` matched by reader `build/out.csv`: compared by
-        // content hash (`read\x1fbuild/out.csv`), not producer `last_run_at`.
+        // Single producer `./build/out.csv` matched by reader `build/out.csv`: raw
+        // `build/out.csv` is absent from `all_produced`, so `produced_artifact_hash`
+        // already covers its bytes and `upstream_inputs` adds no entry (preserving 0.3.0
+        // `input_hash` compatibility on upgrade).
         let read_step = leaves.iter().find(|s| s.name == "read_out").unwrap();
-        let first = upstream_inputs(read_step, &leaves, p, &state, &graph, &all_produced)
+        let diff_spelling = upstream_inputs(read_step, &leaves, p, &state, &graph, &all_produced)
             .unwrap()
             .unwrap();
         assert!(
-            first.before.contains_key("read\u{1f}build/out.csv"),
+            diff_spelling.before.is_empty(),
             "{:?}",
-            first.before
+            diff_spelling.before
         );
-        assert!(
-            !first.before.contains_key("ran\u{1f}emit"),
-            "{:?}",
-            first.before
-        );
-
-        // Changing file bytes changes the upstream input digest.
-        std::fs::write(p.join("build/out.csv"), "id\n2\n").unwrap();
-        let second = upstream_inputs(read_step, &leaves, p, &state, &graph, &all_produced)
-            .unwrap()
-            .unwrap();
-        assert_ne!(first.all, second.all);
+        assert_eq!(diff_spelling.all, state::content_hash(b""));
 
         // Glob reader fed only by partial file producers is covered by
         // `produced_artifact_hash` and adds no `upstream_inputs` entry (preserving 0.3.0

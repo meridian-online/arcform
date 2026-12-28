@@ -4470,11 +4470,17 @@ fn ungated_command_producing_constant_file_under_different_spelling_skips_append
             "arcform.yaml",
             r#"name: p
 db: build/p.duckdb
-steps:
-  - name: init_t
+hooks:
+  on_init:
+    name: init_t
     sql: init_t.sql
+params:
+  val:
+    type: string
+    default: "1"
+steps:
   - name: emit_csv
-    command: "mkdir -p build && printf 'id\\n1\\n' > build/out.csv"
+    command: "mkdir -p build && printf 'id\\n%s\\n' \"$ARC_PARAM_VAL\" > build/out.csv"
     produces: [./build/out.csv]
   - name: append_t
     sql: append_t.sql
@@ -4488,13 +4494,13 @@ steps:
     ]);
 
     // Run 1: emits ./build/out.csv and appends 1 row to t.
-    let (code, stdout, stderr) = run_params(dir.path(), &[]);
+    let (code, stdout, stderr) = run_params(dir.path(), &[("val", "1")]);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["1"]]);
 
     // Run 2: ungated emit_csv re-runs and writes identical bytes; append_t reads
     // build/out.csv, hashes its bytes, and stays hash_clean so t still has 1 row.
-    let (code, stdout, stderr) = run_params(dir.path(), &[]);
+    let (code, stdout, stderr) = run_params(dir.path(), &[("val", "1")]);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     let l2 = log(dir.path());
     assert_eq!(
@@ -4503,6 +4509,37 @@ steps:
         "{l2}"
     );
     assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["1"]]);
+
+    // Upgrade compatibility: replace append_t's `input_hash` with the plain empty content
+    // hash arc 0.3.0 wrote (when `./build/out.csv` and `build/out.csv` were not linked),
+    // re-run unchanged, and confirm append_t stays hash_clean (still 1 row).
+    let empty_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let status = std::process::Command::new("duckdb")
+        .args([
+            dir.path().join("build/p.duckdb").to_str().unwrap(),
+            &format!(
+                "UPDATE _arcform_state SET input_hash = '{empty_hash}' WHERE step_name = 'append_t';"
+            ),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let (code, stdout, stderr) = run_params(dir.path(), &[("val", "1")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    assert_eq!(
+        entry(&l3, "append_t")["status"]["skip_reason"],
+        "hash_clean",
+        "{l3}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["1"]]);
+
+    // Changing the file after the 0.3.0-shaped row still re-runs append_t.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("val", "2")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l4 = log(dir.path());
+    assert_eq!(entry(&l4, "append_t")["status"]["state"], "success", "{l4}");
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["2"]]);
 }
 
 #[test]

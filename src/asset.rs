@@ -1420,9 +1420,10 @@ impl AssetGraph {
             .position(|s| s == step_name)
             .is_some_and(|step_pos| {
                 self.step_order[..step_pos].iter().any(|earlier| {
-                    self.steps
-                        .get(earlier)
-                        .is_some_and(|sa| sa.produces_or_contains(read_asset, read_kind))
+                    self.steps.get(earlier).is_some_and(|sa| {
+                        sa.produces_matching(read_asset, read_kind).is_none()
+                            && sa.produces_or_contains(read_asset, read_kind)
+                    })
                 })
             })
     }
@@ -4243,5 +4244,13 @@ steps:
                 .downstream_steps(&["write_glob".to_string()])
                 .contains(&"read_csv_file".to_string())
         );
+
+        // A file produced under another spelling (`build/side.db` vs `./build/side.db`)
+        // is not "under an earlier produced directory".
+        assert!(!graph.is_under_earlier_produced_directory(
+            "insert_t",
+            "./build/side.db",
+            AssetKind::File
+        ));
     }
 }

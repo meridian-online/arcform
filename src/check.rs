@@ -912,86 +912,127 @@ pub(crate) fn placed_block_assets_from_env() -> Result<PlacedBlockAssets> {
     })
 }
 
-/// Refuse a `check:` step inside a conditional block when it reads an asset that the block
-/// itself does not create before the check: otherwise the block's condition would decide
-/// whether an outside table or file is tested.
+/// Refuse a `check:` step inside a conditional block when it reads an asset or measure that
+/// the block itself does not create or take before the check: otherwise the block's
+/// condition would decide whether an outside table, file or measure is tested.
 pub(crate) fn refuse_conditional_check_reads_outer(
     manifest: &Manifest,
+    dir: &Path,
     graph: &AssetGraph,
 ) -> Result<()> {
     let placed = placed_block_assets_from_env()?;
+    let all_measures: Vec<&Step> = manifest
+        .leaves()
+        .into_iter()
+        .filter(|s| s.is_measure())
+        .collect();
     for block in manifest.blocks() {
         if block.only_if.is_none() {
             continue;
         }
         let inner = block.steps.as_deref().unwrap_or_default();
         let mut earlier_steps: Vec<&crate::asset::StepAssets> = Vec::new();
+        let mut earlier_measures: BTreeSet<&str> = BTreeSet::new();
         if let Some(sa) = placed.blocks.get(&block.name) {
             earlier_steps.push(sa);
         }
         for step in inner {
-            if step.is_check()
-                && let Some(check_assets) = graph.steps.get(&step.name)
-            {
-                for asset in &check_assets.reads {
-                    let read_kind = check_assets
-                        .declared_kind
-                        .get(asset)
-                        .copied()
-                        .unwrap_or(AssetKind::Table);
-                    if let Some(conn_tables) = check_assets.through_reads.get(asset) {
-                        let file_made = earlier_steps
-                            .iter()
-                            .any(|sa| sa.creates_or_contains(asset, read_kind));
-                        if !file_made {
-                            for table in conn_tables {
-                                let table_made = earlier_steps
-                                    .iter()
-                                    .any(|sa| sa.through_creates.contains(table));
-                                if !table_made {
-                                    return Err(Error::ManifestValidation(format!(
-                                        "check '{}' reads '{table}', which block '{}' doesn't make, \
-                                         so the block's condition would decide whether it is tested: \
-                                         move the check after the block",
-                                        step.name, block.name
-                                    )));
+            if step.is_check() {
+                if let Some(check_assets) = graph.steps.get(&step.name) {
+                    for asset in &check_assets.reads {
+                        let read_kind = check_assets
+                            .declared_kind
+                            .get(asset)
+                            .copied()
+                            .unwrap_or(AssetKind::Table);
+                        if let Some(conn_tables) = check_assets.through_reads.get(asset) {
+                            let file_made = earlier_steps
+                                .iter()
+                                .any(|sa| sa.creates_or_contains(asset, read_kind));
+                            if !file_made {
+                                for table in conn_tables {
+                                    let table_made = earlier_steps
+                                        .iter()
+                                        .any(|sa| sa.through_creates.contains(table));
+                                    if !table_made {
+                                        return Err(Error::ManifestValidation(format!(
+                                            "check '{}' reads '{table}', which block '{}' doesn't make, \
+                                             so the block's condition would decide whether it is tested: \
+                                             move the check after the block",
+                                            step.name, block.name
+                                        )));
+                                    }
                                 }
                             }
+                            continue;
                         }
-                        continue;
-                    }
-                    let made_in_block = earlier_steps
-                        .iter()
-                        .any(|sa| sa.creates_or_contains(asset, read_kind));
-                    let partial_in_block = !made_in_block
-                        && matches!(read_kind, AssetKind::Pattern | AssetKind::Directory)
-                        && earlier_steps
+                        let made_in_block = earlier_steps
                             .iter()
-                            .any(|sa| !sa.creates_covered_by(asset, read_kind).is_empty());
-                    // Even when the block's own glob or folder covers the check's read,
-                    // refuse if an unconditional outer step or declared input also makes
-                    // a file the check reads: otherwise the block's condition would decide
-                    // whether that outer file is tested. For partial matches (block writes
-                    // only one file inside a glob/folder check), refuse if ANY step outside
-                    // this block also makes a covered file.
-                    let allowed = (made_in_block || partial_in_block)
-                        && !outer_creates_overlapping(
-                            manifest,
-                            graph,
-                            &block.name,
-                            asset,
-                            read_kind,
-                            made_in_block,
-                        );
-                    if !allowed {
-                        return Err(Error::ManifestValidation(format!(
-                            "check '{}' reads '{asset}', which block '{}' doesn't make, so the \
-                             block's condition would decide whether it is tested: move the check \
-                             after the block",
-                            step.name, block.name
-                        )));
+                            .any(|sa| sa.creates_or_contains(asset, read_kind));
+                        let partial_in_block = !made_in_block
+                            && matches!(read_kind, AssetKind::Pattern | AssetKind::Directory)
+                            && earlier_steps
+                                .iter()
+                                .any(|sa| !sa.creates_covered_by(asset, read_kind).is_empty());
+                        // Even when the block's own glob or folder covers the check's read,
+                        // refuse if an unconditional outer step or declared input also makes
+                        // a file the check reads: otherwise the block's condition would decide
+                        // whether that outer file is tested. For partial matches (block writes
+                        // only one file inside a glob/folder check), refuse if ANY step outside
+                        // this block also makes a covered file.
+                        let allowed = (made_in_block || partial_in_block)
+                            && !outer_creates_overlapping(
+                                manifest,
+                                graph,
+                                &block.name,
+                                asset,
+                                read_kind,
+                                made_in_block,
+                            );
+                        if !allowed {
+                            return Err(Error::ManifestValidation(format!(
+                                "check '{}' reads '{asset}', which block '{}' doesn't make, so the \
+                                 block's condition would decide whether it is tested: move the check \
+                                 after the block",
+                                step.name, block.name
+                            )));
+                        }
                     }
                 }
+                if let Some(sql_lower) = step
+                    .sql_file()
+                    .and_then(|f| std::fs::read_to_string(dir.join(f)).ok())
+                    .map(|s| s.to_lowercase())
+                {
+                    for measure in &all_measures {
+                        if !earlier_measures.contains(measure.name.as_str())
+                            && names_a_measure(measure, graph, &sql_lower)
+                        {
+                            return Err(Error::ManifestValidation(format!(
+                                "check '{}' reads measure '{}', which block '{}' doesn't take, so \
+                                 the block's condition would decide whether it is tested: move the \
+                                 check after the block",
+                                step.name, measure.name, block.name
+                            )));
+                        }
+                    }
+                    for table in named_table_measures(&sql_lower) {
+                        let made_in_block = earlier_steps
+                            .iter()
+                            .any(|sa| sa.creates_or_contains(table, AssetKind::Table));
+                        if !made_in_block {
+                            return Err(Error::ManifestValidation(format!(
+                                "check '{}' reads 'table:{table}.*' in measures, which block '{}' \
+                                 doesn't make, so the block's condition would decide whether it is \
+                                 tested: move the check after the block",
+                                step.name, block.name
+                            )));
+                        }
+                    }
+                }
+            }
+            if step.is_measure() {
+                earlier_measures.insert(step.name.as_str());
             }
             if let Some(sa) = graph.steps.get(&step.name) {
                 earlier_steps.push(sa);
@@ -999,6 +1040,24 @@ pub(crate) fn refuse_conditional_check_reads_outer(
         }
     }
     Ok(())
+}
+
+/// Table names referenced as built-in table measures (`'table:<table>.<metric>'`) in
+/// lowercased SQL.
+fn named_table_measures(sql_lower: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = sql_lower;
+    while let Some(pos) = rest.find("'table:") {
+        let after = &rest[pos + "'table:".len()..];
+        if let Some(dot) = after.find('.') {
+            let table = &after[..dot];
+            if !table.is_empty() && !out.contains(&table) {
+                out.push(table);
+            }
+        }
+        rest = after;
+    }
+    out
 }
 
 /// Whether any outer step (or declared `inputs:` slot) creates an asset that overlaps
@@ -2418,5 +2477,75 @@ mod tests {
             false,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn refuse_conditional_check_reads_outer_guards_table_and_step_measures() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("models")).unwrap();
+        std::fs::write(
+            p.join("models/make_orders.sql"),
+            "CREATE OR REPLACE TABLE orders AS SELECT 1 AS id;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/make_inner.sql"),
+            "CREATE OR REPLACE TABLE inner_t AS SELECT 1 AS id;\n",
+        )
+        .unwrap();
+        std::fs::write(p.join("models/m_outer.sql"), "SELECT 1 AS n;\n").unwrap();
+        std::fs::write(p.join("models/m_inner.sql"), "SELECT 1 AS n;\n").unwrap();
+        std::fs::write(
+            p.join("models/chk_outer_table_measure.sql"),
+            "SELECT * FROM measures WHERE name = 'table:orders.row_count' AND value < 100;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/chk_outer_step_measure.sql"),
+            "SELECT * FROM measures WHERE name = 'm_outer.n' AND value < 100;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("models/chk_inner_measures.sql"),
+            "SELECT * FROM measures WHERE name IN ('table:inner_t.row_count', 'm_inner.n') AND value < 0;\n",
+        )
+        .unwrap();
+
+        // Check in conditional block reading outer table's built-in measure: refused.
+        let bad_table = Manifest::from_yaml_str(
+            "name: bad_t\nengine: duckdb\nsteps:\n  - name: make_orders\n    sql: models/make_orders.sql\n  - name: b\n    only_if: \"SELECT false\"\n    steps:\n      - name: chk\n        check: models/chk_outer_table_measure.sql\n        risk: low orders\n",
+        )
+        .unwrap();
+        let bad_table_graph = AssetGraph::build(&bad_table, p);
+        let err = refuse_conditional_check_reads_outer(&bad_table, p, &bad_table_graph)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("table:orders") && err.contains("move the check after the block"),
+            "{err}"
+        );
+
+        // Check in conditional block reading outer measure step: refused.
+        let bad_measure = Manifest::from_yaml_str(
+            "name: bad_m\nengine: duckdb\nsteps:\n  - name: m_outer\n    measure: models/m_outer.sql\n  - name: b\n    only_if: \"SELECT false\"\n    steps:\n      - name: chk\n        check: models/chk_outer_step_measure.sql\n        risk: low m_outer\n",
+        )
+        .unwrap();
+        let bad_measure_graph = AssetGraph::build(&bad_measure, p);
+        let err = refuse_conditional_check_reads_outer(&bad_measure, p, &bad_measure_graph)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("m_outer") && err.contains("move the check after the block"),
+            "{err}"
+        );
+
+        // Check in conditional block reading its own block's table measure and measure step: allowed.
+        let ok = Manifest::from_yaml_str(
+            "name: ok_m\nengine: duckdb\nsteps:\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      - name: make_inner\n        sql: models/make_inner.sql\n      - name: m_inner\n        measure: models/m_inner.sql\n      - name: chk\n        check: models/chk_inner_measures.sql\n        risk: bad inner\n",
+        )
+        .unwrap();
+        let ok_graph = AssetGraph::build(&ok, p);
+        refuse_conditional_check_reads_outer(&ok, p, &ok_graph).unwrap();
     }
 }
