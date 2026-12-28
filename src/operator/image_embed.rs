@@ -366,6 +366,7 @@ mod embed {
                 strip_env: crate::operator::no_strip_env(),
                 scrubber: crate::operator::no_scrubber(),
                 parent_inputs: crate::operator::no_parent_inputs(),
+                connection: None,
             };
             let with = serde_yaml::from_str("{ input: a, output: b, column: c }").unwrap();
             let stopped = ImageEmbed.run(&with, &ctx).err();

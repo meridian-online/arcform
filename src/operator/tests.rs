@@ -56,6 +56,7 @@ pub(super) fn test_ctx<'a>(dir: &'a Path, env: &'a HashMap<String, String>) -> O
         strip_env: no_strip_env(),
         scrubber: no_scrubber(),
         parent_inputs: no_parent_inputs(),
+        connection: None,
     }
 }
 
@@ -307,6 +308,7 @@ fn fetch_with(
             strip_env: no_strip_env(),
             scrubber: no_scrubber(),
             parent_inputs: no_parent_inputs(),
+            connection: None,
         },
     )
 }

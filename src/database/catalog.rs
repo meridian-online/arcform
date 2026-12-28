@@ -60,6 +60,42 @@ impl Facts {
     }
 }
 
+/// What a step that writes to a table needs to know of it before it writes.
+pub(crate) struct Destination {
+    pub(crate) description: TableDescription,
+    /// It is a view, which arc does not write to.
+    pub(crate) is_view: bool,
+    /// The columns the database fills when a row names none: one with a default, a
+    /// serial or identity column, a generated one.
+    pub(crate) fills_itself: BTreeSet<String>,
+    /// MySQL's storage engine for the table, where it has one.
+    pub(crate) engine: Option<String>,
+    /// It is one partition of a PostgreSQL table. A foreign key to the whole table
+    /// reaches its rows, and is not among the keys read for the partition itself.
+    pub(crate) is_partition: bool,
+    /// A table that refers by foreign key to one of this PostgreSQL table's own
+    /// partitions or children, whose rows a delete from this table reaches. Such a key
+    /// is not among those read for the table itself.
+    pub(crate) partition_referenced_by: Option<String>,
+}
+
+/// The schema and name `table` stands for on `connection`, where its type is one arc
+/// attaches: what [`Attached::destination`] would look for. `None` for another type.
+pub(crate) fn resolved_name(
+    connection: &crate::connection::Connection,
+    table: &TableRef,
+) -> Option<Result<TableRef, DatabaseError>> {
+    use crate::connection::ConnectionType;
+    let kind = match connection.r#type {
+        ConnectionType::Postgres => Kind::Postgres,
+        ConnectionType::Mysql => Kind::Mysql,
+        ConnectionType::Sqlite => Kind::Sqlite,
+        ConnectionType::Duckdb => Kind::Duckdb,
+        _ => return None,
+    };
+    Some(resolve(kind, connection, table).map(|(schema, name)| TableRef::new(Some(&schema), &name)))
+}
+
 /// `schema.table`, written as a [`TableRef`] writes itself.
 fn named(schema: &str, table: &str) -> String {
     TableRef::new(Some(schema), table).to_string()
@@ -264,6 +300,153 @@ impl Attached {
             self.mark_as_text(clock, &mut facts)?;
         }
         Ok(facts)
+    }
+
+    /// What a write to `table` needs to know of it, within `seconds`, or `None` where
+    /// the database holds no such table or view. Nothing is written, and no row is read.
+    pub(crate) fn destination(
+        &self,
+        table: &TableRef,
+        seconds: u64,
+    ) -> Result<Option<Destination>, DatabaseError> {
+        let clock = self.clock(seconds);
+        self.within(&clock)?;
+        let facts = match self.facts(&clock, table) {
+            Ok(facts) => facts,
+            Err(e) if e.code == DatabaseErrorCode::NotFound => {
+                // A schema this connection cannot see is not a table that is absent.
+                let (schema, _) = self.resolve(table)?;
+                if only_schema(self.kind, self.connection.schema.as_deref(), &schema).is_some() {
+                    return Err(e);
+                }
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let (schema, name) = (facts.schema().to_string(), facts.description.name.clone());
+        let one =
+            |rows: Vec<Row>| -> BTreeSet<String> { rows.iter().map(|row| text(row, 0)).collect() };
+        let mut engine = None;
+        let is_partition = self.kind == Kind::Postgres
+            && !self
+                .remote_rows(
+                    &clock,
+                    &format!(
+                        "SELECT c.relname FROM pg_catalog.pg_class c \
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE n.nspname = {} AND c.relname = {} AND c.relispartition",
+                        pg_literal(&schema),
+                        pg_literal(&name)
+                    ),
+                )?
+                .is_empty();
+        let partition_referenced_by = if self.kind == Kind::Postgres {
+            self.remote_rows(
+                &clock,
+                &format!(
+                    "WITH RECURSIVE kids(oid) AS (\
+                     SELECT i.inhrelid FROM pg_catalog.pg_inherits i \
+                     JOIN pg_catalog.pg_class c ON c.oid = i.inhparent \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = {} AND c.relname = {} \
+                     UNION SELECT i.inhrelid FROM pg_catalog.pg_inherits i \
+                     JOIN kids k ON i.inhparent = k.oid) \
+                     SELECT fn.nspname || '.' || fc.relname \
+                     FROM pg_catalog.pg_constraint con \
+                     JOIN pg_catalog.pg_class fc ON fc.oid = con.conrelid \
+                     JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace \
+                     WHERE con.contype = 'f' AND con.conparentid = 0 \
+                     AND con.confrelid IN (SELECT oid FROM kids) \
+                     AND con.conrelid NOT IN (SELECT oid FROM kids) \
+                     ORDER BY 1 LIMIT 1",
+                    pg_literal(&schema),
+                    pg_literal(&name)
+                ),
+            )?
+            .first()
+            .and_then(|row| opt(row, 0))
+        } else {
+            None
+        };
+        let fills_itself = match self.kind {
+            Kind::Postgres => one(self.remote_rows(
+                &clock,
+                &format!(
+                    "SELECT a.attname FROM pg_catalog.pg_attribute a \
+                     JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = {} AND c.relname = {} AND a.attnum > 0 \
+                     AND NOT a.attisdropped AND (a.atthasdef OR a.attidentity <> '')",
+                    pg_literal(&schema),
+                    pg_literal(&name)
+                ),
+            )?),
+            Kind::Mysql => {
+                let (s, t) = (my_literal(&schema), my_literal(&name));
+                engine = self
+                    .remote_rows(
+                        &clock,
+                        &format!(
+                            "SELECT CAST(ENGINE AS CHAR) FROM information_schema.TABLES \
+                             WHERE TABLE_SCHEMA = {s} AND TABLE_NAME = {t}"
+                        ),
+                    )?
+                    .first()
+                    .and_then(|row| opt(row, 0));
+                one(self.remote_rows(
+                    &clock,
+                    &format!(
+                        "SELECT CAST(COLUMN_NAME AS CHAR) FROM information_schema.COLUMNS \
+                         WHERE TABLE_SCHEMA = {s} AND TABLE_NAME = {t} \
+                         AND (COLUMN_DEFAULT IS NOT NULL OR EXTRA LIKE '%auto_increment%' \
+                         OR EXTRA LIKE '%GENERATED%')"
+                    ),
+                )?)
+            }
+            Kind::Sqlite => {
+                let rows = self.remote_rows(
+                    &clock,
+                    &format!(
+                        "SELECT name, type, pk, dflt_value FROM pragma_table_info({})",
+                        literal(&name)
+                    ),
+                )?;
+                let keyed = rows
+                    .iter()
+                    .filter(|row| count(row, 2).is_some_and(|position| position > 0))
+                    .count();
+                rows.iter()
+                    .filter(|row| {
+                        // A lone INTEGER PRIMARY KEY is the row's own number, which
+                        // SQLite gives a row that names none.
+                        let numbered = keyed == 1
+                            && count(row, 2) == Some(1)
+                            && text(row, 1).eq_ignore_ascii_case("INTEGER");
+                        opt(row, 3).is_some() || numbered
+                    })
+                    .map(|row| text(row, 0))
+                    .collect()
+            }
+            Kind::Duckdb => one(self.local_rows(
+                &clock,
+                &format!(
+                    "SELECT column_name FROM duckdb_columns() \
+                     WHERE database_name = {} AND schema_name = {} AND table_name = {} \
+                     AND column_default IS NOT NULL",
+                    literal(&self.alias),
+                    literal(&schema),
+                    literal(&name)
+                ),
+            )?),
+        };
+        Ok(Some(Destination {
+            is_view: facts.kind == TableKind::View,
+            description: facts.description,
+            fills_itself,
+            engine,
+            is_partition,
+            partition_referenced_by,
+        }))
     }
 
     /// Mark each column DuckDB reads as text though the database does not hold it as

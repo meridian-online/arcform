@@ -418,6 +418,7 @@ fn called_with_no_argument_it_lists_operations_and_explorer_facing_operators_onl
         "archive_create",
         "stata_write",
         "google_sheets_write",
+        "database_write",
         "image_embed",
         "analyse_text",
         "find_topics",

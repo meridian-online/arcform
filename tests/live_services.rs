@@ -112,6 +112,15 @@ impl Protocol {
         said
     }
 
+    /// `arc run`, which must fail; everything it printed.
+    fn run_fails_plain(&self) -> String {
+        let out = self.spawn(&["run"]);
+        let said = common::strip_ansi(&String::from_utf8_lossy(&out.stdout))
+            + &common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success(), "the run succeeded:\n{said}");
+        said
+    }
+
     /// `arc <args>` in the Protocol's folder, which must succeed; its standard output.
     fn arc(&self, args: &[&str]) -> String {
         let out = self.spawn(args);
@@ -1236,6 +1245,489 @@ steps:
     assert_eq!(
         p.rows("SELECT name, total FROM orders ORDER BY name"),
         json!([["Ann", 10], ["Bo", 12]])
+    );
+}
+
+/// A Protocol whose `summary` step makes `region_summary` and whose `send` step writes
+/// it with `database_write@1` to `into` on `server`. `rest` is the rest of the step's
+/// `with:`, each line indented by six spaces.
+fn sends_to(server: &Server, into: &str, rest: &str) -> String {
+    format!(
+        "name: live
+connections:
+  app_db:
+    type: {kind}
+    host: {host}
+    port: {port}
+    database: {database}
+    read_only: false
+    credentials:
+      user: ARC_LIVE_USER
+      password: ARC_LIVE_PASSWORD
+steps:
+  - name: summary
+    sql: summary.sql
+  - name: send
+    op: database_write@1
+    with:
+      table: region_summary
+      connection: app_db
+      into: {into}
+{rest}",
+        kind = server.kind,
+        host = server.host,
+        port = server.port,
+        database = setting("ARC_TEST_DATABASE"),
+    )
+}
+
+/// [`sends_to`] as a Protocol that signs in as the services' own user, with `rows` as
+/// the query `summary` makes its table from.
+fn sender(server: &Server, into: &str, rest: &str, rows: &str) -> Protocol {
+    let p = Protocol::new(&sends_to(server, into, rest))
+        .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+        .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    p.write(
+        "summary.sql",
+        &format!("CREATE OR REPLACE TABLE region_summary AS {rows};\n"),
+    );
+    p
+}
+
+/// `database_write@1` against a server of type `kind`, whose default schema is `schema`:
+/// a table is created, replaced and added to, with values that are easy to lose read
+/// back as they were sent; columns the server fills are left out of the step; and the
+/// step is refused where a replace would break another table's rows. `epoch` is the
+/// server's own SQL for a timestamp column `seen` as seconds since 1970, which must be
+/// the moment that was sent whatever time zone the machine running the test is in.
+fn a_database_is_replaced_added_to_and_refused(kind: &'static str, schema: &str, epoch: &str) {
+    let server = Server::at(kind);
+    let password = setting("ARC_TEST_PASSWORD");
+    let (made, theirs, child) = (unique("made"), unique("theirs"), unique("child"));
+    let manifest = |into: &str, rest: &str| sends_to(&server, &format!("{schema}.{into}"), rest);
+    let p = Protocol::new(&manifest(&made, "      mode: replace\n"))
+        .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+        .env("ARC_LIVE_PASSWORD", &password);
+    let model = |select: &str| {
+        p.write(
+            "summary.sql",
+            &format!("CREATE OR REPLACE TABLE region_summary AS {select};\n"),
+        )
+    };
+    let report = || -> Value {
+        let newest = std::fs::read_dir(p.path("build/.arcform/runs"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .max()
+            .expect("a run log");
+        let log: Value = serde_json::from_slice(&std::fs::read(newest).unwrap()).unwrap();
+        one(&log["steps"], "name", "send")["report"].clone()
+    };
+
+    // Created, with values that are easy to lose on the way.
+    model(
+        "SELECT * FROM (VALUES \
+         ('north', 1234.5678::DECIMAL(18,4), TIMESTAMPTZ '2026-03-01 12:30:00+00', '🦆', '', NULL::VARCHAR), \
+         ('south', -0.0001::DECIMAL(18,4), TIMESTAMPTZ '2026-03-01 23:59:59+10', 'ok', 'x', 'y')) \
+         AS t(region, amount, seen, emoji, blank, missing)",
+    );
+    p.arc(&["run"]);
+    let made_report = report();
+    assert_eq!(made_report["created"], true, "{made_report}");
+    assert_eq!(made_report["inserted"], 2, "{made_report}");
+    let kept = server.query(&format!(
+        "SELECT region, CAST(amount AS CHAR(30)) AS amount, {epoch} AS seen, \
+         CASE WHEN emoji = '🦆' THEN 'duck' ELSE emoji END AS emoji, \
+         CASE WHEN blank = '' THEN 'empty' ELSE blank END AS blank, \
+         CASE WHEN missing IS NULL THEN 'null' ELSE missing END AS missing \
+         FROM {schema}.{made} ORDER BY region"
+    ));
+    assert_eq!(
+        kept,
+        "north,1234.5678,1772368200,duck,empty,null\nsouth,-0.0001,1772373599,ok,x,y"
+    );
+
+    // Replaced: the table this Protocol made needs no `existing: true` on this machine.
+    model(
+        "SELECT * FROM (VALUES \
+         ('north', 1::DECIMAL(18,4), TIMESTAMPTZ '2026-03-02 00:00:00+00', 'a', 'b', 'c'), \
+         ('west', 2::DECIMAL(18,4), TIMESTAMPTZ '2026-03-02 00:00:00+00', 'a', 'b', 'c'), \
+         ('east', 3::DECIMAL(18,4), TIMESTAMPTZ '2026-03-02 00:00:00+00', 'a', 'b', 'c')) \
+         AS t(region, amount, seen, emoji, blank, missing)",
+    );
+    p.arc(&["run"]);
+    let replaced = report();
+    assert_eq!(replaced["created"], false, "{replaced}");
+    assert_eq!(replaced["deleted"], 2, "{replaced}");
+    assert_eq!(replaced["inserted"], 3, "{replaced}");
+
+    // Added to: a row whose key is there is left, a value changed there included.
+    p.write(
+        "arcform.yaml",
+        &manifest(&made, "      mode: add_new\n      key: [region]\n"),
+    );
+    server.execute(&[&format!(
+        "UPDATE {schema}.{made} SET emoji = 'edited' WHERE region = 'north'"
+    )]);
+    model(
+        "SELECT * FROM (VALUES \
+         ('north', 9::DECIMAL(18,4), TIMESTAMPTZ '2026-03-03 00:00:00+00', 'z', 'z', 'z'), \
+         ('centre', 4::DECIMAL(18,4), TIMESTAMPTZ '2026-03-03 00:00:00+00', 'a', 'b', 'c')) \
+         AS t(region, amount, seen, emoji, blank, missing)",
+    );
+    p.arc(&["run"]);
+    let added = report();
+    assert_eq!(added["inserted"], 1, "{added}");
+    assert_eq!(added["already_present"], 1, "{added}");
+    assert_eq!(
+        server.query(&format!(
+            "SELECT region, emoji FROM {schema}.{made} ORDER BY region"
+        )),
+        "centre,a\neast,a\nnorth,edited\nwest,a"
+    );
+
+    // A table someone else made: a serial column and one with a default are left out
+    // of the step, and one that may not be empty and has no default may not be.
+    let serial = match kind {
+        "postgres" => "id SERIAL PRIMARY KEY",
+        _ => "id INT AUTO_INCREMENT PRIMARY KEY",
+    };
+    server.execute(&[&format!(
+        "CREATE TABLE {schema}.{theirs} ({serial}, region VARCHAR(50) NOT NULL, \
+         amount DECIMAL(18,4), source VARCHAR(20) NOT NULL DEFAULT 'app')"
+    )]);
+    p.write("arcform.yaml", &manifest(&theirs, "      mode: replace\n"));
+    model("SELECT * FROM (VALUES ('north', 1.5::DECIMAL(18,4))) AS t(region, amount)");
+    let said = p.run_fails_plain();
+    assert!(
+        said.contains("and this Protocol did not make it")
+            && said.contains("add existing: true to step 'send'"),
+        "{said}"
+    );
+    p.write(
+        "arcform.yaml",
+        &manifest(&theirs, "      mode: replace\n      existing: true\n"),
+    );
+    p.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!(
+            "SELECT region, source FROM {schema}.{theirs} WHERE id IS NOT NULL"
+        )),
+        "north,app"
+    );
+    model("SELECT * FROM (VALUES (1.5::DECIMAL(18,4))) AS t(amount)");
+    let said = p.run_fails_plain();
+    assert!(
+        said.contains(&format!("{schema}.{theirs} needs region, which send lacks")),
+        "{said}"
+    );
+
+    // Another table points at its rows: a replace would delete what they point at.
+    server.execute(&[&format!(
+        "CREATE TABLE {schema}.{child} (region_id INT, \
+         FOREIGN KEY (region_id) REFERENCES {schema}.{theirs} (id))"
+    )]);
+    model("SELECT * FROM (VALUES ('south', 2.5::DECIMAL(18,4))) AS t(region, amount)");
+    let said = p.run_fails_plain();
+    assert!(
+        said.contains(&format!(
+            "{schema}.{theirs} cannot be replaced: {schema}.{child} point to its rows"
+        )),
+        "{said}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT region FROM {schema}.{theirs}")),
+        "north"
+    );
+    assert!(
+        !p.run_logs().contains(&password),
+        "the password is in a run log"
+    );
+}
+
+/// Ending the server's session part way through a replace leaves the rows that were
+/// there. `rows` is the step's table, `writing` the server's own SQL that finds the
+/// session doing the write once it is under way, and `end` what ends the session it finds.
+fn a_session_ended_part_way_leaves_the_old_rows(
+    kind: &'static str,
+    schema: &str,
+    table: &str,
+    rows: &str,
+    writing: &str,
+    end: impl Fn(&str) -> String,
+) {
+    let server = Server::at(kind);
+    let p = sender(
+        &server,
+        &format!("{schema}.{table}"),
+        "      mode: replace\n      existing: true\n",
+        rows,
+    );
+    let said = std::thread::scope(|scope| {
+        let run = scope.spawn(|| p.spawn(&["run"]));
+        let limit = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let session = server.query(writing);
+            if let Some(session) = session.lines().next().filter(|line| !line.is_empty()) {
+                server.execute(&[&end(session)]);
+                break;
+            }
+            assert!(
+                !run.is_finished(),
+                "the run ended before its write was seen under way"
+            );
+            assert!(
+                std::time::Instant::now() < limit,
+                "the write was never seen under way"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = run.join().unwrap();
+        let said = common::strip_ansi(&String::from_utf8_lossy(&out.stdout))
+            + &common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success(), "the run succeeded:\n{said}");
+        said
+    });
+    assert!(said.contains("failed and was undone"), "{said}");
+    assert_eq!(
+        server.query(&format!(
+            "SELECT region FROM {schema}.{table} ORDER BY region"
+        )),
+        "old\nolder",
+        "the old rows are all there"
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: scripts/test-services.sh up"]
+fn postgres_is_replaced_added_to_and_refused() {
+    a_database_is_replaced_added_to_and_refused(
+        "postgres",
+        "public",
+        "CAST(EXTRACT(EPOCH FROM seen) AS BIGINT)",
+    );
+
+    // One partition of a table is not replaced: a table that refers to the whole table
+    // can lose rows with it, and is not among the keys read for the partition.
+    let server = Server::at("postgres");
+    let (whole, part) = (unique("whole"), unique("part"));
+    server.execute(&[
+        &format!(
+            "CREATE TABLE public.{whole} (region TEXT, amount INT) PARTITION BY RANGE (amount)"
+        ),
+        &format!(
+            "CREATE TABLE public.{part} PARTITION OF public.{whole} FOR VALUES FROM (0) TO (1000)"
+        ),
+        &format!("INSERT INTO public.{part} VALUES ('old', 1)"),
+    ]);
+    let p = sender(
+        &server,
+        &format!("public.{part}"),
+        "      mode: replace\n      existing: true\n",
+        "SELECT * FROM (VALUES ('north', 10)) AS t(region, amount)",
+    );
+    let said = p.run_fails_plain();
+    assert!(
+        said.contains(&format!("public.{part} is one partition of a table")),
+        "{said}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT region FROM public.{part}")),
+        "old"
+    );
+
+    // Nor is the whole table replaced while another table refers to one partition's
+    // rows, which a delete from the whole table reaches.
+    let child = unique("child");
+    server.execute(&[
+        &format!("ALTER TABLE public.{part} ADD UNIQUE (region)"),
+        &format!(
+            "CREATE TABLE public.{child} \
+             (region TEXT REFERENCES public.{part} (region) ON DELETE CASCADE)"
+        ),
+        &format!("INSERT INTO public.{child} VALUES ('old')"),
+    ]);
+    let p = sender(
+        &server,
+        &format!("public.{whole}"),
+        "      mode: replace\n      existing: true\n",
+        "SELECT * FROM (VALUES ('north', 10)) AS t(region, amount)",
+    );
+    let said = p.run_fails_plain();
+    assert!(
+        said.contains(&format!(
+            "public.{child} refers to the rows of a partition of public.{whole}"
+        )),
+        "{said}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT region FROM public.{child}")),
+        "old"
+    );
+
+    // A trigger holds the write at one row, after the old rows have been deleted.
+    let server = Server::at("postgres");
+    let table = unique("held");
+    server.execute(&[
+        &format!("CREATE TABLE public.{table} (region TEXT, amount INT)"),
+        &format!("INSERT INTO public.{table} VALUES ('old', 1), ('older', 2)"),
+        &format!(
+            "CREATE FUNCTION public.{table}_wait() RETURNS trigger AS \
+             $$ BEGIN PERFORM pg_sleep(60); RETURN NEW; END $$ LANGUAGE plpgsql"
+        ),
+        &format!(
+            "CREATE TRIGGER wait BEFORE INSERT ON public.{table} FOR EACH ROW \
+             WHEN (NEW.region = 'held') EXECUTE FUNCTION public.{table}_wait()"
+        ),
+    ]);
+    a_session_ended_part_way_leaves_the_old_rows(
+        "postgres",
+        "public",
+        &table,
+        "SELECT * FROM (VALUES ('north', 10), ('held', 20), ('south', 30)) AS t(region, amount)",
+        &format!(
+            "SELECT pid::text FROM pg_stat_activity WHERE wait_event = 'PgSleep' \
+             AND pid <> pg_backend_pid() AND query LIKE '%{table}%'"
+        ),
+        |pid| format!("SELECT pg_terminate_backend({pid})"),
+    );
+}
+
+#[test]
+#[ignore = "needs MySQL: scripts/test-services.sh up"]
+fn mysql_is_replaced_added_to_and_refused() {
+    let database = setting("ARC_TEST_DATABASE");
+    a_database_is_replaced_added_to_and_refused(
+        "mysql",
+        &database,
+        "CAST(UNIX_TIMESTAMP(seen) AS SIGNED)",
+    );
+
+    // A table whose storage cannot undo a failed write is refused before it is touched.
+    let server = Server::at("mysql");
+    let plain = unique("plain");
+    server.execute(&[
+        &format!(
+            "CREATE TABLE {database}.{plain} (region VARCHAR(50), amount INT) ENGINE = MyISAM"
+        ),
+        &format!("INSERT INTO {database}.{plain} VALUES ('old', 1)"),
+    ]);
+    let p = sender(
+        &server,
+        &plain,
+        "      mode: add_new\n      key: [region]\n      existing: true\n",
+        "SELECT * FROM (VALUES ('north', 10)) AS t(region, amount)",
+    );
+    let said = p.run_fails_plain();
+    assert!(
+        said.contains(&format!(
+            "{database}.{plain} uses MySQL's MyISAM storage, which cannot undo a failed write"
+        )),
+        "{said}"
+    );
+    assert_eq!(
+        server.query(&format!("SELECT region FROM {database}.{plain}")),
+        "old"
+    );
+
+    // A TINYINT(1) column holds small numbers, not only 0 and 1: each arrives as the
+    // number it is, and as a key it matches the row that holds that number. A BIT(1)
+    // column takes true and false, and a 1, as the 1 and 0 it holds.
+    let rated = unique("rated");
+    server.execute(&[
+        &format!(
+            "CREATE TABLE {database}.{rated} (region VARCHAR(50), stars TINYINT(1), open BIT(1))"
+        ),
+        &format!("INSERT INTO {database}.{rated} VALUES ('north', 5, 1)"),
+    ]);
+    let held = || {
+        server.query(&format!(
+            "SELECT region, CAST(stars AS SIGNED) AS stars, CAST(open AS UNSIGNED) AS open \
+             FROM {database}.{rated} ORDER BY region"
+        ))
+    };
+    let add = "      mode: add_new\n      key: [region, stars, open]\n      existing: true\n";
+    let p = sender(
+        &server,
+        &rated,
+        add,
+        "SELECT * FROM (VALUES ('north', 5::TINYINT, true), ('south', 2::TINYINT, false)) \
+         AS t(region, stars, open)",
+    );
+    for _ in 0..2 {
+        p.arc(&["run"]);
+        assert_eq!(
+            held(),
+            "north,5,1\nsouth,2,0",
+            "a row whose key is there is not added again"
+        );
+    }
+    let p = sender(
+        &server,
+        &rated,
+        "      mode: replace\n      existing: true\n",
+        "SELECT * FROM (VALUES ('east', 4::TINYINT, 1), ('west', 0::TINYINT, 0)) \
+         AS t(region, stars, open)",
+    );
+    p.arc(&["run"]);
+    assert_eq!(held(), "east,4,1\nwest,0,0");
+
+    // A view over a MySQL table gives the numbers a TINYINT(1) column holds, not true
+    // for each of them, to a step that adds its rows by that column.
+    let (scored, sent) = (unique("scored"), unique("sent"));
+    server.execute(&[
+        &format!("CREATE TABLE {database}.{scored} (region VARCHAR(50), stars TINYINT(1))"),
+        &format!("INSERT INTO {database}.{scored} VALUES ('north', 5), ('south', 2)"),
+        &format!("CREATE TABLE {database}.{sent} (region VARCHAR(50), stars TINYINT(1))"),
+    ]);
+    let manifest = sends_to(
+        &server,
+        &sent,
+        "      mode: add_new\n      key: [stars]\n      existing: true\n",
+    )
+    .replace(
+        "steps:\n",
+        &format!(
+            "  source_db:\n    type: mysql\n    host: {}\n    port: {}\n    database: {database}\n    \
+             credentials:\n      user: ARC_LIVE_USER\n      password: ARC_LIVE_PASSWORD\nsteps:\n",
+            server.host, server.port
+        ),
+    );
+    let p = Protocol::new(&manifest)
+        .env("ARC_LIVE_USER", setting("ARC_TEST_USER"))
+        .env("ARC_LIVE_PASSWORD", setting("ARC_TEST_PASSWORD"));
+    p.write(
+        "summary.sql",
+        &format!(
+            "CREATE OR REPLACE VIEW region_summary AS \
+             SELECT region, stars FROM source_db.{database}.{scored};\n"
+        ),
+    );
+    p.arc(&["run"]);
+    assert_eq!(
+        server.query(&format!(
+            "SELECT region, CAST(stars AS SIGNED) AS stars FROM {database}.{sent} ORDER BY region"
+        )),
+        "north,5\nsouth,2"
+    );
+
+    // Enough rows that the insert is still under way when its session is ended.
+    let table = unique("held");
+    server.execute(&[
+        &format!("CREATE TABLE {database}.{table} (region VARCHAR(50), amount INT)"),
+        &format!("INSERT INTO {database}.{table} VALUES ('old', 1), ('older', 2)"),
+    ]);
+    a_session_ended_part_way_leaves_the_old_rows(
+        "mysql",
+        &database,
+        &table,
+        "SELECT 'r' || i AS region, i::INTEGER AS amount FROM range(3000000) AS t(i)",
+        &format!(
+            "SELECT CAST(ID AS CHAR) FROM information_schema.PROCESSLIST \
+             WHERE ID <> CONNECTION_ID() AND INFO LIKE 'INSERT INTO%{table}%'"
+        ),
+        |id| format!("KILL {id}"),
     );
 }
 

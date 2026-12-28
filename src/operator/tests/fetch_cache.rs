@@ -415,6 +415,7 @@ fn a_credentialed_fetch_is_not_shared() {
                 strip_env: no_strip_env(),
                 scrubber: no_scrubber(),
                 parent_inputs: no_parent_inputs(),
+                connection: None,
             },
         )
         .unwrap();

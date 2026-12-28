@@ -7772,6 +7772,41 @@
   {
    "aliases": [
     {
+     "source": "KNIME",
+     "word": "DB Insert"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Writer"
+    },
+    {
+     "word": "Export to a database"
+    },
+    {
+     "word": "Load into a database"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Table output"
+    },
+    {
+     "word": "Write to MySQL"
+    },
+    {
+     "word": "Write to Postgres"
+    },
+    {
+     "word": "Write to SQLite"
+    }
+   ],
+   "kind": "operator",
+   "long_name": "database_write",
+   "sentence": "Write a table to a table in a database, replacing its rows or adding the ones it does not hold yet.",
+   "title": "Write to a database"
+  },
+  {
+   "aliases": [
+    {
      "word": "Detect language"
     },
     {

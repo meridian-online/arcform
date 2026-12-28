@@ -202,6 +202,7 @@ fn run_process_capture_and_inherit_scrub_secrets() {
         strip_env: no_strip_env(),
         scrubber: &scrubber,
         parent_inputs: no_parent_inputs(),
+        connection: None,
     };
 
     // Capture success: stderr is scrubbed while structured stdout stays intact for the operator.

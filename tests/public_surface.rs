@@ -280,7 +280,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 226] = [
+const MODULE_FILES: [&str; 227] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -414,6 +414,9 @@ const MODULE_FILES: [&str; 226] = [
     // `convert_charset`, character-set transcoding over `encoding_rs`. Private to the
     // crate: it exports nothing.
     "operator/convert_charset.rs",
+    // `database_write`, a table written to a declared connection in one transaction.
+    // Private to the crate: it exports nothing.
+    "operator/database_write.rs",
     // `datapackage_describe`, over the `finetype` command. Private to the crate: it exports
     // nothing.
     "operator/datapackage_describe.rs",

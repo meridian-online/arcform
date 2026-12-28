@@ -719,6 +719,7 @@ fn dlt_refusal(yaml: &str) -> String {
         strip_env: no_strip_env(),
         scrubber: no_scrubber(),
         parent_inputs: no_parent_inputs(),
+        connection: None,
     };
     match Dlt.run(&with, &ctx) {
         Err(Error::ManifestValidation(m)) => assert_eq!(m, at_load),

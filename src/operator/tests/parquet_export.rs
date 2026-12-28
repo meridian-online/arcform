@@ -179,6 +179,7 @@ fn pq_run(dir: &Path, db: &Path, with_yaml: &str) -> Vec<u8> {
         strip_env: no_strip_env(),
         scrubber: no_scrubber(),
         parent_inputs: no_parent_inputs(),
+        connection: None,
     };
     ParquetExport.run(&with, &ctx).unwrap();
     let dest: String = serde_yaml::from_value::<ParquetExportConfig>(with)
@@ -401,6 +402,7 @@ fn pq_run_output(dir: &Path, db: &Path, with_yaml: &str) -> Result<StepOutput> {
         strip_env: no_strip_env(),
         scrubber: no_scrubber(),
         parent_inputs: no_parent_inputs(),
+        connection: None,
     };
     ParquetExport.run(&with, &ctx)
 }

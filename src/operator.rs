@@ -33,6 +33,7 @@ mod archive_stream;
 pub(crate) mod bound;
 mod column_transform;
 mod convert_charset;
+pub(crate) mod database_write;
 mod datapackage_describe;
 mod describe_write;
 pub(crate) mod descriptor_check;
@@ -77,6 +78,8 @@ mod statsforecast;
 mod store;
 mod surprise;
 mod table_cells;
+pub(crate) use database_write::{canonical as canonical_path, same_file_within};
+pub(crate) use table_cells::preview_table;
 mod table_load;
 mod umap_project;
 mod uv;
@@ -248,6 +251,46 @@ pub struct OpContext<'a> {
     pub scrubber: &'a crate::secrets::SecretScrubber,
     /// Declared `inputs:` of the executing Protocol's manifest (empty outside a run).
     pub parent_inputs: &'a indexmap::IndexMap<String, crate::manifest::InputSpec>,
+    /// The declared connection the step's operator named ([`Operator::connection`]), or
+    /// `None` for an operator that names none.
+    pub connection: Option<OpConnection>,
+}
+
+/// The declared connection an operator step reaches, as [`Operator::connection`] reads
+/// it from the step's `with:`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionUse<'a> {
+    /// The connection's name under `connections:`.
+    pub name: &'a str,
+    /// Whether the step writes to it.
+    pub writes: bool,
+    /// The table or view of the Protocol the step reads, where it reads one: a view
+    /// may itself read other connections, which the step then needs attached too.
+    pub reads: Option<&'a str>,
+}
+
+/// The connection an operator step named, as the run hands it over: what attaches it,
+/// and what arc remembers the step to have made there.
+pub struct OpConnection {
+    /// The connection's name under `connections:`.
+    pub name: String,
+    /// Its entry, with any `--read-only` of the run applied.
+    pub connection: crate::connection::Connection,
+    /// What a DuckDB process runs first to attach this connection and no other.
+    pub prelude: crate::connection::ConnectionPrelude,
+    /// What attaches, read-only, the other connections the table the step reads is
+    /// made from, where it is a view over one. Empty for most steps.
+    pub sources: crate::connection::ConnectionPrelude,
+    /// The table this step is remembered to have made, if any.
+    pub made: Option<crate::state::MadeTable>,
+    /// The table the step made or changed the shape of in this run. The operator sets it
+    /// once its write has committed, and the run remembers it whatever happens after.
+    pub(crate) made_now: std::sync::Mutex<Option<crate::state::MadeTable>>,
+    /// Where the connection's credentials are read from. Handed to nothing but the
+    /// database the connection names.
+    pub(crate) env: HashMap<String, String>,
+    /// Every credential the prelude hands DuckDB, scrubbed from what DuckDB says back.
+    pub(crate) scrub: Vec<String>,
 }
 
 /// Additional staleness digest beyond an operator's reference and serialized `with:`.
@@ -427,6 +470,20 @@ pub trait Operator: Sync {
     fn required_secrets(&self, _with: &Value) -> Result<Vec<crate::secrets::SecretRequirement>> {
         Ok(Vec::new())
     }
+
+    /// The declared connection the step reaches, read from its `with:`, or `None` for
+    /// an operator that reaches none. The run attaches it for the step alone, checks
+    /// its credentials before the first step, and hands it over as
+    /// [`OpContext::connection`].
+    fn connection<'a>(&self, _with: &'a Value) -> Option<ConnectionUse<'a>> {
+        None
+    }
+}
+
+/// The declared connection the operator step `step` reaches, if its operator names one.
+pub(crate) fn step_connection(step: &crate::manifest::Step) -> Option<ConnectionUse<'_>> {
+    let op = resolve(step.op.as_deref()?).ok()?;
+    op.connection(step.with.as_ref()?)
 }
 
 static PARQUET_EXPORT: ParquetExport = ParquetExport;
@@ -471,6 +528,7 @@ static ARCHIVE_CREATE: archive_create::ArchiveCreate = archive_create::ArchiveCr
 static STATA_WRITE: stata_write::StataWrite = stata_write::StataWrite;
 static GOOGLE_SHEETS_WRITE: google_sheets_write::GoogleSheetsWrite =
     google_sheets_write::GoogleSheetsWrite;
+static DATABASE_WRITE: database_write::DatabaseWrite = database_write::DatabaseWrite;
 static IMAGE_EMBED: image_embed::ImageEmbed = image_embed::ImageEmbed;
 static ANALYSE_TEXT: analyse_text::AnalyseText = analyse_text::AnalyseText;
 static FIND_TOPICS: FindTopics = FindTopics;
@@ -524,6 +582,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &ARCHIVE_CREATE,
         &STATA_WRITE,
         &GOOGLE_SHEETS_WRITE,
+        &DATABASE_WRITE,
         &IMAGE_EMBED,
         &ANALYSE_TEXT,
         &FIND_TOPICS,
@@ -783,7 +842,8 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         | "lake_descriptor"
         | "archive_create"
         | "stata_write"
-        | "google_sheets_write" => Some("publish"),
+        | "google_sheets_write"
+        | "database_write" => Some("publish"),
         _ => None,
     }
 }
@@ -1762,6 +1822,17 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 }
             }),
             &["input", "spreadsheet", "sheet", "credentials_env"],
+        ),
+        "database_write" => object(
+            json!({
+                "table": { "type": "string", "description": "Table or view in the pipeline database (`table` or `schema.table`) whose rows are written." },
+                "connection": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "description": "The connection to write to, declared under `connections:` with `read_only: false`: a `postgres`, `mysql`, `sqlite` or `duckdb` one." },
+                "into": { "type": "string", "description": "The table to write, as `name` or `schema.name`; a part that holds anything but letters, digits and `_` goes in double quotes. With no schema it is the connection's own: its `schema:`, else `public` in PostgreSQL, the connection's `database:` in MySQL, and `main` in a file. A table that is not there is created." },
+                "mode": { "type": "string", "enum": ["replace", "add_new"], "description": "`replace` makes the table hold exactly the step's rows: its rows are deleted and the step's inserted in one transaction, and the table itself is never dropped. `add_new` inserts the rows whose `key` is not in the table yet and leaves every row already there as it is." },
+                "key": { "type": "array", "items": { "type": "string" }, "x-required-for": "add_new", "description": "With `mode: add_new` only, and required there: the columns that say whether a row is already in the table. No row of the step may hold NULL in one, and no two rows may share a key." },
+                "existing": { "type": "boolean", "default": false, "description": "Set `true` to write to a table that was there before this step: one someone else made, or one this step made on another computer. Left `false`, the step writes only to a table it created itself, as arc's record of its runs on this computer shows." }
+            }),
+            &["table", "connection", "into", "mode"],
         ),
         _ => return None,
     };
@@ -3852,6 +3923,37 @@ const DESCRIBED: &[Described] = &[
             "spreadsheet",
             "remote",
             "The spreadsheet holding the sheet that is replaced, as its id or its address in the browser.",
+        )],
+        sources: &[],
+    },
+    Described {
+        name: "database_write",
+        stage: crate::words::Stage::Publish,
+        explorer_facing: true,
+        summary: "Writes a table to a table in a database: replaces its rows, or adds the rows it does not hold yet.",
+        wraps: &[Wraps {
+            id: "duckdb",
+            name: "DuckDB",
+            url: "https://duckdb.org",
+            use_: "Reads the table and, through its postgres, mysql and sqlite extensions, writes it to the database in one transaction.",
+        }],
+        example: r#"- name: send_region_summary
+  op: database_write@1
+  with:
+    table: region_summary
+    connection: app_db
+    into: public.region_summary
+    mode: replace
+"#,
+        reads: &[role(
+            "table",
+            "table",
+            "The table or view in the pipeline's database whose rows are written.",
+        )],
+        writes: &[role(
+            "into",
+            "remote",
+            "The table in the connection's database that is created, replaced or added to.",
         )],
         sources: &[],
     },

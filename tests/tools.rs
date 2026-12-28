@@ -14,6 +14,7 @@ mod connections;
 mod database;
 mod database_operations;
 mod database_serve;
+mod database_write;
 mod extension_operations;
 mod file_readers;
 mod finetype_validate;

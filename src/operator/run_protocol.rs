@@ -1589,6 +1589,7 @@ mod tests {
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),
             parent_inputs: crate::operator::no_parent_inputs(),
+            connection: None,
         }
     }
 
