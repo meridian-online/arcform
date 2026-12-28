@@ -1445,15 +1445,30 @@ impl StepAssets {
         self.set_or_contains(&self.produces, read_asset, read_kind)
     }
 
-    /// Whether this step creates `read_asset` directly, or creates a `Directory` asset
-    /// containing `read_asset` (covering `File`, `Directory`, and `Pattern` reads while
-    /// excluding in-place `changes`).
+    /// Whether this step creates `read_asset` directly, creates a `Directory` asset
+    /// containing `read_asset`, or creates a `Pattern` asset matching a `File` read
+    /// (excluding in-place `changes`).
     pub(crate) fn creates_or_contains(&self, read_asset: &str, read_kind: AssetKind) -> bool {
-        self.set_or_contains(&self.creates, read_asset, read_kind)
+        if self.set_or_contains(&self.creates, read_asset, read_kind) {
+            return true;
+        }
+        if read_kind == AssetKind::File {
+            let read_norm = crate::manifest::normalize_declared_path(read_asset);
+            let path_parts: Vec<&str> = read_norm.split('/').collect();
+            return self.creates.iter().any(|made| {
+                if self.declared_kind.get(made).copied() != Some(AssetKind::Pattern) {
+                    return false;
+                }
+                let made_norm = crate::manifest::normalize_declared_path(made);
+                let pat_parts: Vec<&str> = made_norm.split('/').collect();
+                crate::runner::pattern_matches(&pat_parts, &path_parts)
+            });
+        }
+        false
     }
 
-    /// Created file/directory/pattern assets of this step that fall inside a `Pattern` or
-    /// `Directory` read (`read_asset`) without matching the whole read via
+    /// Created file/directory/pattern assets of this step that fall inside or overlap a
+    /// `Pattern` or `Directory` read (`read_asset`) without matching the whole read via
     /// [`Self::creates_or_contains`].
     pub(crate) fn creates_covered_by(
         &self,
@@ -1463,15 +1478,23 @@ impl StepAssets {
         let mut covered = Vec::new();
         match read_kind {
             AssetKind::Directory => {
+                let read_norm = crate::manifest::normalize_declared_path(read_asset);
                 for made in &self.creates {
                     let Some(made_kind) = self.declared_kind.get(made).copied() else {
                         continue;
                     };
-                    if matches!(
-                        made_kind,
-                        AssetKind::File | AssetKind::Directory | AssetKind::Pattern
-                    ) && asset_under_directory(made, read_asset)
-                    {
+                    let matches = match made_kind {
+                        AssetKind::File | AssetKind::Directory => {
+                            asset_under_directory(made, read_asset)
+                        }
+                        AssetKind::Pattern => {
+                            let made_norm = crate::manifest::normalize_declared_path(made);
+                            asset_under_directory(made, read_asset)
+                                || crate::contract::pattern_can_match_under(&made_norm, &read_norm)
+                        }
+                        AssetKind::Table | AssetKind::Remote => false,
+                    };
+                    if matches {
                         covered.push((made.clone(), made_kind));
                     }
                 }
@@ -1485,13 +1508,20 @@ impl StepAssets {
                         .get(made)
                         .copied()
                         .unwrap_or(AssetKind::Table);
-                    if !matches!(made_kind, AssetKind::File | AssetKind::Directory) {
-                        continue;
-                    }
                     let made_norm = crate::manifest::normalize_declared_path(made);
-                    let path_parts: Vec<&str> = made_norm.split('/').collect();
-                    if crate::runner::pattern_matches(&pat_parts, &path_parts) {
-                        covered.push((made_norm, made_kind));
+                    match made_kind {
+                        AssetKind::File | AssetKind::Directory => {
+                            let path_parts: Vec<&str> = made_norm.split('/').collect();
+                            if crate::runner::pattern_matches(&pat_parts, &path_parts) {
+                                covered.push((made_norm, made_kind));
+                            }
+                        }
+                        AssetKind::Pattern => {
+                            if crate::block::may_meet(&made_norm, &read_norm, false) {
+                                covered.push((made_norm, made_kind));
+                            }
+                        }
+                        AssetKind::Table | AssetKind::Remote => {}
                     }
                 }
             }

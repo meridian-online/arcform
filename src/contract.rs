@@ -1442,7 +1442,10 @@ pub(crate) fn skipped_outputs_for_run(
         let mut all_creators: Vec<&str> = Vec::new();
         let mut inner_creators: BTreeMap<(String, AssetKind), Vec<&str>> = BTreeMap::new();
         let mut active_assets: Vec<(String, AssetKind)> = Vec::new();
-        let mut dir_kind = declared.ends_with('/');
+        let declared_is_dir = declared.ends_with('/')
+            || std::fs::symlink_metadata(dir.join(declared.trim_end_matches('/')))
+                .is_ok_and(|m| m.is_dir());
+        let mut dir_kind = declared_is_dir;
         for step in &in_order {
             let Some(sa) = graph.steps.get(&step.name) else {
                 continue;
@@ -1463,10 +1466,16 @@ pub(crate) fn skipped_outputs_for_run(
                     continue;
                 }
                 let prod_norm = crate::manifest::normalize_declared_path(created).to_lowercase();
+                let pattern_is_inner = prod_kind == AssetKind::Pattern
+                    && (prod_norm.starts_with(&prefix)
+                        || ((declared_is_dir || prod_norm.ends_with("/**"))
+                            && pattern_can_match_under(&prod_norm, &key)));
                 let is_whole = prod_norm == key
                     || (prod_kind == AssetKind::Directory
                         && key.starts_with(&format!("{prod_norm}/")))
                     || (prod_kind == AssetKind::Pattern
+                        && !declared_is_dir
+                        && !pattern_is_inner
                         && file_covered_by_asset(&key, &prod_norm, AssetKind::Pattern));
                 let is_inner = !is_whole
                     && (prod_norm.starts_with(&prefix)

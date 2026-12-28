@@ -3200,3 +3200,173 @@ steps:
     assert_eq!(out3["not_made"], true, "{out3}");
     assert_eq!(out3["files"].as_array().unwrap().len(), 0, "{out3}");
 }
+
+#[test]
+fn double_star_glob_in_skipped_block_acts_as_inner_creator_for_declared_folder_output() {
+    // 1. Active step declaring build/site/index.html alongside a skipped block with
+    //    `produces: [build/site/**]`: after a yes run leaves extra.csv, a no run must keep
+    //    index.html and omit leftover extra.csv.
+    let dir = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+params:
+  add_extra:
+    type: string
+    default: "yes"
+outputs:
+  - build/site
+steps:
+  - name: write_index
+    command: "mkdir -p build/site && printf '<h1>ok</h1>' > build/site/index.html"
+    produces:
+      - build/site/index.html
+  - name: maybe_extra
+    only_if: "SELECT getenv('ARC_PARAM_ADD_EXTRA') = 'yes'"
+    steps:
+      - name: write_extra
+        command: "mkdir -p build/site && printf 'x\\n1\\n' > build/site/extra.csv"
+        produces:
+          - build/site/**
+"#,
+    )]);
+    let (code, stdout, stderr) = run_params(dir.path(), &[("add_extra", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    let (code, stdout, stderr) = run_params(dir.path(), &[("add_extra", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    let site_out = l2["outputs"]
+        .as_array()
+        .expect("outputs array")
+        .iter()
+        .find(|o| o["path"] == "build/site")
+        .unwrap_or_else(|| panic!("missing build/site output in {l2}"));
+    assert!(
+        site_out.get("not_made").is_none() || site_out["not_made"] == false,
+        "{site_out}"
+    );
+    let paths: Vec<&str> = site_out["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        vec!["build/site/index.html"],
+        "index.html must be kept and leftover extra.csv omitted: {site_out}"
+    );
+
+    // 2. Undeclared build/site/index.html alongside a skipped subfolder glob
+    //    `produces: [build/site/extra/**]`: index.html is listed and leftover extra/old.csv
+    //    is omitted.
+    let dir_sub = folder(&[(
+        "arcform.yaml",
+        r#"name: p
+db: build/p.duckdb
+params:
+  add_extra:
+    type: string
+    default: "yes"
+outputs:
+  - build/site
+steps:
+  - name: write_index
+    command: "mkdir -p build/site && printf '<h1>ok</h1>' > build/site/index.html"
+  - name: maybe_extra
+    only_if: "SELECT getenv('ARC_PARAM_ADD_EXTRA') = 'yes'"
+    steps:
+      - name: write_extra
+        command: "mkdir -p build/site/extra && printf 'x\\n1\\n' > build/site/extra/old.csv"
+        produces:
+          - build/site/extra/**
+"#,
+    )]);
+    let (code, stdout, stderr) = run_params(dir_sub.path(), &[("add_extra", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    let (code, stdout, stderr) = run_params(dir_sub.path(), &[("add_extra", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l_sub = log(dir_sub.path());
+    let sub_out = l_sub["outputs"]
+        .as_array()
+        .expect("outputs array")
+        .iter()
+        .find(|o| o["path"] == "build/site")
+        .unwrap_or_else(|| panic!("missing build/site output in {l_sub}"));
+    let sub_paths: Vec<&str> = sub_out["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert_eq!(
+        sub_paths,
+        vec!["build/site/index.html"],
+        "undeclared index.html must be kept and leftover extra/old.csv omitted: {sub_out}"
+    );
+}
+
+#[test]
+fn glob_producer_in_conditional_block_supports_inner_file_check_and_skips_downstream_file_reader() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  make_files:
+    type: string
+    default: "no"
+steps:
+  - name: if_files
+    only_if: "SELECT getenv('ARC_PARAM_MAKE_FILES') = 'yes'"
+    steps:
+      - name: write_glob
+        command: "mkdir -p build/raw && printf 'id\\n1\\n' > build/raw/a.csv"
+        produces:
+          - build/raw/*.csv
+      - name: check_a
+        check: check_a.sql
+        risk: non-positive id in build/raw/a.csv
+  - name: read_a
+    sql: read_a.sql
+"#,
+        ),
+        (
+            "check_a.sql",
+            "SELECT * FROM read_csv_auto('build/raw/a.csv') WHERE id <= 0;",
+        ),
+        (
+            "read_a.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT count(*) AS n FROM read_csv_auto('build/raw/a.csv');",
+        ),
+    ]);
+
+    // Run 1 (no): check_a is allowed at load and skips condition_no; read_a skips
+    // upstream_skipped rather than failing on missing build/raw/a.csv.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_files", "no")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    assert_eq!(
+        entry(&l1, "check_a")["status"]["skip_reason"],
+        "condition_no",
+        "{l1}"
+    );
+    assert_eq!(
+        entry(&l1, "read_a")["status"]["skip_reason"],
+        "upstream_skipped",
+        "{l1}"
+    );
+    assert_eq!(l1["run"]["checks"]["not_run"], 1, "{l1}");
+
+    // Run 2 (yes): check_a runs and passes; read_a loads build/raw/a.csv.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("make_files", "yes")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(entry(&l2, "check_a")["status"]["state"], "success", "{l2}");
+    assert_eq!(entry(&l2, "read_a")["status"]["state"], "success", "{l2}");
+    assert_eq!(l2["run"]["checks"]["passed"], 1, "{l2}");
+    assert_eq!(rows(dir.path(), "SELECT n FROM summary"), vec![vec!["1"]]);
+}
