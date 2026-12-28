@@ -16,7 +16,7 @@
 //! `ci.yml`'s build job installs `uv` and runs this file with `--include-ignored`,
 //! after its persisted-fit step has already resolved the same dependency set. The
 //! load-time refusals, the argv and the frozen-script contract are also pinned
-//! without `uv`, in `src/operator.rs`'s unit tests, and the script's own type
+//! without `uv`, in `src/operator/tests/umap_project.rs`, and the script's own type
 //! classifier in `operators/umap_project/test_umap_project.py`, which is
 //! stdlib-only and runs in the `operators` job.
 //!
@@ -24,7 +24,7 @@
 //! scikit-learn on first use (a few hundred megabytes, cached thereafter) and numba
 //! JIT-compiles UMAP on first call. Subsequent runs are seconds.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

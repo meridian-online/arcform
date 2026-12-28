@@ -4,7 +4,6 @@
 //! and arc once refused such a statement in each of these places.
 //!
 //! A statement nested past the depth arc reads is refused by name in the same places.
-#![cfg(feature = "cli")]
 
 use std::path::Path;
 use std::process::{Command, Output};

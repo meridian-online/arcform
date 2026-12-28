@@ -45,9 +45,10 @@ fn main() {
 }
 
 /// The paths whose contents go into the binary: the source, the skills, the operator scripts
-/// `src/operator.rs` embeds with `include_str!`, and the files that set how it is built. A
-/// change under one of them reruns this script, so the `-dirty` mark follows an edit to any
-/// of them as well as a new commit. `tests/build_commit.rs` holds the same list.
+/// the modules under `src/operator/` embed with `include_str!`, and the files that set how
+/// it is built. A change under one of them reruns this script, so the `-dirty` mark follows
+/// an edit to any of them as well as a new commit. `tests/build_commit.rs` holds the same
+/// list.
 const BUILT_FROM: &[&str] = &[
     "src",
     "skills",

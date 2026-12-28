@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-mod common;
+use crate::common;
 use common::{arc_run, step_outcome, strip_ansi};
 
 /// A project whose steps run in the order given, each a `sql:` step over

@@ -15,10 +15,9 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::edit::write_atomic;
 use crate::error::{Error, Result};
 use crate::manifest::{MANIFEST_FILENAME, Manifest, Step};
-use crate::protocol_files::resolves_inside;
+use crate::protocol_files::{replace_file, resolves_inside};
 
 /// The opening marker `arc protocol readme --write` writes above the generated block.
 pub(crate) const OPEN_MARKER: &str = "<!-- protocol-steps: generated from arcform.yaml by arc protocol readme - do not edit this block by hand -->";
@@ -239,12 +238,21 @@ pub(crate) fn run_protocol_check(
             .expect("a manifest path always has a parent directory");
         match Manifest::load(dir) {
             Ok(manifest) => {
+                // The steps that run something, those inside a block among them.
                 writeln!(
                     out,
                     "loaded  {} ({} step(s))",
                     path.display(),
-                    manifest.steps.len()
+                    manifest.leaves().len()
                 )?;
+                for block in manifest.blocks() {
+                    writeln!(
+                        out,
+                        "        block '{}': {}",
+                        block.name.trim(),
+                        block_sentence(block)
+                    )?;
+                }
             }
             Err(error) => {
                 refused += 1;
@@ -378,9 +386,44 @@ fn step_kind_cell(step: &Step) -> String {
             "`command:` (shell, sha256 `{}`)",
             command_fingerprint(command)
         )
+    } else if step.wait.is_some() {
+        "`wait:`".to_string()
     } else {
-        unreachable!("Manifest::validate guarantees each step has one arm")
+        // A block: it runs nothing itself, and holds the steps that do.
+        format!("`steps:` {}", block_sentence(step).replace('|', "\\|"))
     }
+}
+
+/// When a block's steps run, in words, on one line: its list, its condition and its
+/// retry. A list read from a table or a file and a condition's answer are not known
+/// before the run, and the sentence says so.
+fn block_sentence(block: &Step) -> String {
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut parts = Vec::new();
+    if let Some(query) = &block.only_if {
+        parts.push(format!(
+            "only if: {}, asked when the run reaches it",
+            one_line(query).trim_end_matches(';')
+        ));
+    }
+    if let Some(list) = &block.for_each {
+        if let Some(values) = &list.values {
+            let word = if values.len() == 1 { "value" } else { "values" };
+            parts.push(format!("for each of {} {word}", values.len()));
+        } else if let Some(source) = list.table.as_deref().or(list.file.as_deref()) {
+            parts.push(format!(
+                "for each row of {}, read when the run reaches it",
+                one_line(source)
+            ));
+        }
+    }
+    if let Some(retry) = &block.retry {
+        parts.push(format!(
+            "tried up to {} times while a check inside fails",
+            retry.max_attempts
+        ));
+    }
+    parts.join("; ")
 }
 
 /// Lifecycle hooks declared on `manifest`, in execution order.
@@ -399,7 +442,8 @@ fn declared_hooks(manifest: &Manifest) -> Vec<(&'static str, &Step)> {
 /// The derived summary sentence stating whether the Protocol runs any `command:` steps
 /// or lifecycle hooks.
 fn shell_step_sentence(manifest: &Manifest) -> String {
-    let steps = &manifest.steps;
+    // Each step that runs something, so a `command:` inside a block is counted and named.
+    let steps = manifest.leaves();
     let hooks = declared_hooks(manifest);
     let total = steps.len();
     let hook_count = hooks.len();
@@ -423,6 +467,19 @@ fn shell_step_sentence(manifest: &Manifest) -> String {
     };
     if shells.is_empty() {
         let has_checks_or_measures = steps.iter().any(|s| s.is_check() || s.is_measure());
+        let waits = steps.iter().filter(|s| s.wait.is_some()).count();
+        if waits > 0 {
+            let step_word = if total == 1 { "step" } else { "steps" };
+            let wait_word = if waits == 1 {
+                "is a `wait:`"
+            } else {
+                "are `wait:` steps"
+            };
+            return format!(
+                "This Protocol has {total} {step_word}{hook_note}, of which {waits} \
+                 {wait_word}. This Protocol runs no opaque `command:`/shell step."
+            );
+        }
         if total == 0 {
             return format!(
                 "This Protocol declares no pipeline steps{hook_note}. This Protocol runs no \
@@ -481,17 +538,30 @@ pub(crate) fn render_step_block(manifest: &Manifest) -> String {
         String::new(),
         shell_step_sentence(manifest),
     ];
-    if !manifest.steps.is_empty() || !hooks.is_empty() {
+    // top level: the table numbers the entries as written, and a block's steps under it.
+    let entries = manifest.top_level_steps();
+    if !entries.is_empty() || !hooks.is_empty() {
         lines.push(String::new());
         lines.push("| # | Step | How it runs |".to_string());
         lines.push("|---|---|---|".to_string());
-        for (index, step) in manifest.steps.iter().enumerate() {
+        for (index, step) in entries.iter().enumerate() {
             lines.push(format!(
                 "| {} | `{}` | {} |",
                 index + 1,
                 step.name.trim(),
                 step_kind_cell(step)
             ));
+            // A block's steps follow it, numbered under it, so a `command:` inside
+            // one has its row and its fingerprint.
+            for (inner_index, inner) in step.steps.iter().flatten().enumerate() {
+                lines.push(format!(
+                    "| {}.{} | `{}` | {} |",
+                    index + 1,
+                    inner_index + 1,
+                    inner.name.trim(),
+                    step_kind_cell(inner)
+                ));
+            }
         }
         for (label, hook) in &hooks {
             lines.push(format!(
@@ -658,7 +728,7 @@ pub(crate) fn run_protocol_readme(
                         continue;
                     }
                 };
-                if let Err(error) = write_atomic(&write_target, updated.as_bytes()) {
+                if let Err(error) = replace_file(dir, &write_target, updated.as_bytes()) {
                     faults.push(format!(
                         "{}: cannot write README.md: {error}",
                         readme_path.display()
@@ -792,6 +862,56 @@ mod tests {
             command_fingerprint(cmd),
             command_fingerprint("curl -o build/beta.zip https://example.invalid/beta.tgz")
         );
+    }
+
+    #[test]
+    fn a_wait_is_not_called_a_model_or_an_operator() {
+        let manifest = Manifest::from_yaml_str(
+            "name: p\nsteps:\n  - name: s\n    sql: s.sql\n  - name: w\n    wait:\n      for: { sec: 1 }\n",
+        )
+        .unwrap();
+        let rendered = render_step_block(&manifest);
+        assert!(
+            rendered.contains(
+                "This Protocol has 2 steps, of which 1 is a `wait:`. This Protocol runs no opaque `command:`/shell step."
+            ),
+            "{rendered}"
+        );
+        assert!(rendered.contains("| 2 | `w` | `wait:` |"), "{rendered}");
+    }
+
+    #[test]
+    fn a_shell_step_inside_a_block_is_named_and_fingerprinted() {
+        let with = |command: &str| {
+            Manifest::from_yaml_str(&format!(
+                "name: p\nsteps:\n  - name: b\n    only_if: \"SELECT true\"\n    steps:\n      - name: fetch\n        command: {command}\n"
+            ))
+            .unwrap()
+        };
+        let rendered = render_step_block(&with("./run.sh"));
+        assert!(
+            rendered
+                .contains("1 step, which runs through an opaque `command:`/shell step: `fetch`."),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("runs no opaque"), "{rendered}");
+        assert!(
+            rendered.contains(&format!(
+                "| 1.1 | `fetch` | {} |",
+                step_kind_cell(
+                    &with("./run.sh").top_level_steps()[0]
+                        .steps
+                        .as_ref()
+                        .unwrap()[0]
+                )
+            )),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&command_fingerprint("./run.sh")),
+            "{rendered}"
+        );
+        assert_ne!(rendered, render_step_block(&with("./other.sh")));
     }
 
     #[test]

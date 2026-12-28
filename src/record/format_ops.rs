@@ -61,7 +61,12 @@ pub(super) const WRITE_XML_OP: Operation = Operation {
     reads: &[WRITTEN_TABLE],
     writes: &[STEP_FILE],
     parameters: write_xml_parameters,
-    sql: |recording| write_text_sql(recording, xml_lines),
+    // `to_xml` is given the whole row as `__arc_row`, which a column of that name would
+    // stand in for.
+    sql: |recording| {
+        refuse_working_columns(WRITE_XML, &[(recording.on, &["__arc_row"])])
+            + &write_text_sql(recording, xml_lines)
+    },
     recognised: None,
     checks: Some(write_xml_checks),
     reads_checks: None,

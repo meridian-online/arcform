@@ -7,7 +7,9 @@ use std::path::{Component, Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
-use crate::manifest::{MANIFEST_FILENAME, Manifest, check_protocol_name, normalize_declared_path};
+use crate::manifest::{
+    InputKind, InputSpec, MANIFEST_FILENAME, Manifest, check_protocol_name, normalize_declared_path,
+};
 
 /// Maximum subflow nesting depth before spawning another child protocol is refused.
 pub(crate) const MAX_SUBFLOW_DEPTH: usize = 16;
@@ -309,6 +311,73 @@ pub(crate) fn deepest_existing_canonical(path: &Path) -> Option<(PathBuf, PathBu
     None
 }
 
+/// Where a path leads, whether or not a file is there.
+pub(crate) struct Trail {
+    /// The place of every symbolic link followed on the way, in order: folders' links
+    /// and the file's own.
+    pub(crate) links: Vec<PathBuf>,
+    /// The canonical place the path ends at, a dangling link's being where its file
+    /// would be. `None` when the links loop.
+    pub(crate) end: Option<PathBuf>,
+}
+
+/// Follow `path` one component at a time, reading each link met, so a part that does
+/// not exist hides no link before or after it.
+pub(crate) fn follow(path: &Path) -> Trail {
+    /// As many links as Linux follows before it calls them a loop.
+    const MAX_LINKS: usize = 40;
+
+    // Where a relative path starts. An absolute one's root replaces it when pushed, as
+    // an absolute link target's does below.
+    let mut place = std::fs::canonicalize(".").unwrap_or_default();
+    let mut links = Vec::new();
+    // What is left to walk, the next component last.
+    let mut left: Vec<std::ffi::OsString> = Vec::new();
+    let walk = |left: &mut Vec<std::ffi::OsString>, path: &Path| {
+        left.extend(path.iter().rev().map(|part| part.to_os_string()));
+    };
+    walk(&mut left, path);
+    while let Some(part) = left.pop() {
+        // A target's leading `.` needs no case: it is pushed after a folder that exists,
+        // where `Path` drops it.
+        if part == ".." {
+            place.pop();
+            continue;
+        }
+        place.push(&part);
+        if let Ok(target) = std::fs::read_link(&place) {
+            if links.len() == MAX_LINKS {
+                return Trail { links, end: None };
+            }
+            place.pop();
+            // The folder in its canonical form, as `end` has it, so the two compare.
+            let folder = std::fs::canonicalize(&place).unwrap_or_else(|_| place.clone());
+            links.push(folder.join(&part));
+            walk(&mut left, &target);
+        }
+    }
+    // No link is left in `place`. Canonicalising what exists of it gives names the case
+    // they have on disk, where the file system ignores case.
+    let end = deepest_existing_canonical(&place).map(|(canon, missing)| {
+        // Joining an empty tail would end a file's path in a separator.
+        if missing.as_os_str().is_empty() {
+            canon
+        } else {
+            canon.join(missing)
+        }
+    });
+    Trail { links, end }
+}
+
+/// Whether two places [`follow`] gives are one. Names that differ only in case count as
+/// the same, since they are where the file system ignores case, and no name not yet on
+/// disk says whether it does. Where case counts, two files are taken for one, so a
+/// caller asks this only to leave a file alone.
+pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
+    let folded = |path: &Path| path.to_string_lossy().to_lowercase();
+    folded(a) == folded(b)
+}
+
 /// Canonicalise `path` (up to its deepest existing ancestor) and verify it remains inside `root`.
 pub(crate) fn canonicalize_inside(root: &Path, path: &Path) -> Result<PathBuf> {
     if path.as_os_str().is_empty() {
@@ -550,6 +619,42 @@ pub(crate) fn is_recorded_staged_entry(
     }
 }
 
+/// Where `rel` leads when it goes through a symbolic link arc itself made for one of
+/// `inputs`, or `None` when no such link is recorded. `rel` is relative to `dir` and
+/// normalised. A link inside the input's own folder may not lead out of that folder.
+pub(crate) fn resolve_staged_input(
+    dir: &Path,
+    inputs: &indexmap::IndexMap<String, InputSpec>,
+    rel: &str,
+) -> Result<Option<PathBuf>> {
+    let Some((slot, slot_rel)) = inputs.iter().find_map(|(slot, spec)| {
+        let slot_rel = normalize_declared_path(&spec.path);
+        let named = !slot_rel.is_empty()
+            && slot_rel != "."
+            && (slot_rel == rel
+                || (spec.kind == InputKind::Directory && rel.starts_with(&format!("{slot_rel}/"))));
+        named.then_some((slot, slot_rel))
+    }) else {
+        return Ok(None);
+    };
+    let slot_path = dir.join(&slot_rel);
+    if !crate::protocol_files::resolves_inside(dir, slot_path.parent().unwrap_or(dir))?
+        || !is_recorded_staged_symlink(&read_staged_inputs(dir), slot, &slot_path)
+    {
+        return Ok(None);
+    }
+    let unreadable = |e: std::io::Error| {
+        Error::ManifestValidation(format!("the input `{slot}` cannot be read at '{rel}': {e}"))
+    };
+    let target = std::fs::canonicalize(&slot_path).map_err(unreadable)?;
+    if rel == slot_rel {
+        return Ok(Some(target));
+    }
+    let resolved = canonicalize_inside(&target, &target.join(&rel[slot_rel.len() + 1..]))?;
+    std::fs::metadata(&resolved).map_err(unreadable)?;
+    Ok(Some(resolved))
+}
+
 /// Return the set of normalised relative paths for declared `manifest.inputs` slots
 /// whose on-disk entry under `protocol_dir` matches `build/.arcform/staged-inputs.json`
 /// (and whose parent directory resolves inside `protocol_dir`).
@@ -723,99 +828,106 @@ fn collect_authored_files(
     let mut top_extra_excluded = extra_excluded.clone();
     top_extra_excluded.extend(recorded_staged_input_paths(canon_source, manifest)?);
     top_extra_excluded.extend(unchanged_output_folders(canon_source, manifest));
-    let mut scopes = vec![ExclusionScope {
+    let scopes = vec![ExclusionScope {
         prefix: String::new(),
         excluded_dbs: top_excluded_dbs.clone(),
         extra_excluded: top_extra_excluded.clone(),
     }];
     let mut active_dirs = BTreeSet::new();
     active_dirs.insert(canon_source.to_path_buf());
-    let mut files = Vec::new();
-    walk_authored_dir(
+    let mut walk = AuthoredWalk {
         canon_source,
-        canon_source,
-        "",
-        &top_excluded_dbs,
-        &top_extra_excluded,
-        &mut scopes,
-        &mut active_dirs,
-        &mut files,
-    )?;
+        top_excluded_dbs: &top_excluded_dbs,
+        top_extra_excluded: &top_extra_excluded,
+        scopes,
+        active_dirs,
+        files: Vec::new(),
+    };
+    walk.visit(canon_source, "")?;
+    let mut files = walk.files;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(files)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_authored_dir(
-    canon_source: &Path,
-    dir: &Path,
-    rel_prefix: &str,
-    top_excluded_dbs: &BTreeSet<String>,
-    top_extra_excluded: &BTreeSet<String>,
-    scopes: &mut Vec<ExclusionScope>,
-    active_dirs: &mut BTreeSet<PathBuf>,
-    out: &mut Vec<(String, PathBuf)>,
-) -> Result<()> {
-    let mut entries: Vec<_> =
-        std::fs::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|e| e.file_name());
+/// The walk [`collect_authored_files`] makes: the exclusions it holds each file to, the
+/// folders it is inside, and the files found so far.
+struct AuthoredWalk<'a> {
+    canon_source: &'a Path,
+    top_excluded_dbs: &'a BTreeSet<String>,
+    top_extra_excluded: &'a BTreeSet<String>,
+    /// The top Protocol's exclusions, then those of each nested one the walk is inside.
+    scopes: Vec<ExclusionScope>,
+    /// The canonical folders the walk is inside, so a symlink cycle ends.
+    active_dirs: BTreeSet<PathBuf>,
+    files: Vec<(String, PathBuf)>,
+}
 
-    for entry in entries {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let rel = if rel_prefix.is_empty() {
-            name
-        } else {
-            format!("{rel_prefix}/{name}")
-        };
-        if is_excluded_in_scopes(&rel, scopes) {
-            continue;
-        }
-        let path = entry.path();
-        let sym_meta = std::fs::symlink_metadata(&path)?;
-        let effective_path = if sym_meta.file_type().is_symlink() {
-            let link_target = std::fs::read_link(&path)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| "<unreadable>".to_string());
-            let canon_target = std::fs::canonicalize(&path).map_err(|e| {
-                Error::ManifestValidation(format!(
-                    "authored symlink '{}' -> '{}' cannot be resolved ({e}); \
-                     remove or fix the dangling symlink inside '{}'",
-                    path.display(),
-                    link_target,
-                    canon_source.display()
-                ))
-            })?;
-            if !canon_target.starts_with(canon_source) {
-                return Err(Error::ManifestValidation(format!(
-                    "authored symlink '{}' -> '{}' resolves to '{}', outside '{}'",
-                    path.display(),
-                    link_target,
-                    canon_target.display(),
-                    canon_source.display()
-                )));
-            }
-            if is_excluded_canonical_target(
-                canon_source,
-                top_excluded_dbs,
-                top_extra_excluded,
-                &canon_target,
-            )? {
+impl AuthoredWalk<'_> {
+    /// Add the authored files under `dir`, each named from `rel_prefix`.
+    fn visit(&mut self, dir: &Path, rel_prefix: &str) -> Result<()> {
+        let mut entries: Vec<_> =
+            std::fs::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            if is_excluded_in_scopes(&rel, &self.scopes) {
                 continue;
             }
-            canon_target
-        } else {
-            path
-        };
+            let path = entry.path();
+            let sym_meta = std::fs::symlink_metadata(&path)?;
+            let effective_path = if sym_meta.file_type().is_symlink() {
+                let link_target = std::fs::read_link(&path)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "<unreadable>".to_string());
+                let canon_target = std::fs::canonicalize(&path).map_err(|e| {
+                    Error::ManifestValidation(format!(
+                        "authored symlink '{}' -> '{}' cannot be resolved ({e}); \
+                         remove or fix the dangling symlink inside '{}'",
+                        path.display(),
+                        link_target,
+                        self.canon_source.display()
+                    ))
+                })?;
+                if !canon_target.starts_with(self.canon_source) {
+                    return Err(Error::ManifestValidation(format!(
+                        "authored symlink '{}' -> '{}' resolves to '{}', outside '{}'",
+                        path.display(),
+                        link_target,
+                        canon_target.display(),
+                        self.canon_source.display()
+                    )));
+                }
+                if is_excluded_canonical_target(
+                    self.canon_source,
+                    self.top_excluded_dbs,
+                    self.top_extra_excluded,
+                    &canon_target,
+                )? {
+                    continue;
+                }
+                canon_target
+            } else {
+                path
+            };
 
-        let meta = std::fs::metadata(&effective_path)?;
-        if meta.is_dir() {
-            let canon_dir = std::fs::canonicalize(&effective_path)?;
-            if !canon_dir.starts_with(canon_source) || !active_dirs.insert(canon_dir.clone()) {
-                continue;
-            }
-            let pushed_scope =
-                if let Some((sub_dbs, sub_staged)) = read_nested_manifest_exclusions(&canon_dir)? {
-                    scopes.push(ExclusionScope {
+            let meta = std::fs::metadata(&effective_path)?;
+            if meta.is_dir() {
+                let canon_dir = std::fs::canonicalize(&effective_path)?;
+                if !canon_dir.starts_with(self.canon_source)
+                    || !self.active_dirs.insert(canon_dir.clone())
+                {
+                    continue;
+                }
+                let pushed_scope = if let Some((sub_dbs, sub_staged)) =
+                    read_nested_manifest_exclusions(&canon_dir)?
+                {
+                    self.scopes.push(ExclusionScope {
                         prefix: rel.clone(),
                         excluded_dbs: sub_dbs,
                         extra_excluded: sub_staged,
@@ -824,26 +936,18 @@ fn walk_authored_dir(
                 } else {
                     false
                 };
-            let res = walk_authored_dir(
-                canon_source,
-                &canon_dir,
-                &rel,
-                top_excluded_dbs,
-                top_extra_excluded,
-                scopes,
-                active_dirs,
-                out,
-            );
-            if pushed_scope {
-                scopes.pop();
+                let res = self.visit(&canon_dir, &rel);
+                if pushed_scope {
+                    self.scopes.pop();
+                }
+                self.active_dirs.remove(&canon_dir);
+                res?;
+            } else if meta.is_file() {
+                self.files.push((rel, effective_path));
             }
-            active_dirs.remove(&canon_dir);
-            res?;
-        } else if meta.is_file() {
-            out.push((rel, effective_path));
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn clean_work_dir(
@@ -1029,6 +1133,10 @@ fn hash_authored_tree_inner(
     let files = collect_authored_files(canon_source, manifest, &BTreeSet::new())?;
     let mut hasher = Sha256::new();
     for (rel, path) in &files {
+        // arc's record beside a fetched file changes each time its source is asked.
+        if crate::ingress_meta::is_sidecar(path) {
+            continue;
+        }
         let bytes = std::fs::read(path).map_err(|e| Error::FileRead {
             path: path.clone(),
             source: e,
@@ -1041,7 +1149,7 @@ fn hash_authored_tree_inner(
     }
 
     hasher.update(b"\0subflows\0\n");
-    for step in &manifest.steps {
+    for step in manifest.leaves() {
         if !is_run_protocol_step(step) {
             continue;
         }
@@ -1057,6 +1165,15 @@ fn hash_authored_tree_inner(
                 step.name
             )));
         };
+        // A list's step may name a child for each item, which is not known until the
+        // list is read: the name as written stands for it.
+        if crate::block::holds_item_value(raw_proto) {
+            hasher.update(step.name.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(raw_proto.as_bytes());
+            hasher.update(b"\n");
+            continue;
+        }
         let proto_ref = parse_protocol_ref(raw_proto)?;
         if let ProtocolRef::Local(rel_proto) = proto_ref {
             if depth >= MAX_SUBFLOW_DEPTH {
@@ -1590,6 +1707,61 @@ pub(crate) fn check_cycle_and_depth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_path_is_followed_from_the_current_folder() {
+        let here = std::fs::canonicalize(".").unwrap();
+        let trail = follow(Path::new("src/../../no-such-file"));
+        assert_eq!(trail.end, Some(here.parent().unwrap().join("no-such-file")));
+        assert!(follow(Path::new("src/lib.rs")).end.unwrap().is_file());
+    }
+
+    #[test]
+    fn a_step_back_out_of_a_missing_folder_leaves_it() {
+        let here = std::fs::canonicalize(".").unwrap();
+        let trail = follow(Path::new("no-such-folder/../src/lib.rs"));
+        assert_eq!(trail.end, Some(here.join("src").join("lib.rs")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_target_that_starts_with_a_dot_leads_where_it_does_without_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let link = dir.join("link");
+        for (target, end) in [
+            ("./q.sql", "q.sql"),
+            ("./fresh/q.sql", "fresh/q.sql"),
+            ("./../q.sql", "../q.sql"),
+        ] {
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let end = match end.strip_prefix("../") {
+                Some(name) => dir.parent().unwrap().join(name),
+                None => dir.join(end),
+            };
+            let trail = follow(&link);
+            assert_eq!(trail.end.unwrap().as_os_str(), end.as_os_str(), "{target}");
+            assert_eq!(trail.links, vec![link.clone()], "{target}");
+            std::fs::remove_file(&link).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_is_followed_through_as_many_links_as_linux_allows_and_no_more() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        for n in 1..=41 {
+            let target = format!("l{}", n - 1);
+            std::os::unix::fs::symlink(target, dir.join(format!("l{n}"))).unwrap();
+        }
+        // `l0` does not exist, and is where the chain ends all the same.
+        let trail = follow(&dir.join("l40"));
+        assert_eq!(trail.end, Some(dir.join("l0")));
+        assert_eq!(trail.links.len(), 40);
+        assert_eq!(trail.links[0], dir.join("l40"));
+        assert_eq!(follow(&dir.join("l41")).end, None);
+    }
     use std::fs;
     use tempfile::tempdir;
 
@@ -2170,6 +2342,21 @@ steps:
             .unwrap_err()
             .to_string();
         assert!(nested_hash_err.contains("sub_parts"), "{nested_hash_err}");
+    }
+
+    #[test]
+    fn hash_authored_tree_leaves_fetch_sidecars_out() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("arcform.yaml"), "name: p\nsteps: []\n").unwrap();
+        let out = dir.path().join("a.csv");
+        std::fs::write(&out, "id\n1\n").unwrap();
+        let manifest = Manifest::load(dir.path()).unwrap();
+        let hash = || hash_authored_tree(dir.path(), &manifest, &mut BTreeSet::new(), 0).unwrap();
+        let bare = hash();
+        crate::ingress_meta::write(&out, &crate::ingress_meta::FetchMeta::default()).unwrap();
+        assert_eq!(hash(), bare);
+        std::fs::write(&out, "id\n2\n").unwrap();
+        assert_ne!(hash(), bare);
     }
 
     #[test]

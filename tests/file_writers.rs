@@ -9,7 +9,7 @@ use std::path::Path;
 use arcform::spec::{check_operator_with, operator_preview_sql};
 use serde_json::{Value, json};
 
-mod common;
+use crate::common;
 use common::{arc_run, arc_run_raw, step_outcome, strip_ansi};
 
 const TABLE: &str = "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES \
@@ -121,6 +121,140 @@ fn an_archive_holds_the_files_an_earlier_step_wrote() {
     std::fs::remove_file(dir.join("notes.txt")).unwrap();
     assert!(failing_run(dir).contains("notes.txt"));
     assert_eq!(std::fs::read(dir.join("sent/all.zip")).unwrap(), last);
+}
+
+#[cfg(unix)]
+fn run_with_parts(dir: &Path, parts: &Path) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(dir)
+        .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+        .args(["run", "--input"])
+        .arg(format!("parts={}", parts.display()))
+        .output()
+        .unwrap()
+}
+
+/// A wildcard does not see the files behind the link, nor does the hash that lets the
+/// step be skipped, so a folder first given on a later run must still be refused.
+#[cfg(unix)]
+#[test]
+fn a_folder_given_after_the_archive_was_made_is_not_left_out_unsaid() {
+    let dir = protocol(
+        "  - name: pack\n    op: archive_create@1\n    with:\n      \
+         files: ['data/**']\n      dest: sent/all.zip\n\
+         inputs:\n  parts:\n    path: data/parts/\n    kind: directory\n    \
+         required: false\n",
+    );
+    let dir = dir.path();
+    std::fs::create_dir(dir.join("data")).unwrap();
+    std::fs::write(dir.join("data/notes.txt"), "as sent").unwrap();
+    assert_eq!(step_outcome(&arc_run(dir), "pack"), "ran");
+    assert_eq!(step_outcome(&arc_run(dir), "pack"), "skip: hash_clean");
+
+    let given = tempfile::tempdir().unwrap();
+    std::fs::write(given.path().join("a.csv"), "id\n1\n").unwrap();
+    let out = run_with_parts(dir, given.path());
+    assert!(!out.status.success(), "{out:?}");
+    let said = [out.stdout, out.stderr].map(|text| String::from_utf8(text).unwrap());
+    assert!(strip_ansi(&said.concat()).contains("add `data/parts/**` to `files`"));
+}
+
+/// A folder given with `--input` is a symbolic link arc made, so its files are outside
+/// the Protocol's folder. The same link made by anyone else is refused.
+#[cfg(unix)]
+#[test]
+fn an_archive_holds_the_files_of_a_folder_given_to_the_run() {
+    let dir = protocol(
+        "  - name: pack\n    op: archive_create@1\n    with:\n      \
+         files: ['data/parts/*.csv']\n      dest: sent/all.zip\n      relative_to: data/parts\n\
+         inputs:\n  parts:\n    path: data/parts/\n    kind: directory\n",
+    );
+    let dir = dir.path();
+    let given = tempfile::tempdir().unwrap();
+    std::fs::write(given.path().join("a.csv"), "id\n1\n").unwrap();
+    std::fs::write(given.path().join("b.txt"), "not matched").unwrap();
+    let run = || {
+        let out = run_with_parts(dir, given.path());
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(step_outcome(&run(), "pack"), "ran");
+    assert_eq!(step_outcome(&run(), "pack"), "skip: hash_clean");
+    std::fs::write(given.path().join("a.csv"), "id\n2\n").unwrap();
+    assert_eq!(step_outcome(&run(), "pack"), "ran");
+    let mut zip =
+        zip::ZipArchive::new(std::fs::File::open(dir.join("sent/all.zip")).unwrap()).unwrap();
+    assert_eq!(zip.len(), 1);
+    let packed = std::io::read_to_string(zip.by_name("a.csv").unwrap()).unwrap();
+    assert_eq!(packed, "id\n2\n");
+
+    // The preview, which is given no inputs, finds them in the Protocol's own spec.
+    let with = json!({ "files": ["data/parts/*.csv"], "dest": "sent/all.zip" });
+    let sql = operator_preview_sql(dir, "archive_create@1", &with)
+        .unwrap()
+        .unwrap();
+    assert!(sql.contains("'data/parts/a.csv', 5"), "{sql}");
+
+    let planted = tempfile::tempdir().unwrap();
+    std::fs::write(planted.path().join("a.csv"), "private").unwrap();
+    std::fs::remove_file(dir.join("data/parts")).unwrap();
+    std::os::unix::fs::symlink(planted.path(), dir.join("data/parts")).unwrap();
+    let refused = operator_preview_sql(dir, "archive_create@1", &with)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("outside the Protocol"), "{refused}");
+}
+
+#[test]
+fn hidden_files_an_archive_leaves_out_do_not_make_it_pack_again() {
+    let step = |name: &str, files: &str| {
+        format!(
+            "  - name: {name}\n    op: archive_create@1\n    with:\n      files: [{files}]\n      \
+             dest: sent/{name}.zip\n"
+        )
+    };
+    // `made` is matched by what an earlier step declares, `build` by nothing but its own
+    // pattern, and `named` names a hidden folder itself. `tally` is SQL that reads what
+    // `build` packs: hidden files count for it, so arc's own run logs make it run each time.
+    let dir = protocol(&format!(
+        "  - name: make\n    command: mkdir -p made && echo 1 > made/a.csv\n    \
+         produces: ['made/**']\n  - name: tally\n    sql: models/tally.sql\n    \
+         depends_on: ['build/**']\n{}{}{}",
+        step("build", "'build/**'"),
+        step("made", "'made/**'"),
+        step("named", "'build/.kept/*'"),
+    ));
+    let dir = dir.path();
+    std::fs::write(
+        dir.join("models/tally.sql"),
+        "CREATE OR REPLACE TABLE tally AS SELECT 1 AS n;\n",
+    )
+    .unwrap();
+    for file in ["build/a.csv", "build/.DS_Store", "build/.kept/k.csv"] {
+        let file = dir.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "1").unwrap();
+    }
+    let outcomes = || {
+        let out = arc_run(dir);
+        assert_eq!(step_outcome(&out, "tally"), "ran");
+        ["build", "made", "named"].map(|step| step_outcome(&out, step))
+    };
+    const CLEAN: &str = "skip: hash_clean";
+    assert_eq!(outcomes(), ["ran", "ran", "ran"]);
+    // Each run also writes its own log under `build/.arcform/runs/`.
+    assert!(dir.join("build/.arcform/runs").is_dir());
+    assert_eq!(outcomes(), [CLEAN; 3]);
+
+    std::fs::write(dir.join("build/.DS_Store"), "changed").unwrap();
+    std::fs::write(dir.join("made/.DS_Store"), "new").unwrap();
+    assert_eq!(outcomes(), [CLEAN; 3]);
+
+    std::fs::write(dir.join("build/.kept/k.csv"), "changed").unwrap();
+    assert_eq!(outcomes(), [CLEAN, CLEAN, "ran"]);
+
+    std::fs::write(dir.join("build/a.csv"), "changed").unwrap();
+    assert_eq!(outcomes(), ["ran", CLEAN, CLEAN]);
 }
 
 #[test]

@@ -11,7 +11,7 @@
 //! What is emitted, per run, under `<dir>/build/.arcform/runs/`:
 //!   - `<run_id>.json`  — the full contract (written once, at run end).
 //!   - `<run_id>.jsonl` — one line per step as it finishes, then a terminal
-//!     `run_complete` line. Append-only; a tailing reader takes the last complete
+//!     `run_complete` line, one a run, written after any run-log upload. Append-only; a tailing reader takes the last complete
 //!     line per step.
 //!
 //! The `contract_version` tag (`"b5/1"`) versions the JSON shape. A field the run
@@ -1016,9 +1016,12 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
     });
 
     let assets = build_assets(inp.manifest, inp.dir, inp.graph, conn.as_ref());
+    // The entries a block and its steps get in the run log come with the change that runs
+    // a block.
+    // top level: no run reaches here with a block, so each entry is a step that ran.
     let steps = inp
         .manifest
-        .steps
+        .top_level_steps()
         .iter()
         .map(|s| build_step(s, inp.dir, inp.graph, inp.manifest, inp.step_outcomes))
         .collect();
@@ -1244,10 +1247,10 @@ pub fn newest_contract_with_engine(runs_dir: &Path) -> Option<Contract> {
     })
 }
 
-/// Write the contract to `<runs_dir>/<run_id>.json` (pretty-printed) after scrubbing
-/// sensitive values held by `scrubber` from free-text and user-value fields only, leaving
-/// enum-typed fields, identifiers, paths, hashes, and object keys intact so the written
-/// record still deserialises as [`Contract`].
+/// Write the contract atomically to `<runs_dir>/<run_id>.json` (pretty-printed) after
+/// scrubbing sensitive values held by `scrubber` from free-text and user-value fields only,
+/// leaving enum-typed fields, identifiers, paths, hashes, and object keys intact so the
+/// written record still deserialises as [`Contract`].
 pub(crate) fn write_contract_scrubbed(
     runs_dir: &Path,
     run_id: &str,
@@ -1255,19 +1258,28 @@ pub(crate) fn write_contract_scrubbed(
     scrubber: &crate::secrets::SecretScrubber,
 ) -> std::io::Result<()> {
     let path = runs_dir.join(format!("{run_id}.json"));
-    let json = if scrubber.is_empty() {
-        serde_json::to_string_pretty(contract).map_err(std::io::Error::other)?
-    } else {
-        let mut scrubbed = contract.clone();
-        scrubber.scrub_contract(&mut scrubbed);
-        serde_json::to_string_pretty(&scrubbed).map_err(std::io::Error::other)?
-    };
-    debug_assert!(
-        serde_json::from_str::<Contract>(&json).is_ok(),
-        "written run contract must deserialise as Contract"
-    );
-    std::fs::write(path, json)
+    contract_json_scrubbed(contract, scrubber).and_then(|json| {
+        debug_assert!(
+            serde_json::from_str::<Contract>(&json).is_ok(),
+            "written run contract must deserialise as Contract"
+        );
+        crate::edit::write_atomic(&path, json.as_bytes()).map_err(std::io::Error::other)
+    })
 }
+
+/// The run contract as [`write_contract_scrubbed`] writes it.
+pub(crate) fn contract_json_scrubbed(
+    contract: &Contract,
+    scrubber: &crate::secrets::SecretScrubber,
+) -> std::io::Result<String> {
+    let mut scrubbed = contract.clone();
+    scrubber.scrub_contract(&mut scrubbed);
+    serde_json::to_string_pretty(&scrubbed).map_err(std::io::Error::other)
+}
+
+/// What [`build_assets`] calls the files a list's step writes while it measures them.
+/// They are recorded as kind `file`.
+const LIST_FILES: &str = "list files";
 
 /// Build the deduplicated asset list from the graph, measuring each asset where possible.
 ///
@@ -1286,7 +1298,7 @@ fn build_assets(
     let mut consumers: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut universe: BTreeSet<String> = BTreeSet::new();
 
-    for step in &manifest.steps {
+    for step in manifest.in_run_order() {
         let Some(sa) = graph.steps.get(&step.name) else {
             continue;
         };
@@ -1306,8 +1318,8 @@ fn build_assets(
     }
 
     let tilde_steps: BTreeSet<&str> = manifest
-        .steps
-        .iter()
+        .leaves()
+        .into_iter()
         .filter(|s| crate::runner::step_expands_tilde(s))
         .map(|s| s.name.as_str())
         .collect();
@@ -1353,6 +1365,15 @@ fn build_assets(
                 .unwrap_or_else(|| default_kind_for_declared_name(name));
             let kind = match asset_kind {
                 AssetKind::File | AssetKind::Directory | AssetKind::Remote => asset_kind.as_str(),
+                // The files a list's step writes, one for each item: files, named by the
+                // pattern over every item, with nothing to measure as one.
+                AssetKind::Pattern
+                    if produced_by
+                        .as_deref()
+                        .is_some_and(|step| manifest.in_a_list(step)) =>
+                {
+                    LIST_FILES
+                }
                 // A pattern is never one relation either, but nothing in this
                 // report distinguishes it from a table with no producer today —
                 // both are unmeasurable through the engine and land as "source".
@@ -1364,15 +1385,22 @@ fn build_assets(
                     }
                 }
             };
+            // The name on disk, from the step that writes the asset, or one that reads it.
+            let written = produced_by
+                .iter()
+                .chain(&consumed_by)
+                .find_map(|step_name| graph.steps.get(step_name))
+                .map_or(name.as_str(), |sa| sa.as_written(name));
             // Measure the asset net-new. Files and directories are measured on disk;
             // relational assets (table/source) are measured through the engine.
             let (path, bytes, row_count, content_hash) = match kind {
                 // A URL is not read from disk or the engine: no path, bytes or hash.
                 "remote" => (None, None, None, None),
+                LIST_FILES => (Some(name.clone()), None, None, None),
                 "file" => {
                     let (bytes, content_hash) = crate::runner::resolve_local_asset_path(
                         dir,
-                        name,
+                        written,
                         home.as_deref(),
                         expand_tilde,
                     )
@@ -1382,7 +1410,7 @@ fn build_assets(
                 "directory" => {
                     let (bytes, content_hash) = crate::runner::resolve_local_asset_path(
                         dir,
-                        name,
+                        written,
                         home.as_deref(),
                         expand_tilde,
                     )
@@ -1396,6 +1424,7 @@ fn build_assets(
                     (None, bytes, row_count, content_hash)
                 }
             };
+            let kind = if kind == LIST_FILES { "file" } else { kind };
             AssetEntry {
                 id: format!("{kind}:{name}"),
                 kind: kind.to_string(),
@@ -1642,7 +1671,12 @@ fn build_step(
     let ingress_meta = graph.steps.get(&step.name).and_then(|sa| {
         sa.produces
             .iter()
-            .find_map(|produced| crate::ingress_meta::read(&dir.join(produced)))
+            .find_map(|produced| crate::ingress_meta::read(&dir.join(sa.as_written(produced))))
+            // When the source was asked is for arc's own preconditions, not the record.
+            .map(|meta| FetchMeta {
+                asked_unix: None,
+                ..meta
+            })
     });
 
     StepEntry {
@@ -2043,6 +2077,36 @@ steps:
         assert_eq!(by_name["build/out"].kind, "directory");
     }
 
+    /// The graph names an asset in lower case, and the file on disk has the name the step
+    /// gives it. Only a disk that tells the two apart can show the difference.
+    #[test]
+    fn a_fetched_file_is_found_under_its_name_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: test\nsteps:\n  - name: get\n    op: http_fetch\n    with:\n      \
+             url: https://example.org/a\n      out: build/Prices.CSV\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let out = dir.path().join("build/Prices.CSV");
+        std::fs::create_dir(dir.path().join("build")).unwrap();
+        std::fs::write(&out, "a,b").unwrap();
+        let meta = FetchMeta {
+            url: "https://example.org/a".to_string(),
+            sha256: crate::state::content_hash(b"a,b"),
+            ..Default::default()
+        };
+        crate::ingress_meta::write(&out, &meta).unwrap();
+
+        let step = &manifest.top_level_steps()[0];
+        let entry = build_step(step, dir.path(), &graph, &manifest, &HashMap::new());
+        assert_eq!(entry.ingress_meta.map(|m| m.url), Some(meta.url));
+        let assets = build_assets(&manifest, dir.path(), &graph, None);
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].bytes, Some(3));
+        assert_eq!(assets[0].content_hash, Some(meta.sha256));
+    }
+
     /// `steps[i].packs` is additive under `b5/1`: written only for a step that ran with a
     /// pack, absent otherwise, and read back as empty from a record written without it.
     #[test]
@@ -2076,7 +2140,13 @@ steps:
         };
 
         let with = HashMap::from([("export".to_string(), outcome(vec![usage.clone()]))]);
-        let entry = build_step(&manifest.steps[0], dir.path(), &graph, &manifest, &with);
+        let entry = build_step(
+            &manifest.top_level_steps()[0],
+            dir.path(),
+            &graph,
+            &manifest,
+            &with,
+        );
         let json = serde_json::to_value(&entry).unwrap();
         assert_eq!(
             json["packs"],
@@ -2089,7 +2159,13 @@ steps:
         );
 
         let without = HashMap::from([("export".to_string(), outcome(Vec::new()))]);
-        let entry = build_step(&manifest.steps[0], dir.path(), &graph, &manifest, &without);
+        let entry = build_step(
+            &manifest.top_level_steps()[0],
+            dir.path(),
+            &graph,
+            &manifest,
+            &without,
+        );
         let mut json = serde_json::to_value(&entry).unwrap();
         assert!(json.get("packs").is_none(), "{json}");
 
@@ -2114,7 +2190,7 @@ steps:
             crate::introspect::test_reading::recorded,
             || {
                 build_step(
-                    &manifest.steps[0],
+                    &manifest.top_level_steps()[0],
                     dir.path(),
                     &graph,
                     &manifest,
@@ -2142,7 +2218,7 @@ steps:
             || {
                 let graph = AssetGraph::build(&manifest, dir.path());
                 build_step(
-                    &manifest.steps[0],
+                    &manifest.top_level_steps()[0],
                     dir.path(),
                     &graph,
                     &manifest,
@@ -2168,7 +2244,7 @@ steps:
         .unwrap();
         let graph = AssetGraph::build(&manifest, dir.path());
         let entry = build_step(
-            &manifest.steps[0],
+            &manifest.top_level_steps()[0],
             dir.path(),
             &graph,
             &manifest,
@@ -2198,7 +2274,7 @@ steps:
             || {
                 let graph = AssetGraph::build(&manifest, dir.path());
                 build_step(
-                    &manifest.steps[0],
+                    &manifest.top_level_steps()[0],
                     dir.path(),
                     &graph,
                     &manifest,
@@ -3331,6 +3407,7 @@ steps:
                         sha256: "c".repeat(64),
                         content_sha256: None,
                         fetched_unix: Some(1_700_000_000),
+                        asked_unix: None,
                     }),
                     report: None,
                     narrative: Narrative {
@@ -3491,7 +3568,7 @@ steps:
         let graph = AssetGraph::build(&manifest, dir.path());
         let entry = |i: usize| {
             build_step(
-                &manifest.steps[i],
+                &manifest.top_level_steps()[i],
                 dir.path(),
                 &graph,
                 &manifest,
@@ -3543,7 +3620,7 @@ steps:
                 .unwrap();
         let graph = AssetGraph::build(&manifest, dir.path());
         let entry = build_step(
-            &manifest.steps[0],
+            &manifest.top_level_steps()[0],
             dir.path(),
             &graph,
             &manifest,

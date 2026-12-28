@@ -635,7 +635,9 @@ mod tests {
     fn each_operation_declares_its_stage() {
         for op in crate::record::operations() {
             let expected = match op.long_name {
-                "read-file" | "read-delimited" | "read-columnar" | "list-files"
+                "read-file" | "read-delimited" | "read-columnar" | "read-elements"
+                | "read-yaml" | "read-log" | "read-ods" | "read-google-sheet" | "read-xml"
+                | "read-html-table" | "read-table" | "query-in-database" | "list-files"
                 | "generate-rows" => Stage::Connect,
                 "write-file" | "write-delimited" | "write-json" | "write-columnar"
                 | "write-xlsx" | "write-xml" | "write-html-table" | "write-feed" | "write-map" => {
@@ -660,7 +662,27 @@ mod tests {
                 | "fit-regression"
                 | "classify-neighbours"
                 | "resample-series"
-                | "tokenise-text" => Stage::Model,
+                | "tokenise-text"
+                | "train-linear-model"
+                | "apply-model"
+                | "cluster-rows"
+                | "test-means"
+                | "test-groups"
+                | "test-counts"
+                | "embed-text"
+                | "train-text-classifier"
+                | "classify-text"
+                | "search-text"
+                | "make-geometry"
+                | "measure-geometry"
+                | "buffer-geometry"
+                | "transform-geometry"
+                | "overlay-geometry"
+                | "test-geometry-relation"
+                | "geocode-address"
+                | "grid-cell"
+                | "route-network"
+                | "join-spatial" => Stage::Model,
                 _ => Stage::Shape,
             };
             assert_eq!(stage(op.long_name), Some(expected), "{}", op.long_name);
@@ -735,6 +757,9 @@ mod tests {
             ("column", "hide-column", 2, Matched::LongName),
             ("filter", "filter-rows", 2, Matched::Title),
             ("missing val", "fill-nulls", 2, Matched::Title),
+            ("forecast", "statsforecast", 2, Matched::Title),
+            ("recommend", "surprise", 2, Matched::Title),
+            ("hidden states", "hmmlearn", 2, Matched::Title),
             ("keep only", "filter-rows", 3, alias("Keep Only")),
             ("kee", "filter-rows", 4, alias("Keep")),
             ("keep on", "filter-rows", 4, alias("Keep Only")),
@@ -967,9 +992,16 @@ mod tests {
         let expected_operators = [
             ("http_fetch", Stage::Connect),
             ("opendal_fetch", Stage::Connect),
+            ("opendal_list", Stage::Connect),
+            ("opendal_put", Stage::Publish),
             ("dlt", Stage::Connect),
             ("archive_extract", Stage::Connect),
+            ("statistics_read", Stage::Connect),
+            ("pdf_read", Stage::Connect),
+            ("evtx_read", Stage::Connect),
             ("uv", Stage::Shape),
+            ("bun", Stage::Shape),
+            ("uvr", Stage::Shape),
             ("finetype_validate", Stage::Shape),
             ("frictionless_validate", Stage::Shape),
             ("run_protocol", Stage::Shape),
@@ -980,15 +1012,29 @@ mod tests {
             ("reconcile", Stage::Model),
             ("splink", Stage::Model),
             ("ydf", Stage::Model),
+            ("ydf_apply", Stage::Model),
+            ("sklearn_linear", Stage::Model),
+            ("model_store", Stage::Model),
+            ("statsforecast", Stage::Model),
+            ("surprise", Stage::Model),
+            ("hmmlearn", Stage::Model),
             ("umap_project", Stage::Model),
-            ("text_embed", Stage::Model),
+            ("image_embed", Stage::Model),
+            ("analyse_text", Stage::Model),
+            ("find_topics", Stage::Model),
             ("parquet_export", Stage::Publish),
             ("ducklake_publish", Stage::Publish),
             ("datapackage_describe", Stage::Publish),
+            ("describe_write", Stage::Publish),
             ("archive_create", Stage::Publish),
             ("stata_write", Stage::Publish),
             ("google_sheets_write", Stage::Publish),
         ];
+        assert_eq!(
+            expected_operators.len(),
+            crate::operator::explorer_facing_names().len(),
+            "update expected_operators when adding an explorer-facing operator"
+        );
         for (name, expected_stage) in expected_operators {
             let entry = of(name).unwrap_or_else(|| panic!("{name} missing from operations.json"));
             assert_eq!(entry.kind, OperationKind::Operator);
@@ -1033,16 +1079,22 @@ mod tests {
             "SQL",
             "SQLMesh",
             "Splink",
+            "Surprise",
             "VisiData",
             "WHATWG",
             "YDF",
+            "bun",
             "curl",
             "dbt",
             "dlt",
+            "hmmlearn",
             "mlpack",
+            "scikit-learn",
+            "statsforecast",
             "subtoken",
             "umap-learn",
             "uv",
+            "uvr",
         ];
         for words in operations() {
             assert!(

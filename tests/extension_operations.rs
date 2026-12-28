@@ -1,11 +1,12 @@
-//! End-to-end integration tests for the four extension-backed catalogue
-//! operations:
+//! End-to-end integration tests for the extension-backed catalogue operations:
 //!
 //!   1. `read-columnar` (Parquet, Avro, ORC, Arrow IPC, Delta Lake, Iceberg)
-//!   2. `parse-xml` (extract, extract_all, extract_elements, attributes,
+//!   2. `read-elements` over HTML and XML files, and `parse-xml` (extract, extract_all, extract_elements, attributes,
 //!      to_json, validate via `webbed`)
 //!   3. `tokenise-text` (tokens, stem, ngrams, tfidf via core SQL and `fts`)
-//!   4. `parse-address` (United States addresses via `us_address_standardizer`)
+//!   4. `embed-text`, `train-text-classifier` and `classify-text` (`subtoken`)
+//!   5. `search-text` (`fts`)
+//!   6. `parse-address` (United States addresses via `us_address_standardizer`)
 //!
 //! Offline tests run unconditionally in `cargo test --workspace` with zero
 //! network access: they verify `arc operation record`, `arcform.yaml`
@@ -203,7 +204,7 @@ impl Protocol {
     fn step_sql(&self, name: &str) -> String {
         let manifest = self.manifest();
         let step = manifest
-            .steps
+            .top_level_steps()
             .iter()
             .find(|s| s.name == name)
             .unwrap_or_else(|| panic!("no step named `{name}`"));
@@ -213,7 +214,7 @@ impl Protocol {
     fn step_extensions(&self, name: &str) -> Vec<String> {
         let manifest = self.manifest();
         let step = manifest
-            .steps
+            .top_level_steps()
             .iter()
             .find(|s| s.name == name)
             .unwrap_or_else(|| panic!("no step named `{name}`"));
@@ -272,6 +273,8 @@ fn ensure_live_extensions() {
                 "orc",
                 "--ext",
                 "nanoarrow",
+                "--ext",
+                "subtoken",
                 "--ext",
                 "webbed",
                 "--ext",
@@ -2289,6 +2292,118 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
     }
 }
 
+/// `read-elements` over a page a browser would mend, over namespaced XML whose declaration
+/// names an encoding, and over a file that is not XML, which must fail.
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+fn live_read_elements_reads_pages_and_documents_in_order() {
+    let p = Protocol::live();
+    p.write_file(
+        "page.html",
+        "<table><tr><th>Beer<tr class=r><td>Ale &amp; co<td><a href='/ale'>3</a>\
+         <tr class=r><td>Stout<td></table><p>unclosed"
+            .as_bytes(),
+    );
+    // More than nine rows, so an order kept as text would show.
+    let items: String = (1..=11)
+        .map(|n| format!("<item id=\"{n}\"><name>caf\u{e9} {n}</name></item>"))
+        .collect();
+    p.write_file(
+        "docs/a.xml",
+        format!("\u{feff}<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n<list xmlns=\"urn:x\">{items}</list>").as_bytes(),
+    );
+    p.write_file(
+        "docs/b.xml",
+        "<list xmlns=\"urn:x\"><item id=\"12\"/></list>".as_bytes(),
+    );
+    // The text is not what these declarations say it is, in ways a parser would refuse.
+    for (id, encoding) in [(13, "US-ASCII"), (14, "UTF-16")] {
+        p.write_file(
+            &format!("docs/c{id}.xml"),
+            format!("<?xml version=\"1.0\" encoding=\"{encoding}\"?>\n<list xmlns=\"urn:x\"><item id=\"{id}\"><name>caf\u{e9} {id}</name></item></list>").as_bytes(),
+        );
+    }
+    p.write_file("bad.xml", b"<list><item>");
+    let record = |name: &str, args: &[&str]| {
+        let mut all = vec!["operation", "record", "read-elements", "--name", name];
+        for arg in args {
+            all.extend(["--arg", arg]);
+        }
+        p.ok(&all);
+    };
+    record(
+        "beers",
+        &[
+            "path=page.html",
+            "format=html",
+            "rows=//tr[@class=\"r\"]",
+            r#"fields=[{"name":"it's","path":"td[1]"},{"name":"link","path":"td[2]/a/@href"},{"name":"price","path":"td[2]","type":"INTEGER"}]"#,
+        ],
+    );
+    record(
+        "items",
+        &[
+            "path=docs/*.xml",
+            "format=xml",
+            "rows=//x:item",
+            r#"fields=[{"name":"id","path":"@id","type":"INTEGER"},{"name":"name","path":"x:name"}]"#,
+            r#"namespaces=[{"prefix":"x","uri":"urn:x"}]"#,
+        ],
+    );
+    p.ok(&["run"]);
+
+    let db = p.db();
+    let beers: Vec<(String, Option<String>, Option<i32>)> = db
+        .prepare("SELECT * FROM beers")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        beers,
+        [
+            ("Ale & co".to_string(), Some("/ale".to_string()), Some(3)),
+            ("Stout".to_string(), None, None),
+        ]
+    );
+    let items: Vec<(i32, Option<String>)> = db
+        .prepare("SELECT * FROM items")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut expected: Vec<(i32, Option<String>)> = (1..=11)
+        .map(|n| (n, Some(format!("caf\u{e9} {n}"))))
+        .collect();
+    expected.push((12, None));
+    expected.extend([13, 14].map(|n| (n, Some(format!("caf\u{e9} {n}")))));
+    assert_eq!(items, expected);
+    drop(db);
+
+    record(
+        "broken",
+        &[
+            "path=bad.xml",
+            "format=xml",
+            "rows=//item",
+            r#"fields=[{"name":"a","path":"."}]"#,
+        ],
+    );
+    for bad in [
+        "<list><item>",
+        "<?xml versoin=\"1.0\" encoding=\"UTF-8\"?><list><item>a</item></list>",
+    ] {
+        p.write_file("bad.xml", bad.as_bytes());
+        let out = p.arc(&["run"]);
+        assert!(!out.status.success(), "{bad}");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("is not well-formed XML"), "{said}");
+    }
+}
+
 #[test]
 #[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
 fn live_parse_xml_all_six_modes_namespaces_nulls_and_clash_rollback() {
@@ -2901,6 +3016,414 @@ SELECT * FROM (VALUES
     clash.assert_column_clash_rollback("stem_clash_out", "stemmed");
 }
 
+/// Texts whose subject is plain, with the two a model cannot place: no text, and
+/// text holding no word.
+const HEADLINES: &str = "\
+CREATE OR REPLACE TABLE headlines AS
+SELECT * FROM (VALUES
+    (1, 'The goalkeeper saved a penalty in extra time'),
+    (2, 'The bank raised its mortgage rates again'),
+    (3, ''),
+    (4, NULL::VARCHAR),
+    (5, 'The striker scored twice before half time'),
+    (6, 'Shares fell as investors sold their stocks')
+) AS t(id, body);
+CREATE OR REPLACE TABLE labelled AS
+SELECT * FROM (VALUES
+    ('The match ended two goals to one', 10),
+    ('The team won the football league', 10),
+    ('The market closed lower on interest rates', 20),
+    ('Investors bought shares in the bank', 20),
+    ('A text nobody labelled', NULL::INTEGER),
+    ('', 20),
+    (NULL::VARCHAR, 10)
+) AS t(example, topic);
+";
+
+impl Protocol {
+    fn rows(&self, sql: &str) -> Vec<String> {
+        let db = self.db();
+        let mut statement = db.prepare(sql).unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn record(&self, operation: &str, on: &str, name: &str, rest: &[&str]) {
+        let mut args = vec!["operation", "record", operation, "--on", on, "--name", name];
+        args.extend(rest);
+        self.ok(&args);
+    }
+}
+
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+fn live_embed_text_places_texts_by_meaning_and_keeps_every_row() {
+    let p = Protocol::live();
+    p.add_sql_step("seed", "models/00_seed.sql", HEADLINES);
+    p.record(
+        "embed-text",
+        "headlines",
+        "vectors",
+        &["--arg", "column=body", "--arg", "model_column=made_by"],
+    );
+    p.ok(&["run"]);
+
+    assert_eq!(p.columns("vectors"), ["id", "body", "embedding", "made_by"]);
+    assert_eq!(
+        p.rows(
+            "SELECT concat_ws('|', id, coalesce(len(embedding)::VARCHAR, 'null'), \
+             coalesce((list_dot_product(embedding, embedding) > 0)::VARCHAR, 'null')) \
+             FROM vectors ORDER BY id"
+        ),
+        [
+            "1|256|true",
+            "2|256|true",
+            "3|256|false",
+            "4|null|null",
+            "5|256|true",
+            "6|256|true",
+        ]
+    );
+    assert_eq!(
+        p.rows(
+            "SELECT DISTINCT concat_ws('|', typeof(embedding), length(made_by)) \
+             FROM vectors WHERE embedding IS NOT NULL"
+        ),
+        ["FLOAT[]|64"]
+    );
+    // Each text's nearest other text is the one on its own subject.
+    assert_eq!(
+        p.rows(
+            "SELECT a.id || '>' || arg_max(b.id, list_cosine_similarity(a.embedding, b.embedding)) \
+             FROM vectors a JOIN vectors b ON a.id <> b.id \
+             WHERE a.id IN (1, 2, 5, 6) AND b.id IN (1, 2, 5, 6) GROUP BY a.id ORDER BY a.id"
+        ),
+        ["1>5", "2>6", "5>1", "6>2"]
+    );
+    p.assert_rerun_skips_all(&["seed", "vectors"]);
+}
+
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+fn live_classify_text_learns_from_labels_and_from_typed_categories() {
+    let p = Protocol::live();
+    p.add_sql_step("seed", "models/00_seed.sql", HEADLINES);
+    p.record(
+        "train-text-classifier",
+        "labelled",
+        "topics",
+        &["--arg", "column=example", "--arg", "label_column=topic"],
+    );
+    p.record(
+        "classify-text",
+        "headlines",
+        "by_model",
+        &["--read", "model=topics", "--arg", "column=body"],
+    );
+    p.record(
+        "classify-text",
+        "headlines",
+        "by_name",
+        &[
+            "--arg",
+            "column=body",
+            "--arg",
+            "categories=football,finance",
+            "--arg",
+            "into=subject",
+            "--arg",
+            "score_column=closeness",
+        ],
+    );
+    p.ok(&["run"]);
+
+    assert_eq!(
+        p.rows(
+            "SELECT concat_ws('|', label, examples, len(centroid), length(model_id)) \
+             FROM topics ORDER BY label"
+        ),
+        ["10|2|256|64", "20|2|256|64"]
+    );
+    // A label keeps the type it was given.
+    assert_eq!(
+        p.rows("SELECT DISTINCT typeof(category) FROM by_model"),
+        ["INTEGER"]
+    );
+    assert_eq!(p.columns("by_model"), ["id", "body", "category", "score"]);
+    assert_eq!(
+        p.rows(
+            "SELECT concat_ws('|', id, coalesce(category::VARCHAR, 'null'), \
+             coalesce((score BETWEEN 0 AND 1)::VARCHAR, 'null')) FROM by_model"
+        ),
+        [
+            "1|10|true",
+            "2|20|true",
+            "3|null|null",
+            "4|null|null",
+            "5|10|true",
+            "6|20|true",
+        ]
+    );
+    assert_eq!(p.columns("by_name"), ["id", "body", "subject", "closeness"]);
+    assert_eq!(
+        p.rows("SELECT id || '|' || coalesce(subject, 'null') FROM by_name"),
+        [
+            "1|football",
+            "2|finance",
+            "3|null",
+            "4|null",
+            "5|football",
+            "6|finance",
+        ]
+    );
+    p.assert_rerun_skips_all(&["seed", "topics", "by_model", "by_name"]);
+}
+
+/// A model with nothing in it, one another embedding model made, and a category
+/// no vector stands for each stop the step, and leave no table behind, whether or
+/// not there is a text to classify.
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+fn live_classify_text_refuses_a_model_it_cannot_compare_with() {
+    for (model, categories, said) in [
+        (
+            Some("SELECT 1 AS label, [1.0::FLOAT] AS centroid, 'x' AS model_id WHERE false"),
+            "",
+            "the model table topics holds no label",
+        ),
+        (
+            Some("SELECT 1 AS label, [1.0::FLOAT] AS centroid, 'x' AS model_id"),
+            "",
+            "was trained with another version of the embedding model",
+        ),
+        (
+            None,
+            "categories=football,🦜",
+            "knows no word of the category 🦜",
+        ),
+    ] {
+        for texts in ["", "DELETE FROM headlines;\n"] {
+            let p = Protocol::live();
+            p.add_sql_step("seed", "models/00_seed.sql", &format!("{HEADLINES}{texts}"));
+            if let Some(model) = model {
+                p.add_sql_step(
+                    "topics",
+                    "models/01_topics.sql",
+                    &format!("CREATE OR REPLACE TABLE topics AS {model};\n"),
+                );
+                p.record(
+                    "classify-text",
+                    "headlines",
+                    "tagged",
+                    &["--read", "model=topics", "--arg", "column=body"],
+                );
+            } else {
+                p.record(
+                    "classify-text",
+                    "headlines",
+                    "tagged",
+                    &["--arg", "column=body", "--arg", categories],
+                );
+            }
+            let error = p.refuse(&["run"]);
+            assert!(error.contains(said), "expected {said:?}:\n{error}");
+            assert!(p.columns("tagged").is_empty(), "{said}: a table was left");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+fn live_text_operations_refuse_a_table_holding_a_column_they_use_themselves() {
+    for (operation, args, column) in [
+        ("embed-text", vec!["column=body"], "__arc_vector"),
+        (
+            "classify-text",
+            vec!["column=body", "categories=sport,money"],
+            "__arc_rn",
+        ),
+        (
+            "search-text",
+            vec!["columns=body", "query=goal"],
+            "__arc_id",
+        ),
+        (
+            "search-text",
+            vec!["columns=body", "query=goal"],
+            "__arc_score",
+        ),
+    ] {
+        let args: Vec<&str> = args.into_iter().flat_map(|arg| ["--arg", arg]).collect();
+        for (held, clashes) in [("note", false), (column, true)] {
+            let p = Protocol::live();
+            p.add_sql_step(
+                "seed",
+                "models/00_seed.sql",
+                &format!(
+                    "CREATE OR REPLACE TABLE docs AS SELECT 'A late goal' AS body, 'kept' AS {held};\n"
+                ),
+            );
+            p.record(operation, "docs", "out", &args);
+            let run = p.arc(&["run"]);
+            let said = String::from_utf8_lossy(&[run.stdout, run.stderr].concat()).into_owned();
+            assert_eq!(
+                run.status.success(),
+                !clashes,
+                "{operation} on {held}: {said}"
+            );
+            if clashes {
+                assert!(said.contains(&format!("called {column},")), "{said}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
+fn live_search_text_ranks_matches_and_leaves_no_index() {
+    let p = Protocol::live();
+    p.add_sql_step(
+        "seed",
+        "models/00_seed.sql",
+        "\
+CREATE OR REPLACE TABLE notes AS
+SELECT * FROM (VALUES
+    ('a', 'Penalties decided the final', 'Cup report', 1),
+    ('b', 'The final was dull', NULL, 2),
+    ('a', 'One penalty, then another penalty', 'penalty', 3),
+    (NULL, 'Flight 370 left 東京 late', 'Travel', 4),
+    ('e', NULL, NULL, 5)
+) AS t(code, body, \"the title\", n);
+",
+    );
+    p.record(
+        "search-text",
+        "notes",
+        "any-word",
+        &[
+            "--arg",
+            "columns=body,the title",
+            "--arg",
+            "query=penalty final",
+        ],
+    );
+    p.record(
+        "search-text",
+        "notes",
+        "every_word",
+        &[
+            "--arg",
+            "columns=body",
+            "--arg",
+            "query=penalty final",
+            "--arg",
+            "match_all=true",
+            "--arg",
+            "score_column=rank",
+        ],
+    );
+    p.record(
+        "search-text",
+        "notes",
+        "as_written",
+        &[
+            "--arg",
+            "columns=body",
+            "--arg",
+            "query=penalties the",
+            "--arg",
+            "stemmer=none",
+            "--arg",
+            "stop_words=none",
+        ],
+    );
+    p.record(
+        "search-text",
+        "notes",
+        "numbers",
+        &["--arg", "columns=body", "--arg", "query=370"],
+    );
+    p.record(
+        "search-text",
+        "notes",
+        "other_script",
+        &["--arg", "columns=body", "--arg", "query=東京"],
+    );
+    p.record(
+        "search-text",
+        "notes",
+        "best",
+        &[
+            "--arg",
+            "columns=body,the title",
+            "--arg",
+            "query=penalty final",
+            "--arg",
+            "limit=1",
+        ],
+    );
+    // The table each search indexes is its own scratch: no asset, and no output of the run.
+    let reading: Value =
+        serde_json::from_str(&p.ok(&["protocol", "read", "--json"])).expect("protocol read json");
+    assert!(
+        reading.to_string().contains("any-word") && !reading.to_string().contains("table:__arc"),
+        "{reading}"
+    );
+    let assets = reading["assets"].as_array().expect("assets");
+    assert!(
+        assets
+            .iter()
+            .all(|a| !a["name"].as_str().unwrap_or_default().starts_with("__arc")),
+        "{reading}"
+    );
+    let ran = p.ok(&["run"]);
+    assert!(!ran.contains("__arc_search"), "{ran}");
+    for contract in p.run_contract_paths() {
+        let contract = fs::read_to_string(contract).unwrap();
+        assert!(!contract.contains("table:__arc_search"), "{contract}");
+    }
+
+    assert_eq!(
+        p.columns("any-word"),
+        ["code", "body", "the title", "n", "score"]
+    );
+    let found = |table: &str| p.rows(&format!("SELECT n::VARCHAR FROM \"{table}\""));
+    // Two rows share the code `a` and one has none, and each is still found once.
+    let mut any = found("any-word");
+    assert_eq!(found("best"), any[..1]);
+    any.sort();
+    assert_eq!(any, ["1", "2", "3"]);
+    assert_eq!(
+        p.rows("SELECT (list(score) = list_reverse_sort(list(score)))::VARCHAR FROM \"any-word\""),
+        ["true"],
+        "the matches are not best first"
+    );
+    assert_eq!(found("every_word"), ["1"]);
+    let mut as_written = found("as_written");
+    as_written.sort();
+    assert_eq!(as_written, ["1", "2"]);
+    assert_eq!(found("numbers"), ["4"]);
+    assert_eq!(found("other_script"), ["4"]);
+
+    assert_eq!(
+        p.rows("SELECT schema_name FROM duckdb_schemas() WHERE schema_name LIKE 'fts%'"),
+        Vec::<String>::new(),
+        "a search left its index in the database"
+    );
+    p.assert_rerun_skips_all(&[
+        "seed",
+        "any-word",
+        "every_word",
+        "as_written",
+        "numbers",
+        "other_script",
+        "best",
+    ]);
+}
+
 #[test]
 #[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]
 fn live_parse_address_splits_us_addresses_and_survives_nulls() {
@@ -2964,5 +3487,31 @@ SELECT * FROM (VALUES
             "",
             "",
         ]
+    );
+
+    // The table's own column would be read as the parsed address.
+    let clash = Protocol::live();
+    clash.add_sql_step(
+        "seed",
+        "models/00_seed.sql",
+        "CREATE OR REPLACE TABLE offices AS SELECT '1 Main St, Austin, TX' AS addr, 'kept' AS __arc_address;\n",
+    );
+    clash.ok(&[
+        "operation",
+        "record",
+        "parse-address",
+        "--on",
+        "offices",
+        "--name",
+        "out",
+        "--arg",
+        "column=addr",
+    ]);
+    let run = clash.arc(&["run"]);
+    let said = String::from_utf8_lossy(&[run.stdout, run.stderr].concat()).into_owned();
+    assert!(!run.status.success(), "{said}");
+    assert!(
+        said.contains("the table offices already has a column called __arc_address,"),
+        "{said}"
     );
 }

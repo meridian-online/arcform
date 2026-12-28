@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use super::sql_lit;
+use super::finetype_validate::sql_lit;
 
 /// The bound a rule gives on one step's `with:` block, as worked out from the files on
 /// disk.

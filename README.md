@@ -2,6 +2,8 @@
 
 > Local-first data analysis in one binary, for people and their agents.
 
+On the `main` branch, this README can describe changes that are not in a release yet: the `[Unreleased]` section of [CHANGELOG.md](https://github.com/meridian-online/arcform/blob/main/CHANGELOG.md) lists them. For a released version, read the README at its tag, linked from the [releases page](https://github.com/meridian-online/arcform/releases).
+
 Arcform's command, `arc`, is for anyone working with data, whether it is new or already in place, and whether the job is a quick look or the upkeep of a larger data asset. Batteries are included: one binary fetches data, models it in SQL on DuckDB, runs advanced analytics through its operators, exports the results, and keeps a local history of every change. The work is kept as a Protocol, a folder holding `arcform.yaml` and its SQL, which `arc run` runs again from the top. That makes arc a good framework for agentic data analysis: an agent that explores data through arc leaves behind a versioned Protocol anyone can re-run, not a scratchpad.
 
 ## Install
@@ -22,13 +24,14 @@ From a checkout of this repository, with `make` and C and C++ compilers installe
 cargo build --release --locked --features mcp,bundled-duckdb,opendal,libpostal
 ```
 
-The `mcp`, `opendal` and `libpostal` features (which add `arc mcp`, `opendal_fetch`, `arc storage ls`, and `parse_international_address`) are off by default, and `bundled-duckdb` compiles DuckDB into `arc` so the build needs no DuckDB library. To run `parse_international_address` in an arc installed with `cargo install`, add `libpostal` to the features; it needs `make` and a C compiler, and with GCC 14 or later `CFLAGS=-Wno-incompatible-pointer-types` in the environment.
+The `mcp`, `opendal` and `libpostal` features (which add `arc mcp`, the `opendal_fetch`, `opendal_list` and `opendal_put` operators, `arc storage ls`, and `parse_international_address`) are off by default, and `bundled-duckdb` compiles DuckDB into `arc` so the build needs no DuckDB library. From the first release after v0.3.0, to run `parse_international_address` in an arc installed with `cargo install`, add `libpostal` to the features; it needs `make` and a C compiler, and with GCC 14 or later `CFLAGS=-Wno-incompatible-pointer-types` in the environment.
 
 What arc needs beside it:
 
 - the `duckdb` command on `PATH`, which runs a Protocol's SQL steps (v2.0.1 recommended; arc accepts `>=2.0, <3`). It must be DuckDB's release build, or another build that includes DuckDB's autocomplete extension: arc reads each SQL step's tokens from that extension's `sql_tokenize` to check what the step installs, and refuses to run SQL steps on a `duckdb` built without it, such as Homebrew's 2.0.0 at the time of writing. The refusal names the fix: install the release build with `curl https://install.duckdb.org | DUCKDB_VERSION=2.0.1 sh`, then put `~/.duckdb/cli/2.0.1` first on `PATH` or set `ARC_DUCKDB_BIN=~/.duckdb/cli/2.0.1/duckdb`;
 - [`finetype`](https://github.com/meridian-online/finetype) 0.6.54 or later, for the five FineType tools `arc mcp` serves and the operators that use it (a `datapackage_describe` step with `nominations:` needs 0.6.60 or later);
-- [`uv`](https://docs.astral.sh/uv/), for the Python operators.
+- [`uv`](https://docs.astral.sh/uv/), for the Python operators;
+- [Bun](https://bun.com) 1.3.3 or later, for a JavaScript or TypeScript step, and [`uvr`](https://github.com/nbafrank/uvr) 0.4.8 or later, for an R step.
 
 Both builds carry DuckDB v2.0.1 inside `arc`, with its parquet, json and ICU extensions.
 
@@ -36,7 +39,8 @@ Both builds carry DuckDB v2.0.1 inside `arc`, with its parquet, json and ICU ext
 
 - **Ingress:** DuckDB's `read_*` functions, plus operators that fetch over HTTP, discover links on a page and unpack archives.
 - **Modelling:** SQL steps run on DuckDB, and arc reads each query for the tables it loads and makes, so it knows how the steps connect and which ones a change makes stale.
-- **Advanced analytics:** operators for text embeddings, UMAP projection and entity resolution with [Splink](operators/splink/README.md), and any Python script of your own, run through `uv`.
+- **Text:** SQL steps that turn text into vectors, classify it and search it, plus operators for [sentiment and language detection](operators/analyse_text/README.md) and [topic modelling](operators/find_topics/README.md), on this machine.
+- **Advanced analytics:** operators for image embeddings, UMAP projection, entity resolution with [Splink](operators/splink/README.md), [forecasting](operators/statsforecast/README.md), [recommendations](operators/surprise/README.md) and [hidden Markov models](operators/hmmlearn/README.md), and any Python, JavaScript, TypeScript or R script of your own, pinned with its packages.
 - **Egress:** DuckDB's `COPY`, plus operators that export Parquet and publish to DuckLake.
 - **Data description:** semantic types and validation through FineType, and Frictionless Data Package descriptors.
 - **Local history:** every change arc makes to `arcform.yaml` is a version `arc history` can list and restore, with a log in the folder that travels with it through git, and a tool that writes files beside it, such as chart specs, can keep their history there too.
@@ -96,7 +100,7 @@ An explorer working through an agent needs three things: arc with its MCP server
 
 ### Plugins
 
-This repository is a plugin for each of these agents. Each one installs the six [agent skills](#agent-skills) and starts `arc mcp` from `PATH`; arc itself is not part of the plugin, so install it first. A plugin route installs the skills of a released arc from a release tag: the one you name for Gemini CLI and Cursor (`v` and the version `arc --version` prints), and the newest release's for Claude Code and Codex. These routes work from the first release that carries the plugin manifests; until then, use `arc skills install`.
+This repository is a plugin for each of these agents. Each one installs the six [agent skills](#agent-skills) and starts `arc mcp` from `PATH`; arc itself is not part of the plugin, so install it first. A plugin route installs the skills of a released arc from a release tag: the one you name for Gemini CLI and Cursor (`v` and the version `arc --version` prints), and the newest release's for Claude Code and Codex. These routes work from v0.3.0.
 
 | Agent | Install |
 | --- | --- |
@@ -148,7 +152,9 @@ Through these tools an agent can start a Protocol, look at its tables, query the
 | --- | --- |
 | `protocol_create` | Make a new Protocol, as `arc create-protocol` does. |
 | `protocol_read` | Read a Protocol without running it: each step's kind, statements and asset dependencies, plus the pipeline's assets and warnings. |
+| `protocol_spec` | Read a Protocol's `arcform.yaml` and, when asked, its SQL models. |
 | `protocol_run` | Run a Protocol and return its run log: each step's outcome, the assets and the engine. |
+| `run_checks` | Read a run's checks, their risks and sample rows, and its measures. |
 | `table_describe` | A table's row count, columns, types, null counts and five sample rows, read-only. |
 | `sql_query` | Run SELECT statements against a Protocol's database, read-only, and return the rows. |
 | `sql_recognise` | Say what arc reads a SQL statement as: an operation it holds, or none. |
@@ -157,9 +163,13 @@ Through these tools an agent can start a Protocol, look at its tables, query the
 | `operation_describe` | List the SQL operations arc holds, or describe what one takes. |
 | `operation_search` | Find the SQL operations and explorer-facing operators a word names, such as `keep only`, `fill_null` or `write_parquet`, best first, with each hit's `kind` (`operation` for `operation_record`, `operator` for `operator_record`) and how it matched. |
 | `operation_record` | Record an operation, such as `filter-rows`, as a new step. Runs nothing. |
+| `operation_read` | Say what operation a recorded step holds, and its arguments. |
+| `operation_update` | Change a recorded operation step's arguments in place. Runs nothing. |
 | `operator_describe` | List the operator catalogue, or give an operator's `with:` JSON Schema. |
 | `step_describe` | Describe one operator step: the operator's description, each role's path or columns, each value as set and in force, and any bound worked out on the input it reads. Runs nothing. |
 | `operator_record` | Record an operator as a new step, its `with:` checked against the operator's schema. Runs nothing. |
+| `operator_check` | Check an operator's `with:` and report what it would read and make, without recording it. |
+| `operator_update` | Change a recorded operator step's `with:` in place. Runs nothing. |
 | `protocol_edit` | Make one edit to a Protocol's `arcform.yaml`, as `arc edit-protocol` does. The previous text stays in history. |
 | `history_list` | List the recorded versions of `arcform.yaml`, or of one file beside it. |
 | `history_show` | Read the recorded contents of one version of `arcform.yaml`, or of one file beside it. |
@@ -180,7 +190,7 @@ Through these tools an agent can start a Protocol, look at its tables, query the
 
 ### Agent skills
 
-[`skills/`](skills/) holds six agent skills that teach an agent the workflow through these tools: `using-arcform`, the entry point, then `scoping-an-analysis`, `profiling-and-typing-data`, `building-and-checking-a-protocol` and `presenting-findings`, one for each stage from agreeing the question to handing over the answer, and `dashboard-from-data`, which turns a dataset into a linked dashboard when the user asks to see what is in it. Each shows every step both as an `arc` command and as the matching tool, and `cargo test --features mcp --test skills` checks what they name and runs their examples against this binary. FineType's five tools (`infer`, `profile`, `taxonomy`, `validate`, `generate`) are taught in [`skills/profiling-and-typing-data/`](skills/profiling-and-typing-data/), whose [`references/what-finetype-teaches.md`](skills/profiling-and-typing-data/references/what-finetype-teaches.md) routes everything FineType's own agent skills teach through arc, so an agent working through arc does not need FineType's skills.
+[`skills/`](skills/) holds six agent skills that teach an agent the workflow through these tools: `using-arcform`, the entry point, then `scoping-an-analysis`, `profiling-and-typing-data`, `building-and-checking-a-protocol` and `presenting-findings`, one for each stage from agreeing the question to handing over the answer, and `dashboard-from-data`, which turns a dataset into a linked dashboard when the user asks to see what is in it. Each shows every step both as an `arc` command and as the matching tool, and `cargo test --features mcp --test cli skills::` checks what they name and runs their examples against this binary. FineType's five tools (`infer`, `profile`, `taxonomy`, `validate`, `generate`) are taught in [`skills/profiling-and-typing-data/`](skills/profiling-and-typing-data/), whose [`references/what-finetype-teaches.md`](skills/profiling-and-typing-data/references/what-finetype-teaches.md) routes everything FineType's own agent skills teach through arc, so an agent working through arc does not need FineType's skills.
 
 Each release tag also publishes the skills to the public `meridian-online/data-analysis-skills` repository, so `npx skills add meridian-online/data-analysis-skills` installs the newest release's skills without arc; they match your arc only when it is the newest release.
 
@@ -216,7 +226,7 @@ Arcform runs your steps on your machine, as you. There is no sandbox and no cont
 | `command:` on a precondition, and a `tool:` precondition's `version:` | `arc shell -c <command>`, evaluated while Arcform works out what is stale — so it runs even when the step it guards is then skipped |
 | `command:` on a hook (`on_init`, `on_success`, `on_failure`, `on_exit`) | `arc shell -c <command>`, the same path as a step |
 | `sql:` on a step or hook | passed to the DuckDB CLI arc was told to run or found on `PATH` (see [Engine](#engine)), which reads and writes whatever the SQL directs |
-| `op:` on a step | a catalog operator: in this process — which may itself spawn a tool (`datapackage_describe` runs `finetype`) — or `uv run --script` on a script embedded in the `arc` binary, which may spawn tools of its own too. No shell, and no confinement either |
+| `op:` on a step | a catalog operator: in this process — which may itself spawn a tool (`datapackage_describe` and `describe_write` run `finetype`) — or `uv run --script` on a script embedded in the `arc` binary, which may spawn tools of its own too. No shell, and no confinement either |
 
 A command line runs on brush, a bash-compatible shell built into arc at a pinned version, not on the machine's `sh`, so a line behaves the same on every machine arc runs on; the external programs it calls still come from `PATH`. `arc run` parses every command line in `arcform.yaml` before its first step and refuses the run, exit 2, naming each line it cannot parse or that calls a program outside the core set (allowed shell builtins, `arc run` and 11 core file utilities) unless the step declares that binary in a `tool:` precondition (hooks are restricted to the core set). `arc shell -c '<line>'` runs a line standalone on the same shell. A `command:` step is the less preferred way to write a step: use an operator or a SQL step where one does the work. [docs/COMMAND_SHELL.md](docs/COMMAND_SHELL.md) says why brush, lists the allowed programs and rules, and notes what differs from `sh`.
 
@@ -238,6 +248,18 @@ Arcform is tested on DuckDB `>=2.0, <3`, and a run with a SQL step on any other 
 Arcform reads what each SQL statement reads and produces from DuckDB's own parse of it, asked of that same executable; a statement DuckDB gives no parse tree for is read by Arcform's own parser, [sqlparser-rs](https://github.com/sqlparser-rs/sqlparser-rs). `arc run` with a SQL step and no DuckDB 2 to ask is refused before a step runs; a command that reads the graph without running it, such as `arc sql record`, reads it with Arcform's own parser instead, and says so once, naming the missing autocomplete extension and the fix when that is why DuckDB gave no tokens. A step that runs on another database (see below) has its query read by sqlparser-rs in that database's dialect, without asking DuckDB. A Protocol whose `engine:` names a database Arcform cannot run (`custom`, say) is read the same way, and `arc run` and `arc test` refuse it when it holds SQL. When a Protocol last ran on a DuckDB of another major or minor version, `arc run` says so before the first step, since results can differ between them.
 
 A Protocol can also read from other databases. `connections:` in `arcform.yaml` declares each one by type (`postgres`, `mysql`, `sqlite`, `duckdb`, `ducklake`, `motherduck`, `bigquery`, `snowflake`, `athena`, `redshift`) with its non-secret settings, and names the environment variables that hold its credentials, never the values. A DuckDB step reads an attached table as `<connection>.<schema>.<table>`; a step naming `connection:` holds one query in that database's own SQL, which runs there and lands as a table in the Protocol's DuckDB database; and a top-level `engine: postgres` (or another of those types) is shorthand for one such connection. DuckDB runs every step all the same, attaching the connections through its extensions. `bigquery` and `snowflake` wait on their community extensions joining the vetted list, and `athena` and `redshift` on Arcform pinning the key of AWS's extension repository, so all four are refused before a step runs for now. A step that reaches a remote database runs on every run, and `arc test` never reaches one: such a step takes a table fixture instead. [Architecture](docs/ARCHITECTURE.md) has the detail.
+
+Before writing a step against another database, `arc database` looks inside one, read-only, for PostgreSQL, MySQL, SQLite and DuckDB files:
+
+```sh
+arc database tables --connection app_db                  # every table and view, with the server's row estimate
+arc database describe public.orders --connection app_db  # columns, keys both ways, triggers, kept statistics
+arc database sample public.orders --connection app_db --into samples/
+arc database query "SELECT * FROM public.orders LIMIT 20" --connection app_db --into samples/
+arc database serve                                       # long-lived JSON-lines browsing session on stdin/stdout
+```
+
+`--connection` names a connection the Protocol declares; `--connection-json '{"type": "sqlite", "path": "crm.db"}'` names one without a Protocol, in the same fields, credentials still given as the names of environment variables. `sample` writes up to 1,000 rows of the table to a Parquet file and, beside it, the rows of each parent table that the sample's foreign keys name, so a join between the files returns rows (a table with two keys to one parent gets a file for each, and each file's `columns` says which key chose its rows); `--with <table>` does the same for a table no key declares, by matching column names. `query` runs one read-only `SELECT` either inside the database (`--in database`, the default) or in DuckDB SQL over the connection and the Protocol's own tables (`--in duckdb`) and writes `query.parquet` into `--into`. `serve` holds one or more connections open over JSON lines on stdin and stdout with `tables`, `describe`, `sample`, `query`, `estimate` and `cancel`, ending when stdin closes or after five idle minutes; `arc mcp` exposes `database_browse` for agents. The connection is attached read-only whatever its `read_only:` says, each request stops after ten seconds (`--seconds` for `sample` and `query`), and `--json` prints the answer, or `{"error": "<code>", "message": "..."}` with exit 1, for a tool to read.
 
 A Protocol's SQL may install a third-party DuckDB extension only when the extension is on the [vetted list](docs/VETTED_EXTENSIONS.md) and installed from its listed source (`FROM community`, or `FROM query_farm` with Query.Farm's two pinned public keys). Before a step runs, Arcform reads the SQL file of every step and hook as the DuckDB CLI reads it, with the tokens that DuckDB gives for it, and refuses a Protocol whose SQL installs or loads an extension off that list, registers an unvetted or unpinned extension repository (one named by its host among them), sets `allow_extension_repositories` to anything but `'allowed'`, `'hosts_only'` or `'forbidden'`, installs or loads one from an address or another repository, or names a switch that hands the SQL to a parser an extension supplies (`allow_parser_override_extension`, `current_dialect`), which can read comments and strings by other rules. A file DuckDB gives no tokens for, or tokens Arcform cannot read, is refused. It reads each step's and hook's own SQL file again just before that step or hook runs, and before each attempt of a step with `retry:`, so a file an earlier step writes over, or writes where there was none, is checked too: a step refused there fails with exit 2 and names itself in `ARC_FAILED_STEP`, the steps before it keep their tables, and a pinned extension first found there is checked against its pin there. It reads the SQL as written and confines nothing: a `command:` step, or a dot command such as `.shell` or `.read` in a SQL file, can run a DuckDB of its own, a process an earlier step leaves running can write over a step's file after Arcform has read it, SQL held in a database the step reads, such as a view's body, is not read, and SQL that a step builds while it runs, or writes to a file other than a step's or hook's own SQL file, is not read, though Arcform warns and runs the step when its SQL calls `query()` or `json_execute_serialized_sql()` on anything but a string literal, imports a database, or names `.duckdbrc`.
 
@@ -268,7 +290,7 @@ Structured query steps executed against DuckDB.
 Compute-intensive steps for ML workflows.
 
 - Vector embedding generation
-- CatBoost model training and inference
+- Decision forest training and prediction, forecasting and recommendations
 
 ### Export and Activation
 Output steps that deliver results beyond the database.
@@ -376,7 +398,7 @@ fn example() -> Result<()> {
     // A spec on disk.
     let dir = std::path::Path::new("examples/almanac");
     let manifest = Manifest::load(dir)?;
-    println!("{} — {} steps", manifest.name, manifest.steps.len());
+    println!("{} — {} steps", manifest.name, manifest.top_level_steps().len());
 
     // Edit it through the write path: applied to the original bytes, validated
     // by the same loader, written atomically — or refused with a reason.

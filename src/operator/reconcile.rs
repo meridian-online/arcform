@@ -4,7 +4,7 @@
 //! Each distinct value is sent once, `batch_size` to a request, as the `queries` form
 //! field of a POST. The best candidate's id, name and score go beside every row holding
 //! the value, with a status against the step's `threshold`; `candidates` names a second
-//! table for everything the service offered.
+//! table for the best `limit` of them.
 //!
 //! The threshold has no default because the API leaves a score's scale to the service.
 
@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_yaml::Value;
 
-use super::{HeaderSecret, headers_env_requirements, validate_headers_and_env};
+use super::headers_env::{HeaderSecret, headers_env_requirements, validate_headers_and_env};
 use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
@@ -24,7 +24,9 @@ use crate::operator::column_transform::{
     NewColumn, validate_column_name, validate_distinct_tables, validate_table_ref,
 };
 #[cfg(feature = "http-fetch")]
-use crate::operator::column_transform::{append, derive_columns, distinct_values, text};
+use crate::operator::column_transform::{
+    TableRewrite, append, derive_columns, distinct_values, text,
+};
 use crate::operator::{OpAssets, OpContext, Operator};
 
 const NAME: &str = "reconcile";
@@ -40,6 +42,10 @@ const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// The longest one request may take.
 #[cfg(feature = "http-fetch")]
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The longest a request may take to connect, within the time it has in all.
+#[cfg(feature = "http-fetch")]
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn default_prefix() -> String {
     "match_".to_string()
@@ -68,12 +74,12 @@ pub(crate) struct ReconcileConfig {
     service: String,
     /// The lowest score, on the service's own scale, at which a best candidate is a match.
     threshold: f64,
-    /// Table every candidate is written to. Omitted, only the best is kept.
+    /// Table the best `limit` candidates are written to. Omitted, only the best is kept.
     candidates: Option<String>,
     /// Id of the entity type candidates are limited to, as the service names it.
     #[serde(rename = "type")]
     entity_type: Option<String>,
-    /// Most candidates asked for each value. Default: 5.
+    /// Most candidates kept for each value. Default: 5.
     #[serde(default = "default_limit")]
     limit: u32,
     /// Values sent in one request. Default: 10.
@@ -134,13 +140,14 @@ impl ReconcileConfig {
     }
 
     /// The `queries` form field for one batch: `q0`, `q1` and so on, each a value with the
-    /// limit and the type the step gives.
+    /// limit and the type the step gives. One candidate alone cannot show a tie, so at
+    /// least two are asked for.
     fn queries(&self, batch: &[String]) -> serde_json::Value {
         batch
             .iter()
             .enumerate()
             .map(|(i, value)| {
-                let mut query = serde_json::json!({ "query": value, "limit": self.limit });
+                let mut query = serde_json::json!({ "query": value, "limit": self.limit.max(2) });
                 if let Some(entity_type) = &self.entity_type {
                     query["type"] = entity_type.as_str().into();
                 }
@@ -274,13 +281,26 @@ fn refused(message: String) -> Error {
     }
 }
 
+/// An agent that follows no redirect and gives up connecting after `connect`. ureq takes
+/// that limit from the agent, ahead of the request's own.
+#[cfg(feature = "http-fetch")]
+fn agent(connect: std::time::Duration) -> ureq::Agent {
+    ureq::builder()
+        .redirects(0)
+        .timeout_connect(connect)
+        .build()
+}
+
 /// Send one batch, waiting and sending it again on a 429, a 5xx or a dropped connection.
 ///
 /// A redirect is refused with the address it names, not followed: the request carries the
 /// column's values and perhaps a credential, and the step names where those go.
+///
+/// `shared` keeps its connection open from one batch to the next. With less than
+/// `CONNECT_TIMEOUT` left, a request has an agent of its own instead, limited to that time.
 #[cfg(feature = "http-fetch")]
 fn send(
-    agent: &ureq::Agent,
+    shared: &ureq::Agent,
     service: &str,
     headers: &[(String, String)],
     queries: &serde_json::Value,
@@ -293,14 +313,21 @@ fn send(
     let queries = queries.to_string();
     let mut attempt = 1;
     loop {
-        let mut request = agent.post(service).timeout(match deadline {
+        let limit = match deadline {
             None => REQUEST_TIMEOUT,
             Some(at) => at
                 .checked_duration_since(Instant::now())
                 .filter(|left| !left.is_zero())
                 .ok_or_else(out_of_time)?
                 .min(REQUEST_TIMEOUT),
-        });
+        };
+        let connect = limit.min(CONNECT_TIMEOUT);
+        let mut request = if connect == CONNECT_TIMEOUT {
+            shared.post(service)
+        } else {
+            agent(connect).post(service)
+        }
+        .timeout(limit);
         for (name, value) in headers {
             request = request.set(name, value);
         }
@@ -341,6 +368,9 @@ fn send(
             }
             Err(ureq::Error::Transport(e)) => e.to_string(),
         };
+        if deadline.is_some_and(|at| at.saturating_duration_since(Instant::now()).is_zero()) {
+            return Err(out_of_time());
+        }
         if attempt == MAX_ATTEMPTS {
             return Err(super::fetch_failed(format!(
                 "{NAME}: {service}: {fault}, after {attempt} attempts"
@@ -357,12 +387,14 @@ fn send(
     }
 }
 
-/// Write every candidate to `table`, one row each, ranked from 1 within its value.
+/// Write the best `limit` candidates to `table`, one row each, ranked from 1 within its
+/// value.
 #[cfg(feature = "http-fetch")]
 fn write_candidates(
     conn: &duckdb::Connection,
     table: &str,
     found: &BTreeMap<&str, Vec<Candidate>>,
+    limit: u32,
 ) -> std::result::Result<(), String> {
     use crate::operator::column_transform::{quote_table_ref, split_table_ref};
     use duckdb::types::Value as Cell;
@@ -376,18 +408,22 @@ fn write_candidates(
     let rows = found
         .iter()
         .flat_map(|(value, candidates)| {
-            candidates.iter().zip(1..).map(|(c, rank)| {
-                vec![
-                    text(Some(*value)),
-                    Cell::Int(rank),
-                    text(Some(c.id.as_str())),
-                    text(Some(c.name.as_str())),
-                    text(c.description.as_deref()),
-                    text(c.types.as_deref()),
-                    c.score.map_or(Cell::Null, Cell::Double),
-                    Cell::Boolean(c.confident),
-                ]
-            })
+            candidates
+                .iter()
+                .take(limit as usize)
+                .zip(1..)
+                .map(|(c, rank)| {
+                    vec![
+                        text(Some(*value)),
+                        Cell::Int(rank),
+                        text(Some(c.id.as_str())),
+                        text(Some(c.name.as_str())),
+                        text(c.description.as_deref()),
+                        text(c.types.as_deref()),
+                        c.score.map_or(Cell::Null, Cell::Double),
+                        Cell::Boolean(c.confident),
+                    ]
+                })
         })
         .collect();
     append(conn, staged, rows)?;
@@ -454,19 +490,19 @@ impl Operator for Reconcile {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         use duckdb::types::Value as Cell;
         let cfg = ReconcileConfig::parse(with)?;
-        let secrets = super::resolve_headers_env(&cfg.headers_env, ctx)?;
-        let headers = super::request_headers(&cfg.headers, &secrets, true);
+        let secrets = super::headers_env::resolve_headers_env(&cfg.headers_env, ctx)?;
+        let headers = super::http_fetch::request_headers(&cfg.headers, &secrets, true);
         let deadline = ctx.timeout.map(|limit| std::time::Instant::now() + limit);
 
         // Every answer is in hand before anything is written, so a service that fails part
         // way leaves the last run's tables as they were.
         let added = cfg.added();
         let values = distinct_values(NAME, ctx.db_path, &cfg.input, &cfg.column, &added)?;
-        let agent = ureq::builder().redirects(0).build();
+        let shared = agent(CONNECT_TIMEOUT);
         let mut found: BTreeMap<&str, Vec<Candidate>> = BTreeMap::new();
         for batch in values.chunks(cfg.batch_size as usize) {
             let queries = cfg.queries(batch);
-            let response = send(&agent, &cfg.service, &headers, &queries, deadline)?;
+            let response = send(&shared, &cfg.service, &headers, &queries, deadline)?;
             let read = read_response(&response, batch.len())
                 .map_err(|e| refused(format!("{NAME}: {}: {e}", cfg.service)))?;
             found.extend(batch.iter().map(String::as_str).zip(read));
@@ -486,10 +522,12 @@ impl Operator for Reconcile {
             })
             .collect();
         derive_columns(
-            NAME,
-            ctx.db_path,
-            &cfg.input,
-            &cfg.output,
+            TableRewrite {
+                op: NAME,
+                db_path: ctx.db_path,
+                input: &cfg.input,
+                output: &cfg.output,
+            },
             &[&cfg.column],
             &added,
             |given| match given[0].as_deref().map(str::trim) {
@@ -500,7 +538,7 @@ impl Operator for Reconcile {
                 }),
             },
             |conn| match &cfg.candidates {
-                Some(table) => write_candidates(conn, table, &found),
+                Some(table) => write_candidates(conn, table, &found, cfg.limit),
                 None => Ok(()),
             },
         )?;
@@ -532,7 +570,7 @@ pub(crate) fn plan(with: &Value) -> Result<serde_json::Value> {
         "queries": cfg.queries(&["value".to_string()]),
         "batch_size": cfg.batch_size,
         "added": cfg.added().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
-        "headers": super::request_headers(&cfg.headers, &[], true),
+        "headers": super::http_fetch::request_headers(&cfg.headers, &[], true),
         "headers_env": secrets,
     }))
 }
@@ -551,6 +589,53 @@ mod tests {
             score,
             confident,
         }
+    }
+
+    /// Every batch goes over one connection while the step has time enough to share it.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn batches_share_a_connection_while_there_is_time_to_make_another() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let service = format!("http://{}/", listener.local_addr().unwrap());
+        let connections = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&connections);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.unwrap());
+                    loop {
+                        let mut length = 0;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let line = line.trim_end().to_ascii_lowercase();
+                            if line.is_empty() {
+                                break;
+                            }
+                            if let Some(value) = line.strip_prefix("content-length: ") {
+                                length = value.parse().unwrap();
+                            }
+                        }
+                        reader.read_exact(&mut vec![0; length]).unwrap();
+                        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+                        reader.get_mut().write_all(reply).unwrap();
+                    }
+                });
+            }
+        });
+        let shared = agent(CONNECT_TIMEOUT);
+        for deadline in [None, Some(Instant::now() + Duration::from_secs(3600))] {
+            for _ in 0..2 {
+                send(&shared, &service, &[], &serde_json::json!({}), deadline).unwrap();
+            }
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
     }
 
     #[test]

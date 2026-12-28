@@ -27,7 +27,8 @@ use crate::record::refused;
 ///
 /// Runs nothing and writes nothing: it reads the Protocol's files, the input a bound
 /// counts and the run state, read-only, and evaluates no precondition. A Protocol that
-/// has never run is described as one whose every step would run.
+/// has never run is described as one whose every step would run, but for a `command:` step
+/// whose `preconditions:` alone could decide.
 ///
 /// With `target`, the step is described as a run on that target sees it: the target's
 /// parameter values, dotenv files and run state. A target the manifest does not declare
@@ -38,8 +39,12 @@ pub(crate) fn step_describe(
     target: Option<&str>,
 ) -> Result<serde_json::Value> {
     let manifest = Manifest::load_on_target(dir, target)?;
-    let Some(found) = manifest.steps.iter().find(|s| s.name == step) else {
-        let names: Vec<&str> = manifest.steps.iter().map(|s| s.name.as_str()).collect();
+    let Some(found) = manifest.leaves().into_iter().find(|s| s.name == step) else {
+        let names: Vec<&str> = manifest
+            .leaves()
+            .into_iter()
+            .map(|s| s.name.as_str())
+            .collect();
         return Err(refused(format!(
             "no step named `{step}`; the protocol's steps are {}",
             names.join(", ")
@@ -165,13 +170,21 @@ impl Writers {
         let would_run = match crate::runner::would_run(manifest, dir, &graph) {
             Err(Error::StateBackend(_)) => crate::runner::WouldRun {
                 stale: Default::default(),
-                undecided: manifest.steps.iter().map(|s| s.name.clone()).collect(),
+                undecided: manifest
+                    .in_run_order()
+                    .into_iter()
+                    .map(|s| s.name.clone())
+                    .collect(),
             },
             answer => answer?,
         };
         Ok(Writers {
             graph,
-            order: manifest.steps.iter().map(|s| s.name.clone()).collect(),
+            order: manifest
+                .in_run_order()
+                .into_iter()
+                .map(|s| s.name.clone())
+                .collect(),
             would_run,
         })
     }
@@ -198,15 +211,36 @@ impl Writers {
             return None;
         }
         let lowered = path.to_lowercase();
-        self.order
-            .iter()
-            .filter(|name| *name != reader)
-            .find(|name| {
-                self.graph
-                    .steps
-                    .get(*name)
-                    .is_some_and(|assets| assets.produces.contains(&lowered))
+        let makers = || self.order.iter().filter(|name| *name != reader);
+        let by_name = makers().find(|name| {
+            self.graph
+                .steps
+                .get(*name)
+                .is_some_and(|assets| assets.produces.contains(&lowered))
+        });
+        // A list's step makes its files under one pattern, so a path no step makes by
+        // name is looked for among those.
+        // The asset graph has already decided which of the reader's files are a list's
+        // (not the file the list is read from, nor a path outside the folder), and holds
+        // the list's pattern among the reader's reads for those.
+        let by_pattern = || {
+            let read = &self.graph.steps.get(reader)?.reads;
+            // A path the graph still holds under its own name was not linked to a list.
+            if read.contains(&lowered) {
+                return None;
+            }
+            let before = self.order.iter().take_while(|name| *name != reader);
+            before.into_iter().find(|name| {
+                self.graph.steps.get(*name).is_some_and(|assets| {
+                    assets.produces.iter().any(|made| {
+                        assets.declared_kind.get(made)
+                            == Some(&crate::asset_kind::AssetKind::Pattern)
+                            && read.contains(made)
+                            && crate::block::may_meet(made, &lowered, false)
+                    })
+                })
             })
-            .map(String::as_str)
+        };
+        by_name.or_else(by_pattern).map(String::as_str)
     }
 }

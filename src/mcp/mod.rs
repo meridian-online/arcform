@@ -76,7 +76,8 @@ const INSTRUCTIONS: &str = "Use arc whenever the user asks a question about tabu
     The tools below are listed in the order you use them: Discover serves Scope and Profile, \
     Record serves Build, Run and Check serve Check, and Present serves Present.\n\n\
     Work in this order. Discover: table_describe shows what a table in a Protocol's database \
-    holds, sql_query runs SELECTs against it, table_profile types its columns with FineType, \
+    holds, sql_query runs SELECTs against it, database_browse lists, describes, samples and \
+    queries a connection declared in arcform.yaml read-only, table_profile types its columns with FineType, \
     operation_describe and operator_describe say what arc's operations and operators take, \
     operator_check validates an operator's `with:` block before writing and reports its resolved assets, \
     operation_search finds an operation from a word for it, such as another tool's name, \
@@ -505,6 +506,7 @@ mod tests {
             "table_profile",
             "table_validate",
             "sql_query",
+            "database_browse",
         ] {
             assert_eq!(
                 tool(&list, name)["annotations"]["readOnlyHint"],
@@ -513,7 +515,7 @@ mod tests {
             );
         }
         // The SQL these run may read the files and URLs it names.
-        for name in ["table_describe", "sql_query"] {
+        for name in ["table_describe", "sql_query", "database_browse"] {
             let annotations = &tool(&list, name)["annotations"];
             assert_eq!(annotations["openWorldHint"], true, "{name}");
             assert_eq!(annotations["destructiveHint"], false, "{name}");
@@ -707,6 +709,7 @@ mod tests {
             "table_profile",
             "table_validate",
             "sql_query",
+            "database_browse",
             "chart_check",
             "chart_render",
             "chart_move_panels",

@@ -1,6 +1,6 @@
 //! End to end for the `splink` operator: a real `arc run` of a one-step Protocol, so
 //! the whole route is exercised, arc to `uv` to the frozen script to Splink. The unit
-//! tests in `src/operator.rs` read the argv; this is the test that would have caught a
+//! tests in `src/operator/tests/packaged_scripts.rs` read the argv; this is the test that would have caught a
 //! script that cannot import Splink once arc has put it in the temp directory.
 //!
 //! It needs `uv` (Splink, DuckDB and pyarrow resolve on first use), so the test is

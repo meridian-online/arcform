@@ -13,8 +13,11 @@ use std::path::{Path, PathBuf};
 use duckdb::{AccessMode, Config, Connection};
 use serde_json::{Value, json};
 
+#[cfg(test)]
+use crate::connection::connection_prelude;
 use crate::connection::{
-    IMPLICIT_ENGINE_ALIAS, PreludeMode, PreludeOptions, SkippedConnection, connection_prelude,
+    IMPLICIT_ENGINE_ALIAS, PostgresSession, PreludeMode, PreludeOptions, SkippedConnection,
+    connection_prelude_within,
 };
 use crate::error::{Error, Result};
 
@@ -155,7 +158,7 @@ struct Attachments {
 /// Whether a `sql:` step of `manifest` runs on the connection its top-level `engine:`
 /// implies, which the prelude then attaches as [`IMPLICIT_ENGINE_ALIAS`].
 fn implies_a_connection(manifest: &crate::manifest::Manifest) -> bool {
-    manifest.steps.iter().any(|step| {
+    manifest.leaves().into_iter().any(|step| {
         matches!(
             crate::connection::resolved_step_connection(manifest, step),
             Some((IMPLICIT_ENGINE_ALIAS, _))
@@ -181,7 +184,8 @@ fn one_connection_each(
         let mut one = manifest.clone();
         one.connections = [(name.clone(), connection)].into_iter().collect();
         // With no step, no connection is implied by `engine:`.
-        one.steps = Vec::new();
+        // top level: every entry goes, and a block's steps with it.
+        *one.top_level_steps_mut() = Vec::new();
         out.push((name.clone(), one));
     }
     if implies_a_connection(manifest) {
@@ -305,6 +309,7 @@ fn attach_connections(
     env: &HashMap<String, String>,
     process_env: &dyn Fn(&str) -> Option<String>,
     on_hand: &ExtensionsOnHand,
+    pg: PostgresSession<'_>,
 ) -> Attachments {
     let options = |installed: Option<BTreeSet<String>>| PreludeOptions {
         mode: PreludeMode::BestEffort,
@@ -325,12 +330,11 @@ fn attach_connections(
     for (name, one) in one_connection_each(manifest) {
         // Built first as though every extension were installed, so an extension `arc run`
         // would refuse is named as `arc run` names it, installed or not.
-        let prelude = connection_prelude(&one, dir, &env, &options(None)).and_then(|probe| {
+        let build = |installed| connection_prelude_within(&one, dir, &env, &options(installed), pg);
+        let prelude = build(None).and_then(|probe| {
             match refused_extensions(&probe.required_extensions, &manifest.extensions, on_hand) {
                 Some(reason) if probe.skipped.is_empty() => Ok(Err(reason)),
-                _ => {
-                    connection_prelude(&one, dir, &env, &options(on_hand.installed.clone())).map(Ok)
-                }
+                _ => build(on_hand.installed.clone()).map(Ok),
             }
         });
         let prelude = match prelude {
@@ -407,6 +411,122 @@ fn attach_connections(
     }
 }
 
+/// Attach one connection to `conn` under `name`, read-only whatever its `read_only:`
+/// says, as inspection attaches a Protocol's ([`attach_connections`]): what `arc database`
+/// reads a database through. `env` is where its credentials are read from. A Postgres
+/// server is told to stop any statement after `statement_timeout_ms`.
+///
+/// Nothing is installed: see [`install_for_one`]. Returns every credential DuckDB was
+/// handed, to scrub from what it says back, or the reason the connection could not be
+/// attached, already scrubbed.
+pub(crate) fn attach_one_read_only(
+    conn: &Connection,
+    name: &str,
+    connection: &crate::connection::Connection,
+    dir: &Path,
+    env: &HashMap<String, String>,
+    pg: PostgresSession<'_>,
+) -> std::result::Result<Vec<String>, String> {
+    let manifest = one_connection_manifest(name, connection);
+    let on_hand = ExtensionsOnHand::read(conn);
+    let process_env = |var: &str| std::env::var(var).ok();
+    let attached = attach_connections(conn, &manifest, dir, env, &process_env, &on_hand, pg);
+    match attached.skipped.into_iter().next() {
+        Some(skipped) => Err(skipped.reason),
+        None => Ok(attached.secrets),
+    }
+}
+
+/// A manifest declaring `connection` alone, as `name`.
+fn one_connection_manifest(
+    name: &str,
+    connection: &crate::connection::Connection,
+) -> crate::manifest::Manifest {
+    let mut manifest = crate::manifest::Manifest::new_project("arc_database");
+    manifest.connections = [(name.to_string(), connection.clone())]
+        .into_iter()
+        .collect();
+    manifest
+}
+
+/// Install the extension `connection` needs where DuckDB does not hold it and a run
+/// would admit it, before [`attach_one_read_only`]: someone who asks to see a database
+/// has asked for what reaches it, where a Protocol only being read has not. The reason
+/// it could not be, when arc is offline or the download fails.
+pub(crate) fn install_for_one(
+    conn: &Connection,
+    name: &str,
+    connection: &crate::connection::Connection,
+    dir: &Path,
+    env: &HashMap<String, String>,
+) -> std::result::Result<(), String> {
+    let manifest = one_connection_manifest(name, connection);
+    install_missing(conn, &manifest, dir, env, &ExtensionsOnHand::read(conn))
+}
+
+/// Install each extension `manifest`'s connections need that DuckDB does not hold, where
+/// a run would admit it ([`refused_extensions`]) and arc may use the network. One that is
+/// refused, or cannot be read, is left for [`attach_connections`] to name.
+fn install_missing(
+    conn: &Connection,
+    manifest: &crate::manifest::Manifest,
+    dir: &Path,
+    env: &HashMap<String, String>,
+    on_hand: &ExtensionsOnHand,
+) -> std::result::Result<(), String> {
+    let Some(installed) = &on_hand.installed else {
+        return Ok(());
+    };
+    let options = PreludeOptions {
+        mode: PreludeMode::BestEffort,
+        force_read_only: true,
+        include_install: true,
+        statically_linked: on_hand.linked.clone(),
+        installed_extensions: None,
+    };
+    let Ok(probe) =
+        connection_prelude_within(manifest, dir, env, &options, PostgresSession::default())
+    else {
+        return Ok(());
+    };
+    let missing: Vec<&str> = probe
+        .required_extensions
+        .iter()
+        .map(|required| required.name.as_str())
+        .filter(|name| {
+            let name = name.to_lowercase();
+            // DuckDB lists the scanners under a longer name than `INSTALL` takes.
+            let scanner = format!("{name}_scanner");
+            ![&name, &scanner]
+                .iter()
+                .any(|n| installed.contains(*n) || on_hand.linked.contains(*n))
+        })
+        .collect();
+    if missing.is_empty()
+        || !probe.skipped.is_empty()
+        || refused_extensions(&probe.required_extensions, &manifest.extensions, on_hand).is_some()
+    {
+        return Ok(());
+    }
+    if crate::local_assets::run_plan::offline_from_env() {
+        return Err(format!(
+            "it needs the {} extension, which DuckDB does not hold, and arc is offline ({} \
+             is set); unset it once to let arc install the extension",
+            missing.join(" and "),
+            crate::local_assets::run_plan::OFFLINE_ENV
+        ));
+    }
+    for statement in &probe.install_statements {
+        conn.execute_batch(statement).map_err(|e| {
+            format!(
+                "DuckDB could not install the {} extension it needs: {e}",
+                missing.join(" and ")
+            )
+        })?;
+    }
+    Ok(())
+}
+
 impl Inspection {
     /// Attach the Protocol's connections, once: see [`attach_connections`]. Nothing is
     /// run for a Protocol with no connection.
@@ -425,6 +545,7 @@ impl Inspection {
             &lookup,
             &|var| std::env::var(var).ok(),
             &on_hand,
+            PostgresSession::default(),
         );
         self.skipped = attached.skipped;
         self.secrets = attached.secrets;
@@ -547,7 +668,7 @@ fn db_error(e: duckdb::Error) -> Error {
 }
 
 /// A SQL identifier, quoted: wrapped in `"` with each `"` inside doubled.
-fn quote(identifier: &str) -> String {
+pub(crate) fn quote(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
@@ -824,7 +945,11 @@ fn find_table(
 
 /// The table `table` names in the Protocol's database `conn` is open on, as its
 /// quoted `schema.table`, or the refusal.
-fn locate_table(conn: &Connection, table: &str, path: &Path) -> Result<(String, String)> {
+pub(crate) fn locate_table(
+    conn: &Connection,
+    table: &str,
+    path: &Path,
+) -> Result<(String, String)> {
     find_table(conn, table, path).map_err(|e| match e {
         DescribeError::Ours(e) => e,
         DescribeError::Duck(e) => db_error(e),
@@ -1010,8 +1135,8 @@ pub(crate) fn failed_statements(answer: &Value) -> Vec<u64> {
 /// SQL to the connection's database, reach it outside the read-only catalogue, or write
 /// to it (`postgres_query`, `postgres_execute`, `mysql_query`, `sqlite_scan`,
 /// `sqlite_attach`, `bigquery_execute`, `snowflake_query`, `ducklake_expire_snapshots`,
-/// `ducklake_cleanup_old_files`, and their kin).
-const CONNECTION_FUNCTION_PREFIXES: [&str; 9] = [
+/// `ducklake_cleanup_old_files`, `mssql_exec`, `databricks_query`, and their kin).
+const CONNECTION_FUNCTION_PREFIXES: [&str; 11] = [
     "postgres_",
     "mysql_",
     "sqlite_",
@@ -1021,6 +1146,8 @@ const CONNECTION_FUNCTION_PREFIXES: [&str; 9] = [
     "redshift_",
     "ducklake_",
     "md_",
+    "mssql_",
+    "databricks_",
 ];
 
 /// Words in a function's name that mark one which may run SQL or a plan handed to it
@@ -1185,6 +1312,85 @@ fn located(tree: &Value) -> Option<(usize, usize)> {
     }
 }
 
+/// Gate `sql` as a single read-only DuckDB `SELECT` statement: refuses anything that is
+/// not one `SELECT`, and when `connections` is true refuses any call that could send SQL
+/// to a connection outside its read-only catalogue.
+pub(crate) fn gate_single_select(
+    conn: &Connection,
+    sql: &str,
+    connections: bool,
+) -> Result<String> {
+    let mut statements = gate(conn, sql, connections)?;
+    if statements.len() != 1 {
+        return Err(refusal(format!(
+            "{GATE_REFUSAL}: expected one SELECT statement, found {}",
+            statements.len()
+        )));
+    }
+    Ok(statements.remove(0))
+}
+
+/// Read every column and row of a Parquet file into the same JSON shapes [`query`]
+/// returns: `(columns, rows)` where each column is `{"name": ..., "type": ...}` and each
+/// row is an array of JSON values in column order.
+#[cfg(feature = "mcp")]
+pub(crate) fn read_parquet_json(path: &Path) -> Result<(Vec<Value>, Vec<Value>)> {
+    let conn = crate::scratch_duckdb::open_in_memory().map_err(db_error)?;
+    let path_str = path.to_str().ok_or_else(|| {
+        refusal(format!(
+            "cannot read parquet path {}: not valid UTF-8",
+            path.display()
+        ))
+    })?;
+    let lit = format!("'{}'", path_str.replace('\'', "''"));
+    let select = format!("SELECT * FROM read_parquet({lit})");
+    let mut desc_stmt = conn
+        .prepare(&format!(
+            "SELECT column_name, column_type FROM (DESCRIBE ({select}))"
+        ))
+        .map_err(db_error)?;
+    let described: Vec<(String, String)> = desc_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(db_error)?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(db_error)?;
+
+    let columns: Vec<Value> = described
+        .iter()
+        .map(|(name, ty)| json!({ "name": name, "type": ty }))
+        .collect();
+    if described.is_empty() {
+        return Ok((columns, Vec::new()));
+    }
+
+    let renamed: Vec<String> = (0..described.len()).map(|i| format!("c{i}")).collect();
+    let values: Vec<String> = described
+        .iter()
+        .zip(&renamed)
+        .map(|((_, ty), col)| json_value_sql(&format!("q.{col}"), ty))
+        .collect();
+    let sql = format!(
+        "SELECT {} FROM ({select}) AS q({})",
+        values.join(", "),
+        renamed.join(", ")
+    );
+    let mut rows = Vec::new();
+    let mut stmt = conn.prepare(&sql).map_err(db_error)?;
+    let stream = stmt.stream_arrow([]).map_err(db_error)?;
+    for batch_result in stream {
+        let batch = batch_result.map_err(db_error)?;
+        for r in 0..batch.num_rows() {
+            let mut row_vals = Vec::with_capacity(described.len());
+            for c in 0..described.len() {
+                let cell = arrow_string_cell(batch.column(c), c, r).map_err(db_error)?;
+                row_vals.push(cell_value(cell));
+            }
+            rows.push(Value::Array(row_vals));
+        }
+    }
+    Ok((columns, rows))
+}
+
 /// One statement's result: see [`query`].
 fn run_statement(
     conn: &Connection,
@@ -1339,12 +1545,16 @@ impl ProfileFormat {
 
 /// A folder made for one profile, outside the Protocol, that is removed when it
 /// goes out of scope.
-struct ScratchDir(PathBuf);
+pub(crate) struct ScratchDir(PathBuf);
 
 impl ScratchDir {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
     /// A new, empty folder in the temporary directory: one that already exists is
     /// never reused.
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1504,34 +1714,13 @@ pub(crate) fn validate_table(
     }
     // Canonicalise once the containment check above has verified the file lives inside `dir`.
     let schema_path = schema_path.canonicalize()?;
-    let ext = crate::operator::resolve_finetype_ext(None, None).map_err(|(_, m)| refusal(m))?;
 
     // The read-only open finds the table and refuses a database that is missing or
     // held by another process; it is closed before the database is attached again.
     let (conn, path) = open_read_only(dir, target)?;
     let (found_schema, found_name) = locate_table(&conn, table, &path)?;
     drop(conn);
-
-    let conn = crate::operator::open_finetype_connection(&ext).map_err(refusal)?;
-    // As `open_read_only` does: a view over a remote file must not fetch an extension.
-    conn.execute_batch("SET autoinstall_known_extensions = false")
-        .map_err(db_error)?;
-    conn.execute_batch(&format!(
-        "ATTACH '{}' AS arc_protocol (READ_ONLY); \
-         CREATE TEMP VIEW _arc_table AS SELECT * FROM arc_protocol.{}.{};",
-        path.display().to_string().replace('\'', "''"),
-        quote(&found_schema),
-        quote(&found_name)
-    ))
-    .map_err(|e| {
-        if is_lock_error(&e.to_string()) {
-            lock_refusal(&path)
-        } else {
-            db_error(e)
-        }
-    })?;
-    let report = crate::table_validate::ft_validate_report(&conn, "_arc_table", &schema_path)
-        .map_err(refusal)?;
+    let report = table_report(&path, &found_schema, &found_name, &schema_path)?;
 
     let valid = report.iter().all(|c| c.rejects == 0);
     let columns: Vec<Value> = report
@@ -1551,6 +1740,38 @@ pub(crate) fn validate_table(
         "valid": valid,
         "columns": columns,
     }))
+}
+
+/// Check every row of the table `schema`.`name`, in the database file at `path`, against
+/// the JSON Schema file at `schema_path`: the check `arc table validate` prints, and the
+/// one `describe_write` holds the schema it writes to. The caller has closed its own
+/// connection to the database, which is attached here read-only.
+pub(crate) fn table_report(
+    path: &Path,
+    schema: &str,
+    name: &str,
+    schema_path: &Path,
+) -> Result<Vec<crate::table_validate::FtColumnReport>> {
+    let ext = crate::operator::resolve_finetype_ext(None, None).map_err(|(_, m)| refusal(m))?;
+    let conn = crate::operator::open_finetype_connection(&ext).map_err(refusal)?;
+    // As `open_read_only` does: a view over a remote file must not fetch an extension.
+    conn.execute_batch("SET autoinstall_known_extensions = false")
+        .map_err(db_error)?;
+    conn.execute_batch(&format!(
+        "ATTACH '{}' AS arc_protocol (READ_ONLY); \
+         CREATE TEMP VIEW _arc_table AS SELECT * FROM arc_protocol.{}.{};",
+        path.display().to_string().replace('\'', "''"),
+        quote(schema),
+        quote(name)
+    ))
+    .map_err(|e| {
+        if is_lock_error(&e.to_string()) {
+            lock_refusal(path)
+        } else {
+            db_error(e)
+        }
+    })?;
+    crate::table_validate::ft_validate_report(&conn, "_arc_table", schema_path).map_err(refusal)
 }
 
 #[cfg(test)]
@@ -1821,6 +2042,7 @@ mod tests {
             &env,
             &|_| None,
             &installed(&["postgres"]),
+            PostgresSession::default(),
         );
         assert_eq!(attached.skipped.len(), 1);
         assert_eq!(attached.skipped[0].name, IMPLICIT_ENGINE_ALIAS);
@@ -1855,6 +2077,7 @@ mod tests {
             &env,
             &|_| None,
             &installed(&["bigquery"]),
+            PostgresSession::default(),
         );
         assert_eq!(attached.skipped.len(), 1);
         let reason = &attached.skipped[0].reason;
@@ -1887,6 +2110,7 @@ mod tests {
             &HashMap::new(),
             &|_| None,
             &installed(&["athena", "redshift", "aws"]),
+            PostgresSession::default(),
         );
         let names: Vec<&str> = attached.skipped.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["lake", "wh"]);
@@ -2079,6 +2303,14 @@ mod tests {
             (
                 "SELECT * FROM bigquery_execute('wh', 'DROP TABLE d.t')",
                 "bigquery_execute",
+            ),
+            (
+                "SELECT * FROM mssql_exec('wh', 'DELETE FROM t')",
+                "mssql_exec",
+            ),
+            (
+                "SELECT * FROM databricks_query('wh', 'SELECT 1')",
+                "databricks_query",
             ),
             (
                 "SELECT * FROM snowflake_query('wh', 'SELECT 1')",
