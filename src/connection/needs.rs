@@ -457,7 +457,8 @@ pub(crate) fn step_needs(
             | ConnectionType::Bigquery
             | ConnectionType::Snowflake
             | ConnectionType::Athena
-            | ConnectionType::Redshift => Needs::none(),
+            | ConnectionType::Redshift
+            | ConnectionType::Mongodb => Needs::none(),
         };
         out.insert(alias);
         return out;
@@ -490,6 +491,22 @@ fn implies_engine_connection(manifest: &Manifest) -> bool {
     })
 }
 
+/// Declared MongoDB connections explicitly named in `needs` (never triggered by
+/// [`Needs::All`], which is a fallback for unreadable DuckDB SQL that cannot attach MongoDB).
+pub(crate) fn mongodb_connections_named(manifest: &Manifest, needs: &Needs) -> Vec<String> {
+    let Needs::Only(set) = needs else {
+        return Vec::new();
+    };
+    manifest
+        .connections
+        .iter()
+        .filter(|(name, conn)| {
+            conn.r#type == ConnectionType::Mongodb && set.contains(&name.to_ascii_lowercase())
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 /// Build the connection prelude attaching only the connections named by `needs`, cloning
 /// `manifest` with only those connections and delegating to [`connection_prelude`] so the
 /// public API stays unchanged.
@@ -501,7 +518,24 @@ pub(crate) fn prelude_for(
     options: &PreludeOptions,
 ) -> Result<ConnectionPrelude> {
     match needs {
-        Needs::All => connection_prelude(manifest, protocol_dir, env, options),
+        Needs::All => {
+            // `Needs::All` is only used for SQL steps whose SQL could not be fully read;
+            // DuckDB never attaches MongoDB, so leave MongoDB connections out so an
+            // unrelated MongoDB connection's credentials do not block SQL steps.
+            if manifest
+                .connections
+                .values()
+                .any(|c| c.r#type == ConnectionType::Mongodb)
+            {
+                let mut filtered = manifest.clone();
+                filtered
+                    .connections
+                    .retain(|_, conn| conn.r#type != ConnectionType::Mongodb);
+                connection_prelude(&filtered, protocol_dir, env, options)
+            } else {
+                connection_prelude(manifest, protocol_dir, env, options)
+            }
+        }
         Needs::Only(set) if set.is_empty() => Ok(ConnectionPrelude {
             install_statements: Vec::new(),
             attach_statements: Vec::new(),

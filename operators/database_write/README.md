@@ -1,6 +1,6 @@
 # database_write
 
-Writes a table of the Protocol to a table in a database: a PostgreSQL or MySQL server, or a SQLite or DuckDB file. Its code lives in arc itself (`src/operator/database_write.rs`).
+Writes a table of the Protocol to a table or collection in a database: a PostgreSQL, MySQL or MongoDB server, or a SQLite or DuckDB file. Its code lives in arc itself (`src/operator/database_write.rs`) and, for MongoDB, in arc's embedded `operators/mongodb/mongodb.py` script (`pymongo==4.20.3` under `uv`).
 
 ## Which database
 
@@ -48,6 +48,7 @@ The record is kept on the computer that ran the step, and counts only for the sa
 - **MySQL's `TINYINT(1)` columns** are written and compared as the numbers they hold, not as true and false. A `BIT(1)` column takes true and false, or 1 and 0.
 - **Times with a zone** are written as the same moment whichever computer runs the step. MySQL holds a time on a clock, and is given the UTC one.
 - **A large table.** The rows already in the table are deleted, and the keys of an `add_new` compared, through DuckDB, which reads the table's keys to do it.
+- **MongoDB collections.** Replacing a collection this step made loads a staging collection carrying the target's indexes and validators and renames it atomically. Replacing an existing collection made elsewhere (`existing: true`) runs delete and insert inside one multi-document transaction, which requires a replica set and is refused on a standalone server. `add_new` upserts with `$setOnInsert`, leaving existing documents untouched.
 - **The report** in the run log holds the connection, the table, whether it was created, how many rows were deleted, inserted and already there, the columns added and how long it took. It holds no values.
 
 The step publishes: `arc run --no-publish` and `arc test` skip it, and a failing error check stops it. It runs on every run, since what the table holds may have changed since the last one.
@@ -62,7 +63,8 @@ Writes a table to a table in a database: replaces its rows, or adds the rows it 
 
 ### What it wraps
 
-- [DuckDB](https://duckdb.org): Reads the table and, through its postgres, mysql and sqlite extensions, writes it to the database in one transaction.
+- [DuckDB](https://duckdb.org): Reads the table and, through its postgres, mysql and sqlite extensions, writes it to SQL databases in one transaction.
+- [PyMongo](https://pymongo.readthedocs.io/): Writes collections to MongoDB under uv: staging and swap for collections this step made, replica-set transactions for others, and `$setOnInsert` upserts for `add_new`.
 
 ### Reads
 
@@ -74,16 +76,16 @@ Writes a table to a table in a database: replaces its rows, or adds the rows it 
 
 | Key | Names | Required | Description |
 |---|---|---|---|
-| `into` | remote | yes | The table in the connection's database that is created, replaced or added to. |
+| `into` | remote | yes | The table or collection in the connection's database that is created, replaced or added to. |
 
 ### Parameters
 
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `connection` | string | yes | none | The connection to write to, declared under `connections:` with `read_only: false`: a `postgres`, `mysql`, `sqlite` or `duckdb` one. |
-| `existing` | boolean | no | `false` | Set `true` to write to a table that was there before this step: one someone else made, or one this step made on another computer. Left `false`, the step writes only to a table it created itself, as arc's record of its runs on this computer shows. |
+| `connection` | string | yes | none | The connection to write to, declared under `connections:` with `read_only: false`: a `postgres`, `mysql`, `sqlite`, `duckdb` or `mongodb` one. |
+| `existing` | boolean | no | `false` | Set `true` to write to a table or collection that was there before this step: one someone else made, or one this step made on another computer. Left `false`, the step writes only to one it created itself, as arc's record of its runs on this computer shows. |
 | `key` | list of string | no | none | With `mode: add_new` only, and required there: the columns that say whether a row is already in the table. No row of the step may hold NULL in one, and no two rows may share a key. |
-| `mode` | one of `replace`, `add_new` | yes | none | `replace` makes the table hold exactly the step's rows: its rows are deleted and the step's inserted in one transaction, and the table itself is never dropped. `add_new` inserts the rows whose `key` is not in the table yet and leaves every row already there as it is. |
+| `mode` | one of `replace`, `add_new` | yes | none | `replace` makes the destination hold exactly the step's rows: SQL rows are deleted and inserted in one transaction without dropping the table; a MongoDB collection this step made is loaded to a staging collection with the same indexes and swapped, and one made elsewhere is replaced in a replica-set transaction. `add_new` inserts the rows whose `key` is not there yet and leaves every row already there as it is. |
 
 ### Example step
 

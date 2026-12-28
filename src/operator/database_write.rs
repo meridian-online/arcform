@@ -276,6 +276,26 @@ pub(crate) fn address(
     let (usual, variable) = match kind {
         ConnectionType::Postgres => (5432, "PGPORT"),
         ConnectionType::Mysql => (3306, "MYSQL_TCP_PORT"),
+        ConnectionType::Mongodb => {
+            fn named(value: &Option<String>) -> Option<&str> {
+                value.as_deref().filter(|v| !v.trim().is_empty())
+            }
+            let host = named(&connection.host)?;
+            if host.contains(',') || host.starts_with('/') || host.starts_with('@') {
+                return None;
+            }
+            let database = named(&connection.database)?;
+            let srv = connection
+                .options
+                .get("srv")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+            return Some(if srv {
+                format!("mongodb+srv://{}/{database}", host.to_lowercase())
+            } else {
+                let port = connection.port.unwrap_or(27017);
+                format!("mongodb://{}:{port}/{database}", host.to_lowercase())
+            });
+        }
         ConnectionType::Sqlite | ConnectionType::Duckdb => {
             let path = connection.path.as_deref()?;
             return kind
@@ -535,10 +555,13 @@ impl Write<'_> {
             )));
         }
         let asked = self.cfg.destination()?;
+        if connection.r#type == ConnectionType::Mongodb {
+            return self.run_mongodb(&asked);
+        }
         let Some(resolved) = crate::database::resolved_name(connection, &asked) else {
             return Err(Stop::Failed(format!(
                 "connection '{name}' is a {} database, which {NAME} cannot write to: it \
-                 writes to postgres, mysql, sqlite and duckdb connections",
+                 writes to postgres, mysql, sqlite, duckdb and mongodb connections",
                 connection.r#type.canonical_name()
             )));
         };
@@ -570,6 +593,205 @@ impl Write<'_> {
             self.remember(&plan);
         }
         Ok(report)
+    }
+
+    /// Write the step's table to a MongoDB collection through `operators/mongodb/mongodb.py`.
+    ///
+    /// A new collection or one this step made is loaded into a staging collection carrying
+    /// the target's indexes and swapped atomically; a collection made elsewhere (`existing:
+    /// true`) is replaced inside a multi-document transaction (requiring a replica set).
+    /// `add_new` upserts with `$setOnInsert`, leaving existing documents untouched.
+    fn run_mongodb(&self, asked: &TableRef) -> std::result::Result<Report, Stop> {
+        let connection = &self.handed.connection;
+        let collection = crate::database::mongodb::collection_name(connection, asked)
+            .map_err(|e| Stop::Failed(e.message))?;
+        let into = TableRef::new(None, &collection);
+
+        self.in_time()?;
+        let conn = self.session()?;
+        let (source, scratch, jsonl_path) = within(&conn, self.deadline, &self.settling, || {
+            self.in_time()?;
+            let source = self.source_columns(&conn)?;
+            self.in_time()?;
+            let rows_expr = self.rows(&conn, &source)?;
+            if self.cfg.mode == Mode::AddNew {
+                self.check_mongodb_add_new_keys(&conn, &rows_expr)?;
+            }
+            let scratch = crate::inspect::ScratchDir::new()
+                .map_err(|e| Stop::Failed(format!("create scratch dir: {e}")))?;
+            let jsonl_path = scratch.path().join("rows.jsonl");
+            let out_lit = format!("'{}'", jsonl_path.to_string_lossy().replace('\'', "''"));
+            let select = source
+                .iter()
+                .map(|(col, _)| ident(col))
+                .collect::<Vec<_>>()
+                .join(", ");
+            conn.execute_batch(&format!(
+                "COPY (SELECT {select} FROM {rows_expr}) TO {out_lit} (FORMAT json);"
+            ))
+            .map_err(|e| Stop::Failed(format!("export `{}` to JSON Lines: {e}", self.cfg.table)))?;
+            Ok::<_, Stop>((source, scratch, jsonl_path))
+        })?;
+
+        self.in_time()?;
+        let here = self.address();
+        let made_here = self.handed.made.as_ref().is_some_and(|made| {
+            here.as_deref() == Some(made.address.as_str()) && made.table == into.to_string()
+        });
+        let (conn_payload, mut secrets) =
+            crate::database::mongodb::connection_payload(connection, &self.handed.env)
+                .map_err(|e| Stop::Failed(e.message))?;
+        secrets.extend(self.handed.scrub.iter().cloned());
+
+        let timeout = match self.deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(Stop::TimedOut);
+                }
+                left
+            }
+            // MongoDB's default transaction lifetime limit is 60 seconds.
+            None => std::time::Duration::from_secs(DESCRIBE_SECONDS),
+        };
+        let timeout_ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let req = serde_json::json!({
+            "action": "write",
+            "connection": conn_payload,
+            "collection": collection,
+            "in_path": jsonl_path.to_string_lossy(),
+            "mode": match self.cfg.mode {
+                Mode::Replace => "replace",
+                Mode::AddNew => "add_new",
+            },
+            "key": self.cfg.key,
+            "existing": self.cfg.existing,
+            "made_here": made_here,
+            "connection_name": self.handed.name,
+            "step_name": self.step(),
+            "timeout_ms": timeout_ms,
+        });
+
+        let wall = if self.deadline.is_some() {
+            timeout
+        } else {
+            timeout.saturating_add(std::time::Duration::from_secs(5))
+        };
+        let payload = crate::database::mongodb::run_script(
+            &req,
+            &secrets,
+            wall,
+            None,
+            None,
+            Some(self.ctx.strip_env),
+        )
+        .map_err(|e| {
+            if e.code == crate::database::DatabaseErrorCode::TimeLimit {
+                Stop::TimedOut
+            } else {
+                Stop::Failed(e.message)
+            }
+        })?;
+        drop(scratch);
+
+        let created = payload
+            .get("created")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let deleted = payload
+            .get("deleted")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let inserted = payload
+            .get("inserted")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let already_present = payload
+            .get("already_present")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let record_made = payload
+            .get("made_here")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(created);
+
+        if record_made {
+            let plan = Plan {
+                into: into.clone(),
+                create: created,
+                columns: source.iter().map(|(c, _)| c.clone()).collect(),
+                source,
+                add: Vec::new(),
+                made_here: true,
+            };
+            self.remember(&plan);
+        }
+
+        Ok(Report {
+            into,
+            created,
+            deleted,
+            inserted,
+            already_present,
+            added_columns: Vec::new(),
+        })
+    }
+
+    /// Check that an `add_new` write to MongoDB has no NULLs and no repeated values in
+    /// its `key` columns before sending anything to the server.
+    fn check_mongodb_add_new_keys(
+        &self,
+        conn: &duckdb::Connection,
+        rows_expr: &str,
+    ) -> std::result::Result<(), String> {
+        let null_cond = self
+            .cfg
+            .key
+            .iter()
+            .map(|c| format!("{} IS NULL", ident(c)))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let nulls: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM {rows_expr} WHERE {null_cond}"),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("check key columns: {e}"))?;
+        if nulls > 0 {
+            return Err(format!(
+                "`key` ({}) has NULL in {nulls} row(s) of `{}`",
+                list(&self.cfg.key),
+                self.cfg.table
+            ));
+        }
+        let key_cols = self
+            .cfg
+            .key
+            .iter()
+            .map(|c| ident(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let dupes: i64 = conn
+            .query_row(
+                &format!(
+                    "SELECT count(*) FROM (SELECT 1 FROM {rows_expr} GROUP BY {key_cols} \
+                     HAVING count(*) > 1)"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("check duplicate keys: {e}"))?;
+        if dupes > 0 {
+            return Err(format!(
+                "`key` ({}) repeats a value in `{}`",
+                list(&self.cfg.key),
+                self.cfg.table
+            ));
+        }
+        Ok(())
     }
 
     /// Where this step's connection reaches, if that can be told. See [`address`].

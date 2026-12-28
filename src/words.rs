@@ -1001,6 +1001,7 @@ mod tests {
             ("statistics_read", Stage::Connect),
             ("pdf_read", Stage::Connect),
             ("evtx_read", Stage::Connect),
+            ("mongodb_read", Stage::Connect),
             ("uv", Stage::Shape),
             ("bun", Stage::Shape),
             ("uvr", Stage::Shape),

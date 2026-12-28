@@ -2464,3 +2464,568 @@ steps:
         json!([["Wake up to WonderWidgets!", "all"], ["Overview", "all"]])
     );
 }
+
+/// Helper talking to either `arc-test-mongodb` (standalone) or `arc-test-mongodb-rs`
+/// (one-member replica set) directly via `mongosh` in Docker for test setup and assertions.
+struct MongoTestServer {
+    container: &'static str,
+    host: String,
+    port: u16,
+    database: String,
+    user: String,
+    password: String,
+    replica_set: Option<String>,
+    container_port: u16,
+}
+
+impl MongoTestServer {
+    fn standalone() -> Self {
+        let _ = address("MONGODB");
+        Self {
+            container: "arc-test-mongodb",
+            host: setting("ARC_TEST_HOST"),
+            port: setting("ARC_TEST_MONGODB_PORT").parse().unwrap(),
+            database: setting("ARC_TEST_DATABASE"),
+            user: setting("ARC_TEST_USER"),
+            password: setting("ARC_TEST_PASSWORD"),
+            replica_set: None,
+            container_port: 27017,
+        }
+    }
+
+    fn replica_set() -> Self {
+        let _ = address("MONGODB_RS");
+        let port: u16 = setting("ARC_TEST_MONGODB_RS_PORT").parse().unwrap();
+        Self {
+            container: "arc-test-mongodb-rs",
+            host: setting("ARC_TEST_HOST"),
+            port,
+            database: setting("ARC_TEST_DATABASE"),
+            user: setting("ARC_TEST_USER"),
+            password: setting("ARC_TEST_PASSWORD"),
+            replica_set: Some(setting("ARC_TEST_MONGODB_RS_NAME")),
+            container_port: port,
+        }
+    }
+
+    fn eval(&self, js: &str) -> String {
+        let out = Command::new("docker")
+            .args([
+                "exec",
+                self.container,
+                "mongosh",
+                "--quiet",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &self.container_port.to_string(),
+                "--username",
+                &self.user,
+                "--password",
+                &self.password,
+                "--authenticationDatabase",
+                "admin",
+                &self.database,
+                "--eval",
+                js,
+            ])
+            .output()
+            .expect("run docker exec mongosh");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            out.status.success(),
+            "mongosh failed on {}:\nstdout:\n{stdout}\nstderr:\n{}",
+            self.container,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout.trim().to_string()
+    }
+
+    fn connection_yaml(&self, alias: &str, read_only: bool) -> String {
+        let mut yaml = format!(
+            "  {alias}:\n    type: mongodb\n    host: {}\n    port: {}\n    database: {}\n    \
+             read_only: {read_only}\n    credentials:\n      user: MONGO_USER\n      \
+             password: MONGO_PASSWORD\n",
+            self.host, self.port, self.database
+        );
+        if let Some(rs) = &self.replica_set {
+            yaml.push_str(&format!("    options:\n      replica_set: {rs}\n"));
+        }
+        yaml
+    }
+
+    fn connection_json(&self) -> String {
+        let mut obj = json!({
+            "type": "mongodb",
+            "host": self.host,
+            "port": self.port,
+            "database": self.database,
+            "credentials": {
+                "user": "MONGO_USER",
+                "password": "MONGO_PASSWORD",
+            },
+        });
+        if let Some(rs) = &self.replica_set {
+            obj["options"] = json!({ "replica_set": rs });
+        }
+        obj.to_string()
+    }
+
+    fn attach_env(&self, p: Protocol) -> Protocol {
+        p.env("MONGO_USER", &self.user)
+            .env("MONGO_PASSWORD", &self.password)
+    }
+
+    fn drop(&self, collection: &str) {
+        let _ = self.eval(&format!("db.getCollection({collection:?}).drop();"));
+    }
+}
+
+#[test]
+#[ignore = "needs MongoDB and uv: scripts/test-services.sh up"]
+fn mongodb_is_browsed_and_read_with_nesting_kept() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let server = MongoTestServer::standalone();
+    let coll = unique("mongo_browse");
+    server.eval(&format!(
+        "db.getCollection({coll:?}).insertMany([\
+           {{ sku: 'A', customer: {{ name: 'Ann', city: 'Sydney' }}, tags: ['vip', 'early'], score: 42 }},\
+           {{ sku: 'B', customer: {{ name: 'Bo', city: 'Melbourne' }}, tags: ['new'], score: 'pending' }}\
+         ]);"
+    ));
+
+    let p = server.attach_env(Protocol::new(&format!(
+        "name: mongo_browse_read\nconnections:\n{}steps:\n  \
+         - name: read_all\n    op: mongodb_read@1\n    with:\n      connection: docs\n      \
+           collection: {coll}\n      output: all_orders\n  \
+         - name: read_fields\n    op: mongodb_read@1\n    with:\n      connection: docs\n      \
+           collection: {coll}\n      output: projected\n      fields: [sku, customer]\n  \
+         - name: read_pipe\n    op: mongodb_read@1\n    with:\n      connection: docs\n      \
+           collection: {coll}\n      output: filtered\n      \
+           pipeline: '[{{\"$match\": {{\"sku\": \"A\"}}}}, {{\"$project\": {{\"_id\": 0, \"sku\": 1, \"city\": \"$customer.city\"}}}}]'\n",
+        server.connection_yaml("docs", true),
+    )));
+
+    // 1. One-shot CLI browse: tables, describe, sample.
+    let tables: Value =
+        serde_json::from_str(&p.arc(&["database", "tables", "--connection", "docs", "--json"]))
+            .unwrap();
+    let entry = tables["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == coll)
+        .expect("collection listed");
+    assert_eq!(entry["kind"], "collection");
+    assert_eq!(entry["estimated_rows"], 2);
+    assert_eq!(entry["columns"], json!([]));
+
+    let described: Value = serde_json::from_str(&p.arc(&[
+        "database",
+        "describe",
+        &coll,
+        "--connection",
+        "docs",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(described["primary_key"], json!(["_id"]));
+    assert_eq!(described["transactional"], false);
+    let cols = described["columns"].as_array().unwrap();
+    let score_col = cols.iter().find(|c| c["name"] == "score").unwrap();
+    assert_eq!(score_col["type"], "mixed");
+    assert_eq!(score_col["as_text"], true);
+
+    let sample_dir = tempfile::tempdir().unwrap();
+    let sample_dir_str = sample_dir.path().to_str().unwrap();
+    let sampled: Value = serde_json::from_str(&p.arc(&[
+        "database",
+        "sample",
+        &coll,
+        "--connection",
+        "docs",
+        "--into",
+        sample_dir_str,
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(sampled["method"], "$sample");
+    assert_eq!(sampled["files"][0]["rows"], 2);
+
+    // 2. Browsing session (`arc database serve`): tables + pipeline query + SQL refused.
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(p.path(""))
+        .args(["database", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn arc database serve");
+    let mut stdin = serve.stdin.take().unwrap();
+    let mut stdout = BufReader::new(serve.stdout.take().unwrap());
+    let mut next_line = || -> Value {
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "serve closed stdout");
+        serde_json::from_str(line.trim()).unwrap()
+    };
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "connections": { "docs": serde_json::from_str::<Value>(&server.connection_json()).unwrap() },
+            "secrets": { "MONGO_USER": server.user, "MONGO_PASSWORD": server.password }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    assert_eq!(next_line(), json!({ "ready": true }));
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "id": 1, "do": "tables", "on": "docs" })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let r1 = next_line();
+    assert!(
+        r1["ok"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == coll),
+        "{r1:#}"
+    );
+
+    let serve_out = tempfile::tempdir().unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "id": 2,
+            "do": "query",
+            "on": "docs",
+            "in": "duckdb",
+            "sql": "SELECT * FROM docs.orders",
+            "into": serve_out.path().to_str().unwrap()
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let r2 = next_line();
+    assert_eq!(r2["error"]["code"], "refused", "{r2:#}");
+    assert!(
+        r2["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Use a mongodb_read step"),
+        "{r2:#}"
+    );
+    drop(stdin);
+    assert!(serve.wait().unwrap().success());
+
+    // 3. `mongodb_read@1` via `arc run`: embedded doc -> STRUCT, array -> LIST, mixed -> JSON.
+    p.arc(&["run"]);
+    let types = p.rows(
+        "SELECT typeof(customer), typeof(tags), typeof(score) FROM all_orders ORDER BY sku LIMIT 1",
+    );
+    let row = types[0].as_array().unwrap();
+    assert!(
+        row[0].as_str().unwrap().starts_with("STRUCT("),
+        "expected STRUCT for embedded doc: {row:?}"
+    );
+    assert!(
+        row[1].as_str().unwrap().ends_with("[]"),
+        "expected LIST for array: {row:?}"
+    );
+    assert_eq!(
+        row[2], "JSON",
+        "expected JSON for mixed-type field: {row:?}"
+    );
+
+    assert_eq!(
+        p.rows("SELECT sku, customer.name, len(tags), score::VARCHAR FROM all_orders ORDER BY sku"),
+        json!([["A", "Ann", 2, "42"], ["B", "Bo", 1, "\"pending\""]])
+    );
+    assert_eq!(
+        p.rows("SELECT sku, customer.city FROM projected ORDER BY sku"),
+        json!([["A", "Sydney"], ["B", "Melbourne"]])
+    );
+    assert_eq!(
+        p.rows("SELECT sku, city FROM filtered"),
+        json!([["A", "Sydney"]])
+    );
+
+    server.drop(&coll);
+}
+
+#[test]
+#[ignore = "needs MongoDB and uv: scripts/test-services.sh up"]
+fn a_pipeline_that_writes_is_refused() {
+    let server = MongoTestServer::standalone();
+    let coll = unique("mongo_pipe_src");
+    let sink = unique("mongo_pipe_evil");
+    server.eval(&format!(
+        "db.getCollection({coll:?}).insertOne({{ x: 1 }});"
+    ));
+
+    let bad_pipelines = [
+        json!([{ "$out": sink }]),
+        json!([{ "$merge": { "into": sink } }]),
+        json!([{ "$facet": { "a": [{ "$match": {} }, { "$out": sink }] } }]),
+        json!([{ "$facet": { "b": [{ "$merge": { "into": sink } }] } }]),
+        json!([{ "$unionWith": { "coll": coll, "pipeline": [{ "$out": sink }] } }]),
+        json!([{ "$unionWith": { "coll": coll, "pipeline": [{ "$merge": { "into": sink } }] } }]),
+    ];
+
+    for pipe in &bad_pipelines {
+        let pipe_str = pipe.to_string();
+        let p = server.attach_env(Protocol::new(&format!(
+            "name: mongo_bad_pipe\nconnections:\n{}steps:\n  \
+             - name: bad\n    op: mongodb_read@1\n    with:\n      connection: docs\n      \
+               collection: {coll}\n      output: out\n      pipeline: {pipe_str:?}\n",
+            server.connection_yaml("docs", true),
+        )));
+        let err = p.run_fails_plain();
+        assert!(
+            err.contains("writes to the database"),
+            "pipeline {pipe_str} not refused cleanly:\n{err}"
+        );
+    }
+
+    // Confirm none of the refused pipelines created the target collection.
+    assert_eq!(
+        server.eval(&format!("db.getCollectionNames().includes({sink:?})")),
+        "false"
+    );
+    server.drop(&coll);
+    server.drop(&sink);
+}
+
+#[test]
+#[ignore = "needs MongoDB and uv: scripts/test-services.sh up"]
+fn mongodb_replace_keeps_the_old_documents_when_it_fails() {
+    let server = MongoTestServer::standalone();
+    let coll = unique("mongo_fail_replace");
+
+    let p = server.attach_env(Protocol::new(&format!(
+        "name: mongo_fail_replace\nconnections:\n{}steps:\n  \
+         - name: rows\n    sql: rows.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: rows\n      \
+           connection: docs\n      into: {coll}\n      mode: replace\n",
+        server.connection_yaml("docs", false),
+    )));
+    p.write(
+        "rows.sql",
+        "CREATE OR REPLACE TABLE rows AS SELECT 'A' AS code, 1 AS n UNION ALL SELECT 'B', 2;\n",
+    );
+    // First run creates the collection and records it as made by this step.
+    p.arc(&["run", "--publish"]);
+    assert_eq!(
+        server.eval(&format!("db.getCollection({coll:?}).countDocuments({{}})")),
+        "2"
+    );
+
+    // Add a unique index on `code`: staging+swap copies this index onto staging before inserting.
+    server.eval(&format!(
+        "db.getCollection({coll:?}).createIndex({{ code: 1 }}, {{ unique: true }});"
+    ));
+
+    // Second run tries to replace with duplicate `code` values -> staging insert fails,
+    // staging is dropped, and the original 2 documents stay intact.
+    p.write(
+        "rows.sql",
+        "CREATE OR REPLACE TABLE rows AS SELECT 'X' AS code, 10 AS n UNION ALL SELECT 'X', 20;\n",
+    );
+    let err = p.run_fails();
+    assert!(
+        err.to_lowercase().contains("duplicate") || err.contains("E11000"),
+        "expected unique-index error:\n{err}"
+    );
+    assert_eq!(
+        server.eval(&format!(
+            "JSON.stringify(db.getCollection({coll:?}).find({{}}, {{_id: 0}}).sort({{code: 1}}).toArray())"
+        )),
+        r#"[{"code":"A","n":1},{"code":"B","n":2}]"#
+    );
+    // No leftover staging collections.
+    assert_eq!(
+        server.eval("db.getCollectionNames().filter(n => n.startsWith('__arc_stage_')).length"),
+        "0"
+    );
+
+    server.drop(&coll);
+}
+
+#[test]
+#[ignore = "needs MongoDB and uv: scripts/test-services.sh up"]
+fn replace_on_a_collection_made_elsewhere_needs_a_replica_set() {
+    // 1. Standalone server: replacing a collection made elsewhere is refused, naming why.
+    let standalone = MongoTestServer::standalone();
+    let coll_sa = unique("mongo_ext_sa");
+    standalone.eval(&format!(
+        "db.getCollection({coll_sa:?}).insertOne({{ code: 'OLD', n: 1 }});"
+    ));
+    let p_sa = standalone.attach_env(Protocol::new(&format!(
+        "name: mongo_ext_sa\nconnections:\n{}steps:\n  \
+         - name: rows\n    sql: rows.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: rows\n      \
+           connection: docs\n      into: {coll_sa}\n      mode: replace\n      existing: true\n",
+        standalone.connection_yaml("docs", false),
+    )));
+    p_sa.write(
+        "rows.sql",
+        "CREATE OR REPLACE TABLE rows AS SELECT 'NEW' AS code, 2 AS n;\n",
+    );
+    let err = p_sa.run_fails();
+    assert!(
+        err.contains("replica set"),
+        "expected refusal naming replica set:\n{err}"
+    );
+    assert_eq!(
+        standalone.eval(&format!(
+            "JSON.stringify(db.getCollection({coll_sa:?}).find({{}}, {{_id: 0}}).toArray())"
+        )),
+        r#"[{"code":"OLD","n":1}]"#
+    );
+    standalone.drop(&coll_sa);
+
+    // 2. Replica set (`mongodb-rs`): refused without `existing: true`, succeeds in one
+    // transaction with `existing: true`, and rolls back when a write violates a constraint.
+    let rs = MongoTestServer::replica_set();
+    let coll_rs = unique("mongo_ext_rs");
+    rs.eval(&format!(
+        "db.getCollection({coll_rs:?}).insertOne({{ code: 'OLD', n: 1 }});\
+         db.getCollection({coll_rs:?}).createIndex({{ code: 1 }}, {{ unique: true }});"
+    ));
+
+    let p_no_existing = rs.attach_env(Protocol::new(&format!(
+        "name: mongo_ext_no_flag\nconnections:\n{}steps:\n  \
+         - name: rows\n    sql: rows.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: rows\n      \
+           connection: docs\n      into: {coll_rs}\n      mode: replace\n",
+        rs.connection_yaml("docs", false),
+    )));
+    p_no_existing.write(
+        "rows.sql",
+        "CREATE OR REPLACE TABLE rows AS SELECT 'NEW' AS code, 2 AS n;\n",
+    );
+    let err = p_no_existing.run_fails();
+    assert!(
+        err.contains("existing: true"),
+        "expected refusal asking for existing: true:\n{err}"
+    );
+
+    let p_rs = rs.attach_env(Protocol::new(&format!(
+        "name: mongo_ext_rs\nconnections:\n{}steps:\n  \
+         - name: rows\n    sql: rows.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: rows\n      \
+           connection: docs\n      into: {coll_rs}\n      mode: replace\n      existing: true\n",
+        rs.connection_yaml("docs", false),
+    )));
+    // First attempt fails mid-transaction (duplicate key) -> OLD doc must remain!
+    p_rs.write(
+        "rows.sql",
+        "CREATE OR REPLACE TABLE rows AS SELECT 'BAD' AS code, 1 AS n UNION ALL SELECT 'BAD', 2;\n",
+    );
+    let _ = p_rs.run_fails();
+    assert_eq!(
+        rs.eval(&format!(
+            "JSON.stringify(db.getCollection({coll_rs:?}).find({{}}, {{_id: 0}}).toArray())"
+        )),
+        r#"[{"code":"OLD","n":1}]"#
+    );
+
+    // Valid replace commits in one transaction and replaces OLD with NEW1, NEW2.
+    p_rs.write(
+        "rows.sql",
+        "CREATE OR REPLACE TABLE rows AS SELECT 'NEW1' AS code, 10 AS n UNION ALL SELECT 'NEW2', 20;\n",
+    );
+    p_rs.arc(&["run", "--publish"]);
+    assert_eq!(
+        rs.eval(&format!(
+            "JSON.stringify(db.getCollection({coll_rs:?}).find({{}}, {{_id: 0}}).sort({{code: 1}}).toArray())"
+        )),
+        r#"[{"code":"NEW1","n":10},{"code":"NEW2","n":20}]"#
+    );
+
+    rs.drop(&coll_rs);
+}
+
+#[test]
+#[ignore = "needs MongoDB and uv: scripts/test-services.sh up"]
+fn add_new_leaves_existing_documents_alone() {
+    let server = MongoTestServer::standalone();
+    let coll = unique("mongo_add_new");
+    server.eval(&format!(
+        "db.getCollection({coll:?}).insertOne({{ sku: 'A', amount: 999, note: 'hand-edited' }});"
+    ));
+
+    let p = server.attach_env(Protocol::new(&format!(
+        "name: mongo_add_new\nconnections:\n{}steps:\n  \
+         - name: rows\n    sql: rows.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: rows\n      \
+           connection: docs\n      into: {coll}\n      mode: add_new\n      key: [sku]\n      \
+           existing: true\n",
+        server.connection_yaml("docs", false),
+    )));
+    p.write(
+        "rows.sql",
+        "CREATE OR REPLACE TABLE rows AS \
+         SELECT 'A' AS sku, 10 AS amount UNION ALL SELECT 'B', 20;\n",
+    );
+
+    // First publish inserts B and leaves A completely untouched (amount=999, note='hand-edited').
+    p.arc(&["run", "--publish"]);
+    assert_eq!(
+        server.eval(&format!(
+            "JSON.stringify(db.getCollection({coll:?}).find({{}}, {{_id: 0}}).sort({{sku: 1}}).toArray())"
+        )),
+        r#"[{"sku":"A","amount":999,"note":"hand-edited"},{"sku":"B","amount":20}]"#
+    );
+
+    // Second publish adds nothing and still leaves both documents untouched.
+    let second = p.arc(&["run", "--publish"]);
+    let _ = second;
+    assert_eq!(
+        server.eval(&format!("db.getCollection({coll:?}).countDocuments({{}})")),
+        "2"
+    );
+
+    server.drop(&coll);
+}
+
+#[test]
+#[ignore = "needs MongoDB and uv: scripts/test-services.sh up"]
+fn read_only_on_the_command_line_refuses_a_mongodb_write() {
+    let server = MongoTestServer::standalone();
+    let coll = unique("mongo_ro_cli");
+    let p = server.attach_env(Protocol::new(&format!(
+        "name: mongo_ro_cli\nconnections:\n{}steps:\n  \
+         - name: rows\n    sql: rows.sql\n  \
+         - name: send\n    op: database_write@1\n    with:\n      table: rows\n      \
+           connection: docs\n      into: {coll}\n      mode: replace\n",
+        server.connection_yaml("docs", false),
+    )));
+    p.write(
+        "rows.sql",
+        "CREATE OR REPLACE TABLE rows AS SELECT 1 AS n;\n",
+    );
+
+    let out = p.spawn(&["run", "--publish", "--read-only", "docs"]);
+    let said = common::strip_ansi(&String::from_utf8_lossy(&out.stdout))
+        + &common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "expected refusal:\n{said}");
+    assert!(
+        said.contains("read-only"),
+        "expected read-only refusal:\n{said}"
+    );
+    assert_eq!(
+        server.eval(&format!("db.getCollectionNames().includes({coll:?})")),
+        "false"
+    );
+    server.drop(&coll);
+}

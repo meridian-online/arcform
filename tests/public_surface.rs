@@ -280,7 +280,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 234] = [
+const MODULE_FILES: [&str; 236] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -319,6 +319,8 @@ const MODULE_FILES: [&str; 234] = [
     // What each kind of database says of its tables, keys and kept statistics. Private
     // to the crate.
     "database/catalog.rs",
+    // MongoDB browsing and shared pymongo runner under uv. Private to the crate.
+    "database/mongodb.rs",
     // A sample of one table to Parquet, with the parent rows its keys name. Private to
     // the crate.
     "database/sample.rs",
@@ -470,6 +472,9 @@ const MODULE_FILES: [&str; 234] = [
     // `model_store`, a trained model table kept as a folder of files. Private to the
     // crate: it exports nothing.
     "operator/model_store.rs",
+    // `mongodb_read`, reading a MongoDB collection or aggregation pipeline into a table.
+    // Private to the crate: it exports nothing.
+    "operator/mongodb_read.rs",
     // `opendal_fetch`, over OpenDAL. Private to the crate: it exports nothing.
     "operator/opendal_fetch.rs",
     "operator/opendal_list.rs",

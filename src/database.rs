@@ -17,17 +17,17 @@
 //! credential the connection was given before it leaves this module.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use crate::connection::{Connection, ConnectionType, PostgresSession};
+use crate::connection::{Connection, ConnectionType, PostgresSession, mongodb_sql_refusal};
 use crate::secrets::SecretResolver;
 
 mod catalog;
+pub(crate) mod mongodb;
 mod sample;
 pub(crate) mod serve;
 pub(crate) mod types;
@@ -230,6 +230,115 @@ fn greeted(stream: &std::net::TcpStream, deadline: Instant) -> Result<(), String
 /// nor is opening a DuckDB file at a web or object-store address, nor connecting to a
 /// PostgreSQL `host` that lists several hosts, each of which gets its own
 /// `connect_timeout`, nor connecting to a MySQL host named only by `MYSQL_HOST`.
+/// A browsing connection handle: either a DuckDB-attached SQL database or a MongoDB
+/// handle reached through `pymongo`.
+pub(crate) enum ConnectionHandle {
+    Attached(Box<Attached>),
+    MongoDb(Box<mongodb::MongoDb>),
+}
+
+impl ConnectionHandle {
+    pub(crate) fn query_duckdb(
+        &self,
+        sql: &str,
+        protocol: Option<&Path>,
+        into: &Path,
+        limits: &Limits,
+    ) -> Result<Sample, DatabaseError> {
+        match self {
+            Self::Attached(attached) => attached.query_duckdb(sql, protocol, into, limits),
+            Self::MongoDb(mongo) => Err(DatabaseError::new(
+                DatabaseErrorCode::Refused,
+                mongodb_sql_refusal(mongo.alias()),
+            )),
+        }
+    }
+
+    pub(super) fn interrupt_handle(&self) -> Option<Arc<duckdb::InterruptHandle>> {
+        match self {
+            Self::Attached(attached) => Some(attached.interrupt_handle()),
+            Self::MongoDb(_) => None,
+        }
+    }
+
+    pub(super) fn pg_cancel_info(&self) -> Option<PgCancelInfo> {
+        match self {
+            Self::Attached(attached) => attached.pg_cancel_info(),
+            Self::MongoDb(_) => None,
+        }
+    }
+
+    pub(super) fn mongo_cancel_pid(&self) -> Option<Arc<Mutex<Option<u32>>>> {
+        match self {
+            Self::Attached(_) => None,
+            Self::MongoDb(mongo) => Some(mongo.cancel_pid()),
+        }
+    }
+
+    pub(super) fn clear_first_deadline(&self) {
+        if let Self::Attached(attached) = self {
+            attached.clear_first_deadline();
+        }
+    }
+
+    pub(super) fn set_cancel(&self, flag: Option<Arc<AtomicBool>>) {
+        match self {
+            Self::Attached(attached) => attached.set_cancel(flag),
+            Self::MongoDb(mongo) => mongo.set_cancel(flag),
+        }
+    }
+
+    pub(super) fn is_network(&self) -> bool {
+        match self {
+            Self::Attached(attached) => attached.is_network(),
+            Self::MongoDb(_) => true,
+        }
+    }
+}
+
+impl Remote for ConnectionHandle {
+    fn tables(&self) -> Result<Vec<TableEntry>, DatabaseError> {
+        match self {
+            Self::Attached(attached) => attached.tables(),
+            Self::MongoDb(mongo) => mongo.tables(),
+        }
+    }
+
+    fn describe(&self, table: &TableRef) -> Result<TableDescription, DatabaseError> {
+        match self {
+            Self::Attached(attached) => attached.describe(table),
+            Self::MongoDb(mongo) => mongo.describe(table),
+        }
+    }
+
+    fn sample(
+        &self,
+        table: &TableRef,
+        also: &[TableRef],
+        into: &Path,
+        limits: &Limits,
+    ) -> Result<Sample, DatabaseError> {
+        match self {
+            Self::Attached(attached) => attached.sample(table, also, into, limits),
+            Self::MongoDb(mongo) => mongo.sample(table, also, into, limits),
+        }
+    }
+
+    fn query(&self, sql: &str, into: &Path, limits: &Limits) -> Result<Sample, DatabaseError> {
+        match self {
+            Self::Attached(attached) => attached.query(sql, into, limits),
+            Self::MongoDb(mongo) => mongo.query(sql, into, limits),
+        }
+    }
+
+    fn estimate(&self, sql: &str) -> Result<Option<u64>, DatabaseError> {
+        match self {
+            Self::Attached(attached) => attached.estimate(sql),
+            Self::MongoDb(mongo) => mongo.estimate(sql),
+        }
+    }
+}
+
 #[allow(dead_code)] // Trait-object factory retained for non-DuckDB Remote backends.
 pub(crate) fn open(
     name: &str,
@@ -238,8 +347,32 @@ pub(crate) fn open(
     dir: &Path,
     seconds: u64,
 ) -> Result<Box<dyn Remote>, DatabaseError> {
+    if connection.r#type == ConnectionType::Mongodb {
+        let env = secrets.connection_env_map();
+        return mongodb::MongoDb::open(name, connection, &env, seconds)
+            .map(|m| Box::new(m) as Box<dyn Remote>);
+    }
     open_attached(name, connection, secrets, dir, seconds, None)
         .map(|attached| Box::new(attached) as Box<dyn Remote>)
+}
+
+/// Open `connection` as a [`ConnectionHandle`], dispatching MongoDB to `pymongo` and SQL
+/// databases to DuckDB.
+pub(super) fn open_handle(
+    name: &str,
+    connection: &Connection,
+    secrets: &SecretResolver,
+    dir: &Path,
+    seconds: u64,
+    application_name: Option<String>,
+) -> Result<ConnectionHandle, DatabaseError> {
+    if connection.r#type == ConnectionType::Mongodb {
+        let env = secrets.connection_env_map();
+        return mongodb::MongoDb::open(name, connection, &env, seconds)
+            .map(|m| ConnectionHandle::MongoDb(Box::new(m)));
+    }
+    open_attached(name, connection, secrets, dir, seconds, application_name)
+        .map(|a| ConnectionHandle::Attached(Box::new(a)))
 }
 
 /// Open `connection` as an [`Attached`] handle directly. `application_name`, when set,
@@ -376,10 +509,10 @@ fn open_attached_with(
     Ok(attached)
 }
 
-/// An opened one-shot target for `arc database`: the [`Attached`] connection plus the
+/// An opened one-shot target for `arc database`: the [`ConnectionHandle`] plus the
 /// Protocol's own DuckDB file path, when opened via `--connection` and that file exists.
 pub(crate) struct OpenedTarget {
-    pub(crate) attached: Attached,
+    pub(crate) attached: ConnectionHandle,
     pub(crate) protocol_db: Option<PathBuf>,
 }
 
@@ -415,7 +548,7 @@ pub(crate) fn open_target(
             };
             let dotenv = crate::runner::load_dotenv_files(dir, &manifest.dotenv);
             let resolver = SecretResolver::new(secrets, dotenv);
-            let attached = open_attached(name, declared, &resolver, dir, seconds, None)?;
+            let attached = open_handle(name, declared, &resolver, dir, seconds, None)?;
             let protocol_db = crate::protocol_read::protocol_db_path(dir)
                 .ok()
                 .filter(|path| path.is_file());
@@ -437,8 +570,7 @@ pub(crate) fn open_target(
                 ))
             })?;
             let resolver = SecretResolver::new(secrets, HashMap::new());
-            let attached =
-                open_attached(STANDALONE_NAME, &declared, &resolver, dir, seconds, None)?;
+            let attached = open_handle(STANDALONE_NAME, &declared, &resolver, dir, seconds, None)?;
             Ok(OpenedTarget {
                 attached,
                 protocol_db: None,
@@ -929,6 +1061,34 @@ pub(super) fn query_duckdb_many(
         )
     })?;
 
+    // If the DuckDB SQL explicitly names any MongoDB connection in the session, refuse
+    // pointing at `mongodb_read`; otherwise simply skip MongoDB when attaching SQL databases.
+    let mongo_names: BTreeSet<String> = req
+        .connections
+        .iter()
+        .filter(|(_, c)| c.r#type == ConnectionType::Mongodb)
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect();
+    if !mongo_names.is_empty() {
+        let needs = crate::connection::needed(
+            &stmt,
+            None,
+            &mongo_names,
+            &crate::connection::Definitions::default(),
+        );
+        if let crate::connection::Needs::Only(referenced) = needs
+            && let Some((name, _)) = req.connections.iter().find(|(name, c)| {
+                c.r#type == ConnectionType::Mongodb
+                    && referenced.contains(&name.to_ascii_lowercase())
+            })
+        {
+            return Err(DatabaseError::new(
+                DatabaseErrorCode::Refused,
+                mongodb_sql_refusal(name),
+            ));
+        }
+    }
+
     let time_stopped = || Sample {
         files: Vec::new(),
         method: "duckdb".to_string(),
@@ -937,6 +1097,9 @@ pub(super) fn query_duckdb_many(
     let env = req.secrets.connection_env_map();
     let mut all_secrets = Vec::new();
     for (name, connection) in req.connections {
+        if connection.r#type == ConnectionType::Mongodb {
+            continue;
+        }
         if clock.is_cancelled() {
             return Err(cancelled_error());
         }

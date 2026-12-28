@@ -31,8 +31,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::{
-    Attached, DatabaseError, DatabaseErrorCode, Limits, MultiDuckDbQuery, PgCancelInfo, QueryIn,
-    Remote, TableRef, cancel_postgres_backend, cancelled_error, open_attached, query_duckdb_many,
+    ConnectionHandle, DatabaseError, DatabaseErrorCode, Limits, MultiDuckDbQuery, PgCancelInfo,
+    QueryIn, Remote, TableRef, cancel_postgres_backend, cancelled_error, mongodb, open_handle,
+    query_duckdb_many,
 };
 use crate::connection::{Connection, ConnectionType};
 use crate::secrets::{MAX_SECRETS_INPUT_BYTES, SecretInput, SecretResolver};
@@ -315,6 +316,7 @@ struct RunningCancel {
     id: u64,
     cancelled: Arc<AtomicBool>,
     interrupt: Option<Arc<duckdb::InterruptHandle>>,
+    mongo_pid: Option<Arc<Mutex<Option<u32>>>>,
     pg_cancel: Vec<PgCancelInfo>,
     pg_cancel_handles: Vec<std::thread::JoinHandle<()>>,
 }
@@ -377,6 +379,11 @@ fn trigger_cancel(cancel_state: &Arc<Mutex<CancelState>>, target_id: u64) {
         if let Some(handle) = &running.interrupt {
             handle.interrupt();
         }
+        if let Some(pid_slot) = &running.mongo_pid
+            && let Some(pid) = *pid_slot.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            mongodb::kill_pid(pid);
+        }
         let pg_targets = std::mem::take(&mut running.pg_cancel);
         for info in pg_targets {
             running.pg_cancel_handles.push(std::thread::spawn(move || {
@@ -391,7 +398,7 @@ fn trigger_cancel(cancel_state: &Arc<Mutex<CancelState>>, target_id: u64) {
 /// Live browsing session holding one or more open connections.
 struct Session {
     connections: BTreeMap<String, Connection>,
-    remotes: BTreeMap<String, Attached>,
+    remotes: BTreeMap<String, ConnectionHandle>,
     secrets: SecretResolver,
     secret_values: Vec<String>,
     protocol: Option<PathBuf>,
@@ -403,7 +410,7 @@ impl Session {
         let mut remotes = BTreeMap::new();
         for (name, conn) in &opening.connections {
             let app_name = next_pg_application_name(conn.r#type);
-            let attached = open_attached(
+            let handle = open_handle(
                 name,
                 conn,
                 &opening.secrets,
@@ -414,8 +421,8 @@ impl Session {
             .map_err(|e| scrub_error(e, &opening.secret_values))?;
             // A browsing session holds connections open across idle intervals; each
             // request starts its own clock rather than inheriting the opening deadline.
-            attached.clear_first_deadline();
-            remotes.insert(name.clone(), attached);
+            handle.clear_first_deadline();
+            remotes.insert(name.clone(), handle);
         }
         Ok(Self {
             connections: opening.connections,
@@ -602,6 +609,7 @@ impl Session {
                     id,
                     cancelled: Arc::clone(&cancelled),
                     interrupt: None,
+                    mongo_pid: None,
                     pg_cancel,
                     pg_cancel_handles: Vec::new(),
                 });
@@ -637,10 +645,11 @@ impl Session {
         let target = self.resolve_target_name(request.on())?;
         let mut retried = false;
         loop {
-            let (interrupt, pg_cancel, is_network) = {
+            let (interrupt, mongo_pid, pg_cancel, is_network) = {
                 let remote = self.remotes.get(&target).expect("target resolved");
                 (
                     remote.interrupt_handle(),
+                    remote.mongo_cancel_pid(),
                     remote.pg_cancel_info().into_iter().collect::<Vec<_>>(),
                     remote.is_network(),
                 )
@@ -661,7 +670,8 @@ impl Session {
                 state.running = Some(RunningCancel {
                     id,
                     cancelled: Arc::clone(&cancelled),
-                    interrupt: Some(interrupt),
+                    interrupt,
+                    mongo_pid,
                     pg_cancel,
                     pg_cancel_handles: Vec::new(),
                 });
@@ -692,7 +702,7 @@ impl Session {
                         .expect("connection exists")
                         .clone();
                     let app_name = next_pg_application_name(conn_cfg.r#type);
-                    let fresh = open_attached(
+                    let fresh = open_handle(
                         &target,
                         &conn_cfg,
                         &self.secrets,
@@ -736,7 +746,7 @@ impl Drop for ActiveRequestGuard {
 }
 
 fn run_on_attached(
-    remote: &Attached,
+    remote: &ConnectionHandle,
     request: &Request,
     protocol: Option<&Path>,
 ) -> Result<Value, DatabaseError> {
@@ -1079,7 +1089,9 @@ mod tests {
         )
         .unwrap();
         let session = Session::open(opening).unwrap();
-        let remote = session.remotes.get("shop").unwrap();
+        let ConnectionHandle::Attached(remote) = session.remotes.get("shop").unwrap() else {
+            panic!("expected attached DuckDB handle");
+        };
         // A session connection clears its opening deadline so a request asking for 30s
         // gets a fresh ~30s budget rather than being clamped to the opening 10s budget.
         let left = remote.clock(30).left().unwrap();
