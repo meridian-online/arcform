@@ -97,6 +97,63 @@ pub(super) fn is_upstream_skipped(
         if all_makers_skipped(&|sa| sa.creates_or_contains(read, read_kind)) {
             return Ok(true);
         }
+        if matches!(read_kind, AssetKind::Pattern | AssetKind::Directory) {
+            let mut covered_assets: Vec<(String, AssetKind)> = Vec::new();
+            let mut has_unskipped_maker = false;
+            for name in earlier {
+                let Some(sa) = asset_graph.steps.get(name) else {
+                    continue;
+                };
+                if sa.creates_or_contains(read, read_kind) {
+                    if !contract::is_condition_skipped(step_outcomes, name) {
+                        has_unskipped_maker = true;
+                        break;
+                    }
+                    continue;
+                }
+                let partial = sa.creates_covered_by(read, read_kind);
+                if !partial.is_empty() {
+                    if !contract::is_condition_skipped(step_outcomes, name) {
+                        has_unskipped_maker = true;
+                        break;
+                    }
+                    covered_assets.extend(partial);
+                }
+            }
+            if !has_unskipped_maker && placed_block_assets.drive_skips {
+                for (block_name, placed_sa) in &placed_block_assets.blocks {
+                    if !earlier.iter().any(|name| name == block_name) {
+                        continue;
+                    }
+                    if placed_sa.creates_or_contains(read, read_kind) {
+                        if !contract::is_condition_skipped(step_outcomes, block_name) {
+                            has_unskipped_maker = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    let partial = placed_sa.creates_covered_by(read, read_kind);
+                    if !partial.is_empty() {
+                        if !contract::is_condition_skipped(step_outcomes, block_name) {
+                            has_unskipped_maker = true;
+                            break;
+                        }
+                        covered_assets.extend(partial);
+                    }
+                }
+            }
+            if !has_unskipped_maker
+                && !covered_assets.is_empty()
+                && !has_other_matching_files_on_disk(
+                    dir,
+                    assets.as_written(read),
+                    read_kind,
+                    &covered_assets,
+                )
+            {
+                return Ok(true);
+            }
+        }
     }
     for conn_tables in assets.through_reads.values() {
         for table in conn_tables {
@@ -189,6 +246,77 @@ pub(super) fn is_upstream_skipped(
         }
     }
     Ok(false)
+}
+
+/// Whether disk currently holds any regular file matching `(read_raw, read_kind)` under `dir`
+/// that is NOT accounted for by `skipped_inner` (or their `.arcmeta` sidecars).
+/// Returns `true` conservatively if a directory cannot be read.
+fn has_other_matching_files_on_disk(
+    dir: &Path,
+    read_raw: &str,
+    read_kind: AssetKind,
+    skipped_inner: &[(String, AssetKind)],
+) -> bool {
+    match read_kind {
+        AssetKind::Pattern => {
+            let (root, pattern_rest) = if read_raw.starts_with('/') {
+                (std::path::PathBuf::from("/"), read_raw)
+            } else {
+                (dir.to_path_buf(), read_raw)
+            };
+            let components: Vec<&str> = pattern_rest
+                .split(['/', '\\'])
+                .filter(|c| !c.is_empty() && *c != ".")
+                .collect();
+            if components.is_empty() {
+                return true;
+            }
+            let mut matches = Vec::new();
+            if super::expand_pattern(&root, &components, &mut matches).is_none() {
+                return true;
+            }
+            matches.iter().any(|path| {
+                let rel = path
+                    .strip_prefix(&root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                !contract::file_covered_by_skipped_inner(&rel, skipped_inner)
+            })
+        }
+        AssetKind::Directory => {
+            let rel_root = read_raw.trim_end_matches('/');
+            let full = dir.join(rel_root);
+            if !full.is_dir() {
+                return false;
+            }
+            fn walk(
+                dir_path: &Path,
+                rel_prefix: &str,
+                skipped_inner: &[(String, AssetKind)],
+            ) -> std::result::Result<bool, ()> {
+                let entries = std::fs::read_dir(dir_path).map_err(|_| ())?;
+                for entry in entries {
+                    let entry = entry.map_err(|_| ())?;
+                    let name = entry.file_name();
+                    let child_rel = format!("{rel_prefix}/{}", name.to_string_lossy());
+                    let ft = entry.file_type().map_err(|_| ())?;
+                    if ft.is_dir() {
+                        if walk(&entry.path(), &child_rel, skipped_inner)? {
+                            return Ok(true);
+                        }
+                    } else if ft.is_file()
+                        && !contract::file_covered_by_skipped_inner(&child_rel, skipped_inner)
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            walk(&full, rel_root, skipped_inner).unwrap_or(true)
+        }
+        _ => false,
+    }
 }
 
 /// Skip one leaf step with `reason` (`ConditionNo` or `UpstreamSkipped`), leaving its state

@@ -2880,3 +2880,151 @@ steps:
     let (code, stdout, stderr) = arc_cmd(dir.path(), &["test"], &[]);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
 }
+
+#[test]
+fn arc_test_accepts_conditional_block_with_database_write_and_inner_check() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  send_crm:
+    type: string
+    default: "no"
+connections:
+  crm:
+    type: duckdb
+    path: build/crm.duckdb
+    read_only: false
+steps:
+  - name: stage_prices
+    sql: stage_prices.sql
+  - name: if_crm
+    only_if: "SELECT getenv('ARC_PARAM_SEND_CRM') = 'yes'"
+    steps:
+      - name: write_prices
+        op: database_write@1
+        with:
+          table: staged_prices
+          connection: crm
+          into: prices
+          mode: replace
+      - name: check_prices
+        check: check_prices.sql
+        risk: non-positive crm price
+  - name: read_prices
+    sql: read_prices.sql
+"#,
+        ),
+        (
+            "stage_prices.sql",
+            "CREATE OR REPLACE TABLE staged_prices AS SELECT 1 AS id, 10 AS price;",
+        ),
+        (
+            "check_prices.sql",
+            "SELECT * FROM crm.prices WHERE price <= 0;",
+        ),
+        (
+            "read_prices.sql",
+            "CREATE OR REPLACE TABLE summary AS SELECT count(*) AS n FROM crm.prices;",
+        ),
+        (
+            "tests.yaml",
+            r#"- name: no_send_skips_crm_block
+  risk: conditional block with database_write and inner check must not be refused in arc test
+  params:
+    send_crm: "no"
+  checks:
+    - SELECT * FROM staged_prices WHERE price <= 0
+"#,
+        ),
+    ]);
+    std::fs::create_dir_all(dir.path().join("build")).unwrap();
+    let _crm_conn = duckdb::Connection::open(dir.path().join("build/crm.duckdb")).unwrap();
+    drop(_crm_conn);
+
+    let (code, stdout, stderr) = arc_cmd(dir.path(), &["test"], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+}
+
+#[test]
+fn glob_reader_still_runs_when_other_matching_files_exist_alongside_skipped_block_file() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: seed_base
+    command: "mkdir -p data && printf 'id\\n1\\n' > data/base.csv"
+  - name: maybe_extra
+    only_if: "SELECT false"
+    steps:
+      - name: write_extra
+        sql: write_extra.sql
+  - name: load_all
+    sql: load_all.sql
+"#,
+        ),
+        (
+            "write_extra.sql",
+            "COPY (SELECT 2 AS id) TO 'data/extra.csv' (HEADER, DELIMITER ',');",
+        ),
+        (
+            "load_all.sql",
+            "CREATE OR REPLACE TABLE all_ids AS SELECT count(*) AS n FROM read_csv_auto('data/*.csv');",
+        ),
+    ]);
+
+    // maybe_extra says no, but data/base.csv exists on disk outside what write_extra makes,
+    // so load_all must still run (not be upstream_skipped) and read data/base.csv.
+    let (code, stdout, stderr) = run_params(dir.path(), &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l1 = log(dir.path());
+    assert_eq!(entry(&l1, "load_all")["status"]["state"], "success", "{l1}");
+    assert_eq!(rows(dir.path(), "SELECT n FROM all_ids"), vec![vec!["1"]]);
+}
+
+#[test]
+fn conditional_block_inner_glob_check_is_refused_when_outer_step_also_writes_matching_file() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+steps:
+  - name: write_outer
+    sql: write_outer.sql
+  - name: if_extra
+    only_if: "SELECT true"
+    steps:
+      - name: write_inner
+        sql: write_inner.sql
+      - name: check_all
+        check: check_all.sql
+        risk: negative id in raw files
+"#,
+        ),
+        (
+            "write_outer.sql",
+            "COPY (SELECT 1 AS id) TO 'build/raw/outer.parquet' (FORMAT PARQUET);",
+        ),
+        (
+            "write_inner.sql",
+            "COPY (SELECT 2 AS id) TO 'build/raw/inner.parquet' (FORMAT PARQUET);",
+        ),
+        (
+            "check_all.sql",
+            "SELECT * FROM read_parquet('build/raw/*.parquet') WHERE id <= 0;",
+        ),
+    ]);
+
+    let (code, stdout, stderr) = run_params(dir.path(), &[]);
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("check_all") && combined.contains("if_extra"),
+        "expected refusal for inner glob check covering outer file, got:\n{combined}"
+    );
+}

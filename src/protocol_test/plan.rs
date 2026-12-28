@@ -582,9 +582,48 @@ pub(crate) fn plan_test(
     }
 
     let fixtured_steps: BTreeSet<&str> = placements.iter().map(|p| p.step_name.as_str()).collect();
+    let kept_reads: BTreeSet<String> = manifest
+        .leaves()
+        .into_iter()
+        .filter(|s| !removed_steps.contains(&s.name))
+        .filter_map(|s| graph.steps.get(&s.name))
+        .flat_map(|sa| {
+            sa.reads
+                .iter()
+                .chain(sa.through_reads.values().flatten())
+                .chain(sa.changes.iter())
+                .chain(sa.through_changes.iter())
+                .chain(sa.destroys.iter())
+                .chain(sa.through_destroys.iter())
+                .chain(sa.tracks_creates.iter())
+                .cloned()
+        })
+        .collect();
     let placed_block_assets = placed_block_assets(manifest, graph, |block, step| {
-        let _ = block;
-        removed_steps.iter().any(|r| r == &step.name) && fixtured_steps.contains(step.name.as_str())
+        if !removed_steps.iter().any(|r| r == &step.name) {
+            return false;
+        }
+        if fixtured_steps.contains(step.name.as_str()) {
+            return true;
+        }
+        // Removed publishing steps inside a conditional block (e.g. `database_write@1`
+        // writing a local connection table) still belong to the block whenever the block
+        // keeps another step (such as a check on that table) or a kept step reads/mutates
+        // what the publishing step creates.
+        let block_keeps_a_step = block
+            .steps
+            .iter()
+            .flatten()
+            .any(|inner| !removed_steps.contains(&inner.name));
+        if block_keeps_a_step {
+            return true;
+        }
+        graph.steps.get(&step.name).is_some_and(|sa| {
+            sa.creates
+                .iter()
+                .chain(&sa.through_creates)
+                .any(|asset| kept_reads.contains(asset))
+        })
     });
     // `rewrite_manifest` retains an emptied conditional block (`only_if:`, no `for_each:`)
     // that appears in `placed_block_assets` so its condition still evaluates in the copy;

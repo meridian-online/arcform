@@ -426,7 +426,14 @@ impl AssetGraph {
                 continue;
             };
             for &(alias, path) in &local_files {
-                if needs.includes(alias) && !step_assets.produces.contains(&path.to_lowercase()) {
+                let writes_connection = step_assets.produces.contains(&path.to_lowercase())
+                    || step_assets
+                        .through_creates
+                        .iter()
+                        .chain(&step_assets.through_changes)
+                        .chain(&step_assets.through_destroys)
+                        .any(|t| t.split_once('.').is_some_and(|(a, _)| a == alias));
+                if needs.includes(alias) && !writes_connection {
                     StepAssets::record(
                         &mut step_assets.reads,
                         &mut step_assets.declared_case,
@@ -750,15 +757,15 @@ impl AssetGraph {
                                 .copied()
                                 .unwrap_or_else(|| default_kind_for_declared_name(asset));
                             let (asset, kind) = over_items(asset, kind);
+                            step_assets.record_created(&asset, kind);
                             if kind == AssetKind::Remote
                                 && let Some((alias, _)) = asset.split_once('.')
-                                && let Some(ConnectionAssetTarget::LocalFile(path)) =
-                                    connections.get(&alias.to_lowercase())
+                                && matches!(
+                                    connections.get(&alias.to_lowercase()),
+                                    Some(ConnectionAssetTarget::LocalFile(_))
+                                )
                             {
                                 step_assets.through_creates.insert(asset.to_lowercase());
-                                step_assets.record_changed(path, AssetKind::File);
-                            } else {
-                                step_assets.record_created(&asset, kind);
                             }
                         }
                         for asset in &op_assets.reads {
@@ -1438,39 +1445,59 @@ impl StepAssets {
         self.set_or_contains(&self.produces, read_asset, read_kind)
     }
 
-    /// Whether this step creates `read_asset` directly, creates a `Directory` asset
-    /// containing `read_asset`, or (for `Pattern` and `Directory` reads) creates a file or
-    /// subfolder covered by `read_asset` (excluding in-place `changes`).
+    /// Whether this step creates `read_asset` directly, or creates a `Directory` asset
+    /// containing `read_asset` (covering `File`, `Directory`, and `Pattern` reads while
+    /// excluding in-place `changes`).
     pub(crate) fn creates_or_contains(&self, read_asset: &str, read_kind: AssetKind) -> bool {
-        if self.set_or_contains(&self.creates, read_asset, read_kind) {
-            return true;
-        }
+        self.set_or_contains(&self.creates, read_asset, read_kind)
+    }
+
+    /// Created file/directory/pattern assets of this step that fall inside a `Pattern` or
+    /// `Directory` read (`read_asset`) without matching the whole read via
+    /// [`Self::creates_or_contains`].
+    pub(crate) fn creates_covered_by(
+        &self,
+        read_asset: &str,
+        read_kind: AssetKind,
+    ) -> Vec<(String, AssetKind)> {
+        let mut covered = Vec::new();
         match read_kind {
-            AssetKind::Directory => self.creates.iter().any(|made| {
-                matches!(
-                    self.declared_kind.get(made).copied(),
-                    Some(AssetKind::File | AssetKind::Directory | AssetKind::Pattern)
-                ) && asset_under_directory(made, read_asset)
-            }),
+            AssetKind::Directory => {
+                for made in &self.creates {
+                    let Some(made_kind) = self.declared_kind.get(made).copied() else {
+                        continue;
+                    };
+                    if matches!(
+                        made_kind,
+                        AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+                    ) && asset_under_directory(made, read_asset)
+                    {
+                        covered.push((made.clone(), made_kind));
+                    }
+                }
+            }
             AssetKind::Pattern => {
                 let read_norm = crate::manifest::normalize_declared_path(read_asset);
                 let pat_parts: Vec<&str> = read_norm.split('/').collect();
-                self.creates.iter().any(|made| {
+                for made in &self.creates {
                     let made_kind = self
                         .declared_kind
                         .get(made)
                         .copied()
                         .unwrap_or(AssetKind::Table);
                     if !matches!(made_kind, AssetKind::File | AssetKind::Directory) {
-                        return false;
+                        continue;
                     }
                     let made_norm = crate::manifest::normalize_declared_path(made);
                     let path_parts: Vec<&str> = made_norm.split('/').collect();
-                    crate::runner::pattern_matches(&pat_parts, &path_parts)
-                })
+                    if crate::runner::pattern_matches(&pat_parts, &path_parts) {
+                        covered.push((made_norm, made_kind));
+                    }
+                }
             }
-            _ => false,
+            _ => {}
         }
+        covered
     }
 
     fn set_or_contains(

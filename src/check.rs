@@ -963,7 +963,19 @@ pub(crate) fn refuse_conditional_check_reads_outer(
                     let made_in_block = earlier_steps
                         .iter()
                         .any(|sa| sa.creates_or_contains(asset, read_kind));
-                    if !made_in_block {
+                    let partial_only_in_block = !made_in_block
+                        && matches!(read_kind, AssetKind::Pattern | AssetKind::Directory)
+                        && earlier_steps
+                            .iter()
+                            .any(|sa| !sa.creates_covered_by(asset, read_kind).is_empty())
+                        && !outer_creates_covered_by(
+                            manifest,
+                            graph,
+                            &block.name,
+                            asset,
+                            read_kind,
+                        );
+                    if !made_in_block && !partial_only_in_block {
                         return Err(Error::ManifestValidation(format!(
                             "check '{}' reads '{asset}', which block '{}' doesn't make, so the \
                              block's condition would decide whether it is tested: move the check \
@@ -979,6 +991,54 @@ pub(crate) fn refuse_conditional_check_reads_outer(
         }
     }
     Ok(())
+}
+
+/// Whether any step outside `block_name` (or any declared `inputs:` slot) creates an asset
+/// that matches or falls inside `read_asset` (`Pattern` or `Directory`).
+fn outer_creates_covered_by(
+    manifest: &Manifest,
+    graph: &AssetGraph,
+    block_name: &str,
+    read_asset: &str,
+    read_kind: AssetKind,
+) -> bool {
+    let read_norm = crate::manifest::normalize_declared_path(read_asset).to_lowercase();
+    let pat_parts: Vec<&str> = read_norm.split('/').collect();
+    for spec in manifest.inputs.values() {
+        let input_norm = crate::manifest::normalize_declared_path(&spec.path).to_lowercase();
+        let covered = match read_kind {
+            AssetKind::Directory => {
+                input_norm == read_norm
+                    || input_norm.starts_with(&format!("{read_norm}/"))
+                    || (spec.kind == crate::manifest::InputKind::Directory
+                        && read_norm.starts_with(&format!("{input_norm}/")))
+            }
+            AssetKind::Pattern => {
+                let path_parts: Vec<&str> = input_norm.split('/').collect();
+                crate::runner::pattern_matches(&pat_parts, &path_parts)
+                    || (spec.kind == crate::manifest::InputKind::Directory
+                        && read_norm.starts_with(&format!("{input_norm}/")))
+            }
+            _ => false,
+        };
+        if covered {
+            return true;
+        }
+    }
+    for step in manifest.leaves() {
+        if manifest.block_of(&step.name).map(|b| b.name.as_str()) == Some(block_name) {
+            continue;
+        }
+        let Some(sa) = graph.steps.get(&step.name) else {
+            continue;
+        };
+        if sa.creates_or_contains(read_asset, read_kind)
+            || !sa.creates_covered_by(read_asset, read_kind).is_empty()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn check_sql_shape(

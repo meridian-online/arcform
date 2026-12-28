@@ -1534,7 +1534,10 @@ pub(crate) fn skipped_outputs_for_run(
     skipped
 }
 
-fn file_covered_by_skipped_inner(rel: &str, skipped_inner: &[(String, AssetKind)]) -> bool {
+pub(crate) fn file_covered_by_skipped_inner(
+    rel: &str,
+    skipped_inner: &[(String, AssetKind)],
+) -> bool {
     let rel_norm = crate::manifest::normalize_declared_path(rel).to_lowercase();
     let covered = |candidate: &str| {
         skipped_inner
