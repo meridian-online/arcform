@@ -1598,6 +1598,26 @@ mod tests {
         std::os::unix::fs::symlink(&given, given.join("round")).unwrap();
         assert!(!same_file_within(&dir.join("other.db"), &given));
 
+        // What is in the folder and is neither a file nor a folder is not the file, and
+        // neither is a link that leads nowhere.
+        let _socket = std::os::unix::net::UnixListener::bind(given.join("socket")).unwrap();
+        std::os::unix::fs::symlink(dir.join("nowhere.db"), given.join("dangling")).unwrap();
+        assert!(!same_file_within(&dir.join("other.db"), &given));
+        assert!(same_file_within(&dir.join("linked.db"), &given));
+
+        // A link out of the folder to a file that cannot be looked at is taken to be it.
+        std::fs::create_dir_all(dir.join("locked")).unwrap();
+        std::fs::write(dir.join("locked/x.db"), b"w").unwrap();
+        std::os::unix::fs::symlink(dir.join("locked/x.db"), given.join("peek")).unwrap();
+        assert!(!same_file_within(&dir.join("other.db"), &given));
+        let locked = dir.join("locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let shut = std::fs::metadata(locked.join("x.db")).is_err();
+        let taken = same_file_within(&dir.join("other.db"), &given);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(taken, shut);
+        std::fs::remove_file(given.join("peek")).unwrap();
+
         let closed = given.join("closed");
         // Not listable at all, then listable with nothing in it to be looked at.
         for mode in [0o000, 0o444] {
