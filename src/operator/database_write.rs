@@ -539,7 +539,7 @@ impl Write<'_> {
         let Some(resolved) = crate::database::resolved_name(connection, &asked) else {
             return Err(Stop::Failed(format!(
                 "connection '{name}' is a {} database, which {NAME} cannot write to: it \
-                 writes to postgres, mysql, sqlite and duckdb connections",
+                 writes to postgres, mysql, mssql, sqlite and duckdb connections",
                 connection.r#type.canonical_name()
             )));
         };

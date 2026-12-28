@@ -99,6 +99,7 @@ fn read_as_held(kind: Kind) -> &'static str {
 pub(crate) fn settings_before_write(connection: &Connection) -> &'static str {
     match connection.r#type {
         ConnectionType::Mysql => "SET mysql_tinyint1_as_boolean = false;",
+        ConnectionType::Mssql => "SET mssql_query_timeout = 0;",
         _ => "",
     }
 }
@@ -157,10 +158,23 @@ fn answers_until(
         return Ok(());
     };
     // A list of hosts is libpq's to try in turn, and MySQL's client reaches `localhost`
-    // through its socket file, which a TCP connect says nothing about.
+    // through its socket file, which a TCP connect says nothing about. A SQL Server
+    // named instance (`server\INSTANCE`) with no explicit port resolves its port via SQL
+    // Server Browser (UDP 1434), so skip the TCP probe there; with an explicit port,
+    // probe the server host part.
     if host.contains(',') || (kind == Kind::Mysql && host == "localhost") {
         return Ok(());
     }
+    let host = if kind == Kind::Mssql
+        && let Some((server, _)) = host.split_once('\\')
+    {
+        if connection.port.is_none() || server.is_empty() {
+            return Ok(());
+        }
+        server
+    } else {
+        host
+    };
     let set = ambient_port(kind).and_then(|var| std::env::var(var).ok());
     let Some(port) = port_tried(kind, connection.port, set.as_deref()) else {
         return Ok(());
@@ -1608,15 +1622,30 @@ mod tests {
             "{}",
             error.message
         );
-        // A file, a socket file and a list of hosts are left to what opens them: each of
-        // these would fail if it were tried as one host.
-        for json in [
-            r#"{"type": "sqlite", "path": "a.db"}"#.to_string(),
-            r#"{"type": "postgres", "host": "/no/such/socket/dir"}"#.to_string(),
-            format!(r#"{{"type": "postgres", "host": "127.0.0.1,127.0.0.1", "port": {open}}}"#),
+        // A file, a socket file, a list of hosts and a SQL Server named instance without
+        // an explicit port are left to what opens them: each of these would fail if tried
+        // as one TCP host.
+        for (kind, json) in [
+            (
+                Kind::Postgres,
+                r#"{"type": "sqlite", "path": "a.db"}"#.to_string(),
+            ),
+            (
+                Kind::Postgres,
+                r#"{"type": "postgres", "host": "/no/such/socket/dir"}"#.to_string(),
+            ),
+            (
+                Kind::Postgres,
+                format!(r#"{{"type": "postgres", "host": "127.0.0.1,127.0.0.1", "port": {open}}}"#),
+            ),
+            (
+                Kind::Mssql,
+                r#"{"type": "mssql", "host": "dbserver\\SQLEXPRESS", "database": "app"}"#
+                    .to_string(),
+            ),
         ] {
             assert_eq!(
-                answers(Kind::Postgres, &connection(json.clone()), limit),
+                answers(kind, &connection(json.clone()), limit),
                 Ok(()),
                 "{json}"
             );

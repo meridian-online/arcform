@@ -249,7 +249,7 @@ Arcform reads what each SQL statement reads and produces from DuckDB's own parse
 
 A Protocol can also read from other databases. `connections:` in `arcform.yaml` declares each one by type (`postgres`, `mysql`, `mssql`, `sqlite`, `duckdb`, `ducklake`, `motherduck`, `bigquery`, `snowflake`, `athena`, `redshift`) with its non-secret settings, and names the environment variables that hold its credentials, never the values. A DuckDB step reads an attached table as `<connection>.<schema>.<table>`; a step naming `connection:` holds one query in that database's own SQL, which runs there and lands as a table in the Protocol's DuckDB database; and a top-level `engine: postgres` (or another of those types) is shorthand for one such connection. DuckDB runs every step all the same, attaching the connections through its extensions. `bigquery` and `snowflake` wait on their community extensions joining the vetted list, and `athena` and `redshift` on Arcform pinning the key of AWS's extension repository, so all four are refused before a step runs for now. A step that reaches a remote database runs on every run, and `arc test` never reaches one: such a step takes a table fixture instead. [Architecture](docs/ARCHITECTURE.md) has the detail.
 
-Before writing a step against another database, `arc database` looks inside one, read-only, for PostgreSQL, MySQL, SQLite and DuckDB files:
+Before writing a step against another database, `arc database` looks inside one, read-only, for PostgreSQL, MySQL, SQL Server, SQLite and DuckDB files:
 
 ```sh
 arc database tables --connection app_db                  # every table and view, with the server's row estimate
