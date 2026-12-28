@@ -280,7 +280,7 @@ const WORDS_EXPORTED: [(&str, &str); 8] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 223] = [
+const MODULE_FILES: [&str; 224] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -497,6 +497,9 @@ const MODULE_FILES: [&str; 223] = [
     // `run_protocol`, subflow execution step in a file of its own. Private to the crate:
     // it exports nothing.
     "operator/run_protocol.rs",
+    // `sklearn_linear`, a softmax regression or linear SVM trained with scikit-learn. Private
+    // to the crate: it exports nothing.
+    "operator/sklearn_linear.rs",
     // `splink`, over an embedded Python script. Private to the crate: it exports nothing.
     "operator/splink.rs",
     // `standardise_contact`, names and phone numbers over `human_name` and `phonenumber`.
