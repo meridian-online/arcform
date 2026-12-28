@@ -92,10 +92,10 @@ pub struct StepAssets {
     /// through a local file-backed connection.
     pub(crate) through_creates: BTreeSet<String>,
     /// Subset of `through_creates` whose contents this step replaces when it runs
-    /// (`CREATE OR REPLACE`, `DROP` + `CREATE` in the same step, or `database_write`
-    /// with `mode: replace`). Used for mutation staleness propagation so non-replacing
-    /// creates (`CREATE TABLE IF NOT EXISTS`, `database_write` `mode: add_new`) do not
-    /// force later mutators to repeat on unchanged re-runs.
+    /// (`CREATE OR REPLACE`, `DROP` + `CREATE` in the same step or an earlier step, or
+    /// `database_write` with `mode: replace`). Used for mutation staleness propagation so
+    /// non-replacing creates (`CREATE TABLE IF NOT EXISTS`, `database_write` `mode: add_new`)
+    /// do not force later mutators to repeat on unchanged re-runs.
     pub(crate) through_replaces: BTreeSet<String>,
     pub(crate) through_changes: BTreeSet<String>,
     pub(crate) through_destroys: BTreeSet<String>,

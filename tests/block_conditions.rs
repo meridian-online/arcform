@@ -4568,13 +4568,15 @@ fn two_ungated_commands_feeding_one_glob_skip_appending_reader_until_bytes_chang
             "arcform.yaml",
             r#"name: p
 db: build/p.duckdb
+hooks:
+  on_init:
+    name: init_t
+    sql: init_t.sql
 params:
   b_val:
     type: string
     default: "2"
 steps:
-  - name: init_t
-    sql: init_t.sql
   - name: emit_a
     command: "mkdir -p build/raw && printf 'id\\n1\\n' > build/raw/a.csv"
     produces: [build/raw/a.csv]
@@ -4611,6 +4613,102 @@ steps:
 
     // Run 3 (b.csv bytes change): append_glob re-runs and appends the 2 updated rows (total 4).
     let (code, stdout, stderr) = run_params(dir.path(), &[("b_val", "3")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l3 = log(dir.path());
+    assert_eq!(
+        entry(&l3, "append_glob")["status"]["state"],
+        "success",
+        "{l3}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["4"]]);
+
+    // Upgrade compatibility: replace append_glob's `input_hash` with the plain empty
+    // content hash arc 0.3.0 wrote (when partial file producers were not linked to globs),
+    // re-run unchanged, and confirm append_glob still skips as hash_clean without adding
+    // duplicate rows.
+    let empty_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let status = std::process::Command::new("duckdb")
+        .args([
+            dir.path().join("build/p.duckdb").to_str().unwrap(),
+            &format!(
+                "UPDATE _arcform_state SET input_hash = '{empty_hash}' WHERE step_name = 'append_glob';"
+            ),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let (code, stdout, stderr) = run_params(dir.path(), &[("b_val", "3")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l4 = log(dir.path());
+    assert_eq!(
+        entry(&l4, "append_glob")["status"]["skip_reason"],
+        "hash_clean",
+        "{l4}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["4"]]);
+
+    // Changing a file after the 0.3.0-shaped row still re-runs append_glob.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("b_val", "4")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l5 = log(dir.path());
+    assert_eq!(
+        entry(&l5, "append_glob")["status"]["state"],
+        "success",
+        "{l5}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["6"]]);
+}
+
+#[test]
+fn exact_glob_producer_plus_partial_file_producer_skips_appending_reader_until_bytes_change() {
+    let dir = folder(&[
+        (
+            "arcform.yaml",
+            r#"name: p
+db: build/p.duckdb
+params:
+  extra_val:
+    type: string
+    default: "2"
+steps:
+  - name: init_t
+    sql: init_t.sql
+  - name: emit_glob
+    command: "mkdir -p build/raw && printf 'id\\n1\\n' > build/raw/a.csv"
+    produces: [build/raw/*.csv]
+  - name: emit_extra
+    command: "mkdir -p build/raw && printf 'id\\n%s\\n' \"$ARC_PARAM_EXTRA_VAL\" > build/raw/extra.csv"
+    produces: [build/raw/extra.csv]
+  - name: append_glob
+    sql: append_glob.sql
+"#,
+        ),
+        ("init_t.sql", "CREATE TABLE IF NOT EXISTS t (id INT);"),
+        (
+            "append_glob.sql",
+            "INSERT INTO t SELECT id FROM read_csv_auto('build/raw/*.csv');",
+        ),
+    ]);
+
+    // Run 1: emits a.csv (1) and extra.csv (2), appends 2 rows to t.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("extra_val", "2")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["2"]]);
+
+    // Run 2 (unchanged): both ungated commands rewrite identical bytes; append_glob stays
+    // hash_clean and t still has 2 rows.
+    let (code, stdout, stderr) = run_params(dir.path(), &[("extra_val", "2")]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let l2 = log(dir.path());
+    assert_eq!(
+        entry(&l2, "append_glob")["status"]["skip_reason"],
+        "hash_clean",
+        "{l2}"
+    );
+    assert_eq!(rows(dir.path(), "SELECT count(*) FROM t"), vec![vec!["2"]]);
+
+    // Run 3 (extra.csv bytes change): append_glob re-runs and appends 2 updated rows (total 4).
+    let (code, stdout, stderr) = run_params(dir.path(), &[("extra_val", "3")]);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     let l3 = log(dir.path());
     assert_eq!(
