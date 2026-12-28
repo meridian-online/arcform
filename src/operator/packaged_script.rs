@@ -92,6 +92,38 @@ pub(super) fn refuse_column_names(op: &str, columns: &[(&str, Option<&str>)]) ->
     Ok(())
 }
 
+/// Refuse an empty `label`, and `features` that name nothing, one column twice or the
+/// label itself.
+pub(super) fn refuse_label_and_features(
+    op: &str,
+    label: &str,
+    features: Option<&[String]>,
+) -> Result<()> {
+    let refuse = |why: String| Err(Error::ManifestValidation(format!("{op}: {why}")));
+    if label.is_empty() {
+        return refuse("`label` is empty".to_string());
+    }
+    let Some(features) = features else {
+        return Ok(());
+    };
+    if features.is_empty() {
+        return refuse(
+            "`features` is empty; leave it out to use every column but the label".to_string(),
+        );
+    }
+    for (at, feature) in features.iter().enumerate() {
+        if feature == label {
+            return refuse(format!(
+                "feature {feature:?} is the label, which cannot explain itself"
+            ));
+        }
+        if features[..at].contains(feature) {
+            return refuse(format!("feature {feature:?} is named more than once"));
+        }
+    }
+    Ok(())
+}
+
 /// Refuse, by their names alone, writes that leave the Protocol's folder, overlap one
 /// another or are written over something the step reads.
 pub(super) fn refuse_unsafe_writes(op: &str, reads: &[&String], writes: &[&String]) -> Result<()> {

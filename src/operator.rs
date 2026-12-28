@@ -67,9 +67,11 @@ pub(crate) mod pinned_script;
 mod process;
 mod reconcile;
 mod sklearn_linear;
+mod sklearn_mlp;
 // Only its test reads it: the generated README sections are checked, not built.
 #[cfg(test)]
 mod reference;
+mod rules;
 mod run_protocol;
 mod splink;
 mod standardise_contact;
@@ -500,6 +502,8 @@ static STATSFORECAST: Statsforecast = Statsforecast;
 static SURPRISE: Surprise = Surprise;
 static HMMLEARN: hmmlearn::Hmmlearn = hmmlearn::Hmmlearn;
 static HIGHS: highs::Highs = highs::Highs;
+static SKLEARN_MLP: sklearn_mlp::SklearnMlp = sklearn_mlp::SklearnMlp;
+static RULES: rules::Rules = rules::Rules;
 static YDF_APPLY: ydf_apply::YdfApply = ydf_apply::YdfApply;
 static SKLEARN_LINEAR: sklearn_linear::SklearnLinear = sklearn_linear::SklearnLinear;
 static MODEL_STORE: model_store::ModelStore = model_store::ModelStore;
@@ -559,6 +563,8 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &SURPRISE,
         &HMMLEARN,
         &HIGHS,
+        &SKLEARN_MLP,
+        &RULES,
         &DLT,
         &UMAP_PROJECT,
         &UV,
@@ -832,8 +838,8 @@ pub(crate) fn default_stage(op_ref: &str) -> Option<&'static str> {
         | "standardise_contact"
         | "parse_international_address" => Some("shape"),
         "splink" | "ydf" | "ydf_apply" | "sklearn_linear" | "model_store" | "statsforecast"
-        | "surprise" | "hmmlearn" | "highs" | "umap_project" | "reconcile" | "image_embed"
-        | "analyse_text" | "find_topics" => Some("model"),
+        | "surprise" | "hmmlearn" | "highs" | "sklearn_mlp" | "rules" | "umap_project"
+        | "reconcile" | "image_embed" | "analyse_text" | "find_topics" => Some("model"),
         "parquet_export"
         | "datapackage_describe"
         | "describe_write"
@@ -1191,6 +1197,40 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "summary": { "type": "string", "description": "The Parquet file of one row saying how it went: `status` (`optimal`, `infeasible`, `unbounded` or `time_limit`), `objective` (NULL when there is no solution), `sense`, `problem` (`linear`, `mixed_integer` or `quadratic`), the number of `variables` and `constraints`, and, for a mixed-integer problem, `mip_gap` and `best_bound`. An infeasible or unbounded problem does not fail the step, so check `status` in a later one." }
             }),
             &["variables", "variable", "sense", "out", "summary"],
+        ),
+        "sklearn_mlp" => object(
+            json!({
+                "train": { "type": "string", "description": "The Parquet file the network is trained on, relative to the protocol directory." },
+                "label": { "type": "string", "description": "The column the network learns to predict. A training row with a NULL label is refused: filter it out in a SQL step first." },
+                "model": { "type": "string", "description": "The directory the trained network is saved to, as `model.skops` (the fitted scikit-learn pipeline, which `skops.io.load` reads back without running code from the file) and `model.json` (the library and version that trained it, the SHA-256 of `model.skops`, the features, and how training went). Replaced on every run, so it must be absent, empty or a model this step saved already; the step refuses to replace any other directory. The saved files differ in their bytes from run to run even when the network is the same, so a step reading the directory re-runs after every training." },
+                "task": { "type": "string", "enum": sklearn_mlp::TASKS, "default": "classification", "description": "What the label is. `classification`: a class, held as text, an integer or a boolean, and the prediction is the most probable class. `regression`: a number, and the prediction is a number." },
+                "features": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The columns the network learns from. Leave it out to learn from every column of `train` but the label, which includes an id column if the table has one; name the features to leave such a column out. Each is a number, a boolean or text. Numbers are scaled to mean 0 and variance 1, and each value of a text column becomes an input of its own, up to 1,000 values. A NULL is refused: fill or filter it in a SQL step first." },
+                "hidden_layers": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1, "description": "How many units each hidden layer has, from the input side: `[64, 32]` is a layer of 64, then one of 32. Unset, one layer of 100." },
+                "activation": { "type": "string", "enum": sklearn_mlp::ACTIVATIONS, "default": "relu", "description": "How a hidden unit responds to its input." },
+                "solver": { "type": "string", "enum": sklearn_mlp::SOLVERS, "default": "adam", "description": "How the weights are found. `adam`: gradient descent that sets its own step sizes. `sgd`: plain stochastic gradient descent. `lbfgs`: a method that uses every row at once, often the best on a small table and slow on a large one." },
+                "max_iter": { "type": "integer", "minimum": 1, "default": 200, "description": "The most passes training makes over the rows, or, for `lbfgs`, the most iterations. Training that uses them all prints a line saying so." },
+                "validation_fraction": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1, "description": "The share of the training rows held back to decide when to stop: training ends once the score on them stops improving, and the best network is kept. `model.json` records that score: the share classified correctly, or R squared for a regression. Unset, every row is trained on. Refused with `lbfgs`." },
+                "seed": { "type": "integer", "minimum": 0, "exclusiveMaximum": 4294967296u64, "default": 123456, "description": "The random seed for the starting weights, the order rows are visited in and the rows held back. The same seed and the same rows in the same order train the same network: training runs on one thread." },
+                "score": { "type": "string", "description": "The Parquet file the network is applied to, relative to the protocol directory. Unset, the training table is scored. It needs every feature, with the same types; it need not hold the label. Needs `out`." },
+                "out": { "type": "string", "description": "The Parquet file predictions are written to: every row and column of the scored table, in the file's order, plus the prediction column, and for classification `<prediction column>_probability`, the probability of the predicted class. Unset, the step only trains and saves. Two runs on the same inputs and seed write the same bytes." },
+                "prediction_column": { "type": "string", "default": "prediction", "description": "The name of the prediction column in `out`. The prediction has the label's type for classification and is DOUBLE for regression. Refused when the scored table already has the column. Needs `out`." }
+            }),
+            &["train", "label", "model"],
+        ),
+        "rules" => object(
+            json!({
+                "input": { "type": "string", "description": "The Parquet file the rules describe, relative to the protocol directory." },
+                "label": { "type": "string", "description": "The column that marks the group: text, an integer or a boolean. A row with a NULL label is refused: filter it out in a SQL step first." },
+                "positive": { "type": "string", "description": "The value of `label` that rows in the group hold, as text: quote a number or a boolean (`\"1\"`, `\"true\"`)." },
+                "method": { "type": "string", "enum": rules::METHODS, "default": "ripper", "description": "How rules are found. `ripper`: a short set of rules that together pick out the group, by RIPPER rule induction. `subgroups`: the single descriptions under which the group is most over-represented, each ranked by itself, by an exhaustive subgroup search." },
+                "features": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The columns a rule may test. Leave it out for every column of `input` but the label. Each is a number, a boolean, or text with at most 100 different values. `ripper` refuses a NULL; `subgroups` can test for one." },
+                "max_rules": { "type": "integer", "minimum": 1, "description": "The most rules to write. Unset, `ripper` stops when another rule would not help, and `subgroups` writes 10." },
+                "max_conditions": { "type": "integer", "minimum": 1, "description": "The most columns one rule tests. Unset, `ripper` has no limit and `subgroups` takes 3. The subgroup search grows steeply with it." },
+                "bins": { "type": "integer", "minimum": 2, "default": 10, "description": "How many ranges a number is cut into, each holding about as many rows as its repeated values allow. A column with no more different values than this is tested value by value." },
+                "seed": { "type": "integer", "minimum": 0, "default": 123456, "description": "The random seed for the rows `ripper` holds back to prune its rules. The same seed and the same rows in the same order find the same rules. `subgroups` draws nothing at random, so the seed does not change it." },
+                "out": { "type": "string", "description": "The Parquet file rules are written to, one row for each: `rule` (its number, from 1), `condition` (the rule as a DuckDB SQL condition over the columns of `input`), `rows` (how many it covers), `positives` (how many of those are in the group), `support` (`rows` as a share of the table), `precision` (`positives` as a share of `rows`), `recall` (`positives` as a share of the group), `lift` (`precision` over the group's share of the table) and `quality` (weighted relative accuracy: `support` times `precision` less the group's share). `ripper`'s rules are in the order it learned them and `subgroups`' best first. No rule found writes no rows." }
+            }),
+            &["input", "label", "positive", "out"],
         ),
         "dlt" => object(
             json!({
@@ -1878,9 +1918,10 @@ use serde_json::Value as Json;
 ///
 /// This is not a general JSON Schema validator. It reads the keywords the
 /// operator schemas use and no others: `type` (`object`, `array`, `string`,
-/// `integer`, `number`), `enum`, `properties`, `required`, `additionalProperties`
-/// (`false` or a schema), `items`, `minItems`, `minProperties`, `minimum`,
-/// `exclusiveMaximum` and `pattern`. A keyword it does not read (`default`,
+/// `integer`, `number`, `boolean`), `enum`, `properties`, `required`,
+/// `additionalProperties` (`false` or a schema), `items`, `minItems`, `minProperties`,
+/// `minimum`, `exclusiveMinimum`, `maximum`, `exclusiveMaximum`, `pattern` and
+/// `oneOf`. A keyword it does not read (`default`,
 /// `description`, `x-at-most`) is not checked here; the operator's own typed
 /// parse at load stays the gate for those, as the schema's own doc says.
 /// `every_keyword_a_with_schema_uses_is_one_the_check_reads` fails when a schema
@@ -3148,6 +3189,124 @@ const DESCRIBED: &[Described] = &[
                 "The Parquet file of one row with the solver's status and the objective.",
             ),
         ],
+        sources: &[],
+    },
+    Described {
+        name: "sklearn_mlp",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Trains a small neural network with scikit-learn on a Parquet file, saves it, and writes its predictions when asked.",
+        wraps: &[
+            Wraps {
+                id: "scikit-learn",
+                name: "scikit-learn",
+                url: "https://scikit-learn.org",
+                use_: "Scales the features, trains the multilayer perceptron and applies it.",
+            },
+            Wraps {
+                id: "skops",
+                name: "skops",
+                url: "https://skops.readthedocs.io",
+                use_: "Saves the trained network in a format that loads without running code from the file.",
+            },
+            Wraps {
+                id: "pyarrow",
+                name: "Apache Arrow (pyarrow)",
+                url: "https://arrow.apache.org/docs/python/",
+                use_: "Reads the Parquet inputs and writes the predictions.",
+            },
+        ],
+        example: r#"- name: predict_demand
+  op: sklearn_mlp@1
+  with:
+    train: build/orders_past.parquet
+    label: units_sold
+    task: regression
+    features: [price, weekday, temperature]
+    hidden_layers: [64, 32]
+    validation_fraction: 0.1
+    model: build/demand_network
+    score: build/orders_next.parquet
+    out: build/demand_predictions.parquet
+"#,
+        reads: &[
+            role(
+                "train",
+                "file",
+                "The Parquet file the network is trained on.",
+            ),
+            column_of(
+                "label",
+                "train",
+                "The column the network learns to predict.",
+            ),
+            column_of("features", "train", "The columns the network learns from."),
+            role(
+                "score",
+                "file",
+                "The Parquet file the network is applied to; the training table when unset.",
+            ),
+        ],
+        writes: &[
+            role(
+                "model",
+                "directory",
+                "The trained network, and a record of what trained it.",
+            ),
+            role(
+                "out",
+                "file",
+                "The Parquet file of predictions: the scored rows plus the prediction column.",
+            ),
+        ],
+        sources: &[],
+    },
+    Described {
+        name: "rules",
+        stage: crate::words::Stage::Model,
+        explorer_facing: true,
+        summary: "Finds rules that describe a labelled group in a Parquet file, by RIPPER or subgroup discovery, and writes one row per rule.",
+        wraps: &[
+            Wraps {
+                id: "wittgenstein",
+                name: "wittgenstein",
+                url: "https://github.com/imoscovitz/wittgenstein",
+                use_: "Learns the set of rules for `ripper`.",
+            },
+            Wraps {
+                id: "pysubgroup",
+                name: "pysubgroup",
+                url: "https://github.com/flemmerich/pysubgroup",
+                use_: "Searches for the best descriptions for `subgroups`.",
+            },
+            Wraps {
+                id: "pyarrow",
+                name: "Apache Arrow (pyarrow)",
+                url: "https://arrow.apache.org/docs/python/",
+                use_: "Reads the Parquet input and writes the rules.",
+            },
+        ],
+        example: r#"- name: describe_churn
+  op: rules@1
+  with:
+    input: build/customers.parquet
+    label: churned
+    positive: "true"
+    method: subgroups
+    features: [plan, tenure_months, support_calls]
+    max_conditions: 2
+    out: build/churn_rules.parquet
+"#,
+        reads: &[
+            role("input", "file", "The Parquet file the rules describe."),
+            column_of("label", "input", "The column that marks the group."),
+            column_of("features", "input", "The columns a rule may test."),
+        ],
+        writes: &[role(
+            "out",
+            "file",
+            "The Parquet file of rules, one row for each.",
+        )],
         sources: &[],
     },
     Described {

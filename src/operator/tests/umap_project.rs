@@ -586,6 +586,28 @@ fn a_script_cache_that_cannot_be_written_stops_the_step() {
                     highs::CACHE_DIR,
                 )
             }
+            "sklearn_mlp" => {
+                let with: Value =
+                    serde_yaml::from_str("train: in.parquet\nlabel: kind\nmodel: net").unwrap();
+                (
+                    sklearn_mlp::SklearnMlp
+                        .run(&with, &ctx)
+                        .expect_err("a script cache that cannot be written must stop the step"),
+                    sklearn_mlp::CACHE_DIR,
+                )
+            }
+            "rules" => {
+                let with: Value = serde_yaml::from_str(
+                    "input: in.parquet\nlabel: kind\npositive: a\nout: out.parquet",
+                )
+                .unwrap();
+                (
+                    rules::Rules
+                        .run(&with, &ctx)
+                        .expect_err("a script cache that cannot be written must stop the step"),
+                    rules::CACHE_DIR,
+                )
+            }
             "dlt" => {
                 let with: Value = serde_yaml::from_str(
                     "source: {client: {base_url: 'https://api.example.org/'}, resources: [r]}\nout: out.jsonl",
@@ -648,6 +670,8 @@ fn a_script_cache_that_cannot_be_written_stops_the_step() {
         ("surprise", SURPRISE_CACHE_DIR, SURPRISE_SCRIPT_FILE),
         ("hmmlearn", hmmlearn::CACHE_DIR, hmmlearn::SCRIPT_FILE),
         ("highs", highs::CACHE_DIR, "highs.py"),
+        ("sklearn_mlp", sklearn_mlp::CACHE_DIR, "sklearn_mlp.py"),
+        ("rules", rules::CACHE_DIR, "rules.py"),
         ("dlt", DLT_CACHE_DIR, DLT_SCRIPT_FILE),
         (
             "frictionless_validate",

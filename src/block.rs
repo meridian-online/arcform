@@ -1797,6 +1797,8 @@ mod tests {
         ("ydf", &["features"]),
         ("sklearn_linear", &["features"]),
         ("hmmlearn", &["values"]),
+        ("sklearn_mlp", &["features", "hidden_layers"]),
+        ("rules", &["features"]),
         ("dlt", &["source", "expect_total"]),
         ("umap_project", &["columns"]),
         ("uv", &["deps", "reads", "produces"]),
